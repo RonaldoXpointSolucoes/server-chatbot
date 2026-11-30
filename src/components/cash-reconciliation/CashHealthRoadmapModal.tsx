@@ -830,6 +830,7 @@ export function CashHealthRoadmapModal({
         operationItem={inspectedOp?.item || null}
         pairedItems={inspectedOp?.paired || []}
         result={result}
+        agendaItems={agendaItems}
         onReclassifySystemItem={
           onReclassifySystemItem
             ? (itemId, targetCat) => {

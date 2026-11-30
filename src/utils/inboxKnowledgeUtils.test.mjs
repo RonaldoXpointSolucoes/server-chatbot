@@ -4,7 +4,9 @@ import {
     INBOX_ANALYSIS_STAGES,
     formatInboxCheckpointSummary,
     normalizeRunStats,
-    isActiveRunStatus
+    isActiveRunStatus,
+    computeLiveRunTelemetry,
+    formatElapsedSeconds
 } from './inboxKnowledgeUtils.mjs';
 
 test('INBOX_ANALYSIS_STAGES covers all 10 numbered pipeline layers', () => {
@@ -52,6 +54,41 @@ test('normalizeRunStats fills safe zero defaults and tracks discarded noise', ()
     });
     assert.equal(filled.totalNoiseBlocked, 45 + 180 + 4);
     assert.equal(isActiveRunStatus('synthesizing'), true);
+    assert.equal(isActiveRunStatus('scanning'), true);
     assert.equal(isActiveRunStatus('completed'), false);
     assert.equal(isActiveRunStatus('no_new_data'), false);
+});
+
+test('computeLiveRunTelemetry interpolates 84% stage progression and exposes sub-steps & stall detector', () => {
+    assert.equal(formatElapsedSeconds(45), '45s');
+    assert.equal(formatElapsedSeconds(125), '02m 05s');
+
+    const t1 = computeLiveRunTelemetry({
+        rawPct: 84,
+        currentStage: 8,
+        status: 'synthesizing',
+        stepLabel: 'Camadas 8–9...',
+        stageElapsedSec: 12,
+        totalElapsedSec: 40,
+        lastUpdatedAgoSec: 12
+    });
+    assert.equal(t1.displayPct, 88);
+    assert.equal(t1.displayStage, 9);
+    assert.equal(t1.subSteps.length, 3);
+    assert.equal(t1.subSteps[0].state, 'done');
+    assert.equal(t1.subSteps[1].state, 'active');
+    assert.equal(t1.isStalledWarning, false);
+
+    const t2 = computeLiveRunTelemetry({
+        rawPct: 84,
+        currentStage: 8,
+        status: 'synthesizing',
+        stepLabel: 'Camadas 8–9...',
+        stageElapsedSec: 36,
+        totalElapsedSec: 90,
+        lastUpdatedAgoSec: 36
+    });
+    assert.equal(t2.displayPct, 96);
+    assert.equal(t2.displayStage, 10);
+    assert.equal(t2.isStalledWarning, true);
 });

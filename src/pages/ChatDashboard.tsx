@@ -25,6 +25,7 @@ import { MessageBubble } from '../components/chat/MessageBubble';
 import { AddRagModal } from '../components/chat/AddRagModal';
 import { BaileysInstanceHubModal } from '../components/modals/BaileysInstanceHubModal';
 import { InboxDeepAnalysisModal } from '../components/modals/InboxDeepAnalysisModal';
+import { ScheduleMessageModal, ContactScheduledMessagesBar, ScheduledMessageRow } from '../components/modals/ScheduleMessageModal';
 import { invokeBaileysAction, getInstanceApiUrl } from '../services/whatsappEngine';
 import { shouldPreserveHumanAiPauseOnResolve } from '../utils/aiPause.mjs';
 import clsx from 'clsx';
@@ -760,6 +761,8 @@ export default function ChatDashboard() {
   })));
 
   const currentTenantId = typeof window !== 'undefined' ? (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id')) : null;
+  const [isScheduleMessageModalOpen, setIsScheduleMessageModalOpen] = useState(false);
+  const [editingScheduledMessage, setEditingScheduledMessage] = useState<ScheduledMessageRow | null>(null);
   const tenantInstances = React.useMemo(() => {
     return availableInstancesList.filter(inst => !currentTenantId || inst.tenant_id === currentTenantId);
   }, [availableInstancesList, currentTenantId]);
@@ -11521,6 +11524,22 @@ export default function ChatDashboard() {
                   </div>
                 )}
                 
+                {activeChat && tenantInfo?.id && chatMode !== 'internal_note' && (
+                  <ContactScheduledMessagesBar
+                    tenantId={tenantInfo.id}
+                    contactId={activeChat.id}
+                    contactPhone={activeChat.phone}
+                    onEditScheduled={(item) => {
+                      setEditingScheduledMessage(item);
+                      setIsScheduleMessageModalOpen(true);
+                    }}
+                    onOpenNewSchedule={() => {
+                      setEditingScheduledMessage(null);
+                      setIsScheduleMessageModalOpen(true);
+                    }}
+                  />
+                )}
+
                 <form 
                   onSubmit={activeChat ? handleSendHuman : handleSendDraftMessage} 
                   className={cn(
@@ -12452,6 +12471,25 @@ export default function ChatDashboard() {
                                   </button>
                                 </div>
 
+                                {/* 0. Agendar Envio de Mensagem (Horário Comercial / Data e Hora) */}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setIsAttachmentMenuOpen(false);
+                                    setEditingScheduledMessage(null);
+                                    setIsScheduleMessageModalOpen(true);
+                                  }}
+                                  className="flex items-center gap-3 w-full p-2.5 text-sm rounded-xl text-slate-700 dark:text-slate-200 hover:bg-emerald-500/10 dark:hover:bg-emerald-500/10 transition-all group font-medium active:scale-[0.98]"
+                                >
+                                  <div className="w-8 h-8 rounded-xl bg-[#00a884]/15 text-[#00a884] flex items-center justify-center group-hover:scale-110 transition-transform shadow-sm">
+                                    <CalendarClock size={16} />
+                                  </div>
+                                  <div className="text-left">
+                                    <p className="text-xs font-bold leading-none text-[#00a884]">Agendar Mensagem</p>
+                                    <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5">Programar dia, hora ou Horário Comercial</p>
+                                  </div>
+                                </button>
+
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -13208,8 +13246,27 @@ export default function ChatDashboard() {
                         )}
                       </div>
 
-                      {/* Botão de Enviar WhatsApp / Mic */}
-                      <div className="flex items-center shrink-0">
+                      {/* Botão de Agendar + Enviar WhatsApp / Mic */}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {activeChat && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingScheduledMessage(null);
+                              setIsScheduleMessageModalOpen(true);
+                            }}
+                            title="Agendar envio desta mensagem (escolher dia, hora ou Horário Comercial)"
+                            className={cn(
+                              "h-10 flex items-center justify-center rounded-full transition-all shrink-0 cursor-pointer",
+                              inputText.trim()
+                                ? "px-3 gap-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-[#00a884] dark:text-emerald-300 border border-[#00a884]/35 font-extrabold text-xs shadow-xs"
+                                : "w-10 text-[#54656f] dark:text-[#aebac1] hover:text-[#00a884] hover:bg-black/5 dark:hover:bg-white/5"
+                            )}
+                          >
+                            <CalendarClock size={18} />
+                            {inputText.trim() && <span className="hidden sm:inline">Agendar</span>}
+                          </button>
+                        )}
                         {inputText.trim() ? (
                           <button 
                             type="submit"
@@ -14877,6 +14934,58 @@ export default function ChatDashboard() {
             </div>
           </div>
         </div>
+      )}
+
+      {tenantInfo?.id && (
+        <ScheduleMessageModal
+          isOpen={isScheduleMessageModalOpen}
+          onClose={() => {
+            setIsScheduleMessageModalOpen(false);
+            setEditingScheduledMessage(null);
+          }}
+          tenantId={tenantInfo.id}
+          initialContact={
+            activeChat
+              ? {
+                  id: activeChat.id,
+                  contactId: activeChat.contact_id || getRealContactId(activeChat.id),
+                  name: activeChat.name || activeChat.phone || 'Contato',
+                  phone: String(activeChat.phone || '').replace(/\D/g, ''),
+                  whatsappJid:
+                    activeChat.whatsapp_jid ||
+                    `${String(activeChat.phone || '').replace(/\D/g, '')}@s.whatsapp.net`,
+                  instanceId: activeChat.instance_id || null,
+                  instanceName:
+                    getStrictInstance(activeChat) || activeChannelFilter || connectedInstanceName || null
+                }
+              : null
+          }
+          initialMessageText={editingScheduledMessage ? editingScheduledMessage.message_text : inputText}
+          initialMedia={
+            pendingMediaToSend
+              ? {
+                  url: pendingMediaToSend.url,
+                  type: pendingMediaToSend.type,
+                  name: pendingMediaToSend.name
+                }
+              : null
+          }
+          editingItem={editingScheduledMessage}
+          onScheduledSuccess={() => {
+            if (!editingScheduledMessage) {
+              setInputText('');
+              setWhatsappPreviewMode(false);
+              setPendingMediaToSend(null);
+              if (textareaRef.current) {
+                textareaRef.current.value = '';
+                textareaRef.current.style.height = 'auto';
+              }
+              if (activeChatId) {
+                draftsRef.current[activeChatId] = '';
+              }
+            }
+          }}
+        />
       )}
     </div>
   );

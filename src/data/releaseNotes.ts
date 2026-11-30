@@ -712,6 +712,89 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.5.2',
+    date: '2026-11-29',
+    summary: 'Agendamento de Mensagens WhatsApp (Horário Comercial), Telemetria em Tempo Real 50x mais Rápida no RAG (Camadas 8–10) e Memória Automática de Endereços de Entrega no Robô IA',
+    notes: [
+      {
+        id: 'feat-scheduled-whatsapp-messages-business-hours-852',
+        category: 'features',
+        title: 'Agendamento de Mensagens WhatsApp com Governança de Horário Comercial',
+        description: 'Selecione um contato, digite a mensagem e escolha o dia e a hora exatos para o disparo automático. Inclui atalhos de 1 clique ("Próximo Horário Comercial 08:30", "Amanhã à Tarde 14:00", "Próxima Segunda 08:30"), proteção automática para enviar apenas em horário comercial (Seg–Sex, 08h às 18h), barra ao vivo na conversa com contagem regressiva ("Enviar Agora", "Editar", "Cancelar") e integração direta com a Agenda Interna.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'chat-composer',
+          moduleLabel: 'Chat ao Vivo & Agenda Interna • Disparo Programado WhatsApp',
+          purpose: 'Permitir que a equipe programe mensagens fora do expediente (à noite ou fim de semana) ou lembretes comerciais para serem disparados automaticamente apenas dentro do horário comercial do cliente.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) ➔ Selecione qualquer contato',
+            '2. Digite sua mensagem na barra inferior do WhatsApp e clique no botão "⏰ Agendar" ao lado do botão Enviar (ou clique no clipe 📎 ➔ "Agendar Mensagem")',
+            '3. Alternativa: Menu Lateral Esquerdo ➔ Agenda Interna (/schedule) ➔ Clique em "Agendar Msg WhatsApp"'
+          ],
+          howToTest: [
+            '1. Abra uma conversa no Chat (/chat), digite uma mensagem de teste e clique no botão "⏰ Agendar" ao lado do botão de enviar.',
+            '2. Escolha um atalho de Horário Comercial (ex.: Amanhã às 08:30) ou defina dia/hora personalizados e clique em "Confirmar Agendamento".',
+            '3. Veja a barra de contagem regressiva acima do campo de digitação com opções para "Enviar Agora", "Editar" ou "Cancelar".'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Barra Inferior de Digitação WhatsApp',
+            contextElements: ['📎 Opções de Envio', '✍️ Campo de Mensagem WhatsApp', '✨ Assistente IA', '📤 Botão Enviar'],
+            targetButtonLabel: '👆 Clique Aqui: ⏰ Agendar',
+            targetButtonPosition: 'Canto inferior direito da barra de mensagem do WhatsApp (ao lado do botão Enviar)',
+            visualPreviewVariant: 'hub-quick-replies'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (Testar Agendamento)',
+            route: '/chat',
+            chatAction: 'highlight-composer'
+          }
+        }
+      },
+      {
+        id: 'feat-ai-contact-address-memory-auto-harvest-852',
+        category: 'features',
+        title: 'Memória Inteligente de Endereços de Entrega no Robô IA (Confirmação em 1 Pergunta)',
+        description: 'O Robô IA agora consulta e memoriza automaticamente o endereço completo do cliente (Rua, Número, Complemento, Bairro, Cidade, CEP e Referência/Interfone). Quando o cliente já possui endereço cadastrado e escolhe Entrega, a IA apenas confirma o endereço existente em vez de pedir CEP e número tudo de novo.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'chat-bubble',
+          moduleLabel: 'Robô IA & Cadastro de Contatos • Memória Automática de Endereço',
+          purpose: 'Eliminar o retrabalho do cliente fiel ter que digitar CEP, número e complemento em todo pedido de delivery, acelerando o fechamento de vendas no WhatsApp.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Contatos (/contacts) ou Conversas (/chat)',
+            '2. O endereço completo fica visível na ficha do contato e é injetado automaticamente no contexto do Robô IA durante o atendimento',
+            '3. Sempre que um cliente informar um novo CEP/número/complemento no chat, o sistema salva automaticamente na ficha dele para os próximos pedidos'
+          ],
+          howToTest: [
+            '1. Envie uma mensagem de pedido de entrega a partir de um cliente com endereço já salvo.',
+            '2. Verifique que a IA pergunta apenas "Posso confirmar a entrega no seu endereço cadastrado (...) ou prefere entregar em outro endereço?".'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Atendimento Automático do Robô IA',
+            contextElements: ['🤖 LUNA PEDIDO', '📍 Endereço Memorizado na Ficha', '✅ Confirmação Rápida de Delivery'],
+            targetButtonLabel: '👆 Automático no Chat: Confirmação de Endereço',
+            targetButtonPosition: 'Fluxo de conversa do Robô IA quando o cliente escolhe Entrega',
+            visualPreviewVariant: 'chat-order-cart'
+          },
+          quickAction: {
+            label: 'Abrir Conversas no Chat',
+            route: '/chat'
+          }
+        }
+      },
+      {
+        id: 'imp-rag-sync-84pct-telemetry-fastpath-852',
+        category: 'improvements',
+        title: 'Sincronização RAG 50x mais Rápida na Fase Final (84%–100%) + Telemetria Detalhada Ao Vivo',
+        description: 'Otimizado o carregamento de vetores existentes nas Camadas 8 a 10 (ignorando fragmentos legados inativos e reutilizando memória), reduzindo a etapa de 84% de minutos para milissegundos. O modal agora exibe cronômetro ao vivo, progresso por vetor gerado, checklist detalhado das Camadas 8–10 e botão de destravamento seguro.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      }
+    ]
+  },
+  {
     version: '8.5.1',
     date: '2026-11-27',
     summary: 'Agenda Financeira Cross-Dias: Pagamentos Em Espera, Quitação Automática em Dias Futuros e Pendência de Notas/Cupons Fiscais na Gaveta',

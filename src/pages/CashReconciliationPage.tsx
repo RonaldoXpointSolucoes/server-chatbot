@@ -86,7 +86,8 @@ import {
 } from '../services/cashReconciliationService';
 import {
   buildSettlementAdjustmentFromReceipt,
-  evaluateAgendaNotifications
+  evaluateAgendaNotifications,
+  findExistingWaitingAgendaItem
 } from '../utils/cashPendingAgendaHelper.mjs';
 import {
   extractSavedPasswordsFromRules,
@@ -2128,6 +2129,26 @@ export default function CashReconciliationPage() {
           };
 
           const handleScheduleAgendaFromItem = (item: CashReconciliationItem) => {
+            const existing = findExistingWaitingAgendaItem(agendaItems, {
+              tenantId,
+              kind: 'payment_awaiting',
+              sourceItemId: item.id,
+              originDate: item.dateStr || reconciliationResult?.referenceDate || '',
+              amountCents: Number(item.amountCents || 0),
+              title: item.description || `${String(item.category || '').toUpperCase()} ${item.referenceCode || ''}`
+            }) as CashPendingAgendaItem | null;
+
+            if (existing) {
+              setAgendaModalState({
+                isOpen: true,
+                draft: null,
+                focusItemId: existing.id,
+                quickSettle: false
+              });
+              notifyToast('Esta venda já está na Agenda Financeira! Abrindo o registro existente.', 'info');
+              return;
+            }
+
             setAgendaModalState({
               isOpen: true,
               draft: {
@@ -2141,7 +2162,9 @@ export default function CashReconciliationPage() {
                 sourceSessionId: activeSessionId,
                 sourceItemId: item.id,
                 sourceCategory: item.category
-              }
+              },
+              focusItemId: null,
+              quickSettle: false
             });
           };
 
@@ -2351,7 +2374,29 @@ export default function CashReconciliationPage() {
                               onReclassifySystemItem={onReclassifySystemItemAction}
                               onReclassifySystemItems={onReclassifySystemItemsAction}
                               agendaItems={agendaItems}
-                              onOpenScheduleAgenda={(draft) => setAgendaModalState({ isOpen: true, draft: draft || null })}
+                              onOpenScheduleAgenda={(draft) => {
+                                if (draft) {
+                                  const existing = findExistingWaitingAgendaItem(agendaItems, {
+                                    tenantId,
+                                    kind: draft.kind,
+                                    sourceItemId: draft.sourceItemId,
+                                    originDate: draft.originDate,
+                                    amountCents: draft.amountCents,
+                                    title: draft.title
+                                  }) as CashPendingAgendaItem | null;
+                                  if (existing) {
+                                    setAgendaModalState({
+                                      isOpen: true,
+                                      draft: null,
+                                      focusItemId: existing.id,
+                                      quickSettle: false
+                                    });
+                                    notifyToast('Já existe pendência ativa para este item na Agenda.', 'info');
+                                    return;
+                                  }
+                                }
+                                setAgendaModalState({ isOpen: true, draft: draft || null, focusItemId: null, quickSettle: false });
+                              }}
                               onScheduleAgendaFromItem={handleScheduleAgendaFromItem}
                               onSettleCrossDayAgendaMatch={handleSettleCrossDayAgendaMatch}
                               onOpenAgendaItem={(itemId, quickSettle) => openAgendaAt(itemId, quickSettle)}
@@ -2507,7 +2552,7 @@ export default function CashReconciliationPage() {
                     notifyToast('Nota/Cupom fiscal registrado e lançado automaticamente na gaveta!', 'success');
                   }
                 }}
-                onClose={() => setAgendaModalState({ isOpen: false })}
+                onClose={() => setAgendaModalState({ isOpen: false, draft: null, focusItemId: null, quickSettle: false })}
               />
             </>
           );

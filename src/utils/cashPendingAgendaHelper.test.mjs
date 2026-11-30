@@ -5,6 +5,9 @@ import {
   CASH_AGENDA_RULE_PATTERN,
   addDaysToIsoDate,
   createCashAgendaItem,
+  deduplicateCashAgendaItems,
+  findExistingWaitingAgendaItem,
+  upsertWaitingCashAgendaItem,
   rescheduleCashAgendaItem,
   addCashAgendaNote,
   settleCashAgendaItem,
@@ -202,4 +205,59 @@ test('mergeCashAgendaLists, rule serialization and localStorage roundtrip isolat
   assert.equal(merged.length, 1);
   assert.equal(merged[0].status, 'resolved');
   assert.equal(addDaysToIsoDate('2026-11-27', 1), '2026-11-28');
+});
+
+test('upsertWaitingCashAgendaItem and deduplicateCashAgendaItems prevent duplicate entries for same PDV item (MESA 002 R$ 72,00)', () => {
+  const first = createCashAgendaItem({
+    id: 'ag_dup_1',
+    tenantId: 'tenant_bp',
+    kind: 'payment_awaiting',
+    amountCents: 7200,
+    originDate: '2026-11-23',
+    dueDate: '2026-11-24',
+    title: 'MESA 002 • DEBITO',
+    sourceItemId: 'sys_mesa002_7200',
+    nowIso: '2026-11-27T23:52:00.000Z'
+  });
+
+  // Tentativa 2 no mesmo item deve atualizar em vez de duplicar
+  const res = upsertWaitingCashAgendaItem([first], {
+    tenantId: 'tenant_bp',
+    kind: 'payment_awaiting',
+    amountCents: 7200,
+    originDate: '2026-11-23',
+    dueDate: '2026-12-01',
+    title: 'MESA 002 • DEBITO',
+    customerOrSupplier: 'Professor',
+    sourceItemId: 'sys_mesa002_7200',
+    nowIso: '2026-11-27T23:54:00.000Z'
+  });
+  assert.equal(res.created, false);
+  assert.equal(res.items.length, 1);
+  assert.equal(res.item.dueDate, '2026-12-01');
+  assert.equal(res.item.customerOrSupplier, 'Professor');
+
+  // Mesmo se duas entradas duplicadas já existirem (cenário salvo antes da correção), o deduplicador colapsa
+  const legacyDup = createCashAgendaItem({
+    id: 'ag_dup_2',
+    tenantId: 'tenant_bp',
+    kind: 'payment_awaiting',
+    amountCents: 7200,
+    originDate: '2026-11-23',
+    dueDate: '2026-12-01',
+    title: 'MESA 002 • DEBITO',
+    customerOrSupplier: 'Professor',
+    sourceItemId: 'sys_mesa002_7200',
+    nowIso: '2026-11-27T23:54:00.000Z'
+  });
+  const collapsed = deduplicateCashAgendaItems([first, legacyDup]);
+  assert.equal(collapsed.length, 1);
+  assert.equal(collapsed[0].dueDate, '2026-12-01');
+  assert.equal(collapsed[0].customerOrSupplier, 'Professor');
+
+  // Busca existente por sourceItemId ou assinatura
+  assert.equal(
+    findExistingWaitingAgendaItem(collapsed, { tenantId: 'tenant_bp', sourceItemId: 'sys_mesa002_7200' })?.id,
+    collapsed[0].id
+  );
 });

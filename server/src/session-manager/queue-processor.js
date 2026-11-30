@@ -79,6 +79,7 @@ class QueueProcessor {
                 })
                 .in('status', ['pending', 'processing'])
                 .lte('created_at', tenMinutesAgo)
+                .lte('scheduled_at', tenMinutesAgo)
                 .select('id, instance_id, chat_jid');
 
             if (expired && expired.length > 0) {

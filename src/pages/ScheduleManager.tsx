@@ -23,8 +23,13 @@ import {
   MessageSquare,
   Building2,
   CalendarCheck,
-  RotateCcw
+  RotateCcw,
+  CalendarClock,
+  Zap
 } from 'lucide-react';
+import { supabase } from '../services/supabase';
+import { ScheduleMessageModal, ScheduledMessageRow } from '../components/modals/ScheduleMessageModal';
+import { formatScheduledShortPtBr, formatScheduledCountdownPtBr } from '../utils/scheduledMessagesUtils.mjs';
 import { 
   format, 
   isToday, 
@@ -48,7 +53,8 @@ export function ScheduleManager() {
     createAppointment,
     updateAppointment,
     deleteAppointment,
-    fetchAppointments
+    fetchAppointments,
+    tenantInfo
   } = useChatStore(
     useShallow(s => ({
       contacts: s.contacts,
@@ -58,9 +64,37 @@ export function ScheduleManager() {
       createAppointment: s.createAppointment,
       updateAppointment: s.updateAppointment,
       deleteAppointment: s.deleteAppointment,
-      fetchAppointments: s.fetchAppointments
+      fetchAppointments: s.fetchAppointments,
+      tenantInfo: s.tenantInfo
     }))
   );
+
+  const [isScheduleMsgModalOpen, setIsScheduleMsgModalOpen] = useState(false);
+  const [editingScheduledMsg, setEditingScheduledMsg] = useState<ScheduledMessageRow | null>(null);
+  const [pendingScheduledMsgs, setPendingScheduledMsgs] = useState<ScheduledMessageRow[]>([]);
+
+  const loadPendingScheduledMessages = React.useCallback(async () => {
+    if (!tenantInfo?.id) return;
+    try {
+      const { data } = await supabase
+        .from('scheduled_messages')
+        .select('*')
+        .eq('tenant_id', tenantInfo.id)
+        .eq('status', 'pending')
+        .order('scheduled_at', { ascending: true })
+        .limit(30);
+      if (data) setPendingScheduledMsgs(data as ScheduledMessageRow[]);
+    } catch {
+      // Silencioso
+    }
+  }, [tenantInfo?.id]);
+
+  useEffect(() => {
+    loadPendingScheduledMessages();
+    const handler = () => loadPendingScheduledMessages();
+    window.addEventListener('scheduled-messages-updated', handler);
+    return () => window.removeEventListener('scheduled-messages-updated', handler);
+  }, [loadPendingScheduledMessages]);
 
   const navigate = useNavigate();
 
@@ -488,6 +522,18 @@ export function ScheduleManager() {
             <Plus size={16} strokeWidth={3} />
             <span>Criar Compromisso</span>
           </button>
+
+          <button
+            onClick={() => {
+              setEditingScheduledMsg(null);
+              setIsScheduleMsgModalOpen(true);
+              setShowSidebar(false);
+            }}
+            className="w-full py-3 px-4 bg-gradient-to-r from-[#00a884] to-teal-600 hover:from-[#008f6f] hover:to-teal-500 text-white rounded-2xl flex items-center justify-center gap-2 text-xs font-black uppercase tracking-wider shadow-[0_6px_20px_rgba(0,168,132,0.28)] hover:scale-[1.02] active:scale-95 transition-all duration-200 cursor-pointer"
+          >
+            <CalendarClock size={16} />
+            <span>Agendar Msg WhatsApp</span>
+          </button>
         </div>
 
         {/* Mini Calendário Mensal */}
@@ -620,6 +666,98 @@ export function ScheduleManager() {
               </span>
             </button>
           </div>
+        </div>
+
+        {/* Fila de Mensagens WhatsApp Agendadas */}
+        <div className="p-5 border-b border-white/[0.08] flex flex-col gap-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[9.5px] font-black uppercase tracking-widest text-emerald-400 flex items-center gap-1.5">
+              <CalendarClock size={12} />
+              <span>Msgs WhatsApp Agendadas</span>
+            </span>
+            <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-300 font-mono text-[9px] font-black border border-emerald-500/25">
+              {pendingScheduledMsgs.length}
+            </span>
+          </div>
+
+          {pendingScheduledMsgs.length > 0 ? (
+            <div className="flex flex-col gap-2 max-h-[210px] overflow-y-auto custom-scrollbar pr-1">
+              {pendingScheduledMsgs.map((item) => (
+                <div
+                  key={item.id}
+                  className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 flex flex-col gap-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-black text-white truncate">
+                      {item.contact_name || item.contact_phone || 'Contato'}
+                    </span>
+                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 shrink-0">
+                      {formatScheduledCountdownPtBr(item.scheduled_at)}
+                    </span>
+                  </div>
+                  <div className="text-[10px] font-bold text-emerald-300">
+                    📅 {formatScheduledShortPtBr(item.scheduled_at)}
+                  </div>
+                  <p className="text-[11px] text-slate-300 line-clamp-2 leading-snug">
+                    “{item.message_text}”
+                  </p>
+                  <div className="flex items-center justify-end gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await supabase
+                          .from('scheduled_messages')
+                          .update({
+                            scheduled_at: new Date(Date.now() - 1000).toISOString(),
+                            updated_at: new Date().toISOString()
+                          })
+                          .eq('id', item.id);
+                        window.dispatchEvent(new CustomEvent('scheduled-messages-trigger-check'));
+                        setTimeout(loadPendingScheduledMessages, 1200);
+                      }}
+                      className="px-2 py-0.5 rounded-lg bg-[#00a884] hover:bg-[#008f6f] text-white font-bold text-[10px] flex items-center gap-1 cursor-pointer"
+                    >
+                      <Zap size={10} />
+                      Enviar Agora
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingScheduledMsg(item);
+                        setIsScheduleMsgModalOpen(true);
+                      }}
+                      className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200 cursor-pointer"
+                      title="Editar agendamento"
+                    >
+                      <Edit3 size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await supabase
+                          .from('scheduled_messages')
+                          .update({ status: 'cancelled', updated_at: new Date().toISOString() })
+                          .eq('id', item.id);
+                        if (item.appointment_id) {
+                          await supabase.from('appointments').delete().eq('id', item.appointment_id);
+                          fetchAppointments();
+                        }
+                        loadPendingScheduledMessages();
+                      }}
+                      className="p-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 cursor-pointer"
+                      title="Cancelar agendamento"
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              Nenhuma mensagem programada na fila. Clique em <strong className="text-emerald-400">Agendar Msg WhatsApp</strong> para programar envios em horário comercial.
+            </p>
+          )}
         </div>
 
         {/* Lembretes / Compromissos de Hoje */}
@@ -1509,6 +1647,22 @@ export function ScheduleManager() {
             </div>
           </div>
         </div>
+      )}
+
+      {tenantInfo?.id && (
+        <ScheduleMessageModal
+          isOpen={isScheduleMsgModalOpen}
+          onClose={() => {
+            setIsScheduleMsgModalOpen(false);
+            setEditingScheduledMsg(null);
+          }}
+          tenantId={tenantInfo.id}
+          editingItem={editingScheduledMsg}
+          onScheduledSuccess={() => {
+            loadPendingScheduledMessages();
+            fetchAppointments();
+          }}
+        />
       )}
 
     </div>

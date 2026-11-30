@@ -600,6 +600,7 @@ export function CashGeneralDiffModal({
         operationItem={inspectedOp?.item || null}
         pairedItems={inspectedOp?.paired || []}
         result={result}
+        agendaItems={agendaItems}
         onReclassifySystemItem={onReclassifySystemItem}
         onScheduleAgendaFromItem={onScheduleAgendaFromItem}
         onClose={() => setInspectedOp(null)}

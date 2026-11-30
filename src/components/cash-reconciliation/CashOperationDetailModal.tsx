@@ -15,12 +15,14 @@ import {
   CalendarClock
 } from 'lucide-react';
 import {
+  CashPendingAgendaItem,
   CashReconciliationItem,
   CashReconciliationResult,
   formatCents
 } from '../../types/cashReconciliation';
-import { formatDateBr } from '../../utils/cashReconciliationServiceHelper.mjs';
+import { formatDateBr, formatDateBrShort } from '../../utils/cashReconciliationServiceHelper.mjs';
 import { formatReopenedTableAudit, normalizeOrderNumber } from '../../utils/cashOperationItemsHelper.mjs';
+import { findExistingWaitingAgendaItem } from '../../utils/cashPendingAgendaHelper.mjs';
 
 export type CashSystemCategoryTarget = 'dinheiro' | 'cartao' | 'pix' | 'pendente';
 
@@ -35,8 +37,10 @@ interface CashOperationDetailModalProps {
   operationItem: CashReconciliationItem | null;
   pairedItems?: CashReconciliationItem[];
   result: CashReconciliationResult;
+  agendaItems?: CashPendingAgendaItem[];
   onReclassifySystemItem?: (systemId: string, targetCategory: CashSystemCategoryTarget | null) => void;
   onScheduleAgendaFromItem?: (item: CashReconciliationItem) => void;
+  onOpenAgendaItem?: (itemId: string, quickSettle?: boolean) => void;
   onClose: () => void;
 }
 
@@ -44,8 +48,10 @@ export function CashOperationDetailModal({
   operationItem,
   pairedItems = [],
   result,
+  agendaItems = [],
   onReclassifySystemItem,
   onScheduleAgendaFromItem,
+  onOpenAgendaItem,
   onClose
 }: CashOperationDetailModalProps) {
   useEffect(() => {
@@ -79,6 +85,13 @@ export function CashOperationDetailModal({
   const reclassifiedFrom =
     typeof systemAnchor.metadata?.reclassifiedFrom === 'string' ? systemAnchor.metadata.reclassifiedFrom : '';
   const normRef = normalizeOrderNumber(systemAnchor.referenceCode || orderDetail?.orderNumber || '');
+  const existingWaitingAgenda = findExistingWaitingAgendaItem(agendaItems, {
+    kind: 'payment_awaiting',
+    sourceItemId: systemAnchor.id,
+    originDate: systemAnchor.dateStr || result.referenceDate || '',
+    amountCents: systemAnchor.amountCents,
+    title: systemAnchor.description
+  }) as CashPendingAgendaItem | null;
 
   const audit = result.auditInsights;
   const linkedCancellations = (audit?.cancelledDetails || []).filter(
@@ -183,7 +196,20 @@ export function CashOperationDetailModal({
                       <ArrowRightLeft size={12} /> Dinheiro → Nota Pendente
                     </button>
                   )}
-                  {onScheduleAgendaFromItem && (
+                  {existingWaitingAgenda ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onOpenAgendaItem) onOpenAgendaItem(existingWaitingAgenda.id);
+                        else if (onScheduleAgendaFromItem) onScheduleAgendaFromItem(systemAnchor);
+                        onClose();
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-800 dark:text-amber-200 text-[11px] font-black inline-flex items-center gap-1.5 active:scale-95 transition-all"
+                      title="Esta venda já está documentada na Agenda Financeira — clique para abrir/quitar"
+                    >
+                      <CalendarClock size={12} /> Na Agenda ({formatDateBrShort(existingWaitingAgenda.dueDate)}) • Abrir
+                    </button>
+                  ) : onScheduleAgendaFromItem ? (
                     <button
                       type="button"
                       onClick={() => {
@@ -195,7 +221,7 @@ export function CashOperationDetailModal({
                     >
                       <CalendarClock size={12} /> Deixar Em Espera (Agenda)
                     </button>
-                  )}
+                  ) : null}
                 </div>
               </div>
 

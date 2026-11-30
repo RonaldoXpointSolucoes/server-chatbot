@@ -437,18 +437,46 @@ export function inferCategoryFromContent(name = '', text = '') {
 /**
  * Fetches all chunks for a tenant cleanly (paginating over 1000-row PostgREST windows if needed).
  */
-export async function fetchAllTenantChunks(supabase, tenantId, includeEmbeddings = false, instanceId = undefined) {
+export async function fetchAllTenantChunks(supabase, tenantId, includeEmbeddings = false, instanceId = undefined, options = {}) {
     const cols = includeEmbeddings
         ? 'id, document_id, tenant_id, agent_id, instance_id, chunk_index, content, metadata, embedding'
         : 'id, document_id, tenant_id, agent_id, instance_id, chunk_index, content, metadata';
+    const maxPages = Number.isFinite(options.maxPages) && options.maxPages > 0 ? options.maxPages : 3;
+
+    // Fast-path: se houver documentos ativos (status = 'ready'), filtra por eles para ignorar
+    // dezenas de milhares de chunks legados do antigo auto-rag-trainer (status = 'processed').
+    let readyDocIds = null;
+    if (options.onlyReadyDocs !== false) {
+        try {
+            const { data: readyDocs } = await supabase
+                .from('knowledge_documents')
+                .select('id, name, status')
+                .eq('tenant_id', tenantId);
+            if (Array.isArray(readyDocs) && readyDocs.length > 0) {
+                const activeIds = readyDocs
+                    .filter(d => d && d.id && d.name !== 'Auto-Aprendizado Dinâmico (Conversas)' && (d.status === 'ready' || !d.status))
+                    .map(d => d.id);
+                if (activeIds.length > 0 && activeIds.length <= 200) {
+                    readyDocIds = activeIds;
+                }
+            }
+        } catch {
+            // Fallback seguro caso o mock de teste não implemente knowledge_documents
+        }
+    }
+
     const all = [];
     let from = 0;
     const pageSize = 1000;
-    while (true) {
+    let pageCount = 0;
+    while (pageCount < maxPages) {
         let query = supabase
             .from('knowledge_chunks')
             .select(cols)
             .eq('tenant_id', tenantId);
+        if (readyDocIds && typeof query.in === 'function') {
+            query = query.in('document_id', readyDocIds);
+        }
         if (instanceId === null) {
             query = query.is('instance_id', null);
         } else if (isValidUuid(instanceId)) {
@@ -458,6 +486,7 @@ export async function fetchAllTenantChunks(supabase, tenantId, includeEmbeddings
         if (error) throw error;
         if (!data || data.length === 0) break;
         all.push(...data);
+        pageCount++;
         if (data.length < pageSize) break;
         from += pageSize;
     }
@@ -797,7 +826,9 @@ export async function commitCuratedDocument({
     source = 'curated_rag_v2',
     behaviorProfile = null,
     extraMetadata = null,
-    yieldMs = 15
+    yieldMs = 15,
+    existingChunks = null,
+    onProgress = null
 }) {
     const cleanContent = sanitizeRagText(content);
     if (!cleanContent || cleanContent.length < 10) {
@@ -849,7 +880,9 @@ export async function commitCuratedDocument({
     }
 
     // Generate embeddings & same-scope deduplication BEFORE deleting any previous chunks
-    const otherChunks = await fetchAllTenantChunks(supabase, tenantId, false, safeInstanceId);
+    const otherChunks = Array.isArray(existingChunks)
+        ? existingChunks
+        : await fetchAllTenantChunks(supabase, tenantId, false, safeInstanceId);
     const otherHashes = new Set(
         otherChunks
             .filter(c => {
@@ -867,6 +900,14 @@ export async function commitCuratedDocument({
         const ch = chunks[i];
         if (otherHashes.has(ch.chunkHash)) {
             skippedDuplicates++;
+            if (typeof onProgress === 'function') {
+                await onProgress({
+                    processed: i + 1,
+                    total: chunks.length,
+                    insertedSoFar: dbChunks.length,
+                    skippedDuplicates
+                });
+            }
             continue;
         }
         if (yieldMs > 0) await new Promise(r => setTimeout(r, yieldMs));
@@ -893,6 +934,15 @@ export async function commitCuratedDocument({
                 source
             }
         });
+
+        if (typeof onProgress === 'function') {
+            await onProgress({
+                processed: i + 1,
+                total: chunks.length,
+                insertedSoFar: dbChunks.length,
+                skippedDuplicates
+            });
+        }
     }
 
     if ((mode === 'replace' || mode === 'merge') && docId && dbChunks.length === 0) {

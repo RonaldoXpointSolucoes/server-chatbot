@@ -38,7 +38,10 @@ import {
 import { CashRuleRow } from '../../services/cashReconciliationService';
 import { filterVisibleFormulaRules } from '../../utils/cashFilePasswordHelper.mjs';
 import { formatReopenedTableAudit } from '../../utils/cashOperationItemsHelper.mjs';
-import { findCrossDayAgendaMatchesForExtras } from '../../utils/cashPendingAgendaHelper.mjs';
+import {
+  findCrossDayAgendaMatchesForExtras,
+  findExistingWaitingAgendaItem
+} from '../../utils/cashPendingAgendaHelper.mjs';
 import { CashAgendaInitialDraft } from './CashPendingAgendaModal';
 import {
   RECONCILIATION_GLOSSARY,
@@ -1287,16 +1290,42 @@ export function CashReconciliationWorkbench({
                       ) : null}
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                      {onScheduleAgendaFromItem && (
-                        <button
-                          type="button"
-                          onClick={() => onScheduleAgendaFromItem(it)}
-                          className="self-start sm:self-center px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500 text-amber-700 hover:text-white dark:text-amber-300 text-[11px] font-black inline-flex items-center gap-1 transition-all"
-                          title="Documentar falha no pagamento e deixar em espera na Agenda até o cliente pagar"
-                        >
-                          <CalendarClock size={12} /> Deixar Em Espera
-                        </button>
-                      )}
+                      {(() => {
+                        const existingAgenda = findExistingWaitingAgendaItem(agendaItems, {
+                          kind: 'payment_awaiting',
+                          sourceItemId: it.id,
+                          originDate: it.dateStr || result.referenceDate || '',
+                          amountCents: it.amountCents,
+                          title: it.description
+                        }) as CashPendingAgendaItem | null;
+                        if (existingAgenda) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenAgendaItem
+                                  ? onOpenAgendaItem(existingAgenda.id)
+                                  : onScheduleAgendaFromItem?.(it)
+                              }
+                              className="self-start sm:self-center px-3 py-1.5 rounded-lg border border-amber-500/50 bg-amber-500/20 hover:bg-amber-500/30 text-amber-800 dark:text-amber-200 text-[11px] font-black inline-flex items-center gap-1 transition-all"
+                              title="Esta venda já está na Agenda Financeira em espera — clique para abrir"
+                            >
+                              <CalendarClock size={12} /> Na Agenda ({formatDateBr(existingAgenda.dueDate).slice(0, 5)})
+                            </button>
+                          );
+                        }
+                        if (!onScheduleAgendaFromItem) return null;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => onScheduleAgendaFromItem(it)}
+                            className="self-start sm:self-center px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500 text-amber-700 hover:text-white dark:text-amber-300 text-[11px] font-black inline-flex items-center gap-1 transition-all"
+                            title="Documentar falha no pagamento e deixar em espera na Agenda até o cliente pagar"
+                          >
+                            <CalendarClock size={12} /> Deixar Em Espera
+                          </button>
+                        );
+                      })()}
                       <button
                         type="button"
                         onClick={() => onIgnoreItem('system', it.id)}
@@ -2016,8 +2045,10 @@ function CashAuditInsightsSection({ insights }: { insights: CashAuditInsights })
         operationItem={inspectedOp?.item || null}
         pairedItems={inspectedOp?.paired || []}
         result={result}
+        agendaItems={agendaItems}
         onReclassifySystemItem={onReclassifySystemItem}
         onScheduleAgendaFromItem={onScheduleAgendaFromItem}
+        onOpenAgendaItem={onOpenAgendaItem}
         onClose={() => setInspectedOp(null)}
       />
     </div>

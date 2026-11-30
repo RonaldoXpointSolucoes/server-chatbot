@@ -38,6 +38,11 @@ import {
   buildGastrofoodPixPayload,
   classifyGastrofoodPixError
 } from './pix-payment-helper.js';
+import {
+  resolveAndHydrateContactAddress,
+  evaluateContactAddressStatus,
+  mergeContactAddressKnowledge
+} from './contact-address-memory.js';
 
 const tenantStorage = new AsyncLocalStorage();
 
@@ -2649,6 +2654,15 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                 }
             }
 
+            // Auto-alimenta e hidrata o endereço do contato a partir do histórico de conversas / pedidos PDV (DataDivas/Gastrofood)
+            if (contactInfo) {
+                contactInfo = await resolveAndHydrateContactAddress({
+                    supabase,
+                    tenantId,
+                    contactInfo
+                });
+            }
+
             vars = {
                 nomeIa: companySettings.nome_ia || companyName || 'Luna',
                 endereco: companySettings.endereco || '',
@@ -2932,7 +2946,20 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
 
             // Máquina de Estados Disciplinada de Pedido: injetada SOMENTE em robôs de Pedido ou Unificado
             if (isOrderCapableRole) {
-                const hasSavedAddress = Boolean(contactInfo?.cep && contactInfo?.address_street && contactInfo?.address_number);
+                const addressStatus = evaluateContactAddressStatus(contactInfo || {});
+                const hasSavedAddress = addressStatus.hasCompleteAddress;
+                const hasPartialAddress = addressStatus.hasPartialAddress;
+                const savedAddressSummary = addressStatus.formattedSummary;
+
+                let addressInstruction = '';
+                if (hasSavedAddress) {
+                    addressInstruction = `O cliente JÁ POSSUI endereço completo salvo na ficha (${savedAddressSummary}). É TERMINANTEMENTE PROIBIDO pedir o CEP ou o endereço novamente! Apenas confirme com simpatia se a entrega será neste mesmo endereço cadastrado (ex: "Perfeito! A entrega será no seu endereço cadastrado: ${savedAddressSummary}? 😊") e, assim que o cliente confirmar, siga direto para a forma de pagamento! Somente peça novo CEP se o cliente disser que quer entregar em outro endereço diferente.`;
+                } else if (hasPartialAddress) {
+                    addressInstruction = `O cliente JÁ POSSUI rua/CEP parcial salvo na ficha (${savedAddressSummary}), faltando apenas o número do imóvel e complemento. NÃO peça o CEP novamente! Informe que já tem a rua anotada (${contactInfo?.address_street || savedAddressSummary}) e pergunte apenas qual é o número da residência e se há complemento/ponto de referência, salvando imediatamente via "Atualizar_endereco_contato".`;
+                } else {
+                    addressInstruction = `Solicite de forma leve APENAS o CEP e o número da residência (NUNCA envie listas burocráticas pedindo rua, bairro, cidade e sobrenome de uma vez, pois com o CEP você consulta a rua automaticamente via "Consultar_cep"). Após obter CEP e número, pergunte apenas se há complemento/apartamento ou ponto de referência e salve OBRIGATORIAMENTE via "Atualizar_endereco_contato".`;
+                }
+
                 basePrompt += `\n\n### MÁQUINA DE ESTADOS DISCIPLINADA DE MONTAGEM DE PEDIDO (PROIBIDO PULAR ETAPAS!) ###\n` +
                               `Siga RIGOROSAMENTE a ordem natural abaixo, fazendo UMA etapa por vez sem atropelar o cliente:\n` +
                               `• ETAPA 1 — ESCOLHA DOS ITENS, SUBITENS E PASSOS OBRIGATÓRIOS (SEMPRE PRIMEIRO!):\n` +
@@ -2940,10 +2967,10 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                               `  - Preferências de preparo ou retirada de ingredientes (ex: "sem tomate", "sem cebola", "bem passado", "capricha no queijo", "deixar na portaria") DEVEM ser aceitas normalmente como observação para a cozinha no campo "complement" do item em "Enviar_pedido_gastrofood" (NUNCA diga que não é possível anotar observações de preparo!). Já inclusões de adicionais pagos ou acompanhamentos reais seguem rigorosamente as opções e "qtd_gratis" do passo.\n` +
                               `  - Antes de ir para a Etapa 2, confirme se todas as perguntas obrigatórias dos passos (ex: descartáveis, sabor do refrigerante, tamanho, ponto da carne) foram respondidas e esclareça caso falte algum acompanhamento grátis ou pago.\n` +
                               `  - REGRA CRÍTICA ANTI-PERDA DE CONTEXTO: É TERMINANTEMENTE PROIBIDO pedir CEP, rua, número da casa ou dados cadastrais se o cliente ainda NÃO escolheu pelo menos um item com suas opções obrigatórias definidas (a única exceção é se o próprio cliente perguntar quanto custa a taxa de entrega para o CEP dele).\n` +
-                              `• ETAPA 2 — ENTREGA OU RETIRADA & ENDEREÇO ENXUTO (SOMENTE APÓS DEFINIR OS ITENS):\n` +
+                              `• ETAPA 2 — ENTREGA OU RETIRADA & CONFIRMAÇÃO INTELIGENTE DE ENDEREÇO (SOMENTE APÓS DEFINIR OS ITENS):\n` +
                               `  - Pergunte se o pedido será para Entrega ou Retirada na loja.\n` +
                               `  - Se for Entrega:\n` +
-                              `    * ${hasSavedAddress ? `O cliente JÁ POSSUI endereço salvo na ficha (${contactInfo.address_street}, Nº ${contactInfo.address_number} - CEP ${contactInfo.cep}). NÃO peça tudo de novo: apenas confirme com simpatia se a entrega será neste mesmo endereço!` : `Solicite de forma leve APENAS o CEP e o número da residência (NUNCA envie listas burocráticas pedindo rua, bairro, cidade e sobrenome de uma vez, pois com o CEP você consulta a rua automaticamente via "Consultar_cep"). Após obter CEP e número, pergunte apenas se há complemento/apartamento ou ponto de referência e salve via "Atualizar_endereco_contato".`}\n` +
+                              `    * ${addressInstruction}\n` +
                               `• ETAPA 3 — FORMA DE PAGAMENTO (OBRIGATÓRIA ANTES DO RESUMO):\n` +
                               `  - Pergunte a forma de pagamento (Pix, Cartão de Crédito, Cartão de Débito ou Dinheiro — se dinheiro, pergunte se precisa de troco).\n` +
                               `• ETAPA 4 — RESUMO COMPLETO, CONFIRMAÇÃO EXPLÍCITA E PAGAMENTO PIX (ENVIO ESTRUTURADO EM itemsCuston):\n` +
@@ -3568,7 +3595,15 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                                             updatePayload.notes = call.args.notes;
                                         }
                                         
-                                        await supabase.from('contacts').update(updatePayload).eq('id', contactId);
+                                        const { error: updErr } = await supabase.from('contacts').update(updatePayload).eq('id', contactId);
+                                        if (updErr) {
+                                            console.warn(`[AutomationWorker - Endereço] Aviso ao salvar colunas estendidas (${updErr.message}), aplicando fallback seguro...`);
+                                            const { ap, block, reference, ...safeRootPayload } = updatePayload;
+                                            await supabase.from('contacts').update(safeRootPayload).eq('id', contactId);
+                                        }
+                                        if (contactInfo) {
+                                            Object.assign(contactInfo, updatePayload);
+                                        }
                                         console.log(`[AutomationWorker - Endereço] Contato ${contactId} atualizado com sucesso. Payload:`, updatePayload);
                                         functionResult = { status: "Dados de endereço do contato atualizados com sucesso no sistema (colunas raiz e múltiplos endereços sincronizados)." };
                                     } else {

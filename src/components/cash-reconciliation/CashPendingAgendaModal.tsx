@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Bell,
@@ -29,12 +29,13 @@ import {
 import {
   addCashAgendaNote,
   addDaysToIsoDate,
-  createCashAgendaItem,
   evaluateAgendaNotifications,
+  findExistingWaitingAgendaItem,
   getTodayLocalIsoDate,
   reopenCashAgendaItem,
   rescheduleCashAgendaItem,
-  settleCashAgendaItem
+  settleCashAgendaItem,
+  upsertWaitingCashAgendaItem
 } from '../../utils/cashPendingAgendaHelper.mjs';
 import { formatDateBr } from '../../utils/cashReconciliationServiceHelper.mjs';
 import { BrlCurrencyInput } from '../ui/BrlCurrencyInput';
@@ -176,6 +177,10 @@ export function CashPendingAgendaModal({
   const [formAttachments, setFormAttachments] = useState<CashAgendaAttachment[]>([]);
   const [saleMode, setSaleMode] = useState<'move_to_pending' | 'keep_missing'>('move_to_pending');
   const [formError, setFormError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
 
   // Estados por card (Baixa / Reagendamento / Timeline)
   const [settlingId, setSettlingId] = useState<string | null>(null);
@@ -201,7 +206,28 @@ export function CashPendingAgendaModal({
   useEffect(() => {
     if (!isOpen) return;
     setFormError('');
+    setIsSubmitting(false);
+    const currentItems = itemsRef.current || [];
+
     if (initialDraft) {
+      const existingSame = findExistingWaitingAgendaItem(currentItems, {
+        tenantId,
+        kind: initialDraft.kind,
+        sourceItemId: initialDraft.sourceItemId,
+        originDate: initialDraft.originDate || currentReferenceDate || todayIso,
+        amountCents: initialDraft.amountCents,
+        title: initialDraft.title
+      }) as CashPendingAgendaItem | null;
+
+      if (existingSame) {
+        setShowCreateForm(false);
+        setFilterTab('waiting');
+        setSettlingId(null);
+        setRescheduleId(null);
+        setExpandedHistoryId(existingSame.id);
+        return;
+      }
+
       setShowCreateForm(true);
       setFormKind(initialDraft.kind);
       setFormAmountCents(initialDraft.amountCents > 0 ? initialDraft.amountCents : null);
@@ -220,7 +246,7 @@ export function CashPendingAgendaModal({
     } else {
       setShowCreateForm(false);
       if (initialFocusItemId) {
-        const target = items.find((it) => it.id === initialFocusItemId);
+        const target = currentItems.find((it) => it.id === initialFocusItemId);
         if (target) {
           setFilterTab(target.status === 'resolved' ? 'resolved' : 'waiting');
           if (initialQuickSettle && target.status === 'waiting') {
@@ -238,7 +264,7 @@ export function CashPendingAgendaModal({
         }
       }
     }
-  }, [isOpen, initialDraft, initialFocusItemId, initialQuickSettle, currentReferenceDate, todayIso, items]);
+  }, [isOpen, initialDraft, initialFocusItemId, initialQuickSettle, currentReferenceDate, todayIso, tenantId]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -287,6 +313,7 @@ export function CashPendingAgendaModal({
   };
 
   const handleCreateSubmit = async () => {
+    if (isSubmitting) return;
     const amt = Math.round(Number(formAmountCents || 0));
     if (amt <= 0) {
       setFormError('Informe um valor válido maior que R$ 0,00.');
@@ -296,36 +323,49 @@ export function CashPendingAgendaModal({
       setFormError('Informe um título ou referência (ex.: MESA 002 ou Compra Mercado).');
       return;
     }
-    const created = createCashAgendaItem({
-      tenantId,
-      kind: formKind,
-      amountCents: amt,
-      originDate: formOriginDate || todayIso,
-      dueDate: formDueDate || addDaysToIsoDate(todayIso, 1),
-      title: formTitle.trim(),
-      description: formDescription.trim(),
-      customerOrSupplier: formCustomer.trim(),
-      contactPhone: formPhone,
-      operatorName: formOperator.trim(),
-      sourceSessionId: initialDraft?.sourceSessionId ?? currentSessionId ?? null,
-      sourceItemId: initialDraft?.sourceItemId ?? null,
-      sourceCategory: initialDraft?.sourceCategory,
-      attachments: formAttachments
-    }) as CashPendingAgendaItem;
 
-    await onSaveAgendaItems([created, ...items]);
+    setIsSubmitting(true);
+    try {
+      const upserted = upsertWaitingCashAgendaItem(items, {
+        tenantId,
+        kind: formKind,
+        amountCents: amt,
+        originDate: formOriginDate || todayIso,
+        dueDate: formDueDate || addDaysToIsoDate(todayIso, 1),
+        title: formTitle.trim(),
+        description: formDescription.trim(),
+        customerOrSupplier: formCustomer.trim(),
+        contactPhone: formPhone,
+        operatorName: formOperator.trim(),
+        sourceSessionId: initialDraft?.sourceSessionId ?? currentSessionId ?? null,
+        sourceItemId: initialDraft?.sourceItemId ?? null,
+        sourceCategory: initialDraft?.sourceCategory,
+        attachments: formAttachments
+      }) as { items: CashPendingAgendaItem[]; item: CashPendingAgendaItem; created: boolean };
 
-    if (initialDraft?.sourceItemId && onAfterCreateFromSale) {
-      onAfterCreateFromSale({
-        sourceItemId: initialDraft.sourceItemId,
-        mode: saleMode,
-        agendaItem: created
-      });
+      // Atualiza imediatamente o status da venda no fechamento (antes mesmo da ida à nuvem)
+      if (initialDraft?.sourceItemId && onAfterCreateFromSale) {
+        onAfterCreateFromSale({
+          sourceItemId: initialDraft.sourceItemId,
+          mode: saleMode,
+          agendaItem: upserted.item
+        });
+      }
+
+      await onSaveAgendaItems(upserted.items);
+
+      setShowCreateForm(false);
+      setFilterTab('waiting');
+      setFormError('');
+
+      // Quando disparado de um lançamento específico (Em Espera / Nota Depois), fecha o modal automaticamente
+      // para o usuário ver imediatamente o item removido/atualizado no fechamento e no banner.
+      if (initialDraft) {
+        onClose();
+      }
+    } finally {
+      setIsSubmitting(false);
     }
-
-    setShowCreateForm(false);
-    setFilterTab('waiting');
-    setFormError('');
   };
 
   const handleConfirmSettle = async (target: CashPendingAgendaItem) => {
@@ -752,10 +792,11 @@ export function CashPendingAgendaModal({
                   </button>
                   <button
                     type="button"
+                    disabled={isSubmitting}
                     onClick={handleCreateSubmit}
-                    className="px-4 py-2 rounded-xl bg-[#00a884] hover:bg-[#008f6f] text-white text-xs font-black flex items-center gap-1.5"
+                    className="px-4 py-2 rounded-xl bg-[#00a884] hover:bg-[#008f6f] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-black flex items-center gap-1.5"
                   >
-                    <CheckCircle2 size={14} /> Salvar na Agenda & Notificar
+                    <CheckCircle2 size={14} /> {isSubmitting ? 'Salvando...' : 'Salvar na Agenda & Notificar'}
                   </button>
                 </div>
               </div>

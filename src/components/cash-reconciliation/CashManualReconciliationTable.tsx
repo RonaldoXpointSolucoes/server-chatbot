@@ -17,7 +17,10 @@ import {
   CashReconciliationItem,
   formatCents
 } from '../../types/cashReconciliation';
-import { findCrossDayAgendaMatchesForExtras } from '../../utils/cashPendingAgendaHelper.mjs';
+import {
+  findCrossDayAgendaMatchesForExtras,
+  findExistingWaitingAgendaItem
+} from '../../utils/cashPendingAgendaHelper.mjs';
 import {
   RECONCILIATION_GLOSSARY,
   computeSelectionDiffMeta,
@@ -545,23 +548,40 @@ export function CashManualReconciliationTable({
                                 <ShoppingBag size={12} />
                               </button>
                             )}
-                            {waitingAgendaBySysId.has(it.id) ? (
-                              <span
-                                className="px-2 py-1 rounded-lg bg-amber-500/15 border border-amber-500/35 text-[10px] font-black text-amber-700 dark:text-amber-300 inline-flex items-center gap-1"
-                                title="Esta venda já está documentada na Agenda Financeira em espera"
-                              >
-                                <CalendarClock size={11} /> Na Agenda ({formatDateBrShort(waitingAgendaBySysId.get(it.id)?.dueDate)})
-                              </span>
-                            ) : onScheduleAgendaFromItem ? (
-                              <button
-                                type="button"
-                                onClick={() => onScheduleAgendaFromItem(it)}
-                                className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500 border border-amber-500/35 text-amber-700 hover:text-white dark:text-amber-300 text-[10.5px] font-black inline-flex items-center gap-1 transition-all"
-                                title="Documentar falha no pagamento e deixar em espera na Agenda até o cliente pagar em outro dia"
-                              >
-                                <CalendarClock size={11} /> Em Espera
-                              </button>
-                            ) : null}
+                            {(() => {
+                              const existingAg = (waitingAgendaBySysId.get(it.id) ||
+                                findExistingWaitingAgendaItem(agendaItems, {
+                                  kind: 'payment_awaiting',
+                                  sourceItemId: it.id,
+                                  originDate: it.dateStr || currentReferenceDate,
+                                  amountCents: it.amountCents,
+                                  title: it.description
+                                })) as CashPendingAgendaItem | null;
+
+                              if (existingAg) {
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => onScheduleAgendaFromItem?.(it)}
+                                    className="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-[10px] font-black text-amber-800 dark:text-amber-200 inline-flex items-center gap-1 transition-all"
+                                    title="Esta venda já está documentada na Agenda Financeira em espera — clique para abrir/quitar"
+                                  >
+                                    <CalendarClock size={11} /> Na Agenda ({formatDateBrShort(existingAg.dueDate)})
+                                  </button>
+                                );
+                              }
+                              if (!onScheduleAgendaFromItem) return null;
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => onScheduleAgendaFromItem(it)}
+                                  className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500 border border-amber-500/35 text-amber-700 hover:text-white dark:text-amber-300 text-[10.5px] font-black inline-flex items-center gap-1 transition-all"
+                                  title="Documentar falha no pagamento e deixar em espera na Agenda até o cliente pagar em outro dia"
+                                >
+                                  <CalendarClock size={11} /> Em Espera
+                                </button>
+                              );
+                            })()}
                             <button
                               type="button"
                               onClick={() => onIgnoreItem('system', it.id)}

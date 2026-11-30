@@ -1,8 +1,181 @@
 import { useEffect, useRef } from 'react';
 import { useChatStore } from '../store/chatStore';
+import { supabase } from '../services/supabase';
+import { sendTextMessage } from '../services/whatsappEngine';
 
 export function useScheduleMonitor() {
   const notifiedSet = useRef<Set<string>>(new Set());
+  const isDispatchingScheduledRef = useRef<boolean>(false);
+
+  // Motor de disparo automático de Mensagens Agendadas do WhatsApp (public.scheduled_messages)
+  useEffect(() => {
+    const processDueScheduledMessages = async () => {
+      if (isDispatchingScheduledRef.current) return;
+      const tenantId = useChatStore.getState().tenantInfo?.id;
+      if (!tenantId) return;
+
+      isDispatchingScheduledRef.current = true;
+      try {
+        const nowIso = new Date().toISOString();
+        const { data: dueRows, error } = await supabase
+          .from('scheduled_messages')
+          .select('*')
+          .eq('tenant_id', tenantId)
+          .eq('status', 'pending')
+          .lte('scheduled_at', nowIso)
+          .order('scheduled_at', { ascending: true })
+          .limit(10);
+
+        if (error || !dueRows || dueRows.length === 0) return;
+
+        for (const row of dueRows) {
+          const { data: claimed } = await supabase
+            .from('scheduled_messages')
+            .update({
+              status: 'sending',
+              updated_at: new Date().toISOString()
+            })
+            .eq('id', row.id)
+            .eq('status', 'pending')
+            .select('*')
+            .maybeSingle();
+
+          if (!claimed) continue;
+
+          try {
+            const store = useChatStore.getState();
+            const targetConvId = claimed.conversation_id || claimed.contact_id || '';
+            const matchingContact = store.contacts.find(
+              (c) =>
+                c.id === targetConvId ||
+                c.contact_id === claimed.contact_id ||
+                (claimed.contact_phone && c.phone?.replace(/\D/g, '') === String(claimed.contact_phone).replace(/\D/g, ''))
+            );
+
+            if (matchingContact) {
+              if (claimed.media_url && claimed.media_type) {
+                await store.sendMediaFromUrl(
+                  matchingContact.id,
+                  claimed.media_url,
+                  claimed.media_type,
+                  claimed.instance_name || claimed.instance_id || store.activeChannelFilter || store.connectedInstanceName || '',
+                  claimed.message_text,
+                  claimed.media_name || 'Anexo agendado'
+                );
+              } else {
+                await store.sendHumanMessage(
+                  matchingContact.id,
+                  claimed.message_text,
+                  claimed.instance_name || claimed.instance_id || store.activeChannelFilter || store.connectedInstanceName || ''
+                );
+              }
+            } else {
+              let resolvedInstanceId = claimed.instance_id;
+              if (!resolvedInstanceId) {
+                const { data: inst } = await supabase
+                  .from('whatsapp_instances')
+                  .select('id')
+                  .eq('tenant_id', tenantId)
+                  .eq('status', 'connected')
+                  .limit(1)
+                  .maybeSingle();
+                resolvedInstanceId = inst?.id || null;
+              }
+              if (!resolvedInstanceId) {
+                throw new Error('Nenhuma caixa de entrada WhatsApp conectada para realizar o disparo agendado.');
+              }
+
+              try {
+                await sendTextMessage(
+                  tenantId,
+                  resolvedInstanceId,
+                  claimed.chat_jid,
+                  claimed.message_text,
+                  '',
+                  12000
+                );
+              } catch {
+                const dispatchNow = new Date().toISOString();
+                const { error: outErr } = await supabase
+                  .from('wa_outgoing_messages')
+                  .insert([{
+                    tenant_id: tenantId,
+                    instance_id: resolvedInstanceId,
+                    chat_jid: claimed.chat_jid,
+                    content: claimed.message_text,
+                    media_url: claimed.media_url || null,
+                    media_type: claimed.media_type || null,
+                    status: 'pending',
+                    priority: 5,
+                    attempts: 0,
+                    max_attempts: 3,
+                    scheduled_at: dispatchNow,
+                    created_at: dispatchNow
+                  }]);
+                if (outErr) throw outErr;
+              }
+            }
+
+            const sentIso = new Date().toISOString();
+            await supabase
+              .from('scheduled_messages')
+              .update({
+                status: 'sent',
+                sent_at: sentIso,
+                updated_at: sentIso
+              })
+              .eq('id', claimed.id);
+
+            if (claimed.appointment_id) {
+              await supabase
+                .from('appointments')
+                .update({ status: 'completed' })
+                .eq('id', claimed.appointment_id);
+              store.fetchAppointments();
+            }
+
+            window.dispatchEvent(new CustomEvent('scheduled-messages-updated'));
+            window.dispatchEvent(
+              new CustomEvent('toast', {
+                detail: {
+                  message: `⏰ Mensagem agendada enviada para ${claimed.contact_name || claimed.contact_phone || 'o contato'}!`,
+                  type: 'success',
+                  duration: 5000
+                }
+              })
+            );
+          } catch (sendErr: any) {
+            console.error('[useScheduleMonitor] Erro ao disparar mensagem agendada:', sendErr);
+            await supabase
+              .from('scheduled_messages')
+              .update({
+                status: 'failed',
+                error_message: sendErr?.message || 'Falha no disparo automático',
+                updated_at: new Date().toISOString()
+              })
+              .eq('id', claimed.id);
+            window.dispatchEvent(new CustomEvent('scheduled-messages-updated'));
+          }
+        }
+      } catch (err) {
+        console.warn('[useScheduleMonitor] Aviso ao verificar fila de mensagens agendadas:', err);
+      } finally {
+        isDispatchingScheduledRef.current = false;
+      }
+    };
+
+    const timer = setInterval(processDueScheduledMessages, 15000);
+    const initialTimeout = setTimeout(processDueScheduledMessages, 2500);
+    const handleTrigger = () => {
+      processDueScheduledMessages();
+    };
+    window.addEventListener('scheduled-messages-trigger-check', handleTrigger);
+    return () => {
+      clearInterval(timer);
+      clearTimeout(initialTimeout);
+      window.removeEventListener('scheduled-messages-trigger-check', handleTrigger);
+    };
+  }, []);
 
   useEffect(() => {
     // Roda a cada 1 minuto (60000 ms)

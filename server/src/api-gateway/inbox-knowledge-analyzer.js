@@ -1195,14 +1195,24 @@ export async function runInboxDeepAnalysisJob({
             companySettings
         });
 
-        // Estágio 8-9: Auditoria anti-conflito & anti-lixo pós-LLM
+        // Estágio 8: Carregamento de índice de hashes existentes para proteção anti-duplicidade
         await updateRunRecord(supabase, runId, {
             progress_pct: 84,
             current_stage: 8,
-            current_step_label: 'Camadas 8–9: Auditoria anti-lixo, proteção de cardápio ERP e desduplicação semântica...'
+            current_step_label: 'Camada 8: Carregando índice de documentos ativos da base RAG para proteção anti-duplicidade...',
+            stats
         });
 
         const existingTenantChunks = await fetchAllTenantChunks(supabase, tenantId, false, commitInstanceId);
+
+        // Estágio 9: Auditoria anti-conflito & anti-lixo pós-LLM
+        await updateRunRecord(supabase, runId, {
+            progress_pct: 87,
+            current_stage: 9,
+            current_step_label: 'Camada 9: Auditando Markdown sintetizado contra conflitos de cardápio ERP e ruído residual...',
+            stats
+        });
+
         const audited = auditAndCleanSynthesizedMarkdown({
             markdown: synthesized.markdown,
             companySettings,
@@ -1244,8 +1254,8 @@ export async function runInboxDeepAnalysisJob({
             progress_pct: 90,
             current_stage: 10,
             current_step_label: targetScope === 'global'
-                ? 'Camada 10: Gerando vetores semânticos (384-d) e implantando no RAG Global da Empresa...'
-                : 'Camada 10: Gerando vetores semânticos (384-d) e implantando na Base da Caixa...',
+                ? 'Camada 10: Inicializando motor vetorial (384-d) para implantação no RAG Global da Empresa...'
+                : 'Camada 10: Inicializando motor vetorial (384-d) para implantação na Base da Caixa...',
             stats
         });
 
@@ -1258,6 +1268,7 @@ export async function runInboxDeepAnalysisJob({
             ? `Global (${companyName})`
             : `Caixa: ${inboxName}`;
 
+        let lastProgressReportPct = 90;
         const commitRes = await commitCuratedDocument({
             supabase,
             transformer,
@@ -1281,7 +1292,24 @@ export async function runInboxDeepAnalysisJob({
                 last_window_end: windowEnd,
                 behavior_profile: behaviorProfile
             },
-            yieldMs: 0
+            yieldMs: 0,
+            existingChunks: existingTenantChunks,
+            onProgress: async ({ processed, total, insertedSoFar, skippedDuplicates }) => {
+                stats.finalChunksCount = insertedSoFar;
+                stats.skippedDuplicateChunks = skippedDuplicates;
+                const nextPct = Math.min(99, 90 + Math.max(1, Math.round((processed / Math.max(total, 1)) * 9)));
+                const shouldEmit = processed === total || processed === 1 || processed % 4 === 0 || nextPct > lastProgressReportPct;
+                if (shouldEmit) {
+                    lastProgressReportPct = nextPct;
+                    await updateRunRecord(supabase, runId, {
+                        status: 'vectorizing',
+                        progress_pct: nextPct,
+                        current_stage: 10,
+                        current_step_label: `Camada 10: Vetorizando fragmento ${processed} de ${total} (384-d) • ${insertedSoFar} vetores prontos...`,
+                        stats
+                    });
+                }
+            }
         });
 
         stats.finalChunksCount = commitRes.insertedChunks;

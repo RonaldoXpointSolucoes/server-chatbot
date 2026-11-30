@@ -7,11 +7,14 @@ import {
   Layers, FileText, Filter
 } from 'lucide-react';
 import { useChatStore } from '../../store/chatStore';
+import { supabase } from '../../services/supabase';
 import {
   INBOX_ANALYSIS_STAGES,
   formatInboxCheckpointSummary,
   normalizeRunStats,
-  isActiveRunStatus
+  isActiveRunStatus,
+  computeLiveRunTelemetry,
+  formatElapsedSeconds
 } from '../../utils/inboxKnowledgeUtils.mjs';
 
 const ENGINE_URL = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || 'http://localhost:9000';
@@ -33,6 +36,8 @@ interface InboxRunRecord {
   result_markdown?: string | null;
   document_id?: string | null;
   error_message?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 interface LinkedInboxDoc {
@@ -98,6 +103,10 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
   const [togglingScope, setTogglingScope] = useState(false);
   const [targetScope, setTargetScope] = useState<'inbox' | 'global'>('inbox');
   const [modalStep, setModalStep] = useState<'choose_scope' | 'studio'>('choose_scope');
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
+  const [stageEnteredAtMs, setStageEnteredAtMs] = useState<number>(() => Date.now());
+  const [unsticking, setUnsticking] = useState(false);
+  const lastTrackedStageKeyRef = useRef<string>('');
 
   const loadStatus = useCallback(async () => {
     if (!tenantId || !instanceId) return;
@@ -167,6 +176,25 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
   const activeRunStatus = activeRun?.status || null;
   const isPolling = isOpen && Boolean(activeRunId) && isActiveRunStatus(activeRunStatus);
 
+  // Rastreia quanto tempo o job está no mesmo estágio/percentual para interpolação visual suave
+  useEffect(() => {
+    const stageKey = `${activeRun?.id || 'none'}:${activeRun?.current_stage || 0}:${activeRun?.progress_pct || 0}`;
+    if (stageKey !== lastTrackedStageKeyRef.current) {
+      lastTrackedStageKeyRef.current = stageKey;
+      const now = Date.now();
+      setStageEnteredAtMs(now);
+      setNowTickMs(now);
+    }
+  }, [activeRun?.id, activeRun?.current_stage, activeRun?.progress_pct]);
+
+  useEffect(() => {
+    if (!isPolling) return;
+    const tick = setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 1000);
+    return () => clearInterval(tick);
+  }, [isPolling]);
+
   useEffect(() => {
     if (!isPolling || !activeRunId || !tenantId) return;
     let cancelled = false;
@@ -177,16 +205,39 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
           headers: { 'x-tenant-id': tenantId }
         });
         const json = (await res.json()) as { run?: InboxRunRecord };
-        if (cancelled || !res.ok || !json?.run) return;
-        setActiveRun(json.run);
-        if (!isActiveRunStatus(json.run.status)) {
-          loadStatus();
-          if (json.run.status === 'completed' || json.run.status === 'no_new_data') {
-            onCompletedRef.current?.(json.run.document_id || null);
+        if (cancelled) return;
+        if (res.ok && json?.run) {
+          setActiveRun(json.run);
+          if (!isActiveRunStatus(json.run.status)) {
+            loadStatus();
+            if (json.run.status === 'completed' || json.run.status === 'no_new_data') {
+              onCompletedRef.current?.(json.run.document_id || null);
+            }
+          }
+          return;
+        }
+      } catch {
+        // Fallback direto via Supabase caso o endpoint HTTP oscile
+      }
+
+      try {
+        const { data: dbRun } = await supabase
+          .from('inbox_knowledge_runs')
+          .select('*')
+          .eq('id', activeRunId)
+          .eq('tenant_id', tenantId)
+          .maybeSingle();
+        if (!cancelled && dbRun) {
+          setActiveRun(dbRun as InboxRunRecord);
+          if (!isActiveRunStatus(dbRun.status)) {
+            loadStatus();
+            if (dbRun.status === 'completed' || dbRun.status === 'no_new_data') {
+              onCompletedRef.current?.(dbRun.document_id || null);
+            }
           }
         }
       } catch {
-        // Transient polling error handled silently on next tick
+        // Silencioso no tick
       }
     }, 1500);
 
@@ -195,6 +246,50 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
       clearInterval(timer);
     };
   }, [isPolling, activeRunId, tenantId, loadStatus]);
+
+  const handleForceUnstickAndRestart = async () => {
+    if (!tenantId || !instanceId || unsticking) return;
+    setUnsticking(true);
+    setErrorMsg(null);
+    try {
+      // Primeiro verifica no banco se o job já terminou nos últimos segundos
+      if (activeRunId) {
+        const { data: latestDbRun } = await supabase
+          .from('inbox_knowledge_runs')
+          .select('*')
+          .eq('id', activeRunId)
+          .eq('tenant_id', tenantId)
+          .maybeSingle();
+
+        if (latestDbRun && !isActiveRunStatus(latestDbRun.status)) {
+          setActiveRun(latestDbRun as InboxRunRecord);
+          await loadStatus();
+          if (latestDbRun.status === 'completed' || latestDbRun.status === 'no_new_data') {
+            onCompletedRef.current?.(latestDbRun.document_id || null);
+          }
+          return;
+        }
+
+        // Marca a execução travada como cancelada/expirada no Supabase para liberar o lock
+        await supabase
+          .from('inbox_knowledge_runs')
+          .update({
+            status: 'failed',
+            error_message: 'Sincronização destravada e reiniciada manualmente pelo operador.',
+            completed_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', activeRunId)
+          .eq('tenant_id', tenantId);
+      }
+
+      await handleStartAnalysis('incremental', targetScope);
+    } catch (err: unknown) {
+      setErrorMsg(getErrMessage(err, 'Não foi possível destravar a execução.'));
+    } finally {
+      setUnsticking(false);
+    }
+  };
 
   const handleStartAnalysis = async (mode: 'incremental' | 'full', scopeOverride?: 'inbox' | 'global') => {
     if (!tenantId || !instanceId || starting) return;
@@ -267,8 +362,38 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
   }), [statusData?.instance?.last_knowledge_analyzed_at, statusData?.pendingEligibleCount]);
 
   const stats = useMemo(() => normalizeRunStats(activeRun?.stats), [activeRun?.stats]);
-  const currentStage = Number(activeRun?.current_stage || 1);
-  const progressPct = Math.min(100, Math.max(0, Number(activeRun?.progress_pct || 0)));
+  const rawCurrentStage = Number(activeRun?.current_stage || 1);
+  const rawProgressPct = Math.min(100, Math.max(0, Number(activeRun?.progress_pct || 0)));
+
+  const stageElapsedSec = Math.max(0, Math.floor((nowTickMs - stageEnteredAtMs) / 1000));
+  const totalElapsedSec = useMemo(() => {
+    const createdMs = activeRun?.created_at ? Date.parse(activeRun.created_at) : 0;
+    if (createdMs > 0 && nowTickMs >= createdMs) {
+      return Math.floor((nowTickMs - createdMs) / 1000);
+    }
+    return stageElapsedSec;
+  }, [activeRun?.created_at, nowTickMs, stageElapsedSec]);
+
+  const lastUpdatedAgoSec = useMemo(() => {
+    const updatedMs = activeRun?.updated_at ? Date.parse(activeRun.updated_at) : 0;
+    if (updatedMs > 0 && nowTickMs >= updatedMs) {
+      return Math.floor((nowTickMs - updatedMs) / 1000);
+    }
+    return stageElapsedSec;
+  }, [activeRun?.updated_at, nowTickMs, stageElapsedSec]);
+
+  const liveTelemetry = useMemo(() => computeLiveRunTelemetry({
+    rawPct: rawProgressPct,
+    currentStage: rawCurrentStage,
+    status: activeRun?.status || 'queued',
+    stepLabel: activeRun?.current_step_label || 'Pipeline de Curadoria 10 Camadas',
+    stageElapsedSec,
+    totalElapsedSec,
+    lastUpdatedAgoSec
+  }), [rawProgressPct, rawCurrentStage, activeRun?.status, activeRun?.current_step_label, stageElapsedSec, totalElapsedSec, lastUpdatedAgoSec]);
+
+  const currentStage = liveTelemetry.displayStage;
+  const progressPct = liveTelemetry.displayPct;
   const discardedSamples: Array<{ reason: string; sample: string }> = Array.isArray(activeRun?.discarded_samples)
     ? activeRun.discarded_samples
     : [];
@@ -522,26 +647,34 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
           {activeRun && (
             <div className="rounded-2xl bg-[#182229]/90 border border-white/10 p-4 sm:p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
                   {isActiveRunStatus(activeRun.status) ? (
-                    <Loader2 size={16} className="animate-spin text-indigo-400" />
+                    <Loader2 size={16} className="animate-spin text-indigo-400 shrink-0" />
                   ) : activeRun.status === 'completed' ? (
-                    <CheckCircle2 size={16} className="text-emerald-400" />
+                    <CheckCircle2 size={16} className="text-emerald-400 shrink-0" />
                   ) : activeRun.status === 'no_new_data' ? (
-                    <ShieldCheck size={16} className="text-sky-400" />
+                    <ShieldCheck size={16} className="text-sky-400 shrink-0" />
                   ) : (
-                    <AlertTriangle size={16} className="text-rose-400" />
+                    <AlertTriangle size={16} className="text-rose-400 shrink-0" />
                   )}
-                  <span className="text-xs sm:text-sm font-bold text-white">
-                    {activeRun.current_step_label || 'Pipeline de Curadoria 10 Camadas'}
+                  <span className="text-xs sm:text-sm font-bold text-white leading-snug">
+                    {liveTelemetry.displayStepLabel || activeRun.current_step_label || 'Pipeline de Curadoria 10 Camadas'}
                   </span>
                 </div>
-                <span className="text-xs font-black text-emerald-400 tabular-nums">{progressPct}%</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {isActiveRunStatus(activeRun.status) && (
+                    <span className="inline-flex items-center gap-1.5 text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                      {liveTelemetry.activityPulseText}
+                    </span>
+                  )}
+                  <span className="text-xs font-black text-emerald-400 tabular-nums">{progressPct}%</span>
+                </div>
               </div>
 
-              <div className="w-full h-2 rounded-full bg-white/5 overflow-hidden">
+              <div className="w-full h-2.5 rounded-full bg-white/5 overflow-hidden relative">
                 <div
-                  className={`h-full transition-all duration-500 rounded-full ${
+                  className={`h-full transition-all duration-700 rounded-full ${
                     activeRun.status === 'failed'
                       ? 'bg-rose-500'
                       : 'bg-gradient-to-r from-emerald-500 via-teal-400 to-indigo-500'
@@ -549,6 +682,83 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
+
+              {/* Sub-pipeline detalhado para a fase final (Camadas 8, 9 e 10 - 84% a 99%) */}
+              {isActiveRunStatus(activeRun.status) && liveTelemetry.subSteps.length > 0 && (
+                <div className="rounded-xl bg-indigo-950/35 border border-indigo-500/25 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-indigo-300 flex items-center gap-1.5">
+                      <Sparkles size={12} className="text-indigo-400 animate-pulse" />
+                      Telemetria Detalhada da Fase Final (Camadas 8–10)
+                    </span>
+                    <span className="text-[10px] text-slate-400 tabular-nums">
+                      Tempo nesta etapa: {formatElapsedSeconds(stageElapsedSec)}
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {liveTelemetry.subSteps.map((sub: { id: string; label: string; state: string }) => (
+                      <div
+                        key={sub.id}
+                        className={`flex items-center gap-2 text-[11px] px-2.5 py-1.5 rounded-lg border transition-all ${
+                          sub.state === 'done'
+                            ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                            : sub.state === 'active'
+                              ? 'bg-indigo-500/20 border-indigo-400/40 text-white font-semibold'
+                              : 'bg-white/[0.02] border-white/5 text-slate-400'
+                        }`}
+                      >
+                        {sub.state === 'done' ? (
+                          <CheckCircle2 size={13} className="text-emerald-400 shrink-0" />
+                        ) : sub.state === 'active' ? (
+                          <Loader2 size={13} className="text-indigo-300 animate-spin shrink-0" />
+                        ) : (
+                          <Clock size={13} className="text-slate-500 shrink-0" />
+                        )}
+                        <span className="leading-snug">{sub.label}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Alerta pró-ativo de operação longa / botão de destravamento seguro */}
+              {isActiveRunStatus(activeRun.status) && liveTelemetry.isStalledWarning && (
+                <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 text-xs text-amber-200">
+                    <AlertTriangle size={15} className="text-amber-400 shrink-0 mt-0.5" />
+                    <div className="leading-relaxed">
+                      <strong className="text-amber-100">
+                        {liveTelemetry.isHardStalled
+                          ? 'A sincronização está demorando além do esperado:'
+                          : 'Processamento vetorial intenso em andamento:'}
+                      </strong>{' '}
+                      {liveTelemetry.isHardStalled
+                        ? 'O servidor pode ter reiniciado durante a indexação dos vetores. Você pode consultar o banco ou destravar e reiniciar agora.'
+                        : 'O motor está comparando os novos fragmentos contra a base existente da empresa para evitar duplicidades.'}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={loadStatus}
+                      disabled={loadingStatus || unsticking}
+                      className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold text-[11px] flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <RefreshCw size={12} className={loadingStatus ? 'animate-spin' : ''} />
+                      Sincronizar Status
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleForceUnstickAndRestart}
+                      disabled={unsticking}
+                      className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      {unsticking ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />}
+                      Destravar e Reiniciar
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Telemetry Grid */}
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">

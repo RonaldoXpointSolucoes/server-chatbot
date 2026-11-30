@@ -42,6 +42,205 @@ function normalizeIso(raw, fallback = '') {
   return fallback;
 }
 
+function normalizeTitleKey(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function pickRicherAgendaRecord(a, b) {
+  const score = (x) =>
+    (x.customerOrSupplier ? 4 : 0) +
+    (x.contactPhone ? 2 : 0) +
+    (Array.isArray(x.attachments) && x.attachments.length > 0 ? 2 : 0) +
+    (x.sourceItemId ? 1 : 0);
+  const tsCmp = String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt));
+  // Prefere o mais recentemente atualizado; empate usa o mais completo
+  const primary = tsCmp > 0 ? b : tsCmp < 0 ? a : score(b) > score(a) ? b : a;
+  const secondary = primary === a ? b : a;
+  const mergedAttachments = sanitizeAttachments([
+    ...(secondary.attachments || []),
+    ...(primary.attachments || [])
+  ]);
+  const seenHist = new Set();
+  const mergedHistory = sanitizeHistory([...(secondary.history || []), ...(primary.history || [])]).filter((h) => {
+    const key = `${h.action}|${h.text}`;
+    if (seenHist.has(key)) return false;
+    seenHist.add(key);
+    return true;
+  });
+  return normalizeCashAgendaItem({
+    ...secondary,
+    ...primary,
+    customerOrSupplier: primary.customerOrSupplier || secondary.customerOrSupplier || '',
+    contactPhone: primary.contactPhone || secondary.contactPhone || '',
+    operatorName: primary.operatorName || secondary.operatorName || '',
+    sourceSessionId: primary.sourceSessionId || secondary.sourceSessionId || null,
+    sourceItemId: primary.sourceItemId || secondary.sourceItemId || null,
+    attachments: mergedAttachments,
+    history: mergedHistory
+  });
+}
+
+/**
+ * Remove duplicidades acidentais de itens em espera referentes à mesma venda (sourceItemId)
+ * ou registros idênticos sem sourceItemId distinto.
+ */
+export function deduplicateCashAgendaItems(items = []) {
+  const byId = new Map();
+  for (const raw of Array.isArray(items) ? items : []) {
+    const item = normalizeCashAgendaItem(raw);
+    if (!item) continue;
+    const prev = byId.get(item.id);
+    if (!prev || String(item.updatedAt).localeCompare(String(prev.updatedAt)) >= 0) {
+      byId.set(item.id, item);
+    }
+  }
+
+  const uniqueBySource = new Map();
+  const uniqueByFallbackSig = new Map();
+  const result = [];
+
+  // Processa do mais antigo para o mais novo ou comparando diretamente
+  for (const item of byId.values()) {
+    if (item.status !== 'waiting') {
+      result.push(item);
+      continue;
+    }
+
+    if (item.sourceItemId) {
+      const srcKey = `${item.tenantId}|${item.kind}|${item.sourceItemId}`;
+      const existingIdx = uniqueBySource.get(srcKey);
+      if (existingIdx !== undefined) {
+        result[existingIdx] = pickRicherAgendaRecord(result[existingIdx], item);
+        continue;
+      }
+      const sigKey = `${item.tenantId}|${item.kind}|${item.originDate}|${item.amountCents}|${normalizeTitleKey(item.title)}`;
+      const existingSigIdx = uniqueByFallbackSig.get(sigKey);
+      if (
+        existingSigIdx !== undefined &&
+        (!result[existingSigIdx].sourceItemId || result[existingSigIdx].sourceItemId === item.sourceItemId)
+      ) {
+        result[existingSigIdx] = pickRicherAgendaRecord(result[existingSigIdx], item);
+        uniqueBySource.set(srcKey, existingSigIdx);
+        continue;
+      }
+      const idx = result.length;
+      result.push(item);
+      uniqueBySource.set(srcKey, idx);
+      if (!uniqueByFallbackSig.has(sigKey)) uniqueByFallbackSig.set(sigKey, idx);
+      continue;
+    }
+
+    const sigKey = `${item.tenantId}|${item.kind}|${item.originDate}|${item.amountCents}|${normalizeTitleKey(item.title)}`;
+    const existingIdx = uniqueByFallbackSig.get(sigKey);
+    if (existingIdx !== undefined) {
+      result[existingIdx] = pickRicherAgendaRecord(result[existingIdx], item);
+      continue;
+    }
+    const idx = result.length;
+    result.push(item);
+    uniqueByFallbackSig.set(sigKey, idx);
+  }
+
+  return result
+    .filter(Boolean)
+    .sort((a, b) => String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt)));
+}
+
+/**
+ * Localiza se já existe uma pendência ativa ("waiting") para a mesma operação do PDV ou assinatura.
+ */
+export function findExistingWaitingAgendaItem(items = [], candidate = {}) {
+  const list = (Array.isArray(items) ? items : []).map(normalizeCashAgendaItem).filter(Boolean);
+  const cleanTenant = String(candidate.tenantId || '').trim();
+  const cleanKind = candidate.kind === 'missing_receipt' ? 'missing_receipt' : candidate.kind === 'payment_awaiting' ? 'payment_awaiting' : '';
+  const cleanSourceId = candidate.sourceItemId ? String(candidate.sourceItemId).trim() : '';
+  const cleanOrigin = normalizeIso(candidate.originDate, '');
+  const cleanAmount = Math.round(Number(candidate.amountCents || 0));
+  const cleanTitle = normalizeTitleKey(candidate.title);
+
+  if (cleanSourceId) {
+    const bySource = list.find(
+      (it) =>
+        it.status === 'waiting' &&
+        (!cleanTenant || it.tenantId === cleanTenant) &&
+        (!cleanKind || it.kind === cleanKind) &&
+        it.sourceItemId === cleanSourceId
+    );
+    if (bySource) return bySource;
+  }
+
+  if (cleanOrigin && cleanAmount > 0 && cleanTitle) {
+    return (
+      list.find(
+        (it) =>
+          it.status === 'waiting' &&
+          (!cleanTenant || it.tenantId === cleanTenant) &&
+          (!cleanKind || it.kind === cleanKind) &&
+          it.originDate === cleanOrigin &&
+          it.amountCents === cleanAmount &&
+          normalizeTitleKey(it.title) === cleanTitle &&
+          (!cleanSourceId || !it.sourceItemId || it.sourceItemId === cleanSourceId)
+      ) || null
+    );
+  }
+
+  return null;
+}
+
+/**
+ * Cria uma pendência ou atualiza a existente em caso de reenvio / duplo clique para o mesmo item.
+ */
+export function upsertWaitingCashAgendaItem(items = [], params = {}) {
+  const cleanList = deduplicateCashAgendaItems(items);
+  const existing = findExistingWaitingAgendaItem(cleanList, params);
+  const nowIso = String(params.nowIso || new Date().toISOString());
+
+  if (!existing) {
+    const created = createCashAgendaItem({ ...params, nowIso });
+    return {
+      items: deduplicateCashAgendaItems([created, ...cleanList]),
+      item: created,
+      created: true
+    };
+  }
+
+  const nextDue = normalizeIso(params.dueDate, existing.dueDate);
+  const nextCustomer = String(params.customerOrSupplier || '').trim() || existing.customerOrSupplier;
+  const nextPhone = String(params.contactPhone || '').replace(/\D+/g, '').slice(0, 15) || existing.contactPhone;
+  const nextOperator = String(params.operatorName || '').trim() || existing.operatorName;
+  const nextTitle = String(params.title || '').trim() || existing.title;
+  const nextDesc = String(params.description || '').trim() || existing.description;
+  const updated = addCashAgendaNote(
+    {
+      ...existing,
+      dueDate: nextDue,
+      title: nextTitle,
+      description: nextDesc,
+      customerOrSupplier: nextCustomer,
+      contactPhone: nextPhone,
+      operatorName: nextOperator,
+      sourceSessionId: params.sourceSessionId ?? existing.sourceSessionId ?? null,
+      sourceItemId: params.sourceItemId ?? existing.sourceItemId ?? null,
+      sourceCategory: params.sourceCategory ?? existing.sourceCategory
+    },
+    {
+      action: 'note',
+      text: `Dados/prazo atualizados (${nextDue.split('-').reverse().join('/')}${nextCustomer ? ` • ${nextCustomer}` : ''})`,
+      attachments: params.attachments || [],
+      nowIso
+    }
+  );
+
+  return {
+    items: deduplicateCashAgendaItems(cleanList.map((it) => (it.id === existing.id ? updated : it))),
+    item: updated,
+    created: false
+  };
+}
+
 function sanitizeAttachments(rawList) {
   if (!Array.isArray(rawList)) return [];
   return rawList
@@ -407,18 +606,10 @@ export function buildSettlementAdjustmentFromReceipt(agendaItem) {
 }
 
 export function mergeCashAgendaLists(localList = [], remoteList = []) {
-  const byId = new Map();
-  for (const raw of [...(Array.isArray(remoteList) ? remoteList : []), ...(Array.isArray(localList) ? localList : [])]) {
-    const item = normalizeCashAgendaItem(raw);
-    if (!item) continue;
-    const prev = byId.get(item.id);
-    if (!prev || String(item.updatedAt).localeCompare(String(prev.updatedAt)) >= 0) {
-      byId.set(item.id, item);
-    }
-  }
-  return Array.from(byId.values()).sort((a, b) =>
-    String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt))
-  );
+  return deduplicateCashAgendaItems([
+    ...(Array.isArray(remoteList) ? remoteList : []),
+    ...(Array.isArray(localList) ? localList : [])
+  ]);
 }
 
 export function parseCashAgendaFromRules(rules = [], tenantId = '') {
@@ -442,7 +633,7 @@ export function parseCashAgendaFromRules(rules = [], tenantId = '') {
   try {
     const parsed = JSON.parse(String(matching[0].target_value));
     if (!Array.isArray(parsed)) return [];
-    return parsed.map(normalizeCashAgendaItem).filter(Boolean);
+    return deduplicateCashAgendaItems(parsed);
   } catch {
     return [];
   }
@@ -455,7 +646,7 @@ export function loadCashAgendaFromStorage(storage, tenantId) {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.map(normalizeCashAgendaItem).filter(Boolean);
+    return deduplicateCashAgendaItems(parsed);
   } catch {
     return [];
   }
@@ -464,7 +655,7 @@ export function loadCashAgendaFromStorage(storage, tenantId) {
 export function saveCashAgendaToStorage(storage, tenantId, items = []) {
   if (!storage || !tenantId) return;
   try {
-    const normalized = (Array.isArray(items) ? items : []).map(normalizeCashAgendaItem).filter(Boolean);
+    const normalized = deduplicateCashAgendaItems(items);
     storage.setItem(buildCashAgendaStorageKey(tenantId), JSON.stringify(normalized));
   } catch {
     // ignora falha de cota do storage local
