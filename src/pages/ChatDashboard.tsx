@@ -9961,8 +9961,14 @@ export default function ChatDashboard() {
                 </button>
               )}
 
-              {/* Botão de Controle da I.A Compacto */}
-              {globalAiEnabled && (
+              {/* Botão de Controle da I.A Compacto (Global ou Override Individual da Caixa) */}
+              {(() => {
+                const overrides = tenantInfo?.settings?.inbox_ai_overrides;
+                const boxId = resolvedInstanceUuid || activeChat?.instance_id || null;
+                const hasOverride = boxId && overrides && typeof overrides === 'object' && typeof overrides[boxId] === 'boolean';
+                const isActiveChatAiEnabled = hasOverride ? overrides[boxId] : Boolean(globalAiEnabled);
+                if (!isActiveChatAiEnabled) return null;
+                return (
                 <div className="relative shrink-0" ref={pauseMenuRef}>
                   <button 
                     type="button"
@@ -10128,7 +10134,8 @@ export default function ChatDashboard() {
                     )}
                   </AnimatePresence>
                 </div>
-              )}
+                );
+              })()}
 
               {/* Controles Desktop: Submenu Elegante de Recursos + Resolver + Atribuir */}
               <div className="hidden lg:flex items-center gap-1.5 shrink-0">
@@ -10708,6 +10715,46 @@ export default function ChatDashboard() {
             </div>
           </div>
           )}
+
+          {/* Aviso de Modo Sandbox / IA Pausada por Caixa */}
+          {activeChat && (() => {
+            const boxId = resolvedInstanceUuid || activeChat?.instance_id || null;
+            const overrides = tenantInfo?.settings?.inbox_ai_overrides;
+            const hasOverride = boxId && overrides && typeof overrides === 'object' && typeof overrides[boxId] === 'boolean';
+            const isBoxAiEnabled = hasOverride ? overrides[boxId] : Boolean(globalAiEnabled);
+            if (!isBoxAiEnabled) return null;
+
+            const boxInst = availableInstancesList.find(i => i.id === boxId);
+            const sandboxRaw = String(boxInst?.settings?.bot_test_numbers || '').trim();
+            if (!sandboxRaw) return null;
+
+            const sandboxList = sandboxRaw.split(',').map(n => n.replace(/\D/g, '')).filter(Boolean);
+            const contactCleanPhone = String(activeChat.phone || '').replace(/\D/g, '');
+            const isContactAllowed = sandboxList.some(tn => contactCleanPhone.endsWith(tn) || tn.endsWith(contactCleanPhone));
+            if (isContactAllowed) return null;
+
+            return (
+              <div className="shrink-0 z-20 px-4 py-2 bg-amber-500/15 dark:bg-amber-950/50 border-b border-amber-500/30 flex items-center justify-between gap-3 text-xs animate-in fade-in duration-200">
+                <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200 min-w-0">
+                  <AlertTriangle size={15} className="text-amber-500 shrink-0" />
+                  <span className="truncate">
+                    <strong>Modo Sandbox ativo na caixa "{boxInst?.display_name || 'selecionada'}":</strong> a I.A. só responde para <code className="font-mono font-bold">{sandboxRaw}</code> (este cliente está silenciado).
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (boxId) {
+                      useChatStore.getState().clearInboxSandboxFilter(boxId, boxInst?.display_name);
+                    }
+                  }}
+                  className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] shrink-0 transition-colors cursor-pointer"
+                >
+                  Liberar p/ Todos
+                </button>
+              </div>
+            );
+          })()}
 
           {/* Aviso em Tempo Real de Conversas Não Lidas de Outros Contatos (Telas Menores / Mobile com Conversa Aberta) */}
           {activeChat && otherUnreadInfo.count > 0 && dismissedUnreadBannerSig !== otherUnreadInfo.signature && (

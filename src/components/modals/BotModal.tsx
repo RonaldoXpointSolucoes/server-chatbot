@@ -52,7 +52,7 @@ export function BotModal({ isOpen, onClose, onSave, botToEdit, availableBots = [
   // Automação e Canais States
   const [instances, setInstances] = useState<any[]>([]);
   const [selectedChannels, setSelectedChannels] = useState<string[]>([]);
-  const [autoReply, setAutoReply] = useState(false);
+  const [autoReply, setAutoReply] = useState(true);
   
   // Regras de Handoff (Transbordo)
   const [handoffKeyword, setHandoffKeyword] = useState('falar com humano, atendente, ajuda');

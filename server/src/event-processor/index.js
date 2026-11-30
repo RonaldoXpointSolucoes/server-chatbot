@@ -1666,6 +1666,8 @@ class EventProcessor {
                      phone: b.phone
                  }));
                  const isDbHumanGuardedItem = Boolean(b.conversationId && recentHumanGuardMap.has(b.conversationId));
+                 b.isMemHumanPaused = isMemHumanPausedItem;
+                 b.isDbHumanGuarded = isDbHumanGuardedItem;
                  b.aiPaused = isConvPaused || isContactPaused || isMemHumanPausedItem || isDbHumanGuardedItem;
                  
                  if (!b.conversationId) return; // ignora falha bruta
@@ -2193,7 +2195,9 @@ class EventProcessor {
                       }
 
                       // 0. Se a IA estiver pausada (ai_paused: true), aborta imediatamente (prioridade absoluta do atendente humano)
-                      if (b.aiPaused) {
+                      // Exceção controlada: telefone homologado no Modo Sandbox (bot_test_numbers) sem intervenção humana nos últimos 30m
+                      const isSandboxForceAllowed = hasTestNumbers && isTestAllowed && !b.isMemHumanPaused && !b.isDbHumanGuarded;
+                      if (b.aiPaused && !isSandboxForceAllowed) {
                           console.log(`[EventProcessor] IA está pausada para a conversa ${b.conversationId} (contato: ${b.phone}). Silenciando robô.`);
                           return;
                       }

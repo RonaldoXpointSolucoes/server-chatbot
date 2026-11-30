@@ -903,6 +903,7 @@ interface ChatState {
   runAiDiagnostics: (tenantId?: string) => Promise<AiDiagnosticsReport | null>;
   toggleGlobalAi: (forceState?: boolean) => Promise<void>;
   toggleInboxAi: (instanceId: string, instanceName?: string, forceState?: boolean) => Promise<void>;
+  clearInboxSandboxFilter: (instanceId: string, instanceName?: string) => Promise<boolean>;
   syncMissedMessages: () => Promise<void>;
 
   searchGlobalContacts: (term: string, scope?: SearchScopeType, options?: { companyIdsHint?: string[] }) => Promise<void>;
@@ -1743,13 +1744,99 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       const label = instanceName || 'caixa selecionada';
       if (nextValue) {
-        dispatchGlobalAiToast(
-          globalEnabled
-            ? `🤖 Robô I.A ativado na caixa "${label}"!`
-            : `🤖 Robô I.A ativado exclusivamente para a caixa "${label}" (IA Global permanece pausada nas demais)!`,
-          'success',
-          4500
-        );
+        // Auto-auditoria instantânea da caixa ao ativar IA individualmente:
+        // 1. Garante que settings.bot_active na instância não esteja desligado
+        // 2. Habilita autoReply: true nos robôs ativos vinculados a essa caixa caso estivessem com Escuta Ativa OFF
+        // 3. Detecta Filtro de Teste / Sandbox (bot_test_numbers) e oferece liberação imediata para todos os clientes
+        try {
+          const [{ data: instRow }, { data: tenantBots }] = await Promise.all([
+            supabase.from('whatsapp_instances').select('id, settings').eq('id', instanceId).maybeSingle(),
+            supabase.from('bots').select('id, name, status, autoReply, channels').eq('tenant_id', targetTenantId)
+          ]);
+
+          const instSettings = (instRow?.settings && typeof instRow.settings === 'object') ? instRow.settings : {};
+          const instPatch: Record<string, any> = { ...instSettings };
+          let instNeedsSave = false;
+
+          if (instSettings.bot_active === false) {
+            instPatch.bot_active = true;
+            instNeedsSave = true;
+          }
+
+          const sandboxNums = String(instSettings.bot_test_numbers || '').trim();
+          if (sandboxNums.length > 0 && typeof window !== 'undefined') {
+            const shouldClearSandbox = window.confirm(
+              `⚠️ Atenção: A caixa "${label}" está em Modo Teste (Sandbox) e responde APENAS ao número: ${sandboxNums}.\n\nClientes reais estão sendo silenciados enquanto este filtro existir.\n\nDeseja REMOVER o filtro de teste agora para liberar a I.A. para TODOS os clientes?`
+            );
+            if (shouldClearSandbox) {
+              instPatch.bot_test_numbers = '';
+              instNeedsSave = true;
+            }
+          }
+
+          if (instNeedsSave) {
+            await supabase
+              .from('whatsapp_instances')
+              .update({ settings: instPatch })
+              .eq('id', instanceId);
+
+            set(s => ({
+              availableInstancesList: s.availableInstancesList.map(inst =>
+                inst.id === instanceId ? { ...inst, settings: instPatch } : inst
+              )
+            }));
+          }
+
+          const allBots = Array.isArray(tenantBots) ? tenantBots : [];
+          const linkedActiveBots = allBots.filter(
+            (b: any) => b.status === 'active' && Array.isArray(b.channels) && b.channels.includes(instanceId)
+          );
+          const botsWithAutoReplyOff = linkedActiveBots.filter((b: any) => b.autoReply === false);
+
+          if (botsWithAutoReplyOff.length > 0) {
+            await supabase
+              .from('bots')
+              .update({ autoReply: true })
+              .in('id', botsWithAutoReplyOff.map((b: any) => b.id));
+          }
+
+          if (linkedActiveBots.length === 0) {
+            dispatchGlobalAiToast(
+              `⚠️ I.A. ativada na caixa "${label}", porém nenhum Robô I.A. ativo está vinculado a esta caixa em Configurações > Robôs.`,
+              'warning',
+              6000
+            );
+          } else if (sandboxNums.length > 0 && !instPatch.bot_test_numbers) {
+            dispatchGlobalAiToast(
+              `🤖 Robô I.A liberado para TODOS os clientes na caixa "${label}" (filtro de teste removido)!`,
+              'success',
+              5000
+            );
+          } else if (sandboxNums.length > 0 && instPatch.bot_test_numbers) {
+            dispatchGlobalAiToast(
+              `🤖 I.A. ativada na caixa "${label}" em Modo Sandbox (só responde p/ ${sandboxNums}).`,
+              'warning',
+              5500
+            );
+          } else {
+            dispatchGlobalAiToast(
+              globalEnabled
+                ? `🤖 Robô I.A ativado na caixa "${label}"!`
+                : `🤖 Robô I.A ativado exclusivamente para a caixa "${label}" (${linkedActiveBots.length} robô(s) ativo(s))!`,
+              'success',
+              4500
+            );
+          }
+        } catch (auditErr) {
+          console.warn('[toggleInboxAi] Aviso na auto-auditoria da caixa:', auditErr);
+          dispatchGlobalAiToast(
+            globalEnabled
+              ? `🤖 Robô I.A ativado na caixa "${label}"!`
+              : `🤖 Robô I.A ativado exclusivamente para a caixa "${label}"!`,
+            'success',
+            4500
+          );
+        }
       } else {
         dispatchGlobalAiToast(
           `⏸️ Robô I.A pausado na caixa "${label}".`,
@@ -1763,6 +1850,48 @@ export const useChatStore = create<ChatState>((set, get) => ({
         tenantInfo: s.tenantInfo ? { ...s.tenantInfo, settings: prevSettings } : s.tenantInfo
       }));
       dispatchGlobalAiToast('Não foi possível salvar o status do Robô I.A para esta caixa.', 'error', 4500);
+    }
+  },
+
+  clearInboxSandboxFilter: async (instanceId: string, instanceName?: string) => {
+    if (!instanceId) return false;
+    try {
+      const { data: instRow, error: selErr } = await supabase
+        .from('whatsapp_instances')
+        .select('id, settings')
+        .eq('id', instanceId)
+        .maybeSingle();
+      if (selErr || !instRow) throw selErr || new Error('Caixa não encontrada.');
+
+      const currentSettings = (instRow.settings && typeof instRow.settings === 'object') ? instRow.settings : {};
+      const nextSettings = {
+        ...currentSettings,
+        bot_active: true,
+        bot_test_numbers: ''
+      };
+
+      const { error: updErr } = await supabase
+        .from('whatsapp_instances')
+        .update({ settings: nextSettings })
+        .eq('id', instanceId);
+      if (updErr) throw updErr;
+
+      set(s => ({
+        availableInstancesList: s.availableInstancesList.map(inst =>
+          inst.id === instanceId ? { ...inst, settings: nextSettings } : inst
+        )
+      }));
+      window.dispatchEvent(new CustomEvent('inbox-settings-updated', { detail: { instanceId, settings: nextSettings } }));
+      dispatchGlobalAiToast(
+        `🔓 Filtro de teste removido da caixa "${instanceName || 'selecionada'}"! A I.A. agora responde a todos os clientes.`,
+        'success',
+        4500
+      );
+      return true;
+    } catch (err: any) {
+      console.error('[clearInboxSandboxFilter] Erro ao remover sandbox:', err);
+      dispatchGlobalAiToast('Não foi possível remover o filtro Sandbox desta caixa.', 'error', 4000);
+      return false;
     }
   },
 

@@ -21,7 +21,7 @@ export function createInstanceConfigLoader({
     isTransientError = isTransientSupabaseError,
     onResolvedTenantId = null,
     nowFn = () => Date.now(),
-    freshTtlMs = 60_000,
+    freshTtlMs = 15_000,
     staleTtlMs = 300_000,
     cooldownMs = 15_000,
     timeoutMs = 4500,

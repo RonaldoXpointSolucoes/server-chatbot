@@ -968,9 +968,12 @@ export default function BotsList() {
     e.stopPropagation();
     const nextStatus = bot.status === 'active' ? 'inactive' : 'active';
     try {
+      const updateFields = nextStatus === 'active'
+        ? { status: nextStatus, autoReply: true }
+        : { status: nextStatus };
       const { data, error } = await supabase
         .from('bots')
-        .update({ status: nextStatus })
+        .update(updateFields)
         .eq('id', bot.id)
         .select()
         .single();

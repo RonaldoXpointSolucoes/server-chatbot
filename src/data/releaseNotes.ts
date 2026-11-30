@@ -712,6 +712,64 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.5.4',
+    date: '2026-11-30',
+    summary: 'Controle Visível da IA por Caixa no Chat, Alerta e Liberação do Modo Sandbox em 1 Clique e Correção Automática de Auto-Resposta dos Bots',
+    notes: [
+      {
+        id: 'feat-sandbox-alert-inbox-header-ai-854',
+        category: 'features',
+        title: 'Controle de IA no Cabeçalho do Chat com I.A Individual ON e Alerta Sandbox (Só Teste)',
+        description: 'Mesmo com o Robô I.A global pausado no topo, o botão I.A / Pausada / I.A Off agora permanece visível no cabeçalho das conversas pertencentes a uma caixa com IA ON. Além disso, caixas com filtro bot_test_numbers exibem o selo 🧪 Só Teste na barra lateral e banner no topo do chat com botão de liberação imediata em 1 clique.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'chat-header',
+          moduleLabel: 'Cabeçalho da Conversa & Barra Lateral • IA por Caixa e Sandbox',
+          purpose: 'Garantir visibilidade total quando uma caixa com IA individual ativa estiver restrita a números de teste (Sandbox) ou pausada por atendimento humano, permitindo retomar a IA ou liberar para todos os clientes em 1 clique.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Lista de Caixas de Entrada: observe o selo "🤖 IA ON" e, caso exista filtro Sandbox, o selo âmbar "🧪 Só Teste"',
+            '2. Abra qualquer conversa dessa caixa no Chat ao Vivo (/chat)',
+            '3. Use o botão "I.A. Off / Pausada" no cabeçalho da conversa para retomar o atendimento automático ou clique em "Liberar p/ Todos" no alerta Sandbox'
+          ],
+          howToTest: [
+            '1. Mantenha o switch global do Robô I.A desligado e ative uma caixa individualmente no menu (⋮) da barra lateral.',
+            '2. Abra uma conversa dessa caixa em /chat e verifique que o botão de estado da I.A aparece normalmente no topo.',
+            '3. Se a caixa tiver números de teste configurados, clique no selo "🧪 Só Teste" ou no banner de alerta para confirmar a liberação para todos os contatos.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Cabeçalho Superior & Barra de Caixas',
+            contextElements: ['🤖 IA ON (na linha do telefone)', '🧪 Só Teste (se Sandbox)', 'Recursos'],
+            targetButtonLabel: '👆 Clique Aqui: I.A. Off / Liberar p/ Todos',
+            targetButtonPosition: 'Topo direito da conversa aberta (ao lado de Recursos) e abaixo do cabeçalho quando em Modo Sandbox',
+            visualPreviewVariant: 'chat-header-modify'
+          },
+          quickAction: {
+            label: 'Abrir Chat ao Vivo',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'imp-sidebar-inbox-ai-badge-layout-cache-854',
+        category: 'improvements',
+        title: 'Badge 🤖 IA ON Reposicionado na Barra Lateral e Sincronização de Config em 15s',
+        description: 'O selo 🤖 IA ON / IA OFF agora fica posicionado na linha de status/telefone da caixa de entrada evitando sobreposição com o menu (⋮) e com o contador de mensagens não lidas, além de remover a seleção automática total do telefone e reduzir o TTL de cache do motor para 15s.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'fix-auto-reply-activation-sandbox-guard-854',
+        category: 'fixes',
+        title: 'Ativação Automática de Auto-Resposta nos Bots e Proteção de Pausa Humana no Sandbox',
+        description: 'Novos bots passam a nascer com autoReply habilitado e a ativação de switches de bot ou de IA por caixa garante autoReply e bot_active ativos automaticamente. No servidor, o modo Sandbox libera testes respeitando pausas manuais ativas de atendentes.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.5.3',
     date: '2026-11-29',
     summary: 'Ativação Individual do Robô I.A por Caixa de Entrada, Menu Flutuante Anti-Corte com Fixar no Topo em Destaque e Botão Agendar ao Lado de Anotação CRM',
