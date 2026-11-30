@@ -116,26 +116,29 @@ export async function pauseAiImmediatelyForHumanOperator({
 } = {}) {
     const cleanPhone = String(phone || jid || '').split('@')[0].split(':')[0].replace(/\D/g, '') || null;
     const cancelTargets = [conversationId, contactId, jid, cleanPhone].filter(Boolean);
+    let scopedInstanceId = instanceId || null;
 
-    if (AutomationWorker) {
-        if (typeof AutomationWorker.markHumanPause === 'function') {
-            AutomationWorker.markHumanPause({
-                conversationId,
-                contactId,
-                jid,
-                phone: cleanPhone,
-                reason,
-                ttlMs: DEFAULT_HUMAN_CONVERSATION_WINDOW_MS
-            });
-        }
-        if (typeof AutomationWorker.cancelPendingMessage === 'function') {
-            for (const target of cancelTargets) {
-                AutomationWorker.cancelPendingMessage(target, reason);
+    if (!supabase) {
+        if (AutomationWorker) {
+            if (typeof AutomationWorker.markHumanPause === 'function') {
+                AutomationWorker.markHumanPause({
+                    conversationId,
+                    instanceId: scopedInstanceId,
+                    contactId,
+                    jid,
+                    phone: cleanPhone,
+                    reason,
+                    ttlMs: DEFAULT_HUMAN_CONVERSATION_WINDOW_MS
+                });
+            }
+            if (typeof AutomationWorker.cancelPendingMessage === 'function') {
+                for (const target of cancelTargets) {
+                    AutomationWorker.cancelPendingMessage(target, reason, scopedInstanceId);
+                }
             }
         }
+        return { ok: false, reason: 'missing_supabase' };
     }
-
-    if (!supabase) return { ok: false, reason: 'missing_supabase' };
 
     const nowIso = new Date().toISOString();
     const pauseUntilIso = new Date(Date.now() + DEFAULT_HUMAN_CONVERSATION_WINDOW_MS).toISOString();
@@ -143,13 +146,42 @@ export async function pauseAiImmediatelyForHumanOperator({
     let resolvedContactId = contactId || null;
 
     try {
+        if (targetConvId && !scopedInstanceId) {
+            const { data: convMeta } = await supabase
+                .from('conversations')
+                .select('instance_id, contact_id')
+                .eq('id', targetConvId)
+                .maybeSingle();
+            if (convMeta?.instance_id) scopedInstanceId = convMeta.instance_id;
+            if (!resolvedContactId && convMeta?.contact_id) resolvedContactId = convMeta.contact_id;
+        }
+
+        if (AutomationWorker) {
+            if (typeof AutomationWorker.markHumanPause === 'function') {
+                AutomationWorker.markHumanPause({
+                    conversationId: targetConvId,
+                    instanceId: scopedInstanceId,
+                    contactId: resolvedContactId,
+                    jid,
+                    phone: cleanPhone,
+                    reason,
+                    ttlMs: DEFAULT_HUMAN_CONVERSATION_WINDOW_MS
+                });
+            }
+            if (typeof AutomationWorker.cancelPendingMessage === 'function') {
+                for (const target of cancelTargets) {
+                    AutomationWorker.cancelPendingMessage(target, reason, scopedInstanceId);
+                }
+            }
+        }
+
         if (!targetConvId && tenantId && (resolvedContactId || cleanPhone || jid)) {
             let contactIds = resolvedContactId ? [resolvedContactId] : [];
             if (contactIds.length === 0 && (cleanPhone || jid)) {
                 const vars = cleanPhone ? getBrPhoneVariations(cleanPhone) : [];
                 let contactsQuery = supabase
                     .from('contacts')
-                    .select('id')
+                    .select('id, instance_id')
                     .eq('tenant_id', tenantId);
                 if (vars.length > 0) {
                     contactsQuery = contactsQuery.in('phone', vars);
@@ -157,29 +189,34 @@ export async function pauseAiImmediatelyForHumanOperator({
                     contactsQuery = contactsQuery.eq('whatsapp_jid', jid);
                 }
                 const { data: matchedContacts } = await contactsQuery.limit(5);
-                contactIds = (matchedContacts || []).map((c) => c.id).filter(Boolean);
-                if (!resolvedContactId && contactIds[0]) {
-                    resolvedContactId = contactIds[0];
+                const list = matchedContacts || [];
+                const sameInstContact = scopedInstanceId ? list.find((c) => c.instance_id === scopedInstanceId) : null;
+                contactIds = list.map((c) => c.id).filter(Boolean);
+                if (!resolvedContactId && (sameInstContact?.id || contactIds[0])) {
+                    resolvedContactId = sameInstContact?.id || contactIds[0];
                 }
             }
 
             if (contactIds.length > 0) {
                 let convQuery = supabase
                     .from('conversations')
-                    .select('id, contact_id')
+                    .select('id, contact_id, instance_id')
                     .eq('tenant_id', tenantId)
                     .in('contact_id', contactIds)
                     .order('last_message_at', { ascending: false })
                     .limit(1);
 
-                if (instanceId) {
-                    convQuery = convQuery.eq('instance_id', instanceId);
+                if (scopedInstanceId) {
+                    convQuery = convQuery.eq('instance_id', scopedInstanceId);
                 }
 
                 const { data: latestConv } = await convQuery.maybeSingle();
                 if (latestConv?.id) {
                     targetConvId = latestConv.id;
-                    if (!resolvedContactId && latestConv.contact_id) {
+                    if (!scopedInstanceId && latestConv.instance_id) {
+                        scopedInstanceId = latestConv.instance_id;
+                    }
+                    if (latestConv.contact_id) {
                         resolvedContactId = latestConv.contact_id;
                     }
                 }
@@ -187,16 +224,17 @@ export async function pauseAiImmediatelyForHumanOperator({
         }
 
         if (targetConvId) {
-            if (AutomationWorker && targetConvId !== conversationId) {
+            if (AutomationWorker && (targetConvId !== conversationId || scopedInstanceId !== instanceId)) {
                 AutomationWorker.markHumanPause?.({
                     conversationId: targetConvId,
+                    instanceId: scopedInstanceId,
                     contactId: resolvedContactId,
                     jid,
                     phone: cleanPhone,
                     reason,
                     ttlMs: DEFAULT_HUMAN_CONVERSATION_WINDOW_MS
                 });
-                AutomationWorker.cancelPendingMessage?.(targetConvId, reason);
+                AutomationWorker.cancelPendingMessage?.(targetConvId, reason, scopedInstanceId);
             }
 
             const { error: updErr } = await supabase
@@ -215,10 +253,29 @@ export async function pauseAiImmediatelyForHumanOperator({
         }
 
         if (resolvedContactId) {
-            await supabase
-                .from('contacts')
-                .update({ bot_paused_until: pauseUntilIso })
-                .eq('id', resolvedContactId);
+            // Não contaminar outras caixas da mesma empresa via coluna compartilhada contacts.bot_paused_until
+            // quando o mesmo contato possui conversas em outras instâncias WhatsApp.
+            let isSharedAcrossInstances = false;
+            if (tenantId && scopedInstanceId) {
+                try {
+                    const { data: siblingConvs } = await supabase
+                        .from('conversations')
+                        .select('id, instance_id')
+                        .eq('tenant_id', tenantId)
+                        .eq('contact_id', resolvedContactId)
+                        .limit(10);
+                    isSharedAcrossInstances = Array.isArray(siblingConvs) && siblingConvs.some(
+                        (c) => c?.instance_id && String(c.instance_id) !== String(scopedInstanceId)
+                    );
+                } catch {}
+            }
+
+            if (!isSharedAcrossInstances) {
+                await supabase
+                    .from('contacts')
+                    .update({ bot_paused_until: pauseUntilIso })
+                    .eq('id', resolvedContactId);
+            }
         }
 
         // Garante que fluxos visuais (Typebot / FlowEngine) também entreguem controle ao operador humano

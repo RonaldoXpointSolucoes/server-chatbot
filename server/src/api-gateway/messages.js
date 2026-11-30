@@ -463,12 +463,13 @@ router.post('/conversations/:conversationId/sync-history', requireTenant, async 
 
 router.post(['/cancel-ai', '/messages/cancel-ai'], requireTenant, async (req, res) => {
     try {
-        const { conversationId, remoteJid, contactId, reason } = req.body;
+        const { conversationId, instanceId, remoteJid, contactId, reason } = req.body;
 
         await pauseAiImmediatelyForHumanOperator({
             supabase,
             AutomationWorker,
             tenantId: req.tenantId,
+            instanceId: instanceId || null,
             conversationId,
             contactId,
             jid: remoteJid,
@@ -508,7 +509,7 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
         const rawTarget = conv.contacts?.whatsapp_jid || conv.contacts?.phone;
         // Sempre limpa o lock de pausa humana em memória RAM imediatamente ao retomar,
         // mesmo que a empresa opere exclusivamente com Fluxos Typebot (0 robôs de IA).
-        AutomationWorker.clearHumanPauseOverride?.(conversationId, rawTarget || null, conv.contact_id);
+        AutomationWorker.clearHumanPauseOverride?.(conversationId, rawTarget || null, conv.contact_id, conv.instance_id);
 
         if (clearOnly) {
             return res.json({ ok: true, cleared: true, triggered: false });
@@ -542,7 +543,7 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
             return res.json({ ok: true, cleared: true, triggered: false, reason: 'missing_contact_jid' });
         }
         const jid = sock ? await resolveTargetJid(sock, rawTarget, tenantId) : (String(rawTarget).includes('@') ? rawTarget : `${String(rawTarget).replace(/\D/g, '')}@s.whatsapp.net`);
-        AutomationWorker.clearHumanPauseOverride?.(conversationId, jid, conv.contact_id);
+        AutomationWorker.clearHumanPauseOverride?.(conversationId, jid, conv.contact_id, conv.instance_id);
 
         // 1. Prioridade para o FlowEngine (Fluxos Typebot ativos na empresa)
         try {

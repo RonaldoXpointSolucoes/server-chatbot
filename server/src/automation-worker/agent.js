@@ -1567,23 +1567,25 @@ class AutomationWorker {
         this.genAI = null;
         this.genAICache = new Map();
         this.recentHumanPauseMap = new Map();
+        this.pendingHandoffConvs = new Set();
     }
 
-    _buildHumanPauseKeys({ conversationId = null, contactId = null, jid = null, phone = null } = {}) {
+    _buildHumanPauseKeys({ conversationId = null, instanceId = null, contactId = null, jid = null, phone = null } = {}) {
         const keys = [];
         if (conversationId) keys.push(`conv:${String(conversationId).trim()}`);
-        if (contactId) keys.push(`contact:${String(contactId).trim()}`);
+        const instPrefix = instanceId ? `inst:${String(instanceId).trim()}:` : '';
+        if (contactId) keys.push(`${instPrefix}contact:${String(contactId).trim()}`);
         const rawDigits = String(phone || jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-        if (jid) keys.push(`jid:${String(jid).trim()}`);
+        if (jid) keys.push(`${instPrefix}jid:${String(jid).trim()}`);
         if (rawDigits) {
             for (const v of getBrPhoneVariations(rawDigits)) {
-                keys.push(`phone:${v}`);
+                keys.push(`${instPrefix}phone:${v}`);
             }
         }
         return keys;
     }
 
-    markHumanPause({ conversationId = null, contactId = null, jid = null, phone = null, reason = 'envio_operador', ttlMs = DEFAULT_HUMAN_CONVERSATION_WINDOW_MS } = {}) {
+    markHumanPause({ conversationId = null, instanceId = null, contactId = null, jid = null, phone = null, reason = 'envio_operador', ttlMs = DEFAULT_HUMAN_CONVERSATION_WINDOW_MS } = {}) {
         if (!this.recentHumanPauseMap) this.recentHumanPauseMap = new Map();
         const now = Date.now();
         if (this.recentHumanPauseMap.size > 2000) {
@@ -1594,22 +1596,29 @@ class AutomationWorker {
             }
         }
         const expiresAt = now + ttlMs;
-        for (const k of this._buildHumanPauseKeys({ conversationId, contactId, jid, phone })) {
+        for (const k of this._buildHumanPauseKeys({ conversationId, instanceId, contactId, jid, phone })) {
             this.recentHumanPauseMap.set(k, { expiresAt, reason });
         }
     }
 
-    clearHumanPauseOverride(conversationId = null, jidOrPhone = null, contactId = null) {
+    clearHumanPauseOverride(conversationId = null, jidOrPhone = null, contactId = null, instanceId = null) {
         if (!this.recentHumanPauseMap) return;
-        for (const k of this._buildHumanPauseKeys({ conversationId, contactId, jid: jidOrPhone, phone: jidOrPhone })) {
+        const keys = [
+            ...this._buildHumanPauseKeys({ conversationId, instanceId, contactId, jid: jidOrPhone, phone: jidOrPhone }),
+            ...this._buildHumanPauseKeys({ conversationId, instanceId: null, contactId, jid: jidOrPhone, phone: jidOrPhone })
+        ];
+        for (const k of keys) {
             this.recentHumanPauseMap.delete(k);
         }
     }
 
-    isRecentlyHumanPaused({ conversationId = null, contactId = null, jid = null, phone = null } = {}) {
+    isRecentlyHumanPaused({ conversationId = null, instanceId = null, contactId = null, jid = null, phone = null } = {}) {
         if (!this.recentHumanPauseMap || this.recentHumanPauseMap.size === 0) return null;
         const now = Date.now();
-        for (const k of this._buildHumanPauseKeys({ conversationId, contactId, jid, phone })) {
+        const keys = instanceId
+            ? this._buildHumanPauseKeys({ conversationId, instanceId, contactId, jid, phone })
+            : this._buildHumanPauseKeys({ conversationId, contactId, jid, phone });
+        for (const k of keys) {
             const entry = this.recentHumanPauseMap.get(k);
             if (!entry) continue;
             if (entry.expiresAt > now) {
@@ -1976,7 +1985,7 @@ class AutomationWorker {
             });
 
             // Regra de Negócio: Pausar automaticamente a IA da conversa por 1 hora (60 minutos) após transferência humana
-            if (conversationId) {
+            if (conversationId && !this.pendingHandoffConvs?.has(conversationId)) {
                 const pauseUntil = new Date(now + 60 * 60 * 1000).toISOString();
                 console.log(`[AvisoImpressao] Pausando IA automaticamente por 60 minutos para a conversa ${conversationId} (até ${pauseUntil}) pós-disparo de impressão.`);
                 supabase.from('conversations').update({
@@ -2380,7 +2389,7 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
         const { tenantId, instanceId, conversationId, contactId, jid, textMessage, botId, botSettings, sock, botDelay, botInstructions } = params;
         const key = conversationId || jid;
 
-        const recentPauseReason = this.isRecentlyHumanPaused({ conversationId, contactId, jid });
+        const recentPauseReason = this.isRecentlyHumanPaused({ conversationId, instanceId, contactId, jid });
         if (recentPauseReason) {
             console.log(`[AutomationWorker] Ignorando processMessage para ${key}: pausa humana imediata ativa (${recentPauseReason}).`);
             return;
@@ -2437,7 +2446,7 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
         }
     }
 
-    cancelPendingMessage(conversationIdOrJid, reason = 'atendente_humano') {
+    cancelPendingMessage(conversationIdOrJid, reason = 'atendente_humano', instanceId = null) {
         if (!conversationIdOrJid) return;
         const targetStr = String(conversationIdOrJid).trim();
         const targetVariations = getBrPhoneVariations(targetStr);
@@ -2447,6 +2456,9 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
         const keysToDelete = [];
 
         for (const [k, job] of this.pendingJobs.entries()) {
+            if (instanceId && job.params?.instanceId && String(job.params.instanceId) !== String(instanceId)) {
+                continue;
+            }
             const jobConvId = job.params?.conversationId ? String(job.params.conversationId).trim() : '';
             const jobJid = job.params?.jid ? String(job.params.jid).trim() : '';
             const jobContactId = job.params?.contactId ? String(job.params.contactId).trim() : '';
@@ -2461,6 +2473,9 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                 job.cancelled = true;
                 job.generating = false;
                 job.obsolete = false;
+                if (job.params?.conversationId) {
+                    this.pendingHandoffConvs?.delete(job.params.conversationId);
+                }
                 if (job.generationTimeout) clearTimeout(job.generationTimeout);
                 if (job.sendTimeout) clearTimeout(job.sendTimeout);
                 if (job.typingTimeout) clearTimeout(job.typingTimeout);
@@ -2485,7 +2500,7 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
         if (!job || job.cancelled) return;
 
         // Pre-generation check: abort immediately if a human operator replied during the debounce window
-        const preCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid);
+        const preCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid, supabase, job.params.instanceId);
         if (!preCheck.allowed) {
             console.log(`[AutomationWorker] Geração abortada antes de chamar IA para ${key}: ${preCheck.reason}`);
             job.cancelled = true;
@@ -2523,10 +2538,11 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                 return;
             }
 
-            const postGenCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid);
+            const postGenCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid, supabase, job.params.instanceId);
             if (!postGenCheck.allowed) {
                 console.log(`[AutomationWorker] Resposta descartada após geração para ${key}: ${postGenCheck.reason}`);
                 job.cancelled = true;
+                this.pendingHandoffConvs?.delete(job.params.conversationId);
                 this.pendingJobs.delete(key);
                 return;
             }
@@ -3508,7 +3524,8 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                         }
                         else if (call.name === "Escalar_humano") {
                             if (conversationId) {
-                                await supabase.from('conversations').update({ status: 'open', ai_paused: true }).eq('id', conversationId);
+                                if (!this.pendingHandoffConvs) this.pendingHandoffConvs = new Set();
+                                this.pendingHandoffConvs.add(conversationId);
                             }
                             this.triggerAvisoImpressaoSeAtivo({
                                 tenantId,
@@ -4878,19 +4895,14 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 
             // 4. Detecção e Acionamento de Aviso de Impressão quando a IA transferir/chamar humano no texto
             if (finalResponseText && typeof finalResponseText === 'string') {
-                const isHandoffResponse = /(chamar|transferir|encaminhar|passar|acionar)\s+(um|uma|o|a)?\s*(atendente|humano|pessoa|equipe|respons[áa]vel|operador)/i.test(finalResponseText) ||
-                                          /vou\s+chamar\s+(uma\s+pessoa|algu[ée]m|um\s+atendente)/i.test(finalResponseText) ||
-                                          /atendente\s+humano/i.test(finalResponseText) ||
-                                          /transferindo\s+(voc[êe]|o\s+atendimento)/i.test(finalResponseText);
+                const isHandoffResponse = /\b(?:vou|estou)\s+(?:chamar|transferir|encaminhar|passar|acionar)\b[\s\w,]*?\b(?:um|uma|o|a|para\s+(?:um|uma|o|a))?\s*(?:atendente|humano|pessoa|equipe|respons[áa]vel|operador)\b/i.test(finalResponseText) ||
+                                          /\bvou\s+chamar\s+(?:uma\s+pessoa|algu[ée]m|um\s+atendente)\b/i.test(finalResponseText) ||
+                                          /\b(?:transferindo|encaminhando)\s+(?:voc[êe]|seu\s+atendimento|o\s+atendimento)\b/i.test(finalResponseText);
 
                 if (isHandoffResponse) {
-                    console.log(`[AutomationWorker] Detecção de transferência humana no texto da resposta: "${finalResponseText.substring(0, 80)}..."`);
+                    console.log(`[AutomationWorker] Detecção de transferência humana agendada pós-envio: "${finalResponseText.substring(0, 80)}..."`);
                     if (conversationId) {
-                        supabase.from('conversations').update({ status: 'open', ai_paused: true }).eq('id', conversationId)
-                            .then(() => {})
-                            .catch((err) => {
-                                console.warn('[AutomationWorker] Falha ao pausar IA na conversa:', err?.message || err);
-                            });
+                        this.pendingHandoffConvs?.add(conversationId);
                     }
                     this.triggerAvisoImpressaoSeAtivo({
                         tenantId,
@@ -4934,9 +4946,9 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
         });
     }
 
-    async checkCanSendAiResponse(conversationId, contactId, jid = null, supabaseClient = supabase) {
+    async checkCanSendAiResponse(conversationId, contactId, jid = null, supabaseClient = supabase, instanceId = null) {
         try {
-            const recentPauseReason = this.isRecentlyHumanPaused({ conversationId, contactId, jid });
+            const recentPauseReason = this.isRecentlyHumanPaused({ conversationId, instanceId, contactId, jid });
             if (recentPauseReason) {
                 return {
                     allowed: false,
@@ -5040,9 +5052,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
         
         try {
             // DOUBLE CHECK 1: Validação no banco de dados ANTES de simular digitação
-            const check1 = await this.checkCanSendAiResponse(conversationId, contactId, jid);
+            const check1 = await this.checkCanSendAiResponse(conversationId, contactId, jid, supabase, instanceId);
             if (!check1.allowed) {
                 console.log(`[AutomationWorker] Envio de IA abortado no Double-Check 1 para conversa ${conversationId}: ${check1.reason}`);
+                this.pendingHandoffConvs?.delete(conversationId);
                 return;
             }
 
@@ -5072,9 +5085,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 }
 
                 // DOUBLE CHECK 2: Validação no banco de dados APÓS a digitação e IMEDIATAMENTE ANTES do envio
-                const check2 = await this.checkCanSendAiResponse(conversationId, contactId, jid);
+                const check2 = await this.checkCanSendAiResponse(conversationId, contactId, jid, supabase, instanceId);
                 if (!check2.allowed) {
                     console.log(`[AutomationWorker] Envio de IA abortado no Double-Check 2 (pós-digitação) para conversa ${conversationId}: ${check2.reason}`);
+                    this.pendingHandoffConvs?.delete(conversationId);
                     try {
                         await sock.sendPresenceUpdate('paused', jid);
                     } catch (e) {}
@@ -5269,6 +5283,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                                 raw_payload: botPayload
                             })
                             .eq('whatsapp_message_id', msgResult.key.id)
+                            .eq('instance_id', instanceId)
                             .select('*')
                             .maybeSingle();
                         if (updatedBotMsg) savedMsg = updatedBotMsg;
@@ -5290,6 +5305,16 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                             conversation_id: conversationId
                         });
                     }
+                }
+
+                if (conversationId && this.pendingHandoffConvs?.has(conversationId)) {
+                    this.pendingHandoffConvs.delete(conversationId);
+                    await supabase.from('conversations').update({
+                        status: 'open',
+                        ai_paused: true,
+                        ai_paused_manually: false
+                    }).eq('id', conversationId);
+                    console.log(`[AutomationWorker] Transferência humana efetivada APÓS envio da resposta na conversa ${conversationId}.`);
                 }
             }
         } catch (err) {

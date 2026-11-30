@@ -382,3 +382,224 @@ test('EventProcessor.handleMessageUpsert NUNCA pausa bot em pinInChatMessage, pr
     assert.equal(ep.messageQueue[1].senderType, 'human');
     assert.equal(ep.messageQueue[1].isLiveHumanOutbound, true);
 });
+
+test('Isolamento multi-caixa: pausa humana na FoodNext com contato compartilhado NÃO pausa Comercial X-Point', async () => {
+    const { pauseAiImmediatelyForHumanOperator } = await import('../src/automation-worker/human-pause.js');
+    const { AutomationWorker } = await import('../src/automation-worker/agent.js');
+
+    const TENANT_ID = '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21';
+    const INST_FOODNEXT = 'cc4efe36-f391-4b3d-a24c-ddcd8a293cf6';
+    const INST_COMERCIAL = 'f695a096-cb11-48aa-b603-27f0d41ae97d';
+    const CONV_FOODNEXT = '11111111-1111-4111-8111-111111111111';
+    const CONV_COMERCIAL = '53b2e284-cace-4e93-a636-8cd38617b2f9';
+    const SHARED_CONTACT = '9a003825-b2ca-4973-a52b-f55b912e9dbe';
+    const CLIENT_JID = '5511975960999@s.whatsapp.net';
+
+    const convRows = [
+        { id: CONV_FOODNEXT, tenant_id: TENANT_ID, instance_id: INST_FOODNEXT, contact_id: SHARED_CONTACT, status: 'bot', ai_paused: false, ai_paused_manually: false },
+        { id: CONV_COMERCIAL, tenant_id: TENANT_ID, instance_id: INST_COMERCIAL, contact_id: SHARED_CONTACT, status: 'bot', ai_paused: false, ai_paused_manually: false }
+    ];
+    const convUpdates = [];
+    const contactUpdates = [];
+
+    const mockSb = {
+        from(table) {
+            const filters = [];
+            const inFilters = [];
+            let pendingUpdate = null;
+            const matchRows = (rows) => rows.filter((r) => (
+                filters.every(([c, v]) => r[c] === v) &&
+                inFilters.every(([c, vals]) => Array.isArray(vals) && vals.includes(r[c]))
+            ));
+            const chain = {
+                select: () => chain,
+                update: (payload) => { pendingUpdate = payload; return chain; },
+                eq: (c, v) => { filters.push([c, v]); return chain; },
+                in: (c, vals) => { inFilters.push([c, vals]); return chain; },
+                neq: () => chain,
+                limit: () => chain,
+                maybeSingle: async () => {
+                    if (table === 'conversations') {
+                        const hit = matchRows(convRows)[0] || null;
+                        return { data: hit, error: null };
+                    }
+                    return { data: null, error: null };
+                },
+                then: (resolve) => {
+                    if (table === 'conversations' && pendingUpdate) {
+                        const hits = matchRows(convRows);
+                        for (const row of hits) {
+                            Object.assign(row, pendingUpdate);
+                            convUpdates.push({ id: row.id, ...pendingUpdate });
+                        }
+                        return resolve({ data: hits, error: null });
+                    }
+                    if (table === 'conversations') {
+                        return resolve({ data: matchRows(convRows), error: null });
+                    }
+                    if (table === 'contacts' && pendingUpdate) {
+                        contactUpdates.push({ filters: [...filters], payload: pendingUpdate });
+                        return resolve({ data: [], error: null });
+                    }
+                    return resolve({ data: [], error: null });
+                }
+            };
+            return chain;
+        }
+    };
+
+    const worker = new AutomationWorker();
+
+    try {
+        await pauseAiImmediatelyForHumanOperator({
+            supabase: mockSb,
+            AutomationWorker: worker,
+            tenantId: TENANT_ID,
+            instanceId: INST_FOODNEXT,
+            conversationId: CONV_FOODNEXT,
+            contactId: SHARED_CONTACT,
+            jid: CLIENT_JID,
+            phone: '5511975960999',
+            reason: 'envio_operador_manual'
+        });
+
+        assert.ok(convUpdates.some((u) => u.id === CONV_FOODNEXT && u.ai_paused === true), 'Conversa FoodNext deve ser pausada');
+        assert.equal(convUpdates.some((u) => u.id === CONV_COMERCIAL), false, 'Conversa Comercial X-Point NUNCA pode ser pausada');
+        assert.equal(convRows.find((c) => c.id === CONV_COMERCIAL).ai_paused, false);
+        assert.equal(contactUpdates.length, 0, 'Contato compartilhado multi-caixa NÃO pode receber bot_paused_until global');
+
+        assert.equal(
+            worker.isRecentlyHumanPaused({
+                conversationId: CONV_FOODNEXT,
+                instanceId: INST_FOODNEXT,
+                contactId: SHARED_CONTACT,
+                jid: CLIENT_JID,
+                phone: '5511975960999'
+            }),
+            'envio_operador_manual'
+        );
+        assert.equal(
+            worker.isRecentlyHumanPaused({
+                conversationId: CONV_COMERCIAL,
+                instanceId: INST_COMERCIAL,
+                contactId: SHARED_CONTACT,
+                jid: CLIENT_JID,
+                phone: '5511975960999'
+            }),
+            null,
+            'Lock de memória da FoodNext NÃO pode vazar para Comercial X-Point no mesmo contato'
+        );
+    } finally {
+        worker.clearHumanPauseOverride({
+            conversationId: CONV_FOODNEXT,
+            instanceId: INST_FOODNEXT,
+            contactId: SHARED_CONTACT,
+            jid: CLIENT_JID,
+            phone: '5511975960999'
+        });
+    }
+});
+
+test('Transferência humana agendada (pendingHandoffConvs) NÃO descarta a própria resposta no Double-Check e pausa apenas APÓS o envio', async (t) => {
+    const { AutomationWorker } = await import('../src/automation-worker/agent.js');
+    const { supabase } = await import('../src/supabase.js');
+    const { default: realtime } = await import('../src/realtime-publisher/index.js');
+
+    const TENANT_ID = '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21';
+    const INST_ID = 'f695a096-cb11-48aa-b603-27f0d41ae97d';
+    const CONV_ID = '53b2e284-cace-4e93-a636-8cd38617b2f9';
+    const CONTACT_ID = '9a003825-b2ca-4973-a52b-f55b912e9dbe';
+    const JID = '5511975960999@s.whatsapp.net';
+
+    const convState = {
+        id: CONV_ID,
+        status: 'bot',
+        ai_paused: false,
+        ai_paused_manually: false,
+        snoozed_until: null
+    };
+    const timelineEvents = [];
+    const origSetTimeout = global.setTimeout;
+
+    t.mock.method(global, 'setTimeout', (fn, ms, ...args) => {
+        if (typeof ms === 'number' && ms >= 4000) {
+            fn(...args);
+            return 0;
+        }
+        return origSetTimeout(fn, ms, ...args);
+    });
+    t.mock.method(realtime, 'publishInboxEvent', async () => ({ ok: true }));
+    t.mock.method(supabase, 'from', (table) => {
+        let updatePayload = null;
+        let insertPayload = null;
+        const chain = {
+            select: () => chain,
+            eq: () => chain,
+            neq: () => chain,
+            in: () => chain,
+            gte: () => chain,
+            order: () => chain,
+            limit: () => chain,
+            update: (payload) => { updatePayload = payload; return chain; },
+            insert: (payload) => { insertPayload = payload; return chain; },
+            maybeSingle: async () => {
+                if (table === 'conversations') return { data: { ...convState }, error: null };
+                if (table === 'contacts') return { data: { id: CONTACT_ID, bot_status: 'active', bot_paused_until: null }, error: null };
+                return { data: null, error: null };
+            },
+            single: async () => {
+                if (table === 'messages' && insertPayload) {
+                    return { data: { id: 'msg-db-1', ...insertPayload }, error: null };
+                }
+                return { data: null, error: null };
+            },
+            then: (resolve) => {
+                if (table === 'conversations' && updatePayload) {
+                    Object.assign(convState, updatePayload);
+                    if (updatePayload.ai_paused === true) {
+                        timelineEvents.push('conv_paused_after_send');
+                    }
+                    return resolve({ data: [{ ...convState }], error: null });
+                }
+                if (table === 'messages') {
+                    return resolve({ data: [], error: null });
+                }
+                return resolve({ data: [], error: null });
+            }
+        };
+        return chain;
+    });
+
+    const worker = new AutomationWorker();
+    worker.pendingHandoffConvs.add(CONV_ID);
+
+    const canSend = await worker.checkCanSendAiResponse(CONV_ID, CONTACT_ID, JID, supabase, INST_ID);
+    assert.equal(canSend.allowed, true, 'Conversa com handoff pendente ainda deve permitir o envio da despedida da IA');
+
+    const fakeSock = {
+        ws: { isOpen: true, readyState: 1 },
+        user: { id: '5511991649959:1@s.whatsapp.net' },
+        sendPresenceUpdate: async () => {},
+        sendMessage: async (_jid, content) => {
+            timelineEvents.push(`sock_sent:${content.text}`);
+            return { key: { id: 'BOT_HANDOFF_SENT_1', fromMe: true, remoteJid: JID } };
+        }
+    };
+
+    await worker.sendFinalResponse({
+        tenantId: TENANT_ID,
+        instanceId: INST_ID,
+        conversationId: CONV_ID,
+        contactId: CONTACT_ID,
+        jid: JID,
+        botSettings: { id: 'bot-xp', name: 'IA X-Point' },
+        sock: fakeSock,
+        botDelay: 0
+    }, 'Vou transferir você para um atendente humano agora!');
+
+    assert.equal(timelineEvents[0]?.startsWith('sock_sent:'), true, 'Resposta da IA deve ser enviada antes da pausa');
+    assert.equal(timelineEvents[1], 'conv_paused_after_send', 'Pausa deve ocorrer somente após o envio da resposta');
+    assert.equal(convState.ai_paused, true);
+    assert.equal(convState.status, 'open');
+    assert.equal(worker.pendingHandoffConvs.has(CONV_ID), false);
+});

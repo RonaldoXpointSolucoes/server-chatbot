@@ -712,6 +712,28 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.5.6',
+    date: '2026-11-30',
+    summary: 'Isolamento Multi-Caixa contra Falsa Pausa da IA e Fim da Interceptação Prematura entre Instâncias',
+    notes: [
+      {
+        type: 'fixes',
+        title: 'Isolamento Estrito da Pausa Humana por Caixa (Multi-Inbox)',
+        description: 'Corrigido o vazamento de pausa humana quando o mesmo cliente (contato compartilhado na empresa) interage em mais de uma caixa WhatsApp: a memória e o banco de dados não contaminam mais outras caixas da empresa com pausa temporária.'
+      },
+      {
+        type: 'fixes',
+        title: 'Fim do Bloqueio de Mensagens entre Caixas Próprias (Dual-Routing) e Deduplicação Segura',
+        description: 'O roteamento interno não injeta mais mensagens antecipadas como se fossem resposta humana na caixa vizinha antes do recebimento real pelo Baileys, e mensagens duplicadas não sobrescrevem mais o estado da conversa.'
+      },
+      {
+        type: 'improvements',
+        title: 'Transferência Humana Pós-Envio e Blindagem do Double-Check',
+        description: 'Quando a IA realiza transferência humana (Escalar_humano ou texto de encaminhamento), a conversa só é pausada após o envio confirmado da despedida, evitando o descarte da própria resposta no Double-Check.'
+      }
+    ]
+  },
+  {
     version: '8.5.5',
     date: '2026-11-30',
     summary: 'Correção Definitiva contra Pausa Automática Indevida da IA/Typebot e Isolamento Estrito de Nicho e RAG por Caixa/Empresa',

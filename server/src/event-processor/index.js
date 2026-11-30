@@ -1105,7 +1105,7 @@ class EventProcessor {
                     } else {
                         const { data: fetchedInstances } = await supabase
                             .from('whatsapp_instances')
-                            .select('id, tenant_id, phone_number, display_name')
+                            .select('id, tenant_id, phone_number, display_name, status, assigned_node_id')
                             .in('tenant_id', tenantIds);
 
                         allTenantInstances = fetchedInstances || [];
@@ -1128,7 +1128,11 @@ class EventProcessor {
                     for (const b of batch) {
                         if (b.direction === 'outbound' && b.tenantId && b.instanceId) {
                             const targetInst = instByPhone.get(`${b.tenantId}_${b.phone}`);
-                            if (targetInst && targetInst.id !== b.instanceId) {
+                            // Só espelhar manualmente se a caixa destino NÃO estiver conectada nem em outro nó;
+                            // quando conectada/ativa, o socket oficial recebe o messages.upsert real e aciona a IA normalmente.
+                            const isTargetActiveSocket = targetInst?.status === 'connected';
+                            const isTargetDifferentNode = Boolean(targetInst?.assigned_node_id && targetInst.assigned_node_id !== NODE_ID);
+                            if (targetInst && targetInst.id !== b.instanceId && !isTargetActiveSocket && !isTargetDifferentNode) {
                                 const senderInst = allTenantInstances.find(i => i.id === b.instanceId);
                                 const senderPhone = senderInst?.phone_number || 'desconhecido';
                                 
@@ -1141,7 +1145,14 @@ class EventProcessor {
                                         jid: `${senderPhone}@s.whatsapp.net`,
                                         pushName: senderInst?.display_name || senderPhone,
                                         direction: 'inbound',
-                                        senderType: 'client'
+                                        senderType: 'client',
+                                        isLiveHumanOutbound: false,
+                                        isHistory: false,
+                                        rawMsg: b.rawMsg ? {
+                                            ...b.rawMsg,
+                                            key: { ...(b.rawMsg.key || {}), fromMe: false },
+                                            mirrored_internal: true
+                                        } : b.rawMsg
                                     });
                                 }
                             }
@@ -1396,8 +1407,43 @@ class EventProcessor {
                  }
              }
              
+              // 1.5 Resolve Duplicatas de Mensagens ANTES de mutar conversas ou processar mídias
+              const allMessageIds = batch.map(b => b.rawMsg.key.id).filter(Boolean);
+              const existingIdsSet = new Set();
+              if (allMessageIds.length > 0) {
+                  for (let i = 0; i < allMessageIds.length; i += 500) {
+                      const chunk = allMessageIds.slice(i, i + 500);
+                      const uniqueTenantIds = Array.from(new Set(batch.map(b => b.tenantId).filter(Boolean)));
+                      const { data: existingMessages } = await supabase.from('messages')
+                          .select('whatsapp_message_id, instance_id')
+                          .in('tenant_id', uniqueTenantIds)
+                          .in('whatsapp_message_id', chunk);
+                      if (existingMessages) {
+                          for (const m of existingMessages) {
+                              const safeInstanceId = m.instance_id || 'null_instance';
+                              existingIdsSet.add(`${safeInstanceId}_${m.whatsapp_message_id}`);
+                          }
+                      }
+                  }
+              }
+
+              const uniqueBatchMap = new Map();
+              for (const b of batch) {
+                  const safeInstanceId = b.instanceId || 'null_instance';
+                  const dedupKey = `${safeInstanceId}_${b.rawMsg.key.id}`;
+                  if (!existingIdsSet.has(dedupKey)) {
+                      uniqueBatchMap.set(dedupKey, b);
+                  }
+              }
+              const activeBatch = Array.from(uniqueBatchMap.values());
+
+              if (activeBatch.length === 0) {
+                  console.log(`[BatchProcessor] Lote concluído sem novas requisições (todas as ${batch.length} mensagens já existiam).`);
+                  return;
+              }
+
               const convMap = new Map();
-              for(const b of batch) {
+              for(const b of activeBatch) {
                   let cid = contactIdMap.get(`${b.tenantId}_${b.phone}`) || (b.jid ? contactIdMap.get(`${b.tenantId}_${b.jid}`) : null);
                   if (!cid) {
                       const targetPhone = getCanonicalBrPhone(b.phone) || b.phone;
@@ -1446,9 +1492,9 @@ class EventProcessor {
                           } else if (b.senderType === 'human') {
                               conv.has_human_outbound = true;
                               conv.only_automation_outbound = false;
-                              AutomationWorker.markHumanPause?.({ jid: b.jid, phone: b.phone, reason: 'envio_operador_lote' });
-                              AutomationWorker.cancelPendingMessage?.(b.jid, 'envio_operador_lote');
-                              AutomationWorker.cancelPendingMessage?.(b.phone, 'envio_operador_lote');
+                              AutomationWorker.markHumanPause?.({ instanceId: b.instanceId, jid: b.jid, phone: b.phone, reason: 'envio_operador_lote' });
+                              AutomationWorker.cancelPendingMessage?.(b.jid, 'envio_operador_lote', b.instanceId);
+                              AutomationWorker.cancelPendingMessage?.(b.phone, 'envio_operador_lote', b.instanceId);
                           } else {
                               conv.only_automation_outbound = false;
                           }
@@ -1521,6 +1567,7 @@ class EventProcessor {
                  const contactBotStatus = contactBotStatusMap.get(data.contact_id) || 'active';
                  const isMemHumanPaused = Boolean(AutomationWorker.isRecentlyHumanPaused?.({
                      conversationId: exist?.id,
+                     instanceId: data.instance_id,
                      contactId: data.contact_id
                  }));
                  const isDbHumanGuarded = Boolean(exist?.id && recentHumanGuardMap.has(exist.id));
@@ -1542,7 +1589,7 @@ class EventProcessor {
                           updated_at: new Date().toISOString(),
                           status: finalStatus,
                           ai_paused: finalAiPaused,
-                          ...(transition.hasHumanOverride ? { ai_paused_manually: true } : {})
+                          ai_paused_manually: Boolean(transition.ai_paused_manually)
                       };
 
                       if (exist.status === 'snoozed' && finalStatus !== 'snoozed') {
@@ -1563,7 +1610,7 @@ class EventProcessor {
                          last_message_preview: Array.from(String(data.last_message_preview || '')).slice(0, 500).join(''),
                          last_message_at: data.last_message_at.toISOString(),
                          ai_paused: finalAiPaused,
-                         ...(transition.hasHumanOverride ? { ai_paused_manually: true } : {})
+                         ai_paused_manually: Boolean(transition.ai_paused_manually)
                      });
                  }
                  
@@ -1603,43 +1650,6 @@ class EventProcessor {
               const finalConvIdMap = new Map();
               for(const e of existingConvs) finalConvIdMap.set(`${e.tenant_id}_${e.instance_id || 'null_instance'}_${e.contact_id}`, e.id);
               for(const e of insertedConvs) finalConvIdMap.set(`${e.tenant_id}_${e.instance_id || 'null_instance'}_${e.contact_id}`, e.id);
-             
-             // 2.5 Resolve Duplicatas de Mensagens ANTES do processo pesado de mídias e inserções
-             const allMessageIds = batch.map(b => b.rawMsg.key.id).filter(Boolean);
-             const existingIdsSet = new Set();
-             if (allMessageIds.length > 0) {
-                 // Busca IDs já existentes para evitar código 23505 (Unique Violation)
-                 for(let i = 0; i < allMessageIds.length; i += 500) {
-                     const chunk = allMessageIds.slice(i, i + 500);
-                      const uniqueTenantIds = Array.from(new Set(batch.map(b => b.tenantId).filter(Boolean)));
-                      const { data: existingMessages } = await supabase.from('messages')
-                          .select('whatsapp_message_id, instance_id')
-                          .in('tenant_id', uniqueTenantIds)
-                          .in('whatsapp_message_id', chunk);
-                     if (existingMessages) {
-                         for (const m of existingMessages) {
-                             // Garantindo suporte para instance_id nulo de legado
-                             const safeInstanceId = m.instance_id || 'null_instance';
-                             existingIdsSet.add(`${safeInstanceId}_${m.whatsapp_message_id}`);
-                         }
-                     }
-                 }
-             }
-
-             const uniqueBatchMap = new Map();
-             for (const b of batch) {
-                 const safeInstanceId = b.instanceId || 'null_instance';
-                 const dedupKey = `${safeInstanceId}_${b.rawMsg.key.id}`;
-                 if (!existingIdsSet.has(dedupKey)) {
-                     uniqueBatchMap.set(dedupKey, b);
-                 }
-             }
-             const activeBatch = Array.from(uniqueBatchMap.values());
-
-             if (activeBatch.length === 0) {
-                 console.log(`[BatchProcessor] Lote concluído sem novas requisições (todas as ${batch.length} mensagens já existiam).`);
-                 return;
-             }
 
              // 3. Processa Mídias em Paralelo Segura (evitando Memory leaks)
              const humanOutboundConvIds = new Set();
@@ -1702,6 +1712,7 @@ class EventProcessor {
                  const isContactPaused = contactBotStatus === 'paused';
                  const isMemHumanPausedItem = Boolean(AutomationWorker.isRecentlyHumanPaused?.({
                      conversationId: b.conversationId,
+                     instanceId: b.instanceId,
                      contactId: cid,
                      jid: b.jid,
                      phone: b.phone
@@ -1724,7 +1735,7 @@ class EventProcessor {
                          contactId: cid,
                          jid: b.jid,
                          phone: b.phone,
-                         reason: 'envio_operador_lote'
+                         reason: b.rawMsg?.operator_source === 'whatsapp_device' ? 'envio_operador_whatsapp' : 'envio_operador_lote'
                      }).catch(() => {});
                  }
                  
@@ -2112,6 +2123,7 @@ class EventProcessor {
                              !humanOutboundConvIds.has(b.conversationId) &&
                              !AutomationWorker.isRecentlyHumanPaused?.({
                                  conversationId: b.conversationId,
+                                 instanceId: b.instanceId,
                                  contactId: cid,
                                  jid: b.jid,
                                  phone: b.phone
