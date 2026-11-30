@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { Bot, Settings, Users, Search, MoreVertical, Send, Check, CheckCheck, Smartphone, Power, Building2, Paperclip, Mic, FileText, Camera, Video, VideoOff, Image as ImageIcon, Pin, MessageSquarePlus, Star, Plus, Filter, Tag, Terminal, RefreshCw, History, BrainCircuit, ChevronDown, ChevronLeft, ChevronRight, MapPin, User, Menu, Sparkles, Wand2, HeartHandshake, ShoppingBag, LifeBuoy, X, CheckCircle2, ExternalLink, ShieldAlert, Trash2, MessageCircle, Copy, Loader2, Ban, UserCheck, MessageSquareReply, Ticket, RotateCcw, Wifi, Database, Save, ShieldCheck, Smile, Briefcase, Flag, Clock, Calendar, Mail, MailOpen, CircleDollarSign, Edit2, Undo2, AlertTriangle, AlertCircle, CheckSquare, MessageSquare, MessageSquareText, Play, Pause, StopCircle, ZoomIn, ZoomOut, CalendarClock, Lightbulb, ClipboardList, UploadCloud, FolderCheck, Globe, Lock, Zap, Folder, FolderOpen, FolderTree, CornerDownRight, BookOpen, Layers, Info, Activity, Monitor, Radio, Bell, BellRing } from 'lucide-react';
 import { getCurrentEnvironment, setEnvironment, validateServerEnvironment, ENVIRONMENTS } from '../services/environmentService';
 import { useNavigate, useOutletContext, useLocation } from 'react-router-dom';
@@ -2661,6 +2662,8 @@ export default function ChatDashboard() {
   // Estados dos novos menus fluídos
   const [activeDropdown, setActiveDropdown] = useState<string | null>(null);
   const [menuOpenUpward, setMenuOpenUpward] = useState(false);
+  const [contactMenuAnchor, setContactMenuAnchor] = useState<{ top: number; left: number; right: number; bottom: number } | null>(null);
+  const [scheduleContactOverride, setScheduleContactOverride] = useState<any | null>(null);
   const [contactToEdit, setContactToEdit] = useState<any | null>(null);
   const [contactToDelete, setContactToDelete] = useState<{id: string; name: string} | null>(null);
   const [contactToBlock, setContactToBlock] = useState<{id: string; name: string; isBlocked: boolean} | null>(null);
@@ -9010,161 +9013,279 @@ export default function ChatDashboard() {
                           {timeDisplay}
                         </span>
                         
-                        {/* Menu de Ações (Dropdown) */}
+                        {/* Menu de Ações (Dropdown Flutuante Anti-Corte com Viewport Clamping) */}
                         <div className="relative" onClick={e => e.stopPropagation()}>
                           <button 
                             onClick={(e) => {
                               e.stopPropagation();
-                              const openUp = e.clientY > window.innerHeight * 0.6;
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setContactMenuAnchor({
+                                top: rect.top,
+                                left: rect.left,
+                                right: rect.right,
+                                bottom: rect.bottom
+                              });
+                              const openUp = rect.bottom > window.innerHeight * 0.58;
                               setMenuOpenUpward(openUp);
                               setActiveDropdown(activeDropdown === contact.id ? null : contact.id);
                             }}
-                            className="p-1 text-[#54656f] hover:text-[#111b21] dark:text-[#aebac1] dark:hover:text-[#e9edef] rounded-full bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 transition-all opacity-80 hover:opacity-100"
+                            className={cn(
+                              "p-1 rounded-full transition-all",
+                              activeDropdown === contact.id
+                                ? "bg-[#00a884]/20 text-[#00a884] opacity-100 ring-1 ring-[#00a884]/40"
+                                : "text-[#54656f] hover:text-[#111b21] dark:text-[#aebac1] dark:hover:text-[#e9edef] bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 opacity-80 hover:opacity-100"
+                            )}
+                            title="Opções da conversa"
                           >
                             <MoreVertical size={16} />
                           </button>
                           
-                          {activeDropdown === contact.id && (
-                            <div className={cn(
-                              "absolute right-0 w-52 bg-white dark:bg-[#233138] border border-black/5 dark:border-white/5 rounded-xl shadow-xl py-2 z-[99] animate-in fade-in zoom-in-95 duration-100",
-                              menuOpenUpward ? "bottom-6 origin-bottom" : "top-6 origin-top"
-                            )}>
-                              <button 
-                                className="w-full text-left px-5 py-3 hover:bg-[#f5f6f6] dark:hover:bg-[#111b21] flex items-center gap-3 border-t border-gray-100 dark:border-[#304046]"
-                                onClick={(e) => { 
-                                  e.stopPropagation(); 
-                                  const instanceToPin = activeChannelFilter || contact.instance_id || connectedInstanceName;
-                                  togglePinContact(contact.id, instanceToPin); 
-                                  setActiveDropdown(null); 
-                                }}
-                              >
-                                <Pin size={14} className={isContactPinned(contact) ? "rotate-45" : ""} />
-                                {isContactPinned(contact) ? "Desafixar conversa" : "Fixar no topo"}
-                              </button>
-                              <button 
-                                onClick={(e) => { e.stopPropagation(); toggleFavorite(contact.id); setActiveDropdown(null); }}
-                                className="w-full text-left px-4 py-2 text-sm text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-[#182229] transition-colors flex items-center gap-2"
-                              >
-                                <Star size={14} className={contact.is_favorite ? "text-yellow-500 fill-yellow-500" : "text-gray-400"} />
-                                {contact.is_favorite ? "Remover dos favoritos" : "Favoritar"}
-                              </button>
-                              <button 
-                                onClick={async (e) => { 
-                                  e.stopPropagation(); 
-                                  const properTargetInstance = activeChannelFilter || contact.instance_id || connectedInstanceName;
-                                  if (properTargetInstance) {
-                                    await useChatStore.getState().loadHistoricalMessages(contact.id, properTargetInstance, true);
-                                  }
-                                  setActiveDropdown(null); 
-                                }}
-                                disabled={isSyncingHistory[contact.id]}
-                                className="w-full text-left px-4 py-2 text-sm text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-[#182229] transition-colors flex items-center gap-2"
-                              >
-                                <History size={14} className={cn(isSyncingHistory[contact.id] ? "animate-spin text-[#00a884]" : "")} />
-                                {isSyncingHistory[contact.id] ? "Buscando..." : "Buscar Histórico"}
-                              </button>
-                              
-                              {/* Novos botões inseridos */}
-                              <button 
-                                onClick={async (e) => { 
-                                  e.stopPropagation(); 
-                                  const email = sessionStorage.getItem('current_user_email') || localStorage.getItem('current_user_email');
-                                  if (email) {
-                                    const me = agents.find(a => a.email === email);
-                                    if (me) {
-                                      const assignedIds = contact.assigned_to ? contact.assigned_to.split(',') : [];
-                                      if (!assignedIds.includes(me.id)) {
-                                        const newAssigned = [...assignedIds, me.id].join(',');
-                                        await useChatStore.getState().updateConversationField(contact.id, { assigned_to: newAssigned });
-                                      }
-                                    }
-                                  }
-                                  setActiveDropdown(null); 
-                                }}
-                                className="w-full text-left px-4 py-2 text-sm text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-[#182229] transition-colors flex items-center gap-2"
-                              >
-                                <UserCheck size={14} className="text-[#00a884]" /> Atribuir a mim
-                              </button>
-                              <button 
-                                onClick={(e) => { e.stopPropagation(); toggleUnread(contact.id, contact.unread); setActiveDropdown(null); }}
-                                className="w-full text-left px-4 py-2 text-sm text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-[#182229] transition-colors flex items-center gap-2"
-                              >
-                                {Number(contact.unread || 0) > 0 ? (
-                                  <><MailOpen size={14} className="text-gray-500" /> Marcar como lida</>
-                                ) : (
-                                  <><Mail size={14} className="text-[#00a884]" /> Marcar como não lida</>
-                                )}
-                              </button>
-                              <button 
-                                onClick={(e) => { e.stopPropagation(); setShowSnoozeModal(contact.id); setActiveDropdown(null); }}
-                                className="w-full text-left px-4 py-2 text-sm text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-[#182229] transition-colors flex items-center gap-2"
-                              >
-                                <Clock size={14} className="text-amber-500" />
-                                Adiar
-                              </button>
-                              <button 
-                                onClick={(e) => { e.stopPropagation(); setContactForLabels(contact); setActiveDropdown(null); }}
-                                className="w-full text-left px-4 py-2 text-sm text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-[#182229] transition-colors flex items-center gap-2"
-                              >
-                                <Tag size={14} className="text-blue-500" />
-                                Atribuir etiqueta
-                              </button>
-                              {contact.conv_status === 'resolved' ? (
-                                <button 
-                                  onClick={(e) => { e.stopPropagation(); reopenConversation(contact.id); setActiveDropdown(null); }}
-                                  className="w-full text-left px-4 py-2 text-sm text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-[#182229] transition-colors flex items-center gap-2"
+                          {activeDropdown === contact.id && (() => {
+                            const menuWidth = 244;
+                            const estimatedMenuHeight = 445;
+                            const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+                            const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+                            const anchor = contactMenuAnchor || { top: 140, left: 260, right: 280, bottom: 164 };
+
+                            // Calcula posição vertical garantindo que o topo NUNCA seja cortado pela barra de busca ou topo da janela
+                            let computedTop = anchor.bottom + 6;
+                            if (anchor.bottom + estimatedMenuHeight > vh - 12) {
+                              const upwardTop = anchor.top - estimatedMenuHeight - 6;
+                              computedTop = Math.max(12, Math.min(upwardTop, vh - estimatedMenuHeight - 12));
+                            } else {
+                              computedTop = Math.max(12, computedTop);
+                            }
+
+                            const computedLeft = Math.max(12, Math.min(anchor.right - menuWidth, vw - menuWidth - 12));
+                            const pinned = isContactPinned(contact);
+
+                            return createPortal(
+                              <>
+                                <div
+                                  className="fixed inset-0 z-[9998] bg-transparent"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setActiveDropdown(null);
+                                  }}
+                                />
+                                <div
+                                  style={{
+                                    position: 'fixed',
+                                    top: `${computedTop}px`,
+                                    left: `${computedLeft}px`,
+                                    width: `${menuWidth}px`,
+                                    maxHeight: 'calc(100vh - 24px)'
+                                  }}
+                                  className="bg-white/98 dark:bg-[#1f2c34]/98 backdrop-blur-xl border border-slate-200/80 dark:border-white/10 rounded-2xl shadow-[0_18px_50px_rgba(0,0,0,0.45)] py-1.5 z-[9999] overflow-y-auto custom-scrollbar animate-in fade-in zoom-in-95 duration-150"
+                                  onClick={(e) => e.stopPropagation()}
                                 >
-                                  <RotateCcw size={14} className="text-blue-500" />
-                                  Reabrir Conversa
-                                </button>
-                              ) : (
-                                <button 
-                                  onClick={(e) => { e.stopPropagation(); handleResolveConversation(contact.id); setActiveDropdown(null); }}
-                                  className="w-full text-left px-4 py-2 text-sm text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-[#182229] transition-colors flex items-center gap-2"
-                                >
-                                  <CheckCircle2 size={14} className="text-emerald-500" />
-                                  Resolver Conversa
-                                </button>
-                              )}
-                              
-                              <button 
-                                onClick={(e) => { e.stopPropagation(); setContactToEdit(contact); setActiveDropdown(null); }}
-                                className="w-full text-left px-4 py-2 text-sm text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-[#182229] transition-colors flex items-center gap-2"
-                              >
-                                <Edit2 size={14} className="text-[#00a884]" />
-                                Editar contato
-                              </button>
-                              
-                              <button 
-                                onClick={(e) => { 
-                                  e.stopPropagation(); 
-                                  setContactToBlock({ id: contact.id, name: contact.name, isBlocked: contact.is_blocked || false }); 
-                                  setActiveDropdown(null); 
-                                }}
-                                className="w-full text-left px-4 py-2 text-sm text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/20 transition-colors flex items-center gap-2 border-t border-gray-100 dark:border-[#304046]"
-                              >
-                                {contact.is_blocked ? (
-                                  <>
-                                    <ShieldCheck size={14} className="text-emerald-500" />
-                                    Desbloquear Contato
-                                  </>
-                                ) : (
-                                  <>
-                                    <Ban size={14} className="text-red-500" />
-                                    Bloquear Contato
-                                  </>
-                                )}
-                              </button>
-                              
-                              <button 
-                                onClick={(e) => { e.stopPropagation(); setContactToDelete({id: contact.id, name: contact.name}); setActiveDropdown(null); }}
-                                className="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-50 dark:hover:bg-red-950/20 transition-colors flex items-center gap-2 border-t border-gray-100 dark:border-[#304046]"
-                              >
-                                <Trash2 size={14} />
-                                Excluir Contato
-                              </button>
-                            </div>
-                          )}
+                                  {/* Cabeçalho Compacto do Contato */}
+                                  <div className="px-3.5 py-2 border-b border-slate-100 dark:border-white/5 flex items-center justify-between gap-2">
+                                    <span className="text-[11px] font-extrabold text-slate-700 dark:text-slate-200 truncate">
+                                      {contact.name || contact.phone || 'Conversa'}
+                                    </span>
+                                    {pinned && (
+                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#00a884]/15 text-[#00a884] text-[9px] font-black uppercase shrink-0">
+                                        <Pin size={9} className="rotate-45 fill-current" />
+                                        Fixado
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {/* Ação Principal em Destaque: Fixar no Topo */}
+                                  <div className="p-1.5 border-b border-slate-100 dark:border-white/5 space-y-1">
+                                    <button 
+                                      type="button"
+                                      className={cn(
+                                        "w-full text-left px-3 py-2 rounded-xl text-xs font-extrabold flex items-center justify-between gap-2 transition-all cursor-pointer",
+                                        pinned
+                                          ? "bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-500/30"
+                                          : "bg-[#00a884]/12 hover:bg-[#00a884]/22 text-[#00a884] dark:text-emerald-300 border border-[#00a884]/25"
+                                      )}
+                                      onClick={(e) => { 
+                                        e.stopPropagation(); 
+                                        const instanceToPin = activeChannelFilter || contact.instance_id || connectedInstanceName;
+                                        togglePinContact(contact.id, instanceToPin); 
+                                        setActiveDropdown(null); 
+                                      }}
+                                    >
+                                      <span className="flex items-center gap-2">
+                                        <Pin size={14} className={cn("shrink-0", pinned ? "rotate-45 fill-current" : "")} />
+                                        <span>{pinned ? "Desafixar do topo" : "Fixar no topo"}</span>
+                                      </span>
+                                      <span className="text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-black/10 dark:bg-white/10">
+                                        {pinned ? "Ativo" : "Topo"}
+                                      </span>
+                                    </button>
+
+                                    <div className="grid grid-cols-2 gap-1">
+                                      <button 
+                                        type="button"
+                                        onClick={(e) => { e.stopPropagation(); toggleFavorite(contact.id); setActiveDropdown(null); }}
+                                        className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/5 transition-colors flex items-center gap-1.5 cursor-pointer"
+                                      >
+                                        <Star size={13} className={contact.is_favorite ? "text-yellow-500 fill-yellow-500 shrink-0" : "text-slate-400 shrink-0"} />
+                                        <span className="truncate">{contact.is_favorite ? "Desfavoritar" : "Favoritar"}</span>
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setScheduleContactOverride(contact);
+                                          setEditingScheduledMessage(null);
+                                          setIsScheduleMessageModalOpen(true);
+                                          setActiveDropdown(null);
+                                        }}
+                                        className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-[#00a884] dark:text-emerald-300 hover:bg-emerald-500/10 transition-colors flex items-center gap-1.5 cursor-pointer"
+                                        title="Agendar envio de mensagem para este contato"
+                                      >
+                                        <CalendarClock size={13} className="shrink-0" />
+                                        <span className="truncate">Agendar</span>
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  {/* Seção 2: Atendimento & Histórico */}
+                                  <div className="py-1 space-y-0.5">
+                                    <button 
+                                      type="button"
+                                      onClick={async (e) => { 
+                                        e.stopPropagation(); 
+                                        const properTargetInstance = activeChannelFilter || contact.instance_id || connectedInstanceName;
+                                        if (properTargetInstance) {
+                                          await useChatStore.getState().loadHistoricalMessages(contact.id, properTargetInstance, true);
+                                        }
+                                        setActiveDropdown(null); 
+                                      }}
+                                      disabled={isSyncingHistory[contact.id]}
+                                      className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                    >
+                                      <History size={14} className={cn("text-sky-500 shrink-0", isSyncingHistory[contact.id] ? "animate-spin text-[#00a884]" : "")} />
+                                      <span>{isSyncingHistory[contact.id] ? "Buscando..." : "Buscar Histórico"}</span>
+                                    </button>
+                                    
+                                    <button 
+                                      type="button"
+                                      onClick={async (e) => { 
+                                        e.stopPropagation(); 
+                                        const email = sessionStorage.getItem('current_user_email') || localStorage.getItem('current_user_email');
+                                        if (email) {
+                                          const me = agents.find(a => a.email === email);
+                                          if (me) {
+                                            const assignedIds = contact.assigned_to ? contact.assigned_to.split(',') : [];
+                                            if (!assignedIds.includes(me.id)) {
+                                              const newAssigned = [...assignedIds, me.id].join(',');
+                                              await useChatStore.getState().updateConversationField(contact.id, { assigned_to: newAssigned });
+                                            }
+                                          }
+                                        }
+                                        setActiveDropdown(null); 
+                                      }}
+                                      className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                    >
+                                      <UserCheck size={14} className="text-[#00a884] shrink-0" />
+                                      <span>Atribuir a mim</span>
+                                    </button>
+
+                                    <button 
+                                      type="button"
+                                      onClick={(e) => { e.stopPropagation(); toggleUnread(contact.id, contact.unread); setActiveDropdown(null); }}
+                                      className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                    >
+                                      {Number(contact.unread || 0) > 0 ? (
+                                        <><MailOpen size={14} className="text-gray-400 shrink-0" /> <span>Marcar como lida</span></>
+                                      ) : (
+                                        <><Mail size={14} className="text-[#00a884] shrink-0" /> <span>Marcar como não lida</span></>
+                                      )}
+                                    </button>
+
+                                    <button 
+                                      type="button"
+                                      onClick={(e) => { e.stopPropagation(); setShowSnoozeModal(contact.id); setActiveDropdown(null); }}
+                                      className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                    >
+                                      <Clock size={14} className="text-amber-500 shrink-0" />
+                                      <span>Adiar conversa</span>
+                                    </button>
+
+                                    <button 
+                                      type="button"
+                                      onClick={(e) => { e.stopPropagation(); setContactForLabels(contact); setActiveDropdown(null); }}
+                                      className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                    >
+                                      <Tag size={14} className="text-blue-500 shrink-0" />
+                                      <span>Atribuir etiqueta</span>
+                                    </button>
+
+                                    {contact.conv_status === 'resolved' ? (
+                                      <button 
+                                        type="button"
+                                        onClick={(e) => { e.stopPropagation(); reopenConversation(contact.id); setActiveDropdown(null); }}
+                                        className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                      >
+                                        <RotateCcw size={14} className="text-blue-500 shrink-0" />
+                                        <span>Reabrir Conversa</span>
+                                      </button>
+                                    ) : (
+                                      <button 
+                                        type="button"
+                                        onClick={(e) => { e.stopPropagation(); handleResolveConversation(contact.id); setActiveDropdown(null); }}
+                                        className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                      >
+                                        <CheckCircle2 size={14} className="text-emerald-500 shrink-0" />
+                                        <span>Resolver Conversa</span>
+                                      </button>
+                                    )}
+                                    
+                                    <button 
+                                      type="button"
+                                      onClick={(e) => { e.stopPropagation(); setContactToEdit(contact); setActiveDropdown(null); }}
+                                      className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                    >
+                                      <Edit2 size={14} className="text-[#00a884] shrink-0" />
+                                      <span>Editar contato</span>
+                                    </button>
+                                  </div>
+                                  
+                                  {/* Seção 3: Bloqueio & Exclusão */}
+                                  <div className="pt-1 border-t border-slate-100 dark:border-white/5 space-y-0.5">
+                                    <button 
+                                      type="button"
+                                      onClick={(e) => { 
+                                        e.stopPropagation(); 
+                                        setContactToBlock({ id: contact.id, name: contact.name, isBlocked: contact.is_blocked || false }); 
+                                        setActiveDropdown(null); 
+                                      }}
+                                      className="w-full text-left px-3.5 py-2 text-xs font-semibold text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/25 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                    >
+                                      {contact.is_blocked ? (
+                                        <>
+                                          <ShieldCheck size={14} className="text-emerald-500 shrink-0" />
+                                          <span>Desbloquear Contato</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Ban size={14} className="text-amber-500 shrink-0" />
+                                          <span>Bloquear Contato</span>
+                                        </>
+                                      )}
+                                    </button>
+                                    
+                                    <button 
+                                      type="button"
+                                      onClick={(e) => { e.stopPropagation(); setContactToDelete({id: contact.id, name: contact.name}); setActiveDropdown(null); }}
+                                      className="w-full text-left px-3.5 py-2 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/25 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                    >
+                                      <Trash2 size={14} className="shrink-0" />
+                                      <span>Excluir Contato</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              </>,
+                              document.body
+                            );
+                          })()}
                         </div>
                       </div>
                     </div>
@@ -11504,6 +11625,23 @@ export default function ChatDashboard() {
                         </svg>
                         <span>Anotação CRM</span>
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingScheduledMessage(null);
+                          setIsScheduleMessageModalOpen(true);
+                        }}
+                        title="Agendar envio de mensagem (escolher dia, hora ou Horário Comercial)"
+                        className={cn(
+                          "flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm cursor-pointer",
+                          isScheduleMessageModalOpen
+                            ? "bg-emerald-500/20 text-[#00a884] dark:text-emerald-300 border border-[#00a884]/35 shadow-[0_4px_12px_rgba(0,168,132,0.15)] scale-[1.02]"
+                            : "bg-transparent border-transparent text-gray-500 dark:text-gray-400 hover:text-[#00a884] dark:hover:text-emerald-300 hover:bg-black/5 dark:hover:bg-white/5"
+                        )}
+                      >
+                        <CalendarClock size={14} className="shrink-0 text-[#00a884] dark:text-emerald-400" />
+                        <span>Agendar</span>
+                      </button>
                     </div>
 
                     {activeChat && isCurrentBoxVoipReady && (
@@ -12910,108 +13048,6 @@ export default function ChatDashboard() {
                             </div>
                           )}
 
-                          {(hasWhatsAppRichFormatting(inputText) || inputText.includes('\n')) && inputText.trim().length > 0 && (
-                            <div className="flex items-center justify-between gap-2 pb-1.5 mb-1 border-b border-black/5 dark:border-white/10 select-none animate-in fade-in duration-150">
-                              <div className="flex items-center gap-1 flex-wrap">
-                                {!whatsappPreviewMode ? (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={() => insertWhatsAppFormatTag('heading')}
-                                      className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 transition-all"
-                                      title="Inserir Título Grande (*Título*)"
-                                    >
-                                      Título
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => insertWhatsAppFormatTag('bold')}
-                                      className="px-2 py-0.5 rounded-md text-[10px] font-black bg-black/5 dark:bg-white/5 hover:bg-emerald-500/15 text-gray-700 dark:text-gray-200 transition-all"
-                                      title="Negrito (*texto*)"
-                                    >
-                                      B
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => insertWhatsAppFormatTag('italic')}
-                                      className="px-2 py-0.5 rounded-md text-[10px] italic font-serif font-bold bg-black/5 dark:bg-white/5 hover:bg-emerald-500/15 text-gray-700 dark:text-gray-200 transition-all"
-                                      title="Itálico (_texto_)"
-                                    >
-                                      I
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => insertWhatsAppFormatTag('strikethrough')}
-                                      className="px-2 py-0.5 rounded-md text-[10px] line-through font-bold bg-black/5 dark:bg-white/5 hover:bg-emerald-500/15 text-gray-700 dark:text-gray-200 transition-all"
-                                      title="Tachado (~texto~)"
-                                    >
-                                      S
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => insertWhatsAppFormatTag('bullet')}
-                                      className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-black/5 dark:bg-white/5 hover:bg-emerald-500/15 text-gray-700 dark:text-gray-200 transition-all"
-                                      title="Lista com marcador (• item)"
-                                    >
-                                      • Lista
-                                    </button>
-                                  </>
-                                ) : (
-                                  <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                                    <Sparkles size={11} />
-                                    Formatação ativa para envio no WhatsApp Real (clique no texto para editar)
-                                  </span>
-                                )}
-                              </div>
-
-                              <div className="flex items-center bg-black/5 dark:bg-white/5 rounded-lg p-0.5 border border-black/5 dark:border-white/10 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setWhatsappPreviewMode(false);
-                                    setTimeout(() => textareaRef.current?.focus(), 20);
-                                  }}
-                                  className={cn(
-                                    "px-2.5 py-0.5 rounded-md text-[9.5px] font-extrabold uppercase tracking-wider transition-all",
-                                    !whatsappPreviewMode
-                                      ? "bg-[#00a884] text-white shadow-xs"
-                                      : "text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200"
-                                  )}
-                                >
-                                  Editar
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setWhatsappPreviewMode(true);
-                                    setTimeout(() => textareaRef.current?.focus(), 20);
-                                  }}
-                                  className={cn(
-                                    "px-2.5 py-0.5 rounded-md text-[9.5px] font-extrabold uppercase tracking-wider transition-all",
-                                    whatsappPreviewMode
-                                      ? "bg-[#00a884] text-white shadow-xs"
-                                      : "text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200"
-                                  )}
-                                >
-                                  Formatado
-                                </button>
-                              </div>
-                            </div>
-                          )}
-
-                          {whatsappPreviewMode && inputText.trim().length > 0 && (
-                            <div
-                              onClick={() => {
-                                setWhatsappPreviewMode(false);
-                                setTimeout(() => textareaRef.current?.focus(), 20);
-                              }}
-                              title="Clique para editar o texto"
-                              className="w-full max-h-[250px] overflow-y-auto scrollbar-thin text-[14px] leading-[1.48] text-[#111b21] dark:text-[#e9edef] py-0.5 pr-1 cursor-text select-text"
-                            >
-                              {renderMessageText(inputText)}
-                            </div>
-                          )}
-
                           <textarea 
                             ref={textareaRef}
                             value={inputText}
@@ -13028,7 +13064,6 @@ export default function ChatDashboard() {
                             onChange={e => {
                               const val = e.target.value;
                               setInputText(val);
-                              if (!val.trim()) setWhatsappPreviewMode(false);
                               if (val.startsWith('/')) {
                                 setShowQuickReplies(true);
                                 setQuickReplyFilter(val.substring(1).toLowerCase());
@@ -13071,39 +13106,10 @@ export default function ChatDashboard() {
                                   }
                                 }
                               }
-                              const html = e.clipboardData?.getData('text/html') || '';
-                              const plain = e.clipboardData?.getData('text/plain') || '';
-                              if (html || plain) {
-                                const formatted = convertClipboardToWhatsAppFormat(html, plain);
-                                const normPlain = plain.replace(/\r\n/g, '\n').trim();
-                                if (formatted && (formatted !== normPlain || hasWhatsAppRichFormatting(formatted))) {
-                                  e.preventDefault();
-                                  const el = e.currentTarget;
-                                  const start = el.selectionStart ?? inputText.length;
-                                  const end = el.selectionEnd ?? inputText.length;
-                                  const nextVal = inputText.substring(0, start) + formatted + inputText.substring(end);
-                                  setInputText(nextVal);
-                                  handleUserTyping(nextVal);
-                                  if (nextVal.includes('\n') && hasWhatsAppRichFormatting(nextVal)) {
-                                    setWhatsappPreviewMode(true);
-                                  }
-                                  setTimeout(() => {
-                                    if (textareaRef.current) {
-                                      textareaRef.current.style.height = 'auto';
-                                      textareaRef.current.style.height = `${Math.min(Math.max(textareaRef.current.scrollHeight, 20), 250)}px`;
-                                      textareaRef.current.setSelectionRange(start + formatted.length, start + formatted.length);
-                                      textareaRef.current.focus();
-                                    }
-                                  }, 20);
-                                }
-                              }
                             }}
                             rows={1}
                             placeholder="Responda como humano e a IA sera pausada automaticamente..."
-                            className={cn(
-                              "bg-transparent border-none outline-none w-full text-sm font-sans leading-relaxed resize-none p-0 pb-0.5 overflow-y-auto max-h-[250px] scrollbar-thin relative z-10 transition-colors duration-200 text-[#111b21] dark:text-[#e9edef] placeholder:text-[#54656f] dark:placeholder:text-[#aebac1]",
-                              whatsappPreviewMode && inputText.trim().length > 0 && "sr-only h-0 opacity-0 absolute pointer-events-none"
-                            )}
+                            className="bg-transparent border-none outline-none w-full text-sm font-sans leading-relaxed resize-none p-0 pb-0.5 overflow-y-auto max-h-[250px] scrollbar-thin relative z-10 transition-colors duration-200 text-[#111b21] dark:text-[#e9edef] placeholder:text-[#54656f] dark:placeholder:text-[#aebac1]"
                           />
                         </div>
 
@@ -13246,27 +13252,8 @@ export default function ChatDashboard() {
                         )}
                       </div>
 
-                      {/* Botão de Agendar + Enviar WhatsApp / Mic */}
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {activeChat && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingScheduledMessage(null);
-                              setIsScheduleMessageModalOpen(true);
-                            }}
-                            title="Agendar envio desta mensagem (escolher dia, hora ou Horário Comercial)"
-                            className={cn(
-                              "h-10 flex items-center justify-center rounded-full transition-all shrink-0 cursor-pointer",
-                              inputText.trim()
-                                ? "px-3 gap-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-[#00a884] dark:text-emerald-300 border border-[#00a884]/35 font-extrabold text-xs shadow-xs"
-                                : "w-10 text-[#54656f] dark:text-[#aebac1] hover:text-[#00a884] hover:bg-black/5 dark:hover:bg-white/5"
-                            )}
-                          >
-                            <CalendarClock size={18} />
-                            {inputText.trim() && <span className="hidden sm:inline">Agendar</span>}
-                          </button>
-                        )}
+                      {/* Botão de Enviar WhatsApp / Mic */}
+                      <div className="flex items-center shrink-0">
                         {inputText.trim() ? (
                           <button 
                             type="submit"
@@ -14936,57 +14923,68 @@ export default function ChatDashboard() {
         </div>
       )}
 
-      {tenantInfo?.id && (
-        <ScheduleMessageModal
-          isOpen={isScheduleMessageModalOpen}
-          onClose={() => {
-            setIsScheduleMessageModalOpen(false);
-            setEditingScheduledMessage(null);
-          }}
-          tenantId={tenantInfo.id}
-          initialContact={
-            activeChat
-              ? {
-                  id: activeChat.id,
-                  contactId: activeChat.contact_id || getRealContactId(activeChat.id),
-                  name: activeChat.name || activeChat.phone || 'Contato',
-                  phone: String(activeChat.phone || '').replace(/\D/g, ''),
-                  whatsappJid:
-                    activeChat.whatsapp_jid ||
-                    `${String(activeChat.phone || '').replace(/\D/g, '')}@s.whatsapp.net`,
-                  instanceId: activeChat.instance_id || null,
-                  instanceName:
-                    getStrictInstance(activeChat) || activeChannelFilter || connectedInstanceName || null
-                }
-              : null
-          }
-          initialMessageText={editingScheduledMessage ? editingScheduledMessage.message_text : inputText}
-          initialMedia={
-            pendingMediaToSend
-              ? {
-                  url: pendingMediaToSend.url,
-                  type: pendingMediaToSend.type,
-                  name: pendingMediaToSend.name
-                }
-              : null
-          }
-          editingItem={editingScheduledMessage}
-          onScheduledSuccess={() => {
-            if (!editingScheduledMessage) {
-              setInputText('');
-              setWhatsappPreviewMode(false);
-              setPendingMediaToSend(null);
-              if (textareaRef.current) {
-                textareaRef.current.value = '';
-                textareaRef.current.style.height = 'auto';
-              }
-              if (activeChatId) {
-                draftsRef.current[activeChatId] = '';
-              }
+      {tenantInfo?.id && (() => {
+        const targetContactForSchedule = scheduleContactOverride || activeChat;
+        return (
+          <ScheduleMessageModal
+            isOpen={isScheduleMessageModalOpen}
+            onClose={() => {
+              setIsScheduleMessageModalOpen(false);
+              setEditingScheduledMessage(null);
+              setScheduleContactOverride(null);
+            }}
+            tenantId={tenantInfo.id}
+            initialContact={
+              targetContactForSchedule
+                ? {
+                    id: targetContactForSchedule.id,
+                    contactId: targetContactForSchedule.contact_id || getRealContactId(targetContactForSchedule.id),
+                    name: targetContactForSchedule.name || targetContactForSchedule.phone || 'Contato',
+                    phone: String(targetContactForSchedule.phone || '').replace(/\D/g, ''),
+                    whatsappJid:
+                      targetContactForSchedule.whatsapp_jid ||
+                      `${String(targetContactForSchedule.phone || '').replace(/\D/g, '')}@s.whatsapp.net`,
+                    instanceId: targetContactForSchedule.instance_id || null,
+                    instanceName:
+                      getStrictInstance(targetContactForSchedule) || activeChannelFilter || connectedInstanceName || null
+                  }
+                : null
             }
-          }}
-        />
-      )}
+            initialMessageText={
+              editingScheduledMessage
+                ? editingScheduledMessage.message_text
+                : scheduleContactOverride && scheduleContactOverride.id !== activeChat?.id
+                  ? ''
+                  : inputText
+            }
+            initialMedia={
+              pendingMediaToSend && (!scheduleContactOverride || scheduleContactOverride.id === activeChat?.id)
+                ? {
+                    url: pendingMediaToSend.url,
+                    type: pendingMediaToSend.type,
+                    name: pendingMediaToSend.name
+                  }
+                : null
+            }
+            editingItem={editingScheduledMessage}
+            onScheduledSuccess={() => {
+              if (!editingScheduledMessage && (!scheduleContactOverride || scheduleContactOverride.id === activeChat?.id)) {
+                setInputText('');
+                setWhatsappPreviewMode(false);
+                setPendingMediaToSend(null);
+                if (textareaRef.current) {
+                  textareaRef.current.value = '';
+                  textareaRef.current.style.height = 'auto';
+                }
+                if (activeChatId) {
+                  draftsRef.current[activeChatId] = '';
+                }
+              }
+              setScheduleContactOverride(null);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

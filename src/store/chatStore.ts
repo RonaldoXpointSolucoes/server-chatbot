@@ -902,6 +902,7 @@ interface ChatState {
   setShowAiDiagnosticsModal: (show: boolean) => void;
   runAiDiagnostics: (tenantId?: string) => Promise<AiDiagnosticsReport | null>;
   toggleGlobalAi: (forceState?: boolean) => Promise<void>;
+  toggleInboxAi: (instanceId: string, instanceName?: string, forceState?: boolean) => Promise<void>;
   syncMissedMessages: () => Promise<void>;
 
   searchGlobalContacts: (term: string, scope?: SearchScopeType, options?: { companyIdsHint?: string[] }) => Promise<void>;
@@ -1563,7 +1564,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       const updatedSettings = {
         ...currentSettings,
-        global_ai_audit: auditData
+        global_ai_audit: auditData,
+        inbox_ai_overrides: {}
       };
 
       const { data: updatedRow, error: updateErr } = await supabase
@@ -1592,7 +1594,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
             : currentSettings;
         finalSettings = {
           ...baseSettings,
-          global_ai_audit: auditData
+          global_ai_audit: auditData,
+          inbox_ai_overrides: {}
         };
 
         const { data: fallbackRow, error: fallbackErr } = await masterSupabase
@@ -1646,6 +1649,120 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     } finally {
       isGlobalAiToggleInFlight = false;
+    }
+  },
+
+  toggleInboxAi: async (instanceId: string, instanceName?: string, forceState?: boolean) => {
+    if (!instanceId) return;
+    const existingTenant = get().tenantInfo;
+    const targetTenantId = existingTenant?.id || getActiveTenantIdFromStorage();
+    if (!targetTenantId) {
+      dispatchGlobalAiToast('Não foi possível identificar a empresa ativa para atualizar a IA desta caixa.', 'warning', 4000);
+      return;
+    }
+
+    const globalEnabled = get().globalAiEnabled;
+    const prevSettings = (existingTenant?.settings && typeof existingTenant.settings === 'object')
+      ? existingTenant.settings
+      : {};
+    const prevOverrides = (prevSettings.inbox_ai_overrides && typeof prevSettings.inbox_ai_overrides === 'object')
+      ? prevSettings.inbox_ai_overrides
+      : {};
+
+    const currentEffective = typeof prevOverrides[instanceId] === 'boolean'
+      ? prevOverrides[instanceId]
+      : Boolean(globalEnabled);
+    const nextValue = typeof forceState === 'boolean' ? forceState : !currentEffective;
+
+    const optimisticOverrides = {
+      ...prevOverrides,
+      [instanceId]: nextValue
+    };
+    const optimisticSettings = {
+      ...prevSettings,
+      inbox_ai_overrides: optimisticOverrides
+    };
+
+    if (existingTenant) {
+      set(s => ({
+        tenantInfo: s.tenantInfo ? { ...s.tenantInfo, settings: optimisticSettings } : s.tenantInfo
+      }));
+    }
+
+    try {
+      const { data: comp } = await supabase.from('companies').select('id, settings').eq('id', targetTenantId).maybeSingle();
+      let preVerifiedAuth: Awaited<ReturnType<typeof resolveVerifiedCompanyAuthorization>> | null = null;
+      if (!comp) {
+        preVerifiedAuth = await resolveVerifiedCompanyAuthorization(targetTenantId);
+      }
+
+      const dbBaseSettings =
+        (comp?.settings && typeof comp.settings === 'object')
+          ? comp.settings
+          : (preVerifiedAuth?.companyRow?.settings && typeof preVerifiedAuth.companyRow.settings === 'object')
+            ? preVerifiedAuth.companyRow.settings
+            : prevSettings;
+
+      const updatedSettings = {
+        ...dbBaseSettings,
+        inbox_ai_overrides: {
+          ...(dbBaseSettings?.inbox_ai_overrides && typeof dbBaseSettings.inbox_ai_overrides === 'object'
+            ? dbBaseSettings.inbox_ai_overrides
+            : {}),
+          [instanceId]: nextValue
+        }
+      };
+
+      const { data: updatedRow, error: updateErr } = await supabase
+        .from('companies')
+        .update({ settings: updatedSettings })
+        .eq('id', targetTenantId)
+        .select('id, global_ai_enabled, settings')
+        .maybeSingle();
+
+      let confirmedRow: any = updatedRow;
+      if (!isPostgrestUpdateConfirmed({ updatedRow, error: updateErr })) {
+        const { data: fallbackRow, error: fallbackErr } = await masterSupabase
+          .from('companies')
+          .update({ settings: updatedSettings })
+          .eq('id', targetTenantId)
+          .select('id, global_ai_enabled, settings')
+          .maybeSingle();
+
+        if (!isPostgrestUpdateConfirmed({ updatedRow: fallbackRow, error: fallbackErr })) {
+          throw fallbackErr || updateErr || new Error('Falha ao gravar status da IA da caixa no banco.');
+        }
+        confirmedRow = fallbackRow;
+      }
+
+      set(s => ({
+        tenantInfo: s.tenantInfo
+          ? { ...s.tenantInfo, settings: confirmedRow?.settings || updatedSettings }
+          : s.tenantInfo
+      }));
+
+      const label = instanceName || 'caixa selecionada';
+      if (nextValue) {
+        dispatchGlobalAiToast(
+          globalEnabled
+            ? `🤖 Robô I.A ativado na caixa "${label}"!`
+            : `🤖 Robô I.A ativado exclusivamente para a caixa "${label}" (IA Global permanece pausada nas demais)!`,
+          'success',
+          4500
+        );
+      } else {
+        dispatchGlobalAiToast(
+          `⏸️ Robô I.A pausado na caixa "${label}".`,
+          'info',
+          3500
+        );
+      }
+    } catch (err) {
+      console.error('[toggleInboxAi] Erro ao salvar status de IA da caixa:', err);
+      set(s => ({
+        tenantInfo: s.tenantInfo ? { ...s.tenantInfo, settings: prevSettings } : s.tenantInfo
+      }));
+      dispatchGlobalAiToast('Não foi possível salvar o status do Robô I.A para esta caixa.', 'error', 4500);
     }
   },
 

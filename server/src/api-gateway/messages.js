@@ -511,7 +511,7 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
         }
 
         const [{ data: companyData }, { data: botsData }, { data: instData }, { data: recentMsgs }] = await Promise.all([
-            supabase.from('companies').select('global_ai_enabled').eq('id', tenantId).maybeSingle(),
+            supabase.from('companies').select('global_ai_enabled, settings').eq('id', tenantId).maybeSingle(),
             supabase.from('bots').select('*').eq('tenant_id', tenantId),
             supabase.from('whatsapp_instances').select('settings').eq('id', conv.instance_id).maybeSingle(),
             supabase.from('messages')
@@ -559,7 +559,13 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
             console.warn('[Messages API] Aviso ao acionar FlowEngine no resume-ai:', flowErr?.message || flowErr);
         }
 
-        if (companyData && companyData.global_ai_enabled === false) {
+        const inboxOverrides = companyData?.settings?.inbox_ai_overrides;
+        const hasInboxOverride = conv.instance_id && inboxOverrides && typeof inboxOverrides === 'object' && typeof inboxOverrides[conv.instance_id] === 'boolean';
+        const effectiveAiEnabled = hasInboxOverride
+            ? inboxOverrides[conv.instance_id]
+            : (!companyData || companyData.global_ai_enabled !== false);
+
+        if (!effectiveAiEnabled) {
             return res.json({ ok: true, cleared: true, triggered: false, reason: 'global_ai_disabled' });
         }
 

@@ -2217,10 +2217,10 @@ class EventProcessor {
                           if (!EventProcessor.tenantAiConfigCache) EventProcessor.tenantAiConfigCache = new Map();
                           const tenantCacheKey = String(b.tenantId || 'default');
                           let cachedTenantAi = EventProcessor.tenantAiConfigCache.get(tenantCacheKey);
-                          if (!cachedTenantAi || (Date.now() - cachedTenantAi.timestamp > 30000)) {
+                          if (!cachedTenantAi || (Date.now() - cachedTenantAi.timestamp > 4000)) {
                               const [{ data: companyData }, { data: allBotsData }] = await Promise.all([
                                   b.tenantId && b.tenantId !== '00000000-0000-0000-0000-000000000000'
-                                      ? supabase.from('companies').select('global_ai_enabled').eq('id', b.tenantId).maybeSingle()
+                                      ? supabase.from('companies').select('global_ai_enabled, settings').eq('id', b.tenantId).maybeSingle()
                                       : Promise.resolve({ data: null }),
                                   supabase.from('bots').select('*').eq('tenant_id', b.tenantId)
                               ]);
@@ -2257,9 +2257,15 @@ class EventProcessor {
                               }
                           }
 
-                          // 2. Se a IA Generativa estiver desativada globalmente e NÃO for o simulador admin (teste_robo), encerra antes do AutomationWorker.
-                          if (companyData && companyData.global_ai_enabled === false && b.convStatus !== 'teste_robo') {
-                              console.log(`[BatchProcessor] IA Generativa Global está DESATIVADA para o tenant ${b.tenantId}`);
+                          // 2. Verifica ativação da IA Generativa (respeitando override individual da caixa `inbox_ai_overrides` mesmo quando a IA Global está pausada).
+                          const inboxOverrides = companyData?.settings?.inbox_ai_overrides;
+                          const hasInboxOverride = b.instanceId && inboxOverrides && typeof inboxOverrides === 'object' && typeof inboxOverrides[b.instanceId] === 'boolean';
+                          const effectiveAiEnabled = hasInboxOverride
+                              ? inboxOverrides[b.instanceId]
+                              : (!companyData || companyData.global_ai_enabled !== false);
+
+                          if (!effectiveAiEnabled && b.convStatus !== 'teste_robo') {
+                              console.log(`[BatchProcessor] IA Generativa está DESATIVADA para a caixa ${b.instanceId} (tenant ${b.tenantId})`);
                               return;
                           }
 

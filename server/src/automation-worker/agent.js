@@ -2609,9 +2609,15 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                     companyName = companyData.name || '';
                     companySettings = companyData.settings || {};
 
-                    // Se o Robô I.A estiver desativado globalmente para a empresa e NÃO for o simulador admin, aborta a geração
-                    if (companyData.global_ai_enabled === false && instanceId !== 'simulador' && !botSettings?.is_simulation) {
-                        console.log(`[AutomationWorker] Robô I.A desativado globalmente para a empresa (tenant ${tenantId}). Silenciando robô.`);
+                    // Verifica se o Robô I.A está ativo para esta caixa específica (override por caixa tem precedência sobre o switch global)
+                    const inboxOverrides = companySettings?.inbox_ai_overrides;
+                    const hasInboxOverride = instanceId && inboxOverrides && typeof inboxOverrides === 'object' && typeof inboxOverrides[instanceId] === 'boolean';
+                    const effectiveAiEnabled = hasInboxOverride
+                        ? inboxOverrides[instanceId]
+                        : (companyData.global_ai_enabled !== false);
+
+                    if (!effectiveAiEnabled && instanceId !== 'simulador' && !botSettings?.is_simulation) {
+                        console.log(`[AutomationWorker] Robô I.A desativado para a caixa ${instanceId} (tenant ${tenantId}). Silenciando robô.`);
                         return null;
                     }
                 }

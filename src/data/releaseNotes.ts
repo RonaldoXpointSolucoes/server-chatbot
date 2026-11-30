@@ -712,6 +712,62 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.5.3',
+    date: '2026-11-29',
+    summary: 'Ativação Individual do Robô I.A por Caixa de Entrada, Menu Flutuante Anti-Corte com Fixar no Topo em Destaque e Botão Agendar ao Lado de Anotação CRM',
+    notes: [
+      {
+        id: 'feat-per-inbox-ai-override-853',
+        category: 'features',
+        title: 'Ativar ou Pausar o Robô I.A Individualmente por Caixa de Entrada',
+        description: 'Agora é possível manter o Robô I.A pausado globalmente no topo e ativá-lo exclusivamente para uma caixa específica (ou pausar apenas uma caixa mantendo as demais ativas) diretamente pelo menu de 3 pontinhos (⋮) da caixa na barra lateral, com indicador "🤖 IA ON / IA OFF" ao vivo.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Barra Lateral Esquerda • Controle de IA por Caixa de Entrada',
+          purpose: 'Permitir que a empresa ative o atendimento automático por IA em apenas uma caixa específica (ex.: Comercial ou Delivery) mesmo quando o switch geral do Robô I.A no topo estiver pausado.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Todas as conversas (lista de Caixas de Entrada)',
+            '2. Passe o mouse sobre a caixa desejada (ex.: Comercial X-Point) e clique nos 3 pontinhos (⋮)',
+            '3. No topo do menu da caixa, clique em "🤖 Ativar Robô I.A nesta Caixa" (ou clique direto no badge "🤖 IA ON" na linha da caixa)'
+          ],
+          howToTest: [
+            '1. Com o switch geral "Robô I.A" pausado no topo, clique nos 3 pontinhos (⋮) de uma caixa de entrada.',
+            '2. Clique em "Ativar Robô I.A nesta Caixa" e verifique que o badge verde "🤖 IA ON" aparece ao lado do nome da caixa e o card superior indica "1 caixa(s) ON".'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Barra Lateral Esquerda ➔ Menu (⋮) da Caixa de Entrada',
+            contextElements: ['🤖 Robô I.A (Topo)', '📱 Lista de Caixas de Entrada', '🧠 Sincronizar Conversas no RAG'],
+            targetButtonLabel: '👆 Clique Aqui: 🤖 Ativar Robô I.A nesta Caixa',
+            targetButtonPosition: 'Primeiro botão no topo do menu de opções (⋮) de qualquer caixa de entrada',
+            visualPreviewVariant: 'hub-instance-profile'
+          },
+          quickAction: {
+            label: 'Ir para o Chat e Caixas',
+            route: '/chat'
+          }
+        }
+      },
+      {
+        id: 'imp-contact-menu-portal-pin-top-schedule-tab-853',
+        category: 'improvements',
+        title: 'Menu de Contato Flutuante Anti-Corte ("Fixar no Topo" em Destaque) e Botão "Agendar" ao Lado de "Anotação CRM"',
+        description: 'O menu (⋮) da lista de contatos agora abre via Portal flutuante com ajuste inteligente de tela para nunca cortar a opção "Fixar no topo" em buscas filtradas. Além disso, o botão "Agendar" foi posicionado ao lado de "Anotação CRM" na barra superior de modos do chat.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'fix-remove-inline-formatting-bar-composer-853',
+        category: 'fixes',
+        title: 'Campo de Digitação do WhatsApp Limpo (Sem Barra Automática de Formatação)',
+        description: 'Removido o cabeçalho de pré-visualização "Formatação ativa para envio no WhatsApp Real (Editar / Formatado)" ao digitar ou colar textos com múltiplas linhas, mantendo o campo de texto 100% fluido.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.5.2',
     date: '2026-11-29',
     summary: 'Agendamento de Mensagens WhatsApp (Horário Comercial), Telemetria em Tempo Real 50x mais Rápida no RAG (Camadas 8–10) e Memória Automática de Endereços de Entrega no Robô IA',

@@ -313,6 +313,18 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
   const globalAiAuditInfo = useChatStore(state => state.globalAiAuditInfo);
   const setGlobalAiAuditInfo = useChatStore(state => state.setGlobalAiAuditInfo);
   const toggleGlobalAi = useChatStore(state => state.toggleGlobalAi);
+  const toggleInboxAi = useChatStore(state => state.toggleInboxAi);
+  const inboxAiOverrides: Record<string, boolean> = useMemo(() => {
+    const raw = tenantInfo?.settings?.inbox_ai_overrides;
+    return raw && typeof raw === 'object' ? raw : {};
+  }, [tenantInfo?.settings?.inbox_ai_overrides]);
+
+  const isInboxAiActive = React.useCallback((instId: string) => {
+    if (typeof inboxAiOverrides[instId] === 'boolean') {
+      return inboxAiOverrides[instId];
+    }
+    return Boolean(globalAiEnabled);
+  }, [inboxAiOverrides, globalAiEnabled]);
   const isAiValidating = useChatStore(state => state.isAiValidating);
   const showAiDiagnosticsModal = useChatStore(state => state.showAiDiagnosticsModal);
   const setShowAiDiagnosticsModal = useChatStore(state => state.setShowAiDiagnosticsModal);
@@ -343,6 +355,11 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
   const [showAiAuditModal, setShowAiAuditModal] = useState(false);
 
   const auditDataFormatted = useMemo(() => {
+    const activeOverrideCount = Object.values(inboxAiOverrides).filter(v => v === true).length;
+    const overrideSuffix = !globalAiEnabled && activeOverrideCount > 0
+      ? ` • ${activeOverrideCount} caixa(s) ON`
+      : '';
+
     if (globalAiAuditInfo?.updated_by && globalAiAuditInfo?.updated_at) {
       try {
         const d = new Date(globalAiAuditInfo.updated_at);
@@ -356,8 +373,8 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
         const firstName = rawName.split(' ')[0] || rawName;
 
         return {
-          compact: `${globalAiEnabled ? 'Ativo' : 'Inativo'}: ${firstName} • ${day}/${month} ${hours}:${mins}`,
-          fullText: `${globalAiEnabled ? 'Ativo' : 'Inativo'} por ${rawName} em ${day}/${month}/${year} às ${hours}:${mins}h`,
+          compact: `${globalAiEnabled ? 'Ativo' : 'Inativo'}: ${firstName} • ${day}/${month} ${hours}:${mins}${overrideSuffix}`,
+          fullText: `${globalAiEnabled ? 'Ativo' : 'Inativo'} por ${rawName} em ${day}/${month}/${year} às ${hours}:${mins}h${overrideSuffix}`,
           operator: rawName,
           date: `${day}/${month}/${year}`,
           time: `${hours}:${mins}h`,
@@ -366,14 +383,14 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
       } catch (e) {}
     }
     return {
-      compact: globalAiEnabled ? 'Robô I.A Ativo' : 'Robô I.A Inativo',
-      fullText: globalAiEnabled ? 'Robô I.A Ativo' : 'Robô I.A Inativo',
+      compact: `${globalAiEnabled ? 'Robô I.A Ativo' : 'Robô I.A Inativo'}${overrideSuffix}`,
+      fullText: `${globalAiEnabled ? 'Robô I.A Ativo' : 'Robô I.A Inativo'}${overrideSuffix}`,
       operator: 'Configuração Padrão',
       date: '-',
       time: '-',
       hasAudit: false
     };
-  }, [globalAiAuditInfo, globalAiEnabled]);
+  }, [globalAiAuditInfo, globalAiEnabled, inboxAiOverrides]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -1241,6 +1258,25 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                                 )}>
                                   {inst.display_name || 'Sem nome'}
                                 </span>
+                                {typeof inboxAiOverrides[inst.id] === 'boolean' && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      toggleInboxAi(inst.id, inst.display_name);
+                                    }}
+                                    title={inboxAiOverrides[inst.id] ? "Robô I.A ativo nesta caixa (clique para pausar)" : "Robô I.A pausado nesta caixa (clique para ativar)"}
+                                    className={cn(
+                                      "text-[9px] font-black px-1.5 py-0.5 rounded-md border shrink-0 transition-all cursor-pointer flex items-center gap-0.5",
+                                      inboxAiOverrides[inst.id]
+                                        ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/35 hover:bg-emerald-500/25"
+                                        : "bg-amber-500/10 text-amber-400 border-amber-500/25 hover:bg-amber-500/20"
+                                    )}
+                                  >
+                                    <Bot size={10} />
+                                    <span>{inboxAiOverrides[inst.id] ? 'IA ON' : 'IA OFF'}</span>
+                                  </button>
+                                )}
                                 {!isConnected && !isConnecting && (
                                   <button
                                     onClick={(e) => {
@@ -1762,16 +1798,70 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
           onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); setInstanceContextMenu(null); }}
         >
           <div 
-            className="absolute bg-[#202c33] border border-[#2a3942] rounded-xl shadow-2xl py-1.5 min-w-[265px] z-[100000] animate-in fade-in zoom-in-95 duration-100"
+            className="absolute bg-[#202c33] border border-[#2a3942] rounded-xl shadow-2xl py-1.5 min-w-[275px] z-[100000] animate-in fade-in zoom-in-95 duration-100"
             style={{ 
-              top: Math.min(instanceContextMenu.y, window.innerHeight - 295), 
-              left: Math.min(instanceContextMenu.x, window.innerWidth - 280)
+              top: Math.max(12, Math.min(instanceContextMenu.y, window.innerHeight - 355)), 
+              left: Math.max(12, Math.min(instanceContextMenu.x, window.innerWidth - 290))
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-3 py-2 border-b border-[#2a3942] mb-1">
+            <div className="px-3 py-2 border-b border-[#2a3942] mb-1 flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[#8696a0] truncate block">{instanceContextMenu.name}</span>
+              <span className={cn(
+                "text-[9px] font-black uppercase px-1.5 py-0.5 rounded border shrink-0",
+                isInboxAiActive(instanceContextMenu.id)
+                  ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+                  : "bg-amber-500/10 text-amber-400 border-amber-500/25"
+              )}>
+                {isInboxAiActive(instanceContextMenu.id) ? '🤖 IA Ativa' : '⏸️ IA Pausada'}
+              </span>
             </div>
+
+            {/* Opção para Ativar / Pausar o Robô I.A individualmente nesta Caixa */}
+            {(() => {
+              const inboxAiActive = isInboxAiActive(instanceContextMenu.id);
+              return (
+                <button
+                  type="button"
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    const targetId = instanceContextMenu.id;
+                    const targetName = instanceContextMenu.name;
+                    setInstanceContextMenu(null);
+                    await toggleInboxAi(targetId, targetName, !inboxAiActive);
+                  }}
+                  className={cn(
+                    "w-full text-left px-4 py-2.5 text-sm font-bold transition-colors flex items-center justify-between gap-3 border-b border-[#2a3942] cursor-pointer",
+                    inboxAiActive
+                      ? "bg-[#00a884]/15 hover:bg-[#00a884]/25 text-emerald-300"
+                      : "bg-white/[0.03] hover:bg-[#2a3942] text-slate-200"
+                  )}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <Bot size={16} className={cn("shrink-0 mt-0.5", inboxAiActive ? "text-[#00a884]" : "text-amber-400")} />
+                    <div className="flex flex-col min-w-0">
+                      <span className="leading-tight text-xs font-extrabold">
+                        {inboxAiActive ? 'Pausar Robô I.A nesta Caixa' : 'Ativar Robô I.A nesta Caixa'}
+                      </span>
+                      <span className="text-[10px] font-normal text-[#8696a0] leading-tight mt-0.5">
+                        {inboxAiActive
+                          ? (!globalAiEnabled ? 'Ativo exclusivamente nesta caixa' : 'Respondendo automaticamente nesta caixa')
+                          : (!globalAiEnabled ? 'Ativar somente aqui (mantém outras pausadas)' : 'IA pausada apenas nesta caixa')}
+                      </span>
+                    </div>
+                  </div>
+                  <div
+                    className={cn(
+                      "w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center",
+                      inboxAiActive ? "bg-[#00a884] justify-end" : "bg-[#3b4a54] justify-start"
+                    )}
+                  >
+                    <div className="w-4 h-4 rounded-full bg-white shadow-sm" />
+                  </div>
+                </button>
+              );
+            })()}
+
             <button 
               className="w-full text-left px-4 py-2.5 text-sm font-semibold text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 transition-colors flex items-start gap-2.5 border-b border-[#2a3942] mb-1 cursor-pointer"
               onClick={(e) => {
