@@ -870,7 +870,9 @@ export async function reduceSynthesizedKnowledgeWithGemini({
         : '';
 
     const officialConfigLines = [];
-    if (companySettings?.link_cardapio) officialConfigLines.push(`- Link Oficial do Cardápio (Fonte da Verdade): ${companySettings.link_cardapio}`);
+    const bizCat = String(companySettings?.selectedCategory || '').trim().toLowerCase();
+    const isFoodCompany = !bizCat || bizCat === 'gastronomia';
+    if (isFoodCompany && companySettings?.link_cardapio) officialConfigLines.push(`- Link Oficial do Cardápio (Fonte da Verdade): ${companySettings.link_cardapio}`);
     if (companySettings?.cnpj) officialConfigLines.push(`- CNPJ Oficial da Empresa: ${companySettings.cnpj}`);
     if (companySettings?.endereco) officialConfigLines.push(`- Endereço Comercial Oficial: ${companySettings.endereco}`);
     if (companySettings?.horario_funcionamento) officialConfigLines.push(`- Horário Oficial: ${companySettings.horario_funcionamento}`);

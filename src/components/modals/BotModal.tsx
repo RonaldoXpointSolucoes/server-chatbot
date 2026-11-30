@@ -76,10 +76,8 @@ export function BotModal({ isOpen, onClose, onSave, botToEdit, availableBots = [
   const [testPedidoResult, setTestPedidoResult] = useState<any>(null);
   const [testPedidoError, setTestPedidoError] = useState('');
 
-  // Permissões de Acesso do Robô aos Endpoints (GastroFood API)
-  const [enabledEndpoints, setEnabledEndpoints] = useState<string[]>([
-    'cardapio', 'adicionais', 'cep', 'cliente', 'cadastro', 'pix', 'pedido', 'status'
-  ]);
+  // Permissões de Acesso do Robô aos Endpoints (GastroFood API — ativado automaticamente apenas para gastronomia)
+  const [enabledEndpoints, setEnabledEndpoints] = useState<string[]>([]);
 
   // Utilitário de Teste de Endpoints no Robô
   const [testEndpointKey, setTestEndpointKey] = useState<string>('cardapio');
@@ -370,12 +368,22 @@ export function BotModal({ isOpen, onClose, onSave, botToEdit, availableBots = [
       // Fetch available channels/instances
       const fetchInstances = async () => {
         try {
-          // 1. Obter informações da empresa atual para checar o economic_group_id
+          // 1. Obter informações da empresa atual para checar o economic_group_id e nicho de negócio
           const { data: currentComp } = await supabase
             .from('companies')
-            .select('id, economic_group_id')
+            .select('id, economic_group_id, settings')
             .eq('id', tenantId)
             .maybeSingle();
+
+          if (!botToEdit && currentComp?.settings) {
+            const cat = String(currentComp.settings.selectedCategory || '').trim().toLowerCase();
+            const isFoodTenant = cat === 'gastronomia' || (!cat && Boolean(String(currentComp.settings.link_cardapio || '').trim()));
+            setEnabledEndpoints(
+              isFoodTenant
+                ? ['cardapio', 'adicionais', 'cep', 'cliente', 'cadastro', 'pix', 'pedido', 'status']
+                : []
+            );
+          }
 
           let allowedTenants = [tenantId];
 
@@ -460,7 +468,7 @@ export function BotModal({ isOpen, onClose, onSave, botToEdit, availableBots = [
         setTestMode(false);
         setTestPhone('');
         setSelectedChannels([]);
-        setAutoReply(false);
+        setAutoReply(true);
         setHandoffKeyword('falar com humano, atendente, ajuda');
         setHandoffMessage('Entendido. Estou transferindo o seu atendimento para um de nossos especialistas. Aguarde um momento.');
         setHandoffTargetType('human');
@@ -475,7 +483,7 @@ export function BotModal({ isOpen, onClose, onSave, botToEdit, availableBots = [
         setPedidoJsonUrl('');
         setPedidoJsonToken('');
         setPedidoJsonPayload('');
-        setEnabledEndpoints(['cardapio', 'adicionais', 'cep', 'cliente', 'cadastro', 'pix', 'pedido', 'status']);
+        setEnabledEndpoints([]);
       } else {
         setName('');
         setDescription('');
@@ -486,7 +494,7 @@ export function BotModal({ isOpen, onClose, onSave, botToEdit, availableBots = [
         setTestMode(false);
         setTestPhone('');
         setSelectedChannels([]);
-        setAutoReply(false);
+        setAutoReply(true);
         setHandoffKeyword('falar com humano, atendente, ajuda');
         setHandoffMessage('Entendido. Estou transferindo o seu atendimento para um de nossos especialistas. Aguarde um momento.');
         setHandoffTargetType('human');
@@ -501,7 +509,7 @@ export function BotModal({ isOpen, onClose, onSave, botToEdit, availableBots = [
         setPedidoJsonUrl('');
         setPedidoJsonToken('');
         setPedidoJsonPayload('');
-        setEnabledEndpoints(['cardapio', 'adicionais', 'cep', 'cliente', 'cadastro', 'pix', 'pedido', 'status']);
+        setEnabledEndpoints([]);
       }
       
       // Inicializa utilitário de teste do robô com defaults do cardápio

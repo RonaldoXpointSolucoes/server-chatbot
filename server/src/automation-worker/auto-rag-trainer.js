@@ -50,13 +50,21 @@ class AutoRagTrainer {
 
             console.log(`[AutoRagTrainer] Iniciando análise de auto-aprendizado para chat: ${conversationId}`);
 
-            // 1. Busca as mensagens reais do chat
-            const { data: messages, error: msgErr } = await supabase.from('messages')
-                .select('text_content, sender_type, timestamp')
-                .eq('tenant_id', tenantId)
-                .eq('conversation_id', conversationId)
-                .order('timestamp', { ascending: false })
-                .limit(20);
+            // 1. Busca a caixa da conversa para isolar o conhecimento por instance_id + mensagens reais
+            const [{ data: convMeta }, { data: messages, error: msgErr }] = await Promise.all([
+                supabase.from('conversations')
+                    .select('instance_id')
+                    .eq('tenant_id', tenantId)
+                    .eq('id', conversationId)
+                    .maybeSingle(),
+                supabase.from('messages')
+                    .select('text_content, sender_type, timestamp')
+                    .eq('tenant_id', tenantId)
+                    .eq('conversation_id', conversationId)
+                    .order('timestamp', { ascending: false })
+                    .limit(20)
+            ]);
+            const conversationInstanceId = convMeta?.instance_id || null;
 
             if (messages) messages.reverse(); // Coloca em ordem cronológica novamente
 
@@ -126,14 +134,19 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
 
             console.log(`[AutoRagTrainer] ${rawFacts.length} fatos novos extraídos via Gemini:`, rawFacts);
 
-            // 5. Busca ou cria o documento único do Auto-Aprendizado (protegido contra múltiplos rows)
+            // 5. Busca ou cria o documento do Auto-Aprendizado isolado pela caixa da conversa
             const autoDocName = 'Auto-Aprendizado Dinâmico (Conversas)';
-            let { data: doc, error: docSeekErr } = await supabase
+            let docQuery = supabase
                 .from('knowledge_documents')
                 .select('id, metadata')
                 .eq('tenant_id', tenantId)
                 .eq('name', autoDocName)
-                .is('agent_id', null)
+                .is('agent_id', null);
+            docQuery = conversationInstanceId
+                ? docQuery.eq('instance_id', conversationInstanceId)
+                : docQuery.is('instance_id', null);
+
+            let { data: doc, error: docSeekErr } = await docQuery
                 .order('created_at', { ascending: true })
                 .limit(1)
                 .maybeSingle();
@@ -147,10 +160,19 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                 const { data: newDoc, error: createErr } = await supabase.from('knowledge_documents')
                     .insert({
                         tenant_id: tenantId,
+                        instance_id: conversationInstanceId,
                         name: autoDocName,
                         type: 'text/markdown',
                         status: 'ready',
-                        metadata: { source: 'auto-rag-trainer', category: 'Conhecimento Geral', auto_learned: true, chunks_total: 0, chunks_processed: 0, rag_version: '2.0' }
+                        metadata: {
+                            source: 'auto-rag-trainer',
+                            category: 'Conhecimento Geral',
+                            auto_learned: true,
+                            instance_id: conversationInstanceId,
+                            chunks_total: 0,
+                            chunks_processed: 0,
+                            rag_version: '2.0'
+                        }
                     })
                     .select('id, metadata')
                     .single();
@@ -211,6 +233,7 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                     const { error: chunkErr } = await supabase.from('knowledge_chunks').insert({
                         document_id: docId,
                         tenant_id: tenantId,
+                        instance_id: conversationInstanceId,
                         content: enrichedContent,
                         embedding: embeddingVector,
                         chunk_index: currentDocChunksCount,
@@ -220,6 +243,7 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                             category: 'Conhecimento Geral',
                             chunk_hash: factHash,
                             source: 'auto-rag-trainer',
+                            instance_id: conversationInstanceId,
                             conversation_id: conversationId,
                             trained_at: new Date().toISOString(),
                             rag_version: '2.0'

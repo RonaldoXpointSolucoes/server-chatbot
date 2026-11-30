@@ -30,6 +30,7 @@ export function extractMessageContent(msg) {
     while (content && iterations < 6) {
         iterations++;
         if (content.editedMessage) { content = content.editedMessage.message || content.editedMessage; continue; }
+        if (content.deviceSentMessage?.message) { content = content.deviceSentMessage.message; continue; }
         if (content.viewOnceMessage) { content = content.viewOnceMessage.message; continue; }
         if (content.viewOnceMessageV2) { content = content.viewOnceMessageV2.message; continue; }
         if (content.viewOnceMessageV2Extension) { content = content.viewOnceMessageV2Extension.message; continue; }

@@ -118,8 +118,11 @@ async function run() {
 
     console.log(`Fetched ${categories.length} categories and ${validProducts.length} valid products.`);
 
-    // 2. Format cardapio text
-    let cardapioText = `LINK DO CARDÁPIO DIGITAL: https://www.burguerplus.com.br\n\n=== MENU DE PRODUTOS COMPLETO BURGUER PLUS ===\n\n`;
+    // 2. Format cardapio text without hardcoded tenant domains
+    const { data: compRow } = await supabase.from('companies').select('name, settings').eq('id', tenantId).maybeSingle();
+    const companyMenuLink = String(compRow?.settings?.link_cardapio || '').trim();
+    const companyTitle = String(compRow?.name || 'ESTABELECIMENTO').toUpperCase();
+    let cardapioText = `${companyMenuLink ? `LINK DO CARDÁPIO DIGITAL: ${companyMenuLink}\n\n` : ''}=== MENU DE PRODUTOS COMPLETO ${companyTitle} ===\n\n`;
 
     const formatProductRAG = (p) => {
       const productSteps = passosByProduto.get(p.id) || [];

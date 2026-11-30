@@ -269,7 +269,7 @@ class VoucherEngine {
             targetJid = waCheck[0].jid;
           }
         }
-        const sendResult = await liveSession.socket.sendMessage(targetJid, { text: messageText });
+        const sendResult = await liveSession.socket.sendMessage(targetJid, { text: messageText }, { isAutomation: true, skipDelay: true });
         return {
           mode: 'direct',
           messageId: sendResult?.key?.id || null,

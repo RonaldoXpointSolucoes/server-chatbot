@@ -9,6 +9,11 @@ import { sessionConnectionDiagnostics } from '../session-manager/socket-state.js
 import { forwardInternalInstanceRequest, forwardInternalMultipartRequest } from './external-message-routing.js';
 import AutomationWorker from '../automation-worker/agent.js';
 import { pauseAiImmediatelyForHumanOperator } from '../automation-worker/human-pause.js';
+import { EventProcessor } from '../event-processor/index.js';
+import {
+    preRegisterOutboundMessage,
+    registerPostSendResult
+} from '../session-manager/outbound-dispatch-registry.js';
 import multer from 'multer';
 import fs from 'fs';
 import path from 'path';
@@ -664,7 +669,17 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                         recordStructuredEvent({ event: 'BAILEYS_SEND_START', traceId, instanceId, direction: 'outbound', attempt: 1 });
                         
                         // Dispara com skipDelay e timeout de 8.0s (tentativa única) para cobrir handshakes Signal a frio sem estourar o timeout HTTP do cliente (18s)
-                        const sendPromise = sendFn(targetJid, content, { skipDelay: true, isHuman: true, operatorName, operatorId });
+                        const fastSendOpts = isAutomationSend
+                            ? { skipDelay: true, isAutomation: true }
+                            : { skipDelay: true, isHuman: true, operatorName, operatorId };
+                        const fastDispatch = preRegisterOutboundMessage({
+                            sock: activeSock,
+                            instanceId,
+                            options: fastSendOpts,
+                            content,
+                            EventProcessor
+                        });
+                        const sendPromise = sendFn(targetJid, content, fastDispatch.options);
                         const timeoutPromise = new Promise((_, reject) => 
                             setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_SEND')), 8000)
                         );
@@ -706,29 +721,29 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                             media_url: mediaUrl,
                             status: 'sent',
                             sent_at: new Date().toISOString(),
-                            options: { messageId: sentResult?.key?.id },
-                            priority: 1
+                            options: {
+                                messageId: sentResult?.key?.id,
+                                ...(isAutomationSend ? { isAutomation: true, senderType: 'automation' } : {})
+                            },
+                            priority: isAutomationSend ? 5 : 1
                         }).then(() => {}).catch(() => {});
 
-                        // Sincroniza com o eventProcessor registrando como mensagem humana
+                        // Sincroniza com o eventProcessor mantendo a classificação real (automação vs humano)
                         try {
-                            const { EventProcessor, default: eventProcessor } = await import('../event-processor/index.js');
-                            const processor = eventProcessor || (EventProcessor?.instance) || (typeof EventProcessor === 'function' ? new EventProcessor() : EventProcessor);
-                            const epClass = EventProcessor || processor?.constructor;
+                            const { EventProcessor: epStatic, default: eventProcessor } = await import('../event-processor/index.js');
+                            const processor = eventProcessor || (epStatic?.instance) || (typeof epStatic === 'function' ? new epStatic() : epStatic);
+                            const epClass = epStatic || processor?.constructor || EventProcessor;
 
                             if (processor && sentResult && sentResult.key) {
-                                if (operatorName) {
-                                    sentResult.operator_name = operatorName;
-                                    if (operatorId) sentResult.operator_id = operatorId;
-                                }
-                                if (epClass && !epClass.humanMessagesCache) epClass.humanMessagesCache = new Map();
-                                if (epClass && epClass.humanMessagesCache) {
-                                    epClass.humanMessagesCache.set(
-                                        `${instanceId}_${sentResult.key.id}`,
-                                        operatorName ? { operator_name: operatorName, operator_id: operatorId } : true
-                                    );
-                                    setTimeout(() => epClass.humanMessagesCache && epClass.humanMessagesCache.delete(`${instanceId}_${sentResult.key.id}`), 60000);
-                                }
+                                registerPostSendResult({
+                                    instanceId,
+                                    result: sentResult,
+                                    options: isAutomationSend
+                                        ? { isAutomation: true }
+                                        : { isHuman: true, operatorName, operatorId },
+                                    content,
+                                    EventProcessor: epClass
+                                });
 
                                 if (typeof processor.handleMessageUpsert === 'function') {
                                     processor.handleMessageUpsert(req.tenantId, instanceId, activeSock, {
@@ -953,12 +968,20 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                     ...(key.participant ? { participant: key.participant } : {})
                 };
                 const sendFn = sock.originalSendMessage || sock.sendMessage.bind(sock);
+                const pinPayload = {
+                    pin: pinKey,
+                    type: Number(type) === 0 || Number(type) === 2 ? 2 : 1,
+                    time: Number(type) === 1 ? safePinTime : undefined
+                };
+                const pinDispatch = preRegisterOutboundMessage({
+                    sock,
+                    instanceId,
+                    options: { isAutomation: true, skipDelay: true, isControl: true },
+                    content: pinPayload,
+                    EventProcessor
+                });
                 const result = await withBaileysTimeout(
-                    sendFn(targetJid, {
-                        pin: pinKey,
-                        type: Number(type) === 0 || Number(type) === 2 ? 2 : 1,
-                        time: Number(type) === 1 ? safePinTime : undefined
-                    }),
+                    sendFn(targetJid, pinPayload, pinDispatch.options),
                     12000,
                     'PIN_MESSAGE'
                 );
@@ -1002,15 +1025,37 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                 }
                 const finalBody = text || `🍔 *CARDÁPIO DIGITAL OFICIAL*\n\nFaça seu pedido de forma rápida e prática pelo nosso link abaixo:\n👉 ${finalUrl}`;
                 const sendFn = sock.originalSendMessage || sock.sendMessage.bind(sock);
-                const sentMsg = await withBaileysTimeout(sendFn(targetJid, { text: finalBody }), 12000, 'SEND_MENU_LINK');
+                const menuIsAuto = Boolean(
+                    macroArg?.isAutomation ||
+                    req.body?.isAutomation ||
+                    macroArg?.senderType === 'automation' ||
+                    req.body?.senderType === 'automation'
+                );
+                const menuPayload = { text: finalBody };
+                const menuDispatch = preRegisterOutboundMessage({
+                    sock,
+                    instanceId,
+                    options: menuIsAuto ? { isAutomation: true, skipDelay: true } : { skipDelay: true },
+                    content: menuPayload,
+                    EventProcessor
+                });
+                const sentMsg = await withBaileysTimeout(sendFn(targetJid, menuPayload, menuDispatch.options), 12000, 'SEND_MENU_LINK');
                 if (sentMsg?.key?.id) {
                     await new Promise(r => setTimeout(r, 300));
+                    const pinPayload = {
+                        pin: sentMsg.key,
+                        type: 1,
+                        time: safePinTime
+                    };
+                    const pinDispatch = preRegisterOutboundMessage({
+                        sock,
+                        instanceId,
+                        options: { isAutomation: true, skipDelay: true, isControl: true },
+                        content: pinPayload,
+                        EventProcessor
+                    });
                     await withBaileysTimeout(
-                        sendFn(targetJid, {
-                            pin: sentMsg.key,
-                            type: 1,
-                            time: safePinTime
-                        }),
+                        sendFn(targetJid, pinPayload, pinDispatch.options),
                         8000,
                         'PIN_MENU_LINK'
                     ).catch(e => console.warn('[Invoke/pinMenuLink] Aviso ao fixar mensagem:', e.message));

@@ -5,6 +5,11 @@ import { runOutgoingReconciliation } from './reconciler.js';
 import AutomationWorker from '../automation-worker/agent.js';
 import { pauseAiImmediatelyForHumanOperator } from '../automation-worker/human-pause.js';
 import { EventProcessor } from '../event-processor/index.js';
+import {
+    registerDispatchCacheEntry,
+    generateSafeMessageId,
+    DEFAULT_DISPATCH_CACHE_TTL_MS
+} from './outbound-dispatch-registry.js';
 
 const OUTBOX_TTL_MS = 10 * 60 * 1000; // TTL estrito de 10 minutos: mensagens mais antigas são descartadas da fila
 
@@ -17,27 +22,13 @@ class QueueProcessor {
     }
 
     registerDispatchCache(instanceId, whatsappMessageId, classification, epClass = EventProcessor) {
-        if (!instanceId || !whatsappMessageId || !epClass) return;
-        const cacheKey = `${instanceId}_${whatsappMessageId}`;
-        if (classification?.isBot) {
-            if (!epClass.botMessagesCache) epClass.botMessagesCache = new Map();
-            const botMeta = {
-                bot_name: classification.options?.botName || 'Luna IA',
-                bot_id: classification.options?.botId || null
-            };
-            epClass.botMessagesCache.set(cacheKey, botMeta);
-            setTimeout(() => epClass.botMessagesCache?.delete(cacheKey), 60000);
-            return;
-        }
-        if (classification?.isAutomation) {
-            if (!epClass.automationMessagesCache) epClass.automationMessagesCache = new Map();
-            epClass.automationMessagesCache.set(cacheKey, true);
-            setTimeout(() => epClass.automationMessagesCache?.delete(cacheKey), 60000);
-            return;
-        }
-        if (!epClass.humanMessagesCache) epClass.humanMessagesCache = new Map();
-        epClass.humanMessagesCache.set(cacheKey, true);
-        setTimeout(() => epClass.humanMessagesCache?.delete(cacheKey), 60000);
+        registerDispatchCacheEntry({
+            instanceId,
+            whatsappMessageId,
+            classification,
+            EventProcessor: epClass,
+            ttlMs: DEFAULT_DISPATCH_CACHE_TTL_MS
+        });
     }
 
     start() {
@@ -500,7 +491,20 @@ class QueueProcessor {
                 let result;
                 const responseType = msg.response_type || msg.options?.responseType || 'STANDARD';
 
-                const sendOptions = { priority: outboxMeta.priority, isAutomation: outboxMeta.isAutomation, skipDelay: true };
+                const preMessageId = generateSafeMessageId(sock);
+                const sendOptions = {
+                    priority: outboxMeta.priority,
+                    isAutomation: outboxMeta.isAutomation,
+                    ...(outboxMeta.isBot ? {
+                        isBot: true,
+                        botName: outboxMeta.options?.botName,
+                        botId: outboxMeta.options?.botId
+                    } : {}),
+                    skipDelay: true,
+                    messageId: preMessageId
+                };
+                // Registra imediatamente ANTES do envio no Baileys para evitar race condition com echo/append
+                this.registerDispatchCache(instanceId, preMessageId, outboxMeta, EventProcessor);
                 if (outboxMeta.shouldPauseAi) {
                     pauseAiImmediatelyForHumanOperator({
                         supabase,

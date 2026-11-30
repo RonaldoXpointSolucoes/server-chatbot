@@ -1,5 +1,5 @@
 {
-  "version": "8.5.4",
-  "buildDate": "2026-11-30T15:00:23.012Z",
-  "summary": "Controle Visível da IA por Caixa no Chat, Alerta e Liberação do Modo Sandbox em 1 Clique e Correção Automática de Auto-Resposta dos Bots"
+  "version": "8.5.5",
+  "buildDate": "2026-11-30T20:47:00.000Z",
+  "summary": "Correção Definitiva contra Pausa Automática Indevida da IA/Typebot e Isolamento Estrito de Nicho e RAG por Caixa/Empresa"
 }

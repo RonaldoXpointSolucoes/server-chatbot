@@ -37,6 +37,10 @@ import {
     resolveBatchConversationTransition
 } from './helpers.js';
 import { createInstanceConfigLoader, createOrderDetailsFetcher } from './resilience.js';
+import {
+    classifyNonHumanOutboundPacket,
+    resolveAutomatedSenderFromDb
+} from '../session-manager/outbound-dispatch-registry.js';
 
 class EventProcessor {
     constructor(options = {}) {
@@ -643,22 +647,56 @@ class EventProcessor {
                 const tsDate = parseWhatsAppTimestamp(msg.messageTimestamp);
                 const isHistory = isHistoricalUpsert(m.type, tsDate);
 
+                let content = this.extractMessageContent(msg);
+                const controlPacket = classifyNonHumanOutboundPacket(msg, content);
+
                 const humanCacheEntry = EventProcessor.humanMessagesCache && EventProcessor.humanMessagesCache.get(`${instanceId}_${msg.key.id}`);
-                const isHuman = Boolean(humanCacheEntry);
+                let isHuman = Boolean(humanCacheEntry);
                 const botCacheEntry = EventProcessor.botMessagesCache && EventProcessor.botMessagesCache.get(`${instanceId}_${msg.key.id}`);
-                const isBot = Boolean(botCacheEntry || msg.bot_name);
-                const isAutomation = EventProcessor.automationMessagesCache && EventProcessor.automationMessagesCache.has(`${instanceId}_${msg.key.id}`);
+                let isBot = Boolean(botCacheEntry || msg.bot_name);
+                let isAutomation = Boolean(EventProcessor.automationMessagesCache && EventProcessor.automationMessagesCache.has(`${instanceId}_${msg.key.id}`));
+
                 // Se for isSelfChat (enviado para si mesmo), apenas processe o evento "fromMe: true" para evitar duplicar a mensagem recebida e enviada
                 if (isSelfChat && !msg.key.fromMe) {
                      console.info(`[Message Tracker] ℹ️ Ignorando evento fromMe:false em self-chat (evita duplicidade). JID: ${jid}`);
                      continue;
                 }
-                const senderType = msg.key.fromMe 
-                    ? (isBot ? 'bot' : (isAutomation ? 'automation' : 'human')) 
+
+                // Fallback multi-worker / restart: antes de classificar uma mensagem fromMe ao vivo como intervenção humana,
+                // confirma se não existe registro em messages ou wa_outgoing_messages como bot/automation.
+                const provisionalSenderType = msg.key.fromMe
+                    ? (isBot ? 'bot' : ((isAutomation || controlPacket.skipHumanPause) ? 'automation' : 'human'))
+                    : 'client';
+                if (
+                    msg.key.fromMe &&
+                    !controlPacket.skipHumanPause &&
+                    !isBot &&
+                    !isAutomation &&
+                    !isHuman &&
+                    isRecentHumanOperatorMessage({ senderType: provisionalSenderType, isHistory, tsDate })
+                ) {
+                    const dbOrigin = await resolveAutomatedSenderFromDb({ supabase, instanceId, messageId: msg.key.id });
+                    if (dbOrigin.senderType === 'bot') {
+                        isBot = true;
+                        if (dbOrigin.botName && !msg.bot_name) msg.bot_name = dbOrigin.botName;
+                        if (dbOrigin.botId && !msg.bot_id) msg.bot_id = dbOrigin.botId;
+                    } else if (dbOrigin.senderType === 'automation') {
+                        isAutomation = true;
+                    } else if (dbOrigin.senderType === 'human') {
+                        isHuman = true;
+                    }
+                }
+
+                // Pacotes de controle (pinInChatMessage, protocolMessage, pollUpdateMessage, senderKeyDistributionMessage)
+                // nunca devem pausar a IA ou o Typebot como intervenção humana.
+                const senderType = msg.key.fromMe
+                    ? (isBot ? 'bot' : ((isAutomation || controlPacket.skipHumanPause) ? 'automation' : 'human'))
                     : 'client';
                 const direction = msg.key.fromMe ? 'outbound' : 'inbound';
                 const isLiveHumanOutbound = Boolean(
-                    msg.key.fromMe && isRecentHumanOperatorMessage({ senderType, isHistory, tsDate })
+                    msg.key.fromMe &&
+                    !controlPacket.skipHumanPause &&
+                    isRecentHumanOperatorMessage({ senderType, isHistory, tsDate })
                 );
 
                 if (msg.key.fromMe) {
@@ -695,8 +733,6 @@ class EventProcessor {
 
                 let textMessage = this.extractTextFromMessage(msg);
                 const msgType = this.extractTypeFromMessage(msg);
-
-                let content = this.extractMessageContent(msg);
 
                 // Detecta e preserva flags nativas (ViewOnce e PTV - Vídeo Redondo)
                 const rawRootMsg = msg?.message || {};
@@ -909,6 +945,11 @@ class EventProcessor {
                     
                     // Ignora silenciosamente outros protocolMessages (HISTORY_SYNC_NOTIFICATION, APP_STATE_SYNC_KEY_SHARE, etc)
                     continue; 
+                }
+
+                // Ignora silenciosamente pacotes de protocolo/chave/keepInChat sem carga útil conversacional
+                if (controlPacket.shouldSkipQueue) {
+                    continue;
                 }
 
                 // Marca no cache apenas quando a mensagem é válida e efetivamente enfileirada
@@ -2711,10 +2752,11 @@ class EventProcessor {
 
         // 2. Localiza o texto da mensagem no banco (messages ou wa_outgoing_messages)
         let bodyText = null;
+        let retrySendOptions = { isAutomation: true, skipDelay: true };
         const isUuidKey = typeof key.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key.id);
         let msgLookupQuery = supabase
             .from('messages')
-            .select('text_content')
+            .select('text_content, sender_type, raw_payload')
             .eq('instance_id', instanceId);
         msgLookupQuery = isUuidKey
             ? msgLookupQuery.or(`whatsapp_message_id.eq.${key.id},id.eq.${key.id}`)
@@ -2723,16 +2765,41 @@ class EventProcessor {
 
         if (dbMsg && dbMsg.text_content) {
             bodyText = dbMsg.text_content;
+            if (dbMsg.sender_type === 'bot') {
+                retrySendOptions = {
+                    isBot: true,
+                    botName: dbMsg.raw_payload?.bot_name || 'Luna IA',
+                    botId: dbMsg.raw_payload?.bot_id || null,
+                    skipDelay: true
+                };
+            } else if (dbMsg.sender_type === 'human') {
+                retrySendOptions = {
+                    isHuman: true,
+                    operatorName: dbMsg.raw_payload?.operator_name || null,
+                    operatorId: dbMsg.raw_payload?.operator_id || null,
+                    skipDelay: true
+                };
+            }
         } else {
             const { data: outMsg } = await supabase
                 .from('wa_outgoing_messages')
-                .select('body')
+                .select('body, priority, options')
                 .eq('instance_id', instanceId)
                 .or(`chat_jid.eq.${rawJid},chat_jid.like.%${phone}%`)
                 .order('created_at', { ascending: false })
                 .limit(1)
                 .maybeSingle();
-            if (outMsg && outMsg.body) bodyText = outMsg.body;
+            if (outMsg && outMsg.body) {
+                bodyText = outMsg.body;
+                if (outMsg.options?.isBot || outMsg.options?.senderType === 'bot') {
+                    retrySendOptions = {
+                        isBot: true,
+                        botName: outMsg.options?.botName || 'Luna IA',
+                        botId: outMsg.options?.botId || null,
+                        skipDelay: true
+                    };
+                }
+            }
         }
 
         if (!bodyText) {
@@ -2740,13 +2807,22 @@ class EventProcessor {
             return;
         }
 
-        // 3. Re-dispara o envio com resolução de JID renovada e sessão Signal recém-criada
+        // 3. Re-dispara o envio com resolução de JID renovada e sessão Signal recém-criada preservando senderType
         const sendFn = sock.originalSendMessage || sock.sendMessage;
         if (typeof sendFn === 'function') {
             let targetJid = rawJid;
             try {
+                const { preRegisterOutboundMessage } = await import('../session-manager/outbound-dispatch-registry.js');
                 targetJid = await resolveTargetJid(sock, rawJid, tenantId);
-                const retryRes = await sendFn(targetJid, { text: bodyText });
+                const retryPayload = { text: bodyText };
+                const retryDispatch = preRegisterOutboundMessage({
+                    sock,
+                    instanceId,
+                    options: retrySendOptions,
+                    content: retryPayload,
+                    EventProcessor
+                });
+                const retryRes = await sendFn(targetJid, retryPayload, retryDispatch.options);
                 console.log(`[EventProcessor] ACK 463: Re-envio concluído com SUCESSO para ${targetJid}! Novo ID:`, retryRes?.key?.id);
             } catch (retryErr) {
                 console.error(`[EventProcessor] Falha no re-envio ACK 463 para ${targetJid || rawJid}:`, retryErr.message);

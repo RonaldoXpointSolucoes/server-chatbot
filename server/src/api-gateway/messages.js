@@ -107,7 +107,11 @@ router.post(['/', '/send', '/messages/send', '/sendText', '/send-text'], require
         let msgResult = null;
         let queuedFallbackId = null;
         try {
-            msgResult = await sock.sendMessage(remoteJid, { text });
+            msgResult = await sock.sendMessage(
+                remoteJid,
+                { text },
+                isAuto ? { isAutomation: true } : { isHuman: true }
+            );
         } catch (sendErr) {
             console.warn(`[API Gateway] [messages/send] Aviso na 1ª tentativa (${sendErr.message}). Delegando ao Outbox Resiliente...`);
             const queued = await sessionManager.enqueueMessage(instanceId, {
@@ -129,11 +133,11 @@ router.post(['/', '/send', '/messages/send', '/sendText', '/send-text'], require
                 if (isAuto) {
                     if (!EventProcessor.automationMessagesCache) EventProcessor.automationMessagesCache = new Map();
                     EventProcessor.automationMessagesCache.set(`${instanceId}_${msgResult.key.id}`, true);
-                    setTimeout(() => EventProcessor.automationMessagesCache.delete(`${instanceId}_${msgResult.key.id}`), 60000);
+                    setTimeout(() => EventProcessor.automationMessagesCache.delete(`${instanceId}_${msgResult.key.id}`), 300000);
                 } else {
                     if (!EventProcessor.humanMessagesCache) EventProcessor.humanMessagesCache = new Map();
                     EventProcessor.humanMessagesCache.set(`${instanceId}_${msgResult.key.id}`, true);
-                    setTimeout(() => EventProcessor.humanMessagesCache.delete(`${instanceId}_${msgResult.key.id}`), 60000);
+                    setTimeout(() => EventProcessor.humanMessagesCache.delete(`${instanceId}_${msgResult.key.id}`), 300000);
                 }
             }
         } catch(e) {}

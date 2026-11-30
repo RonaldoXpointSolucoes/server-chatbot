@@ -1427,11 +1427,76 @@ export async function hybridRetrieveKnowledge({
     agentId = null,
     instanceId = null,
     topK = 5,
-    vectorThreshold = 0.24
+    vectorThreshold = 0.24,
+    excludeSources = []
 }) {
     const cleanQuery = String(queryText || '').trim();
     const safeInstanceId = normalizeUuidOrNull(instanceId);
     const candidateLimit = Math.max(topK * 4, 16);
+    const excludedSourceSet = new Set(
+        Array.isArray(excludeSources) ? excludeSources.map(s => String(s || '').trim()).filter(Boolean) : []
+    );
+
+    // Check if this specific inbox has a curated Playbook from Inbox Deep Analyzer.
+    // When true, suppress legacy global auto-rag-trainer noise (instance_id = null) and
+    // run a direct inbox-scoped scan so 100k+ legacy chunks never drown out the Playbook.
+    let hasDedicatedInboxPlaybook = false;
+    let directInboxPlaybookChunks = [];
+    if (safeInstanceId) {
+        try {
+            const { data: playbookDoc } = await supabase
+                .from('knowledge_documents')
+                .select('id, name')
+                .eq('tenant_id', tenantId)
+                .eq('instance_id', safeInstanceId)
+                .in('status', ['ready', 'processed'])
+                .eq('metadata->>source', 'inbox_deep_analyzer')
+                .limit(1)
+                .maybeSingle();
+
+            if (playbookDoc?.id) {
+                hasDedicatedInboxPlaybook = true;
+                const { data: scopedRows } = await supabase
+                    .from('knowledge_chunks')
+                    .select('id, document_id, instance_id, content, embedding, metadata')
+                    .eq('tenant_id', tenantId)
+                    .eq('instance_id', safeInstanceId)
+                    .limit(120);
+
+                for (const r of (scopedRows || [])) {
+                    const sim = cosineSimilarityVec(queryEmbedding, r.embedding);
+                    if (sim >= vectorThreshold) {
+                        directInboxPlaybookChunks.push({
+                            id: r.id,
+                            document_id: r.document_id,
+                            instance_id: r.instance_id ?? safeInstanceId,
+                            document_name: playbookDoc.name || r.metadata?.document_name || 'Playbook da Caixa',
+                            section: r.metadata?.section_title || '',
+                            content: r.content,
+                            metadata: r.metadata || {},
+                            vector_similarity: sim,
+                            lexical_score: 0,
+                            rrf_score: sim * 0.06
+                        });
+                    }
+                }
+            }
+        } catch (pbErr) {
+            console.warn('[HybridRAG] Aviso ao consultar chunks dedicados da caixa:', pbErr?.message || pbErr);
+        }
+    }
+
+    const isChunkAllowed = (chunk) => {
+        if (!chunk) return false;
+        const src = String(chunk.metadata?.source || '').trim();
+        if (src && excludedSourceSet.has(src)) return false;
+        const chunkInstanceId = chunk.instance_id !== undefined ? chunk.instance_id : (chunk.metadata?.instance_id ?? null);
+        if (hasDedicatedInboxPlaybook && !chunkInstanceId && src === 'auto-rag-trainer') {
+            return false;
+        }
+        return true;
+    };
+
     let candidates = [];
 
     // 1. Primary path: Native Postgres Hybrid RPC (HNSW iterative scan + PT-BR FTS OR-rank + RRF)
@@ -1457,7 +1522,7 @@ export async function hybridRetrieveKnowledge({
             vector_similarity: Number(r.vector_similarity || 0),
             lexical_score: Number(r.lexical_score || 0),
             rrf_score: Number(r.rrf_score || 0)
-        }));
+        })).filter(isChunkAllowed);
     } else {
         if (hybridErr) {
             console.warn('[HybridRAG] Fallback para RPC padrão:', hybridErr.message);
@@ -1474,7 +1539,7 @@ export async function hybridRetrieveKnowledge({
             console.error('[HybridRAG] Erro em match_knowledge_chunks:', semErr.message);
         }
         for (const r of (semRows || [])) {
-            candidates.push({
+            const mapped = {
                 id: r.id,
                 document_id: r.document_id,
                 instance_id: r.instance_id !== undefined ? r.instance_id : (r.metadata?.instance_id ?? null),
@@ -1485,7 +1550,18 @@ export async function hybridRetrieveKnowledge({
                 vector_similarity: Number(r.similarity || 0),
                 lexical_score: 0,
                 rrf_score: Number(r.similarity || 0) * 0.05
-            });
+            };
+            if (isChunkAllowed(mapped)) candidates.push(mapped);
+        }
+    }
+
+    if (directInboxPlaybookChunks.length > 0) {
+        const seenIds = new Set(candidates.map(c => c.id));
+        for (const dc of directInboxPlaybookChunks) {
+            if (!seenIds.has(dc.id) && isChunkAllowed(dc)) {
+                candidates.push(dc);
+                seenIds.add(dc.id);
+            }
         }
     }
 
@@ -1537,6 +1613,7 @@ export async function hybridRetrieveKnowledge({
             if (agentId && r.agent_id && r.agent_id !== agentId) continue;
             if (!agentId && r.agent_id) continue;
             if (safeInstanceId && r.instance_id && r.instance_id !== safeInstanceId) continue;
+            if (!isChunkAllowed(r)) continue;
             if (!mergedRowsMap.has(r.id)) mergedRowsMap.set(r.id, r);
         }
 

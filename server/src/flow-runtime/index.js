@@ -1325,7 +1325,8 @@ export class FlowEngine {
                         media_url: mediaUrl || null,
                         body: bodyText,
                         status: 'pending',
-                        priority: 1
+                        priority: 1,
+                        options: { isAutomation: true, senderType: 'automation' }
                     });
                 }
             } catch (enqErr) {

@@ -712,6 +712,37 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.5.5',
+    date: '2026-11-30',
+    summary: 'Correção Definitiva contra Pausa Automática Indevida da IA/Typebot e Isolamento Estrito de Nicho e RAG por Caixa/Empresa',
+    notes: [
+      {
+        id: 'fix-auto-pause-prevention-engine-855',
+        category: 'fixes',
+        title: 'Prevenção Definitiva contra Falsa Pausa Automática em IA e Typebot',
+        description: 'Corrigida a pausa automática que tratava AutoPin (pinInChatMessage), frames protocolMessage/pollUpdateMessage/senderKeyDistributionMessage e ecos rápidos do Baileys como se fossem mensagens de operador humano. Agora todos os disparos da IA, Typebot, AutoPin, Outbox, VoucherEngine, API Gateway e ACK 463 pré-registram messageId antes do envio no socket e contam com fallback em banco antes de pausar o robô.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      },
+      {
+        id: 'fix-tenant-niche-isolation-capabilities-855',
+        category: 'fixes',
+        title: 'Isolamento Estrito de Capacidades de Nicho e RAG (Fim de Vazamento Gastronomia)',
+        description: 'Empresas de software/serviços (como X-Point Soluções) não herdam mais ferramentas, prompts de cardápio/delivery nem endpoints GastroFood ao responder ou treinar RAG. O modal de criação/edição de robôs (BotModal) também inicializa enabled_endpoints respeitando a categoria da empresa.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      },
+      {
+        id: 'imp-outbound-dispatch-registry-ttl-855',
+        category: 'improvements',
+        title: 'Pré-Registro Síncrono de Disparos e Suporte a deviceSentMessage Humano',
+        description: 'Novo módulo outbound-dispatch-registry centraliza geração antecipada de messageId, TTL estendido de 300s para deduplicação multi-worker e desempacotamento de deviceSentMessage garantindo pausa humana apenas quando um atendente real envia mensagem pelo CRM ou aparelho.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      }
+    ]
+  },
+  {
     version: '8.5.4',
     date: '2026-11-30',
     summary: 'Controle Visível da IA por Caixa no Chat, Alerta e Liberação do Modo Sandbox em 1 Clique e Correção Automática de Auto-Resposta dos Bots',

@@ -43,6 +43,10 @@ import {
   evaluateContactAddressStatus,
   mergeContactAddressKnowledge
 } from './contact-address-memory.js';
+import {
+  isExplicitNonFoodCategory,
+  resolveBotDomainCapabilities
+} from './domain-capabilities.js';
 
 const tenantStorage = new AsyncLocalStorage();
 
@@ -1297,7 +1301,8 @@ async function autoHealAndIndexCardapio(tenantId, companySettings, data) {
         console.log(`[AutoHealing - RAG] Vetorizando o cardápio completo para RAG...`);
         const docName = 'cardapio_digital_auto_healed.txt';
         
-        let cardapioText = `LINK DO CARDÁPIO DIGITAL: ${companySettings.link_cardapio || 'https://www.burguerplus.com.br'}\n\n=== MENU DE PRODUTOS COMPLETO ===\n\n`;
+        const headerLink = String(companySettings.link_cardapio || '').trim();
+        let cardapioText = `${headerLink ? `LINK DO CARDÁPIO DIGITAL: ${headerLink}\n\n` : ''}=== MENU DE PRODUTOS COMPLETO ===\n\n`;
         
         const passosByProduto = await loadTenantPassosMap(tenantId);
         const latestProdutos = await fetchAllTenantRows('cardapio_produtos', '*', tenantId, { onlyActive: true });
@@ -2054,8 +2059,8 @@ class AutomationWorker {
                     const linkCardapio = String(companySettings.link_cardapio || '').trim();
                     const cardapioUrl = companySettings.cardapio_json_url;
                     
-                    // Regra Global: Sincronização de cardápio só deve ocorrer se existir Link do Cardápio Digital preenchido nas Variáveis Globais
-                    if (!linkCardapio || !cardapioUrl) {
+                    // Regra Global: Sincronização de cardápio só deve ocorrer se for tenant de gastronomia/cardápio com link e URL configurados
+                    if (isExplicitNonFoodCategory(companySettings) || !linkCardapio || !cardapioUrl) {
                         continue;
                     }
 
@@ -2669,11 +2674,18 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                 });
             }
 
+            const specialistRole = this.detectSpecialistRole(botSettings);
+            const domainCaps = resolveBotDomainCapabilities({
+                botSettings,
+                companySettings,
+                specialistRole
+            });
+
             vars = {
                 nomeIa: companySettings.nome_ia || companyName || 'Luna',
                 endereco: companySettings.endereco || '',
                 horarioFuncionamento: companySettings.horario_funcionamento || '',
-                linkCardapio: (companySettings.link_cardapio || '').replace(/\/+$/, ''),
+                linkCardapio: domainCaps.effectiveLinkCardapio,
                 instagram: companySettings.instagram || '',
                 googleMaps: companySettings.google_maps || '',
                 youtube: companySettings.youtube || '',
@@ -2811,7 +2823,8 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                 agentId: botId || botSettings?.id || null,
                 instanceId: safeInboxInstanceId,
                 topK: 5,
-                vectorThreshold: 0.24
+                vectorThreshold: 0.24,
+                excludeSources: domainCaps.shouldExcludeGastrofoodAutoHealRag ? ['gastrofood_auto_heal'] : []
             });
 
             let contextText = '';
@@ -2861,9 +2874,8 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                 String(m.text_content || '').toLowerCase().includes(vars.linkCardapio.replace(/^https?:\/\/(www\.)?/i, '').toLowerCase())
             );
             const isFirstMessage = !hasStoreReplyInCurrentSession;
-            const specialistRole = this.detectSpecialistRole(botSettings);
-            const isMenuOrOrderRole = specialistRole === 'menu' || specialistRole === 'order' || specialistRole === 'unified';
-            const isOrderCapableRole = specialistRole === 'order' || specialistRole === 'unified';
+            const isMenuOrOrderRole = domainCaps.allowFoodMenuPrompt;
+            const isOrderCapableRole = domainCaps.allowOrderStateMachine;
 
             // 2. Prepara o System Prompt Modular (respeitando estritamente o papel do especialista ativo)
             let basePrompt = botSettings.systemPrompt || botSettings.system_prompt || "Você é um assistente prestativo.";
@@ -2883,18 +2895,20 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                           `4. Escreva com naturalidade: use parágrafos curtos, linguagem coloquial profissional fluida do Brasil e adicione de 1 a 3 emojis calorosos para humanizar a conversa, sem exagerar.\n` +
                           `5. PRIORIZE E SIGA ESTRITAMENTE as instruções e exemplos de respostas corrigidas que constam no Manual de Raciocínio e Ajustes da I.A ou nas correções anteriores.\n`;
 
-            // Regra Global de Acompanhamento de Pedido e Notificações em Tempo Real (ESTRITA E CRÍTICA)
-            basePrompt += `\n\n### DIRETRIZES DE ACOMPANHAMENTO EM TEMPO REAL E STATUS DE PEDIDO (ESTRITAS E OBRIGATÓRIAS) ###\n` +
-                          `1. RECONHECIMENTO DE MENSAGENS DE OPT-IN/ACOMPANHAMENTO DE PEDIDO:\n` +
-                          `   - Quando o cliente enviar uma mensagem solicitando ou confirmando o recebimento de atualizações em tempo real sobre seu pedido (exemplo: "Olá! Gostaria de receber atualizações em tempo real sobre o andamento do meu pedido (Nº 13130)", "quero acompanhar o pedido Nº X", "atualização em tempo real"), isto significa que ele fez o pedido pelo site/cardápio e ativou o acompanhamento por WhatsApp.\n` +
-                          `2. PROIBIÇÃO ABSOLUTA DE RESPOSTAS DE ERRO OU PEDIDOS NÃO ENCONTRADOS:\n` +
-                          `   - NUNCA responda dizendo "Sinto muito, não consegui encontrar o status do seu pedido", "Não encontrei seu pedido no momento", "Pode ter ocorrido algum erro temporário", ou peça para ele verificar se o número do pedido está correto.\n` +
-                          `   - NUNCA trate esse tipo de mensagem como uma falha, erro de busca ou pedido inexistente.\n` +
-                          `3. RESPOSTA PADRÃO OBRIGATÓRIA DE CONFIRMAÇÃO E TRANQUILIZAÇÃO:\n` +
-                          `   - A nossa automação de sistema envia notificações automáticas no WhatsApp a cada atualização de status do pedido (saída para entrega, etc.).\n` +
-                          `   - Portanto, responda SEMPRE de forma calorosa, simpática e tranquilizadora confirmando o recebimento de forma positiva. Exemplo:\n` +
-                          `     "Perfeito, [Primeiro Nome do Cliente]! Pode deixar que assim que o seu pedido (Nº [Número do Pedido]) sair para entrega ou tiver qualquer atualização no andamento, avisaremos você por aqui em tempo real! 😉🛵"\n` +
-                          `   - (Substitua [Primeiro Nome do Cliente] EXCLUSIVAMENTE pelo PRIMEIRO NOME do cliente, ex: use 'Tatiane' e NUNCA 'Tatiane Almeida'. E [Número do Pedido] pelo número que veio na mensagem dele, ex: 13130).\n`;
+            if (domainCaps.allowOrderTrackingGuidelines) {
+                // Regra Global de Acompanhamento de Pedido e Notificações em Tempo Real (ESTRITA E CRÍTICA)
+                basePrompt += `\n\n### DIRETRIZES DE ACOMPANHAMENTO EM TEMPO REAL E STATUS DE PEDIDO (ESTRITAS E OBRIGATÓRIAS) ###\n` +
+                              `1. RECONHECIMENTO DE MENSAGENS DE OPT-IN/ACOMPANHAMENTO DE PEDIDO:\n` +
+                              `   - Quando o cliente enviar uma mensagem solicitando ou confirmando o recebimento de atualizações em tempo real sobre seu pedido (exemplo: "Olá! Gostaria de receber atualizações em tempo real sobre o andamento do meu pedido (Nº 13130)", "quero acompanhar o pedido Nº X", "atualização em tempo real"), isto significa que ele fez o pedido pelo site/cardápio e ativou o acompanhamento por WhatsApp.\n` +
+                              `2. PROIBIÇÃO ABSOLUTA DE RESPOSTAS DE ERRO OU PEDIDOS NÃO ENCONTRADOS:\n` +
+                              `   - NUNCA responda dizendo "Sinto muito, não consegui encontrar o status do seu pedido", "Não encontrei seu pedido no momento", "Pode ter ocorrido algum erro temporário", ou peça para ele verificar se o número do pedido está correto.\n` +
+                              `   - NUNCA trate esse tipo de mensagem como uma falha, erro de busca ou pedido inexistente.\n` +
+                              `3. RESPOSTA PADRÃO OBRIGATÓRIA DE CONFIRMAÇÃO E TRANQUILIZAÇÃO:\n` +
+                              `   - A nossa automação de sistema envia notificações automáticas no WhatsApp a cada atualização de status do pedido (saída para entrega, etc.).\n` +
+                              `   - Portanto, responda SEMPRE de forma calorosa, simpática e tranquilizadora confirmando o recebimento de forma positiva. Exemplo:\n` +
+                              `     "Perfeito, [Primeiro Nome do Cliente]! Pode deixar que assim que o seu pedido (Nº [Número do Pedido]) sair para entrega ou tiver qualquer atualização no andamento, avisaremos você por aqui em tempo real! 😉🛵"\n` +
+                              `   - (Substitua [Primeiro Nome do Cliente] EXCLUSIVAMENTE pelo PRIMEIRO NOME do cliente, ex: use 'Tatiane' e NUNCA 'Tatiane Almeida'. E [Número do Pedido] pelo número que veio na mensagem dele, ex: 13130).\n`;
+            }
 
             // Regra Global de Uso do Nome do Cliente (ESTRITA E OBRIGATÓRIA)
             basePrompt += `\n\n### DIRETRIZES DE USO DO NOME DO CLIENTE (ESTRITAS E OBRIGATÓRIAS) ###\n` +
@@ -2916,7 +2930,7 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
             // Regra Global de Formatação, Espaçamento e Estética Visual no WhatsApp
             basePrompt += `\n\n### DIRETRIZES GLOBAIS DE FORMATAÇÃO E ESPAÇAMENTO NO WHATSAPP ###\n` +
                           `1. QUEBRAS DE LINHA DUPLAS: Sempre pule uma linha em branco (\\n\\n) entre cada parágrafo para leitura leve no celular.\n` +
-                          `2. DESTAQUE VISUAL DE LINKS: Posicione links em uma linha isolada com emoji temático (ex:\\n\\n🍔 [LINK_CARDAPIO]\\n\\n).\n`;
+                          (vars.linkCardapio ? `2. DESTAQUE VISUAL DE LINKS: Posicione links em uma linha isolada com emoji temático (ex:\\n\\n🍔 [LINK_CARDAPIO]\\n\\n).\n` : `2. DESTAQUE VISUAL DE LINKS: Posicione links oficiais em uma linha isolada para fácil toque no celular.\n`);
 
             // Regras específicas de Cardápio/Produtos: injetadas SOMENTE em robôs de Menu, Pedido ou Unificado
             if (isMenuOrOrderRole) {
@@ -3053,10 +3067,15 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                                        `- Wi-Fi da Loja (Senha): ${companySettings.wifiPassword || 'Não cadastrado'}\n` +
                                        `- Formas de Pagamento Aceitas: ${companySettings.paymentMethods || 'Não cadastrado'}\n` +
                                        `- Pix Ativo: ${companySettings.acceptsPix ? 'Sim' : 'Não'}\n` +
-                                       `- Possui Taxa de Entrega: ${companySettings.hasDeliveryFee ? 'Sim' : 'Não'}\n` +
-                                       `- Regras de Taxa de Entrega: ${companySettings.deliveryFeeRules || 'Não cadastrado'}\n` +
-                                       `- Tempo Médio de Preparo dos Pedidos: ${companySettings.averagePrepTime || 'Não cadastrado'}\n` +
-                                       `- Link Oficial do Cardápio Digital: ${vars.linkCardapio || 'Não cadastrado'}\n` +
+                                       (domainCaps.hasFoodTenantSignals || domainCaps.allowFoodMenuPrompt
+                                           ? `- Possui Taxa de Entrega: ${companySettings.hasDeliveryFee ? 'Sim' : 'Não'}\n` +
+                                             `- Regras de Taxa de Entrega: ${companySettings.deliveryFeeRules || 'Não cadastrado'}\n` +
+                                             `- Tempo Médio de Preparo dos Pedidos: ${companySettings.averagePrepTime || 'Não cadastrado'}\n` +
+                                             `- Link Oficial do Cardápio Digital: ${vars.linkCardapio || 'Não cadastrado'}\n`
+                                           : (companySettings.pricingPlans ? `- Planos e Preços: ${companySettings.pricingPlans}\n` : '') +
+                                             (companySettings.documentationLink ? `- Site / Documentação Oficial: ${companySettings.documentationLink}\n` : '') +
+                                             (companySettings.supportedIntegrations ? `- Integrações Suportadas: ${companySettings.supportedIntegrations}\n` : '') +
+                                             (companySettings.setupTime ? `- Prazo Médio de Implantação: ${companySettings.setupTime}\n` : '')) +
                                        `- Redes Sociais da Empresa:\n` +
                                        `  * Instagram: ${vars.instagram || 'Não cadastrado'}\n` +
                                        `  * Google Maps: ${vars.googleMaps || 'Não cadastrado'}\n` +
@@ -3173,9 +3192,7 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                 Cadastrar_cliente_gastrofood: 'cadastro'
             };
 
-            const enabledEndpoints = Array.isArray(botSettings.enabled_endpoints)
-                ? botSettings.enabled_endpoints
-                : ['cardapio', 'adicionais', 'cep', 'cliente', 'cadastro', 'pix', 'pedido', 'status']; // Fallback
+            const enabledEndpoints = domainCaps.effectiveEnabledEndpoints;
 
             const functionDeclarations = [
                 {
@@ -4404,19 +4421,14 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                                     gruposMap[g.id] = g.descricao;
                                 });
 
-                                let baseCardapioUrl = companySettings.link_cardapio || '';
+                                let baseCardapioUrl = domainCaps.effectiveLinkCardapio || '';
                                 if (baseCardapioUrl) {
                                     baseCardapioUrl = baseCardapioUrl.replace(/\/+$/, '');
-                                } else {
-                                    baseCardapioUrl = 'https://www.burguerplus.com.br/loja/burguerplus';
-                                }
-
-                                if (baseCardapioUrl && !baseCardapioUrl.includes('/loja/')) {
-                                    if (baseCardapioUrl.includes('burguerplus') || baseCardapioUrl.includes('burgerplus')) {
-                                        baseCardapioUrl = `${baseCardapioUrl}/loja/burguerplus`;
-                                    } else {
+                                    if (!baseCardapioUrl.includes('/loja/')) {
                                         const companySlug = (companySettings.slug || companyName || 'loja').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, '');
-                                        baseCardapioUrl = `${baseCardapioUrl}/loja/${companySlug}`;
+                                        if (companySlug) {
+                                            baseCardapioUrl = `${baseCardapioUrl}/loja/${companySlug}`;
+                                        }
                                     }
                                 }
 
@@ -4732,8 +4744,8 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                 finalResponseText = finalResponseText || "Desculpe, encontrei uma dificuldade técnica. Em que posso ajudar?";
             }
 
-            // Gera a prévia do JSON de pedido em background se for o bot de pedido
-            if (botSettings?.id === 'd233db28-cf3a-494b-91f9-f0e258e6bb88' || String(botSettings?.name || '').toLowerCase().includes('pedido')) {
+            // Gera a prévia do JSON de pedido em background se o bot possuir capacidade de pedido de gastronomia/ERP
+            if (domainCaps.allowRealtimeOrderDraft && companySettings.gfood_store_id) {
                 // Roda de forma totalmente assíncrona
                 (async () => {
                     try {
@@ -4758,7 +4770,7 @@ Estrutura JSON de exemplo:
   "jsOrder": {
     "module": 1,
     "fkCustomer": "GUID_DO_CLIENTE_OU_PADRAO",
-    "fkStore": "${companySettings.gfood_store_id || '6D0187D9-E905-4479-AB15-B908F0222607'}",
+    "fkStore": "${companySettings.gfood_store_id || ''}",
     "subTotal": 0,
     "received": 0,
     "txDelivery": 0,
@@ -4832,8 +4844,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
             }
 
             // Sanitização e Garantia de Resposta para Opt-In de Acompanhamento de Pedido em Tempo Real
-            const isOrderTrackingMessage = /atualizações?\s+em\s+tempo\s+real\s+sobre\s+o\s+andamento\s+do\s+meu\s+pedido/i.test(textMessage) ||
-                                           (/andamento\s+do\s+meu\s+pedido/i.test(textMessage) && /Nº?\s*\d+/i.test(textMessage));
+            const isOrderTrackingMessage = domainCaps.allowOrderTrackingGuidelines && (
+                /atualizações?\s+em\s+tempo\s+real\s+sobre\s+o\s+andamento\s+do\s+meu\s+pedido/i.test(textMessage) ||
+                (/andamento\s+do\s+meu\s+pedido/i.test(textMessage) && /Nº?\s*\d+/i.test(textMessage))
+            );
 
             if (isOrderTrackingMessage) {
                 const matchOrder = textMessage.match(/Nº?\s*(\d+)/i);
@@ -5106,7 +5120,12 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                                 targetJid: jid,
                                 type: 'text',
                                 content: { text: finalResponseText },
-                                options: { isAutomation: true }
+                                options: {
+                                    isBot: true,
+                                    isAutomation: true,
+                                    botName: botSettings?.name || 'Luna IA',
+                                    botId: botSettings?.id || null
+                                }
                             });
                         } else {
                             await supabase.from('wa_outgoing_messages').insert({
@@ -5116,7 +5135,14 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                                 message_type: 'text',
                                 body: finalResponseText,
                                 status: 'pending',
-                                priority: 1
+                                priority: 1,
+                                options: {
+                                    isBot: true,
+                                    isAutomation: true,
+                                    senderType: 'bot',
+                                    botName: botSettings?.name || 'Luna IA',
+                                    botId: botSettings?.id || null
+                                }
                             });
                         }
                     } catch (enqErr) {

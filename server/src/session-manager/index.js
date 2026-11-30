@@ -8,7 +8,7 @@ const instanceMutexStorage = new AsyncLocalStorage();
 
 import { makeWASocket, DisconnectReason, fetchLatestBaileysVersion, Browsers, getUrlInfo } from '@whiskeysockets/baileys';
 import { useSupabaseAuthState, flushPendingWrites, sessionCaches, clearInstanceMemoryCache, clearRecipientSession } from './auth.js';
-import eventProcessor from '../event-processor/index.js';
+import eventProcessor, { EventProcessor } from '../event-processor/index.js';
 import { addLog } from '../system-logger.js';
 import pino from 'pino';
 import { supabase, NODE_ID, retryWithBackoff, resolveTargetJid } from '../supabase.js';
@@ -17,6 +17,7 @@ import { connectionProgress, getConnectionDiagnostics, connectionNeedsProtection
 import { isTransportOpen, getSessionSocket } from './socket-state.js';
 import { sanitizeOutboxOptions } from '../api-gateway/public-rest-helpers.js';
 import { classifyOutboxMessage } from './outbox-classifier.js';
+import { preRegisterOutboundMessage, registerPostSendResult } from './outbound-dispatch-registry.js';
 
 export const HOMOLOG_ALLOWED_INSTANCES = [
     'cc4efe36-f391-4b3d-a24c-ddcd8a293cf6', // FoodNext (11 94775-8860) - Caixa de testes
@@ -2246,7 +2247,15 @@ class SessionManager {
                                 if (Date.now() - lastReplyAt > 60000) {
                                     this.callRejectCooldown.set(cooldownKey, Date.now());
                                     const sendFn = sock.originalSendMessage || sock.sendMessage.bind(sock);
-                                    await sendFn(callerJid, { text: callCfg.rejectMessage.trim() }).catch(e => {
+                                    const rejectPayload = { text: callCfg.rejectMessage.trim() };
+                                    const rejectDispatch = preRegisterOutboundMessage({
+                                        sock,
+                                        instanceId,
+                                        options: { isAutomation: true, skipDelay: true },
+                                        content: rejectPayload,
+                                        EventProcessor
+                                    });
+                                    await sendFn(callerJid, rejectPayload, rejectDispatch.options).catch(e => {
                                         console.warn(`[SessionManager/Call] Aviso ao enviar mensagem pós-rejeição de chamada:`, e.message);
                                     });
                                 }
@@ -2492,7 +2501,15 @@ class SessionManager {
                                     }
                                     
                                     // Timeout de segurança no envio do Baileys para não travar a fila da instância (12s resiliente)
-                                    const sendPromise = sendFn(targetJid, content, options);
+                                    // Pré-gera messageId e registra no cache do EventProcessor ANTES do envio no socket (evita race condition com echo/append)
+                                    const preDispatch = preRegisterOutboundMessage({
+                                        sock: activeSock || sock,
+                                        instanceId,
+                                        options,
+                                        content,
+                                        EventProcessor
+                                    });
+                                    const sendPromise = sendFn(targetJid, content, preDispatch.options);
                                     let sendTimeoutHandle = null;
                                     const timeoutPromise = new Promise((_, reject) => {
                                         sendTimeoutHandle = setTimeout(() => reject(new Error('TIMEOUT_BAILEYS_SOCKET_SEND')), 12000);
@@ -2523,11 +2540,19 @@ class SessionManager {
                                             const pinTimeSeconds = Number(content?.pinTime || options?.pinTime || 2592000); // 30 dias padrão
                                             result.pinned = true;
                                             setTimeout(() => {
-                                                sendFn(targetJid, {
+                                                const pinPayload = {
                                                     pin: result.key,
                                                     type: 1,
                                                     time: pinTimeSeconds
-                                                }).then(() => {
+                                                };
+                                                const pinDispatch = preRegisterOutboundMessage({
+                                                    sock: activeSock || sock,
+                                                    instanceId,
+                                                    options: { isAutomation: true, skipDelay: true, isControl: true },
+                                                    content: pinPayload,
+                                                    EventProcessor
+                                                });
+                                                sendFn(targetJid, pinPayload, pinDispatch.options).then(() => {
                                                     console.log(`[SessionManager - AutoPin] 📌 Link do cardápio digital fixado automaticamente por 30 dias para ${targetJid} (msgId: ${result.key.id})`);
                                                 }).catch(pinErr => {
                                                     console.warn(`[SessionManager - AutoPin] Aviso ao fixar link do cardápio em ${targetJid}:`, pinErr.message);
@@ -2545,35 +2570,15 @@ class SessionManager {
                                                 if (firstKey !== undefined) this.recentRawMessagesCache.delete(firstKey);
                                             }
                                         }
-                                        const { EventProcessor, default: eventProcessor } = await import('../event-processor/index.js');
                                         if (result && result.key && result.key.id) {
-                                            const cacheKey = `${instanceId}_${result.key.id}`;
-                                            const isBotMsg = Boolean(options?.isBot || options?.senderType === 'bot' || content?.isBot);
-                                            const isAuto = !isBotMsg && Boolean(options?.isAutomation || options?.senderType === 'automation' || content?.isAutomation);
-                                            if (isBotMsg && EventProcessor) {
-                                                if (!EventProcessor.botMessagesCache) EventProcessor.botMessagesCache = new Map();
-                                                const botMeta = {
-                                                    bot_name: options?.botName || content?.botName || 'Luna IA',
-                                                    bot_id: options?.botId || content?.botId || null
-                                                };
-                                                result.bot_name = botMeta.bot_name;
-                                                if (botMeta.bot_id) result.bot_id = botMeta.bot_id;
-                                                EventProcessor.botMessagesCache.set(cacheKey, botMeta);
-                                                setTimeout(() => EventProcessor.botMessagesCache?.delete(cacheKey), 60000);
-                                            } else if (isAuto && EventProcessor && EventProcessor.automationMessagesCache) {
-                                                EventProcessor.automationMessagesCache.set(cacheKey, true);
-                                                setTimeout(() => EventProcessor.automationMessagesCache?.delete(cacheKey), 60000);
-                                            } else if ((options?.isHuman || options?.senderType === 'human' || content?.isHuman) && EventProcessor && EventProcessor.humanMessagesCache) {
-                                                const humanMeta = options?.operatorName
-                                                    ? { operator_name: options.operatorName, operator_id: options.operatorId || null }
-                                                    : true;
-                                                if (options?.operatorName) {
-                                                    result.operator_name = options.operatorName;
-                                                    if (options?.operatorId) result.operator_id = options.operatorId;
-                                                }
-                                                EventProcessor.humanMessagesCache.set(cacheKey, humanMeta);
-                                                setTimeout(() => EventProcessor.humanMessagesCache?.delete(cacheKey), 60000);
-                                            }
+                                            registerPostSendResult({
+                                                instanceId,
+                                                result,
+                                                options: preDispatch.options,
+                                                content,
+                                                EventProcessor,
+                                                classification: preDispatch.classification
+                                            });
                                             
                                             const mockUpsert = {
                                                 messages: [result],
@@ -2984,10 +2989,13 @@ class SessionManager {
                 directAttempted = true;
                 try {
                     const sendFn = sock.originalSendMessage || sock.sendMessage;
+                    const cls = classifyOutboxMessage({ priority: effectivePriority, options: outboxOptions });
                     const directOptions = {
                         ...(options || {}),
                         skipDelay: true,
                         isDirect: true,
+                        ...(cls.isBot ? { isBot: true } : {}),
+                        ...(cls.isAutomation && !cls.isBot ? { isAutomation: true } : {}),
                         getUrlInfo: options?.getUrlInfo || (async (textUrl) => {
                             try {
                                 const rawInfo = await getUrlInfo(textUrl, {
@@ -3001,25 +3009,24 @@ class SessionManager {
                             }
                         })
                     };
-                    const directResult = await sendFn(targetJid, content, directOptions);
+                    const preDirect = preRegisterOutboundMessage({
+                        sock,
+                        instanceId,
+                        options: directOptions,
+                        content,
+                        EventProcessor,
+                        classification: cls
+                    });
+                    const directResult = await sendFn(targetJid, content, preDirect.options);
                     try {
-                        const { EventProcessor } = await import('../event-processor/index.js');
-                        if (directResult?.key?.id && EventProcessor) {
-                            const cacheKey = `${instanceId}_${directResult.key.id}`;
-                            const cls = classifyOutboxMessage({ priority: effectivePriority, options: outboxOptions });
-                            if (cls.isBot) {
-                                if (!EventProcessor.botMessagesCache) EventProcessor.botMessagesCache = new Map();
-                                EventProcessor.botMessagesCache.set(cacheKey, {
-                                    bot_name: outboxOptions.botName || 'Luna IA',
-                                    bot_id: outboxOptions.botId || null
-                                });
-                                setTimeout(() => EventProcessor.botMessagesCache?.delete(cacheKey), 60000);
-                            } else if (cls.isAutomation) {
-                                if (!EventProcessor.automationMessagesCache) EventProcessor.automationMessagesCache = new Map();
-                                EventProcessor.automationMessagesCache.set(cacheKey, true);
-                                setTimeout(() => EventProcessor.automationMessagesCache?.delete(cacheKey), 60000);
-                            }
-                        }
+                        registerPostSendResult({
+                            instanceId,
+                            result: directResult,
+                            options: preDirect.options,
+                            content,
+                            EventProcessor,
+                            classification: cls
+                        });
                     } catch (e) {}
                     return directResult;
                 } catch (sendErr) {
