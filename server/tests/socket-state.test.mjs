@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isTransportOpen, getSessionSocket, sessionConnectionDiagnostics } from '../src/session-manager/socket-state.js';
+import { isTransportOpen, getSessionSocket, sessionConnectionDiagnostics, hasPairedCreds } from '../src/session-manager/socket-state.js';
 import { beginConnectionAttempt, connectionProgress, getConnectionDiagnostics, connectionNeedsProtection, connectDecision } from '../src/session-manager/connection-lifecycle.js';
 
 test('status polling retains the closing socket so its 515 event still owns the session', () => {
@@ -67,4 +67,33 @@ test('watchdog waits for recent scan/restart activity, then reports a recoverabl
     assert.equal(failed.handshakeProtected, false);
     assert.equal(failed.retryAllowed, true);
     assert.equal(failed.lastDisconnect.code, 408);
+});
+
+test('provisional 8-digit pairingCode creds placeholder does not claim paired identity or lock handshake', () => {
+    const provisionalCreds = {
+        pairingCode: 'ABCD1234',
+        me: { id: '553496688865@s.whatsapp.net', name: '~' },
+        registered: false
+    };
+    assert.equal(hasPairedCreds(provisionalCreds, null), false);
+
+    const id = 'pairing-provisional';
+    const manager = {
+        sessions: new Map([[id, { sock: { ws: { isOpen: true }, authState: { creds: provisionalCreds } } }]]),
+        authenticatedSessions: new Set(),
+        pairingPendingSync: new Map()
+    };
+    beginConnectionAttempt(id, 'tenant');
+    const d = sessionConnectionDiagnostics(manager, id);
+    assert.equal(d.hasIdentity, false);
+    assert.equal(d.authenticated, false);
+    assert.equal(d.handshakeProtected, false);
+
+    const pairedCreds = {
+        me: { id: '553496688865:1@s.whatsapp.net', name: 'HBI', lid: '12345@lid' },
+        account: { details: 'ok' },
+        signalIdentities: [{ identifier: 'id-1' }],
+        registered: true
+    };
+    assert.equal(hasPairedCreds(pairedCreds, null), true);
 });

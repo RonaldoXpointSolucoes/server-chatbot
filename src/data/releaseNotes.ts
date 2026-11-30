@@ -712,6 +712,28 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.5.7',
+    date: '2026-11-30',
+    summary: 'Blindagem do ConectaZap (QR e Código de 8 Dígitos) e Correção do Teste de Envio',
+    notes: [
+      {
+        type: 'fixes',
+        title: 'Estabilização do Pareamento por Código de 8 Dígitos',
+        description: 'Credenciais provisórias geradas antes da confirmação no celular não travam mais a sessão como autenticada nem geram falso erro 409 ao solicitar um novo código; a alternância do QR para o código de 8 dígitos também reinicia o socket de forma limpa.'
+      },
+      {
+        type: 'fixes',
+        title: 'Correção do Teste de Envio Direto e Rotas Standalone no ConectaZap',
+        description: 'O disparo de teste no painel ConectaZap agora aponta para a rota /message/sendText/:instance no nó ativo da instância e preserva o código de 8 dígitos durante o polling.'
+      },
+      {
+        type: 'improvements',
+        title: 'Recuperação Clara pós-Expiração de QR Code',
+        description: 'Exibição clara de causa ao expirar o QR (408) com botão direto para gerar novo código e feedback imediato ao verificar QR ativo sem reiniciar o socket.'
+      }
+    ]
+  },
+  {
     version: '8.5.6',
     date: '2026-11-30',
     summary: 'Isolamento Multi-Caixa contra Falsa Pausa da IA e Fim da Interceptação Prematura entre Instâncias',

@@ -282,7 +282,7 @@ export default function ConnectInstanceStandalone() {
     } finally { statusRequestRef.current = false; }
   }, [requestEngine, applyServerState]);
 
-  // QR renewal is owned by Baileys. Even a manual refresh first reads the current state.
+  // QR renewal is owned by Baileys; manual clicks recover stalled attempts without interrupting active handshakes.
   const handleGenerateQr = useCallback(async (_forceNew = false, isAuto = false) => {
     const inst = instanceRef.current;
     if (!inst?.id || isAutoGeneratingRef.current) return;
@@ -293,16 +293,27 @@ export default function ConnectInstanceStandalone() {
     try {
       const view = await checkEngineStatus(inst);
       if (!view) throw new Error('Sem resposta do servidor. A sessão foi preservada; consulte os logs.');
-      if (view.connected || (!view.canStart && !_forceNew)) return;
+      if (view.connected || view.authenticating) return;
+      if (view.qr && !view.canStart) {
+        const secs = qrSeconds(view.expiresAt);
+        setStatusMessage(
+          secs > 0
+            ? `QR Code ativo conferido agora mesmo; o WhatsApp gera o próximo em até ${secs}s.`
+            : 'QR Code ativo conferido; aguardando o próximo QR do servidor WhatsApp.'
+        );
+        return;
+      }
+      const shouldForceReset = Boolean(_forceNew && !view.canStart && !view.qr && !view.authenticating);
+      if (!view.canStart && !shouldForceReset) return;
       const data = await requestEngine(inst, '/connect', {
         method: 'POST',
         body: JSON.stringify({
           source: 'reconecta_zap',
-          forceNew: Boolean(_forceNew),
-          resetSession: Boolean(_forceNew)
+          forceReset: shouldForceReset
         })
       });
       applyServerState(data);
+      setTimeout(() => { checkEngineStatus(inst); }, 900);
     } catch(e:any) {
       setError(e.message || 'Falha ao solicitar conexão.');
     } finally { setActionLoading(false); setIsRenewingAuto(false); isAutoGeneratingRef.current=false; }
@@ -351,6 +362,9 @@ export default function ConnectInstanceStandalone() {
       setInstance(instData);
       instanceRef.current = instData;
       setConnectedNumber(instData.phone_number || null);
+      if (instData.phone_number) {
+        setPairingPhone((prev) => prev || String(instData.phone_number));
+      }
       setConnectionStatus(instData.status || 'disconnected');
 
       const current = await checkEngineStatus(instData);

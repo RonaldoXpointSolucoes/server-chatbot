@@ -5,7 +5,7 @@ import { supabase, NODE_ID, resolveTargetJid, retryWithBackoff } from '../supaba
 import { activePairingAttempts, logAndNotifyConnectionEvent } from '../event-processor/connection-notifier.js';
 import { beginConnectionAttempt, getConnectionDiagnostics, connectDecision, shouldClearCredentials, connectionProgress, diagnosticLogDetails } from '../session-manager/connection-lifecycle.js';
 import { recordStructuredEvent } from '../diagnostics/telemetry.js';
-import { sessionConnectionDiagnostics } from '../session-manager/socket-state.js';
+import { sessionConnectionDiagnostics, hasPairedCreds } from '../session-manager/socket-state.js';
 import { forwardInternalInstanceRequest, forwardInternalMultipartRequest } from './external-message-routing.js';
 import AutomationWorker from '../automation-worker/agent.js';
 import { pauseAiImmediatelyForHumanOperator } from '../automation-worker/human-pause.js';
@@ -87,7 +87,7 @@ const requireTenant = async (req, res, next) => {
         }
 
         req.params.instanceId = data.id;
-        req.tenantId = (!isStandalone ? data.tenant_id : null) || tenantId || '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21';
+        req.tenantId = data.tenant_id || tenantId || (isStandalone ? '00000000-0000-0000-0000-000000000000' : '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21');
 
         // Se a chamada enviar a chave API (integração externa), valida com a api_key da instância.
         if (apiKey && data.api_key) {
@@ -180,7 +180,7 @@ router.post('/instances/:instanceId/connect', requireTenant, async (req, res) =>
         if (sock || forceReset) await sessionManager.closeSession(instanceId);
         const { data: authCreds, error: authError } = await supabase.from('wa_auth_credentials').select('creds_data').eq('instance_id', instanceId).maybeSingle();
         if (authError) throw authError;
-        const hasStoredIdentity = Boolean(authCreds?.creds_data?.me?.id || authCreds?.creds_data?.me?.jid);
+        const hasStoredIdentity = hasPairedCreds(authCreds?.creds_data);
         if (shouldClearCredentials({ resetSession, hasStoredIdentity, forceReset })) {
             const { clearInstanceMemoryCache, flushPendingWrites } = await import('../session-manager/auth.js');
             await flushPendingWrites(instanceId);
@@ -241,7 +241,8 @@ router.post('/instances/:instanceId/pairing-code', requireTenant, async (req, re
         sessionManager.pairingPendingSync.delete(instanceId);
 
         let activeSock = sessionManager.sessions.get(instanceId)?.sock;
-        const isSocketReadyForPairing = activeSock && activeSock.ws && (activeSock.ws.isOpen || activeSock.ws.readyState === 1) && !activeSock.authState?.creds?.me?.id;
+        const hasQrFlow = Boolean(diagnostic.qrSequence > 0 || diagnostic.phase === 'qr_ready' || diagnostic.phase === 'waiting_qr');
+        const isSocketReadyForPairing = !forceNew && !hasQrFlow && activeSock && activeSock.ws && (activeSock.ws.isOpen || activeSock.ws.readyState === 1) && !hasPairedCreds(activeSock.authState?.creds, activeSock.user);
 
         if (!isSocketReadyForPairing) {
             console.log(`[API] /pairing-code: Encerrando e limpando sessão antiga para instância ${instanceId}...`);
@@ -2550,6 +2551,7 @@ router.get('/instances/:instanceId/status', requireTenant, async (req, res) => {
                     if (isAllowedHere && isLeaseExpiredOrLocal) {
                         await supabase.from('whatsapp_instances')
                             .update({ status: finalStatus, updated_at: new Date().toISOString() })
+                            .eq('id', instanceId)
                             .then(() => {}, () => {});
                     }
                 }

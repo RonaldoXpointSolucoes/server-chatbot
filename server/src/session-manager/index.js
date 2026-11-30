@@ -14,7 +14,7 @@ import pino from 'pino';
 import { supabase, NODE_ID, retryWithBackoff, resolveTargetJid } from '../supabase.js';
 import { normalizeUrlsInText, ensureResilientUrlInfo } from '../flow-runtime/url-helper.js';
 import { connectionProgress, getConnectionDiagnostics, connectionNeedsProtection } from './connection-lifecycle.js';
-import { isTransportOpen, getSessionSocket } from './socket-state.js';
+import { isTransportOpen, getSessionSocket, hasPairedCreds } from './socket-state.js';
 import { sanitizeOutboxOptions } from '../api-gateway/public-rest-helpers.js';
 import { classifyOutboxMessage } from './outbox-classifier.js';
 import { preRegisterOutboundMessage, registerPostSendResult } from './outbound-dispatch-registry.js';
@@ -1283,8 +1283,8 @@ class SessionManager {
             sock.ev.on('creds.update', async () => {
                 if (this.sessions.get(instanceId)?.sock !== sock) return;
                 const meId = sock.user?.id || state?.creds?.me?.id || state?.creds?.me?.jid;
-                const hasValidMeId = Boolean(meId && (String(meId).length > 5 || String(meId).includes('@s.whatsapp.net')));
-                
+                const hasValidMeId = hasPairedCreds(state?.creds, sock?.user);
+
                 if (hasValidMeId && state?.creds?.pairingCode) {
                     delete state.creds.pairingCode;
                 }
@@ -1342,8 +1342,7 @@ class SessionManager {
 
             sock.ev.on('connection.update', async (update) => {
                 if (this.sessions.get(instanceId)?.sock !== sock) return;
-                const meId = sock.user?.id || state?.creds?.me?.id || state?.creds?.me?.jid;
-                const hasValidMeId = Boolean(meId && (String(meId).length > 5 || String(meId).includes('@s.whatsapp.net')));
+                const hasValidMeId = hasPairedCreds(state?.creds, sock?.user);
                 connectionProgress(instanceId, update, { hasIdentity: hasValidMeId, tenantId });
                 
                 if (hasValidMeId && state?.creds?.pairingCode) {
@@ -1561,8 +1560,7 @@ class SessionManager {
                     const status = lastDisconnect?.error?.output?.statusCode;
                     const reason = lastDisconnect?.error?.message || '';
 
-                    const meId = sock?.user?.id || state?.creds?.me?.id || state?.creds?.me?.jid;
-                    const hasValidMeId = Boolean(meId && (String(meId).length > 5 || String(meId).includes('@s.whatsapp.net')));
+                    const hasValidMeId = hasPairedCreds(state?.creds, sock?.user);
                     
                     if (hasValidMeId) {
                         this.authenticatedSessions.add(instanceId);
@@ -1651,7 +1649,7 @@ class SessionManager {
                         reasonLower.includes('precondition required') || 
                         reasonLower.includes('connection closed') || 
                         (reasonLower.includes('stream errored') && !reasonLower.includes('conflict'))
-                    ) && (isFullyAuthenticated || isPairingPending || Boolean(state?.creds?.me?.id));
+                    ) && (isFullyAuthenticated || isPairingPending || hasPairedCreds(state?.creds, sock?.user));
 
                     const isStreamOscillation = !isConflict && !isBadSession && (
                         status === 503 || 
@@ -1849,7 +1847,7 @@ class SessionManager {
                     } else if (isForbidden) {
                         const forbiddenCount = (this.consecutiveForbiddenAttempts.get(instanceId) || 0) + 1;
                         this.consecutiveForbiddenAttempts.set(instanceId, forbiddenCount);
-                        const hasValidCreds = isFullyAuthenticated || Boolean(state?.creds?.me?.id);
+                        const hasValidCreds = isFullyAuthenticated || hasPairedCreds(state?.creds, sock?.user);
 
                         if (forbiddenCount === 1 && hasValidCreds) {
                             console.info(`[SessionManager] Oscilação transitória 403 pós-stream na instância ${instanceId} (tentativa 1/2). Agendando auto-recuperação cautelosa em 45s...`);

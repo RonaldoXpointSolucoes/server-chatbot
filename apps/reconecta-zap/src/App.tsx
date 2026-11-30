@@ -101,9 +101,17 @@ export default function App() {
 
   // Estados de Conexão
   const [connectMode, setConnectMode] = useState<'qr' | 'pairing'>('qr');
+  const connectModeRef = useRef<'qr' | 'pairing'>('qr');
+  useEffect(() => {
+    connectModeRef.current = connectMode;
+  }, [connectMode]);
   const [qrCodeData, setQrCodeData] = useState<string | null>(null);
   const [qrBase64, setQrBase64] = useState<string | null>(null);
   const [pairingCode, setPairingCode] = useState<string | null>(null);
+  const pairingCodeRef = useRef<string | null>(null);
+  useEffect(() => {
+    pairingCodeRef.current = pairingCode;
+  }, [pairingCode]);
   const [pairingPhone, setPairingPhone] = useState<string>('');
 
   const [actionLoading, setActionLoading] = useState<boolean>(false);
@@ -289,14 +297,16 @@ export default function App() {
     const view = connectionView(data);
     lastViewRef.current = view;
     setConnectionStatus(view.status);
-    setStatusStep(view.step);
-    setStatusMessage(view.message);
+    const keepingPairingCodeStep = !view.connected && !view.authenticating && Boolean(pairingCodeRef.current) && connectModeRef.current === 'pairing';
+    setStatusStep(keepingPairingCodeStep ? 3 : view.step);
+    setStatusMessage(keepingPairingCodeStep ? 'Código gerado! Digite o código de 8 dígitos no WhatsApp do seu celular.' : view.message);
     setEngineDiagnostic(data.diagnostic ? {...data.diagnostic,http:data.http} : null);
     if (view.qr) {
       if (view.qr.startsWith('data:image')) { setQrBase64(view.qr); setQrCodeData(null); }
       else { setQrCodeData(view.qr); setQrBase64(null); }
       setQrCountdown(qrSeconds(view.expiresAt));
     } else { setQrCodeData(null); setQrBase64(null); }
+    if (view.connected) setPairingCode(null);
     if (view.connected || view.authenticating || view.qr) setActionLoading(false);
     if (data.phone_number || data.phoneNumber || data.phone) setConnectedNumber(data.phone_number || data.phoneNumber || data.phone);
   }, []);
@@ -332,7 +342,7 @@ export default function App() {
     } finally { statusRequestRef.current = false; }
   }, [requestEngine, applyServerState]);
 
-  // QR renewal is owned by Baileys. Even a manual refresh first reads the current state.
+  // QR renewal is owned by Baileys; manual clicks recover stalled/expired attempts cleanly without breaking active handshakes.
   const handleGenerateQr = useCallback(async (_forceNew = false, isAuto = false) => {
     const inst = instanceRef.current;
     if (!inst?.id || isAutoGeneratingRef.current) return;
@@ -343,9 +353,24 @@ export default function App() {
     try {
       const view = await checkEngineStatus(inst);
       if (!view) throw new Error('Sem resposta do servidor. A sessão foi preservada; consulte os logs.');
-      if (!view.canStart) return;
-      const data = await requestEngine(inst, '/connect', { method:'POST', body:JSON.stringify({source:'reconecta_zap'}) });
+      if (view.connected || view.authenticating) return;
+      if (view.qr && !view.canStart) {
+        const secs = qrSeconds(view.expiresAt);
+        setStatusMessage(
+          secs > 0
+            ? `QR Code ativo conferido agora mesmo; o WhatsApp gera o próximo em até ${secs}s.`
+            : 'QR Code ativo conferido; aguardando o próximo QR do servidor WhatsApp.'
+        );
+        return;
+      }
+      const shouldForceReset = Boolean(_forceNew && !view.canStart && !view.qr && !view.authenticating);
+      if (!view.canStart && !shouldForceReset) return;
+      const data = await requestEngine(inst, '/connect', {
+        method: 'POST',
+        body: JSON.stringify({ source: 'reconecta_zap', forceReset: shouldForceReset })
+      });
       applyServerState(data);
+      setTimeout(() => { checkEngineStatus(inst); }, 900);
     } catch(e:any) {
       setError(e.message || 'Falha ao solicitar conexão.');
     } finally { setActionLoading(false); setIsRenewingAuto(false); isAutoGeneratingRef.current=false; }
@@ -395,6 +420,9 @@ export default function App() {
       setInstance(instData);
       instanceRef.current = instData;
       setConnectedNumber(instData.phone_number || null);
+      if (instData.phone_number) {
+        setPairingPhone((prev) => prev || String(instData.phone_number));
+      }
       setConnectionStatus(instData.status || 'disconnected');
 
       const current = await checkEngineStatus(instData);
@@ -466,9 +494,11 @@ export default function App() {
       
       const testText = `🧪 *Teste de Conexão ConectaZap*\n\n✅ *Status:* Conectado e Operacional\n📱 *Instância:* ${inst.display_name}\n📞 *Número:* +${connectedNumber || inst.phone_number || ''}\n⏰ *Data/Hora:* ${nowFormatted}\n\n_Mensagem de teste enviada com sucesso para o Suporte X-Point._`;
 
-      // 1ª Tentativa: Envio via rota REST pública /message/sendText
-      let res = await fetch(`${ENGINE_URL}/api/v1/message/sendText`, {
+      const targetBaseUrl = engineUrl(inst);
+      // 1ª Tentativa: Envio via rota REST pública /message/sendText/:instance montada na raiz do servidor
+      let res = await fetch(`${targetBaseUrl}/message/sendText/${inst.id}`, {
         method: 'POST',
+        signal: AbortSignal.timeout(15000),
         headers: {
           'Content-Type': 'application/json',
           'apikey': apiKey,
@@ -480,10 +510,11 @@ export default function App() {
         })
       });
 
-      // 2ª Tentativa (Fallback): Envio via rota /instances/:id/invoke
+      // 2ª Tentativa (Fallback): Envio via rota /api/v1/instances/:id/invoke
       if (!res.ok) {
-        res = await fetch(`${ENGINE_URL}/api/v1/instances/${inst.id}/invoke`, {
+        res = await fetch(`${targetBaseUrl}/api/v1/instances/${inst.id}/invoke`, {
           method: 'POST',
+          signal: AbortSignal.timeout(15000),
           headers: {
             'Content-Type': 'application/json',
             'apikey': apiKey,
@@ -499,10 +530,8 @@ export default function App() {
         });
       }
 
-      const rawJson = await res.json();
-      if (!res.ok) {
-        throw new Error(rawJson.error || rawJson.message || 'Falha ao enviar mensagem de teste.');
-      }
+      const data = await readEngineResponse(res);
+      void data;
 
       setTestSuccess(true);
       setTimeout(() => setTestSuccess(false), 6000);
@@ -534,28 +563,25 @@ export default function App() {
       setStatusMessage('Solicitando Código de Pareamento de 8 dígitos ao WhatsApp...');
 
       const cleanPhone = pairingPhone.replace(/\D/g, '');
-      const endpoint = `${engineUrl(inst)}/api/v1/instances/${inst.id}/pairing-code`;
+      const endpoint = `${engineUrl(inst)}/api/v1/instances/${inst.id}/pairing-code?force_new=true`;
 
       const res = await fetch(endpoint, {
         method: 'POST',
+        signal: AbortSignal.timeout(25000),
         headers: {
           'Content-Type': 'application/json',
           'x-tenant-id': tenantId,
           'apikey': apiKey
         },
-        body: JSON.stringify({ phone_number: cleanPhone, phoneNumber: cleanPhone })
+        body: JSON.stringify({ phone_number: cleanPhone, phoneNumber: cleanPhone, force_new: true })
       });
 
-      const rawJson = await res.json();
-      const data = rawJson.data || rawJson;
-
-      if (!res.ok) {
-        throw new Error(data.error || data.message || 'Falha ao gerar código de pareamento.');
-      }
+      const data = await readEngineResponse(res);
 
       if(data.diagnostic) setEngineDiagnostic(data.diagnostic);
       const code = data.code || data.pairingCode || data.pairing_code;
       if (code) {
+        pairingCodeRef.current = code;
         setPairingCode(code);
         setStatusStep(3);
         setStatusMessage('Código gerado! Digite o código no WhatsApp do seu celular.');
@@ -877,11 +903,24 @@ export default function App() {
 
         </div>
 
-        {/* Banner de Erro */}
-        {error && (
-          <div className="p-3.5 bg-rose-500/15 border border-rose-500/30 rounded-2xl text-rose-300 text-xs font-bold flex items-center gap-2.5 shadow-md">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
-            <span>{error}</span>
+        {/* Banner de Erro ou Sessão Expirada */}
+        {(error || (!isConnected && !qrBase64 && !qrCodeData && ['error', 'expired'].includes(engineDiagnostic?.phase || ''))) && (
+          <div className="p-3.5 bg-rose-500/15 border border-rose-500/30 rounded-2xl text-rose-300 text-xs font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-md">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+              <span className="leading-relaxed">
+                {error || engineDiagnostic?.lastDisconnect?.reason || statusMessage}
+              </span>
+            </div>
+            {!error && (
+              <button
+                onClick={() => handleGenerateQr(true, false)}
+                disabled={actionLoading}
+                className="px-3 py-1.5 bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 rounded-xl text-[10.5px] font-black uppercase tracking-wider shrink-0 transition-all cursor-pointer active:scale-95 disabled:opacity-50"
+              >
+                Gerar Novo QR Code
+              </button>
+            )}
           </div>
         )}
 

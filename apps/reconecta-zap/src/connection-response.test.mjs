@@ -23,3 +23,10 @@ test('live terminal or idle diagnostics outrank a persisted pending-sync marker'
     assert.equal(view.qr, null);
   }
 });
+
+test('connected state requires authentication even when legacy disconnected status lingers', () => {
+  const view = connectionView({ status: 'connected', is_authenticated: true, diagnostic: { phase: 'connected', authenticated: true } });
+  assert.equal(view.connected, true);
+  assert.equal(view.step, 4);
+  assert.equal(view.canStart, false);
+});
