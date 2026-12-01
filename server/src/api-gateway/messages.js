@@ -542,7 +542,7 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
         if (!rawTarget) {
             return res.json({ ok: true, cleared: true, triggered: false, reason: 'missing_contact_jid' });
         }
-        const jid = sock ? await resolveTargetJid(sock, rawTarget, tenantId) : (String(rawTarget).includes('@') ? rawTarget : `${String(rawTarget).replace(/\D/g, '')}@s.whatsapp.net`);
+        const jid = await resolveTargetJid(sock, rawTarget, tenantId);
         AutomationWorker.clearHumanPauseOverride?.(conversationId, jid, conv.contact_id, conv.instance_id);
 
         // 1. Prioridade para o FlowEngine (Fluxos Typebot ativos na empresa)

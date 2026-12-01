@@ -4,16 +4,24 @@ import defaultSessionManager, { isInstanceAllowedForNode, isSocketOpen as defaul
 import defaultQueueProcessor from '../session-manager/queue-processor.js';
 import { buildWhatsAppMessage } from '../session-manager/message-builder.js';
 import { createExternalMessageRouting } from './external-message-routing.js';
+import { persistSystemLog as defaultPersistSystemLog } from '../system-logger.js';
+import {
+    createExternalApiAudit,
+    redactDiagnosticSecrets
+} from './external-api-audit.js';
 import {
     extractPublicApiKey,
     extractSendTextPayload,
     extractTargetNumber,
+    isHealthySocket,
     isSafeExternalMediaUrl,
+    isUuidString,
     matchesInstanceIdentifier,
     normalizeAudioUploadMeta,
     normalizeInstanceSlug,
     parseCoordinate
 } from './public-rest-helpers.js';
+import { getBrPhoneVariants } from '../utils/brPhone.js';
 import multer from 'multer';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -31,10 +39,14 @@ export function createPublicRestRouter({
     nodeId = NODE_ID,
     isInstanceAllowed = isInstanceAllowedForNode,
     alphaUrl = process.env.BAILEYS_ALPHA_API_URL || process.env.ALPHA_API_URL,
-    isSocketOpenFn = defaultIsSocketOpen
+    isSocketOpenFn = defaultIsSocketOpen,
+    persistSystemLog = defaultPersistSystemLog,
+    externalAudit = null
 } = {}) {
 const router = express.Router();
 const routeExternalMessage = createExternalMessageRouting({ nodeId, isInstanceAllowed, alphaUrl });
+const audit = externalAudit || createExternalApiAudit({ supabase, sessionManager, persistSystemLog });
+const clientReportRateLimit = new Map();
 
 // Helper de obtenção de socket com retry, auto-reconnect e backoff inteligente
 async function getSocketWithRetry(tenantId, instanceId, maxRetries = 1) {
@@ -87,6 +99,14 @@ async function getSocketWithRetry(tenantId, instanceId, maxRetries = 1) {
 
     return null;
 }
+
+const API_FAST_SEND_OPTIONS = {
+    isAutomation: true,
+    skipDelay: true,
+    skipResolveJid: true,
+    maxAttempts: 1,
+    sendTimeoutMs: 10000
+};
 
 // Cache em memória para instâncias resolvidas (TTL 60s)
 const instanceResolutionCache = new Map();
@@ -141,11 +161,15 @@ async function resolveInstanceSmart(instanceName, preferredTenantId = null) {
         return data;
     }
 
-    // 5. Busca por telefone se cleanParam contiver dígitos de telefone
+    // 5. Busca por telefone se cleanParam contiver dígitos de telefone (suporta variações de DDI 55 e 8/9 dígitos em todo Brasil)
     const digitsOnly = cleanParam.replace(/\D/g, '');
     if (digitsOnly.length >= 8) {
+        const phoneVariants = getBrPhoneVariants(cleanParam);
+        const orFilter = (phoneVariants.length > 0 ? phoneVariants : [digitsOnly, `55${digitsOnly}`])
+            .map((v) => `phone_number.eq.${v}`)
+            .join(',');
         const { data: phoneMatches } = await applyTenant(supabase.from('whatsapp_instances').select(selectFields))
-            .or(`phone_number.eq.${digitsOnly},phone_number.eq.55${digitsOnly}`)
+            .or(orFilter)
             .limit(1);
         if (phoneMatches && phoneMatches.length > 0) {
             data = phoneMatches[0];
@@ -157,7 +181,7 @@ async function resolveInstanceSmart(instanceName, preferredTenantId = null) {
     // 6. Resolução por Slug Inteligente (Fuzzy / Normalized Matching)
     const targetSlug = normalizeInstanceSlug(cleanParam);
     if (targetSlug) {
-        const { data: allInstances } = await applyTenant(supabase.from('whatsapp_instances').select(selectFields)).limit(150);
+        const { data: allInstances } = await applyTenant(supabase.from('whatsapp_instances').select(selectFields)).limit(1000);
         if (allInstances && allInstances.length > 0) {
             const matched = allInstances.find(inst => normalizeInstanceSlug(inst.display_name) === targetSlug);
             if (matched) {
@@ -178,7 +202,12 @@ const requireApiKey = async (req, res, next) => {
 
     if (!apiKey) {
         console.warn(`[API Gateway] [Auth] ❌ Falha 401: Header 'apikey' ausente | Rota: ${req.method} ${req.originalUrl} | IP: ${originIp}`);
-        return res.status(401).json({ error: 'ApiKey header is missing.' });
+        return res.status(401).json({
+            error: 'ApiKey header is missing.',
+            code: 'APIKEY_HEADER_MISSING',
+            actionable_hint: 'Envie o cabeçalho "apikey: <SUA_CHAVE>" (ou "Authorization: Bearer <SUA_CHAVE>" caso um proxy corporativo esteja removendo cabeçalhos customizados).',
+            trace_id: req.traceId || null
+        });
     }
 
     // Se for rota de criação de instância, identificamos o inquilino por x-tenant-id
@@ -252,12 +281,22 @@ const requireApiKey = async (req, res, next) => {
         data = await resolveInstanceSmart(instanceName, null);
     }
 
+    // Se a ApiKey única já identificou exatamente uma instância e o integrador enviou um apelido/slug legado
+    // (ex: instância renomeada de "hbipizza" para "hbipizza2") que não colide com nenhuma outra caixa, mantém o envio ativo.
+    if (!data && keyedInstance && instanceName && !isUuidString(instanceName)) {
+        console.warn(`[API Gateway] [Auth] ⚠️ Identificador "${instanceName}" divergiu do nome atual "${keyedInstance.display_name}", mas a ApiKey pertence à instância ${keyedInstance.id}. Mantendo roteamento pela chave autenticada.`);
+        data = keyedInstance;
+    }
+
     if (!data) {
         const targetSlug = normalizeInstanceSlug(instanceName);
         console.info(`[API Gateway] [Auth] Falha 404: Instância "${instanceName}" (slug normalizado: "${targetSlug}") não encontrada no banco | Rota: ${req.method} ${req.originalUrl} | IP: ${originIp}`);
         return res.status(404).json({ 
             error: 'Instance not found.', 
-            message: `Instância "${instanceName}" não foi localizada no sistema. Verifique o identificador ou nome cadastrado.` 
+            code: 'INSTANCE_NOT_FOUND',
+            message: `Instância "${instanceName}" não foi localizada no sistema. Verifique o identificador ou nome cadastrado.`,
+            actionable_hint: 'Use exatamente o UUID da instância exibido no painel ReconectaZap ou ConectaZap.',
+            trace_id: req.traceId || null
         });
     }
 
@@ -271,7 +310,12 @@ const requireApiKey = async (req, res, next) => {
 
     if (req.authenticatedGlobalTenant && data.tenant_id !== req.authenticatedGlobalTenant) {
         console.warn(`[API Gateway] [Auth] ❌ Falha 401: Global ApiKey de outro tenant para instância ${data.id} ("${instanceName}") | IP: ${originIp}`);
-        return res.status(401).json({ error: 'Unauthorized ApiKey.' });
+        return res.status(401).json({
+            error: 'Unauthorized ApiKey.',
+            code: 'UNAUTHORIZED_APIKEY',
+            actionable_hint: 'Utilize a Chave de API específica desta instância (exibida no ReconectaZap).',
+            trace_id: req.traceId || null
+        });
     }
 
     // Busca a Global Api Key da empresa associada a esta instância específica
@@ -290,7 +334,12 @@ const requireApiKey = async (req, res, next) => {
     // Autoriza se for a ApiKey da Instância OU a Global Api Key da Empresa
     if (data.api_key !== apiKey && globalKey !== apiKey) {
         console.warn(`[API Gateway] [Auth] ❌ Falha 401: ApiKey inválida para instância ${data.id} ("${instanceName}") | IP: ${originIp}`);
-        return res.status(401).json({ error: 'Unauthorized ApiKey.' });
+        return res.status(401).json({
+            error: 'Unauthorized ApiKey.',
+            code: 'UNAUTHORIZED_APIKEY',
+            actionable_hint: 'Confira e copie novamente a Chave de API da instância no ReconectaZap.',
+            trace_id: req.traceId || null
+        });
     }
 
     req.instanceData = data;
@@ -581,8 +630,7 @@ router.post([
             throw sockErr;
         }
 
-        const hasCredsMe = Boolean(sock?.authState?.creds?.me?.id || sock?.user?.id);
-        const isHealthy = sock && isSocketOpenFn(sock) && hasCredsMe;
+        const isHealthy = isHealthySocket(sock, isSocketOpenFn);
 
         if (!isHealthy) {
             console.log(`[API Gateway] [sendText] 🔄 Socket em reconexão na RAM para ${id} ("${display_name}"). Enfileirando no outbox resiliente (wa_outgoing_messages)...`);
@@ -592,7 +640,7 @@ router.post([
                     targetJid,
                     type: 'text',
                     content: { text },
-                    options: { isAutomation: true, senderType: 'automation', isFallback: true, forceQueue: true, tenantId: tenant_id }
+                    options: { isAutomation: true, senderType: 'automation', isFallback: true, forceQueue: true, tenantId: tenant_id, rawNumber: String(number) }
                 });
                 if (queued?.key?.id) {
                     await markAutomationSent(id, queued);
@@ -623,7 +671,7 @@ router.post([
         }
         
         const remoteJid = await resolveTargetJid(sock, number, tenant_id);
-        const msgResult = await sock.sendMessage(remoteJid, { text }, { isAutomation: true, skipDelay: true });
+        const msgResult = await sock.sendMessage(remoteJid, { text }, API_FAST_SEND_OPTIONS);
 
         await markAutomationSent(id, msgResult);
 
@@ -945,8 +993,7 @@ async function handleSendMedia(req, res, forcedMediatype = null) {
             });
         }
 
-        const hasCredsMe = Boolean(sock?.authState?.creds?.me?.id || sock?.user?.id);
-        const isHealthy = sock && isSocketOpenFn(sock) && hasCredsMe;
+        const isHealthy = isHealthySocket(sock, isSocketOpenFn);
         const remoteJid = await resolveTargetJid(isHealthy ? sock : null, number, tenant_id);
 
         if (!isHealthy) {
@@ -979,13 +1026,13 @@ async function handleSendMedia(req, res, forcedMediatype = null) {
 
         let msgResult;
         try {
-            msgResult = await sock.sendMessage(remoteJid, messagePayload, { isAutomation: true });
+            msgResult = await sock.sendMessage(remoteJid, messagePayload, { ...API_FAST_SEND_OPTIONS, sendTimeoutMs: 12000 });
         } catch (sendErr) {
             console.warn(`[API Gateway] [sendMedia] Aviso na 1ª tentativa (${sendErr.message}). Retentando com socket renovado...`);
             const retrySock = await getSocketWithRetry(tenant_id, id, 2);
-            if (retrySock) {
+            if (isHealthySocket(retrySock, isSocketOpenFn)) {
                 try {
-                    msgResult = await retrySock.sendMessage(remoteJid, messagePayload, { isAutomation: true });
+                    msgResult = await retrySock.sendMessage(remoteJid, messagePayload, { ...API_FAST_SEND_OPTIONS, sendTimeoutMs: 8000 });
                 } catch (retryErr) {
                     console.warn(`[API Gateway] [sendMedia] 🔄 Enfileirando mídia no Outbox Resiliente após oscilação (${retryErr.message})...`);
                     const queuedMedia = await enqueueMediaOutbox(tenant_id, id, remoteJid, {
@@ -1133,7 +1180,7 @@ router.post(['/message/sendLocation', '/message/sendLocation/:instance'], requir
             throw sockErr;
         }
 
-        if (!sock) {
+        if (!isHealthySocket(sock, isSocketOpenFn)) {
             console.error(`[API Gateway] [sendLocation] ❌ Falha 503: Socket Offline/Reconectando na RAM | Instância: ${id} ("${display_name}") | Destino: ${number}`);
             return res.status(503).json({
                 error: 'WhatsApp socket offline or reconnecting for this instance.',
@@ -1146,7 +1193,7 @@ router.post(['/message/sendLocation', '/message/sendLocation/:instance'], requir
         const remoteJid = await resolveTargetJid(sock, number, tenant_id);
         const msgResult = await sock.sendMessage(remoteJid, {
             location: { degreesLatitude: latitude, degreesLongitude: longitude, name, address }
-        }, { isAutomation: true });
+        }, API_FAST_SEND_OPTIONS);
 
         await markAutomationSent(id, msgResult);
 
@@ -1220,7 +1267,7 @@ router.post(['/message/sendContact', '/message/sendContact/:instance'], requireA
             throw sockErr;
         }
 
-        if (!sock) {
+        if (!isHealthySocket(sock, isSocketOpenFn)) {
             console.error(`[API Gateway] [sendContact] ❌ Falha 503: Socket Offline/Reconectando na RAM | Instância: ${id} ("${display_name}") | Destino: ${number}`);
             return res.status(503).json({
                 error: 'WhatsApp socket offline or reconnecting for this instance.',
@@ -1241,7 +1288,7 @@ router.post(['/message/sendContact', '/message/sendContact/:instance'], requireA
                 displayName: contactName,
                 contacts: [{ vcard }]
             }
-        }, { isAutomation: true });
+        }, API_FAST_SEND_OPTIONS);
 
         await markAutomationSent(id, msgResult);
 
@@ -1321,7 +1368,7 @@ router.post(['/message/sendReaction', '/message/sendReaction/:instance'], requir
             throw sockErr;
         }
 
-        if (!sock) {
+        if (!isHealthySocket(sock, isSocketOpenFn)) {
             console.error(`[API Gateway] [sendReaction] ❌ Falha 503: Socket Offline/Reconectando na RAM | Instância: ${id} ("${display_name}") | Destino: ${number}`);
             return res.status(503).json({
                 error: 'WhatsApp socket offline or reconnecting for this instance.',
@@ -1338,7 +1385,7 @@ router.post(['/message/sendReaction', '/message/sendReaction/:instance'], requir
                 text: reaction,
                 key: { id: messageId, remoteJid, fromMe }
             }
-        }, { isAutomation: true });
+        }, API_FAST_SEND_OPTIONS);
 
         await markAutomationSent(id, msgResult);
 
@@ -1485,6 +1532,175 @@ router.get('/instance/:name/contacts', requireApiKey, async (req, res) => {
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
+});
+
+const CLIENT_REPORT_ADVICE = {
+    NODE_UNREACHABLE_CLIENT_BLOCKED: {
+        severity: 'warn',
+        treated: 'Esta estação não conseguiu acessar o servidor da API, embora o servidor principal esteja online. Provável bloqueio de DNS (.sslip.io), firewall corporativo ou proxy local.',
+        action: 'Orientar o cliente/TI a liberar o domínio da API na porta 443 (HTTPS) e testar DNS público (1.1.1.1 ou 8.8.8.8).'
+    },
+    CLIENT_CONNECTION_UNSTABLE_OR_SLOW: {
+        severity: 'warn',
+        treated: 'Conexão local do cliente apresentou alta latência ou perda de pacotes ao tentar alcançar a API.',
+        action: 'Orientar o cliente a verificar a estabilidade da internet na máquina de origem e aumentar o timeout HTTP do sistema externo para no mínimo 20-30s.'
+    },
+    PROXY_STRIPPED_APIKEY_HEADER: {
+        severity: 'warn',
+        treated: 'Proxy ou antivírus da rede do cliente bloqueou ou removeu o cabeçalho "apikey" da requisição.',
+        action: 'Orientar o integrador a enviar também no cabeçalho "Authorization: Bearer <CHAVE>" ou criar exceção para o header "apikey" no firewall/proxy.'
+    },
+    CLIENT_TLS_HANDSHAKE_FAILED: {
+        severity: 'warn',
+        treated: 'O sistema ou biblioteca HTTP da máquina do cliente falhou na negociação SSL/TLS 1.2+.',
+        action: 'Orientar a TI/integrador do cliente a habilitar TLS 1.2/1.3 no Windows/ERP (.NET/Java/cURL) e atualizar certificados raiz.'
+    },
+    CLIENT_OFFLINE: {
+        severity: 'warn',
+        treated: 'A estação do cliente está sem conectividade de internet no momento do teste.',
+        action: 'Orientar o cliente a verificar cabo de rede/Wi-Fi e acesso à internet na máquina onde roda a integração.'
+    },
+    EXTERNAL_API_HEALTHY_CHECK_ERP: {
+        severity: 'info',
+        treated: 'Servidor e rede desta estação responderam normalmente à sonda. O bloqueio está apenas na configuração interna do sistema externo.',
+        action: 'Conferir no sistema de terceiros do cliente: URL exata (/message/sendText/{ID}), método POST, Content-Type: application/json, chave de API e JSON válido.'
+    }
+};
+
+router.get(['/api/v1/public/network-probe', '/public/network-probe'], (req, res) => {
+    const rawIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || 'N/A';
+    const seenIp = String(rawIp).split(',')[0].trim();
+    const receivedKey = extractPublicApiKey(req.headers, req.query);
+    res.locals.externalAuditSkipStatus = true;
+    res.json({
+        ok: true,
+        serverOnline: true,
+        node: nodeId,
+        trace_id: req.traceId || null,
+        seen_ip: seenIp,
+        timestamp: new Date().toISOString(),
+        headers_received: {
+            apikey: Boolean(receivedKey),
+            authorization: Boolean(req.headers.authorization),
+            content_type: req.headers['content-type'] || null
+        }
+    });
+});
+
+router.post(['/message/probe', '/message/probe/:instance'], requireApiKey, routeExternalMessage, async (req, res) => {
+    const { id, tenant_id, display_name, status } = req.instanceData;
+    const localSession = sessionManager.sessions.get(id);
+    const localSock = localSession?.sock;
+    const hasCreds = Boolean(localSock?.authState?.creds?.me?.id || localSock?.user?.id);
+    const socketReady = Boolean(localSock && isSocketOpenFn(localSock) && hasCreds);
+    const receivedKey = extractPublicApiKey(req.headers, req.query);
+    res.locals.externalAuditSkipStatus = true;
+
+    return res.json({
+        ok: true,
+        dry_run: true,
+        instance_id: id,
+        tenant_id,
+        display_name,
+        db_status: status,
+        socket_ready: socketReady,
+        trace_id: req.traceId || null,
+        headers_received: {
+            apikey: Boolean(receivedKey),
+            authorization: Boolean(req.headers.authorization),
+            content_type: req.headers['content-type'] || null
+        },
+        message: socketReady
+            ? 'Conexão autenticada, payload válido e WhatsApp pronto para envio (teste seco sem disparo real).'
+            : `Autenticação OK, mas a instância "${display_name}" está "${status}" (WhatsApp não conectado no socket).`
+    });
+});
+
+router.post(['/api/v1/public/client-report', '/public/client-report'], async (req, res) => {
+    res.locals.externalAuditSkipStatus = true;
+    const rawIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || 'N/A';
+    const clientIp = String(rawIp).split(',')[0].trim();
+    const rateKey = `cr:${clientIp}`;
+    const now = Date.now();
+    const prevRate = clientReportRateLimit.get(rateKey) || [];
+    const recentRate = prevRate.filter((ts) => (now - ts) < 60000);
+    if (recentRate.length >= 15) {
+        return res.status(429).json({
+            error: 'Limite de envios de diagnóstico por minuto atingido.',
+            code: 'CLIENT_REPORT_RATE_LIMIT'
+        });
+    }
+    recentRate.push(now);
+    clientReportRateLimit.set(rateKey, recentRate);
+
+    const apiKey = extractPublicApiKey(req.headers, req.query) || String(req.body?.api_key || '').trim();
+    const instanceRef = String(req.body?.instance_id || req.body?.instance || req.params?.instance || '').trim();
+    if (!apiKey || !instanceRef) {
+        return res.status(401).json({
+            error: 'Unauthorized client diagnostic report.',
+            code: 'UNAUTHORIZED_CLIENT_REPORT'
+        });
+    }
+
+    const inst = await resolveInstanceSmart(instanceRef);
+    let authorized = Boolean(inst?.id && inst.api_key && inst.api_key === apiKey);
+    if (!authorized && inst?.tenant_id) {
+        const { data: comp } = await supabase
+            .from('companies')
+            .select('global_api_key')
+            .eq('id', inst.tenant_id)
+            .maybeSingle();
+        authorized = Boolean(comp?.global_api_key && comp.global_api_key === apiKey);
+    }
+
+    if (!authorized || !inst?.id) {
+        return res.status(401).json({
+            error: 'Unauthorized client diagnostic report.',
+            code: 'UNAUTHORIZED_CLIENT_REPORT'
+        });
+    }
+
+    const diagnosisCode = String(req.body?.diagnosis_code || 'CLIENT_EXTERNAL_FAULT').slice(0, 64).toUpperCase();
+    const advice = CLIENT_REPORT_ADVICE[diagnosisCode] || {
+        severity: 'warn',
+        treated: redactDiagnosticSecrets(req.body?.client_message || 'Falha isolada reportada pela máquina do cliente ao tentar comunicar com a API.', [apiKey]).slice(0, 400),
+        action: 'Analisar as métricas de DNS, TLS, proxy e timeout registradas no laudo da estação do cliente.'
+    };
+
+    const source = String(req.body?.source || 'external_station_probe').slice(0, 80);
+    const reportedVia = String(req.body?.reported_via || 'direct_node').slice(0, 40);
+    const clientSummary = redactDiagnosticSecrets(req.body?.client_message || advice.treated, [apiKey]).slice(0, 400);
+    const metrics = req.body?.metrics && typeof req.body.metrics === 'object' ? req.body.metrics : {};
+    const traceId = String(req.traceId || req.body?.trace_id || `PROBE-${Date.now().toString(36).toUpperCase()}`);
+
+    const { whatsappDelivery } = await audit.persistClientReport({
+        inst,
+        diagnosisCode,
+        severity: advice.severity,
+        clientSummary,
+        recommendedAction: advice.action,
+        treatedMessage: advice.treated,
+        source,
+        reportedVia,
+        clientIp: String(req.body?.client_ip || clientIp),
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 180),
+        metrics,
+        checks: Array.isArray(req.body?.checks) ? req.body.checks.slice(0, 12) : [],
+        traceId,
+        rawExtra: req.body?.extra_detail ? String(req.body.extra_detail) : ''
+    });
+
+    return res.json({
+        ok: true,
+        trace_id: traceId,
+        instance_id: inst.id,
+        display_name: inst.display_name,
+        diagnosis_code: diagnosisCode,
+        treated_message: advice.treated,
+        recommended_action: advice.action,
+        notified_support: Boolean(whatsappDelivery?.sent),
+        whatsapp_delivery: whatsappDelivery
+    });
 });
 
 // Rotas de compatibilidade para integradores de Bots (Typebot, EvolutionBot, Dify, Flowise, n8n, etc.)

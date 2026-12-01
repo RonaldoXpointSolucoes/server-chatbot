@@ -22,6 +22,7 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import apiGateway from './api-gateway/index.js';
 import publicRestRoutes from './api-gateway/public-rest.js';
+import { createExternalApiAudit } from './api-gateway/external-api-audit.js';
 import crmApiRoutes from './api-gateway/crm-api.js';
 import { setupSwagger } from './api-gateway/swagger.js';
 import systemLogger, { errorBuffer, persistSystemLog } from './system-logger.js';
@@ -107,9 +108,12 @@ process.on('unhandledRejection', (reason, promise) => {
     console.error('Unhandled Rejection at:', promise, 'reason:', reason);
 });
 
+const externalAudit = createExternalApiAudit({ supabase, sessionManager, persistSystemLog });
+
 app.use(cors({
     origin: '*',
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    exposedHeaders: ['X-Trace-Id', 'Server-Timing'],
     allowedHeaders: [
         'Content-Type',
         'Authorization',
@@ -118,6 +122,9 @@ app.use(cors({
         'apikey',
         'globalapikey',
         'x-trace-id',
+        'x-client-probe',
+        'X-Client-Probe',
+        'x-diagnostic-alert',
         'x-asts-test',
         'X-Asts-Test',
         'x-chatboot-shield',
@@ -132,6 +139,7 @@ app.use(cors({
     ]
 }));
 app.use(helmet());
+app.use(externalAudit.auditMiddleware);
 app.use(express.json({ limit: '100mb' }));
 app.use(express.urlencoded({ limit: '100mb', extended: true }));
 app.use(morgan('dev', {
@@ -495,14 +503,27 @@ app.use((req, res, next) => {
 
     res.status(404).json({
         error: 'Route not found',
+        code: 'ROUTE_NOT_FOUND',
+        actionable_hint: reqPath.includes('message') ? 'Confira o endpoint oficial: POST /message/sendText/{ID_DA_INSTANCIA}.' : undefined,
+        trace_id: req.traceId || null,
         method: req.method,
         path: req.originalUrl || req.path,
         timestamp: new Date().toISOString()
     });
 });
 
-// Middleware global de tratamento de erros (ex: Multer LIMIT_FILE_SIZE, Client Abort)
+// Middleware global de tratamento de erros (ex: Multer LIMIT_FILE_SIZE, Client Abort, JSON malformado)
 app.use((err, req, res, next) => {
+    if (err && typeof externalAudit?.handleExternalApiError === 'function') {
+        let delegated = true;
+        externalAudit.handleExternalApiError(err, req, res, () => {
+            delegated = false;
+        });
+        if (delegated || res.headersSent) {
+            return;
+        }
+    }
+
     // 1) Erro de tamanho de upload do Multer
     if (err.name === 'MulterError' || err.code === 'LIMIT_FILE_SIZE') {
         const isKnowledge = req.originalUrl && req.originalUrl.includes('/knowledge');

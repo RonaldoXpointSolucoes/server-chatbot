@@ -1,4 +1,22 @@
 import net from 'node:net';
+import { getBrPhoneVariants } from '../utils/brPhone.js';
+
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/**
+ * Indica se o identificador informado tem formato UUID.
+ */
+export function isUuidString(value) {
+    return typeof value === 'string' && UUID_RE.test(value.trim());
+}
+
+/**
+ * Verifica se o socket Baileys está aberto e autenticado com identidade válida.
+ */
+export function isHealthySocket(sock, isSocketOpenFn) {
+    if (!sock || typeof isSocketOpenFn !== 'function' || !isSocketOpenFn(sock)) return false;
+    return Boolean(sock?.authState?.creds?.me?.id || sock?.user?.id);
+}
 
 /**
  * Extrai a chave de API pública aceita nos endpoints externos (/message/*, /instance/*).
@@ -49,7 +67,9 @@ export function matchesInstanceIdentifier(inst, identifier) {
     const cleanDigits = clean.replace(/\D/g, '');
     const phoneDigits = String(inst.phone_number || '').replace(/\D/g, '');
     if (cleanDigits.length >= 8 && phoneDigits) {
-        if (phoneDigits === cleanDigits || phoneDigits === `55${cleanDigits}` || `55${phoneDigits}` === cleanDigits) {
+        const cleanVariants = new Set(getBrPhoneVariants(cleanDigits));
+        const instVariants = getBrPhoneVariants(phoneDigits);
+        if (instVariants.some((v) => cleanVariants.has(v))) {
             return true;
         }
     }

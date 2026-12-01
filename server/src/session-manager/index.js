@@ -2408,7 +2408,14 @@ class SessionManager {
                     const executeSend = async () => {
                         try {
                             let attempts = 0;
-                            const maxAttempts = 2; // Máximo 2 tentativas para falha rápida (<1.5s) e transição para outbox resiliente
+                            const requestedAttempts = Number(options?.maxAttempts);
+                            const maxAttempts = Number.isFinite(requestedAttempts)
+                                ? Math.min(Math.max(Math.trunc(requestedAttempts), 1), 2)
+                                : 2; // Máximo 2 tentativas para falha rápida (<1.5s) e transição para outbox resiliente
+                            const requestedSendTimeoutMs = Number(options?.sendTimeoutMs);
+                            const sendTimeoutMs = Number.isFinite(requestedSendTimeoutMs)
+                                ? Math.min(Math.max(requestedSendTimeoutMs, 3000), 20000)
+                                : 12000;
                             let lastError;
                             
                             while (attempts < maxAttempts) {
@@ -2488,7 +2495,7 @@ class SessionManager {
                                     }
                                     
                                     let targetJid = jid;
-                                    if (targetJid && typeof targetJid === 'string' && !targetJid.endsWith('@g.us')) {
+                                    if (targetJid && typeof targetJid === 'string' && !targetJid.endsWith('@g.us') && !options?.skipResolveJid) {
                                         targetJid = await resolveTargetJid(activeSock || sock, jid, tenantId);
                                     }
 
@@ -2510,7 +2517,7 @@ class SessionManager {
                                     const sendPromise = sendFn(targetJid, content, preDispatch.options);
                                     let sendTimeoutHandle = null;
                                     const timeoutPromise = new Promise((_, reject) => {
-                                        sendTimeoutHandle = setTimeout(() => reject(new Error('TIMEOUT_BAILEYS_SOCKET_SEND')), 12000);
+                                        sendTimeoutHandle = setTimeout(() => reject(new Error('TIMEOUT_BAILEYS_SOCKET_SEND')), sendTimeoutMs);
                                     });
                                     let result;
                                     try {
