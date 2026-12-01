@@ -28,6 +28,7 @@ import { setupSwagger } from './api-gateway/swagger.js';
 import systemLogger, { errorBuffer, persistSystemLog } from './system-logger.js';
 import { supabase, NODE_ID } from './supabase.js';
 import sessionManager, { HOMOLOG_ALLOWED_INSTANCES, isInstanceAllowedForNode } from './session-manager/index.js';
+import { shouldRecoverInstanceOnBoot } from './session-manager/wa-version.js';
 import snoozeManager from './snooze-manager.js';
 import pushService from './push-service/index.js';
 import queueProcessor from './session-manager/queue-processor.js';
@@ -1135,13 +1136,15 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
             if (isAlphaWorker && process.env.AUTO_START_ALPHA_ALL !== 'true') {
                 console.log("[Worker Boot/Alpha] Nó de Homologação/Alpha detectado. Auto-start restrito exclusivamente a instâncias de teste homologadas (FoodNext / Ronaldo-Web)...");
                 const testInstanceIds = HOMOLOG_ALLOWED_INSTANCES;
-                const { data: testLeases } = await supabase
+                const { data: rawTestLeases } = await supabase
                     .from('whatsapp_instances')
-                    .select('id, tenant_id, assigned_node_id, updated_at')
+                    .select('id, tenant_id, status, last_error, assigned_node_id, updated_at')
                     .in('id', testInstanceIds)
-                    .in('status', ['connected', 'connecting', 'qr_ready', 'reconnecting', 'reconnecting_local']);
+                    .in('status', ['connected', 'connecting', 'qr_ready', 'reconnecting', 'reconnecting_local', 'disconnected']);
 
-                if (testLeases && testLeases.length > 0) {
+                const testLeases = (rawTestLeases || []).filter(shouldRecoverInstanceOnBoot);
+
+                if (testLeases.length > 0) {
                     for (const instance of testLeases) {
                         const isProdActive = instance.assigned_node_id && 
                             (instance.assigned_node_id === 'production-worker' || instance.assigned_node_id.includes('prod')) &&
@@ -1159,13 +1162,15 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
                     }
                 }
             } else {
-                console.log("[Worker Boot/Produção] Buscando instâncias ativas para retomada de sockets...");
-                const { data: activeLeases } = await supabase
+                console.log("[Worker Boot/Produção] Buscando instâncias ativas e recuperáveis para retomada de sockets...");
+                const { data: rawActiveLeases } = await supabase
                     .from('whatsapp_instances')
-                    .select('id, tenant_id')
-                    .in('status', ['connected', 'connecting', 'qr_ready', 'reconnecting', 'reconnecting_local']);
+                    .select('id, tenant_id, status, last_error')
+                    .in('status', ['connected', 'connecting', 'qr_ready', 'reconnecting', 'reconnecting_local', 'disconnected']);
+
+                const activeLeases = (rawActiveLeases || []).filter(shouldRecoverInstanceOnBoot);
                     
-                if (activeLeases && activeLeases.length > 0) {
+                if (activeLeases.length > 0) {
                     console.log(`[Worker Boot/Produção] Retomando ${activeLeases.length} sockets em produção com throttling sequencial (1500ms)...`);
                     for (const instance of activeLeases) {
                         const isHomolog = HOMOLOG_ALLOWED_INSTANCES.includes(instance.id);

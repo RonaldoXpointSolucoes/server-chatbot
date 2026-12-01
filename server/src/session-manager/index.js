@@ -6,7 +6,8 @@ try {
 
 const instanceMutexStorage = new AsyncLocalStorage();
 
-import { makeWASocket, DisconnectReason, fetchLatestBaileysVersion, Browsers, getUrlInfo } from '@whiskeysockets/baileys';
+import { makeWASocket, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, Browsers, getUrlInfo } from '@whiskeysockets/baileys';
+import { getCachedBaileysVersion as fetchResilientWaVersion, invalidateBaileysVersionCache } from './wa-version.js';
 import { useSupabaseAuthState, flushPendingWrites, sessionCaches, clearInstanceMemoryCache, clearRecipientSession } from './auth.js';
 import eventProcessor, { EventProcessor } from '../event-processor/index.js';
 import { addLog } from '../system-logger.js';
@@ -121,29 +122,12 @@ export const waitForSocketOpen = (sock, timeoutMs = 12000) => {
     return waitPromise;
 };
 
-let cachedBaileysVersion = null;
-let lastVersionFetchTime = 0;
-
-async function getCachedBaileysVersion() {
-    const now = Date.now();
-    if (cachedBaileysVersion && (now - lastVersionFetchTime < 24 * 60 * 60 * 1000)) {
-        return cachedBaileysVersion;
-    }
-    try {
-        const fetchPromise = fetchLatestBaileysVersion();
-        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout')), 12000));
-        const res = await Promise.race([fetchPromise, timeoutPromise]);
-        if (res && res.version) {
-            cachedBaileysVersion = res;
-            lastVersionFetchTime = now;
-            return res;
-        }
-    } catch (e) {
-        console.log('[SessionManager] Usando versão padrão estável do Baileys (2.3000.x):', e.message);
-    }
-    cachedBaileysVersion = { version: [2, 3000, 1053614044], isLatest: true };
-    lastVersionFetchTime = now;
-    return cachedBaileysVersion;
+async function getCachedBaileysVersion(forceRefresh = false) {
+    return fetchResilientWaVersion({
+        fetchLatestWaWebVersionFn: fetchLatestWaWebVersion,
+        fetchLatestBaileysVersionFn: fetchLatestBaileysVersion,
+        forceRefresh
+    });
 }
 
 class SessionManager {
@@ -1651,6 +1635,11 @@ class SessionManager {
                         (reasonLower.includes('stream errored') && !reasonLower.includes('conflict'))
                     ) && (isFullyAuthenticated || isPairingPending || hasPairedCreds(state?.creds, sock?.user));
 
+                    if (status === 405) {
+                        console.warn(`[SessionManager] WhatsApp rejeitou revisão de protocolo (status 405) para ${instanceId}. Invalidando cache de versão WA Web para renovação imediata.`);
+                        invalidateBaileysVersionCache();
+                    }
+
                     const isStreamOscillation = !isConflict && !isBadSession && (
                         status === 503 || 
                         status === 502 || 
@@ -1984,6 +1973,7 @@ class SessionManager {
                                     last_error: 'Conexão interrompida após múltiplas oscilações de rede. Reconexão automática em andamento.',
                                     updated_at: new Date().toISOString()
                                 })
+                                .eq('id', instanceId)
                                 .then(() => {}, () => {});
                             eventProcessor.handleConnectionUpdate(tenantId, instanceId, {
                                 connection: 'close',
@@ -2041,6 +2031,7 @@ class SessionManager {
                                     last_error: 'Desconectada após 6 tentativas de reconexão. O sistema tentará restaurar automaticamente.',
                                     updated_at: new Date().toISOString()
                                 })
+                                .eq('id', instanceId)
                                 .then(() => {}, () => {});
                             eventProcessor.handleConnectionUpdate(tenantId, instanceId, {
                                 connection: 'close',
