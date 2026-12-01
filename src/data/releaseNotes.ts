@@ -712,6 +712,37 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.6.0',
+    date: '2026-12-01',
+    summary: 'Estabilidade Crítica E2E (Server v8.4.0 + App v8.6.0): Zero Perda de Mensagens na Fila Offline, Agendamentos Resilientes, Kanbans & Importação XLSX Blindada',
+    notes: [
+      {
+        id: 'fix-baileys-offline-batch-status-860',
+        category: 'fixes',
+        title: 'Fim das Mensagens Presas/Atrasadas por Lote Offline (>100) e Status Sem ACK (Backend v8.4.0)',
+        description: 'O motor WhatsApp (baileys-core) agora envia ACK para stanzas de status de nível superior (<status> / CB:status), solicita automaticamente todos os lotes offline subsequentes (<offline_batch count="100"/>) até concluir o catch-up, recarrega o pool completo de pre-keys (812) e protege mensagens offline atrasadas no EventProcessor para entrega imediata em tempo real.',
+        tag: 'CORREÇÃO CRÍTICA',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      },
+      {
+        id: 'fix-schedule-monitor-outbox-schema-860',
+        category: 'fixes',
+        title: 'Fallback de Agendamentos em wa_outgoing_messages e Exclusão de Quadro CRM',
+        description: 'Corrigido o schema de inserção de fallback do useScheduleMonitor para alinhar com as colunas reais de wa_outgoing_messages (body, message_type, response_type, options) e ajustada a gravação de auditoria na exclusão de quadros no CrmKanban para usar tratamento try/catch compatível com PostgREST.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      },
+      {
+        id: 'imp-env-api-domain-xlsx-build-860',
+        category: 'improvements',
+        title: 'Suporte ao Domínio Oficial api.xpointsolucoes.com.br e Build XLSX Sem Alertas',
+        description: 'Reconhecimento do domínio oficial https://api.xpointsolucoes.com.br na detecção automática do ambiente de produção (environmentService) e acesso seguro a exports CommonJS/ESM de planilhas em cashFileParsers/cashOoxmlDecrypt eliminando warnings no bundler.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      }
+    ]
+  },
+  {
     version: '8.5.9',
     date: '2026-12-01',
     summary: 'Conferência de Caixa 100%: Corte UTC 21h C6 Pay, Agenda Cross-Dias com Abatimento Parcial, Coerência N:1 e Roteiro Saúde do Caixa',

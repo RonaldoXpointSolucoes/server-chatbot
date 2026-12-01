@@ -1,6 +1,6 @@
 import * as XLSX from 'xlsx';
 
-const XLSXLib = XLSX?.CFB ? XLSX : (XLSX?.default || XLSX);
+const XLSXLib = XLSX?.CFB ? XLSX : (Reflect.get(XLSX, 'default') || XLSX);
 
 // S-box & inverse S-box para decifragem AES-ECB (ECMA-376 Standard Encryption)
 const INV_SBOX = new Uint8Array([

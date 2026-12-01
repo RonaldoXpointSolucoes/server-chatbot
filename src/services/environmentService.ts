@@ -9,6 +9,7 @@ export interface EnvironmentConfig {
 const CANDIDATES_PROD = [
   import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim(),
   'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io',
+  'https://api.xpointsolucoes.com.br',
   'https://api.xpointsolucoes.com',
   'http://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io'
 ].filter(Boolean) as string[];

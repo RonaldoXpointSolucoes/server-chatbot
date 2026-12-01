@@ -14,7 +14,7 @@ import {
   isLikelyC6PayFileName
 } from './cashFilePasswordHelper.mjs';
 
-const XLSXLib = (XLSX?.read && XLSX?.SSF && XLSX?.utils) ? XLSX : (XLSX?.default || XLSX);
+const XLSXLib = (XLSX?.read && XLSX?.SSF && XLSX?.utils) ? XLSX : (Reflect.get(XLSX, 'default') || XLSX);
 
 /**
  * Converte strings monetárias brasileiras/americanas ou números JS para centavos inteiros.

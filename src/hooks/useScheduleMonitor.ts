@@ -96,19 +96,26 @@ export function useScheduleMonitor() {
                 );
               } catch {
                 const dispatchNow = new Date().toISOString();
+                const hasMedia = Boolean(claimed.media_url);
+                const normalizedMediaType = claimed.media_type ? String(claimed.media_type).trim().toLowerCase() : null;
                 const { error: outErr } = await supabase
                   .from('wa_outgoing_messages')
                   .insert([{
                     tenant_id: tenantId,
                     instance_id: resolvedInstanceId,
                     chat_jid: claimed.chat_jid,
-                    content: claimed.message_text,
+                    message_type: hasMedia ? 'media' : 'text',
+                    body: claimed.message_text ?? '',
                     media_url: claimed.media_url || null,
-                    media_type: claimed.media_type || null,
+                    response_type: 'STANDARD',
+                    options: {
+                      scheduledMessageId: claimed.id,
+                      ...(hasMedia && normalizedMediaType ? { messageType: normalizedMediaType } : {}),
+                      ...(hasMedia && claimed.media_name ? { fileName: claimed.media_name } : {})
+                    },
                     status: 'pending',
                     priority: 5,
                     attempts: 0,
-                    max_attempts: 3,
                     scheduled_at: dispatchNow,
                     created_at: dispatchNow
                   }]);

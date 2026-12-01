@@ -1603,14 +1603,19 @@ export default function CrmKanban() {
         deleted_at: new Date().toISOString()
       };
 
-      await supabase.from('system_logs').insert([{
-        type: 'CRM Board Deletion',
-        message: `Quadro "${board.name}" (ID: ${board.id}) e ${totalLeadsCount} leads foram permanentemente excluídos por ${currentUserName} (${currentUserEmail || 'admin'}).`,
-        level: 'warn',
-        payload: auditPayload,
-        company_id: tenantId,
-        created_at: new Date().toISOString()
-      }]).catch(logErr => console.warn('[CrmKanban] Falha silenciosa no audit log:', logErr));
+      try {
+        const { error: logErr } = await supabase.from('system_logs').insert([{
+          type: 'CRM Board Deletion',
+          message: `Quadro "${board.name}" (ID: ${board.id}) e ${totalLeadsCount} leads foram permanentemente excluídos por ${currentUserName} (${currentUserEmail || 'admin'}).`,
+          level: 'warn',
+          payload: auditPayload,
+          company_id: tenantId,
+          created_at: new Date().toISOString()
+        }]);
+        if (logErr) console.warn('[CrmKanban] Falha silenciosa no audit log:', logErr);
+      } catch (logErr) {
+        console.warn('[CrmKanban] Falha silenciosa no audit log:', logErr);
+      }
 
       // 4. Limpeza de rascunhos locais e preferências de colapso de colunas
       try {
