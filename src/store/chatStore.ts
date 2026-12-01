@@ -146,12 +146,15 @@ import {
   buildConversationsDbUpdatePayload,
   resolveValidMessageInstanceUuid,
   shouldEmitSnoozeReopenSystemMessage,
-  resolveSystemMessageConversationId
+  resolveSystemMessageConversationId,
+  areInstanceIdsShared,
+  resolveSharedContactBotStatusSync,
+  shouldIsolateRealtimeContactBotFields
 } from '../utils/conversationFieldUpdate.mjs';
 
 const triggerBackendCancelAiImmediately = (
   tenantId: string | undefined,
-  opts: { conversationId?: string; contactId?: string; remoteJid?: string; reason?: string }
+  opts: { conversationId?: string; instanceId?: string; contactId?: string; remoteJid?: string; reason?: string }
 ) => {
   if (!tenantId) return;
   try {
@@ -181,9 +184,16 @@ const autoPauseAiOnOperatorSend = (state: any, contact: any, contactId: string) 
   }
   if (action.shouldCancelBackend) {
     const realContactId = getRealContactId(contactId);
+    const instFromContact = getInstanceIdFromContact(contactId);
+    const instanceUuid = resolveValidMessageInstanceUuid({
+      cachedUuid: instFromContact ? instanceCache.getId(instFromContact) : null,
+      instId: instFromContact,
+      contactInstanceId: contact?.instance_id
+    });
     const validConvId = contact?.conv_id && isValidUuid(contact.conv_id) ? contact.conv_id : undefined;
     triggerBackendCancelAiImmediately(state.tenantInfo?.id, {
       conversationId: validConvId,
+      instanceId: instanceUuid || undefined,
       contactId: realContactId,
       remoteJid: contact?.phone ? `${String(contact.phone).replace(/\D/g, '')}@s.whatsapp.net` : undefined,
       reason: 'envio_operador_ui'
@@ -560,6 +570,45 @@ export const instanceCache = {
     if (!identifier) return null;
     if (identifier.includes('-')) return identifier;
     return this.byName[identifier.toLowerCase()] || null;
+  }
+};
+
+const collectLocalContactInstanceIds = (contactsList: any[], realContactId: string): string[] => {
+  const ids: string[] = [];
+  for (const item of contactsList || []) {
+    if (!item || getRealContactId(item.id) !== realContactId) continue;
+    const inst = item.instance_id || getInstanceIdFromContact(item.id);
+    const resolved = (inst ? instanceCache.getId(inst) : null) || (inst && isValidUuid(inst) ? inst : null);
+    if (resolved) ids.push(resolved);
+  }
+  return ids;
+};
+
+const isContactSharedInStoreOrDb = async (
+  tenantId: string | undefined,
+  realContactId: string,
+  currentInstanceUuid: string | null,
+  contactsList: any[]
+): Promise<boolean> => {
+  const localIds = collectLocalContactInstanceIds(contactsList, realContactId);
+  if (areInstanceIdsShared({ knownInstanceIds: localIds, currentInstanceId: currentInstanceUuid })) {
+    return true;
+  }
+  if (!tenantId) return false;
+  try {
+    const { data: siblingConvs } = await supabase
+      .from('conversations')
+      .select('instance_id')
+      .eq('tenant_id', tenantId)
+      .eq('contact_id', realContactId)
+      .limit(10);
+    const dbIds = (siblingConvs || []).map((c: any) => c?.instance_id).filter(Boolean);
+    return areInstanceIdsShared({
+      knownInstanceIds: [...localIds, ...dbIds],
+      currentInstanceId: currentInstanceUuid
+    });
+  } catch {
+    return localIds.length > 1;
   }
 };
 
@@ -4779,20 +4828,40 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   setBotStatus: async (contactId, status) => {
+    const prevSnapshot = get().contacts.find((c) => c.id === contactId);
     // Atualiza otimista
     set((state) => ({
       contacts: state.contacts.map((c) => c.id === contactId ? { ...c, bot_status: status, ai_paused: status === 'paused' } : c)
     }));
-    // Assíncrono no DB
-    await supabase.from('contacts').update({ bot_status: status }).eq('id', getRealContactId(contactId));
 
     try {
       const realContactId = getRealContactId(contactId);
       const instId = getInstanceIdFromContact(contactId);
       const tenant = get().tenantInfo;
+      const resolvedInstId = tenant ? await resolveInstanceUuid(tenant.id, instId) : null;
+      const effectiveInstUuid = resolveValidMessageInstanceUuid({
+        cachedUuid: resolvedInstId,
+        instId,
+        contactInstanceId: prevSnapshot?.instance_id
+      });
+      const isSharedAcrossInstances = await isContactSharedInStoreOrDb(
+        tenant?.id,
+        realContactId,
+        effectiveInstUuid,
+        get().contacts
+      );
+      const syncPlan = resolveSharedContactBotStatusSync({
+        aiPaused: status === 'paused',
+        aiPausedUntil: null,
+        isSharedAcrossInstances,
+        prevBotStatus: prevSnapshot?.bot_status,
+        prevBotPausedUntil: prevSnapshot?.bot_paused_until
+      });
+      if (syncPlan.shouldUpdateContact && syncPlan.botStatusPayload) {
+        await supabase.from('contacts').update({ bot_status: syncPlan.botStatusPayload.bot_status }).eq('id', realContactId);
+      }
       if (tenant) {
         let query = supabase.from('conversations').select('id').eq('contact_id', realContactId).eq('tenant_id', tenant.id);
-        const resolvedInstId = await resolveInstanceUuid(tenant.id, instId);
         if (resolvedInstId) query = query.eq('instance_id', resolvedInstId);
         const { data: conv } = await query.order('last_message_at', { ascending: false }).limit(1).single();
         if (conv) {
@@ -5245,6 +5314,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const contactPhoneMatch = contact.phone || (contact.whatsapp_jid ? contact.whatsapp_jid.split('@')[0] : null);
       const realContactId = getRealContactId(contact.id);
       const isCompositePayload = String(contact.id || '').includes('_') || Boolean(contact.conv_id);
+      const isSharedInStore = areInstanceIdsShared({
+        knownInstanceIds: collectLocalContactInstanceIds(state.contacts, realContactId)
+      });
+      const isolateGenericBotFields = shouldIsolateRealtimeContactBotFields({
+        isCompositePayload,
+        isSharedAcrossInstances: isSharedInStore,
+        incomingContact: contact
+      });
 
       let foundAny = false;
       const updatedContacts = state.contacts.map((c) => {
@@ -5297,6 +5374,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
             name: finalName,
             avatar: contact.profile_picture_url || contact.avatar || c.avatar || `https://ui-avatars.com/api/?name=${encodeURIComponent(finalName || contactPhoneMatch || 'U')}&background=random&color=fff`,
             conv_labels: conv_labels,
+            ...(isolateGenericBotFields ? {
+              bot_status: c.bot_status,
+              bot_paused_until: c.bot_paused_until
+            } : {}),
             // PROTEÇÃO CRÍTICA DE UNREAD E CONVERSA: A tabela `public.contacts` possui uma coluna legada `unread: 0`.
             // Nunca permitir que um UPDATE genérico da tabela `contacts` zere `c.unread` ou apague o estado da conversa!
             unread: isCompositePayload && typeof contact.unread === 'number'
@@ -5648,6 +5729,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
 
       const explicitResumeOnResolve = Boolean(options?.forceReactivateAi && reactivateAi && hadRecentHumanCooldown && !nextAiPaused && conv?.id);
+      const effectiveResolveInstUuid = resolveValidMessageInstanceUuid({
+        cachedUuid: resolvedInstId,
+        instId,
+        contactInstanceId: conv?.instance_id || targetContact?.instance_id
+      });
+      const isSharedAcrossInstances = await isContactSharedInStoreOrDb(
+        tenantInfo.id,
+        realContactId,
+        effectiveResolveInstUuid,
+        get().contacts
+      );
+      const contactBotSync = resolveSharedContactBotStatusSync({
+        aiPaused: nextBotStatus === 'paused' || Boolean(nextBotPausedUntil),
+        aiPausedUntil: nextBotPausedUntil,
+        isSharedAcrossInstances,
+        prevBotStatus: prevContactSnapshot?.bot_status,
+        prevBotPausedUntil: prevContactSnapshot?.bot_paused_until
+      });
 
       const [msgRes, contactUpdRes, convUpdRes] = await Promise.all([
         conv
@@ -5660,13 +5759,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
               instance_id: conv.instance_id || resolvedInstId
             }).select().single()
           : Promise.resolve({ data: null, error: null }),
-        supabase
-          .from('contacts')
-          .update({
-            bot_status: nextBotStatus,
-            bot_paused_until: nextBotPausedUntil
-          })
-          .eq('id', realContactId),
+        contactBotSync.shouldUpdateContact && contactBotSync.botStatusPayload
+          ? supabase
+              .from('contacts')
+              .update(contactBotSync.botStatusPayload)
+              .eq('id', realContactId)
+          : Promise.resolve({ error: null }),
         convUpdatePromise
       ]);
 
@@ -8325,11 +8423,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const knownConvId = prevContactSnapshot?.conv_id && isValidUuid(prevContactSnapshot.conv_id)
       ? prevContactSnapshot.conv_id
       : null;
+    const earlyInstId = getInstanceIdFromContact(contactId);
+    const earlyCachedInstUuid = earlyInstId ? instanceCache.getId(earlyInstId) : null;
+    const earlyInstUuid = resolveValidMessageInstanceUuid({
+      cachedUuid: earlyCachedInstUuid,
+      instId: earlyInstId,
+      contactInstanceId: prevContactSnapshot?.instance_id
+    });
 
     // Cancela IA imediatamente na memória do servidor (0ms, sem aguardar roundtrip no Supabase)
     if (payload.ai_paused) {
       triggerBackendCancelAiImmediately(tenant.id, {
         conversationId: knownConvId || undefined,
+        instanceId: earlyInstUuid || undefined,
         contactId: realContactId,
         remoteJid: prevContactSnapshot?.phone ? `${String(prevContactSnapshot.phone).replace(/\D/g, '')}@s.whatsapp.net` : undefined,
         reason: payload.ai_paused_until ? 'pausa_temporaria_ui' : 'pausa_definitiva_ui'
@@ -8444,13 +8550,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
       };
 
       if ('ai_paused' in payload) {
-        const botStatusPayload: any = {
-          bot_status: payload.ai_paused && !payload.ai_paused_until ? 'paused' : 'active',
-          bot_paused_until: payload.ai_paused_until || null
-        };
-        const { error: contactUpdErr } = await supabase.from('contacts').update(botStatusPayload).eq('id', realContactId);
-        if (contactUpdErr) {
-          console.warn('[updateConversationField] Aviso ao atualizar status de bot no contato:', contactUpdErr.message);
+        const isSharedAcrossInstances = await isContactSharedInStoreOrDb(
+          tenant.id,
+          realContactId,
+          safeMsgInstanceId || earlyInstUuid,
+          currentContacts
+        );
+        const contactBotSync = resolveSharedContactBotStatusSync({
+          aiPaused: Boolean(payload.ai_paused),
+          aiPausedUntil: payload.ai_paused_until || null,
+          isSharedAcrossInstances,
+          prevBotStatus: prevContactSnapshot?.bot_status,
+          prevBotPausedUntil: prevContactSnapshot?.bot_paused_until
+        });
+        if (contactBotSync.shouldUpdateContact && contactBotSync.botStatusPayload) {
+          const { error: contactUpdErr } = await supabase.from('contacts').update(contactBotSync.botStatusPayload).eq('id', realContactId);
+          if (contactUpdErr) {
+            console.warn('[updateConversationField] Aviso ao atualizar status de bot no contato:', contactUpdErr.message);
+          }
         }
 
         // Insere log/mensagem de sistema apenas quando há mudança real de estado
@@ -8477,6 +8594,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (payload.ai_paused && !knownConvId) {
           triggerBackendCancelAiImmediately(tenant.id, {
             conversationId: convId,
+            instanceId: safeMsgInstanceId || earlyInstUuid || undefined,
             contactId: realContactId,
             remoteJid: contact?.phone ? `${String(contact.phone).replace(/\D/g, '')}@s.whatsapp.net` : undefined,
             reason: payload.ai_paused_until ? 'pausa_temporaria_ui' : 'pausa_definitiva_ui'
@@ -9755,6 +9873,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
               assigned_to: conv.assigned_to,
               unread: conv.unread_count || 0,
               instance_id: instanceId,
+              ai_paused: Boolean(conv.ai_paused),
+              ai_paused_manually: Boolean(conv.ai_paused_manually),
               messages: [],
               lastMsgTimestamp: conv.last_message_at ? new Date(conv.last_message_at).getTime() : Date.now()
             };

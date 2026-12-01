@@ -92,6 +92,22 @@ export function resolveBotDomainCapabilities({
     hasOrderEndpoint
   );
 
+  const docUrl = String(bs.totem_site_url || cs.totem_site_url || cs.documentationLink || cs.siteUrl || '')
+    .replace(/\/+$/, '')
+    .trim();
+  const rawBotEndpoints = Array.isArray(bs.enabled_endpoints) ? bs.enabled_endpoints : [];
+  const hasTotemSiteSignal = /totem\.xpoint/i.test(docUrl) || Boolean(bs.totem_pro_enabled || cs.totem_pro_enabled);
+  const allowTotemProTools = hasTotemSiteSignal || rawBotEndpoints.includes('totem_pro');
+  const totemSiteUrl = allowTotemProTools ? (docUrl || 'https://totem.xpointsolucoes.com.br') : docUrl;
+  const explicitSelfServiceDisabled =
+    bs.ai_24_7 === false ||
+    bs.self_service_24_7 === false ||
+    cs.ai_24_7 === false ||
+    cs.ai_24_7_self_service === false;
+  const is24x7SelfServiceAi =
+    !explicitSelfServiceDisabled &&
+    (nonFoodCategory || allowTotemProTools || bs.ai_24_7 === true || cs.ai_24_7_self_service === true);
+
   return {
     category,
     isExplicitNonFoodCategory: nonFoodCategory,
@@ -103,6 +119,78 @@ export function resolveBotDomainCapabilities({
     allowRealtimeOrderDraft,
     effectiveLinkCardapio,
     shouldSyncCardapio: !nonFoodCategory && Boolean(rawLinkCardapio && String(cs.cardapio_json_url || '').trim()),
-    shouldExcludeGastrofoodAutoHealRag: nonFoodCategory || (!hasFoodTenantSignals && !hasMenuEndpoint && !hasOrderEndpoint)
+    shouldExcludeGastrofoodAutoHealRag: nonFoodCategory || (!hasFoodTenantSignals && !hasMenuEndpoint && !hasOrderEndpoint),
+    is24x7SelfServiceAi,
+    allowTotemProTools,
+    totemSiteUrl
   };
+}
+
+/**
+ * Gera o prompt de orquestração adaptado ao domínio da empresa (B2B/Totem vs Gastronomia)
+ * sem acoplar regras de cardápio/hamburgueria a tenants não alimentícios.
+ */
+export function buildBotRoutingPrompt({
+  candidates = [],
+  historyText = '',
+  textMessage = '',
+  orchestratorInstructions = '',
+  companySettings = null,
+  outputMode = 'id_only'
+} = {}) {
+  const cs = companySettings && typeof companySettings === 'object' ? companySettings : {};
+  const nonFood = isExplicitNonFoodCategory(cs);
+  const roleBlob = candidates.map((b) => `${b?.name || ''} ${b?.role || ''} ${b?.category || ''}`).join(' ').toLowerCase();
+  const hasB2BCommercialRoles =
+    nonFood ||
+    roleBlob.includes('qualificador') ||
+    roleBlob.includes('sdr') ||
+    roleBlob.includes('closer') ||
+    roleBlob.includes('recuperador') ||
+    roleBlob.includes('agendador') ||
+    roleBlob.includes('pós-venda') ||
+    roleBlob.includes('pos-venda') ||
+    roleBlob.includes('encantador') ||
+    /totem\.xpoint/i.test(String(cs.documentationLink || cs.totem_site_url || ''));
+
+  const agentList = candidates
+    .map((b) => `- ID: "${b.id}" | Nome: "${b.name}" | Descrição: "${b.description || 'Sem descrição.'}"`)
+    .join('\n');
+
+  const routingRules = hasB2BCommercialRoles
+    ? [
+        'Regras fundamentais de roteamento (Autoatendimento Comercial B2B / Totem Pro 24/7):',
+        '1. Primeiro Contato / Saudação Inicial Genérica: Mensagens APENAS de cumprimento ("olá", "oi", "bom dia", "boa noite", "tudo bem?") sem pergunta direta de preço/produto/pedido devem ir para o Qualificador de Leads / SDR (ou Recepção).',
+        '2. Preços, Catálogo, Configurador, Frete por CEP, Orçamentos e Fechamento de Compra (PIX/Cartão): Mensagens perguntando valores ("quanto custa o gabinete", "valor do totem", "quais modelos", "frete para CEP", "quero comprar", "gerar link", "fazer pedido") devem ir OBRIGATORIAMENTE para o Closer de Vendas (Vendas & Orçamentos), mesmo fora do horário comercial presencial.',
+        '3. Objeções, Negociação de Valor, Indecisão ou Follow-up: Mensagens questionando custo, pedindo condição especial, desconto ou retomando proposta ("tá caro", "vou pensar", "consigo só o gabinete?", "tem 50%+50%?") devem ir para o Recuperador de Propostas Comerciais.',
+        '4. Agendamento de Reunião Técnica / Visita ao Showroom: Mensagens pedindo reunião por vídeo/Google Meet ou visita presencial à fábrica devem ir para o Agendador de Reuniões Comerciais.',
+        '5. Pós-Venda, Rastreamento, Montagem, Drivers/Windows, Garantia ou Pedido Existente: Mensagens de quem já comprou ou pede rastreio/status do pedido/suporte técnico devem ir para o Encantador de Clientes (Pós-Venda).',
+        '6. Continuidade de Fluxo Ativo: Respostas curtas com dados solicitados (CEP, cor, modelo, CNPJ/CPF, e-mail, forma de pagamento) devem permanecer no especialista que estava conduzindo a última resposta no histórico.'
+      ].join('\n')
+    : [
+        'Regras fundamentais e estritas de roteamento:',
+        '1. Saudação inicial pura / Abertura sem pedido nem dúvida específica: Se a mensagem for APENAS um cumprimento inicial ou abertura genérica (ex: "olá", "oi", "boa noite", "bom dia", "tudo bem?", "estão abertos?") e ainda NÃO houver pedido em andamento nesta sessão, roteie para o robô de Recepção/Acolhimento (ex: "Luna Recepção").',
+        '2. Pedido de Cardápio ou Dúvidas sobre Produtos: Se o cliente pedir para ver o cardápio/menu (ex: "gostaria do cardápio", "manda o cardápio", "cardápio", "menu") ou tirar dúvidas sobre opções, sabores, ingredientes, preços ou combos SEM ainda estar fechando itens específicos, roteie para o robô de Cardápio/Menu (ex: "Luna Menu").',
+        '3. Montagem e Fechamento de Pedido (Prioridade de Continuidade): Se o cliente disser o que quer pedir/comprar OU se no histórico desta sessão o especialista de pedidos ("Luna Pedido") já estiver conduzindo a escolha de adicionais, entrega/retirada, CEP/endereço, forma de pagamento ou confirmação final, mantenha OBRIGATORIAMENTE com o robô de pedido ("Luna Pedido").',
+        '4. Atendimento Humano / Problemas Graves: Se o cliente pedir expressamente para falar com um atendente humano ou relatar reclamação grave, priorize o especialista correspondente ou mantenha o especialista atual para acionar a transferência humana.',
+        '5. Estabilidade: Evite trocar de especialista sem mudança clara de intenção do cliente.'
+      ].join('\n');
+
+  const responseInstruction =
+    outputMode === 'json'
+      ? `Responda ESTRITAMENTE em formato JSON válido sem markdown:\n{\n  "intent": "classificação curta da intenção",\n  "agentId": "id_do_robô_escolhido",\n  "reasoning": "Justificativa objetiva de um parágrafo"\n}`
+      : `Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Exemplo: ${candidates[0]?.id || ''}`;
+
+  return `Você é o Orquestrador de atendimento inteligente. Analise a mensagem atual do cliente e o histórico da sessão ativa para escolher qual agente especialista deve responder agora.
+
+Agentes especialistas disponíveis para responder:
+${agentList}
+${historyText ? `\n${historyText}\n` : ''}
+Mensagem atual do cliente:
+"${textMessage}"
+
+${routingRules}
+${orchestratorInstructions ? `\nDiretrizes adicionais do Orquestrador:\n${orchestratorInstructions}\n` : ''}
+
+${responseInstruction}`;
 }

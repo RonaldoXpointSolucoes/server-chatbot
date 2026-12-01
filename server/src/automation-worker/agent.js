@@ -45,8 +45,18 @@ import {
 } from './contact-address-memory.js';
 import {
   isExplicitNonFoodCategory,
-  resolveBotDomainCapabilities
+  resolveBotDomainCapabilities,
+  buildBotRoutingPrompt
 } from './domain-capabilities.js';
+import {
+  resolveTotemSiteBaseUrl,
+  resolveTotemApiKey,
+  getCatalogSummary,
+  quoteShipping,
+  quoteTotemAndShare,
+  createTotemOrder,
+  lookupTotemOrderStatus
+} from './totem-pro-integration.js';
 
 const tenantStorage = new AsyncLocalStorage();
 
@@ -1740,6 +1750,10 @@ class AutomationWorker {
 
             const businessName = companySettings?.nome_ia || companyName || 'nosso estabelecimento';
             const linkCardapio = (companySettings?.link_cardapio || vars?.linkCardapio || '').replace(/\/+$/, '').trim();
+            const contingencyCaps = resolveBotDomainCapabilities({ companySettings });
+            const totemUrl = contingencyCaps.totemSiteUrl
+                ? `${contingencyCaps.totemSiteUrl}/monte-seu-totem?modelo=cabinet-wall&etapa=1&cor=color-white`
+                : '';
             const rawMsg = (textMessage || '').trim();
             const normalized = rawMsg
                 .toLowerCase()
@@ -1789,10 +1803,16 @@ class AutomationWorker {
             }
 
             // 2. INTENÇÃO DE CARDÁPIO / PRODUTOS / PREÇOS
-            const isCardapioIntent = /\b(cardapio|cardap|menu|catalogo|precos?|produtos?|lanches?|pizzas?|opcoes|sabores|o que tem|o que voces tem|manda o cardapio|ver o cardapio|enviar o cardapio|me manda o cardapio|pode me mandar o cardapio|poderia me enviar o cardapio)\b/i.test(normalized);
+            const isCardapioIntent = /\b(cardapio|cardap|menu|catalogo|precos?|preco|valores|valor|quanto custa|produtos?|totem|gabinete|lanches?|pizzas?|opcoes|sabores|o que tem|o que voces tem|manda o cardapio|ver o cardapio)\b/i.test(normalized);
             if (isCardapioIntent) {
-                if (linkCardapio) {
+                if (contingencyCaps.allowTotemProTools) {
+                    return `Olá! 👋 Nosso atendimento digital funciona 24 horas.\n\nVocê pode montar seu Totem de Autoatendimento com valores atualizados, cores e frete em tempo real no configurador oficial:\n👉 ${totemUrl}\n\nSe quiser, me diga qual modelo prefere (*Parede*, *Balcão* ou *Piso*) e seu CEP para eu já calcular aqui!`;
+                }
+                if (linkCardapio && !contingencyCaps.isExplicitNonFoodCategory) {
                     return `Olá! 👋 Segue o nosso cardápio digital completo para você conferir nossos produtos e promoções:\n\n👉 ${linkCardapio}\n\nFique à vontade para escolher seus favoritos! Se precisar de ajuda para fechar o pedido ou tiver alguma dúvida, é só me avisar por aqui. 😊`;
+                }
+                if (contingencyCaps.isExplicitNonFoodCategory) {
+                    return `Olá! 👋 Estamos disponíveis 24h por aqui para te passar valores e configurar a melhor solução para a sua operação.${totemUrl ? `\n\nAcesse também: ${totemUrl}` : ''}\n\nComo posso te ajudar agora?`;
                 }
                 return `Olá! Nosso cardápio está disponível e ficaremos felizes em te atender. Em que posso te ajudar com o seu pedido agora?`;
             }
@@ -1800,16 +1820,22 @@ class AutomationWorker {
             // 3. INTENÇÃO DE FAZER PEDIDO / COMPRAR
             const isOrderIntent = /\b(fazer pedido|fazer um pedido|fazer meu pedido|quero pedir|como faco pedido|quero comprar|pedir agora|fechar pedido|finalizar pedido|realizar pedido)\b/i.test(normalized);
             if (isOrderIntent) {
-                if (linkCardapio) {
+                if (contingencyCaps.allowTotemProTools) {
+                    return `Perfeito! Podemos gerar o seu pedido do Totem Pro agora mesmo por aqui ou pelo configurador oficial:\n\n👉 ${totemUrl}\n\nMe informe modelo (*Parede*, *Balcão* ou *Piso*), cor, CEP e forma de pagamento (*PIX* ou *Cartão em até 10x*)!`;
+                }
+                if (linkCardapio && !contingencyCaps.isExplicitNonFoodCategory) {
                     return `Para fazer seu pedido de forma rápida e prática, basta acessar nosso link oficial:\n\n👉 ${linkCardapio}\n\nLá você escolhe os itens, informa o endereço e a forma de pagamento em poucos segundos! Se preferir, pode digitar seus itens por aqui também. 🍔🍕`;
                 }
-                return `Perfeito! Você pode me informar por aqui os itens que gostaria de pedir, com quantidade e eventuais adicionais, por favor?`;
+                return `Perfeito! Me informe os itens ou a configuração desejada para darmos sequência ao seu pedido.`;
             }
 
             // 4. INTENÇÃO DE HORÁRIO DE FUNCIONAMENTO
             const isHorarioIntent = /\b(horario|horarios|que horas|abre|aberto|abrem|fechado|fecham|funcionamento|estao abertos|hora de abrir)\b/i.test(normalized);
             if (isHorarioIntent) {
                 const horarioStr = companySettings?.horario_funcionamento || vars?.horarioFuncionamento;
+                if (contingencyCaps.is24x7SelfServiceAi) {
+                    return `Nosso atendimento comercial digital com I.A. e pedidos online funciona 24 horas por dia, 7 dias por semana!${horarioStr ? `\n\n🏭 Equipe presencial e suporte técnico humano: ${horarioStr}` : ''}\n\nComo posso te ajudar agora?`;
+                }
                 if (horarioStr) {
                     return `Nosso horário de funcionamento é:\n\n⏰ ${horarioStr}\n\nPosso te ajudar com um pedido ou alguma dúvida?`;
                 }
@@ -1827,11 +1853,14 @@ class AutomationWorker {
             }
 
             // 6. SAUDAÇÃO OU DEFAULT COM OPÇÕES
-            if (linkCardapio) {
+            if (contingencyCaps.allowTotemProTools) {
+                return `Olá! Seja bem-vindo(a) à ${businessName}! 👋\n\nNosso atendimento digital funciona 24h. Como posso te ajudar agora?\n1️⃣ Consultar valores e modelos de Totem\n2️⃣ Calcular frete pelo CEP ou gerar link de configuração\n👉 Configurador 3D: ${totemUrl}`;
+            }
+            if (linkCardapio && !contingencyCaps.isExplicitNonFoodCategory) {
                 return `Olá! Seja muito bem-vindo(a) à ${businessName}! 👋\n\nComo posso te ajudar hoje?\n1️⃣ Ver nosso cardápio: ${linkCardapio}\n2️⃣ Fazer um pedido\n3️⃣ Falar com um atendente humano\n\nÉ só me responder por aqui!`;
             }
 
-            return `Olá! Seja muito bem-vindo(a) à ${businessName}! 👋\n\nComo posso te ajudar agora? Você pode nos pedir o cardápio, fazer um pedido ou solicitar atendimento com a nossa equipe.`;
+            return `Olá! Seja muito bem-vindo(a) à ${businessName}! 👋\n\nComo posso te ajudar agora?${contingencyCaps.is24x7SelfServiceAi ? ' Estou disponível 24h para tirar dúvidas e agilizar seu atendimento.' : ' Você pode nos pedir informações, fazer um pedido ou solicitar atendimento com a nossa equipe.'}`;
 
         } catch (e) {
             console.error('[AutomationWorker] Erro ao gerar resposta de contingência:', e);
@@ -2247,6 +2276,7 @@ class AutomationWorker {
         if (candidates.length === 1) return candidates[0];
 
         let tenantApiKey = null;
+        let companySettings = null;
         let activeGenAI = null;
         let prompt = '';
 
@@ -2254,6 +2284,7 @@ class AutomationWorker {
             if (tenantId) {
                 try {
                     const { data: comp } = await supabase.from('companies').select('settings').eq('id', tenantId).maybeSingle();
+                    companySettings = comp?.settings || null;
                     tenantApiKey = comp?.settings?.gemini_api_key;
                 } catch (eComp) {}
             }
@@ -2279,23 +2310,14 @@ class AutomationWorker {
                 }
             }
 
-            prompt = `Você é o Orquestrador de atendimento inteligente do ecossistema Luna. Analise a mensagem atual do cliente e o histórico da sessão ativa para escolher qual agente especialista deve responder agora.
-
-Agentes especialistas disponíveis para responder:
-${candidates.map(b => `- ID: "${b.id}" | Nome: "${b.name}" | Descrição: "${b.description || 'Sem descrição.'}"`).join('\n')}
-${historyText}
-Mensagem atual do cliente:
-"${textMessage}"
-
-Regras fundamentais e estritas de roteamento:
-1. Saudação inicial pura / Abertura sem pedido nem dúvida específica: Se a mensagem for APENAS um cumprimento inicial ou abertura genérica (ex: "olá", "oi", "boa noite", "bom dia", "tudo bem?", "estão abertos?") e ainda NÃO houver pedido em andamento nesta sessão, roteie para o robô de Recepção/Acolhimento (ex: "Luna Recepção").
-2. Pedido de Cardápio ou Dúvidas sobre Produtos: Se o cliente pedir para ver o cardápio/menu (ex: "gostaria do cardápio", "manda o cardápio", "cardápio", "menu") ou tirar dúvidas sobre opções, sabores, ingredientes, preços, marmitas ou combos SEM ainda estar fechando itens específicos, roteie para o robô de Cardápio/Menu (ex: "Luna Menu").
-3. Montagem e Fechamento de Pedido (Prioridade de Continuidade): Se o cliente disser o que quer pedir/comprar (ex: "quero um Plus Bacon", "vou querer esse", "manda 2 combos", "quero fazer um pedido") OU se no histórico desta sessão o especialista de pedidos ("Luna Pedido") já estiver conduzindo a escolha de adicionais, entrega/retirada, CEP/endereço, forma de pagamento ou confirmação final, mantenha OBRIGATORIAMENTE com o robô de pedido ("Luna Pedido"). Respostas curtas como "sim", "não", "ao ponto", "entrega", "retirada", "pix", "cartão", "dinheiro" ou números de CEP/residência pertencem à continuidade do pedido.
-4. Atendimento Humano / Problemas Graves: Se o cliente pedir expressamente para falar com um atendente humano ou relatar reclamação grave, priorize o especialista correspondente ou mantenha o especialista atual para acionar a transferência humana.
-5. Estabilidade: Evite trocar de especialista sem mudança clara de intenção do cliente.
-${orchestratorInstructions ? `\nDiretrizes adicionais do Orquestrador:\n${orchestratorInstructions}\n` : ''}
-
-Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Exemplo: ${candidates[0].id}`;
+            prompt = buildBotRoutingPrompt({
+                candidates,
+                historyText,
+                textMessage,
+                orchestratorInstructions,
+                companySettings,
+                outputMode: 'id_only'
+            });
 
             const result = await callWithGeminiRetry(() => model.generateContent(prompt), 'routeMessageToBot');
             const responseText = result.response.text().trim();
@@ -2896,12 +2918,21 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
             // 2. Prepara o System Prompt Modular (respeitando estritamente o papel do especialista ativo)
             let basePrompt = botSettings.systemPrompt || botSettings.system_prompt || "Você é um assistente prestativo.";
             
-            // Regra Global Estrita: Ocultar arquitetura interna de sub-robôs e unificar a persona como "Luna"
-            basePrompt += `\n\n### DIRETRIZES DE IDENTIDADE E CONFIDENCIALIDADE (ESTRITAS) ###\n` +
-                          `1. Sua identidade pública para o cliente é unicamente "Luna". Você deve se apresentar e se comportar apenas como Luna.\n` +
-                          `2. NUNCA mencione termos de arquitetura interna de robôs ou outros nomes de robôs (como "Luna Menu", "Luna Pedido", "Luna SAC", "Luna Agendador", etc.) na conversa com o cliente.\n` +
-                          `3. Jamais diga coisas como "posso chamar a Luna Pedido" ou "a Luna Menu vai te ajudar". Em vez disso, assuma toda a responsabilidade pela interação ou diga que você mesma (Luna) ajudará o cliente com o que for necessário (pedido, cardápio, agendamento, etc.).\n` +
-                          `4. Para o cliente, você é única e seu nome é apenas Luna.\n`;
+            // Regra Global Estrita: Ocultar arquitetura interna de sub-robôs e manter identidade coerente com a marca
+            if (domainCaps.isExplicitNonFoodCategory) {
+                const publicBrand = vars.nomeIa || companyName || 'Atendimento Comercial';
+                basePrompt += `\n\n### DIRETRIZES DE IDENTIDADE E CONFIDENCIALIDADE (ESTRITAS) ###\n` +
+                              `1. Você representa oficialmente a equipe comercial da ${publicBrand}. Nunca chame o cliente de "Luna" nem se apresente como "Luna" se o nome da empresa for outro.\n` +
+                              `2. NUNCA mencione nomes internos de robôs ou arquitetura multiagente (ex: "Closer de Vendas", "Qualificador SDR", "Orquestrador", "Agendador", "Recuperador", "RAG") na conversa com o cliente.\n` +
+                              `3. Assuma integralmente a conversa de forma contínua, consultiva e natural como parte oficial da ${publicBrand}.\n` +
+                              `4. Se o nome do cliente não tiver sido informado na seção de dados do contato, cumprimente sem inventar nomes aleatórios.\n`;
+            } else {
+                basePrompt += `\n\n### DIRETRIZES DE IDENTIDADE E CONFIDENCIALIDADE (ESTRITAS) ###\n` +
+                              `1. Sua identidade pública para o cliente é unicamente "Luna". Você deve se apresentar e se comportar apenas como Luna.\n` +
+                              `2. NUNCA mencione termos de arquitetura interna de robôs ou outros nomes de robôs (como "Luna Menu", "Luna Pedido", "Luna SAC", "Luna Agendador", etc.) na conversa com o cliente.\n` +
+                              `3. Jamais diga coisas como "posso chamar a Luna Pedido" ou "a Luna Menu vai te ajudar". Em vez disso, assuma toda a responsabilidade pela interação ou diga que você mesma (Luna) ajudará o cliente com o que for necessário (pedido, cardápio, agendamento, etc.).\n` +
+                              `4. Para o cliente, você é única e seu nome é apenas Luna.\n`;
+            }
 
             // Regra Global de Humanização do Atendimento (WhatsApp Brasil)
             basePrompt += `\n\n### DIRETRIZES DE HUMANIZAÇÃO, FOCO CONTEXTUAL E TOM DE VOZ (ESTRITAS) ###\n` +
@@ -3061,17 +3092,38 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                           `   - Não prolongue o assunto nem faça perguntas adicionais após informar que chamará o atendente humano.\n`;
 
 
-            // Diretrizes de Horário de Funcionamento
-            let storeStatusText = `\n\n### STATUS E HORÁRIO DE ATENDIMENTO ###\n` +
+            // Diretrizes de Horário de Funcionamento / Autoatendimento 24/7
+            let storeStatusText = '';
+            if (domainCaps.is24x7SelfServiceAi) {
+                storeStatusText = `\n\n### DISPONIBILIDADE COMERCIAL & AUTOATENDIMENTO 24/7 ###\n` +
+                                  `- Modo Operacional Atual: ATIVO 24 HORAS (Autoatendimento Digital e Vendas Online Contínuas)\n` +
+                                  `- Horário de Brasília Atual: ${currentTimeStr} (${nomeDiaAtual})\n` +
+                                  `- Expediente da Equipe Humana / Showroom: ${vars.horarioFuncionamento || 'Segunda a Sexta, das 08h00 às 19h00'}\n` +
+                                  `- DIRETRIZ OBRIGATÓRIA DE ATENDIMENTO CONTÍNUO (24/7):\n` +
+                                  `  • NUNCA diga que a empresa está fechada para interromper uma venda ou orçamento.\n` +
+                                  `  • NUNCA recuse passar valores, nunca diga para o cliente voltar amanhã e nunca encerre a conversa por conta do horário (${isClosed ? 'fora do horário comercial presencial' : 'em expediente presencial'}).\n` +
+                                  `  • Responda preços, explique modelos/cores/kits, calcule frete real pelo CEP, envie link de configuração e gere pedidos com PIX ou Cartão normalmente a qualquer hora.\n` +
+                                  `  • Só cite o horário do time humano (${vars.horarioFuncionamento || 'Seg a Sex das 08h às 19h'}) se o cliente solicitar visita presencial, suporte remoto técnico ao vivo ou reunião humana.\n`;
+            } else {
+                storeStatusText = `\n\n### STATUS E HORÁRIO DE ATENDIMENTO ###\n` +
                                   `- Status Atual da Loja: ${isClosed ? 'FECHADA' : 'ABERTA'}\n` +
                                   `- Horário de Brasília Atual: ${currentTimeStr} (${nomeDiaAtual})\n` +
                                   `- Horário Geral da Empresa: ${vars.horarioFuncionamento || 'Não cadastrado'}\n`;
-            
-            if (isClosed) {
-                storeStatusText += `\n⚠️ DIRETRIZ CRÍTICA (ESTRITA): A empresa está FECHADA neste momento. Você deve responder ao cliente de forma extremamente calorosa, empática e amigável informando que estamos fora do horário de atendimento. Indique os horários de funcionamento normais (acima) e convide-o com carinho a entrar em contato novamente quando reabrirmos. NUNCA faça anotações de pedidos, agendamento de turnos ou promessas de atendimento imediato se a casa estiver fechada.\n`;
+
+                if (isClosed) {
+                    storeStatusText += `\n⚠️ DIRETRIZ CRÍTICA (ESTRITA): A empresa está FECHADA neste momento. Você deve responder ao cliente de forma extremamente calorosa, empática e amigável informando que estamos fora do horário de atendimento. Indique os horários de funcionamento normais (acima) e convide-o com carinho a entrar em contato novamente quando reabrirmos. NUNCA faça anotações de pedidos, agendamento de turnos ou promessas de atendimento imediato se a casa estiver fechada.\n`;
+                }
             }
-            
+
             basePrompt += storeStatusText;
+
+            if (domainCaps.allowTotemProTools) {
+                basePrompt += `\n\n### INTEGRAÇÃO AO VIVO COM SITE TOTEM PRO (${domainCaps.totemSiteUrl}) ###\n` +
+                              `- Você possui acesso em tempo real ao catálogo, preços PIX/Cartão 10x, cálculo de frete por CEP, gerador de links /montagem e lançamento de pedidos do site ${domainCaps.totemSiteUrl}.\n` +
+                              `- Sempre que o cliente perguntar preços, modelos, kits, cores ou frete — MESMO que a pergunta seja genérica como "Quanto custa o gabinete?" ou "Qual o valor do totem?" sem especificar o modelo — CHAME IMEDIATAMENTE 'Consultar_catalogo_totem' (com filtro vazio) na 1ª resposta e JÁ entregue os valores reais dos 3 modelos (Parede, Balcão e Piso) em PIX e Cartão + o link ${domainCaps.totemSiteUrl}/monte-seu-totem?modelo=cabinet-wall&etapa=1&cor=color-white! NUNCA segure o preço esperando o cliente escolher o modelo primeiro.\n` +
+                              `- Quando gerar configuração específica, envie o link compartilhável (/montagem/CODIGO) retornado por 'Gerar_configuracao_totem' junto com a cotação de frete real se houver CEP.\n` +
+                              `- Se o cliente enviar dados cadastrais e quiser concluir a compra, chame 'Criar_pedido_totem' para gerar o pedido oficial com PIX copia-e-cola ou Link de Cartão em até 10x + URL de acompanhamento!\n`;
+            }
 
             // Memória Operacional da Empresa (vindas de /settings/account)
             const companyMemoryText = `\n\n### MEMÓRIA OPERACIONAL DA EMPRESA (DADOS DE CONFIGURAÇÃO DO SISTEMA) ###\n` +
@@ -3205,7 +3257,12 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                 Enviar_pedido_gastrofood: 'pedido',
                 Buscar_status_pedido: 'status',
                 Iniciar_transacao_pix: 'pix',
-                Cadastrar_cliente_gastrofood: 'cadastro'
+                Cadastrar_cliente_gastrofood: 'cadastro',
+                Consultar_catalogo_totem: 'totem_pro',
+                Calcular_frete_totem: 'totem_pro',
+                Gerar_configuracao_totem: 'totem_pro',
+                Criar_pedido_totem: 'totem_pro',
+                Consultar_pedido_totem: 'totem_pro'
             };
 
             const enabledEndpoints = domainCaps.effectiveEnabledEndpoints;
@@ -3396,10 +3453,103 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                         },
                         required: ["nome", "telefone"]
                     }
+                },
+                {
+                    name: "Consultar_catalogo_totem",
+                    description: "Consulta em tempo real os modelos de gabinete de totem de autoatendimento (Parede, Balcão, Piso), cores, dimensões, preços no PIX e em 10x no cartão, e kits homologados diretamente do site Totem Pro.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            filtro_modelo: {
+                                type: "STRING",
+                                description: "Filtro opcional de modelo ou termo (ex: 'parede', 'balcao', 'piso'). Deixe vazio para listar todos."
+                            }
+                        }
+                    }
+                },
+                {
+                    name: "Calcular_frete_totem",
+                    description: "Calcula opções reais de frete (Correios SEDEX/PAC e Transportadora) e prazos em dias úteis para um CEP de destino no Brasil.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            cep: { type: "STRING", description: "CEP de destino com 8 dígitos (ex: 06754160)." },
+                            modelo: { type: "STRING", description: "Modelo desejado ('parede', 'balcao', 'piso' ou slug 'cabinet-wall', 'cabinet-countertop', 'cabinet-floor')." },
+                            quantidade: { type: "NUMBER", description: "Quantidade de unidades (padrão 1)." }
+                        },
+                        required: ["cep"]
+                    }
+                },
+                {
+                    name: "Gerar_configuracao_totem",
+                    description: "Calcula orçamento exato (PIX, Cartão 1x/10x, montagem, frete opcional por CEP e cupom) e gera link exclusivo compartilhável (/montagem/CODIGO) + link direto no configurador 3D do Totem Pro.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            modelo: { type: "STRING", description: "Modelo: 'parede', 'balcao' ou 'piso'." },
+                            cor: { type: "STRING", description: "Cor: 'branco', 'preto' ou 'preto com branco' (padrão 'branco')." },
+                            kit_ou_monitor: { type: "STRING", description: "Opcional: nome do Kit All-in-One ou monitor homologado." },
+                            impressora: { type: "STRING", description: "Opcional: modelo da impressora térmica 80mm." },
+                            leitor: { type: "STRING", description: "Opcional: modelo do leitor QR/2D." },
+                            incluir_montagem: { type: "BOOLEAN", description: "Se true, inclui montagem completa em fábrica (+ R$ 999,00)." },
+                            quantidade: { type: "NUMBER", description: "Quantidade (padrão 1)." },
+                            cep: { type: "STRING", description: "Opcional: CEP para já incluir cotação de frete no orçamento." },
+                            cupom: { type: "STRING", description: "Opcional: código de cupom promocional." },
+                            titulo: { type: "STRING", description: "Opcional: título da proposta (ex: 'Totem Mercado Bom Preço')." }
+                        },
+                        required: ["modelo"]
+                    }
+                },
+                {
+                    name: "Criar_pedido_totem",
+                    description: "Lança um pedido oficial real na plataforma Totem Pro com cálculo soberano de frete e geração imediata de código PIX copia-e-cola ou Link de Cartão Mercado Pago + URL de acompanhamento.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            nome: { type: "STRING", description: "Nome completo do comprador ou empresa." },
+                            email: { type: "STRING", description: "E-mail do comprador para envio do comprovante." },
+                            whatsapp: { type: "STRING", description: "WhatsApp do comprador com DDD." },
+                            cpf_cnpj: { type: "STRING", description: "CPF (11 dígitos) ou CNPJ (14 dígitos) sem pontuação." },
+                            cep: { type: "STRING", description: "CEP do endereço de entrega (8 dígitos)." },
+                            rua: { type: "STRING", description: "Logradouro/Rua de entrega." },
+                            numero: { type: "STRING", description: "Número do endereço." },
+                            complemento: { type: "STRING", description: "Complemento opcional." },
+                            bairro: { type: "STRING", description: "Bairro de entrega." },
+                            cidade: { type: "STRING", description: "Cidade." },
+                            estado: { type: "STRING", description: "UF com 2 letras (ex: SP)." },
+                            modelo: { type: "STRING", description: "Modelo ('parede', 'balcao', 'piso')." },
+                            cor: { type: "STRING", description: "Cor ('branco', 'preto', 'preto com branco')." },
+                            kit_ou_monitor: { type: "STRING", description: "Opcional: kit ou monitor selecionado." },
+                            impressora: { type: "STRING", description: "Opcional: impressora térmica." },
+                            leitor: { type: "STRING", description: "Opcional: leitor 2D." },
+                            incluir_montagem: { type: "BOOLEAN", description: "Opcional: montagem em fábrica." },
+                            quantidade: { type: "NUMBER", description: "Quantidade (padrão 1)." },
+                            metodo_pagamento: { type: "STRING", description: "'pix' ou 'credit_card'." },
+                            shipping_option_id: { type: "STRING", description: "ID da transportadora retornado em Calcular_frete_totem (se omitido, usa o frete mais econômico disponível)." },
+                            cupom: { type: "STRING", description: "Opcional: cupom de desconto." },
+                            observacoes: { type: "STRING", description: "Observações técnicas de furação ou customização." }
+                        },
+                        required: ["nome", "email", "whatsapp", "cpf_cnpj", "cep", "rua", "numero", "bairro", "cidade", "estado", "modelo", "metodo_pagamento"]
+                    }
+                },
+                {
+                    name: "Consultar_pedido_totem",
+                    description: "Consulta o status de pagamento, produção CNC, checklist e link de pagamento/rastreio de um pedido na plataforma Totem Pro.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            numero_pedido: { type: "STRING", description: "Número do pedido (ex: TOT-2026-...) ou ID." },
+                            whatsapp: { type: "STRING", description: "WhatsApp do cliente." },
+                            cpf_cnpj: { type: "STRING", description: "CPF ou CNPJ cadastrado no pedido." },
+                            email: { type: "STRING", description: "E-mail cadastrado no pedido." },
+                            token: { type: "STRING", description: "Token de acompanhamento opcional." }
+                        }
+                    }
                 }
             ].filter(decl => {
                 const endpointKey = endpointToolsMap[decl.name];
                 if (!endpointKey) return true; // Sempre habilitado
+                if (endpointKey === 'totem_pro') return Boolean(domainCaps.allowTotemProTools);
                 return enabledEndpoints.includes(endpointKey);
             });
 
@@ -4674,6 +4824,119 @@ Responda APENAS com o ID exato do agente escolhido, sem markdown e sem aspas. Ex
                                     console.error('[AutomationWorker - Adicionais] Erro ao buscar adicionais:', errAdd);
                                     functionResult = { erro: `Erro ao buscar opcionais: ${errAdd.message}` };
                                 }
+                            }
+                        }
+                        else if (call.name === "Consultar_catalogo_totem") {
+                            try {
+                                const baseUrl = domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings);
+                                functionResult = await getCatalogSummary({
+                                    baseUrl,
+                                    filtroModelo: call.args?.filtro_modelo || ''
+                                });
+                            } catch (errTotemCat) {
+                                functionResult = { ok: false, erro: `Erro ao consultar catálogo Totem Pro: ${errTotemCat.message}` };
+                            }
+                        }
+                        else if (call.name === "Calcular_frete_totem") {
+                            try {
+                                const baseUrl = domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings);
+                                functionResult = await quoteShipping({
+                                    baseUrl,
+                                    cep: call.args?.cep,
+                                    modelQuery: call.args?.modelo || 'parede',
+                                    quantity: call.args?.quantidade || 1
+                                });
+                            } catch (errTotemShip) {
+                                functionResult = { ok: false, erro: `Erro ao calcular frete Totem Pro: ${errTotemShip.message}` };
+                            }
+                        }
+                        else if (call.name === "Gerar_configuracao_totem") {
+                            try {
+                                const baseUrl = domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings);
+                                const apiKey = resolveTotemApiKey(companySettings, botSettings);
+                                functionResult = await quoteTotemAndShare({
+                                    baseUrl,
+                                    apiKey,
+                                    modelQuery: call.args?.modelo || 'parede',
+                                    colorQuery: call.args?.cor || 'branco',
+                                    monitorQuery: call.args?.kit_ou_monitor || '',
+                                    printerQuery: call.args?.impressora || '',
+                                    readerQuery: call.args?.leitor || '',
+                                    includeAssemblyService: Boolean(call.args?.incluir_montagem),
+                                    quantity: call.args?.quantidade || 1,
+                                    cep: call.args?.cep || '',
+                                    couponCode: call.args?.cupom || '',
+                                    title: call.args?.titulo || ''
+                                });
+                            } catch (errTotemQuote) {
+                                functionResult = { ok: false, erro: `Erro ao gerar configuração Totem Pro: ${errTotemQuote.message}` };
+                            }
+                        }
+                        else if (call.name === "Criar_pedido_totem") {
+                            try {
+                                const baseUrl = domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings);
+                                const apiKey = resolveTotemApiKey(companySettings, botSettings);
+                                const created = await createTotemOrder({
+                                    baseUrl,
+                                    apiKey,
+                                    payload: {
+                                        ...call.args,
+                                        whatsapp: call.args?.whatsapp || contactInfo?.phone || ''
+                                    }
+                                });
+                                functionResult = created;
+                                if (created?.ok && conversationId && created.orderId) {
+                                    const { data: convMeta } = await supabase
+                                        .from('conversations')
+                                        .select('metadata')
+                                        .eq('id', conversationId)
+                                        .maybeSingle();
+                                    const prevMeta = (convMeta?.metadata && typeof convMeta.metadata === 'object') ? convMeta.metadata : {};
+                                    await supabase.from('conversations').update({
+                                        metadata: {
+                                            ...prevMeta,
+                                            lastTotemOrderId: created.orderId,
+                                            lastTotemOrderNumber: created.orderNumber,
+                                            lastTotemTrackingUrl: created.trackingUrl
+                                        }
+                                    }).eq('id', conversationId);
+                                }
+                            } catch (errTotemOrder) {
+                                functionResult = { ok: false, erro: `Erro ao lançar pedido Totem Pro: ${errTotemOrder.message}` };
+                            }
+                        }
+                        else if (call.name === "Consultar_pedido_totem") {
+                            try {
+                                const baseUrl = domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings);
+                                const apiKey = resolveTotemApiKey(companySettings, botSettings);
+                                let fallbackOrderId = call.args?.numero_pedido || '';
+                                let fallbackToken = call.args?.token || '';
+                                if (!fallbackOrderId && conversationId) {
+                                    const { data: convMeta } = await supabase
+                                        .from('conversations')
+                                        .select('metadata')
+                                        .eq('id', conversationId)
+                                        .maybeSingle();
+                                    fallbackOrderId = convMeta?.metadata?.lastTotemOrderId || convMeta?.metadata?.lastTotemOrderNumber || '';
+                                    if (!fallbackToken && convMeta?.metadata?.lastTotemTrackingUrl) {
+                                        try {
+                                            fallbackToken = new URL(convMeta.metadata.lastTotemTrackingUrl).searchParams.get('token') || '';
+                                        } catch {}
+                                    }
+                                }
+                                functionResult = await lookupTotemOrderStatus({
+                                    baseUrl,
+                                    apiKey,
+                                    query: call.args?.numero_pedido || '',
+                                    orderId: fallbackOrderId,
+                                    orderNumber: call.args?.numero_pedido || '',
+                                    whatsapp: call.args?.whatsapp || contactInfo?.phone || '',
+                                    document: call.args?.cpf_cnpj || '',
+                                    email: call.args?.email || '',
+                                    token: fallbackToken
+                                });
+                            } catch (errTotemLookup) {
+                                functionResult = { ok: false, erro: `Erro ao consultar pedido Totem Pro: ${errTotemLookup.message}` };
                             }
                         }
                         else {

@@ -1486,6 +1486,36 @@ export async function hybridRetrieveKnowledge({
         }
     }
 
+    // Inject canonical live-synced catalog chunks directly so high-volume logs never crowd official pricing
+    try {
+        const canonicalQuery = supabase
+            .from('knowledge_chunks')
+            .select('id, document_id, instance_id, content, embedding, metadata')
+            .eq('tenant_id', tenantId);
+        if (typeof canonicalQuery?.contains === 'function') {
+            const { data: canonicalRows } = await canonicalQuery
+                .contains('metadata', { source: 'totem_pro_catalog_sync' })
+                .limit(40);
+            for (const cr of (canonicalRows || [])) {
+                const sim = cosineSimilarityVec(queryEmbedding, cr.embedding);
+                if (sim >= Math.max(0.18, vectorThreshold - 0.1)) {
+                    directInboxPlaybookChunks.push({
+                        id: cr.id,
+                        document_id: cr.document_id,
+                        instance_id: cr.instance_id ?? null,
+                        document_name: cr.metadata?.document_name || 'Catálogo Oficial Totem Pro',
+                        section: cr.metadata?.section_title || '',
+                        content: cr.content,
+                        metadata: cr.metadata || {},
+                        vector_similarity: sim,
+                        lexical_score: 0,
+                        rrf_score: sim * 0.08
+                    });
+                }
+            }
+        }
+    } catch {}
+
     const isChunkAllowed = (chunk) => {
         if (!chunk) return false;
         const src = String(chunk.metadata?.source || '').trim();
@@ -1661,15 +1691,18 @@ export async function hybridRetrieveKnowledge({
         const phraseBonus = c.exact_phrase_hit ? 0.18 : 0;
         const isCurrentInboxChunk = Boolean(safeInstanceId && c.instance_id === safeInstanceId);
         const inboxPriorityBonus = isCurrentInboxChunk ? 0.06 : 0;
+        const chunkSource = String(c.metadata?.source || '').trim();
+        const isCanonicalSyncedCatalog = chunkSource === 'totem_pro_catalog_sync' || Boolean(c.metadata?.canonical);
+        const canonicalBonus = isCanonicalSyncedCatalog ? 0.14 : 0;
         const effLex = Math.max(Math.min(1, c.lexical_score), tokenCov * 0.85);
         const hasVec = c.vector_similarity > 0;
         const hasLex = effLex >= 0.2;
 
         const baseScore = hasVec && hasLex
-            ? (c.vector_similarity * 0.55 + effLex * 0.45 + 0.12 + phraseBonus + inboxPriorityBonus)
+            ? (c.vector_similarity * 0.55 + effLex * 0.45 + 0.12 + phraseBonus + inboxPriorityBonus + canonicalBonus)
             : hasVec
-                ? (c.vector_similarity * 0.95 + inboxPriorityBonus)
-                : (effLex * 0.82 + phraseBonus + inboxPriorityBonus);
+                ? (c.vector_similarity * 0.95 + inboxPriorityBonus + canonicalBonus)
+                : (effLex * 0.82 + phraseBonus + inboxPriorityBonus + canonicalBonus);
 
         const compositeScore = Math.min(0.99, Math.max(0, baseScore));
         const method = hasVec && hasLex

@@ -37,6 +37,10 @@ import {
     redactGeminiSecrets,
     isValidPlainGeminiKey
 } from '../utils/geminiVault.js';
+import {
+    resolveTotemSiteBaseUrl,
+    syncTotemProCatalogToRag
+} from '../automation-worker/totem-pro-integration.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } }); // 100MB
 
@@ -1869,6 +1873,43 @@ router.post('/gemini-proxy', async (req, res) => {
         const safeMsg = redactGeminiSecrets(e.message || 'Erro no proxy Gemini');
         console.info('[GeminiProxy API] Contingência:', safeMsg);
         return res.status(200).json({ error: { message: safeMsg }, contingency: true });
+    }
+});
+
+router.post('/sync-totem-pro', async (req, res) => {
+    try {
+        const tenantId = req.headers['x-tenant-id'] || req.body?.tenantId || '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21';
+        if (!isValidUuid(tenantId)) {
+            return res.status(400).json({ ok: false, error: 'tenantId inválido para sincronização Totem Pro.' });
+        }
+
+        const { data: comp } = await supabase
+            .from('companies')
+            .select('settings')
+            .eq('id', tenantId)
+            .maybeSingle();
+
+        const baseUrl = req.body?.siteUrl || resolveTotemSiteBaseUrl(comp?.settings || {});
+        const embedder = await EmbeddingsPipeline.getInstance();
+        const generateEmbeddingsFn = async (txt) => {
+            const output = await embedder(txt, { pooling: 'mean', normalize: true });
+            return Array.from(output.data);
+        };
+
+        const result = await syncTotemProCatalogToRag({
+            supabase,
+            tenantId,
+            baseUrl,
+            generateEmbeddingsFn,
+            instanceId: req.body?.instanceId || null,
+            agentId: req.body?.agentId || null,
+            trigger: req.body?.trigger || 'api_sync_totem_pro'
+        });
+
+        return res.json(result);
+    } catch (err) {
+        console.error('[Knowledge API] Erro em /sync-totem-pro:', err);
+        return res.status(500).json({ ok: false, error: err?.message || 'Erro ao sincronizar catálogo Totem Pro no RAG.' });
     }
 });
 

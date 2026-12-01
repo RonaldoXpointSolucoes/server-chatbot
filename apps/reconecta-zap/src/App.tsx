@@ -2,7 +2,22 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import QRCode from 'react-qr-code';
 import { createClient } from '@supabase/supabase-js';
-import { connectionView, qrSeconds, readEngineResponse } from './connection-state.mjs';
+import {
+  connectionView,
+  qrSeconds,
+  readEngineResponse,
+  formatInstanceIdPreview,
+  formatApiKeyPreview,
+  copyTextValue
+} from './connection-state.mjs';
+import {
+  runClientNetworkProbe,
+  buildStationProbeCommand,
+  buildSupportWhatsappUrl,
+  DEFAULT_VERCEL_RELAY_URL,
+  SECONDARY_VERCEL_RELAY_URL,
+  type ClientProbeReportResult
+} from './network-probe.mjs';
 import {
   QrCode,
   Smartphone,
@@ -11,6 +26,8 @@ import {
   Loader2,
   Copy,
   Check,
+  Eye,
+  EyeOff,
   ShieldCheck,
   Wifi,
   AlertTriangle,
@@ -119,6 +136,55 @@ export default function App() {
   const [connectedNumber, setConnectedNumber] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [copiedPairing, setCopiedPairing] = useState<boolean>(false);
+  const [showApiKey, setShowApiKey] = useState<boolean>(false);
+  const [copiedCredential, setCopiedCredential] = useState<'instanceId' | 'apiKey' | 'probeCmd' | 'probeSummary' | null>(null);
+  const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [probingNetwork, setProbingNetwork] = useState<boolean>(false);
+  const [probeStepText, setProbeStepText] = useState<string>('');
+  const [probeResult, setProbeResult] = useState<ClientProbeReportResult | null>(null);
+  const [showProbeCommand, setShowProbeCommand] = useState<boolean>(false);
+  const [probeCliPlatform, setProbeCliPlatform] = useState<'powershell' | 'node'>('powershell');
+
+  useEffect(() => {
+    return () => {
+      if (copyFeedbackTimerRef.current) clearTimeout(copyFeedbackTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyCredential = useCallback(async (value: string | undefined, field: 'instanceId' | 'apiKey' | 'probeCmd' | 'probeSummary') => {
+    if (!value) return;
+    const copied = await copyTextValue(value);
+    if (!copied) return;
+    setCopiedCredential(field);
+    if (copyFeedbackTimerRef.current) clearTimeout(copyFeedbackTimerRef.current);
+    copyFeedbackTimerRef.current = setTimeout(() => setCopiedCredential(null), 2500);
+  }, []);
+
+  const handleRunNetworkProbe = useCallback(async () => {
+    const inst = instanceRef.current;
+    if (!inst?.id || probingNetwork) return;
+    setProbingNetwork(true);
+    setProbeResult(null);
+    setProbeStepText('Iniciando diagnóstico de rede desta máquina...');
+    try {
+      const origin = typeof window !== 'undefined' && window.location.origin.startsWith('http') ? window.location.origin : '';
+      const relayUrls = Array.from(new Set([
+        origin ? `${origin}/api/client-diagnostic` : '',
+        DEFAULT_VERCEL_RELAY_URL,
+        SECONDARY_VERCEL_RELAY_URL
+      ].filter(Boolean)));
+      const result = await runClientNetworkProbe({
+        engineBaseUrl: engineUrl(inst),
+        fallbackRelayUrls: relayUrls,
+        baselineUrl: origin ? `${origin}/` : null,
+        instance: inst,
+        onStep: setProbeStepText
+      });
+      setProbeResult(result);
+    } finally {
+      setProbingNetwork(false);
+    }
+  }, [probingNetwork]);
 
   // Estados de Teste de Mensagem
   const [testLoading, setTestLoading] = useState<boolean>(false);
@@ -1020,6 +1086,232 @@ export default function App() {
                 </button>
               </div>
             </div>
+
+            {/* Credenciais da Instância (ID + Chave de API) */}
+            {instance && (
+              <div className="bg-[#0c1317] p-3.5 rounded-2xl border border-white/[0.08] space-y-2.5 shadow-inner">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-1.5">
+                    <Key size={13} className="text-emerald-400 shrink-0" />
+                    <span>Credenciais da Instância (API)</span>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                    Uso Exclusivo
+                  </span>
+                </div>
+
+                <div className="space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 bg-white/[0.02] px-2.5 py-2 rounded-xl border border-white/5">
+                    <span className="text-[11px] text-slate-400 font-semibold shrink-0">ID da Instância:</span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyCredential(instance.id, 'instanceId')}
+                      className="font-mono text-[11px] text-slate-200 hover:text-emerald-300 flex items-center gap-1.5 bg-[#090e11] px-2.5 py-1 rounded-lg border border-white/10 hover:border-emerald-500/40 transition-all cursor-pointer active:scale-95 min-w-0"
+                      title={`Clique para copiar ID completo: ${instance.id}`}
+                    >
+                      <span className="truncate select-text">{formatInstanceIdPreview(instance.id)}</span>
+                      {copiedCredential === 'instanceId' ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span className="text-[10px] font-sans font-bold text-emerald-400 shrink-0">Copiado!</span>
+                        </>
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 bg-white/[0.02] px-2.5 py-2 rounded-xl border border-white/5">
+                    <span className="text-[11px] text-slate-400 font-semibold shrink-0">Chave de API:</span>
+                    {instance.api_key ? (
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => setShowApiKey((prev) => !prev)}
+                          className="text-slate-400 hover:text-emerald-300 p-1.5 rounded-lg hover:bg-white/5 transition-all cursor-pointer shrink-0"
+                          title={showApiKey ? 'Ocultar Chave de API' : 'Mostrar Chave de API'}
+                          aria-label={showApiKey ? 'Ocultar Chave de API' : 'Mostrar Chave de API'}
+                        >
+                          {showApiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyCredential(instance.api_key, 'apiKey')}
+                          className="font-mono text-[11px] text-slate-200 hover:text-emerald-300 flex items-center gap-1.5 bg-[#090e11] px-2.5 py-1 rounded-lg border border-white/10 hover:border-emerald-500/40 transition-all cursor-pointer active:scale-95 min-w-0 max-w-[260px]"
+                          title="Clique para copiar a Chave de API completa"
+                        >
+                          <span className={showApiKey ? 'break-all text-right select-text' : 'truncate select-text'}>
+                            {formatApiKeyPreview(instance.api_key, showApiKey)}
+                          </span>
+                          {copiedCredential === 'apiKey' ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                              <span className="text-[10px] font-sans font-bold text-emerald-400 shrink-0">Copiado!</span>
+                            </>
+                          ) : (
+                            <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          )}
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-[11px] text-slate-500 italic">Chave não cadastrada</span>
+                    )}
+                  </div>
+
+                  {/* Ações de Diagnóstico da Estação (Sonda API + Comando ERP) */}
+                  <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleRunNetworkProbe}
+                      disabled={probingNetwork}
+                      className="flex-1 min-w-[160px] py-2 px-3 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-200 rounded-xl text-[10.5px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer active:scale-95 disabled:opacity-50"
+                      title="Testa se esta máquina consegue alcançar a API e envia diagnóstico automático ao Suporte"
+                    >
+                      {probingNetwork ? <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" /> : <Activity className="w-3.5 h-3.5 text-emerald-400" />}
+                      <span>{probingNetwork ? 'Diagnosticando...' : 'Testar Conexão API'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowProbeCommand((prev) => !prev)}
+                      className={`py-2 px-3 rounded-xl border text-[10.5px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer active:scale-95 ${
+                        showProbeCommand
+                          ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-200'
+                          : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-300'
+                      }`}
+                      title="Gera comando para rodar no computador/servidor onde roda o ERP/PDV"
+                    >
+                      <Terminal className="w-3.5 h-3.5 text-cyan-400" />
+                      <span>Comando ERP</span>
+                    </button>
+                  </div>
+
+                  {probingNetwork && probeStepText && (
+                    <div className="p-2.5 rounded-xl bg-emerald-950/30 border border-emerald-500/25 text-[11px] text-emerald-300 flex items-center gap-2">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>{probeStepText}</span>
+                    </div>
+                  )}
+
+                  {probeResult && (
+                    <div className={`p-3 rounded-xl border space-y-2 text-left ${
+                      probeResult.diagnosis.diagnosisCode === 'EXTERNAL_API_HEALTHY_CHECK_ERP'
+                        ? 'bg-emerald-950/30 border-emerald-500/30'
+                        : 'bg-amber-950/30 border-amber-500/35'
+                    }`}>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          {probeResult.diagnosis.diagnosisCode === 'EXTERNAL_API_HEALTHY_CHECK_ERP'
+                            ? <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                            : <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />}
+                          <strong className="text-[11px] font-black text-white leading-snug">
+                            {probeResult.diagnosis.treatedTitle}
+                          </strong>
+                        </div>
+                        <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-black/40 text-slate-300 shrink-0">
+                          {probeResult.diagnosis.metrics.avgRttMs !== null ? `${probeResult.diagnosis.metrics.avgRttMs}ms` : 'sem resposta'}
+                        </span>
+                      </div>
+
+                      <p className="text-[11px] text-slate-200 leading-relaxed">
+                        {probeResult.diagnosis.treatedMessage}
+                      </p>
+
+                      <ul className="space-y-1 text-[10px] text-slate-300 list-disc pl-4">
+                        {probeResult.diagnosis.customerActionSteps.map((step, i) => (
+                          <li key={i}>{step}</li>
+                        ))}
+                      </ul>
+
+                      <div className="pt-1.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                        <span className="text-emerald-300 font-bold">
+                          {probeResult.reportDelivery.notifiedSupport
+                            ? '✓ Laudo enviado ao Suporte via WhatsApp'
+                            : probeResult.reportDelivery.delivered
+                            ? '✓ Diagnóstico registrado no painel interno'
+                            : '⚠ Não foi possível enviar o laudo automaticamente'}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyCredential(
+                              `[${probeResult.diagnosis.diagnosisCode}] ${probeResult.diagnosis.treatedTitle} | ${probeResult.diagnosis.treatedMessage} | Trace: ${probeResult.reportDelivery.traceId || 'local'}`,
+                              'probeSummary'
+                            )}
+                            className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            {copiedCredential === 'probeSummary' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                            <span>{copiedCredential === 'probeSummary' ? 'Copiado!' : 'Copiar Laudo'}</span>
+                          </button>
+                          {!probeResult.reportDelivery.notifiedSupport && (
+                            <a
+                              href={probeResult.reportDelivery.fallbackWhatsappUrl || buildSupportWhatsappUrl(probeResult.diagnosis.supportSummary)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 font-bold flex items-center gap-1"
+                            >
+                              <Send className="w-3 h-3" />
+                              <span>Enviar ao Suporte</span>
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {showProbeCommand && instance.api_key && (
+                    <div className="p-3 rounded-xl bg-[#090e11] border border-cyan-500/25 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-black uppercase tracking-wider text-cyan-300">
+                          Testar na Máquina do ERP/PDV:
+                        </span>
+                        <div className="flex bg-white/5 p-0.5 rounded-lg border border-white/10 text-[9.5px] font-black">
+                          {(['powershell', 'node'] as const).map((plat) => (
+                            <button
+                              key={plat}
+                              type="button"
+                              onClick={() => setProbeCliPlatform(plat)}
+                              className={`px-2 py-0.5 rounded-md cursor-pointer ${probeCliPlatform === plat ? 'bg-cyan-500/25 text-cyan-200' : 'text-slate-400'}`}
+                            >
+                              {plat === 'powershell' ? 'Windows PowerShell' : 'Node.js'}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <pre className="text-[10px] font-mono text-slate-300 bg-black/50 p-2 rounded-lg border border-white/5 overflow-x-auto max-h-24 select-text">
+                        <code>
+                          {buildStationProbeCommand({
+                            engineBaseUrl: engineUrl(instance),
+                            instance,
+                            apiKey: showApiKey ? instance.api_key : 'SUA_CHAVE_API',
+                            platform: probeCliPlatform
+                          })}
+                        </code>
+                      </pre>
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="text-slate-400">Roda DNS, porta 443, POST seco e notifica o Suporte automaticamente.</span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyCredential(
+                            buildStationProbeCommand({
+                              engineBaseUrl: engineUrl(instance),
+                              instance,
+                              apiKey: instance.api_key,
+                              platform: probeCliPlatform
+                            }),
+                            'probeCmd'
+                          )}
+                          className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-200 font-black flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          {copiedCredential === 'probeCmd' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedCredential === 'probeCmd' ? 'Comando Copiado!' : 'Copiar Comando Completo'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Banner de Instalação PWA */}
             {!isStandalone && (

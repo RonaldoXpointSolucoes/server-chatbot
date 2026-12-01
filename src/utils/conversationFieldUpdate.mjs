@@ -60,3 +60,88 @@ export function shouldEmitSnoozeReopenSystemMessage({ prevStatus = null, payload
 export function resolveSystemMessageConversationId({ knownConvId = null, queriedConvId = null } = {}) {
   return knownConvId || queriedConvId || null;
 }
+
+/**
+ * Normaliza identificadores de instância válidos (excluindo vazios e 'default')
+ * e verifica se um contato possui conversas em mais de uma caixa WhatsApp.
+ */
+export function areInstanceIdsShared({ knownInstanceIds = [], currentInstanceId = null } = {}) {
+  const normalizedCurrent =
+    typeof currentInstanceId === 'string' && currentInstanceId.trim() && currentInstanceId.trim() !== 'default'
+      ? currentInstanceId.trim()
+      : null;
+
+  const distinct = new Set();
+  for (const raw of knownInstanceIds || []) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === 'default') continue;
+    distinct.add(trimmed);
+  }
+
+  if (normalizedCurrent) {
+    distinct.add(normalizedCurrent);
+  }
+  return distinct.size > 1;
+}
+
+/**
+ * Decide se a tabela global `contacts` deve receber `bot_status`/`bot_paused_until`.
+ * Em contatos compartilhados entre múltiplas caixas, pausar em uma instância NÃO deve
+ * contaminar a coluna global; retomar limpa apenas eventuais travas legadas em `contacts`.
+ */
+export function resolveSharedContactBotStatusSync({
+  aiPaused,
+  aiPausedUntil = null,
+  isSharedAcrossInstances = false,
+  prevBotStatus = null,
+  prevBotPausedUntil = null
+} = {}) {
+  if (!isSharedAcrossInstances) {
+    return {
+      shouldUpdateContact: true,
+      botStatusPayload: {
+        bot_status: aiPaused && !aiPausedUntil ? 'paused' : 'active',
+        bot_paused_until: aiPausedUntil || null
+      }
+    };
+  }
+
+  if (aiPaused) {
+    return {
+      shouldUpdateContact: false,
+      botStatusPayload: null
+    };
+  }
+
+  const hasLegacyGlobalPause = prevBotStatus === 'paused' || Boolean(prevBotPausedUntil);
+  if (!hasLegacyGlobalPause) {
+    return {
+      shouldUpdateContact: false,
+      botStatusPayload: null
+    };
+  }
+
+  return {
+    shouldUpdateContact: true,
+    botStatusPayload: {
+      bot_status: 'active',
+      bot_paused_until: null
+    }
+  };
+}
+
+/**
+ * Impede que eventos Realtime genéricos da tabela `contacts` propaguem pausa global
+ * (`bot_status='paused'` ou `bot_paused_until`) entre cards irmãos de outras caixas no Zustand.
+ */
+export function shouldIsolateRealtimeContactBotFields({
+  isCompositePayload = false,
+  isSharedAcrossInstances = false,
+  incomingContact = null
+} = {}) {
+  if (isCompositePayload || !isSharedAcrossInstances || !incomingContact) {
+    return false;
+  }
+  return Boolean(incomingContact.bot_status === 'paused' || incomingContact.bot_paused_until);
+}

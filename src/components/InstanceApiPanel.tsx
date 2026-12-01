@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, Check, Code2, Copy, Eye, EyeOff, KeyRound, Loader2, Send, X } from 'lucide-react';
+import { Activity, AlertCircle, Check, Code2, Copy, Eye, EyeOff, KeyRound, Loader2, Send, Terminal, X } from 'lucide-react';
 import { apiTestOutcome, instanceApiEndpoint, instanceApiSnippet, instanceApiUrl, redactApiResponse } from '../utils/instanceApi.mjs';
+import { buildStationProbeCommand } from '../../apps/reconecta-zap/src/network-probe.mjs';
+import { masterSupabase as supabase } from '../services/supabase';
 
 interface ApiInstance {
   id: string;
@@ -25,6 +27,9 @@ export function InstanceApiPanel({ instance, onClose, onGenerateKey }: { instanc
   const [sending, setSending] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [result, setResult] = useState<TestResult | null>(null);
+  const [probeCliPlatform, setProbeCliPlatform] = useState<'powershell' | 'node'>('powershell');
+  const [apiDiagnostics, setApiDiagnostics] = useState<any[]>([]);
+  const [loadingDiagnostics, setLoadingDiagnostics] = useState(false);
   const controllerRef = useRef<AbortController | null>(null);
   const productionUrl = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim();
   const baseUrl = instanceApiUrl(instance, productionUrl);
@@ -34,6 +39,29 @@ export function InstanceApiPanel({ instance, onClose, onGenerateKey }: { instanc
   const displayedCode = instanceApiSnippet({ ...options, apiKey: showKey ? instance.api_key || undefined : undefined });
 
   useEffect(() => () => controllerRef.current?.abort(), []);
+  useEffect(() => {
+    let active = true;
+    const fetchDiagnostics = async () => {
+      if (!instance?.id) return;
+      setLoadingDiagnostics(true);
+      try {
+        const { data } = await supabase
+          .from('system_logs')
+          .select('id, created_at, level, message, type, payload')
+          .in('type', ['External API Diagnostic', 'External API Client Report'])
+          .filter('payload->>instance_id', 'eq', instance.id)
+          .order('created_at', { ascending: false })
+          .limit(5);
+        if (active && Array.isArray(data)) setApiDiagnostics(data);
+      } catch {
+        // Silencioso caso não haja registros ainda
+      } finally {
+        if (active) setLoadingDiagnostics(false);
+      }
+    };
+    fetchDiagnostics();
+    return () => { active = false; };
+  }, [instance?.id]);
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -149,6 +177,94 @@ export function InstanceApiPanel({ instance, onClose, onGenerateKey }: { instanc
               {result.detail && <details className="text-xs text-slate-400"><summary className="cursor-pointer font-semibold">Ver resposta do servidor</summary><pre className="mt-2 max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-slate-950 p-3 text-[10px]">{result.detail}</pre></details>}
             </div>}
             <p className="flex items-start gap-2 text-[11px] leading-relaxed text-slate-500"><AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />Uma resposta de envio com ID ainda não comprova entrega. HTTP 202 representa mensagem aguardando na fila.</p>
+          </div>
+
+          <div className="lg:col-span-2 rounded-2xl border border-slate-700/80 bg-slate-950/60 p-4 sm:p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  <Activity className="h-4 w-4 text-emerald-400" />
+                  <span>Diagnóstico Isolado na Máquina do Cliente (Sonda &amp; Laudos)</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Quando o servidor estiver online mas o sistema do cliente falhar ao enviar, peça para ele testar pelo{' '}
+                  <a href={`https://reconecta-zap.vercel.app/${instance.id}`} target="_blank" rel="noreferrer" className="text-emerald-400 underline">ReconectaZap</a>{' '}
+                  ou rodar o comando abaixo na máquina do ERP/PDV (notifica o Suporte via WhatsApp automaticamente).
+                </p>
+              </div>
+              <div className="flex rounded-lg bg-slate-900 p-1 shrink-0 border border-slate-800">
+                {(['powershell', 'node'] as const).map((plat) => (
+                  <button
+                    key={plat}
+                    type="button"
+                    onClick={() => setProbeCliPlatform(plat)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-semibold ${probeCliPlatform === plat ? 'bg-emerald-500/15 text-emerald-400' : 'text-slate-400'}`}
+                  >
+                    {plat === 'powershell' ? 'Windows PowerShell' : 'Node.js'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <pre className="max-h-24 overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 text-[11px] text-slate-300">
+                <code>
+                  {buildStationProbeCommand({
+                    engineBaseUrl: baseUrl,
+                    instance,
+                    apiKey: showKey && instance.api_key ? instance.api_key : 'SUA_CHAVE_DA_INSTANCIA',
+                    platform: probeCliPlatform
+                  })}
+                </code>
+              </pre>
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-slate-500 flex items-center gap-1.5"><Terminal className="h-3.5 w-3.5" />Testa DNS, porta 443, POST seco e fallback Vercel ➔ WhatsApp Suporte.</span>
+                <button
+                  type="button"
+                  disabled={!instance.api_key}
+                  onClick={() => copy(buildStationProbeCommand({ engineBaseUrl: baseUrl, instance, apiKey: instance.api_key!, platform: probeCliPlatform }), 'probe_cli')}
+                  className="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-400 disabled:opacity-40"
+                >
+                  {copied === 'probe_cli' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{copied === 'probe_cli' ? 'Comando copiado!' : 'Copiar comando completo'}</span>
+                </button>
+              </div>
+            </div>
+
+            {!loadingDiagnostics && apiDiagnostics.length > 0 && (
+              <div className="space-y-2 border-t border-slate-800 pt-3">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-amber-300">Últimos Laudos &amp; Falhas de Estações Externas:</h4>
+                <div className="space-y-2">
+                  {apiDiagnostics.map((item) => {
+                    const p = item.payload || {};
+                    return (
+                      <div key={item.id} className="rounded-xl border border-amber-500/25 bg-amber-950/10 p-3 text-xs space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono font-bold text-amber-300">{p.diagnosis_code || 'EXTERNAL_FAULT'}</span>
+                          <span className="text-[11px] text-slate-400">
+                            IP: {p.client_ip || 'N/A'} · {new Date(item.created_at).toLocaleString('pt-BR')}
+                          </span>
+                        </div>
+                        <p className="text-slate-200">{p.diagnosis_summary || item.message}</p>
+                        {p.recommended_action && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
+                            <span className="text-emerald-300"><strong>Orientação:</strong> {p.recommended_action}</span>
+                            <button
+                              type="button"
+                              onClick={() => copy(p.recommended_action, `advice_${item.id}`)}
+                              className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-emerald-300 hover:bg-emerald-500/20 flex items-center gap-1"
+                            >
+                              {copied === `advice_${item.id}` ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                              <span>{copied === `advice_${item.id}` ? 'Copiado!' : 'Copiar orientação'}</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </section>

@@ -37,3 +37,49 @@ export async function readEngineResponse(response) {
   }
   return data;
 }
+
+/**
+ * Formats an instance UUID for compact pill display while keeping full value on copy.
+ */
+export function formatInstanceIdPreview(instanceId = '') {
+  if (!instanceId || instanceId.length <= 16) return instanceId;
+  return `${instanceId.slice(0, 8)}...${instanceId.slice(-4)}`;
+}
+
+/**
+ * Formats an API key for masked or revealed display in credential cards.
+ */
+export function formatApiKeyPreview(apiKey = '', revealed = false) {
+  if (!apiKey) return '';
+  if (revealed) return apiKey;
+  if (apiKey.length <= 10) return '••••••••';
+  return `${apiKey.slice(0, 8)}...`;
+}
+
+/**
+ * Copies plain text to clipboard with a DOM fallback for restricted webviews.
+ */
+export async function copyTextValue(value) {
+  if (!value) return false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback when clipboard permissions are restricted.
+  }
+  if (typeof document === 'undefined') return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = value;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  try {
+    return document.execCommand('copy');
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}

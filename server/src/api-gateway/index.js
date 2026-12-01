@@ -12,6 +12,7 @@ import { getUrlInfo } from '@whiskeysockets/baileys';
 import { ensureResilientUrlInfo } from '../flow-runtime/url-helper.js';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import AutomationWorker from '../automation-worker/agent.js';
+import { buildBotRoutingPrompt } from '../automation-worker/domain-capabilities.js';
 import pushService from '../push-service/index.js';
 import { resolveServerOrTenantGeminiKey, decryptGeminiKey } from '../utils/geminiVault.js';
 
@@ -488,7 +489,7 @@ router.delete('/v1/admin/economic-groups/:id', async (req, res) => {
 });
 
 // Helper de orquestração na simulação
-async function orchestrateSimulate(eligibleBots, textMessage) {
+async function orchestrateSimulate(eligibleBots, textMessage, { companySettings = null, orchestratorInstructions = '' } = {}) {
     try {
         const rawKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
         const apiKey = rawKey ? decryptGeminiKey(rawKey) : '';
@@ -506,28 +507,13 @@ async function orchestrateSimulate(eligibleBots, textMessage) {
             generationConfig: { responseMimeType: 'application/json' }
         });
 
-        const prompt = `Você é um orquestrador de atendimento inteligente. Analise a mensagem do cliente e decida qual dos robôs especialistas ativos disponíveis é o mais adequado para responder ao cliente.
-Você deve classificar a intenção e escolher o ID do robô adequado.
-
-Robôs especialistas disponíveis:
-${eligibleBots.map(b => `- ID: "${b.id}" | Nome: "${b.name}" | Descrição: "${b.description || 'Sem descrição.'}"`).join('\n')}
-
-Mensagem do cliente:
-"${textMessage}"
-
-Regras de roteamento:
-1. Se a mensagem for um cumprimento inicial, apresentação ou primeiro contato (ex: "olá", "oi", "boa noite", "bom dia"), direcione obrigatoriamente para o robô de Recepção/Acolhimento.
-2. Dúvidas sobre o cardápio, opções e preços devem ir para o robô de Cardápio/Menu.
-3. Montagem e acompanhamento de pedidos devem ir para o robô de Pedidos.
-
-Responda ESTRITAMENTE em formato JSON com a seguinte estrutura:
-{
-  "intent": "classificação curta da intenção",
-  "agentId": "id_do_robô_escolhido",
-  "reasoning": "Sua justificativa de um parágrafo para ter escolhido esse robô"
-}
-
-Não inclua formatação de Markdown, blocos de código markdown ou aspas adicionais.`;
+        const prompt = buildBotRoutingPrompt({
+            candidates: eligibleBots,
+            textMessage,
+            orchestratorInstructions,
+            companySettings,
+            outputMode: 'json'
+        });
 
         const result = await model.generateContent(prompt);
         const responseText = result.response.text().trim();
@@ -591,8 +577,15 @@ router.post('/v1/bots/simulate', async (req, res) => {
             return name.includes('(orquestrador)') || name.includes('orquestrador') || role === 'orquestrador' || cat === 'orquestrador';
         };
 
+        const orchestratorBot = botsData.find(b => isOrchestrator(b));
         const specialistBots = botsData.filter(b => !isOrchestrator(b));
         const candidateBots = specialistBots.length > 0 ? specialistBots : botsData;
+
+        let companySettings = null;
+        try {
+            const { data: comp } = await supabase.from('companies').select('settings').eq('id', tenantId).maybeSingle();
+            companySettings = comp?.settings || null;
+        } catch {}
 
         let intent = 'atendimento_geral';
         let chosenBotId = candidateBots[0].id;
@@ -601,7 +594,10 @@ router.post('/v1/bots/simulate', async (req, res) => {
 
         if (candidateBots.length > 1) {
             try {
-                const orchResult = await orchestrateSimulate(candidateBots, textMessage);
+                const orchResult = await orchestrateSimulate(candidateBots, textMessage, {
+                    companySettings,
+                    orchestratorInstructions: orchestratorBot?.system_prompt || orchestratorBot?.systemPrompt || ''
+                });
                 if (orchResult && orchResult.agentId) {
                     const matchedBot = candidateBots.find(b => b.id === orchResult.agentId);
                     if (matchedBot) {

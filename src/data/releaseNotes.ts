@@ -712,6 +712,98 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.5.8',
+    date: '2026-11-30',
+    summary: 'Autoatendimento Comercial 24/7 com Concierge Totem Pro Ao Vivo, Robôs B2B + RAG Canônico, Diagnóstico de Rede Externa e Credenciais no ConectaZap',
+    notes: [
+      {
+        id: 'feat-totem-pro-24x7-sync-858',
+        category: 'features',
+        title: 'Concierge Totem Pro Ao Vivo 24/7 e Botão Sincronizar Totem Pro RAG',
+        description: 'Empresas de autoatendimento B2B/Software (como X-Point Soluções) agora atendem 24 horas por dia com ferramentas nativas conectadas ao vivo em totem.xpointsolucoes.com.br: preços PIX e Cartão 10x em tempo real, frete por CEP, links compartilháveis /montagem e pedidos/rastreio direto no WhatsApp. Na tela Configurações > Robôs, o botão Sincronizar Totem Pro RAG indexa todo o catálogo oficial no RAG Híbrido em 1 clique.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Configurações > Robôs • Integração Totem Pro & RAG',
+          purpose: 'Manter a equipe de I.A. comercial 100% sincronizada com preços, modelos, cores, frete por CEP e links compartilháveis de https://totem.xpointsolucoes.com.br para fechar vendas 24/7 no WhatsApp.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Configurações ➔ Robôs (/settings/bots)',
+            '2. Na barra superior da aba Robôs, visualize os botões de ação à direita',
+            '3. Clique no botão verde "🔄 Sincronizar Totem Pro RAG" para atualizar os valores ao vivo no banco vetorial',
+            '4. Abra a aba Simulador para testar perguntas como "Quanto custa o gabinete" ou cotação com CEP'
+          ],
+          howToTest: [
+            '1. Acesse /settings/bots na empresa X-Point Soluções.',
+            '2. Clique em "Sincronizar Totem Pro RAG" e aguarde a confirmação dos blocos indexados.',
+            '3. Envie no Simulador ou WhatsApp Comercial: "Quanto custa o gabinete?" fora do horário presencial e confira os preços ao vivo com link do configurador 3D.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Configurações > Robôs (/settings/bots) ➔ Barra de Ações Superior',
+            contextElements: ['🔍 Pesquisar robôs', '💡 Sugestões de Especialistas', '+ Criar do Zero'],
+            targetButtonLabel: '🔄 Sincronizar Totem Pro RAG',
+            targetButtonPosition: 'Barra superior direita da listagem de Agentes com I.A. (RAG)',
+            visualPreviewVariant: 'chat-order-cart'
+          },
+          quickAction: {
+            label: 'Abrir Robôs e RAG (Totem Pro)',
+            route: '/settings/bots'
+          }
+        }
+      },
+      {
+        id: 'feat-external-api-diagnostics-credentials-858',
+        category: 'features',
+        title: 'Credenciais Diretas (ID e Chave API) + Diagnóstico de Rede Externa na Estação do Cliente',
+        description: 'Exibição prática com ocultar/copiar do ID da Instância e Chave de API no Gestor de Instâncias e ConectaZap, além de sonda de diagnóstico de rede (/message/probe + /api/client-diagnostic + /api/v1/public/client-report) que identifica falhas isoladas na estação do cliente (TLS/firewall/upload lento/apikey removida), registra nos Logs do sistema e dispara alerta para o Suporte.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'ConectaZap & Gestor de Instâncias • Credenciais e Sonda de Rede',
+          purpose: 'Permitir que integradores e ERPs acessem o ID da Instância e Chave de API sem atrito e diagnostiquem imediatamente quando uma falha de envio ocorre na rede/máquina local do cliente.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Instâncias ou link direto ConectaZap (/connect/:id)',
+            '2. No card Credenciais da Instância (API), utilize o olho/copiar para pegar UUID e Chave sk_inst_...',
+            '3. Em Instâncias > Botão "🔑 API" ou Logs, utilize o Teste de Rede do Cliente / Sonda Externa'
+          ],
+          howToTest: [
+            '1. Abra o Gestor de Instâncias ou a página ConectaZap de uma instância.',
+            '2. Copie o ID da Instância e revele a Chave de API para validar a exibição.',
+            '3. Execute a Sonda / Teste de Envio e confira o diagnóstico de latência e alcance nos Logs.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Instâncias & ConectaZap ➔ Painel de Credenciais e Logs',
+            contextElements: ['🔌 Reconectar', '🔑 API', '🖥️ Logs'],
+            targetButtonLabel: '📋 Copiar ID & Chave de API / Testar Rede',
+            targetButtonPosition: 'Card de Credenciais no ConectaZap e painel API/Logs da Instância',
+            visualPreviewVariant: 'hub-instance-profile'
+          },
+          quickAction: {
+            label: 'Abrir Gerenciador de Instâncias',
+            route: '/instances'
+          }
+        }
+      },
+      {
+        id: 'imp-b2b-orchestrator-routing-canonical-rag-858',
+        category: 'improvements',
+        title: 'Orquestração B2B Inteligente, Prioridade Canônica no Hybrid RAG 2.0 e Simulador Livre de Viés',
+        description: 'Orquestrador (produção e simulador) agora roteia por intenção comercial real entre SDR, Closer de Vendas, Recuperador, Agendador e Pós-Venda, injeta chunks canônicos de catálogo com prioridade no Hybrid RAG 2.0 e removeu instruções de hamburgueria do simulador em tenants não alimentícios.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'fix-24x7-self-service-no-closed-shutdown-858',
+        category: 'fixes',
+        title: 'Fim do Bloqueio por Horário Fechado e Unificação de Marca em Operações 24/7',
+        description: 'Corrigida a diretriz de empresa fechada que interrompia orçamentos comerciais noturnos/finais de semana e removida a persona fixa "Luna" em operações B2B não alimentícias, garantindo atendimento consultivo contínuo 24h.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.5.7',
     date: '2026-11-30',
     summary: 'Blindagem do ConectaZap (QR e Código de 8 Dígitos) e Correção do Teste de Envio',

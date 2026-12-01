@@ -73,12 +73,17 @@ interface InstanceLogsModalProps {
 // Verifica se uma mensagem de log é originária da API Externa / Gateway de Automação
 const isApiLog = (log: LogItem): boolean => {
   if (log.source === 'api') return true;
+  if (log.details && typeof log.details === 'object' && log.details.diagnosis_code) return true;
   const msg = log.message || '';
   return msg.includes('[API Gateway]') ||
          msg.includes('[Evolution API]') ||
          msg.includes('[Messages API]') ||
+         msg.includes('[ClientFault]') ||
+         msg.includes('[ClientReport]') ||
          msg.includes('/message/send') ||
          msg.includes('/messages/send') ||
+         msg.includes('/message/probe') ||
+         msg.includes('/client-report') ||
          msg.includes('Disparo Externo') ||
          msg.includes('Disparo de Mídia') ||
          msg.includes('Disparo de Automação') ||
@@ -102,6 +107,7 @@ export const InstanceLogsModal: React.FC<InstanceLogsModalProps> = ({
   const [isConnected, setIsConnected] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [copiedType, setCopiedType] = useState<'all' | 'errors' | 'api' | 'ai' | 'id' | null>(null);
+  const [copiedAdviceId, setCopiedAdviceId] = useState<string | null>(null);
 
   const logsEndRef = useRef<HTMLDivElement>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -215,6 +221,30 @@ export const InstanceLogsModal: React.FC<InstanceLogsModalProps> = ({
         }
       } catch (monErr) {}
 
+      // 4. Diagnósticos de API Externa & Estações Clientes (system_logs)
+      try {
+        const { data: apiSysLogs } = await supabase
+          .from('system_logs')
+          .select('*')
+          .in('type', ['External API Diagnostic', 'External API Client Report'])
+          .filter('payload->>instance_id', 'eq', instance.id)
+          .order('created_at', { ascending: false })
+          .limit(40);
+
+        if (apiSysLogs && apiSysLogs.length > 0) {
+          apiSysLogs.forEach((sl: any) => {
+            combined.push({
+              id: `sys_api_${sl.id}`,
+              timestamp: sl.created_at,
+              level: sl.level === 'error' ? 'error' : sl.level === 'warn' ? 'warn' : 'info',
+              message: sl.message,
+              source: 'api',
+              details: sl.payload || {}
+            });
+          });
+        }
+      } catch (apiSysErr) {}
+
       // Ordena todos os logs cronologicamente
       combined.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
 
@@ -254,13 +284,12 @@ export const InstanceLogsModal: React.FC<InstanceLogsModalProps> = ({
             const parsed = JSON.parse(event.data);
             if (parsed && parsed.message) {
               if (isLogFromThisInstance(parsed.message, instance)) {
-                const isApi = parsed.message.includes('[API Gateway]') || parsed.message.includes('[Evolution API]') || parsed.message.includes('/message/send');
                 const newEntry: LogItem = {
                   id: parsed.id || `live_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
                   timestamp: parsed.timestamp || new Date().toISOString(),
                   level: parsed.level === 'warn' ? 'warn' : parsed.level === 'error' ? 'error' : parsed.level === 'info' ? 'info' : 'log',
                   message: parsed.message,
-                  source: isApi ? 'api' : 'server'
+                  source: isApiLog({ id: '', timestamp: '', level: 'info', message: parsed.message }) ? 'api' : 'server'
                 };
                 setLogs((prev) => [...prev, newEntry]);
               }
@@ -733,6 +762,8 @@ ${filteredLogs.map((l) => `[${new Date(l.timestamp).toLocaleTimeString('pt-BR')}
               const isWarn = log.level === 'warn';
               const isInfo = log.level === 'info';
               const isApi = isApiLog(log);
+              const clientAdvice = log.details?.recommended_action || log.details?.actionable_hint || null;
+              const diagnosisCode = log.details?.diagnosis_code || null;
 
               return (
                 <div
@@ -787,6 +818,40 @@ ${filteredLogs.map((l) => `[${new Date(l.timestamp).toLocaleTimeString('pt-BR')}
                     {/* Conteúdo da Mensagem */}
                     <div className="flex-1 min-w-0">
                       <span className="whitespace-pre-wrap">{log.message}</span>
+
+                      {(diagnosisCode || clientAdvice) && (
+                        <div className="mt-2 p-2.5 rounded-lg bg-amber-950/30 border border-amber-500/35 text-[11px] space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-bold text-amber-300">
+                              {log.details?.is_client_isolated_issue !== false ? '🌐 Problema na Estação do Cliente' : '📡 Diagnóstico API'}
+                              {diagnosisCode ? ` • ${diagnosisCode}` : ''}
+                            </span>
+                            <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-300 font-mono">
+                              {log.details?.client_ip && <span>IP: {log.details.client_ip}</span>}
+                              {log.details?.timings?.clientTransferMs !== undefined && <span>Rede cliente: {log.details.timings.clientTransferMs}ms</span>}
+                              {log.details?.timings?.avgRttMs !== undefined && <span>Latência média: {log.details.timings.avgRttMs}ms</span>}
+                              {log.details?.timings?.serverProcessMs !== undefined && <span>Servidor: {log.details.timings.serverProcessMs}ms</span>}
+                            </div>
+                          </div>
+                          {clientAdvice && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-emerald-200">
+                              <span><strong>Como orientar o cliente:</strong> {clientAdvice}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  navigator.clipboard.writeText(clientAdvice).catch(() => {});
+                                  setCopiedAdviceId(log.id);
+                                  setTimeout(() => setCopiedAdviceId(null), 2000);
+                                }}
+                                className="px-2 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold flex items-center gap-1 shrink-0"
+                              >
+                                {copiedAdviceId === log.id ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                <span>{copiedAdviceId === log.id ? 'Copiado!' : 'Copiar Orientação'}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {/* Exibição Estruturada de Detalhes JSON (apenas se houver propriedades) */}
                       {log.details && typeof log.details === 'object' && Object.keys(log.details).length > 0 && (

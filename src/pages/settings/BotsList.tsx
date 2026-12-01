@@ -45,7 +45,8 @@ import {
   Image as ImageIcon,
   UploadCloud,
   Volume2,
-  HelpCircle
+  HelpCircle,
+  RefreshCw
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import TypebotFlowsManager from '../../components/bots/TypebotFlowsManager';
@@ -669,6 +670,58 @@ export default function BotsList() {
   const [isSearchingCnpj, setIsSearchingCnpj] = useState(false);
   const [isSearchingCep, setIsSearchingCep] = useState(false);
   const [isSavingComercio, setIsSavingComercio] = useState(false);
+  const [isSyncingTotemRag, setIsSyncingTotemRag] = useState(false);
+
+  const isTotemProTenant = Boolean(
+    tenantInfo?.settings?.totem_pro_enabled ||
+    /totem\.xpoint/i.test(
+      String(tenantInfo?.settings?.totem_site_url || tenantInfo?.settings?.documentationLink || '')
+    ) ||
+    tenantId === '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21'
+  );
+
+  const handleSyncTotemProRag = async () => {
+    if (!tenantId || isSyncingTotemRag) return;
+    setIsSyncingTotemRag(true);
+    try {
+      const siteUrl =
+        tenantInfo?.settings?.totem_site_url ||
+        tenantInfo?.settings?.documentationLink ||
+        'https://totem.xpointsolucoes.com.br';
+      const res = await fetch(`${ENGINE_URL}/api/v1/knowledge/sync-totem-pro`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-tenant-id': tenantId
+        },
+        body: JSON.stringify({ tenantId, siteUrl, trigger: 'crm_bots_ui' })
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        throw new Error(json?.error || `HTTP ${res.status}`);
+      }
+      window.dispatchEvent(
+        new CustomEvent('toast', {
+          detail: {
+            message: `Catálogo Totem Pro sincronizado no RAG (${json.chunksCreated || 0} blocos indexados ao vivo)!`,
+            type: 'success'
+          }
+        })
+      );
+      fetchBots();
+    } catch (err: any) {
+      window.dispatchEvent(
+        new CustomEvent('toast', {
+          detail: {
+            message: `Erro ao sincronizar Totem Pro no RAG: ${err?.message || err}`,
+            type: 'error'
+          }
+        })
+      );
+    } finally {
+      setIsSyncingTotemRag(false);
+    }
+  };
 
   // Estados do Simulador Conversacional
   const [chatMessages, setChatMessages] = useState<any[]>([]);
@@ -1290,13 +1343,21 @@ export default function BotsList() {
         console.warn("Erro ao buscar contexto RAG no simulador:", err);
       }
       const isFirstMessage = chatMessages.filter(m => m.type === 'user').length === 0;
-      const linkCardapio = tenantInfo?.settings?.link_cardapio || '';
+      const isNonFoodDomain = selectedCategory !== 'gastronomia' || isTotemProTenant;
+      const linkCardapio = !isNonFoodDomain ? (tenantInfo?.settings?.link_cardapio || '') : '';
+      const siteReferenceUrl =
+        tenantInfo?.settings?.totem_site_url ||
+        tenantInfo?.settings?.documentationLink ||
+        linkCardapio ||
+        '';
       const addressText = street ? `${street}${number ? `, ${number}` : ''} - ${neighborhood} - ${city}/${state}` : '';
       const contextBase = `
 Você é o "Orquestrador RAG" da empresa "${businessName || 'Nossa Empresa'}".
-Horário de funcionamento: ${operatingDays ? `${operatingDays} - ${openTime} às ${closeTime}` : 'Não configurado'}
+${isNonFoodDomain
+  ? `Modo de Operação Digital: Autoatendimento Comercial 24/7 (equipe humana / showroom: ${operatingDays ? `${operatingDays} - ${openTime} às ${closeTime}` : 'Seg a Sex 08h às 19h'})`
+  : `Horário de funcionamento: ${operatingDays ? `${operatingDays} - ${openTime} às ${closeTime}` : 'Não configurado'}`}
 Endereço: ${addressText || 'Não configurado'}
-Link do Cardápio: ${linkCardapio || 'Não configurado'}
+${isNonFoodDomain ? `Site / Configurador Oficial: ${siteReferenceUrl || 'Não configurado'}` : `Link do Cardápio: ${linkCardapio || 'Não configurado'}`}
 
 Regras Customizadas / Super Prompt do Usuário:
 ${customRules || 'Nenhuma regra customizada cadastrada.'}
@@ -1323,9 +1384,15 @@ INSTRUÇÕES DO ORQUESTRADOR:
 1. Analise a última mensagem do usuário.
 2. Identifique qual é a intenção do usuário.
 3. Escolha OBRIGATORIAMENTE um dos robôs especialistas da lista acima (usando o campo ID) para assumir a resposta.
-   - REGRA DE SAUDAÇÃO/ACOLHIMENTO: Se a mensagem for um cumprimento inicial, apresentação ou primeiro contato (ex: "olá", "oi", "boa noite", "bom dia"), escolha OBRIGATORIAMENTE o robô de Recepção/Acolhimento (ex: "Luna Recepção").
+${isNonFoodDomain
+  ? `   - SAUDAÇÃO GENÉRICA ("olá", "oi", "bom dia"): escolha o Qualificador de Leads / SDR.
+   - PREÇOS, MODELOS, CONFIGURAÇÃO, FRETE POR CEP, ORÇAMENTO OU COMPRA/PIX/CARTÃO: escolha o Closer de Vendas (mesmo fora do expediente presencial!).
+   - OBJEÇÃO / DESCONTO / RETOMADA: escolha o Recuperador de Propostas Comerciais.
+   - AGENDAMENTO / SHOWROOM / REUNIÃO: escolha o Agendador de Reuniões Comerciais.
+   - PÓS-VENDA / RASTREIO / INSTALAÇÃO / SUPORTE: escolha o Encantador de Clientes (Pós-Venda).`
+  : `   - REGRA DE SAUDAÇÃO/ACOLHIMENTO: Se a mensagem for um cumprimento inicial, apresentação ou primeiro contato (ex: "olá", "oi", "boa noite", "bom dia"), escolha OBRIGATORIAMENTE o robô de Recepção/Acolhimento (ex: "Luna Recepção").
    - REGRA DE CARDÁPIO: Se a mensagem for sobre produtos, cardápio ou preços, escolha o robô especialista em Cardápio/Menu.
-   - REGRA DE PEDIDO: Se a mensagem for sobre montar ou acompanhar pedidos, escolha o robô especialista em Pedidos.
+   - REGRA DE PEDIDO: Se a mensagem for sobre montar ou acompanhar pedidos, escolha o robô especialista em Pedidos.`}
 4. Gere a resposta final EXATAMENTE COMO o robô especialista escolhido responderia, assumindo sua personalidade e system prompt.
 5. Se houver informações da base de conhecimento (RAG) no contexto abaixo, use-as para responder ao cliente caso o robô escolhido precise delas.
 6. Responda ESTRITAMENTE em formato JSON com os seguintes campos:
@@ -1337,17 +1404,13 @@ INSTRUÇÕES DO ORQUESTRADOR:
    }
    - IMPORTANTE: O campo "reply" deve conter apenas o texto da mensagem final. NUNCA coloque aspas de fechamento extras (como \" ou ') no final da mensagem e NUNCA repita pontuações ou caracteres finais (como ?\" ou ?\"? no final da mensagem).
 7. DIRETRIZ GLOBAL DE IDENTIDADE E CONFIDENCIALIDADE (ESTRITA):
-   - Para o cliente (na resposta final "reply"), a sua identidade é unicamente "Luna". Você é uma única assistente chamada Luna.
-   - Os nomes de robôs internos da sua equipe (como "Luna Menu", "Luna Pedido", "Luna SAC", "Luna Agendador", etc.) são de uso estritamente corporativo interno. NUNCA revele ou mencione nenhum desses nomes de robôs nas suas respostas ao cliente.
-   - Por exemplo, em vez de dizer "posso chamar a Luna Pedido para montar o seu pedido", você deve dizer "posso te ajudar a montar o seu pedido" ou "eu mesma posso montar o seu pedido".
+   - Nomes internos dos agentes especialistas nunca devem ser revelados ao cliente final; atenda como uma experiência contínua oficial da empresa "${businessName || 'X-Point Soluções'}".
 8. DIRETRIZ GLOBAL DE USO DO NOME DO CLIENTE (ESTRITA):
-   - REGRA DO PRIMEIRO NOME: Você DEVE SEMPRE e EXCLUSIVAMENTE chamar o cliente pelo seu PRIMEIRO NOME nas mensagens e saudações. NUNCA use sobrenome ou nome completo (ex: se o cliente for "Tatiane Almeida", chame-a APENAS de "Tatiane").
-   - Por exemplo, em saudações diga: "Olá, tudo bem Vanessa? Seja bem-vinda!", ou "Como posso te ajudar hoje, Vanessa?", ou "Perfeito, Tatiane!"
-   - Mantenha esse tratamento personalizado chamando o cliente pelo primeiro nome durante a conversa de maneira natural.
+   - REGRA DO PRIMEIRO NOME: Chame o cliente pelo PRIMEIRO NOME nas mensagens e saudações de maneira natural.
 9. DIRETRIZ GLOBAL DE FORMATAÇÃO E ESPAÇAMENTO VISUAL (ESTRITA):
    - NUNCA envie blocos densos ou textos aglomerados sem quebras de linha.
-   - Separe SEMPRE cada parágrafo, saudação, link de cardápio, listas e encerramento com DUAS QUEBRAS DE LINHA (\n\n) para manter o visual limpo, arejado e atraente no WhatsApp.
-   - Posicione links em linhas próprias acompanhados de emoji (ex: 🍔 burguerplus.com.br).
+   - Separe cada bloco, opção, valor e link com DUAS QUEBRAS DE LINHA (\n\n).
+   - Posicione links em linhas próprias acompanhados de emoji (ex: 🔗 ${siteReferenceUrl || 'https://totem.xpointsolucoes.com.br'}).
 `;
 
       const geminiHistory = chatMessages.filter(m => m.type === 'user' || m.type === 'agent').slice(-5).map(m => ({
@@ -1717,6 +1780,18 @@ Instruções importantes:
                 </div>
 
                 <div className="flex flex-col sm:flex-row gap-3 w-full sm:w-auto">
+                  {isTotemProTenant && (
+                    <button
+                      onClick={handleSyncTotemProRag}
+                      disabled={isSyncingTotemRag}
+                      className="w-full sm:w-auto px-5 py-3 bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-60 text-emerald-300 text-sm font-bold rounded-2xl transition-all border border-emerald-500/30 hover:border-emerald-400/50 flex items-center justify-center gap-2 shadow-sm backdrop-blur-md"
+                      title="Sincronizar catálogo ao vivo de totem.xpointsolucoes.com.br no RAG desta empresa"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${isSyncingTotemRag ? 'animate-spin' : ''}`} />
+                      {isSyncingTotemRag ? 'Sincronizando RAG...' : 'Sincronizar Totem Pro RAG'}
+                    </button>
+                  )}
+
                   <button
                     onClick={() => setShowTemplateGallery(!showTemplateGallery)}
                     className="w-full sm:w-auto px-5 py-3 bg-[#18181b]/80 hover:bg-[#27272a] text-white text-sm font-bold rounded-2xl transition-all border border-white/10 hover:border-white/20 flex items-center justify-center gap-2 shadow-sm backdrop-blur-md"
