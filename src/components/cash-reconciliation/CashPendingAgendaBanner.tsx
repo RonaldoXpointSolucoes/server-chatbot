@@ -6,22 +6,62 @@ import {
   ChevronRight,
   Clock,
   Receipt,
+  Sparkles,
   UserX
 } from 'lucide-react';
-import { CashPendingAgendaItem, formatCents } from '../../types/cashReconciliation';
-import { evaluateAgendaNotifications } from '../../utils/cashPendingAgendaHelper.mjs';
+import {
+  CashMatchedPair,
+  CashPendingAgendaItem,
+  CashReconciliationItem,
+  formatCents
+} from '../../types/cashReconciliation';
+import {
+  evaluateAgendaNotifications,
+  findCrossDayAgendaSuggestions
+} from '../../utils/cashPendingAgendaHelper.mjs';
 import { formatDateBr } from '../../utils/cashReconciliationServiceHelper.mjs';
+import { CrossDayAgendaSuggestion } from './CrossDayAgendaSuggestionCard';
 
 interface CashPendingAgendaBannerProps {
   items: CashPendingAgendaItem[];
-  onOpenAgenda: (focusItemId?: string, quickSettle?: boolean) => void;
+  extraInBank?: CashReconciliationItem[];
+  matchedPairs?: CashMatchedPair[];
+  missingInBank?: CashReconciliationItem[];
+  crossDaySuggestions?: CrossDayAgendaSuggestion[];
+  currentReferenceDate?: string;
+  onOpenAgenda: (focusItemId?: string, quickSettle?: boolean, preferredBankIds?: string[]) => void;
+  onQuickConfirmCrossDaySuggestion?: (suggestion: CrossDayAgendaSuggestion) => void;
 }
 
 export function CashPendingAgendaBanner({
   items,
-  onOpenAgenda
+  extraInBank = [],
+  matchedPairs = [],
+  missingInBank = [],
+  crossDaySuggestions,
+  currentReferenceDate = '',
+  onOpenAgenda,
+  onQuickConfirmCrossDaySuggestion
 }: CashPendingAgendaBannerProps) {
   const summary = useMemo(() => evaluateAgendaNotifications(items), [items]);
+  const crossDaySugByAgendaId = useMemo(() => {
+    const map = new Map<string, CrossDayAgendaSuggestion>();
+    const sugs = Array.isArray(crossDaySuggestions)
+      ? crossDaySuggestions
+      : (findCrossDayAgendaSuggestions({
+          extraInBank,
+          matchedPairs,
+          missingInBank,
+          agendaItems: items,
+          currentReferenceDate
+        }) as CrossDayAgendaSuggestion[]);
+    for (const s of sugs) {
+      if (!map.has(s.agendaItem.id)) {
+        map.set(s.agendaItem.id, s);
+      }
+    }
+    return map;
+  }, [crossDaySuggestions, extraInBank, matchedPairs, missingInBank, items, currentReferenceDate]);
 
   if (summary.openCount === 0) return null;
 
@@ -100,10 +140,15 @@ export function CashPendingAgendaBanner({
         {topPreview.map((it) => {
           const isOverdue = it.dueDate < summary.todayIso;
           const isDueToday = it.dueDate === summary.todayIso;
+          const crossMatch = crossDaySugByAgendaId.get(it.id);
           return (
             <div
               key={it.id}
-              className="rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#111b21]/90 px-3 py-2 flex items-center justify-between gap-2 text-xs"
+              className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-xs ${
+                crossMatch
+                  ? 'border-emerald-500/50 bg-emerald-500/[0.08] dark:bg-[#111b21]/95'
+                  : 'border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#111b21]/90'
+              }`}
             >
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5 flex-wrap">
@@ -135,20 +180,46 @@ export function CashPendingAgendaBanner({
                   </span>
                   {it.customerOrSupplier ? ` • ${it.customerOrSupplier}` : ''}
                 </p>
+                {crossMatch && (
+                  <p className="text-[10px] font-black text-emerald-700 dark:text-emerald-300 mt-0.5 truncate flex items-center gap-1">
+                    <Sparkles size={10} className="shrink-0" />
+                    {crossMatch.matchType === 'partial_cross_day'
+                      ? `Sobra p/ quitar: ${formatCents(crossMatch.deductAmountCents ?? crossMatch.amountCents)} em ${crossMatch.realItems[0]?.source?.toUpperCase() || ''} ${formatCents(crossMatch.fullReceiptAmountCents ?? crossMatch.realItems[0]?.amountCents)}`
+                      : `Encontrado hoje: ${crossMatch.realItems.map((r) => `${r.source.toUpperCase()} ${formatCents(r.amountCents)}`).join(' + ')}`}
+                  </p>
+                )}
               </div>
-              <button
-                type="button"
-                onClick={() => onOpenAgenda(it.id, true)}
-                className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500 text-emerald-700 hover:text-white dark:text-emerald-300 text-[10.5px] font-black shrink-0 inline-flex items-center gap-1 transition-all"
-                title={
-                  it.kind === 'missing_receipt'
-                    ? 'Registrar nota/cupom fiscal agora'
-                    : 'Informar que o cliente realizou o pagamento'
-                }
-              >
-                <CheckCircle2 size={12} />
-                {it.kind === 'missing_receipt' ? 'Nota' : 'Baixar'}
-              </button>
+              <div className="flex items-center gap-1 shrink-0">
+                {crossMatch && onQuickConfirmCrossDaySuggestion && (
+                  <button
+                    type="button"
+                    onClick={() => onQuickConfirmCrossDaySuggestion(crossMatch)}
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10.5px] font-black shrink-0 inline-flex items-center gap-1 shadow-sm active:scale-95 transition-all"
+                    title="Conciliar este recebimento de hoje com a pendência da Agenda em 1 clique"
+                  >
+                    <CheckCircle2 size={12} /> Quitar c/ Caixa
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenAgenda(
+                      it.id,
+                      true,
+                      crossMatch ? crossMatch.realItems.map((r) => r.id) : undefined
+                    )
+                  }
+                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500 text-emerald-700 hover:text-white dark:text-emerald-300 text-[10.5px] font-black shrink-0 inline-flex items-center gap-1 transition-all"
+                  title={
+                    it.kind === 'missing_receipt'
+                      ? 'Registrar nota/cupom fiscal agora'
+                      : 'Abrir tela de baixa e associar a um pagamento/sobra deste caixa'
+                  }
+                >
+                  <CheckCircle2 size={12} />
+                  {it.kind === 'missing_receipt' ? 'Nota' : 'Baixar'}
+                </button>
+              </div>
             </div>
           );
         })}

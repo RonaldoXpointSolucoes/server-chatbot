@@ -14,6 +14,10 @@ import {
   reopenCashAgendaItem,
   evaluateAgendaNotifications,
   findCrossDayAgendaMatchesForExtras,
+  findCrossDayAgendaSuggestions,
+  rankExtrasForAgendaSettlement,
+  extractMatchedSurplusReceipts,
+  buildAgendaSettlementManualResolution,
   buildSettlementAdjustmentFromReceipt,
   mergeCashAgendaLists,
   parseCashAgendaFromRules,
@@ -260,4 +264,141 @@ test('upsertWaitingCashAgendaItem and deduplicateCashAgendaItems prevent duplica
     findExistingWaitingAgendaItem(collapsed, { tenantId: 'tenant_bp', sourceItemId: 'sys_mesa002_7200' })?.id,
     collapsed[0].id
   );
+});
+
+test('findCrossDayAgendaSuggestions matches Professor Ramos on Friday (amount + name + split) and rankExtrasForAgendaSettlement exposes all unmatched bank receipts regardless of auto-suggestion', () => {
+  const agenda72 = createCashAgendaItem({
+    id: 'ag_ramos_72',
+    tenantId: 'tenant_bp',
+    kind: 'payment_awaiting',
+    amountCents: 7200,
+    originDate: '2026-11-23',
+    dueDate: '2026-12-01',
+    title: 'MESA 002 • DEBITO',
+    customerOrSupplier: 'Professor Ramos',
+    sourceItemId: 'sys_mesa002_72',
+    nowIso: '2026-11-23T13:20:00.000Z'
+  });
+
+  // Sexta 27/11 com múltiplas sobras: uma com nome do cliente (mesmo com R$ 2,00 de taxa), outra aleatória
+  const extrasFriday = [
+    { id: 'real_noise_1', source: 'ofx', category: 'pix', amountCents: 15000, dateStr: '2026-11-27', timeStr: '10:00:00', description: 'PIX JOAO SILVA' },
+    { id: 'real_ramos_74', source: 'ofx', category: 'pix', amountCents: 7400, dateStr: '2026-11-27', timeStr: '14:22:10', description: 'PIX RECEBIDO PROFESSOR RAMOS' },
+    { id: 'real_card_72', source: 'c6pay', category: 'cartao', amountCents: 7200, dateStr: '2026-11-27', timeStr: '15:10:00', description: 'C6 Pay DEBITO VISA' }
+  ];
+
+  const sugs = findCrossDayAgendaSuggestions({
+    extraInBank: extrasFriday,
+    agendaItems: [agenda72],
+    currentReferenceDate: '2026-11-27'
+  });
+  assert.equal(sugs.length >= 2, true);
+  // Prioriza entrada que combina nome + valor próximo ou exato
+  assert.equal(sugs.some((s) => s.realItems[0].id === 'real_ramos_74' && s.nameMatched === true), true);
+  assert.equal(sugs.some((s) => s.realItems[0].id === 'real_card_72' && s.absDiff === 0), true);
+
+  // Caso sem sugestão automática (ex.: cliente pagou R$ 95,00 comprando algo extra junto): ainda assim rankExtrasForAgendaSettlement lista TODOS
+  const noMatchExtras = [
+    { id: 'real_big_95', source: 'ofx', category: 'pix', amountCents: 9500, dateStr: '2026-11-27', timeStr: '18:05:00', description: 'PIX FULANO' },
+    { id: 'real_other_30', source: 'rede', category: 'cartao', amountCents: 3000, dateStr: '2026-11-27', timeStr: '19:12:00', description: 'Rede CREDITO' }
+  ];
+  const emptyAuto = findCrossDayAgendaSuggestions({
+    extraInBank: noMatchExtras,
+    agendaItems: [agenda72],
+    currentReferenceDate: '2026-11-27'
+  });
+  assert.equal(emptyAuto.length, 0);
+
+  const allRanked = rankExtrasForAgendaSettlement(agenda72, noMatchExtras, '');
+  assert.equal(allRanked.length, 2);
+  assert.equal(allRanked[0].item.id, 'real_big_95'); // R$ 95 está mais perto de R$ 72 que R$ 30
+
+  const filteredBySearch = rankExtrasForAgendaSettlement(agenda72, noMatchExtras, '95,00');
+  assert.equal(filteredBySearch.length, 1);
+  assert.equal(filteredBySearch[0].item.id, 'real_big_95');
+
+  // Split em 2 recebimentos (R$ 50 + R$ 22)
+  const splitExtras = [
+    { id: 'sp_1', source: 'ofx', category: 'pix', amountCents: 5000, dateStr: '2026-11-27', timeStr: '11:00:00', description: 'PIX PARTE 1' },
+    { id: 'sp_2', source: 'ofx', category: 'pix', amountCents: 2200, dateStr: '2026-11-27', timeStr: '11:02:00', description: 'PIX PARTE 2' }
+  ];
+  const splitSugs = findCrossDayAgendaSuggestions({
+    extraInBank: splitExtras,
+    agendaItems: [agenda72],
+    currentReferenceDate: '2026-11-27'
+  });
+  assert.equal(splitSugs.length, 1);
+  assert.equal(splitSugs[0].matchType, 'split_cross_day');
+  assert.equal(splitSugs[0].realItems.length, 2);
+
+  // Sobra de R$ 72,00 embutida em um recebimento misto na Rede (R$ 108,00 = MESA 009 R$ 36,00 + R$ 72,00 Prof. Ramos)
+  const matchedPairMixed = {
+    id: 'match_manual_mesa009',
+    matchType: 'matched_manual',
+    reasonType: 'manual_link',
+    systemItems: [
+      { id: 'sys_mesa009_36', description: 'MESA 009 • DEBITO', category: 'cartao', amountCents: 3600, dateStr: '2026-11-27', timeStr: '13:37:50', secondsOfDay: 13 * 3600 + 37 * 60 + 50 }
+    ],
+    realItems: [
+      { id: 'real_rede_108', source: 'rede', description: 'Rede DEBITO VISA', category: 'cartao', amountCents: 10800, dateStr: '2026-11-27', timeStr: '13:37:39', secondsOfDay: 13 * 3600 + 37 * 60 + 39, referenceCode: 'NSU108' }
+    ],
+    amountCents: 3600,
+    diffCents: 7200
+  };
+
+  const partialSugsFromMatched = findCrossDayAgendaSuggestions({
+    extraInBank: [],
+    matchedPairs: [matchedPairMixed],
+    agendaItems: [agenda72],
+    currentReferenceDate: '2026-11-27'
+  });
+  assert.equal(partialSugsFromMatched.length, 1);
+  assert.equal(partialSugsFromMatched[0].matchType, 'partial_cross_day');
+  assert.equal(partialSugsFromMatched[0].deductAmountCents, 7200);
+  assert.equal(partialSugsFromMatched[0].realItems[0].id, 'real_rede_108');
+  assert.equal(partialSugsFromMatched[0].companionSystemItems?.[0]?.id, 'sys_mesa009_36');
+
+  // Mesmo antes do usuário vincular manualmente MESA 009 (36,00) + Rede (108,00), detecta o par no mesmo horário com sobra exata de 72,00
+  const partialSugsBeforeLink = findCrossDayAgendaSuggestions({
+    extraInBank: matchedPairMixed.realItems,
+    missingInBank: matchedPairMixed.systemItems,
+    matchedPairs: [],
+    agendaItems: [agenda72],
+    currentReferenceDate: '2026-11-27'
+  });
+  assert.equal(partialSugsBeforeLink.length, 1);
+  assert.equal(partialSugsBeforeLink[0].matchType, 'partial_cross_day');
+  assert.equal(partialSugsBeforeLink[0].deductAmountCents, 7200);
+
+  // Modal de Baixar enxerga sobras embutidas de matchedPairs
+  const surplusSources = extractMatchedSurplusReceipts([matchedPairMixed]);
+  assert.equal(surplusSources.length, 1);
+  assert.equal(surplusSources[0].surplusCents, 7200);
+
+  const rankedWithMatchedSurplus = rankExtrasForAgendaSettlement(agenda72, [], '108', surplusSources);
+  assert.equal(rankedWithMatchedSurplus.length, 1);
+  assert.equal(rankedWithMatchedSurplus[0].isMatchedSurplus, true);
+  assert.equal(rankedWithMatchedSurplus[0].isExact, true);
+
+  // Helper de resolução emite partial_agenda_deduction (preservando os R$ 36,00) em vez de ignore_item (que apagaria 100%)
+  const resActionPartial = buildAgendaSettlementManualResolution({
+    agendaItem: agenda72,
+    settledItem: agenda72,
+    selectedRealItems: matchedPairMixed.realItems,
+    deductMode: 'partial',
+    deductAmountCents: 7200
+  });
+  assert.equal(resActionPartial.action, 'partial_agenda_deduction');
+  assert.equal(resActionPartial.deductAmountCents, 7200);
+  assert.deepEqual(resActionPartial.realIds, ['real_rede_108']);
+  assert.equal(resActionPartial.agendaItemId, 'ag_ramos_72');
+
+  const resActionFull = buildAgendaSettlementManualResolution({
+    agendaItem: agenda72,
+    settledItem: agenda72,
+    selectedRealItems: [{ id: 'real_exact_72', amountCents: 7200 }],
+    deductMode: 'full'
+  });
+  assert.equal(resActionFull.action, 'ignore_item');
+  assert.deepEqual(resActionFull.realIds, ['real_exact_72']);
 });

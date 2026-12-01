@@ -61,6 +61,10 @@ import { CashManualReconciliationTable } from './CashManualReconciliationTable';
 import { CashOperationDetailModal } from './CashOperationDetailModal';
 import { CashPdvOrdersPanel } from './CashPdvOrdersPanel';
 import { CashSuggestionCard } from './CashSuggestionCard';
+import {
+  CrossDayAgendaSuggestion,
+  CrossDayAgendaSuggestionCard
+} from './CrossDayAgendaSuggestionCard';
 import { BrlCurrencyInput } from '../ui/BrlCurrencyInput';
 import { formatCentsAsBrlInput } from '../../utils/currencyInputMask.mjs';
 import {
@@ -83,10 +87,14 @@ interface CashReconciliationWorkbenchProps {
   onReclassifySystemItem: (systemId: string, targetCategory: CashSystemCategoryTarget | null) => void;
   onReclassifySystemItems?: (systemIds: string[], targetCategory: CashSystemCategoryTarget) => void;
   agendaItems?: CashPendingAgendaItem[];
+  crossDaySuggestions?: CrossDayAgendaSuggestion[];
   onOpenScheduleAgenda?: (draft?: CashAgendaInitialDraft) => void;
   onScheduleAgendaFromItem?: (item: CashReconciliationItem) => void;
   onSettleCrossDayAgendaMatch?: (agendaItem: CashPendingAgendaItem, bankItem: CashReconciliationItem) => void;
-  onOpenAgendaItem?: (itemId: string, quickSettle?: boolean) => void;
+  onConfirmCrossDaySuggestion?: (suggestion: CrossDayAgendaSuggestion) => void;
+  onEditCrossDaySuggestion?: (suggestion: CrossDayAgendaSuggestion) => void;
+  onRejectCrossDaySuggestion?: (suggestionId: string) => void;
+  onOpenAgendaItem?: (itemId: string, quickSettle?: boolean, preferredBankIds?: string[]) => void;
   manualResolutionsCount?: number;
   onUndoLastResolution?: () => void;
   rules: CashRuleRow[];
@@ -125,9 +133,13 @@ export function CashReconciliationWorkbench({
   onReclassifySystemItem,
   onReclassifySystemItems,
   agendaItems = [],
+  crossDaySuggestions = [],
   onOpenScheduleAgenda,
   onScheduleAgendaFromItem,
   onSettleCrossDayAgendaMatch,
+  onConfirmCrossDaySuggestion,
+  onEditCrossDaySuggestion,
+  onRejectCrossDaySuggestion,
   onOpenAgendaItem,
   manualResolutionsCount = 0,
   onUndoLastResolution,
@@ -253,8 +265,8 @@ export function CashReconciliationWorkbench({
     {
       key: 'sugestoes',
       label: 'Sugestões',
-      count: result.suggestions?.length || 0,
-      highlight: (result.suggestions?.length || 0) > 0 ? 'amber' : undefined
+      count: (result.suggestions?.length || 0) + crossDaySuggestions.length,
+      highlight: (result.suggestions?.length || 0) + crossDaySuggestions.length > 0 ? 'amber' : undefined
     },
     {
       key: 'faltam',
@@ -1100,7 +1112,60 @@ export function CashReconciliationWorkbench({
         {/* ABA 2: SUGESTÕES DE EQUIVALÊNCIA */}
         {activeTab === 'sugestoes' && (
           <div className="space-y-4">
-            {(result.suggestions || []).length === 0 ? (
+            {crossDaySuggestions.length > 0 && onConfirmCrossDaySuggestion && (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-xs font-black uppercase tracking-wider text-amber-600 dark:text-amber-300 flex items-center gap-1.5">
+                    <CalendarClock size={14} /> Quitações da Agenda Cross-Dias Localizadas Hoje ({crossDaySuggestions.length})
+                  </h4>
+                  <span className="text-[11px] text-slate-500 dark:text-[#8696a0]">
+                    Confirme p/ dar baixa na Agenda e abater da sobra deste caixa ao mesmo tempo
+                  </span>
+                </div>
+                <div className="space-y-2.5">
+                  {crossDaySuggestions.map((sug) => (
+                    <CrossDayAgendaSuggestionCard
+                      key={sug.id}
+                      suggestion={sug}
+                      onConfirmCrossDaySuggestion={onConfirmCrossDaySuggestion}
+                      onEditCrossDaySuggestion={onEditCrossDaySuggestion}
+                      onRejectCrossDaySuggestion={onRejectCrossDaySuggestion}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {crossDaySuggestions.length === 0 &&
+              (result.extraInBank?.length || 0) > 0 &&
+              (() => {
+                const openPaymentWait = agendaItems.filter(
+                  (a) => a.status === 'waiting' && a.kind === 'payment_awaiting'
+                );
+                if (openPaymentWait.length === 0 || !onOpenAgendaItem) return null;
+                return (
+                  <div className="rounded-2xl border border-cyan-500/35 bg-cyan-500/[0.06] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="space-y-0.5">
+                      <p className="font-black text-cyan-800 dark:text-cyan-200 flex items-center gap-1.5">
+                        <CalendarClock size={14} />
+                        {openPaymentWait.length} pendência(s) na Agenda Financeira — Recebeu alguma delas neste caixa?
+                      </p>
+                      <p className="text-[11px] text-slate-600 dark:text-[#aebac1]">
+                        Mesmo se o valor caiu diferente da pendência ou em outro formato, você pode associar qualquer um dos {result.extraInBank.length} recebimento(s) sem venda manualmente ao baixar.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAgendaItem(openPaymentWait[0].id, true)}
+                      className="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-black shrink-0"
+                    >
+                      Associar & Baixar Pendência
+                    </button>
+                  </div>
+                );
+              })()}
+
+            {(result.suggestions || []).length === 0 && crossDaySuggestions.length === 0 ? (
               <div className="py-10 text-center space-y-2">
                 <CheckCircle2 size={36} className="mx-auto text-emerald-500" />
                 <p className="text-sm font-bold text-slate-800 dark:text-[#e9edef]">

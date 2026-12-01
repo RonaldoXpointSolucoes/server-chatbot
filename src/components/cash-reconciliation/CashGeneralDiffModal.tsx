@@ -29,6 +29,10 @@ import {
 import { CashManualReconciliationTable } from './CashManualReconciliationTable';
 import { CashOperationDetailModal, CashSystemCategoryTarget } from './CashOperationDetailModal';
 import { CashSuggestionCard } from './CashSuggestionCard';
+import {
+  CrossDayAgendaSuggestion,
+  CrossDayAgendaSuggestionCard
+} from './CrossDayAgendaSuggestionCard';
 
 export type GeneralDiffTabKey = 'tabela' | 'sugestoes' | 'canais' | 'conciliados';
 
@@ -36,6 +40,7 @@ interface CashGeneralDiffModalProps {
   result: CashReconciliationResult;
   manualResolutions?: CashResolutionAction[];
   agendaItems?: CashPendingAgendaItem[];
+  crossDaySuggestions?: CrossDayAgendaSuggestion[];
   initialTab?: GeneralDiffTabKey;
   onConfirmSuggestion: (suggestionId: string) => void;
   onRejectSuggestion: (suggestionId: string) => void;
@@ -45,6 +50,9 @@ interface CashGeneralDiffModalProps {
   onReclassifySystemItems?: (systemIds: string[], targetCategory: CashSystemCategoryTarget) => void;
   onScheduleAgendaFromItem?: (item: CashReconciliationItem) => void;
   onSettleCrossDayAgendaMatch?: (agendaItem: CashPendingAgendaItem, bankItem: CashReconciliationItem) => void;
+  onConfirmCrossDaySuggestion?: (suggestion: CrossDayAgendaSuggestion) => void;
+  onEditCrossDaySuggestion?: (suggestion: CrossDayAgendaSuggestion) => void;
+  onRejectCrossDaySuggestion?: (suggestionId: string) => void;
   onUndoLastResolution?: () => void;
   onOpenMirrorCategory?: (mirrorKey: string) => void;
   onClose: () => void;
@@ -60,6 +68,7 @@ export function CashGeneralDiffModal({
   result,
   manualResolutions = [],
   agendaItems = [],
+  crossDaySuggestions = [],
   initialTab,
   onConfirmSuggestion,
   onRejectSuggestion,
@@ -69,6 +78,9 @@ export function CashGeneralDiffModal({
   onReclassifySystemItems,
   onScheduleAgendaFromItem,
   onSettleCrossDayAgendaMatch,
+  onConfirmCrossDaySuggestion,
+  onEditCrossDaySuggestion,
+  onRejectCrossDaySuggestion,
   onUndoLastResolution,
   onOpenMirrorCategory,
   onClose
@@ -99,7 +111,7 @@ export function CashGeneralDiffModal({
   const resolveDefaultTab = (): GeneralDiffTabKey => {
     if (initialTab) return initialTab;
     if (summary.missingItems.length > 0 || summary.extraItems.length > 0) return 'tabela';
-    if (summary.suggestions.length > 0) return 'sugestoes';
+    if (summary.suggestions.length + crossDaySuggestions.length > 0) return 'sugestoes';
     if (summary.divergentMirrorRows.length > 0) return 'canais';
     return 'conciliados';
   };
@@ -137,7 +149,7 @@ export function CashGeneralDiffModal({
     {
       key: 'sugestoes',
       label: 'Dicas de Vínculo',
-      count: summary.suggestions.length,
+      count: summary.suggestions.length + crossDaySuggestions.length,
       badgeClass: 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
     },
     {
@@ -445,14 +457,31 @@ export function CashGeneralDiffModal({
             {/* ABA 2: DICAS DE VÍNCULO (SUGESTÕES) */}
             {activeTab === 'sugestoes' && (
               <div className="space-y-3">
-                {summary.suggestions.length === 0 ? (
+                {crossDaySuggestions.length > 0 && onConfirmCrossDaySuggestion && (
+                  <div className="space-y-2.5">
+                    <h4 className="text-xs font-black uppercase tracking-wider text-amber-600 dark:text-amber-300 flex items-center gap-1.5">
+                      <Sparkles size={14} /> Quitações da Agenda Cross-Dias ({crossDaySuggestions.length})
+                    </h4>
+                    {crossDaySuggestions.map((sug) => (
+                      <CrossDayAgendaSuggestionCard
+                        key={sug.id}
+                        suggestion={sug}
+                        onConfirmCrossDaySuggestion={onConfirmCrossDaySuggestion}
+                        onEditCrossDaySuggestion={onEditCrossDaySuggestion}
+                        onRejectCrossDaySuggestion={onRejectCrossDaySuggestion}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {summary.suggestions.length === 0 && crossDaySuggestions.length === 0 ? (
                   <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-slate-50/70 dark:bg-[#202c33]/50 py-10 text-center space-y-2">
                     <CheckCircle2 size={30} className="mx-auto text-emerald-500" />
                     <p className="text-xs font-bold text-slate-700 dark:text-[#e9edef]">
                       Todas as dicas automáticas de vínculo já foram analisadas!
                     </p>
                   </div>
-                ) : (
+                ) : summary.suggestions.length > 0 ? (
                   <div className="space-y-3">
                     {summary.suggestions.map((sug: CashSuggestion) => (
                       <CashSuggestionCard
@@ -473,7 +502,7 @@ export function CashGeneralDiffModal({
                       />
                     ))}
                   </div>
-                )}
+                ) : null}
               </div>
             )}
 

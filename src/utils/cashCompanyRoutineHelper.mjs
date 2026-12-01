@@ -20,8 +20,18 @@ export function createEmptyRoutineProfile() {
     version: 1,
     updatedAt: '',
     banks: {},
-    reports: {}
+    reports: {},
+    utcCutoffTerminals: []
   };
+}
+
+function normalizeUtcCutoffTerminals(rawList) {
+  const seen = new Set();
+  for (const raw of Array.isArray(rawList) ? rawList : []) {
+    const clean = String(raw || '').trim();
+    if (clean) seen.add(clean);
+  }
+  return Array.from(seen);
 }
 
 function normalizeIsoDate(raw) {
@@ -90,7 +100,8 @@ export function normalizeRoutineProfile(raw) {
     version: Number(raw.version || 1) || 1,
     updatedAt: String(raw.updatedAt || '').trim(),
     banks,
-    reports
+    reports,
+    utcCutoffTerminals: normalizeUtcCutoffTerminals(raw.utcCutoffTerminals)
   };
 }
 
@@ -255,17 +266,38 @@ export function mergeRoutineProfiles(localProfile, remoteProfile) {
     version: Math.max(primary.version, secondary.version, 1),
     updatedAt: primary.updatedAt || secondary.updatedAt,
     banks,
-    reports
+    reports,
+    utcCutoffTerminals: normalizeUtcCutoffTerminals([
+      ...(primary.utcCutoffTerminals || []),
+      ...(secondary.utcCutoffTerminals || [])
+    ])
   };
 }
 
 /**
  * Atualiza de forma pura o perfil aprendido da empresa a partir dos arquivos válidos importados.
  */
-export function learnRoutineFromParsedFiles(profile, parsedFiles = [], referenceDate = '') {
+export function learnRoutineFromParsedFiles(profile, parsedFiles = [], referenceDate = '', options = {}) {
   const next = normalizeRoutineProfile(profile);
-  if (!Array.isArray(parsedFiles) || parsedFiles.length === 0) {
+  const incomingTerminals = normalizeUtcCutoffTerminals(options?.utcCutoffTerminals);
+  const hasParsedFiles = Array.isArray(parsedFiles) && parsedFiles.length > 0;
+  if (!hasParsedFiles && incomingTerminals.length === 0) {
     return { profile: next, changed: false };
+  }
+
+  let changed = false;
+  if (incomingTerminals.length > 0) {
+    const prevSet = new Set(next.utcCutoffTerminals || []);
+    const mergedTerminals = normalizeUtcCutoffTerminals([...(next.utcCutoffTerminals || []), ...incomingTerminals]);
+    if (mergedTerminals.some((t) => !prevSet.has(t))) {
+      next.utcCutoffTerminals = mergedTerminals;
+      changed = true;
+    }
+  }
+
+  if (!hasParsedFiles) {
+    if (changed) next.updatedAt = new Date().toISOString();
+    return { profile: next, changed };
   }
 
   const explicitDate = normalizeIsoDate(referenceDate);
@@ -277,7 +309,6 @@ export function learnRoutineFromParsedFiles(profile, parsedFiles = [], reference
   const batchDate = explicitDate || firstFileDate || new Date().toISOString().slice(0, 10);
   const seenBanksInBatch = new Set();
   const seenReportsInBatch = new Set();
-  let changed = false;
 
   for (const rawItem of parsedFiles) {
     const file = rawItem?.parsed || rawItem;

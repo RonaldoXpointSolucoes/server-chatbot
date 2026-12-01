@@ -44,6 +44,7 @@ import {
   buildCashWhatsappSummaryMessage
 } from '../utils/cashReportExportHelper.mjs';
 import {
+  buildCashFileDedupKey,
   buildDefaultManualInputsPatch,
   composeCashNotesWithForcedTag,
   computeHistoricalHealthStats,
@@ -85,10 +86,15 @@ import {
   sendCashSummaryViaFoodNext
 } from '../services/cashReconciliationService';
 import {
+  buildAgendaSettlementManualResolution,
   buildSettlementAdjustmentFromReceipt,
   evaluateAgendaNotifications,
-  findExistingWaitingAgendaItem
+  findCrossDayAgendaSuggestions,
+  findExistingWaitingAgendaItem,
+  getTodayLocalIsoDate,
+  settleCashAgendaItem
 } from '../utils/cashPendingAgendaHelper.mjs';
+import { CrossDayAgendaSuggestion } from '../components/cash-reconciliation/CrossDayAgendaSuggestionCard';
 import {
   extractSavedPasswordsFromRules,
   loadSavedFilePasswordsFromStorage,
@@ -203,7 +209,9 @@ export default function CashReconciliationPage() {
     draft?: CashAgendaInitialDraft | null;
     focusItemId?: string | null;
     quickSettle?: boolean;
+    preferredBankIds?: string[];
   }>({ isOpen: false });
+  const [rejectedCrossDaySugIds, setRejectedCrossDaySugIds] = useState<string[]>([]);
   const remindedAgendaTenantRef = useRef<string>('');
   const [workbenchResetKey, setWorkbenchResetKey] = useState(0);
   const [autoSaveState, setAutoSaveState] = useState<{
@@ -291,6 +299,18 @@ export default function CashReconciliationPage() {
       companyRoutineProfile: routineProfile
     }) as CashReconciliationResult;
   }, [files, rulesConfig, manualInputs, manualResolutions, routineProfile]);
+
+  const crossDayAgendaSuggestions = useMemo<CrossDayAgendaSuggestion[]>(() => {
+    if (!reconciliationResult) return [];
+    return findCrossDayAgendaSuggestions({
+      extraInBank: reconciliationResult.extraInBank || [],
+      matchedPairs: reconciliationResult.matchedPairs || [],
+      missingInBank: reconciliationResult.missingInBank || [],
+      agendaItems,
+      currentReferenceDate: reconciliationResult.referenceDate || '',
+      rejectedIds: rejectedCrossDaySugIds
+    }) as CrossDayAgendaSuggestion[];
+  }, [reconciliationResult, agendaItems, rejectedCrossDaySugIds]);
 
   const historicalStats = useMemo(() => computeHistoricalHealthStats(sessions), [sessions]);
 
@@ -647,6 +667,7 @@ export default function CashReconciliationPage() {
       setManualResolutions([]);
       setAiAnalysis(null);
     }
+    setRejectedCrossDaySugIds([]);
     setWorkbenchResetKey((k) => k + 1);
     setHydratedTenantId(tenantId);
   }, [tenantId, resetAutoSaveTracking]);
@@ -849,6 +870,7 @@ export default function CashReconciliationPage() {
     setAiAnalysis(effectiveAi);
     setSelectedMirrorKey(null);
     setGeneralDiffTab(null);
+    setRejectedCrossDaySugIds([]);
     setWorkbenchResetKey((k) => k + 1);
   }, [tenantId]);
 
@@ -928,9 +950,14 @@ export default function CashReconciliationPage() {
   }, [loadTenantData]);
 
   const applyRoutineLearning = useCallback(
-    async (validParsedFiles: ParsedCashFileResult[], inferredDate = '', targetTenantId = tenantId) => {
+    async (
+      validParsedFiles: ParsedCashFileResult[],
+      inferredDate = '',
+      targetTenantId = tenantId,
+      utcCutoffTerminals: string[] = []
+    ) => {
       const reqTenantId = targetTenantId;
-      if (!reqTenantId || validParsedFiles.length === 0) return;
+      if (!reqTenantId || (validParsedFiles.length === 0 && utcCutoffTerminals.length === 0)) return;
       if (activeTenantRef.current !== reqTenantId) return;
 
       const currentProfile = routineProfileRef.current || getCompanyCashRoutine(reqTenantId, rulesRef.current);
@@ -939,7 +966,8 @@ export default function CashReconciliationPage() {
       const { profile: nextProfile, changed } = learnRoutineFromParsedFiles(
         currentProfile,
         validParsedFiles,
-        inferredDate
+        inferredDate,
+        { utcCutoffTerminals }
       ) as { profile: CompanyCashRoutineProfile; changed: boolean };
 
       if (!changed) return;
@@ -978,6 +1006,23 @@ export default function CashReconciliationPage() {
     },
     [tenantId]
   );
+
+  useEffect(() => {
+    const detectedTerminals = reconciliationResult?.detectedUtcCutoffTerminals || [];
+    if (!tenantId || detectedTerminals.length === 0) return;
+    const known = new Set(routineProfile?.utcCutoffTerminals || []);
+    const unseen = detectedTerminals.filter((t) => !known.has(t));
+    if (unseen.length === 0) return;
+    const validParsed = files.map((f) => f.parsed).filter((p): p is ParsedCashFileResult => Boolean(p && p.status === 'ok'));
+    void applyRoutineLearning(validParsed, reconciliationResult?.referenceDate || '', tenantId, unseen).catch(() => {});
+  }, [
+    tenantId,
+    reconciliationResult?.detectedUtcCutoffTerminals,
+    reconciliationResult?.referenceDate,
+    routineProfile?.utcCutoffTerminals,
+    files,
+    applyRoutineLearning
+  ]);
 
   const handleAddFiles = async (fileList: FileList | File[]) => {
     const reqTenantId = tenantId;
@@ -1041,31 +1086,36 @@ export default function CashReconciliationPage() {
 
       if (activeTenantRef.current !== reqTenantId) return;
 
+      const seenKeysBeforeAdd = new Set<string>();
+      for (const existing of filesRef.current) {
+        seenKeysBeforeAdd.add(buildCashFileDedupKey(existing));
+      }
+      const deduplicatedNames: string[] = [];
+      for (const item of parsedItems) {
+        const dedupKey = buildCashFileDedupKey(item);
+        if (!dedupKey.startsWith('singleton:') && seenKeysBeforeAdd.has(dedupKey)) {
+          deduplicatedNames.push(item.fileName);
+        }
+        seenKeysBeforeAdd.add(dedupKey);
+      }
+
       setFiles((prev) => {
-        const SINGLETON_SYSTEM_TYPES = new Set([
-          'pdv_vendas',
-          'pdv_itens_vendidos',
-          'pdv_cancelamentos',
-          'pdv_descontos',
-          'rel_conferencia',
-          'fechamento_txt',
-          'fechamento_resumo_txt'
-        ]);
-        const byType = new Map<string, UploadedCashFileItem>();
+        const byDedupKey = new Map<string, UploadedCashFileItem>();
         for (const existing of prev) {
-          const key = existing.parsed?.fileType && SINGLETON_SYSTEM_TYPES.has(existing.parsed.fileType)
-            ? existing.parsed.fileType
-            : existing.id;
-          byType.set(key, existing);
+          byDedupKey.set(buildCashFileDedupKey(existing), existing);
         }
         for (const item of parsedItems) {
-          const key = item.parsed?.fileType && SINGLETON_SYSTEM_TYPES.has(item.parsed.fileType)
-            ? item.parsed.fileType
-            : item.id;
-          byType.set(key, item);
+          byDedupKey.set(buildCashFileDedupKey(item), item);
         }
-        return Array.from(byType.values());
+        return Array.from(byDedupKey.values());
       });
+
+      if (deduplicatedNames.length > 0) {
+        notifyToast(
+          `${deduplicatedNames.length} arquivo(s) duplicado(s) identificado(s) e consolidado(s) sem duplicar valores: ${deduplicatedNames.join(', ')}`,
+          'info'
+        );
+      }
 
       const okParsed = parsedItems.map(it => it.parsed).filter(p => p && p.status === 'ok');
       if (okParsed.length > 0) {
@@ -1188,7 +1238,12 @@ export default function CashReconciliationPage() {
 
       let nextRemainingLockedId: string | null = null;
       setFiles(prev => {
-        const nextFiles = prev.map(f => (unlockedPeers.has(f.id) ? { ...f, parsed: unlockedPeers.get(f.id)! } : f));
+        const updatedFiles = prev.map(f => (unlockedPeers.has(f.id) ? { ...f, parsed: unlockedPeers.get(f.id)! } : f));
+        const byDedupKey = new Map<string, UploadedCashFileItem>();
+        for (const item of updatedFiles) {
+          byDedupKey.set(buildCashFileDedupKey(item), item);
+        }
+        const nextFiles = Array.from(byDedupKey.values());
         nextRemainingLockedId = nextFiles.find(f => f.parsed?.status === 'password_required')?.id || null;
         return nextFiles;
       });
@@ -1245,7 +1300,8 @@ export default function CashReconciliationPage() {
     setSelectedMirrorKey(null);
     setGeneralDiffTab(null);
     setHealthRoadmapOpen(false);
-    setAgendaModalState({ isOpen: false });
+    setAgendaModalState({ isOpen: false, draft: null, focusItemId: null, quickSettle: false, preferredBankIds: [] });
+    setRejectedCrossDaySugIds([]);
     setAutoSaveState({ status: 'idle', lastSavedAt: null });
     setWorkbenchResetKey((k) => k + 1);
   };
@@ -2168,20 +2224,77 @@ export default function CashReconciliationPage() {
             });
           };
 
-          const handleSettleCrossDayAgendaMatch = (agendaItem: CashPendingAgendaItem) => {
+          const handleSettleCrossDayAgendaMatch = (agendaItem: CashPendingAgendaItem, bankItem?: CashReconciliationItem) => {
             setAgendaModalState({
               isOpen: true,
+              draft: null,
               focusItemId: agendaItem.id,
-              quickSettle: true
+              quickSettle: true,
+              preferredBankIds: bankItem?.id ? [bankItem.id] : []
             });
           };
 
-          const openAgendaAt = (focusItemId?: string, quickSettle?: boolean) => {
+          const openAgendaAt = (focusItemId?: string, quickSettle?: boolean, preferredBankIds?: string[]) => {
             setAgendaModalState({
               isOpen: true,
+              draft: null,
               focusItemId: focusItemId || null,
-              quickSettle: Boolean(quickSettle)
+              quickSettle: Boolean(quickSettle),
+              preferredBankIds: preferredBankIds || []
             });
+          };
+
+          const handleConfirmCrossDaySuggestion = (sug: CrossDayAgendaSuggestion) => {
+            const targetIds = sug.realItems.map((r) => r.id).filter(Boolean);
+            const firstMethod = sug.realItems[0]?.category === 'cartao' ? 'cartao' : 'pix';
+            const refDate = reconciliationResult?.referenceDate || getTodayLocalIsoDate();
+            const isPartial = sug.matchType === 'partial_cross_day';
+            const settled = settleCashAgendaItem(sug.agendaItem, {
+              resolvedDate: refDate,
+              resolvedMethod: firstMethod,
+              resolvedSessionId: activeSessionId || null,
+              resolvedBankItemId: targetIds[0] || null,
+              resolvedBankItemIds: targetIds,
+              resolvedReceiptNumber: sug.realItems[0]?.referenceCode || '',
+              resolvedNotes: isPartial
+                ? `Abatimento parcial (${formatCents(sug.deductAmountCents ?? sug.agendaItem.amountCents)}) em ${sug.realItems.map((r) => `${r.source.toUpperCase()} ${formatCents(sug.fullReceiptAmountCents ?? r.amountCents)}`).join(' + ')}`
+                : `Conciliado com ${sug.realItems.map((r) => `${r.source.toUpperCase()} ${formatCents(r.amountCents)}`).join(' + ')}`
+            }) as CashPendingAgendaItem;
+
+            void handleSaveAgendaItems(agendaItems.map((it) => (it.id === settled.id ? settled : it)));
+            if (targetIds.length > 0) {
+              const resolutionAction = buildAgendaSettlementManualResolution({
+                agendaItem: sug.agendaItem,
+                settledItem: settled,
+                selectedRealItems: sug.realItems,
+                deductMode: isPartial ? 'partial' : 'full',
+                deductAmountCents: sug.deductAmountCents ?? sug.agendaItem.amountCents
+              }) as CashResolutionAction;
+
+              setManualResolutions((prev) => [
+                ...prev.filter((r) => !(r.agendaItemId && r.agendaItemId === settled.id)),
+                resolutionAction
+              ]);
+            }
+            notifyToast(
+              isPartial
+                ? `Abatimento parcial (${formatCents(sug.deductAmountCents ?? sug.agendaItem.amountCents)}) aplicado! A venda de hoje foi preservada no caixa.`
+                : `Quitação confirmada! "${sug.agendaItem.title}" baixada da Agenda e recebimento abatido das sobras.`,
+              'success'
+            );
+          };
+
+          const handleEditCrossDaySuggestion = (sug: CrossDayAgendaSuggestion) => {
+            openAgendaAt(
+              sug.agendaItem.id,
+              true,
+              sug.realItems.map((r) => r.id)
+            );
+          };
+
+          const handleRejectCrossDaySuggestion = (sugId: string) => {
+            setRejectedCrossDaySugIds((prev) => (prev.includes(sugId) ? prev : [...prev, sugId]));
+            notifyToast('Sugestão cross-dias ocultada nesta sessão (pendência mantida na Agenda).', 'info');
           };
 
           return (
@@ -2219,7 +2332,16 @@ export default function CashReconciliationPage() {
                 />
               ) : (
                 <>
-                  <CashPendingAgendaBanner items={agendaItems} onOpenAgenda={openAgendaAt} />
+                  <CashPendingAgendaBanner
+                    items={agendaItems}
+                    extraInBank={reconciliationResult?.extraInBank || []}
+                    matchedPairs={reconciliationResult?.matchedPairs || []}
+                    missingInBank={reconciliationResult?.missingInBank || []}
+                    crossDaySuggestions={crossDayAgendaSuggestions}
+                    currentReferenceDate={reconciliationResult?.referenceDate || ''}
+                    onOpenAgenda={openAgendaAt}
+                    onQuickConfirmCrossDaySuggestion={handleConfirmCrossDaySuggestion}
+                  />
 
                   {/* Área de Upload */}
                   <div ref={dropzoneContainerRef}>
@@ -2234,6 +2356,7 @@ export default function CashReconciliationPage() {
                         (w) => w.code === 'wrong_day_real_file' || w.code === 'wrong_day_system_file'
                       )}
                       quarantinedSystemFiles={reconciliationResult?.periodDiagnostics?.quarantinedSystemFiles}
+                      duplicateFiles={reconciliationResult?.periodDiagnostics?.duplicateFiles}
                       openChecklistNonce={openChecklistNonce}
                       onAddFiles={handleAddFiles}
                       onUnlockPasswordFile={handleUnlockPasswordFile}
@@ -2349,6 +2472,7 @@ export default function CashReconciliationPage() {
                           <>
                             <CashHealthDashboard
                               result={reconciliationResult}
+                              crossDaySuggestionsCount={crossDayAgendaSuggestions.length}
                               onOpenMirrorCategory={(mirrorKey) => setSelectedMirrorKey(mirrorKey)}
                               onOpenGeneralDiff={(tab) => setGeneralDiffTab(tab || 'tabela')}
                               onOpenHealthRoadmap={() => setHealthRoadmapOpen(true)}
@@ -2374,6 +2498,7 @@ export default function CashReconciliationPage() {
                               onReclassifySystemItem={onReclassifySystemItemAction}
                               onReclassifySystemItems={onReclassifySystemItemsAction}
                               agendaItems={agendaItems}
+                              crossDaySuggestions={crossDayAgendaSuggestions}
                               onOpenScheduleAgenda={(draft) => {
                                 if (draft) {
                                   const existing = findExistingWaitingAgendaItem(agendaItems, {
@@ -2399,7 +2524,10 @@ export default function CashReconciliationPage() {
                               }}
                               onScheduleAgendaFromItem={handleScheduleAgendaFromItem}
                               onSettleCrossDayAgendaMatch={handleSettleCrossDayAgendaMatch}
-                              onOpenAgendaItem={(itemId, quickSettle) => openAgendaAt(itemId, quickSettle)}
+                              onConfirmCrossDaySuggestion={handleConfirmCrossDaySuggestion}
+                              onEditCrossDaySuggestion={handleEditCrossDaySuggestion}
+                              onRejectCrossDaySuggestion={handleRejectCrossDaySuggestion}
+                              onOpenAgendaItem={(itemId, quickSettle, bankIds) => openAgendaAt(itemId, quickSettle, bankIds)}
                               manualResolutionsCount={manualResolutions.length}
                               onUndoLastResolution={onUndoLastResolutionAction}
                               rules={rules}
@@ -2451,6 +2579,7 @@ export default function CashReconciliationPage() {
                                 result={reconciliationResult}
                                 manualResolutions={manualResolutions}
                                 agendaItems={agendaItems}
+                                crossDaySuggestions={crossDayAgendaSuggestions}
                                 initialTab={generalDiffTab}
                                 onConfirmSuggestion={onConfirmSuggestionAction}
                                 onRejectSuggestion={onRejectSuggestionAction}
@@ -2460,6 +2589,9 @@ export default function CashReconciliationPage() {
                                 onReclassifySystemItems={onReclassifySystemItemsAction}
                                 onScheduleAgendaFromItem={handleScheduleAgendaFromItem}
                                 onSettleCrossDayAgendaMatch={handleSettleCrossDayAgendaMatch}
+                                onConfirmCrossDaySuggestion={handleConfirmCrossDaySuggestion}
+                                onEditCrossDaySuggestion={handleEditCrossDaySuggestion}
+                                onRejectCrossDaySuggestion={handleRejectCrossDaySuggestion}
                                 onUndoLastResolution={onUndoLastResolutionAction}
                                 onOpenMirrorCategory={(mirrorKey) => setSelectedMirrorKey(mirrorKey)}
                                 onClose={() => setGeneralDiffTab(null)}
@@ -2472,6 +2604,7 @@ export default function CashReconciliationPage() {
                                 manualInputs={manualInputs}
                                 manualResolutions={manualResolutions}
                                 agendaItems={agendaItems}
+                                crossDaySuggestions={crossDayAgendaSuggestions}
                                 onUpdateManualInputs={(patch) => {
                                   setManualInputs((prev) => ({ ...prev, ...patch }));
                                   if (patch.forcedBalanced !== undefined) {
@@ -2491,6 +2624,15 @@ export default function CashReconciliationPage() {
                                 onReclassifySystemItems={onReclassifySystemItemsAction}
                                 onScheduleAgendaFromItem={handleScheduleAgendaFromItem}
                                 onSettleCrossDayAgendaMatch={handleSettleCrossDayAgendaMatch}
+                                onConfirmCrossDaySuggestion={handleConfirmCrossDaySuggestion}
+                                onEditCrossDaySuggestion={handleEditCrossDaySuggestion}
+                                onRejectCrossDaySuggestion={handleRejectCrossDaySuggestion}
+                                onOpenAgenda={() => {
+                                  const firstPayWait = agendaItems.find(
+                                    (a) => a.status === 'waiting' && a.kind === 'payment_awaiting'
+                                  );
+                                  openAgendaAt(firstPayWait?.id, Boolean(firstPayWait));
+                                }}
                                 onUndoLastResolution={onUndoLastResolutionAction}
                                 onOpenMirrorCategory={(mirrorKey) => setSelectedMirrorKey(mirrorKey)}
                                 onOpenChecklist={() => {
@@ -2515,9 +2657,14 @@ export default function CashReconciliationPage() {
                 initialDraft={agendaModalState.draft}
                 initialFocusItemId={agendaModalState.focusItemId}
                 initialQuickSettle={agendaModalState.quickSettle}
+                initialPreferredBankIds={agendaModalState.preferredBankIds}
                 currentReferenceDate={reconciliationResult?.referenceDate || ''}
                 currentSessionId={activeSessionId}
                 extraInBank={reconciliationResult?.extraInBank || []}
+                matchedPairs={reconciliationResult?.matchedPairs || []}
+                missingInBank={reconciliationResult?.missingInBank || []}
+                nonPdvItems={reconciliationResult?.nonPdvItems || []}
+                outOfPeriodItems={reconciliationResult?.outOfPeriodItems || []}
                 onSaveAgendaItems={handleSaveAgendaItems}
                 onAfterCreateFromSale={({ sourceItemId, mode }) => {
                   if (mode === 'move_to_pending') {
@@ -2536,12 +2683,31 @@ export default function CashReconciliationPage() {
                   }
                 }}
                 onAfterSettleItem={(settledItem, extraOpts) => {
-                  if (extraOpts.linkBankItemId) {
+                  const bankIdsToClear =
+                    extraOpts.linkBankItemIds && extraOpts.linkBankItemIds.length > 0
+                      ? extraOpts.linkBankItemIds
+                      : extraOpts.linkBankItemId
+                        ? [extraOpts.linkBankItemId]
+                        : [];
+
+                  if (extraOpts.resolutionAction || bankIdsToClear.length > 0) {
+                    const actionObj: CashResolutionAction = extraOpts.resolutionAction || {
+                      action: 'ignore_item',
+                      systemIds: [],
+                      realIds: bankIdsToClear,
+                      agendaItemId: settledItem.id,
+                      note: `Quitação Agenda Cross-Dias: ${settledItem.title}`
+                    };
                     setManualResolutions((prev) => [
-                      ...prev,
-                      { action: 'ignore_item', systemIds: [], realIds: [extraOpts.linkBankItemId!] }
+                      ...prev.filter((r) => !(r.agendaItemId && r.agendaItemId === settledItem.id)),
+                      actionObj
                     ]);
-                    notifyToast('Pagamento confirmado na Agenda e recebimento vinculado como quitação cross-dias!', 'success');
+                    notifyToast(
+                      actionObj.action === 'partial_agenda_deduction'
+                        ? `Pagamento confirmado e ${formatCents(actionObj.deductAmountCents || settledItem.amountCents)} abatido parcialmente (restante preservado neste caixa)!`
+                        : `Pagamento confirmado na Agenda e ${bankIdsToClear.length} recebimento(s) abatido(s) das sobras deste caixa!`,
+                      'success'
+                    );
                   }
                   if (extraOpts.addDrawerJustification && settledItem.kind === 'missing_receipt') {
                     const adj = buildSettlementAdjustmentFromReceipt(settledItem);
@@ -2552,7 +2718,36 @@ export default function CashReconciliationPage() {
                     notifyToast('Nota/Cupom fiscal registrado e lançado automaticamente na gaveta!', 'success');
                   }
                 }}
-                onClose={() => setAgendaModalState({ isOpen: false, draft: null, focusItemId: null, quickSettle: false })}
+                onAfterReopenItem={(prevItem) => {
+                  const prevIds = new Set(
+                    prevItem.resolvedBankItemIds?.length
+                      ? prevItem.resolvedBankItemIds
+                      : prevItem.resolvedBankItemId
+                        ? [prevItem.resolvedBankItemId]
+                        : []
+                  );
+                  if (prevIds.size === 0) return;
+                  setManualResolutions((prev) =>
+                    prev.filter(
+                      (r) =>
+                        !(
+                          (r.action === 'ignore_item' || r.action === 'partial_agenda_deduction') &&
+                          ((r.agendaItemId && r.agendaItemId === prevItem.id) ||
+                            (r.realIds || []).some((id) => prevIds.has(id)))
+                        )
+                    )
+                  );
+                  notifyToast('Pendência reaberta e recebimento(s) vinculado(s) devolvido(s) ao caixa atual.', 'info');
+                }}
+                onClose={() =>
+                  setAgendaModalState({
+                    isOpen: false,
+                    draft: null,
+                    focusItemId: null,
+                    quickSettle: false,
+                    preferredBankIds: []
+                  })
+                }
               />
             </>
           );

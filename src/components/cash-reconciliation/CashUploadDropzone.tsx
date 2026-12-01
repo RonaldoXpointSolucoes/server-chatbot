@@ -18,6 +18,7 @@ import {
 
 import {
   ParsedCashFileResult,
+  CashDuplicateFileInfo,
   CashQuarantinedSystemFile,
   CashReportCompleteness,
   CashSourcePeriodStat,
@@ -28,7 +29,7 @@ import {
 import { formatDateBr } from '../../utils/cashReconciliationServiceHelper.mjs';
 import { CashReportCompletenessBanner } from './CashReportCompletenessBanner';
 
-function formatParsedFileSubtitle(parsed: Partial<ParsedCashFileResult>): string {
+function formatParsedFileSubtitle(parsed: Partial<ParsedCashFileResult>, stat?: CashSourcePeriodStat): string {
   if (parsed.status !== 'ok') {
     return parsed.errorMessage || 'Aguardando leitura';
   }
@@ -36,6 +37,22 @@ function formatParsedFileSubtitle(parsed: Partial<ParsedCashFileResult>): string
   const pStart = parsed.periodStart ? formatDateBr(parsed.periodStart) : '';
   const pEnd = parsed.periodEnd ? formatDateBr(parsed.periodEnd) : '';
   const periodLabel = pStart && pEnd && pStart !== pEnd ? `${pStart} a ${pEnd}` : pStart;
+
+  const origStartRaw = stat?.originalPeriodStart || String(summary.originalPeriodStart || '');
+  const origEndRaw = stat?.originalPeriodEnd || String(summary.originalPeriodEnd || '');
+  const origStart = origStartRaw ? formatDateBr(origStartRaw) : '';
+  const origEnd = origEndRaw ? formatDateBr(origEndRaw) : '';
+  const origRange = origStart && origEnd && origStart !== origEnd ? `${origStart} a ${origEnd}` : origStart;
+  const dupTxCount = Number(stat?.duplicateTransactionsCount || 0);
+
+  if (stat && (stat.ignoredRows > 0 || (origRange && origRange !== periodLabel))) {
+    const keptCount = stat.keptRows;
+    const origTotal = stat.originalTotalRows || stat.totalRows || (parsed.rows?.length || 0);
+    const baseText = `${keptCount} de ${origTotal} reg. em ${periodLabel || pStart || 'data'}`;
+    const rangeInfo = origRange && origRange !== periodLabel ? ` • extraído de ${origRange}` : ` • ${stat.ignoredRows} fora da data`;
+    const dupInfo = dupTxCount > 0 ? ` • ${dupTxCount} repetido(s) ignorado(s)` : '';
+    return `${baseText}${rangeInfo}${dupInfo}`;
+  }
 
   let countLabel = `${parsed.rows?.length || 0} registro(s)`;
   if (parsed.fileType === 'rel_conferencia') {
@@ -54,7 +71,8 @@ function formatParsedFileSubtitle(parsed: Partial<ParsedCashFileResult>): string
     countLabel = `Resumo gerencial (${formatCents(liq)})`;
   }
 
-  return periodLabel ? `${countLabel} • ${periodLabel}` : countLabel;
+  const base = periodLabel ? `${countLabel} • ${periodLabel}` : countLabel;
+  return dupTxCount > 0 ? `${base} • ${dupTxCount} repetido(s) ignorado(s)` : base;
 }
 
 export interface UploadedCashFileItem {
@@ -138,6 +156,7 @@ interface CashUploadDropzoneProps {
   sourcePeriodStats?: CashSourcePeriodStat[];
   wrongDayWarnings?: CashValidationWarning[];
   quarantinedSystemFiles?: CashQuarantinedSystemFile[];
+  duplicateFiles?: CashDuplicateFileInfo[];
   openChecklistNonce?: number;
   onAddFiles: (fileList: FileList | File[]) => void;
   onUnlockPasswordFile: (fileId: string, password: string, saveFixed?: boolean) => Promise<boolean> | void;
@@ -157,6 +176,7 @@ export function CashUploadDropzone({
   sourcePeriodStats = [],
   wrongDayWarnings = [],
   quarantinedSystemFiles = [],
+  duplicateFiles = [],
   openChecklistNonce = 0,
   onAddFiles,
   onUnlockPasswordFile,
@@ -171,6 +191,7 @@ export function CashUploadDropzone({
   const [passwordMap, setPasswordMap] = useState<Record<string, string>>({});
   const [isFilesMenuOpen, setIsFilesMenuOpen] = useState<boolean>(false);
   const prevWrongDayCountRef = useRef<number>(0);
+  const prevDuplicateCountRef = useRef<number>(0);
 
   const wrongDayFileReasonMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -188,7 +209,50 @@ export function CashUploadDropzone({
     return map;
   }, [quarantinedSystemFiles, sourcePeriodStats]);
 
+  const duplicateReasonByItemId = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!duplicateFiles?.length) return map;
+    const sameNameDups = new Map<string, CashDuplicateFileInfo[]>();
+    const distinctNameDups = new Map<string, CashDuplicateFileInfo>();
+    for (const dup of duplicateFiles) {
+      const key = `${dup.fileName}::${dup.fileType}`;
+      if (dup.fileName === dup.duplicateOfFileName) {
+        const list = sameNameDups.get(key) || [];
+        list.push(dup);
+        sameNameDups.set(key, list);
+      } else {
+        distinctNameDups.set(key, dup);
+      }
+    }
+    const seenCounts = new Map<string, number>();
+    for (const item of files) {
+      const fType = item.parsed?.fileType || 'unknown';
+      const key = `${item.fileName}::${fType}`;
+      const occ = seenCounts.get(key) || 0;
+      seenCounts.set(key, occ + 1);
+      const distinctMatch = distinctNameDups.get(key);
+      if (distinctMatch) {
+        map.set(item.id, distinctMatch.reason);
+        continue;
+      }
+      const sameList = sameNameDups.get(key);
+      if (occ >= 1 && sameList && sameList.length >= occ) {
+        map.set(item.id, sameList[occ - 1].reason);
+      }
+    }
+    return map;
+  }, [files, duplicateFiles]);
+
+  const statByFileNameType = useMemo(() => {
+    const map = new Map<string, CashSourcePeriodStat>();
+    for (const st of sourcePeriodStats || []) {
+      map.set(`${st.fileName}::${st.fileType}`, st);
+    }
+    return map;
+  }, [sourcePeriodStats]);
+
   const wrongDayAlertCount = Math.max(wrongDayFileReasonMap.size, (wrongDayWarnings || []).length);
+  const duplicateAlertCount = duplicateFiles.length;
 
   const pendingActionCount = useMemo(
     () =>
@@ -210,6 +274,13 @@ export function CashUploadDropzone({
     }
     prevWrongDayCountRef.current = wrongDayAlertCount;
   }, [wrongDayAlertCount]);
+
+  useEffect(() => {
+    if (duplicateAlertCount > prevDuplicateCountRef.current) {
+      setIsFilesMenuOpen(true);
+    }
+    prevDuplicateCountRef.current = duplicateAlertCount;
+  }, [duplicateAlertCount]);
 
   useEffect(() => {
     if (openChecklistNonce > 0) {
@@ -322,6 +393,12 @@ export function CashUploadDropzone({
                     Relatório de data errada ({wrongDayAlertCount})
                   </span>
                 )}
+                {duplicateAlertCount > 0 && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500 text-[10.5px] font-black text-amber-800 dark:text-amber-200">
+                    <AlertTriangle size={11} className="text-amber-500 dark:text-amber-300" />
+                    Arquivo duplicado ignorado ({duplicateAlertCount})
+                  </span>
+                )}
               </div>
             </div>
 
@@ -373,7 +450,11 @@ export function CashUploadDropzone({
             const meta = FILE_TYPE_META[parsed.fileType || 'unknown'] || FILE_TYPE_META.unknown;
             const isPwd = parsed.status === 'password_required';
             const isErr = parsed.status === 'error';
-            const wrongDayReason = wrongDayFileReasonMap.get(item.fileName);
+            const duplicateReason = duplicateReasonByItemId.get(item.id);
+            const wrongDayReason = duplicateReason ? undefined : wrongDayFileReasonMap.get(item.fileName);
+            const fileStat = duplicateReason
+              ? undefined
+              : statByFileNameType.get(`${item.fileName}::${parsed.fileType || 'unknown'}`);
 
             return (
               <div
@@ -381,7 +462,9 @@ export function CashUploadDropzone({
                 className={`rounded-xl border backdrop-blur-md p-3 shadow-sm flex flex-col gap-2 ${
                   wrongDayReason
                     ? 'animate-cash-wrong-day-blink border-rose-500 bg-rose-500/15 dark:bg-rose-950/30'
-                    : 'border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90'
+                    : duplicateReason
+                      ? 'border-amber-500 bg-amber-500/10 dark:bg-amber-950/25'
+                      : 'border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90'
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
@@ -391,12 +474,17 @@ export function CashUploadDropzone({
                         {meta.icon}
                         {meta.label}
                       </span>
+                      {duplicateReason && (
+                        <span className="px-1.5 py-0.5 rounded-md bg-amber-600 text-white text-[9.5px] font-black uppercase">
+                          Duplicado (Ignorado)
+                        </span>
+                      )}
                       {wrongDayReason && (
                         <span className="animate-cash-wrong-day-badge px-1.5 py-0.5 rounded-md bg-rose-600 text-white text-[9.5px] font-black uppercase">
                           Data errada
                         </span>
                       )}
-                      {parsed.status === 'ok' && !wrongDayReason && (
+                      {parsed.status === 'ok' && !wrongDayReason && !duplicateReason && (
                         <CheckCircle2 size={14} className="text-emerald-500 shrink-0" />
                       )}
                       {parsed.status === 'ok' && Boolean(parsed.summary?.autoUnlocked) && (
@@ -414,8 +502,14 @@ export function CashUploadDropzone({
                     <p className="text-xs font-semibold text-slate-800 dark:text-[#e9edef] truncate mt-1.5" title={item.fileName}>
                       {item.fileName}
                     </p>
-                    <p className={`text-[11px] mt-0.5 ${wrongDayReason ? 'font-bold text-rose-700 dark:text-rose-300' : 'text-slate-500 dark:text-[#8696a0]'}`}>
-                      {wrongDayReason || formatParsedFileSubtitle(parsed)}
+                    <p className={`text-[11px] mt-0.5 ${
+                      wrongDayReason
+                        ? 'font-bold text-rose-700 dark:text-rose-300'
+                        : duplicateReason
+                          ? 'font-bold text-amber-800 dark:text-amber-300'
+                          : 'text-slate-500 dark:text-[#8696a0]'
+                    }`}>
+                      {duplicateReason || wrongDayReason || formatParsedFileSubtitle(parsed, fileStat)}
                     </p>
                   </div>
 

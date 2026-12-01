@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildCashFileDedupKey,
   buildSessionPersistencePayload,
   computeHistoricalHealthStats,
   isMissingCashTableError
@@ -1288,4 +1289,85 @@ test('forced 100% persistence tag, historical detection and buildCashHealthActio
   assert.ok(plan.steps.some((s) => s.key === 'suggestions' && s.pendingCount === 2));
   assert.ok(plan.steps.some((s) => s.key === 'unmatched' && s.recoverablePoints >= 20));
   assert.ok(plan.quickPairs.some((p) => p.sysItems[0].id === 'm_84' && p.realItems[0].id === 'r_74'));
+});
+
+test('buildCashFileDedupKey unifica uploads duplicados e compaction preserva período original multi-dias', () => {
+  const c6a = {
+    id: 'id-1',
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    fileSizeBytes: 18500,
+    parsed: {
+      fileType: 'adquirente_c6pay',
+      status: 'ok',
+      periodStart: '2026-11-27',
+      periodEnd: '2026-11-27',
+      rows: [
+        { dateStr: '2026-11-27', timeStr: '12:00:00', amountCents: 4500, nsu: '123', category: 'cartao', subType: 'credito', bandeira: 'VISA' }
+      ],
+      summary: { totalRows: 1 }
+    }
+  };
+  const c6bRenamed = {
+    ...c6a,
+    id: 'id-2',
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado (1).xlsx'
+  };
+  const ofxOther = {
+    id: 'id-3',
+    fileName: 'Extrato_C6Bank.ofx',
+    fileSizeBytes: 9400,
+    parsed: {
+      fileType: 'extrato_ofx',
+      status: 'ok',
+      periodStart: '2026-11-27',
+      periodEnd: '2026-11-27',
+      rows: [
+        { dateStr: '2026-11-27', timeStr: '12:05:00', amountCents: 4500, fitid: 'F1', ofxClass: 'pix_cliente', memo: 'PIX' }
+      ],
+      summary: { bankKey: 'c6', acctLast4: '0726' }
+    }
+  };
+
+  assert.equal(buildCashFileDedupKey(c6a), buildCashFileDedupKey(c6bRenamed));
+  assert.notEqual(buildCashFileDedupKey(c6a), buildCashFileDedupKey(ofxOther));
+
+  const compactedBundle = buildSessionPersistencePayload({
+    tenantId: 'tenant-1',
+    parsedFiles: [
+      {
+        fileName: 'Rede_7dias.csv',
+        fileType: 'adquirente_rede',
+        status: 'ok',
+        periodStart: '2026-11-23',
+        periodEnd: '2026-11-30',
+        warnings: [],
+        rows: [
+          { dateStr: '2026-11-23', amountCents: 1000 },
+          { dateStr: '2026-11-27', amountCents: 4500 },
+          { dateStr: '2026-11-30', amountCents: 2000 }
+        ],
+        summary: { totalRows: 3 }
+      }
+    ],
+    result: {
+      referenceDate: '2026-11-27',
+      periodDiagnostics: { targetStartDate: '2026-11-27', targetEndDate: '2026-11-27' },
+      mirrorRows: [],
+      matchedPairs: [],
+      suggestions: [],
+      missingInBank: [],
+      extraInBank: []
+    },
+    manualInputs: {},
+    manualResolutions: [],
+    markClosed: false
+  });
+  const snapFile = compactedBundle.sessionPayload.reconciled_summary.parsedFilesSnapshot[0];
+  assert.equal(snapFile.periodStart, '2026-11-27');
+  assert.equal(snapFile.periodEnd, '2026-11-27');
+  assert.equal(snapFile.rows.length, 1);
+  assert.equal(compactedBundle.filePayloads[0].row_count, 1);
+  assert.equal(snapFile.summary.originalPeriodStart, '2026-11-23');
+  assert.equal(snapFile.summary.originalPeriodEnd, '2026-11-30');
+  assert.equal(snapFile.summary.originalTotalRows, 3);
 });

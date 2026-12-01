@@ -154,6 +154,36 @@ export function classifyTxtDrawerOutflows({ txtSum = {}, relCash = {}, summaryTx
   };
 }
 
+function normalizeFileNameForDup(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s*\(\d+\)(?=\.[^.]+$)/, '')
+    .replace(/\s+/g, ' ');
+}
+
+function buildRealFileContentFingerprint(f) {
+  const rows = Array.isArray(f?.rows) ? f.rows : [];
+  const sum = f?.summary || {};
+  const bankScope = `${sum.bankKey || ''}|${sum.acctLast4 || ''}|${sum.bankCode || ''}`;
+  if (rows.length === 0) {
+    return `empty|${f?.fileType || ''}|${bankScope}|${f?.periodStart || ''}|${f?.periodEnd || ''}|${normalizeFileNameForDup(f?.fileName)}`;
+  }
+  const totalCents = rows.reduce((acc, r) => acc + Math.round(Number(r?.amountCents || 0)), 0);
+  const rowsSig = rows
+    .map((r) => [
+      r?.dateStr || '',
+      r?.timeStr || '',
+      Math.round(Number(r?.amountCents || 0)),
+      r?.fitid || r?.nsu || r?.transactionId || r?.refnum || '',
+      r?.category || '',
+      r?.subType || r?.ofxClass || '',
+      String(r?.memo || r?.bandeira || '').trim().toUpperCase().slice(0, 40)
+    ].join(':'))
+    .join('\n');
+  return `${f?.fileType || ''}|${bankScope}|${f?.periodStart || ''}|${f?.periodEnd || ''}|${rows.length}|${totalCents}|${shortHash(rowsSig)}`;
+}
+
 function buildNormalizedInputs(parsedFiles) {
   let pdvFile = null;
   let relConfFile = null;
@@ -165,6 +195,31 @@ function buildNormalizedInputs(parsedFiles) {
   const ofxFiles = [];
   const redeFiles = [];
   const c6PayFiles = [];
+  const duplicateFiles = [];
+  const seenRealByFingerprint = new Map();
+
+  const registerRealFile = (targetArr, f) => {
+    const fp = buildRealFileContentFingerprint(f);
+    const existing = seenRealByFingerprint.get(fp);
+    if (existing) {
+      const rows = Array.isArray(f?.rows) ? f.rows : [];
+      const amountCents = rows.reduce((acc, r) => {
+        const amt = Math.round(Number(r?.amountCents || 0));
+        return amt > 0 ? acc + amt : acc;
+      }, 0);
+      duplicateFiles.push({
+        fileName: f.fileName || f.fileType,
+        fileType: f.fileType,
+        duplicateOfFileName: existing.fileName || existing.fileType,
+        rowsCount: rows.length,
+        amountCents,
+        reason: `Cópia idêntica de "${existing.fileName || existing.fileType}" (${rows.length} registro(s)) — ignorado`
+      });
+      return;
+    }
+    seenRealByFingerprint.set(fp, f);
+    targetArr.push(f);
+  };
 
   for (const f of parsedFiles || []) {
     if (!f || f.status !== 'ok') continue;
@@ -175,9 +230,9 @@ function buildNormalizedInputs(parsedFiles) {
     else if (f.fileType === 'pdv_itens_vendidos') soldItemsFile = f;
     else if (f.fileType === 'pdv_cancelamentos') cancelledFile = f;
     else if (f.fileType === 'pdv_descontos') discountsFile = f;
-    else if (f.fileType === 'extrato_ofx' || f.fileType === 'extrato_generico') ofxFiles.push(f);
-    else if (f.fileType === 'adquirente_rede') redeFiles.push(f);
-    else if (f.fileType === 'adquirente_c6pay') c6PayFiles.push(f);
+    else if (f.fileType === 'extrato_ofx' || f.fileType === 'extrato_generico') registerRealFile(ofxFiles, f);
+    else if (f.fileType === 'adquirente_rede') registerRealFile(redeFiles, f);
+    else if (f.fileType === 'adquirente_c6pay') registerRealFile(c6PayFiles, f);
   }
 
   return {
@@ -190,7 +245,8 @@ function buildNormalizedInputs(parsedFiles) {
     discountsFile,
     ofxFiles,
     redeFiles,
-    c6PayFiles
+    c6PayFiles,
+    duplicateFiles
   };
 }
 
@@ -241,9 +297,26 @@ function getTerminalAffinityPenalty(pdvItem, realItem) {
   return 0;
 }
 
-function findBestSubsetSums(targetCents, candidates, maxLen, tolCents, maxWindowSec, targetItem) {
+function findBestSubsetSums(targetCents, candidates, maxLen, tolCents, maxWindowSec, targetItem, options = {}) {
+  const { maxAfterTargetSec = Infinity } = options || {};
   const pool = candidates
-    .filter(c => c.amountCents > 0 && c.amountCents < targetCents && getTimeDiffSec(c, targetItem) <= maxWindowSec)
+    .filter((c) => {
+      if (!(c.amountCents > 0 && c.amountCents < targetCents && getTimeDiffSec(c, targetItem) <= maxWindowSec)) {
+        return false;
+      }
+      if (
+        Number.isFinite(maxAfterTargetSec) &&
+        c.dateStr &&
+        targetItem?.dateStr &&
+        c.dateStr === targetItem.dateStr &&
+        Number(c.secondsOfDay || 0) > 0 &&
+        Number(targetItem.secondsOfDay || 0) > 0 &&
+        Number(c.secondsOfDay) - Number(targetItem.secondsOfDay) > maxAfterTargetSec
+      ) {
+        return false;
+      }
+      return true;
+    })
     .sort((a, b) => getTimeDiffSec(a, targetItem) - getTimeDiffSec(b, targetItem))
     .slice(0, 22);
 
@@ -717,6 +790,292 @@ function buildDrawerCashAnomalySuggestions({
       });
     }
   }
+}
+
+/**
+ * Soma todas as vendas em Dinheiro do PDV já vinculadas a recebimentos digitais (Pix/Cartão),
+ * abrangendo trocas 1:1, agrupamentos N:1, splits 1:N e vínculos manuais.
+ */
+function sumDinheiroMatchedToDigital(matchedPairs = []) {
+  return (Array.isArray(matchedPairs) ? matchedPairs : [])
+    .filter((m) => Array.isArray(m?.realItems) && m.realItems.some((r) => r.category === 'pix' || r.category === 'cartao'))
+    .reduce(
+      (acc, m) =>
+        acc +
+        (m.systemItems || [])
+          .filter((s) => s.category === 'dinheiro')
+          .reduce((sAcc, s) => sAcc + Number(s.amountCents || 0), 0),
+      0
+    );
+}
+
+/**
+ * Calcula a base financeira da gaveta em Dinheiro (antes das compensações por troca digital)
+ * para ser reutilizada de forma única no Passe 4 (coerência de sugestões) e no Passe 5 (Espelho).
+ */
+function computeBaseCashDrawerSummary({
+  relConfFile,
+  txtFile,
+  summaryTxtFile,
+  pdvFile,
+  pdvTotals,
+  manualInputs,
+  reclassifiedDeltaByCat
+}) {
+  const relSys = relConfFile?.summary?.systemRows || {};
+  const relCash = relConfFile?.summary?.cashBlock || {};
+  const txtSum = txtFile?.summary || {};
+  const outflowClassification = classifyTxtDrawerOutflows({ txtSum, relCash, summaryTxtFile });
+
+  const baseFundoNoiteCents = relCash.fundoNoiteCents ?? 0;
+  const baseOutrasEntradasCents = relCash.outrasEntradasCents ?? 0;
+  const baseSaidasPagamentosCents = outflowClassification.saidasPagamentosCents;
+  const baseSangriaIntermediariaCents = outflowClassification.sangriaIntermediariaCents;
+  const baseOutrasSaidasCents = relCash.outrasSaidasCents ?? 0;
+
+  const {
+    adjustments: manualCashAdjustments,
+    manualOutflowsCents,
+    manualInflowsCents,
+    outflowDetails: manualOutflowDetails
+  } = summarizeManualCashAdjustments(manualInputs);
+
+  const fundoManhaCents = relCash.fundoManhaCents ?? txtSum.fundoCaixaCents ?? 0;
+  const vendaDinheiroCents = Math.max(
+    0,
+    (pdvFile ? pdvTotals.dinheiro : relCash.vendaDinheiroCents ?? 0) + reclassifiedDeltaByCat.dinheiro
+  );
+  const fundoNoiteCents = manualInputs.fundoNoiteOverrideCents ?? baseFundoNoiteCents;
+  const outrasEntradasCents = (manualInputs.outrasEntradasOverrideCents ?? baseOutrasEntradasCents) + manualInflowsCents;
+  const sangriaRelConfCents = (relCash.sangriaManhaCents || 0) + (relCash.sangriaNoiteCents || 0);
+  const sangriaCents =
+    manualInputs.sangriaOverrideCents ??
+    (sangriaRelConfCents > 0 ? sangriaRelConfCents : outflowClassification.sangriaFechamentoCents);
+  const saidasPagamentosCents = manualInputs.saidasPagamentosOverrideCents ?? baseSaidasPagamentosCents;
+  const sangriaIntermediariaCents = baseSangriaIntermediariaCents;
+  const outrasSaidasCents = (manualInputs.outrasSaidasOverrideCents ?? baseOutrasSaidasCents) + manualOutflowsCents;
+
+  const drawerManualDeltaCents =
+    (fundoNoiteCents - baseFundoNoiteCents) +
+    (outrasEntradasCents - baseOutrasEntradasCents) -
+    (saidasPagamentosCents - baseSaidasPagamentosCents) -
+    (outrasSaidasCents - baseOutrasSaidasCents);
+
+  // Evita subtrair em duplicidade caso RelConferencia já tenha lançado a sangria intermediária em sangriaManha/Noite
+  const sangriaIntermediariaToSubtract =
+    sangriaRelConfCents > 0 && sangriaRelConfCents === sangriaIntermediariaCents
+      ? 0
+      : sangriaIntermediariaCents;
+
+  const expectedTotalCents =
+    fundoManhaCents +
+    vendaDinheiroCents +
+    fundoNoiteCents +
+    outrasEntradasCents -
+    sangriaRelConfCents -
+    sangriaIntermediariaToSubtract -
+    saidasPagamentosCents -
+    outrasSaidasCents;
+  const expectedAfterSangriaCents =
+    fundoManhaCents +
+    vendaDinheiroCents +
+    fundoNoiteCents +
+    outrasEntradasCents -
+    sangriaCents -
+    sangriaIntermediariaToSubtract -
+    saidasPagamentosCents -
+    outrasSaidasCents;
+
+  const overrides = manualInputs.categoryRealOverrides || {};
+  const cashDrawerZeroConfirmed = Boolean(manualInputs.cashDrawerZeroConfirmed);
+  const countedCents = cashDrawerZeroConfirmed
+    ? 0
+    : manualInputs.cashCountedCents !== undefined && manualInputs.cashCountedCents !== null
+      ? Number(manualInputs.cashCountedCents)
+      : null;
+
+  // Para o espelho RelConferencia, dinheiro real = dinheiro contado + sangria adicional feita fora da RelConferencia (sem somar trocas digitais em duplicidade)
+  const cashRealMirrorCents =
+    countedCents !== null
+      ? countedCents + Math.max(0, sangriaCents - sangriaRelConfCents)
+      : (relConfFile?.summary?.realRows?.saldo_dinheiro ?? null);
+
+  const sysSaldoDinheiro = Math.max(
+    0,
+    relSys.saldo_dinheiro !== undefined
+      ? relSys.saldo_dinheiro + reclassifiedDeltaByCat.dinheiro + drawerManualDeltaCents
+      : expectedTotalCents
+  );
+
+  const effectiveCashReal = overrides.saldo_dinheiro !== undefined ? overrides.saldo_dinheiro : cashRealMirrorCents;
+  const hasCashRealInformed = countedCents !== null || overrides.saldo_dinheiro !== undefined;
+  const hasCashRealForCoherence = effectiveCashReal !== null && effectiveCashReal !== undefined;
+  const baseDrawerDiffCents =
+    hasCashRealForCoherence ? effectiveCashReal - sysSaldoDinheiro : 0;
+
+  return {
+    relSys,
+    relCash,
+    txtSum,
+    outflowClassification,
+    manualCashAdjustments,
+    manualOutflowsCents,
+    manualInflowsCents,
+    manualOutflowDetails,
+    fundoManhaCents,
+    vendaDinheiroCents,
+    fundoNoiteCents,
+    outrasEntradasCents,
+    sangriaRelConfCents,
+    sangriaCents,
+    saidasPagamentosCents,
+    sangriaIntermediariaCents,
+    outrasSaidasCents,
+    drawerManualDeltaCents,
+    sangriaIntermediariaToSubtract,
+    expectedTotalCents,
+    expectedAfterSangriaCents,
+    overrides,
+    cashDrawerZeroConfirmed,
+    countedCents,
+    cashRealMirrorCents,
+    sysSaldoDinheiro,
+    hasCashRealInformed,
+    hasCashRealForCoherence,
+    baseDrawerDiffCents
+  };
+}
+
+/**
+ * Isola vendas C6 Pay de relatórios multi-dias cuja maquininha vira a data contábil às 21h00 BRT (UTC 00:00),
+ * evitando que transações >= 21h00 da noite de ontem (D-1) entrem em duplicidade no caixa de hoje (D).
+ */
+function isolateC6PayUtcCutoffLeaks({
+  realItems,
+  usedReal,
+  ignoredIds,
+  provenUtcTerminals,
+  profileUtcTerminals,
+  c6PayFiles,
+  periodSpec,
+  utcCutoffSec = 21 * 3600,
+  outOfPeriodItems,
+  fileStatByRealId
+}) {
+  const emptyResult = {
+    filteredRealItems: realItems,
+    isolatedCount: 0,
+    isolatedCents: 0,
+    isolatedTerminals: [],
+    detectedTerminals: Array.from(provenUtcTerminals)
+  };
+  if (!periodSpec.hasSystemPeriodAnchor || periodSpec.targetStartDate !== periodSpec.targetEndDate) {
+    return emptyResult;
+  }
+
+  const targetDate = periodSpec.targetStartDate;
+  const hasFutureRowsInC6Export = (c6PayFiles || []).some((f) =>
+    (f.rows || []).some((r) => r?.dateStr && r.dateStr > periodSpec.targetEndDate)
+  );
+
+  const byTerminal = new Map();
+  for (const item of realItems) {
+    if (item.source !== 'c6pay' || item.dateStr !== targetDate || !item.metadata?.isMultiDaySource) continue;
+    const idPdc = String(item.metadata?.idPdc || '').trim();
+    if (!idPdc) continue;
+
+    const bucket = byTerminal.get(idPdc) || {
+      matchedBeforeCutoff: 0,
+      matchedAfterCutoff: 0,
+      unmatchedAfterItems: []
+    };
+    const isAfterCutoff = (item.secondsOfDay || 0) >= utcCutoffSec;
+    if (usedReal.has(item.id)) {
+      if (isAfterCutoff) bucket.matchedAfterCutoff += 1;
+      else bucket.matchedBeforeCutoff += 1;
+    } else if (!ignoredIds.has(item.id) && isAfterCutoff) {
+      bucket.unmatchedAfterItems.push(item);
+    }
+    byTerminal.set(idPdc, bucket);
+  }
+
+  const idsToIsolate = new Set();
+  const isolatedTerminals = new Set();
+
+  for (const [idPdc, bucket] of byTerminal.entries()) {
+    if (bucket.matchedAfterCutoff > 0 || bucket.unmatchedAfterItems.length === 0) continue;
+    const isSelfProven = provenUtcTerminals.has(idPdc);
+    const isProfileKnown = profileUtcTerminals.has(idPdc);
+    const isTerminalEndCluster =
+      !hasFutureRowsInC6Export &&
+      periodSpec.latestSystemSec >= utcCutoffSec &&
+      bucket.matchedBeforeCutoff >= 2 &&
+      bucket.unmatchedAfterItems.length >= 2;
+
+    if (!isSelfProven && !isProfileKnown && !isTerminalEndCluster) continue;
+
+    isolatedTerminals.add(idPdc);
+    for (const item of bucket.unmatchedAfterItems) {
+      idsToIsolate.add(item.id);
+    }
+  }
+
+  const detectedTerminals = Array.from(new Set([...provenUtcTerminals, ...isolatedTerminals]));
+  if (idsToIsolate.size === 0) {
+    return {
+      filteredRealItems: realItems,
+      isolatedCount: 0,
+      isolatedCents: 0,
+      isolatedTerminals: Array.from(isolatedTerminals),
+      detectedTerminals
+    };
+  }
+
+  let isolatedCount = 0;
+  let isolatedCents = 0;
+  const filteredRealItems = [];
+  for (const item of realItems) {
+    if (!idsToIsolate.has(item.id)) {
+      filteredRealItems.push(item);
+      continue;
+    }
+    isolatedCount += 1;
+    const amt = Math.max(0, Number(item.amountCents || 0));
+    isolatedCents += amt;
+    const fileStat = fileStatByRealId.get(item.id);
+    if (fileStat) {
+      fileStat.keptRows = Math.max(0, (fileStat.keptRows || 0) - 1);
+      if (amt > 0) {
+        fileStat.keptValidCount = Math.max(0, (fileStat.keptValidCount || 0) - 1);
+        fileStat.keptAmountCents = Math.max(0, (fileStat.keptAmountCents || 0) - amt);
+      }
+      recordOutOfPeriodItem(outOfPeriodItems, fileStat, {
+        ...item,
+        metadata: {
+          ...(item.metadata || {}),
+          outOfPeriodReason: 'previous_day_utc_cutoff'
+        }
+      });
+    } else {
+      outOfPeriodItems.push({
+        ...item,
+        side: 'audit',
+        matchStatus: 'out_of_period',
+        metadata: {
+          ...(item.metadata || {}),
+          outOfPeriodReason: 'previous_day_utc_cutoff'
+        }
+      });
+    }
+  }
+
+  return {
+    filteredRealItems,
+    isolatedCount,
+    isolatedCents,
+    isolatedTerminals: Array.from(isolatedTerminals),
+    detectedTerminals
+  };
 }
 
 function buildDigitalChannelBreakdown(activeRealItems = [], deduplicatedItems = []) {
@@ -1211,6 +1570,9 @@ function createSourcePeriodStat(f, fallbackType) {
     fileType: f?.fileType || fallbackType,
     periodStart: f?.periodStart || '',
     periodEnd: f?.periodEnd || '',
+    originalPeriodStart: f?.summary?.originalPeriodStart || f?.periodStart || '',
+    originalPeriodEnd: f?.summary?.originalPeriodEnd || f?.periodEnd || '',
+    originalTotalRows: Number(f?.summary?.originalTotalRows ?? (Array.isArray(f?.rows) ? f.rows.length : 0)),
     isSummaryReport: Boolean(f?.summary?.isSummaryReport),
     totalRows: 0,
     keptRows: 0,
@@ -1222,7 +1584,9 @@ function createSourcePeriodStat(f, fallbackType) {
     ignoredPixCents: 0,
     ignoredCardCount: 0,
     ignoredCardCents: 0,
-    ignoredOtherCount: 0
+    ignoredOtherCount: 0,
+    duplicateTransactionsCount: 0,
+    duplicateTransactionsCents: 0
   };
 }
 
@@ -1262,6 +1626,11 @@ function buildPeriodDiagnostics({
   sourcePeriodStats,
   outOfPeriodItems,
   quarantinedSystemFiles = [],
+  duplicateFiles = [],
+  overlappingIgnoredCount = 0,
+  overlappingIgnoredCents = 0,
+  overlappingSourceFiles = [],
+  utcCutoffIsolationStats = null,
   reportCompleteness = null,
   ofxFiles,
   redeFiles,
@@ -1281,6 +1650,7 @@ function buildPeriodDiagnostics({
   sysCartao,
   sysPix = 0,
   realCartaoCents = 0,
+  realPixCents = 0,
   cardSysCount,
   sysPendentes,
   basePendentesCents = null,
@@ -1469,6 +1839,53 @@ function buildPeriodDiagnostics({
     });
   }
 
+  for (const dup of duplicateFiles) {
+    validationWarnings.push({
+      code: 'duplicate_file_ignored',
+      severity: 'error',
+      title: `Arquivo duplicado ignorado (${dup.fileName})`,
+      message: `O arquivo "${dup.fileName}" é cópia idêntica de "${dup.duplicateOfFileName}" (${dup.rowsCount} registro(s), ${formatBrlDiagnostic(dup.amountCents)}) e foi bloqueado automaticamente para não dobrar os valores reais. Remova a cópia excedente nos arquivos enviados.`
+    });
+  }
+
+  if (overlappingIgnoredCount > 0) {
+    const fileListStr = overlappingSourceFiles.length > 0 ? overlappingSourceFiles.join(', ') : 'arquivos repetidos';
+    validationWarnings.push({
+      code: 'overlapping_transactions_ignored',
+      severity: 'warning',
+      title: `${overlappingIgnoredCount} lançamento(s) sobreposto(s) entre arquivos descartado(s)`,
+      message: `Foram detectados ${overlappingIgnoredCount} recebimento(s) repetido(s) (${formatBrlDiagnostic(overlappingIgnoredCents)}) presentes em mais de um relatório (${fileListStr}). Apenas a primeira ocorrência de cada transação foi mantida na data.`
+    });
+  }
+
+  if (utcCutoffIsolationStats && utcCutoffIsolationStats.isolatedCount > 0) {
+    const terms = Array.isArray(utcCutoffIsolationStats.isolatedTerminals) ? utcCutoffIsolationStats.isolatedTerminals : [];
+    const termStr = terms.map((t) => `PDC ${t}`).join(', ') || 'Maquininha C6 Pay';
+    validationWarnings.push({
+      code: 'c6pay_utc_cutoff_isolated',
+      severity: 'info',
+      title: `${utcCutoffIsolationStats.isolatedCount} lançamento(s) C6 Pay >= 21h de ontem isolado(s) (${termStr})`,
+      message: `A(s) maquininha(s) ${termStr} vira(m) a data para o dia seguinte às 21h00 BRT (horário UTC) nos relatórios multi-dias da C6 Pay. ${utcCutoffIsolationStats.isolatedCount} venda(s) (${formatBrlDiagnostic(utcCutoffIsolationStats.isolatedCents)}) carimbadas com ${refBr} eram da noite anterior e foram movidas para Outras Datas.`
+    });
+  }
+
+  const digitalSysTotal = Number(sysCartao || 0) + Number(sysPix || 0);
+  const digitalRealTotal = Number(realCartaoCents || 0) + Number(realPixCents || 0);
+  const digitalSurplusCents = digitalRealTotal - digitalSysTotal;
+  if (
+    periodSpec.hasSystemPeriodAnchor &&
+    digitalSysTotal > 0 &&
+    digitalSurplusCents >= 50000 &&
+    digitalRealTotal > Math.round(digitalSysTotal * 1.35)
+  ) {
+    validationWarnings.push({
+      code: 'bank_system_surplus_anomaly',
+      severity: 'error',
+      title: `Sobra digital atípica (+${formatBrlDiagnostic(digitalSurplusCents)} acima do PDV)`,
+      message: `Os bancos e maquininhas somam ${formatBrlDiagnostic(digitalRealTotal)} contra ${formatBrlDiagnostic(digitalSysTotal)} no PDV em ${refBr}. Verifique se algum relatório foi exportado da loja errada, de outro período ou com lançamentos repetidos.`
+    });
+  }
+
   if (
     txtFile &&
     (txtSum.vendasNoGeralCents || 0) === 0 &&
@@ -1604,6 +2021,9 @@ function buildPeriodDiagnostics({
     datesBreakdown,
     sourcePeriodStats,
     quarantinedSystemFiles,
+    duplicateFiles,
+    overlappingIgnoredCount,
+    overlappingIgnoredCents,
     integrityChecks: {
       pdvPendentesCents: pdvPendCents,
       relConfPendentesCents: relPendCents,
@@ -1689,7 +2109,8 @@ export function runCashReconciliation({
   const {
     ofxFiles,
     redeFiles,
-    c6PayFiles
+    c6PayFiles,
+    duplicateFiles = []
   } = rawInputs;
   const nextId = createIdGenerator();
   const rolloverWindowSec = Number.isFinite(cfg.midnightRolloverSec)
@@ -1825,8 +2246,36 @@ export function runCashReconciliation({
   const outOfPeriodItems = [];
   const deferredRolloverCandidates = [];
   const sourcePeriodStats = [];
+  const seenCrossFileTxKeys = new Map();
+  let nextCrossFileIdx = 0;
+  let overlappingIgnoredCount = 0;
+  let overlappingIgnoredCents = 0;
+  const overlappingFileNames = new Set();
+
+  const checkCrossFileDuplicate = (fileIdx, fileKeyCounts, baseTxKey, fileStat, amountCents, isPositiveValid) => {
+    const occ = (fileKeyCounts.get(baseTxKey) || 0) + 1;
+    fileKeyCounts.set(baseTxKey, occ);
+    const crossKey = `${baseTxKey}#${occ}`;
+    const ownerIdx = seenCrossFileTxKeys.get(crossKey);
+    if (ownerIdx !== undefined && ownerIdx !== fileIdx) {
+      fileStat.duplicateTransactionsCount += 1;
+      if (isPositiveValid && amountCents > 0) {
+        fileStat.duplicateTransactionsCents += amountCents;
+        overlappingIgnoredCount += 1;
+        overlappingIgnoredCents += amountCents;
+        overlappingFileNames.add(fileStat.fileName);
+      }
+      return true;
+    }
+    if (ownerIdx === undefined) {
+      seenCrossFileTxKeys.set(crossKey, fileIdx);
+    }
+    return false;
+  };
 
   for (const f of ofxFiles) {
+    const currentFileIdx = nextCrossFileIdx++;
+    const fileKeyCounts = new Map();
     const fileSum = f.summary || {};
     const fileStat = createSourcePeriodStat(f, 'extrato_ofx');
     sourcePeriodStats.push(fileStat);
@@ -1874,6 +2323,17 @@ export function runCashReconciliation({
         recordOutOfPeriodItem(outOfPeriodItems, fileStat, base);
         continue;
       }
+      const isValidOfxReceipt = row.ofxClass === 'pix_cliente' || (Boolean(row.isCredit) && row.amountCents > 0);
+      const bankScope = bankKey || acctLast4 || bankCode || 'ofx';
+      const cleanFitid = String(row.fitid || '').trim();
+      const hasStrongFitid = Boolean(cleanFitid && !/^(0+|n\/?a|none|-)$/i.test(cleanFitid));
+      const memoNorm = String(row.memo || '').trim().toUpperCase().replace(/\s+/g, ' ').slice(0, 60);
+      const ofxBaseKey = hasStrongFitid
+        ? `ofx_id|${bankScope}|${row.dateStr || ''}|${row.amountCents}|${cleanFitid}`
+        : `ofx_row|${bankScope}|${row.dateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${row.ofxClass || ''}|${memoNorm}`;
+      if (checkCrossFileDuplicate(currentFileIdx, fileKeyCounts, ofxBaseKey, fileStat, row.amountCents, isValidOfxReceipt)) {
+        continue;
+      }
       if (dateClass === 'deferred_rollover') {
         if (row.ofxClass === 'pix_cliente' && row.amountCents > 0) {
           deferredRolloverCandidates.push({ item: base, fileStat, sourceKind: 'ofx', categoryBucket: 'ofx_pix' });
@@ -1882,7 +2342,6 @@ export function runCashReconciliation({
         }
         continue;
       }
-      const isValidOfxReceipt = row.ofxClass === 'pix_cliente' || (Boolean(row.isCredit) && row.amountCents > 0);
       recordKeptFileStatItem(fileStat, row.amountCents, isValidOfxReceipt);
       if (row.ofxClass === 'pix_cliente') ofxPixItems.push(base);
       else if (row.ofxClass === 'debito_saida') debitAuditItems.push({ ...base, side: 'audit', matchStatus: 'audit_only' });
@@ -1893,6 +2352,8 @@ export function runCashReconciliation({
   const redeApproved = [];
   const notAuthorizedItems = [];
   for (const f of redeFiles) {
+    const currentFileIdx = nextCrossFileIdx++;
+    const fileKeyCounts = new Map();
     const fileStat = createSourcePeriodStat(f, 'adquirente_rede');
     sourcePeriodStats.push(fileStat);
     for (const row of (f.rows || [])) {
@@ -1936,6 +2397,13 @@ export function runCashReconciliation({
         recordOutOfPeriodItem(outOfPeriodItems, fileStat, item);
         continue;
       }
+      const refToken = String(row.nsu || row.transactionId || '').trim();
+      const redeBaseKey = refToken
+        ? `rede_id|${row.dateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${row.subType || ''}|${refToken}`
+        : `rede_row|${row.dateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${row.subType || ''}|${String(row.bandeira || '').toUpperCase()}|${row.terminalCode || ''}`;
+      if (checkCrossFileDuplicate(currentFileIdx, fileKeyCounts, redeBaseKey, fileStat, row.amountCents, row.isApproved && row.amountCents > 0)) {
+        continue;
+      }
       if (dateClass === 'deferred_rollover') {
         if (row.isApproved && row.amountCents > 0) {
           deferredRolloverCandidates.push({ item, fileStat, sourceKind: 'rede', categoryBucket: 'rede' });
@@ -1952,7 +2420,10 @@ export function runCashReconciliation({
 
   const c6PayApprovedCards = [];
   const c6PayApprovedPix = [];
+  const c6PayFileStatByRealId = new Map();
   for (const f of c6PayFiles) {
+    const currentFileIdx = nextCrossFileIdx++;
+    const fileKeyCounts = new Map();
     const fileStat = createSourcePeriodStat(f, 'adquirente_c6pay');
     sourcePeriodStats.push(fileStat);
     const c6pHasGranularTimes = (f.rows || []).some((r) => (r?.secondsOfDay || 0) > 0);
@@ -1983,8 +2454,15 @@ export function runCashReconciliation({
         description: `C6 Pay ${row.subType?.toUpperCase() || ''} ${row.bandeira || ''}`.trim(),
         terminalName: row.idPdc ? `PDC ${row.idPdc}` : 'Maquininha C6 Pay',
         operatorName: '',
-        metadata: { statusRaw: row.statusRaw, bandeira: row.bandeira, idPdc: row.idPdc, rawDateStr: row.dateStr }
+        metadata: {
+          statusRaw: row.statusRaw,
+          bandeira: row.bandeira,
+          idPdc: row.idPdc,
+          rawDateStr: row.dateStr,
+          isMultiDaySource: !reportSingleDay
+        }
       };
+      c6PayFileStatByRealId.set(item.id, fileStat);
       const rowHasTime = row.hasTime !== undefined ? Boolean(row.hasTime) : Boolean(row.timeStr);
       const dateClass = classifyRealIngestionDate(effectiveDateStr, row.secondsOfDay, periodSpec, rolloverWindowSec, 'c6pay', {
         hasTime: rowHasTime,
@@ -2008,6 +2486,11 @@ export function runCashReconciliation({
           continue;
         }
         recordOutOfPeriodItem(outOfPeriodItems, fileStat, item);
+        continue;
+      }
+      const c6RefToken = String(row.nsu || '').trim();
+      const c6BaseKey = `c6p|${effectiveDateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${row.subType || ''}|${String(row.bandeira || '').toUpperCase()}|${c6RefToken}|${row.idPdc || ''}`;
+      if (checkCrossFileDuplicate(currentFileIdx, fileKeyCounts, c6BaseKey, fileStat, row.amountCents, row.isApproved && row.amountCents > 0)) {
         continue;
       }
       if (dateClass === 'deferred_rollover') {
@@ -2083,7 +2566,7 @@ export function runCashReconciliation({
     }
     c6PayPostCutoffPix.push(c);
   }
-  const realItems = [...ofxPixItems, ...redeApproved, ...c6PayApprovedCards, ...c6PayPostCutoffPix];
+  let realItems = [...ofxPixItems, ...redeApproved, ...c6PayApprovedCards, ...c6PayPostCutoffPix];
 
   // Aplicar reclassificações manuais de forma de pagamento no PDV antes do pareamento automático
   const validTargetCats = new Set(['dinheiro', 'cartao', 'pix', 'pendente']);
@@ -2127,6 +2610,59 @@ export function runCashReconciliation({
   const rejectedSuggestionIds = new Set();
   const confirmedSuggestionIds = new Set();
   const matchedPairs = [];
+  const crossDayDeductedByCat = { pix: 0, cartao: 0 };
+
+  // Pré-passo: aplicar deduções parciais da Agenda Cross-Dias ANTES de manual_link e Passe 3
+  for (const res of manualResolutions || []) {
+    if (!res || res.action !== 'partial_agenda_deduction' || !res.realIds?.length) continue;
+    const deductAmt = Math.max(0, Math.round(Number(res.deductAmountCents || 0)));
+    if (deductAmt <= 0) continue;
+
+    for (const cand of deferredRolloverCandidates) {
+      if (!cand.admitted && res.realIds.includes(cand.item.id)) {
+        cand.admitted = true;
+        recordKeptFileStatItem(cand.fileStat, cand.item.amountCents, true);
+        realItems.push(cand.item);
+      }
+    }
+
+    for (const rid of res.realIds) {
+      const realObj = realItems.find((r) => r.id === rid && !ignoredIds.has(r.id));
+      if (!realObj || Number(realObj.amountCents || 0) <= 0) continue;
+      const beforeAmt = Math.round(Number(realObj.amountCents || 0));
+      const actualDeduct = Math.min(beforeAmt, deductAmt);
+      const afterAmt = beforeAmt - actualDeduct;
+
+      realObj.originalAmountCents = realObj.originalAmountCents ?? beforeAmt;
+      realObj.deductedAgendaCents = (realObj.deductedAgendaCents || 0) + actualDeduct;
+      if (realObj.category === 'pix' || realObj.category === 'cartao') {
+        crossDayDeductedByCat[realObj.category] += actualDeduct;
+      }
+
+      if (afterAmt <= 0) {
+        ignoredIds.add(realObj.id);
+      } else {
+        const ratio = afterAmt / Math.max(1, beforeAmt);
+        const newFee = Math.round(Number(realObj.feeCents || 0) * ratio);
+        realObj.feeCents = newFee;
+        if (realObj.netAmountCents !== undefined) {
+          realObj.netAmountCents = Math.max(0, afterAmt - newFee);
+        }
+        realObj.amountCents = afterAmt;
+        realObj.metadata = {
+          ...(realObj.metadata || {}),
+          partialAgendaDeductions: [
+            ...((realObj.metadata && realObj.metadata.partialAgendaDeductions) || []),
+            {
+              deductAmountCents: actualDeduct,
+              agendaItemId: res.agendaItemId || null,
+              note: res.note || ''
+            }
+          ]
+        };
+      }
+    }
+  }
 
   for (const res of manualResolutions || []) {
     if (!res) continue;
@@ -2352,6 +2888,7 @@ export function runCashReconciliation({
       }
     }
 
+    const provenUtcTerminals = new Set();
     postCloseExactCandidates.sort((a, b) => a.score - b.score);
     for (const match of postCloseExactCandidates) {
       if (usedSys.has(match.sys.id) || match.cand.admitted) continue;
@@ -2361,6 +2898,10 @@ export function runCashReconciliation({
       admitLinkedC6pForOfx(match.cand);
       usedSys.add(match.sys.id);
       usedReal.add(match.cand.item.id);
+      if (match.isAccountingShift && (match.cand.item?.secondsOfDay || 0) >= 21 * 3600) {
+        const shiftPdc = String(match.cand.item?.metadata?.idPdc || '').trim();
+        if (shiftPdc) provenUtcTerminals.add(shiftPdc);
+      }
       const delayMin = Math.max(1, Math.round(match.dt / 60));
       matchedPairs.push({
         id: `match_postclose_${match.sys.id}_${match.cand.item.id}`,
@@ -2411,7 +2952,39 @@ export function runCashReconciliation({
         }
       });
     }
+
+    // 3C.4 Isolar lançamentos D-1 >= 21h vazados por maquininhas C6 Pay em UTC
+    var provenUtcTermList = Array.from(provenUtcTerminals);
   }
+  const profileUtcTerminals = new Set(
+    (Array.isArray(companyRoutineProfile?.utcCutoffTerminals) ? companyRoutineProfile.utcCutoffTerminals : [])
+      .map((t) => String(t || '').trim())
+      .filter(Boolean)
+  );
+  const utcLeakResult = isolateC6PayUtcCutoffLeaks({
+    realItems,
+    usedReal,
+    ignoredIds,
+    provenUtcTerminals: new Set(typeof provenUtcTermList !== 'undefined' ? provenUtcTermList : []),
+    profileUtcTerminals,
+    c6PayFiles,
+    periodSpec,
+    utcCutoffSec: 21 * 3600,
+    outOfPeriodItems,
+    fileStatByRealId: c6PayFileStatByRealId
+  });
+  realItems = utcLeakResult.filteredRealItems;
+
+  // Base única de gaveta em Dinheiro para coerência no Passe 4 e consolidação do Passe 5
+  const baseCashDrawer = computeBaseCashDrawerSummary({
+    relConfFile,
+    txtFile,
+    summaryTxtFile,
+    pdvFile,
+    pdvTotals,
+    manualInputs,
+    reclassifiedDeltaByCat
+  });
 
   // 4. Passe 4 — Sugestões: Trocas de forma de pagamento & Split 1:N / N:1
   const suggestions = [];
@@ -2526,11 +3099,41 @@ export function runCashReconciliation({
     }
   }
 
-  // Agrupado N:1 (soma de 2..4 vendas PDV = 1 entrada real)
+  // Agrupado N:1 (soma de 2..4 vendas PDV = 1 entrada real, respeitando causalidade e coerência da gaveta)
+  const initialSwappedDinheiroCents = sumDinheiroMatchedToDigital(matchedPairs);
+  const availableCashShortageForGroupCents = baseCashDrawer.hasCashRealForCoherence
+    ? Math.max(0, -(baseCashDrawer.baseDrawerDiffCents + initialSwappedDinheiroCents))
+    : Infinity;
+
   for (const real of realItems) {
     if (usedReal.has(real.id) || ignoredIds.has(real.id) || reservedSugReal.has(real.id)) continue;
-    const freeSys = systemItems.filter(s => !usedSys.has(s.id) && !ignoredIds.has(s.id) && !reservedSugSys.has(s.id) && isReconcilablePdvCategory(s.category));
-    const subset = findBestSubsetSums(real.amountCents, freeSys, 4, tol, cfg.splitWindowSec, real);
+    const freeSys = systemItems.filter(
+      (s) =>
+        !usedSys.has(s.id) &&
+        !ignoredIds.has(s.id) &&
+        !reservedSugSys.has(s.id) &&
+        isReconcilablePdvCategory(s.category) &&
+        !(s.category === 'dinheiro' && baseCashDrawer.hasCashRealForCoherence && availableCashShortageForGroupCents < Math.max(tol, 100))
+    );
+    let subset = findBestSubsetSums(real.amountCents, freeSys, 4, tol, cfg.splitWindowSec, real, {
+      maxAfterTargetSec: 45 * 60
+    });
+    if (subset && baseCashDrawer.hasCashRealForCoherence) {
+      const subsetDinheiroCents = subset
+        .filter((s) => s.category === 'dinheiro')
+        .reduce((acc, s) => acc + Number(s.amountCents || 0), 0);
+      if (subsetDinheiroCents > 0 && availableCashShortageForGroupCents < Math.round(subsetDinheiroCents * 0.5)) {
+        subset = findBestSubsetSums(
+          real.amountCents,
+          freeSys.filter((s) => s.category !== 'dinheiro'),
+          4,
+          tol,
+          cfg.splitWindowSec,
+          real,
+          { maxAfterTargetSec: 45 * 60 }
+        );
+      }
+    }
     if (!subset) continue;
 
     const sugId = `sug_group_${real.id}_${subset.map(s => s.id).join('_')}`;
@@ -2646,71 +3249,33 @@ export function runCashReconciliation({
     .map(r => ({ ...r, matchStatus: 'unmatched_extra_in_bank' }));
 
   // 5. Passe 5 — Espelho RelConferencia + Dinheiro + Métricas Financeiras + Health Score
-  const relSys = relConfFile?.summary?.systemRows || {};
-  const relCash = relConfFile?.summary?.cashBlock || {};
-  const txtSum = txtFile?.summary || {};
-
-  const outflowClassification = classifyTxtDrawerOutflows({ txtSum, relCash, summaryTxtFile });
-
-  const baseFundoNoiteCents = relCash.fundoNoiteCents ?? 0;
-  const baseOutrasEntradasCents = relCash.outrasEntradasCents ?? 0;
-  const baseSaidasPagamentosCents = outflowClassification.saidasPagamentosCents;
-  const baseSangriaIntermediariaCents = outflowClassification.sangriaIntermediariaCents;
-  const baseOutrasSaidasCents = relCash.outrasSaidasCents ?? 0;
-
   const {
-    adjustments: manualCashAdjustments,
+    relSys,
+    txtSum,
+    outflowClassification,
+    manualCashAdjustments,
     manualOutflowsCents,
     manualInflowsCents,
-    outflowDetails: manualOutflowDetails
-  } = summarizeManualCashAdjustments(manualInputs);
+    manualOutflowDetails,
+    fundoManhaCents,
+    vendaDinheiroCents,
+    fundoNoiteCents,
+    outrasEntradasCents,
+    sangriaCents,
+    saidasPagamentosCents,
+    sangriaIntermediariaCents,
+    outrasSaidasCents,
+    expectedTotalCents,
+    expectedAfterSangriaCents,
+    overrides,
+    cashDrawerZeroConfirmed,
+    countedCents,
+    cashRealMirrorCents,
+    sysSaldoDinheiro,
+    hasCashRealInformed
+  } = baseCashDrawer;
 
-  const fundoManhaCents = relCash.fundoManhaCents ?? txtSum.fundoCaixaCents ?? 0;
-  const vendaDinheiroCents = Math.max(0, (pdvFile ? pdvTotals.dinheiro : (relCash.vendaDinheiroCents ?? 0)) + reclassifiedDeltaByCat.dinheiro);
-  const fundoNoiteCents = manualInputs.fundoNoiteOverrideCents ?? baseFundoNoiteCents;
-  const outrasEntradasCents = (manualInputs.outrasEntradasOverrideCents ?? baseOutrasEntradasCents) + manualInflowsCents;
-  const sangriaRelConfCents = (relCash.sangriaManhaCents || 0) + (relCash.sangriaNoiteCents || 0);
-  const sangriaCents =
-    manualInputs.sangriaOverrideCents ??
-    (sangriaRelConfCents > 0 ? sangriaRelConfCents : outflowClassification.sangriaFechamentoCents);
-  const saidasPagamentosCents = manualInputs.saidasPagamentosOverrideCents ?? baseSaidasPagamentosCents;
-  const sangriaIntermediariaCents = baseSangriaIntermediariaCents;
-  const outrasSaidasCents = (manualInputs.outrasSaidasOverrideCents ?? baseOutrasSaidasCents) + manualOutflowsCents;
-
-  const drawerManualDeltaCents =
-    (fundoNoiteCents - baseFundoNoiteCents) +
-    (outrasEntradasCents - baseOutrasEntradasCents) -
-    (saidasPagamentosCents - baseSaidasPagamentosCents) -
-    (outrasSaidasCents - baseOutrasSaidasCents);
-
-  // Evita subtrair em duplicidade caso RelConferencia já tenha lançado a sangria intermediária em sangriaManha/Noite
-  const sangriaIntermediariaToSubtract =
-    sangriaRelConfCents > 0 && sangriaRelConfCents === sangriaIntermediariaCents
-      ? 0
-      : sangriaIntermediariaCents;
-
-  const expectedTotalCents =
-    fundoManhaCents +
-    vendaDinheiroCents +
-    fundoNoiteCents +
-    outrasEntradasCents -
-    sangriaRelConfCents -
-    sangriaIntermediariaToSubtract -
-    saidasPagamentosCents -
-    outrasSaidasCents;
-  const expectedAfterSangriaCents =
-    fundoManhaCents +
-    vendaDinheiroCents +
-    fundoNoiteCents +
-    outrasEntradasCents -
-    sangriaCents -
-    sangriaIntermediariaToSubtract -
-    saidasPagamentosCents -
-    outrasSaidasCents;
-
-  const swappedToDigitalCents = matchedPairs
-    .filter(m => m.reasonType === 'swapped_method' && m.systemItems.some(s => s.category === 'dinheiro'))
-    .reduce((acc, m) => acc + m.amountCents, 0);
+  const swappedToDigitalCents = sumDinheiroMatchedToDigital(matchedPairs);
 
   const adjustedCashExpectedCents = expectedAfterSangriaCents - swappedToDigitalCents;
 
@@ -2725,26 +3290,6 @@ export function runCashReconciliation({
       ignoredSysByCat[s.category] += s.amountCents;
     }
   }
-
-  const cashDrawerZeroConfirmed = Boolean(manualInputs.cashDrawerZeroConfirmed);
-  const countedCents = cashDrawerZeroConfirmed
-    ? 0
-    : manualInputs.cashCountedCents !== undefined && manualInputs.cashCountedCents !== null
-      ? Number(manualInputs.cashCountedCents)
-      : null;
-
-  // Para o espelho RelConferencia, dinheiro real = dinheiro contado + sangria adicional feita fora da RelConferencia (sem somar trocas digitais em duplicidade)
-  const cashRealMirrorCents = countedCents !== null
-    ? countedCents + Math.max(0, sangriaCents - sangriaRelConfCents)
-    : (relConfFile?.summary?.realRows?.saldo_dinheiro ?? null);
-
-  const overrides = manualInputs.categoryRealOverrides || {};
-  const sysSaldoDinheiro = Math.max(
-    0,
-    relSys.saldo_dinheiro !== undefined
-      ? relSys.saldo_dinheiro + reclassifiedDeltaByCat.dinheiro + drawerManualDeltaCents
-      : expectedTotalCents
-  );
   const sysCartao = Math.max(0, (relSys.cartao ?? pdvTotals.cartao) - ignoredSysByCat.cartao + reclassifiedDeltaByCat.cartao);
   const sysIfood = Math.max(0, (relSys.ifood ?? pdvTotals.ifood) + reclassifiedDeltaByCat.ifood);
   const basePendentesCents = Math.max(0, relSys.pendentes ?? (pdvFile ? pdvTotals.pendente : (txtSum.notaPendenteCents || 0)));
@@ -2803,7 +3348,7 @@ export function runCashReconciliation({
   const digitalRealTotal = realCartaoCents + realPixCents;
   const digitalDiffCents = digitalRealTotal - digitalSystemTotal;
 
-  const hasCashRealInformed = countedCents !== null || overrides.saldo_dinheiro !== undefined;
+  const hasCashRealInformedFromDrawer = hasCashRealInformed;
   const cashMirrorRow = mirrorRows.find((r) => r.key === 'saldo_dinheiro') || null;
   const cashDrawerDiffCents = cashMirrorRow ? Number(cashMirrorRow.diffCents || 0) : 0;
 
@@ -2817,7 +3362,7 @@ export function runCashReconciliation({
     reservedSugSys,
     rejectedSuggestionIds,
     suggestions,
-    hasCashRealInformed,
+    hasCashRealInformed: hasCashRealInformedFromDrawer,
     cashDrawerDiffCents,
     swappedToDigitalCents,
     tol
@@ -2895,6 +3440,11 @@ export function runCashReconciliation({
     sourcePeriodStats,
     outOfPeriodItems,
     quarantinedSystemFiles,
+    duplicateFiles,
+    overlappingIgnoredCount,
+    overlappingIgnoredCents,
+    overlappingSourceFiles: Array.from(overlappingFileNames),
+    utcCutoffIsolationStats: utcLeakResult,
     reportCompleteness,
     ofxFiles,
     redeFiles,
@@ -2914,6 +3464,7 @@ export function runCashReconciliation({
     sysCartao,
     sysPix,
     realCartaoCents,
+    realPixCents,
     cardSysCount,
     sysPendentes,
     basePendentesCents,
@@ -2978,6 +3529,7 @@ export function runCashReconciliation({
     },
     systemItems,
     realItems,
+    activeRealItems,
     matchedPairs,
     suggestions,
     missingInBank,
@@ -2987,6 +3539,8 @@ export function runCashReconciliation({
     notAuthorizedItems,
     deduplicatedItems,
     debitAuditItems,
+    crossDayDeductedByCat,
+    detectedUtcCutoffTerminals: utcLeakResult.detectedTerminals,
     financialMetrics: {
       totalMdrFeeCents,
       totalNetDigitalCents,

@@ -72,6 +72,7 @@ export interface CompanyCashRoutineProfile {
   updatedAt: string;
   banks: Record<string, LearnedBankRoutineEntry>;
   reports: Record<string, LearnedReportRoutineEntry>;
+  utcCutoffTerminals?: string[];
 }
 
 export interface CashReportSpecStatus {
@@ -351,10 +352,22 @@ export interface CashValidationWarning {
     | 'cash_drawer_txt_hint'
     | 'cash_drawer_uninformed'
     | 'pending_unconfirmed'
-    | 'summary_file_warning';
+    | 'summary_file_warning'
+    | 'duplicate_file_ignored'
+    | 'overlapping_transactions_ignored'
+    | 'bank_system_surplus_anomaly';
   severity: 'info' | 'warning' | 'error';
   title: string;
   message: string;
+}
+
+export interface CashDuplicateFileInfo {
+  fileName: string;
+  fileType: string;
+  duplicateOfFileName: string;
+  rowsCount: number;
+  amountCents: number;
+  reason: string;
 }
 
 export interface CashQuarantinedSystemFile {
@@ -383,6 +396,9 @@ export interface CashSourcePeriodStat {
   fileType: string;
   periodStart: string;
   periodEnd: string;
+  originalPeriodStart?: string;
+  originalPeriodEnd?: string;
+  originalTotalRows?: number;
   isSummaryReport?: boolean;
   totalRows: number;
   keptRows: number;
@@ -395,6 +411,8 @@ export interface CashSourcePeriodStat {
   ignoredCardCount: number;
   ignoredCardCents: number;
   ignoredOtherCount: number;
+  duplicateTransactionsCount?: number;
+  duplicateTransactionsCents?: number;
 }
 
 export interface CashPeriodDateBreakdown {
@@ -421,6 +439,9 @@ export interface CashPeriodDiagnostics {
   datesBreakdown: CashPeriodDateBreakdown[];
   sourcePeriodStats: CashSourcePeriodStat[];
   quarantinedSystemFiles?: CashQuarantinedSystemFile[];
+  duplicateFiles?: CashDuplicateFileInfo[];
+  overlappingIgnoredCount?: number;
+  overlappingIgnoredCents?: number;
   integrityChecks?: CashCrossReportIntegrityChecks;
   validationWarnings: CashValidationWarning[];
 }
@@ -468,6 +489,7 @@ export interface CashReconciliationResult {
   cashDrawerSummary: CashDrawerSummary;
   systemItems?: CashReconciliationItem[];
   realItems?: CashReconciliationItem[];
+  activeRealItems?: CashReconciliationItem[];
   matchedPairs?: CashMatchedPair[];
   suggestions?: CashSuggestion[];
   missingInBank?: CashReconciliationItem[];
@@ -477,6 +499,8 @@ export interface CashReconciliationResult {
   notAuthorizedItems?: CashReconciliationItem[];
   deduplicatedItems?: CashReconciliationItem[];
   debitAuditItems?: CashReconciliationItem[];
+  crossDayDeductedByCat?: { pix: number; cartao: number };
+  detectedUtcCutoffTerminals?: string[];
   financialMetrics: CashFinancialMetrics;
   reportCompleteness?: CashReportCompleteness;
   periodDiagnostics?: CashPeriodDiagnostics;
@@ -526,11 +550,19 @@ export interface CashManualInputs {
 }
 
 export interface CashResolutionAction {
-  action: 'confirm_suggestion' | 'reject_suggestion' | 'manual_link' | 'ignore_item' | 'reclassify_system';
+  action:
+    | 'confirm_suggestion'
+    | 'reject_suggestion'
+    | 'manual_link'
+    | 'ignore_item'
+    | 'reclassify_system'
+    | 'partial_agenda_deduction';
   suggestionId?: string;
   systemIds?: string[];
   realIds?: string[];
   targetCategory?: 'dinheiro' | 'cartao' | 'pix' | 'pendente';
+  deductAmountCents?: number;
+  agendaItemId?: string;
   note?: string;
 }
 
@@ -594,6 +626,7 @@ export interface CashPendingAgendaItem {
   resolvedMethod?: 'pix' | 'cartao' | 'dinheiro' | 'transferencia' | 'nota_fiscal' | 'outros';
   resolvedSessionId?: string | null;
   resolvedBankItemId?: string | null;
+  resolvedBankItemIds?: string[];
   resolvedReceiptNumber?: string;
   resolvedNotes?: string;
   createdAt: string;

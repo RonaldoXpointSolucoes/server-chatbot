@@ -175,7 +175,7 @@ export function CashReportCompletenessBanner({
                       >
                         {isPresent ? 'Enviado' : 'Esperado'}
                       </span>
-                      {onToggleRoutineBank && (
+                      {onToggleRoutineBank && !isPresent && (
                         <button
                           type="button"
                           onClick={() => onToggleRoutineBank(lb.bankKey, false)}
@@ -268,7 +268,7 @@ export function CashReportCompletenessBanner({
                         <p className="text-[10px] text-slate-500 dark:text-[#8696a0] leading-snug">{item.hint}</p>
                       </div>
                     </div>
-                    {onToggleRoutineReport && (
+                    {onToggleRoutineReport && (!item.present || !isReportEnabled) && (
                       <button
                         type="button"
                         onClick={() => onToggleRoutineReport(item.fileType, !isReportEnabled)}
@@ -381,7 +381,7 @@ export function CashReportCompletenessBanner({
                       </div>
                     </div>
 
-                    {canToggleBank && item.bankKey && onToggleRoutineBank && (
+                    {canToggleBank && (!item.present || !isBankEnabled) && item.bankKey && onToggleRoutineBank && (
                       <button
                         type="button"
                         onClick={() => onToggleRoutineBank(item.bankKey!, !isBankEnabled)}
@@ -395,7 +395,7 @@ export function CashReportCompletenessBanner({
                       </button>
                     )}
 
-                    {canToggleAcquirer && onToggleRoutineReport && (
+                    {canToggleAcquirer && (!item.present || !isBankEnabled) && onToggleRoutineReport && (
                       <button
                         type="button"
                         onClick={() => onToggleRoutineReport(item.fileType, !isBankEnabled)}

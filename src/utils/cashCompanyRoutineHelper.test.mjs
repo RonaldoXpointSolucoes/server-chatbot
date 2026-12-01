@@ -429,3 +429,40 @@ test('normalizeRoutineProfile remove entradas espúrias de adquirentes aprendida
   assert.equal(manualAdded.banks.banco_341.bankLabel, 'Banco Itaú');
   assert.equal(manualAdded.banks.banco_341.enabled, true);
 });
+
+test('learnRoutineFromParsedFiles e mergeRoutineProfiles persistem e mesclam utcCutoffTerminals (corte UTC 21h C6 Pay)', () => {
+  const base = createEmptyRoutineProfile();
+  const learned = learnRoutineFromParsedFiles(
+    base,
+    [
+      {
+        fileType: 'adquirente_c6pay',
+        status: 'ok',
+        periodStart: '2026-11-27',
+        periodEnd: '2026-11-27'
+      }
+    ],
+    '2026-11-27',
+    { utcCutoffTerminals: ['6553598', '6553606'] }
+  );
+  assert.equal(learned.changed, true);
+  assert.deepEqual(learned.profile.utcCutoffTerminals, ['6553598', '6553606']);
+
+  // Idempotente se já estão cadastrados
+  const sameDay = learnRoutineFromParsedFiles(
+    learned.profile,
+    [{ fileType: 'adquirente_c6pay', status: 'ok', periodStart: '2026-11-27', periodEnd: '2026-11-27' }],
+    '2026-11-27',
+    { utcCutoffTerminals: ['6553598'] }
+  );
+  assert.equal(sameDay.changed, false);
+
+  const merged = mergeRoutineProfiles(learned.profile, {
+    version: 1,
+    updatedAt: '2026-11-28T01:00:00Z',
+    banks: {},
+    reports: {},
+    utcCutoffTerminals: ['6553606', '9999999']
+  });
+  assert.deepEqual(merged.utcCutoffTerminals, ['6553598', '6553606', '9999999']);
+});

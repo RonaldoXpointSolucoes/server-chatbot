@@ -3,16 +3,20 @@ import { createPortal } from 'react-dom';
 import {
   Bell,
   CalendarClock,
+  Check,
   CheckCircle2,
   Clock,
   ExternalLink,
   FileCheck2,
   History,
+  Link2,
   MessageCircle,
   Paperclip,
   PlusCircle,
   Receipt,
   RotateCcw,
+  Search,
+  Sparkles,
   Trash2,
   Upload,
   UserCheck,
@@ -22,16 +26,22 @@ import {
 import {
   CashAgendaAttachment,
   CashAgendaItemKind,
+  CashMatchedPair,
   CashPendingAgendaItem,
   CashReconciliationItem,
+  CashResolutionAction,
   formatCents
 } from '../../types/cashReconciliation';
 import {
   addCashAgendaNote,
   addDaysToIsoDate,
+  buildAgendaSettlementManualResolution,
   evaluateAgendaNotifications,
+  extractMatchedSurplusReceipts,
+  findCrossDayAgendaSuggestions,
   findExistingWaitingAgendaItem,
   getTodayLocalIsoDate,
+  rankExtrasForAgendaSettlement,
   reopenCashAgendaItem,
   rescheduleCashAgendaItem,
   settleCashAgendaItem,
@@ -56,7 +66,20 @@ export interface CashAgendaInitialDraft {
 
 export interface SettleAgendaExtraOptions {
   linkBankItemId?: string | null;
+  linkBankItemIds?: string[];
+  resolutionAction?: CashResolutionAction | null;
   addDrawerJustification?: boolean;
+}
+
+interface MatchedSurplusSourceEntry {
+  id: string;
+  surplusCents: number;
+  sysSum: number;
+  realSum: number;
+  companionDescription: string;
+  companionSystemItems: CashReconciliationItem[];
+  fullRealItem: CashReconciliationItem;
+  item: CashReconciliationItem;
 }
 
 interface CashPendingAgendaModalProps {
@@ -66,9 +89,14 @@ interface CashPendingAgendaModalProps {
   initialDraft?: CashAgendaInitialDraft | null;
   initialFocusItemId?: string | null;
   initialQuickSettle?: boolean;
+  initialPreferredBankIds?: string[];
   currentReferenceDate?: string;
   currentSessionId?: string | null;
   extraInBank?: CashReconciliationItem[];
+  matchedPairs?: CashMatchedPair[];
+  missingInBank?: CashReconciliationItem[];
+  nonPdvItems?: CashReconciliationItem[];
+  outOfPeriodItems?: CashReconciliationItem[];
   onSaveAgendaItems: (nextItems: CashPendingAgendaItem[]) => Promise<void> | void;
   onAfterCreateFromSale?: (opts: {
     sourceItemId: string;
@@ -79,6 +107,7 @@ interface CashPendingAgendaModalProps {
     settledItem: CashPendingAgendaItem,
     extraOpts: SettleAgendaExtraOptions
   ) => void;
+  onAfterReopenItem?: (reopenedItem: CashPendingAgendaItem) => void;
   onClose: () => void;
 }
 
@@ -149,12 +178,18 @@ export function CashPendingAgendaModal({
   initialDraft = null,
   initialFocusItemId = null,
   initialQuickSettle = false,
+  initialPreferredBankIds = [],
   currentReferenceDate = '',
   currentSessionId = null,
   extraInBank = [],
+  matchedPairs = [],
+  missingInBank = [],
+  nonPdvItems = [],
+  outOfPeriodItems = [],
   onSaveAgendaItems,
   onAfterCreateFromSale,
   onAfterSettleItem,
+  onAfterReopenItem,
   onClose
 }: CashPendingAgendaModalProps) {
   const todayIso = getTodayLocalIsoDate();
@@ -181,6 +216,19 @@ export function CashPendingAgendaModal({
 
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  const extraInBankRef = useRef(extraInBank);
+  extraInBankRef.current = extraInBank;
+  const matchedPairsRef = useRef(matchedPairs);
+  matchedPairsRef.current = matchedPairs;
+  const missingInBankRef = useRef(missingInBank);
+  missingInBankRef.current = missingInBank;
+  const matchedSurplusSources = useMemo(
+    () => extractMatchedSurplusReceipts(matchedPairs) as MatchedSurplusSourceEntry[],
+    [matchedPairs]
+  );
+  const matchedSurplusRef = useRef(matchedSurplusSources);
+  matchedSurplusRef.current = matchedSurplusSources;
+  const initSettleFormForRef = useRef<(target: CashPendingAgendaItem, preferredIds?: string[]) => void>();
 
   // Estados por card (Baixa / Reagendamento / Timeline)
   const [settlingId, setSettlingId] = useState<string | null>(null);
@@ -191,8 +239,64 @@ export function CashPendingAgendaModal({
   const [settleDocNum, setSettleDocNum] = useState('');
   const [settleNotes, setSettleNotes] = useState('');
   const [settleAttachments, setSettleAttachments] = useState<CashAgendaAttachment[]>([]);
-  const [settleLinkBankId, setSettleLinkBankId] = useState<string>('');
+  const [settleLinkBankIds, setSettleLinkBankIds] = useState<string[]>([]);
+  const [settlePartialMode, setSettlePartialMode] = useState(true);
+  const [bankSearchQuery, setBankSearchQuery] = useState('');
+  const [bankPoolFilter, setBankPoolFilter] = useState<'all' | 'compatible' | 'pix' | 'cartao' | 'fallback'>('all');
   const [settleAddDrawerAdj, setSettleAddDrawerAdj] = useState(true);
+
+  initSettleFormForRef.current = (target: CashPendingAgendaItem, preferredIds?: string[]) => {
+    const currentExtras = extraInBankRef.current || [];
+    const currentPairs = matchedPairsRef.current || [];
+    const currentMissing = missingInBankRef.current || [];
+    const currentSurpluses = matchedSurplusRef.current || [];
+    const sugs =
+      target.kind === 'payment_awaiting'
+        ? (findCrossDayAgendaSuggestions({
+            extraInBank: currentExtras,
+            matchedPairs: currentPairs,
+            missingInBank: currentMissing,
+            agendaItems: [target],
+            currentReferenceDate
+          }) as Array<{ realItems: CashReconciliationItem[]; absDiff: number; nameMatched: boolean; matchType?: string }>)
+        : [];
+
+    const autoIds =
+      preferredIds && preferredIds.length > 0
+        ? preferredIds
+        : sugs[0] && (sugs[0].absDiff === 0 || sugs[0].nameMatched)
+          ? sugs[0].realItems.map((r) => r.id)
+          : [];
+
+    const primaryReal =
+      autoIds.length > 0
+        ? currentExtras.find((r) => r.id === autoIds[0]) || currentSurpluses.find((s) => s.id === autoIds[0])?.fullRealItem
+        : undefined;
+    const isSurplusAuto =
+      autoIds.length === 1 &&
+      (sugs[0]?.matchType === 'partial_cross_day' ||
+        currentSurpluses.some((s) => s.id === autoIds[0]) ||
+        ((primaryReal?.amountCents || 0) - target.amountCents >= 1000));
+    const defaultMethod: 'pix' | 'cartao' | 'nota_fiscal' =
+      target.kind === 'missing_receipt'
+        ? 'nota_fiscal'
+        : primaryReal?.category === 'cartao'
+          ? 'cartao'
+          : 'pix';
+
+    setSettlingId(target.id);
+    setRescheduleId(null);
+    setSettleDate(currentReferenceDate || todayIso);
+    setSettleMethod(defaultMethod);
+    setSettleDocNum(primaryReal?.referenceCode || '');
+    setSettleNotes('');
+    setSettleAttachments([]);
+    setSettleLinkBankIds(autoIds);
+    setSettlePartialMode(isSurplusAuto);
+    setBankSearchQuery('');
+    setBankPoolFilter('all');
+    setSettleAddDrawerAdj(target.kind === 'missing_receipt');
+  };
 
   const [rescheduleId, setRescheduleId] = useState<string | null>(null);
   const [rescheduleDate, setRescheduleDate] = useState(addDaysToIsoDate(todayIso, 1));
@@ -250,13 +354,7 @@ export function CashPendingAgendaModal({
         if (target) {
           setFilterTab(target.status === 'resolved' ? 'resolved' : 'waiting');
           if (initialQuickSettle && target.status === 'waiting') {
-            setSettlingId(target.id);
-            setSettleDate(todayIso);
-            setSettleMethod(target.kind === 'missing_receipt' ? 'nota_fiscal' : 'pix');
-            setSettleDocNum('');
-            setSettleNotes('');
-            setSettleAttachments([]);
-            setSettleAddDrawerAdj(target.kind === 'missing_receipt');
+            initSettleFormForRef.current?.(target, initialPreferredBankIds);
             setExpandedHistoryId(target.id);
           } else {
             setExpandedHistoryId(target.id);
@@ -264,7 +362,7 @@ export function CashPendingAgendaModal({
         }
       }
     }
-  }, [isOpen, initialDraft, initialFocusItemId, initialQuickSettle, currentReferenceDate, todayIso, tenantId]);
+  }, [isOpen, initialDraft, initialFocusItemId, initialQuickSettle, initialPreferredBankIds, currentReferenceDate, todayIso, tenantId]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -369,20 +467,55 @@ export function CashPendingAgendaModal({
   };
 
   const handleConfirmSettle = async (target: CashPendingAgendaItem) => {
+    const extraIdSet = new Set((extraInBank || []).map((e) => e.id));
+    const surplusMap = new Map(matchedSurplusSources.map((s) => [s.id, s]));
+    const selectedReconcilableIds = settleLinkBankIds.filter((id) => extraIdSet.has(id) || surplusMap.has(id));
+    const fallbackPool = [...(nonPdvItems || []), ...(outOfPeriodItems || [])];
+    const selectedFallbackItems = fallbackPool.filter((f) => settleLinkBankIds.includes(f.id));
+    const selectedExtraItems = (extraInBank || []).filter((e) => extraIdSet.has(e.id) && settleLinkBankIds.includes(e.id));
+    const selectedSurplusEntries = matchedSurplusSources.filter(
+      (s) => !extraIdSet.has(s.id) && settleLinkBankIds.includes(s.id)
+    );
+    const selectedForResolution = [
+      ...selectedExtraItems.map((e) => ({ ...e, isMatchedSurplus: false, fullRealItem: e })),
+      ...selectedSurplusEntries.map((s) => ({ ...s.item, isMatchedSurplus: true, fullRealItem: s.fullRealItem }))
+    ];
+
+    const autoNotes =
+      !settleNotes.trim() && (selectedForResolution.length > 0 || selectedFallbackItems.length > 0)
+        ? `Quitado com ${[...selectedForResolution, ...selectedFallbackItems]
+            .map((r) => `${r.source.toUpperCase()} ${formatCents(r.amountCents)} (${r.description})`)
+            .join(' + ')}`
+        : settleNotes.trim();
+
     const settled = settleCashAgendaItem(target, {
-      resolvedDate: settleDate || todayIso,
+      resolvedDate: settleDate || currentReferenceDate || todayIso,
       resolvedMethod: settleMethod,
       resolvedSessionId: currentSessionId || null,
-      resolvedBankItemId: settleLinkBankId || null,
+      resolvedBankItemId: selectedReconcilableIds[0] || selectedFallbackItems[0]?.id || null,
+      resolvedBankItemIds: settleLinkBankIds,
       resolvedReceiptNumber: settleDocNum.trim(),
-      resolvedNotes: settleNotes.trim(),
+      resolvedNotes: autoNotes,
       attachments: settleAttachments
     }) as CashPendingAgendaItem;
+
+    const resolutionAction =
+      selectedForResolution.length > 0
+        ? (buildAgendaSettlementManualResolution({
+            agendaItem: target,
+            settledItem: settled,
+            selectedRealItems: selectedForResolution,
+            deductMode: settlePartialMode ? 'partial' : 'full',
+            deductAmountCents: target.amountCents
+          }) as CashResolutionAction)
+        : null;
 
     const next = items.map((it) => (it.id === target.id ? settled : it));
     await onSaveAgendaItems(next);
     onAfterSettleItem?.(settled, {
-      linkBankItemId: settleLinkBankId || null,
+      linkBankItemId: selectedReconcilableIds[0] || null,
+      linkBankItemIds: selectedReconcilableIds,
+      resolutionAction,
       addDrawerJustification: target.kind === 'missing_receipt' && settleAddDrawerAdj
     });
     setSettlingId(null);
@@ -412,6 +545,7 @@ export function CashPendingAgendaModal({
       reason: 'Reaberto manualmente para acompanhamento'
     }) as CashPendingAgendaItem;
     await onSaveAgendaItems(items.map((it) => (it.id === target.id ? reopened : it)));
+    onAfterReopenItem?.(target);
   };
 
   const handleDelete = async (target: CashPendingAgendaItem) => {
@@ -836,11 +970,39 @@ export function CashPendingAgendaModal({
                 const isRescheduling = rescheduleId === item.id;
                 const isHistOpen = expandedHistoryId === item.id;
 
-                const matchingExtrasForToday =
-                  isWaiting && item.kind === 'payment_awaiting'
-                    ? (extraInBank || []).filter(
-                        (e) => Math.abs(Number(e.amountCents || 0) - item.amountCents) <= 300
-                      )
+                const rankedExtras = isWaiting && item.kind === 'payment_awaiting'
+                  ? (rankExtrasForAgendaSettlement(
+                      item,
+                      extraInBank || [],
+                      isSettling ? bankSearchQuery : '',
+                      matchedSurplusSources
+                    ) as Array<{
+                      item: CashReconciliationItem;
+                      fullRealItem?: CashReconciliationItem;
+                      isMatchedSurplus?: boolean;
+                      surplusCents?: number | null;
+                      companionDescription?: string;
+                      diffCents: number;
+                      absDiff: number;
+                      similarityPct: number;
+                      nameMatched: boolean;
+                      isExact: boolean;
+                      isSuggestedMatch: boolean;
+                    }>)
+                  : [];
+                const compatibleExtras = rankedExtras.filter((e) => e.isSuggestedMatch);
+                const fallbackAuditItems = [...(nonPdvItems || []), ...(outOfPeriodItems || [])];
+                const rankedFallback =
+                  isWaiting && item.kind === 'payment_awaiting' && bankPoolFilter === 'fallback'
+                    ? (rankExtrasForAgendaSettlement(item, fallbackAuditItems, isSettling ? bankSearchQuery : '') as Array<{
+                        item: CashReconciliationItem;
+                        diffCents: number;
+                        absDiff: number;
+                        similarityPct: number;
+                        nameMatched: boolean;
+                        isExact: boolean;
+                        isSuggestedMatch: boolean;
+                      }>)
                     : [];
 
                 const whatsappChargeUrl =
@@ -930,15 +1092,11 @@ export function CashPendingAgendaModal({
                             <button
                               type="button"
                               onClick={() => {
-                                setSettlingId(isSettling ? null : item.id);
-                                setRescheduleId(null);
-                                setSettleDate(currentReferenceDate || todayIso);
-                                setSettleMethod(item.kind === 'missing_receipt' ? 'nota_fiscal' : 'pix');
-                                setSettleDocNum('');
-                                setSettleNotes('');
-                                setSettleAttachments([]);
-                                setSettleLinkBankId(matchingExtrasForToday[0]?.id || '');
-                                setSettleAddDrawerAdj(item.kind === 'missing_receipt');
+                                if (isSettling) {
+                                  setSettlingId(null);
+                                } else {
+                                  initSettleFormForRef.current?.(item);
+                                }
                               }}
                               className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-[11px] font-black flex items-center gap-1 shadow-sm"
                             >
@@ -1069,23 +1227,264 @@ export function CashPendingAgendaModal({
                           </div>
                         </div>
 
-                        {matchingExtrasForToday.length > 0 && (
-                          <div className="rounded-lg border border-cyan-500/35 bg-cyan-500/10 p-2.5 space-y-1">
-                            <p className="font-bold text-cyan-800 dark:text-cyan-200 text-[11px]">
-                              💡 Encontrado(s) recebimento(s) sem venda hoje com valor compatível! Vincular a quitação a ele(s):
-                            </p>
-                            <select
-                              value={settleLinkBankId}
-                              onChange={(e) => setSettleLinkBankId(e.target.value)}
-                              className="w-full px-2.5 py-1.5 rounded-lg border border-cyan-500/40 bg-white dark:bg-[#111b21] text-xs font-semibold"
-                            >
-                              <option value="">Não vincular a sobra do caixa aberto</option>
-                              {matchingExtrasForToday.map((ex) => (
-                                <option key={ex.id} value={ex.id}>
-                                  {ex.source.toUpperCase()} {ex.timeStr} • {formatCents(ex.amountCents)} — {ex.description}
-                                </option>
-                              ))}
-                            </select>
+                        {item.kind === 'payment_awaiting' && (
+                          <div className="rounded-xl border border-cyan-500/35 bg-cyan-500/[0.07] p-3 space-y-2.5">
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div>
+                                <p className="font-black text-cyan-800 dark:text-cyan-200 text-[11px] flex items-center gap-1.5">
+                                  <Link2 size={13} />
+                                  Associar Recebimento deste Caixa (Resolve a Conciliação)
+                                </p>
+                                <p className="text-[10.5px] text-slate-600 dark:text-[#aebac1] mt-0.5">
+                                  Independente de sugestão automática, selecione 1 ou mais recebimentos de{' '}
+                                  <strong>{currentReferenceDate ? formatDateBr(currentReferenceDate) : 'hoje'}</strong> que quitaram esta pendência para abater das sobras.
+                                </p>
+                              </div>
+                              {settleLinkBankIds.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSettleLinkBankIds([])}
+                                  className="px-2 py-1 rounded-lg border border-slate-300 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-[10px] font-bold text-slate-600 dark:text-[#aebac1] hover:text-rose-500"
+                                >
+                                  Limpar vínculo ({settleLinkBankIds.length})
+                                </button>
+                              )}
+                            </div>
+
+                            {(extraInBank.length > 0 || matchedSurplusSources.length > 0 || fallbackAuditItems.length > 0) ? (
+                              <>
+                                <div className="flex flex-col sm:flex-row gap-2">
+                                  <div className="relative flex-1">
+                                    <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                                    <input
+                                      type="text"
+                                      value={bankSearchQuery}
+                                      onChange={(e) => setBankSearchQuery(e.target.value)}
+                                      placeholder="Buscar recebimento por valor (ex: 72,00 ou 108,00), nome, PIX, C6, Rede..."
+                                      className="w-full pl-7 pr-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-[11px] text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500"
+                                    />
+                                  </div>
+                                  <div className="flex flex-wrap gap-1 text-[10px]">
+                                    {[
+                                      { k: 'all' as const, label: `Sobras (${extraInBank.length + matchedSurplusSources.length})` },
+                                      ...(compatibleExtras.length > 0
+                                        ? [{ k: 'compatible' as const, label: `Compatíveis (${compatibleExtras.length})` }]
+                                        : []),
+                                      { k: 'pix' as const, label: 'PIX' },
+                                      { k: 'cartao' as const, label: 'Cartão' },
+                                      ...(fallbackAuditItems.length > 0
+                                        ? [{ k: 'fallback' as const, label: `Não-PDV/Outro Dia (${fallbackAuditItems.length})` }]
+                                        : [])
+                                    ].map((chip) => (
+                                      <button
+                                        key={chip.k}
+                                        type="button"
+                                        onClick={() => setBankPoolFilter(chip.k)}
+                                        className={`px-2 py-1 rounded-lg border font-bold transition-all ${
+                                          bankPoolFilter === chip.k
+                                            ? 'border-cyan-500 bg-cyan-500 text-white'
+                                            : 'border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-slate-600 dark:text-[#aebac1]'
+                                        }`}
+                                      >
+                                        {chip.label}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+
+                                {(() => {
+                                  const poolList =
+                                    bankPoolFilter === 'fallback'
+                                      ? rankedFallback
+                                      : rankedExtras.filter((entry) => {
+                                          if (bankPoolFilter === 'compatible') return entry.isSuggestedMatch;
+                                          if (bankPoolFilter === 'pix') return entry.item.category === 'pix';
+                                          if (bankPoolFilter === 'cartao') return entry.item.category === 'cartao';
+                                          return true;
+                                        });
+
+                                  const toggleBankEntry = (entry: {
+                                    item: CashReconciliationItem;
+                                    fullRealItem?: CashReconciliationItem;
+                                    isMatchedSurplus?: boolean;
+                                  }) => {
+                                    const bankItem = entry.item;
+                                    const fullItem = entry.fullRealItem || bankItem;
+                                    const fullAmt = Number(fullItem.amountCents || bankItem.amountCents || 0);
+                                    setSettleLinkBankIds((prev) => {
+                                      const exists = prev.includes(bankItem.id);
+                                      const next = exists ? prev.filter((x) => x !== bankItem.id) : [...prev, bankItem.id];
+                                      if (!exists && prev.length === 0) {
+                                        if (bankItem.category === 'cartao') setSettleMethod('cartao');
+                                        else if (bankItem.category === 'pix') setSettleMethod('pix');
+                                        if (bankItem.referenceCode && !settleDocNum) {
+                                          setSettleDocNum(bankItem.referenceCode);
+                                        }
+                                        setSettlePartialMode(
+                                          Boolean(entry.isMatchedSurplus) || fullAmt - item.amountCents >= 1000
+                                        );
+                                      }
+                                      return next;
+                                    });
+                                  };
+
+                                  const selectablePool = [
+                                    ...rankedExtras,
+                                    ...rankedFallback
+                                  ];
+                                  const selectedRanked = selectablePool.filter((e) =>
+                                    settleLinkBankIds.includes(e.item.id)
+                                  );
+                                  const selectedSum = selectedRanked.reduce((s, e) => s + Number(e.item.amountCents || 0), 0);
+                                  const selDiff = selectedSum - item.amountCents;
+                                  const singleSelected = selectedRanked.length === 1 ? selectedRanked[0] : null;
+                                  const singleFullAmount = singleSelected
+                                    ? Number(singleSelected.fullRealItem?.amountCents ?? singleSelected.item.amountCents ?? 0)
+                                    : 0;
+                                  const canOfferPartialDeduction =
+                                    bankPoolFilter !== 'fallback' &&
+                                    Boolean(singleSelected) &&
+                                    singleFullAmount > item.amountCents + 50;
+
+                                  return (
+                                    <>
+                                      <div className="max-h-52 overflow-y-auto divide-y divide-slate-200/70 dark:divide-[#2a3942] rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#111b21]">
+                                        {poolList.length === 0 ? (
+                                          <p className="py-4 px-3 text-center text-[11px] text-slate-500 dark:text-[#8696a0]">
+                                            Nenhum lançamento encontrado com esse filtro. Você pode limpar a busca para ver todos os {extraInBank.length + matchedSurplusSources.length} recebimento(s).
+                                          </p>
+                                        ) : (
+                                          poolList.map((entry) => {
+                                            const r = entry.item;
+                                            const isChecked = settleLinkBankIds.includes(r.id);
+                                            const diffSign = entry.diffCents > 0 ? '+' : '-';
+                                            return (
+                                              <button
+                                                key={r.id}
+                                                type="button"
+                                                onClick={() => toggleBankEntry(entry)}
+                                                className={`w-full text-left px-2.5 py-2 flex items-center justify-between gap-2 text-[11px] transition-colors ${
+                                                  isChecked
+                                                    ? 'bg-emerald-500/15 dark:bg-emerald-500/20'
+                                                    : entry.isSuggestedMatch
+                                                      ? 'bg-amber-500/[0.06] hover:bg-amber-500/15'
+                                                      : 'hover:bg-slate-50 dark:hover:bg-[#202c33]'
+                                                }`}
+                                              >
+                                                <div className="flex items-start gap-2 min-w-0">
+                                                  <span
+                                                    className={`mt-0.5 w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                                                      isChecked
+                                                        ? 'bg-emerald-500 border-emerald-500 text-white'
+                                                        : 'border-slate-300 dark:border-[#3b4a54] bg-white dark:bg-[#0b141a]'
+                                                    }`}
+                                                  >
+                                                    {isChecked && <Check size={10} />}
+                                                  </span>
+                                                  <div className="min-w-0">
+                                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                                      <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#202c33] text-[9.5px] font-black uppercase text-slate-600 dark:text-[#aebac1]">
+                                                        {r.source} • {r.category === 'cartao' ? 'Cartão' : 'PIX'}
+                                                      </span>
+                                                      {entry.nameMatched && (
+                                                        <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 text-[9.5px] font-black inline-flex items-center gap-0.5">
+                                                          <Sparkles size={9} /> Nome compatível
+                                                        </span>
+                                                      )}
+                                                      {entry.isExact && (
+                                                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[9.5px] font-black">
+                                                          Valor exato!
+                                                        </span>
+                                                      )}
+                                                      {!entry.isExact && entry.isSuggestedMatch && (
+                                                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[9.5px] font-bold">
+                                                          Sugerido ({entry.similarityPct}%)
+                                                        </span>
+                                                      )}
+                                                      {entry.isMatchedSurplus && (
+                                                        <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-800 dark:text-cyan-200 text-[9.5px] font-black">
+                                                          Sobra em recebimento misto
+                                                        </span>
+                                                      )}
+                                                      <span className="text-[10px] text-slate-400">
+                                                        {formatDateBr(r.dateStr).slice(0, 5)} {r.timeStr}
+                                                      </span>
+                                                    </div>
+                                                    <p className="font-bold text-slate-800 dark:text-[#e9edef] truncate mt-0.5">
+                                                      {r.description}
+                                                    </p>
+                                                  </div>
+                                                </div>
+                                                <div className="text-right shrink-0 tabular-nums">
+                                                  <strong className="block text-xs font-black text-indigo-600 dark:text-indigo-300">
+                                                    {formatCents(r.amountCents)}
+                                                  </strong>
+                                                  <span
+                                                    className={`text-[9.5px] font-bold ${
+                                                      entry.absDiff === 0
+                                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                                        : 'text-slate-400'
+                                                    }`}
+                                                  >
+                                                    {entry.absDiff === 0
+                                                      ? 'Δ R$ 0,00'
+                                                      : `Δ ${diffSign}${formatCents(entry.absDiff)}`}
+                                                  </span>
+                                                </div>
+                                              </button>
+                                            );
+                                          })
+                                        )}
+                                      </div>
+
+                                      {selectedRanked.length > 0 ? (
+                                        <div className="rounded-lg bg-emerald-500/15 border border-emerald-500/35 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200 space-y-1.5">
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <span>
+                                              <strong>{selectedRanked.length} pagamento(s) associado(s):</strong>{' '}
+                                              <span className="tabular-nums font-black">{formatCents(selectedSum)}</span>
+                                              {' • '}
+                                              {selDiff === 0
+                                                ? 'Bate exatamente com a pendência!'
+                                                : `Diferença de ${selDiff > 0 ? '+' : '-'}${formatCents(Math.abs(selDiff))}`}
+                                            </span>
+                                            {bankPoolFilter !== 'fallback' && (
+                                              <span className="text-[10px] font-bold">
+                                                ✓{' '}
+                                                {canOfferPartialDeduction && settlePartialMode
+                                                  ? `Abaterá apenas ${formatCents(item.amountCents)} (mantém ${formatCents(singleFullAmount - item.amountCents)} no caixa)`
+                                                  : 'Abaterá 100% das Sobras deste caixa ao confirmar'}
+                                              </span>
+                                            )}
+                                          </div>
+                                          {canOfferPartialDeduction && (
+                                            <label className="flex items-center gap-2 text-[10.5px] font-bold text-cyan-800 dark:text-cyan-200 cursor-pointer pt-1 border-t border-emerald-500/25">
+                                              <input
+                                                type="checkbox"
+                                                checked={settlePartialMode}
+                                                onChange={(e) => setSettlePartialMode(e.target.checked)}
+                                                className="accent-emerald-600"
+                                              />
+                                              Recebimento misto ({formatCents(singleFullAmount)}): abater apenas{' '}
+                                              <strong>{formatCents(item.amountCents)}</strong> desta pendência e manter os outros{' '}
+                                              <strong>{formatCents(singleFullAmount - item.amountCents)}</strong> para bater com vendas deste caixa
+                                            </label>
+                                          )}
+                                        </div>
+                                      ) : (
+                                        <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0]">
+                                          Dica: se o cliente pagou em Dinheiro na gaveta ou fora dos arquivos importados, deixe sem seleção acima e escolha &quot;Dinheiro&quot;.
+                                        </p>
+                                      )}
+                                    </>
+                                  );
+                                })()}
+                              </>
+                            ) : (
+                              <p className="text-[11px] text-slate-500 dark:text-[#8696a0]">
+                                Nenhum recebimento sobrando (sem venda vinculada) neste caixa aberto para associar. Se desejar, dê baixa normalmente informando Dinheiro/PIX abaixo.
+                              </p>
+                            )}
                           </div>
                         )}
 

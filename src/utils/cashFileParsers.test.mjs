@@ -559,3 +559,26 @@ test('parseUploadedCashFile lê Relatorio-Vendas-C6Pay_Resumido sem STATUS DA VE
   const cardSumCents = res.rows.filter((r) => r.category === 'cartao' && r.isApproved).reduce((s, r) => s + r.amountCents, 0);
   assert.equal(cardSumCents, 97519);
 });
+
+test('parseUploadedCashFile lê Rede CSV 7 dias com UTF-8 BOM, ano de 2 dígitos e ignora rodapé TOTAL', async () => {
+  const csvWithBom =
+    '\uFEFFDATA DA VENDA;HORA DA VENDA;STATUS DA VENDA;MODALIDADE;BANDEIRA;VALOR DA VENDA ATUALIZADO;VALOR TOTAL DAS TAXAS DESCONTADAS;VALOR LIQUIDO;NSU/CV;ID TRANSACAO;CODIGO DA MAQUININHA\r\n' +
+    '23/11/2026;19:10:00;Aprovada;Crédito;Mastercard;120,00;3,60;116,40;1001;TX1;POS1\r\n' +
+    '27/11/26;20:15:30;Aprovada;Débito;Visa;85,50;1,71;83,79;1002;TX2;POS1\r\n' +
+    '30/11/2026;11:00:00;Cancelada;Crédito;Elo;50,00;0,00;0,00;1003;TX3;POS1\r\n' +
+    'Total;;;;;255,50;5,31;200,19;;;\r\n';
+
+  const res = await parseUploadedCashFile({
+    fileName: 'Rede_Rel_Vendas_23_11_2026-30_11_2026-b8c614c3.csv',
+    textContent: csvWithBom
+  });
+
+  assert.equal(res.status, 'ok');
+  assert.equal(res.fileType, 'adquirente_rede');
+  assert.equal(res.periodStart, '2026-11-23');
+  assert.equal(res.periodEnd, '2026-11-30');
+  assert.equal(res.rows.length, 3, 'Linha Total de rodapé não deve virar registro');
+  assert.equal(res.rows[1].dateStr, '2026-11-27', 'Data DD/MM/YY deve normalizar para 2026-11-27');
+  assert.equal(res.rows[1].amountCents, 8550);
+  assert.equal(res.rows[2].isApproved, false);
+});

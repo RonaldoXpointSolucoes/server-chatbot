@@ -48,6 +48,16 @@ function compactParsedFileForClosingPeriod(file, referenceDate, periodDiag) {
       })
     : baseRows;
 
+  const baseSummary = { ...(file.summary || {}) };
+  const origStart = String(baseSummary.originalPeriodStart || file.periodStart || '');
+  const origEnd = String(baseSummary.originalPeriodEnd || file.periodEnd || '');
+  const origTotalRows = Number(baseSummary.originalTotalRows ?? baseRows.length);
+  if (hasDatedRows && hasOutOfRange && origStart && origEnd && (origStart !== targetStart || origEnd !== targetEnd)) {
+    baseSummary.originalPeriodStart = origStart;
+    baseSummary.originalPeriodEnd = origEnd;
+    baseSummary.originalTotalRows = origTotalRows;
+  }
+
   return {
     fileName: file.fileName,
     fileType: file.fileType,
@@ -56,8 +66,69 @@ function compactParsedFileForClosingPeriod(file, referenceDate, periodDiag) {
     periodEnd: hasDatedRows && hasOutOfRange ? targetEnd : (file.periodEnd || ''),
     warnings: file.warnings || [],
     rows: normalizedRows,
-    summary: file.summary || {}
+    summary: baseSummary
   };
+}
+
+function quickStableHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+/**
+ * Gera uma chave determinística de deduplicação no upload para evitar arquivos idênticos repetidos
+ * (ex.: reenvio do mesmo C6 Pay ou OFX, mesmo renomeado pelo navegador com " (1)").
+ */
+export function buildCashFileDedupKey(item) {
+  const SINGLETON_SYSTEM_TYPES = new Set([
+    'pdv_vendas',
+    'pdv_itens_vendidos',
+    'pdv_cancelamentos',
+    'pdv_descontos',
+    'rel_conferencia',
+    'fechamento_txt',
+    'fechamento_resumo_txt'
+  ]);
+  const parsed = item?.parsed;
+  const fType = String(parsed?.fileType || '');
+  if (fType && SINGLETON_SYSTEM_TYPES.has(fType)) {
+    return `singleton:${fType}`;
+  }
+
+  const normName = String(item?.fileName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s*\(\d+\)(?=\.[^.]+$)/, '')
+    .replace(/\s+/g, ' ');
+  const sizeBytes = Number(item?.fileSizeBytes || 0);
+
+  if (parsed?.status === 'ok') {
+    const rows = Array.isArray(parsed.rows) ? parsed.rows : [];
+    const sum = parsed.summary || {};
+    const bankScope = `${sum.bankKey || ''}|${sum.acctLast4 || ''}|${sum.bankCode || ''}`;
+    if (rows.length > 0) {
+      const totalCents = rows.reduce((acc, r) => acc + Math.round(Number(r?.amountCents || 0)), 0);
+      const sig = rows
+        .map((r) => [
+          r?.dateStr || '',
+          r?.timeStr || '',
+          Math.round(Number(r?.amountCents || 0)),
+          r?.fitid || r?.nsu || r?.transactionId || r?.refnum || '',
+          r?.category || '',
+          r?.subType || r?.ofxClass || '',
+          String(r?.memo || r?.bandeira || '').trim().toUpperCase().slice(0, 40)
+        ].join(':'))
+        .join('\n');
+      return `fp:${fType}|${bankScope}|${parsed.periodStart || ''}|${parsed.periodEnd || ''}|${rows.length}|${totalCents}|${quickStableHash(sig)}`;
+    }
+    return `empty:${fType}|${bankScope}|${parsed.periodStart || ''}|${parsed.periodEnd || ''}|${normName}`;
+  }
+
+  return `raw:${fType}|${parsed?.status || 'unknown'}|${normName}|${sizeBytes}`;
 }
 
 export const SESSION_LIST_COLUMNS = [

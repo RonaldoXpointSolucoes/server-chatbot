@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { parseUploadedCashFile } from './cashFileParsers.mjs';
 import { DEFAULT_FORMULA_CONFIG } from './cashFormulaRules.mjs';
 import { runCashReconciliation } from './cashReconciliationEngine.mjs';
+import { buildAcquirerFeeComparison } from './cashReconciliationServiceHelper.mjs';
 
 const UPLOAD_DIR = 'C:/Users/NOTE-(FORM)02JUL26/.gemini/antigravity/brain/15c2c45d-2e4f-4867-9efb-2507905522dd/.user_uploaded';
 
@@ -1779,5 +1780,382 @@ test('25/11 lessons: suppresses false cash_drawer_txt_hint when Sangria covers T
   assert.equal(forcedRes.forcedBalanced.reason, 'Sobra de R$ 9,03 conferida no Turno Noite');
   assert.equal(forcedRes.diffTotalCents, res.diffTotalCents, 'Forçar 100% nunca pode apagar a Sobra/Falta real');
   assert.equal(forcedRes.status, res.status, 'Status financeiro real (sobra/falta) deve permanecer intacto');
+});
+
+test('Regressão 27/11: bloqueia arquivos duplicados idênticos (C6 Pay / OFX), isola Rede 7 dias e detecta sobreposição + anomalia', () => {
+  const pdv27 = {
+    fileName: 'vendas_do_dia.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-11-27',
+    periodEnd: '2026-11-27',
+    rows: [
+      { category: 'cartao', subType: 'credito', amountCents: 281294, dateStr: '2026-11-27', timeStr: '12:00:00', secondsOfDay: 43200, numero: 'MESA 10' },
+      { category: 'cartao', subType: 'debito', amountCents: 134380, dateStr: '2026-11-27', timeStr: '13:00:00', secondsOfDay: 46800, numero: 'MESA 11' },
+      { category: 'pix', subType: 'pix_pdv', amountCents: 147125, dateStr: '2026-11-27', timeStr: '14:00:00', secondsOfDay: 50400, numero: 'DEL 12' }
+    ],
+    summary: { totalRows: 3 }
+  };
+
+  const c6PayCopyA = {
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    fileType: 'adquirente_c6pay',
+    status: 'ok',
+    periodStart: '2026-11-27',
+    periodEnd: '2026-11-27',
+    rows: [
+      { category: 'cartao', subType: 'credito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'VISA', amountCents: 281294, netCents: 275000, feeCents: 6294, nsu: 'C6-101', idPdc: '99', dateStr: '2026-11-27', timeStr: '12:00:10', secondsOfDay: 43210, hasTime: true }
+    ],
+    summary: { totalRows: 1, approvedRows: 1 }
+  };
+  const c6PayCopyB = {
+    ...c6PayCopyA,
+    rows: [...c6PayCopyA.rows]
+  };
+
+  const ofxCopyA = {
+    fileName: 'Extrato_Conta_Corrente_C6Bank_29_11_2026.ofx',
+    fileType: 'extrato_ofx',
+    status: 'ok',
+    periodStart: '2026-11-27',
+    periodEnd: '2026-11-27',
+    rows: [
+      { source: 'ofx', ofxClass: 'pix_cliente', isCredit: true, amountCents: 147125, dateStr: '2026-11-27', timeStr: '14:00:05', secondsOfDay: 50405, hasTime: true, fitid: 'FIT-27-1', memo: 'PIX CLIENTE DEL 12', bankKey: 'c6', bankCode: '336', bankLabel: 'Banco C6', acctLast4: '0726' }
+    ],
+    summary: { totalRows: 1, bankKey: 'c6', bankCode: '336', bankLabel: 'Banco C6', acctLast4: '0726' }
+  };
+  const ofxCopyB = {
+    ...ofxCopyA,
+    rows: [...ofxCopyA.rows]
+  };
+
+  const rede7Dias = {
+    fileName: 'Rede_Rel_Vendas_23_11_2026-30_11_2026.csv',
+    fileType: 'adquirente_rede',
+    status: 'ok',
+    periodStart: '2026-11-23',
+    periodEnd: '2026-11-30',
+    rows: [
+      { category: 'cartao', subType: 'credito', isApproved: true, statusRaw: 'aprovada', bandeira: 'MASTERCARD', amountCents: 99900, netCents: 97000, feeCents: 2900, nsu: 'RD-24', dateStr: '2026-11-24', timeStr: '19:00:00', secondsOfDay: 68400 },
+      { category: 'cartao', subType: 'debito', isApproved: true, statusRaw: 'aprovada', bandeira: 'VISA', amountCents: 134380, netCents: 132000, feeCents: 2380, nsu: 'RD-27', dateStr: '2026-11-27', timeStr: '13:00:05', secondsOfDay: 46805 },
+      { category: 'cartao', subType: 'credito', isApproved: true, statusRaw: 'aprovada', bandeira: 'ELO', amountCents: 88800, netCents: 86000, feeCents: 2800, nsu: 'RD-29', dateStr: '2026-11-29', timeStr: '20:00:00', secondsOfDay: 72000 }
+    ],
+    summary: { totalRows: 3, approvedRows: 3 }
+  };
+
+  const resDup = runCashReconciliation({
+    parsedFiles: [pdv27, c6PayCopyA, ofxCopyA, c6PayCopyB, ofxCopyB, rede7Dias],
+    formulaConfig: DEFAULT_FORMULA_CONFIG,
+    manualInputs: { cashCountedCents: 0, cashDrawerZeroConfirmed: true }
+  });
+
+  // 1) Nunca dobrar C6 Pay nem OFX: diferença total deve ser R$ 0,00
+  assert.equal(resDup.diffTotalCents, 0, 'Cópias idênticas de C6 Pay e OFX não podem somar 2x');
+  assert.equal(resDup.periodDiagnostics.duplicateFiles.length, 2);
+  const dupWarnings = resDup.periodDiagnostics.validationWarnings.filter((w) => w.code === 'duplicate_file_ignored');
+  assert.equal(dupWarnings.length, 2, 'Deve alertar exatamente os 2 arquivos duplicados ignorados');
+  assert.ok(dupWarnings.every((w) => w.severity === 'error'));
+
+  // 2) Rede 7 dias isola estritamente 27/11 preservando origem 23/11 a 30/11
+  const redeStat = resDup.periodDiagnostics.sourcePeriodStats.find((s) => s.fileType === 'adquirente_rede');
+  assert.ok(redeStat);
+  assert.equal(redeStat.keptRows, 1);
+  assert.equal(redeStat.ignoredRows, 2);
+  assert.equal(redeStat.originalPeriodStart, '2026-11-23');
+  assert.equal(redeStat.originalPeriodEnd, '2026-11-30');
+  assert.equal(redeStat.originalTotalRows, 3);
+  assert.equal(
+    resDup.periodDiagnostics.validationWarnings.some((w) => w.code === 'multi_day_filtered'),
+    false
+  );
+
+  // 3) Sobreposição parcial entre OFX diário e OFX 7 dias (mesma conta C6): deduplica apenas transações repetidas entre arquivos
+  const ofxDailyC6 = {
+    fileName: 'C6_Diario_27_11.ofx',
+    fileType: 'extrato_ofx',
+    status: 'ok',
+    periodStart: '2026-11-27',
+    periodEnd: '2026-11-27',
+    rows: [
+      { source: 'ofx', ofxClass: 'pix_cliente', isCredit: true, amountCents: 5000, dateStr: '2026-11-27', timeStr: '14:00:00', secondsOfDay: 50400, hasTime: true, fitid: 'PIX-A', memo: 'PIX A', bankKey: 'c6', bankCode: '336', acctLast4: '0726' },
+      { source: 'ofx', ofxClass: 'pix_cliente', isCredit: true, amountCents: 5000, dateStr: '2026-11-27', timeStr: '14:01:00', secondsOfDay: 50460, hasTime: true, fitid: 'PIX-B', memo: 'PIX B', bankKey: 'c6', bankCode: '336', acctLast4: '0726' }
+    ],
+    summary: { totalRows: 2, bankKey: 'c6', bankCode: '336', acctLast4: '0726' }
+  };
+  const ofxWeeklyC6 = {
+    fileName: 'C6_7dias_23_a_30.ofx',
+    fileType: 'extrato_ofx',
+    status: 'ok',
+    periodStart: '2026-11-23',
+    periodEnd: '2026-11-30',
+    rows: [
+      { source: 'ofx', ofxClass: 'pix_cliente', isCredit: true, amountCents: 12000, dateStr: '2026-11-24', timeStr: '10:00:00', secondsOfDay: 36000, hasTime: true, fitid: 'PIX-OLD', memo: 'PIX DIA 24', bankKey: 'c6', bankCode: '336', acctLast4: '0726' },
+      { source: 'ofx', ofxClass: 'pix_cliente', isCredit: true, amountCents: 5000, dateStr: '2026-11-27', timeStr: '14:00:00', secondsOfDay: 50400, hasTime: true, fitid: 'PIX-A', memo: 'PIX A', bankKey: 'c6', bankCode: '336', acctLast4: '0726' },
+      { source: 'ofx', ofxClass: 'pix_cliente', isCredit: true, amountCents: 5000, dateStr: '2026-11-27', timeStr: '14:01:00', secondsOfDay: 50460, hasTime: true, fitid: 'PIX-B', memo: 'PIX B', bankKey: 'c6', bankCode: '336', acctLast4: '0726' },
+      { source: 'ofx', ofxClass: 'pix_cliente', isCredit: true, amountCents: 140000, dateStr: '2026-11-27', timeStr: '15:00:00', secondsOfDay: 54000, hasTime: true, fitid: 'PIX-EXTRA-BIG', memo: 'PIX EXTRA ANOMALO', bankKey: 'c6', bankCode: '336', acctLast4: '0726' }
+    ],
+    summary: { totalRows: 4, bankKey: 'c6', bankCode: '336', acctLast4: '0726' }
+  };
+
+  const resOverlap = runCashReconciliation({
+    parsedFiles: [
+      {
+        ...pdv27,
+        rows: [{ category: 'pix', subType: 'pix_pdv', amountCents: 10000, dateStr: '2026-11-27', timeStr: '14:00:00', secondsOfDay: 50400, numero: 'PDV 1' }]
+      },
+      ofxDailyC6,
+      ofxWeeklyC6
+    ],
+    formulaConfig: DEFAULT_FORMULA_CONFIG,
+    manualInputs: { cashCountedCents: 0, cashDrawerZeroConfirmed: true }
+  });
+
+  const pixRow = resOverlap.mirrorRows.find((r) => r.key === 'pix');
+  // PIX-A (50,00) + PIX-B (50,00) + PIX-EXTRA-BIG (1.400,00) = 1.500,00 (sem dobrar A e B e sem somar dia 24)
+  assert.equal(pixRow.realCents, 150000);
+  assert.equal(resOverlap.periodDiagnostics.overlappingIgnoredCount, 2);
+  assert.equal(resOverlap.periodDiagnostics.overlappingIgnoredCents, 10000);
+  assert.ok(
+    resOverlap.periodDiagnostics.validationWarnings.some((w) => w.code === 'overlapping_transactions_ignored')
+  );
+  assert.ok(
+    resOverlap.periodDiagnostics.validationWarnings.some((w) => w.code === 'bank_system_surplus_anomaly'),
+    'Deve disparar alerta de sobra digital atípica quando Banco supera PDV em >35% e >R$ 500'
+  );
+});
+
+test('Regressão 27/11 e 28/11: isola corte UTC 21h C6 Pay (PDC 6553598), bloqueia N:1 Dinheiro sem falta na gaveta, soma swappedToDigitalCents em vínculo manual/N:1 e aplica partial_agenda_deduction', () => {
+  // PDV de Sexta 27/11: MESA 009 DEBITO R$ 36,00, 2 vendas locais à noite C6 Pay PDC 10638172 (190,30 & 65,00),
+  // 1 venda noturna C6 Pay PDC 6553598 (63,80 às 21:28:50), e 3 vendas em DINHEIRO sem falta na gaveta (+R$ 0,86 sobra)
+  const pdv27 = {
+    fileName: 'vendas_do_dia_27.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-11-27',
+    periodEnd: '2026-11-27',
+    rows: [
+      { category: 'cartao', subType: 'debito', amountCents: 3600, dateStr: '2026-11-27', timeStr: '13:37:50', secondsOfDay: 13 * 3600 + 37 * 60 + 50, numero: 'MESA 009', modulo: 'MESA' },
+      { category: 'cartao', subType: 'credito', amountCents: 10000, dateStr: '2026-11-27', timeStr: '12:00:00', secondsOfDay: 12 * 3600, numero: 'MESA 001', modulo: 'MESA' },
+      { category: 'cartao', subType: 'debito', amountCents: 6380, dateStr: '2026-11-27', timeStr: '21:28:50', secondsOfDay: 21 * 3600 + 28 * 60 + 50, numero: 'MESA 014', modulo: 'MESA' },
+      { category: 'cartao', subType: 'credito', amountCents: 19030, dateStr: '2026-11-27', timeStr: '22:50:00', secondsOfDay: 22 * 3600 + 50 * 60, numero: 'DEL 50', modulo: 'DELIVERY' },
+      { category: 'cartao', subType: 'debito', amountCents: 6500, dateStr: '2026-11-27', timeStr: '22:57:50', secondsOfDay: 22 * 3600 + 57 * 60 + 50, numero: 'MESA 020', modulo: 'MESA' },
+      { category: 'dinheiro', subType: 'dinheiro', amountCents: 4900, dateStr: '2026-11-27', timeStr: '19:37:37', secondsOfDay: 19 * 3600 + 37 * 60 + 37, numero: 'MESA 002', modulo: 'MESA' },
+      { category: 'dinheiro', subType: 'dinheiro', amountCents: 8700, dateStr: '2026-11-27', timeStr: '19:10:57', secondsOfDay: 19 * 3600 + 10 * 60 + 57, numero: '18', modulo: 'DELIVERY', origem: 'DELIVERY' },
+      { category: 'dinheiro', subType: 'dinheiro', amountCents: 8390, dateStr: '2026-11-27', timeStr: '22:55:41', secondsOfDay: 22 * 3600 + 55 * 60 + 41, numero: 'MESA 006', modulo: 'MESA' }
+    ],
+    summary: { totalRows: 8 }
+  };
+
+  const rel27 = {
+    fileName: 'RelConferencia_27.xlsx',
+    fileType: 'rel_conferencia',
+    status: 'ok',
+    periodStart: '2026-11-27',
+    periodEnd: '2026-11-27',
+    summary: {
+      parsedCategoryCount: 4,
+      cashBlock: {
+        fundoManhaCents: 42695,
+        vendaDinheiroCents: 21990,
+        fundoNoiteCents: 0,
+        outrasEntradasCents: 0,
+        sangriaManhaCents: 0,
+        sangriaNoiteCents: 50090,
+        saidasPagamentosCents: 25381,
+        outrasSaidasCents: 0
+      },
+      systemRows: {
+        saldo_dinheiro: 50004,
+        cartao: 45510,
+        pendentes: 0,
+        pix: 0
+      },
+      realRows: {
+        saldo_dinheiro: 50090
+      }
+    }
+  };
+
+  // Multi-dia C6 Pay (26..28): PDC 6553598 muda data p/ D+1 às 21:00h UTC; PDC 10638172 usa hora local BRT
+  const c6PayMulti = {
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    fileType: 'adquirente_c6pay',
+    status: 'ok',
+    periodStart: '2026-11-26',
+    periodEnd: '2026-11-28',
+    rows: [
+      // Dia 27 diurno PDC 6553598
+      { category: 'cartao', subType: 'credito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'VISA', amountCents: 10000, netCents: 9800, feeCents: 200, nsu: 'C6-D27', idPdc: '6553598', dateStr: '2026-11-27', timeStr: '12:00:10', secondsOfDay: 12 * 3600 + 10, hasTime: true },
+      // Vazamento de Quinta 26/11 >= 21h carimbado como 27/11 pela PDC 6553598 (219,89 + 99,00)
+      { category: 'cartao', subType: 'credito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'MASTERCARD', amountCents: 21989, netCents: 21500, feeCents: 489, nsu: 'C6-LEAK-1', idPdc: '6553598', dateStr: '2026-11-27', timeStr: '21:08:11', secondsOfDay: 21 * 3600 + 8 * 60 + 11, hasTime: true },
+      { category: 'cartao', subType: 'debito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'ELO', amountCents: 9900, netCents: 9700, feeCents: 200, nsu: 'C6-LEAK-2', idPdc: '6553598', dateStr: '2026-11-27', timeStr: '21:32:20', secondsOfDay: 21 * 3600 + 32 * 60 + 20, hasTime: true },
+      // Venda real de Sexta 27/11 >= 21h carimbada como 28/11 pela PDC 6553598 (prova o corte UTC 21h!)
+      { category: 'cartao', subType: 'debito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'VISA', amountCents: 6380, netCents: 6250, feeCents: 130, nsu: 'C6-FRI-UTC', idPdc: '6553598', dateStr: '2026-11-28', timeStr: '21:28:55', secondsOfDay: 21 * 3600 + 28 * 60 + 55, hasTime: true },
+      // Terminal local PDC 10638172 mantem data local BRT até 23:59 (não deve ser removido!)
+      { category: 'cartao', subType: 'credito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'VISA', amountCents: 19030, netCents: 18600, feeCents: 430, nsu: 'C6-LOC-1', idPdc: '10638172', dateStr: '2026-11-27', timeStr: '22:49:55', secondsOfDay: 22 * 3600 + 49 * 60 + 55, hasTime: true },
+      { category: 'cartao', subType: 'debito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'VISA', amountCents: 6500, netCents: 6370, feeCents: 130, nsu: 'C6-LOC-2', idPdc: '10638172', dateStr: '2026-11-27', timeStr: '22:57:49', secondsOfDay: 22 * 3600 + 57 * 60 + 49, hasTime: true }
+    ],
+    summary: { totalRows: 6, approvedRows: 6 }
+  };
+
+  // Rede tem R$ 108,00 (R$ 36,00 da MESA 009 + R$ 72,00 da Agenda do Prof. Ramos de 23/11)
+  const rede27 = {
+    fileName: 'Rede_27_11.csv',
+    fileType: 'adquirente_rede',
+    status: 'ok',
+    periodStart: '2026-11-27',
+    periodEnd: '2026-11-27',
+    rows: [
+      { category: 'cartao', subType: 'debito', isApproved: true, statusRaw: 'aprovada', bandeira: 'VISA', amountCents: 10800, netCents: 10584, feeCents: 216, nsu: 'RD-108', dateStr: '2026-11-27', timeStr: '13:37:39', secondsOfDay: 13 * 3600 + 37 * 60 + 39, hasTime: true }
+    ],
+    summary: { totalRows: 1, approvedRows: 1 }
+  };
+
+  const baseRes = runCashReconciliation({
+    parsedFiles: [pdv27, rel27, c6PayMulti, rede27],
+    formulaConfig: DEFAULT_FORMULA_CONFIG,
+    manualInputs: {}
+  });
+
+  // 1) Isolou 219,89 e 99,00 da PDC 6553598 de ontem (>= 21h), manteve local 190,30 e 65,00, e resgatou 63,80
+  const utcIsolated = baseRes.outOfPeriodItems.filter((it) => it.metadata?.outOfPeriodReason === 'previous_day_utc_cutoff');
+  assert.deepEqual(
+    utcIsolated.map((it) => it.amountCents).sort((a, b) => a - b),
+    [9900, 21989],
+    'Deve isolar apenas as vendas >= 21h da maquininha com corte UTC vindas de ontem'
+  );
+  assert.ok(baseRes.detectedUtcCutoffTerminals?.includes('6553598'));
+  assert.equal(
+    baseRes.matchedPairs.some((p) => p.realItems.some((r) => r.amountCents === 19030)) &&
+      baseRes.matchedPairs.some((p) => p.realItems.some((r) => r.amountCents === 6500)) &&
+      baseRes.matchedPairs.some((p) => p.realItems.some((r) => r.amountCents === 6380)),
+    true,
+    'Vendas noturnas locais e venda resgatada D+1 devem permanecer conciliadas 1:1'
+  );
+
+  // Sem os R$ 318,89 vazados de ontem: C6 Pay = 100,00 + 63,80 + 190,30 + 65,00 = R$ 419,10; Rede = R$ 108,00 -> Total Cartão = R$ 527,10 (exato PDV 455,10 + R$ 72,00 Prof Ramos!)
+  const cardRowBefore = baseRes.mirrorRows.find((r) => r.key === 'cartao');
+  assert.equal(cardRowBefore.realCents, 52710);
+  assert.equal(cardRowBefore.diffCents, 7200);
+  assert.equal(
+    baseRes.suggestions.some((s) => s.reasonType === 'grouped_n_to_1' && s.systemItems.some((si) => si.category === 'dinheiro')),
+    false,
+    'Nunca deve sugerir agrupar DINHEIRO para cartões quando a gaveta fechou sem falta (+R$ 0,86)'
+  );
+
+  // Mesmo se existir um cartão avulso não-pareado de R$ 219,89 às 21:08:11, gaveta (+R$ 0,86) + causalidade (>45min após swipe) bloqueiam falso N:1
+  const resWithStrayCard = runCashReconciliation({
+    parsedFiles: [
+      pdv27,
+      rel27,
+      {
+        ...c6PayMulti,
+        rows: [
+          ...c6PayMulti.rows,
+          { category: 'cartao', subType: 'credito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'VISA', amountCents: 21989, netCents: 21500, feeCents: 489, nsu: 'C6-STRAY', idPdc: '10638172', dateStr: '2026-11-27', timeStr: '21:08:11', secondsOfDay: 21 * 3600 + 8 * 60 + 11, hasTime: true }
+        ]
+      },
+      rede27
+    ],
+    formulaConfig: DEFAULT_FORMULA_CONFIG,
+    manualInputs: {}
+  });
+  assert.equal(
+    resWithStrayCard.suggestions.some((s) => s.reasonType === 'grouped_n_to_1' && s.systemItems.some((si) => si.category === 'dinheiro')),
+    false,
+    'Bloqueia falso N:1 combinando MESA 002 + DEL 18 + MESA 006 quando gaveta não tem falta e MESA 006 fecha 1h47 depois'
+  );
+
+  // 2) Dedução parcial de Agenda (R$ 72,00 dentro dos R$ 108,00 da Rede -> deixa R$ 36,00 para MESA 009 bater 1:1 no Passe 3)
+  const rede108 = baseRes.realItems.find((r) => r.source === 'rede' && r.amountCents === 10800);
+  assert.ok(rede108);
+  const afterPartial = runCashReconciliation({
+    parsedFiles: [pdv27, rel27, c6PayMulti, rede27],
+    formulaConfig: DEFAULT_FORMULA_CONFIG,
+    manualInputs: {},
+    manualResolutions: [
+      {
+        action: 'partial_agenda_deduction',
+        realIds: [rede108.id],
+        deductAmountCents: 7200,
+        agendaItemId: 'ag_ramos_72',
+        note: 'Quitação parcial Agenda Cross-Dias: Professor Ramos (R$ 72,00 de R$ 108,00)'
+      }
+    ]
+  });
+
+  const cardRowAfter = afterPartial.mirrorRows.find((r) => r.key === 'cartao');
+  assert.equal(cardRowAfter.realCents, 45510);
+  assert.equal(cardRowAfter.diffCents, 0, 'Após abater R$ 72,00, MESA 009 R$ 36,00 bate 1:1 com Rede R$ 36,00 e Cartão zera');
+  assert.equal(afterPartial.diffTotalCents, 86, 'Diferença geral final reflete apenas a sobra de +R$ 0,86 na gaveta');
+  assert.equal(afterPartial.crossDayDeductedByCat?.cartao, 7200);
+  assert.equal(
+    afterPartial.matchedPairs.some(
+      (p) => p.systemItems.some((s) => s.amountCents === 3600) && p.realItems.some((r) => r.amountCents === 3600)
+    ),
+    true
+  );
+
+  // 3) Consistência de rodapé Rede + C6 Pay usando activeRealItems (após ignorar ou deduzir parcialmente)
+  const feeComp = buildAcquirerFeeComparison(afterPartial.activeRealItems.filter((it) => it.category === 'cartao'));
+  const sumAcquirersGross = feeComp.sources.reduce((s, src) => s + src.grossCents, 0);
+  assert.equal(sumAcquirersGross, cardRowAfter.realCents, 'Soma Rede + C6 Pay do rodapé deve bater 100% com Real Bruto Cartões');
+
+  // 4) Dia final da exportação (Sábado 28/11) onde 29/11 não existe: profile com utcCutoffTerminals isola PDC 6553598 de Sexta 27/11 >= 21h
+  const pdv28 = {
+    fileName: 'vendas_do_dia_28.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    rows: [
+      { category: 'cartao', subType: 'debito', amountCents: 5000, dateStr: '2026-11-28', timeStr: '14:00:00', secondsOfDay: 14 * 3600, numero: 'MESA 003' },
+      { category: 'cartao', subType: 'credito', amountCents: 20570, dateStr: '2026-11-28', timeStr: '22:08:30', secondsOfDay: 22 * 3600 + 8 * 60 + 30, numero: 'MESA 030' }
+    ]
+  };
+  const c6PayEnding28 = {
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    fileType: 'adquirente_c6pay',
+    status: 'ok',
+    periodStart: '2026-11-26',
+    periodEnd: '2026-11-28',
+    rows: [
+      { category: 'cartao', subType: 'debito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'VISA', amountCents: 5000, netCents: 4900, feeCents: 100, nsu: 'C6-28-1', idPdc: '6553598', dateStr: '2026-11-28', timeStr: '14:00:05', secondsOfDay: 14 * 3600 + 5, hasTime: true },
+      // Sexta 27/11 21:28:55 e 22:01:12 carimbadas como 28/11 pela PDC 6553598
+      { category: 'cartao', subType: 'debito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'VISA', amountCents: 6380, netCents: 6250, feeCents: 130, nsu: 'C6-27-LEAK1', idPdc: '6553598', dateStr: '2026-11-28', timeStr: '21:28:55', secondsOfDay: 21 * 3600 + 28 * 60 + 55, hasTime: true },
+      { category: 'cartao', subType: 'debito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'VISA', amountCents: 11440, netCents: 11200, feeCents: 240, nsu: 'C6-27-LEAK2', idPdc: '6553598', dateStr: '2026-11-28', timeStr: '22:01:12', secondsOfDay: 22 * 3600 + 1 * 60 + 12, hasTime: true },
+      // Terminal local no Sábado 28/11 à noite permanece conciliado
+      { category: 'cartao', subType: 'credito', isApproved: true, statusRaw: 'Aprovada', bandeira: 'VISA', amountCents: 20570, netCents: 20100, feeCents: 470, nsu: 'C6-28-LOC', idPdc: '10638172', dateStr: '2026-11-28', timeStr: '22:08:38', secondsOfDay: 22 * 3600 + 8 * 60 + 38, hasTime: true }
+    ]
+  };
+  const sat28WithProfile = runCashReconciliation({
+    parsedFiles: [pdv28, c6PayEnding28],
+    formulaConfig: DEFAULT_FORMULA_CONFIG,
+    companyRoutineProfile: { version: 1, updatedAt: '', banks: {}, reports: {}, utcCutoffTerminals: ['6553598'] }
+  });
+  assert.equal(sat28WithProfile.mirrorRows.find((r) => r.key === 'cartao').realCents, 25570);
+  assert.equal(sat28WithProfile.extraInBank.length, 0);
+
+  // 5) swappedToDigitalCents deve contabilizar vendas Dinheiro vinculadas também via manual_link / grouped_n_to_1
+  const c6OnlyId = runCashReconciliation({
+    parsedFiles: [
+      { ...pdv27, rows: [pdv27.rows[5]] },
+      { fileName: 'c6_manual.xlsx', fileType: 'adquirente_c6pay', status: 'ok', periodStart: '2026-11-27', periodEnd: '2026-11-27', rows: [{ category: 'cartao', subType: 'debito', isApproved: true, amountCents: 4900, dateStr: '2026-11-27', timeStr: '20:50:00', secondsOfDay: 20 * 3600 + 50 * 60, hasTime: true }] }
+    ]
+  });
+  const linkedCashRes = runCashReconciliation({
+    parsedFiles: [
+      { ...pdv27, rows: [pdv27.rows[5]] },
+      { fileName: 'c6_manual.xlsx', fileType: 'adquirente_c6pay', status: 'ok', periodStart: '2026-11-27', periodEnd: '2026-11-27', rows: [{ category: 'cartao', subType: 'debito', isApproved: true, amountCents: 4900, dateStr: '2026-11-27', timeStr: '20:50:00', secondsOfDay: 20 * 3600 + 50 * 60, hasTime: true }] }
+    ],
+    manualResolutions: [
+      {
+        action: 'manual_link',
+        systemIds: [c6OnlyId.systemItems[0].id],
+        realIds: [c6OnlyId.realItems[0].id]
+      }
+    ]
+  });
+  assert.equal(linkedCashRes.cashDrawerSummary.swappedToDigitalCents, 4900);
 });
 

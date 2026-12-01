@@ -112,10 +112,12 @@ export function parseCashDateTime(dateVal, timeVal) {
     }
   } else if (dateVal !== null && dateVal !== undefined) {
     const raw = String(dateVal).trim();
-    const iso = raw.match(/^(\d{4})[-/](\d{2})[-/](\d{2})/);
-    const br = raw.match(/^(\d{2})[-/](\d{2})[-/](\d{4})/);
-    if (iso) dateStr = `${iso[1]}-${iso[2]}-${iso[3]}`;
-    else if (br) dateStr = `${br[3]}-${br[2]}-${br[1]}`;
+    const iso = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+    const br4 = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+    const br2 = !br4 ? raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2})(?!\d)/) : null;
+    if (iso) dateStr = `${iso[1]}-${pad2(Number(iso[2]))}-${pad2(Number(iso[3]))}`;
+    else if (br4) dateStr = `${br4[3]}-${pad2(Number(br4[2]))}-${pad2(Number(br4[1]))}`;
+    else if (br2) dateStr = `20${br2[3]}-${pad2(Number(br2[2]))}-${pad2(Number(br2[1]))}`;
   }
 
   if (timeVal instanceof Date && !Number.isNaN(timeVal.getTime())) {
@@ -164,20 +166,21 @@ function decodeTextBuffer(buffer) {
 }
 
 function parseCsvToMatrix(text) {
+  const cleanText = String(text || '').replace(/^\uFEFF/, '');
   const rows = [];
   let row = [];
   let cell = '';
   let inQuotes = false;
 
   // Detecta delimitador dominante (; vs ,) na primeira linha útil não-aspas
-  const sampleLine = text.split(/\r?\n/).find(l => l.trim().length > 0 && !l.trim().startsWith('"')) || text.slice(0, 500);
+  const sampleLine = cleanText.split(/\r?\n/).find(l => l.trim().length > 0 && !l.trim().startsWith('"')) || cleanText.slice(0, 500);
   const semicolons = (sampleLine.match(/;/g) || []).length;
   const commas = (sampleLine.match(/,/g) || []).length;
   const delim = semicolons > commas ? ';' : ',';
 
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    const next = text[i + 1];
+  for (let i = 0; i < cleanText.length; i++) {
+    const ch = cleanText[i];
+    const next = cleanText[i + 1];
     if (inQuotes) {
       if (ch === '"' && next === '"') {
         cell += '"';
@@ -475,11 +478,17 @@ function parseRedeMatrix(rawMatrix, fmtMatrix) {
     if (isRowEmpty(raw)) continue;
 
     const status = col.status !== -1 ? String(fmt[col.status] ?? '').trim().toLowerCase() : '';
-    const isApproved = status === 'aprovada' || status === 'pago';
+    const isApproved = status === 'aprovada' || status === 'aprovado' || status === 'pago';
     const dt = parseCashDateTime(
       col.data !== -1 ? raw[col.data] : undefined,
       col.hora !== -1 ? raw[col.hora] : undefined
     );
+    if (!dt.dateStr) {
+      const firstCellUpper = normalizeAsciiUpper(raw.find((c) => String(c ?? '').trim() !== '') || '');
+      if (/^(TOTAL|SUBTOTAL|RESUMO|CONSOLIDADO)\b/.test(firstCellUpper)) {
+        continue;
+      }
+    }
     if (dt.dateStr) {
       distinctDates.add(dt.dateStr);
       if (!minDate || dt.dateStr < minDate) minDate = dt.dateStr;

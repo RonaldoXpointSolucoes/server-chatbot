@@ -361,6 +361,7 @@ export function CashHealthHistoryCard({
 
 interface CashHealthDashboardProps {
   result: CashReconciliationResult;
+  crossDaySuggestionsCount?: number;
   onOpenMirrorCategory?: (mirrorKey: string) => void;
   onOpenGeneralDiff?: (tab?: GeneralDiffTabKey) => void;
   onOpenHealthRoadmap?: () => void;
@@ -396,6 +397,7 @@ const STATUS_BADGE: Record<string, { label: string; badgeClass: string; barClass
 
 export function CashHealthDashboard({
   result,
+  crossDaySuggestionsCount = 0,
   onOpenMirrorCategory,
   onOpenGeneralDiff,
   onOpenHealthRoadmap,
@@ -425,9 +427,9 @@ export function CashHealthDashboard({
   const acquirerComparison = useMemo(
     () =>
       buildAcquirerFeeComparison(
-        (result.realItems || []).filter((it) => it.category === 'cartao' || Number(it.feeCents || 0) > 0)
+        (result.activeRealItems || result.realItems || []).filter((it) => it.category === 'cartao')
       ),
-    [result.realItems]
+    [result.activeRealItems, result.realItems]
   );
   const renderChannelBridgeNote = (bridge?: {
     extraCents: number;
@@ -462,7 +464,10 @@ export function CashHealthDashboard({
     w.code === 'wrong_day_real_file' ||
     w.code === 'zero_value_date_file' ||
     w.code === 'summary_acquirer_file' ||
-    w.code === 'missing_card_acquirers'
+    w.code === 'missing_card_acquirers' ||
+    w.code === 'duplicate_file_ignored' ||
+    w.code === 'overlapping_transactions_ignored' ||
+    w.code === 'bank_system_surplus_anomaly'
   );
   const criticalErrors = validationWarnings.filter((w) => w.severity === 'error');
   const hasCriticalValidationError = criticalErrors.length > 0;
@@ -553,7 +558,15 @@ export function CashHealthDashboard({
                           : 'bg-white/70 dark:bg-[#111b21]/70'
                       }`}
                     >
-                      {isWrongDayItem ? 'Data Errada' : warn.severity === 'error' ? 'Erro' : warn.severity === 'warning' ? 'Atenção' : 'Info'}
+                      {isWrongDayItem
+                        ? 'Data Errada'
+                        : warn.code === 'duplicate_file_ignored'
+                          ? 'Duplicado'
+                          : warn.severity === 'error'
+                            ? 'Erro'
+                            : warn.severity === 'warning'
+                              ? 'Atenção'
+                              : 'Info'}
                     </span>
                     <div className="min-w-0">
                       <p className="font-bold leading-tight">{warn.title}</p>
@@ -664,10 +677,15 @@ export function CashHealthDashboard({
               <button
                 type="button"
                 onClick={() => onOpenGeneralDiff?.('sugestoes')}
-                className={`hover:underline transition-colors ${result.suggestions?.length ? 'text-amber-600 dark:text-amber-400 font-bold' : ''}`}
-                title="Abrir dicas automáticas de vínculo"
+                className={`hover:underline transition-colors ${(result.suggestions?.length || 0) + crossDaySuggestionsCount > 0 ? 'text-amber-600 dark:text-amber-400 font-bold' : ''}`}
+                title="Abrir dicas automáticas de vínculo (inclui quitações da Agenda Cross-Dias)"
               >
-                <strong>{result.suggestions?.length || 0}</strong> sugestões de vínculo
+                <strong>{(result.suggestions?.length || 0) + crossDaySuggestionsCount}</strong> sugestões de vínculo
+                {crossDaySuggestionsCount > 0 && (
+                  <span className="ml-1 px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[10px] font-black">
+                    +{crossDaySuggestionsCount} Agenda
+                  </span>
+                )}
               </button>
               <span>•</span>
               <button
@@ -801,6 +819,11 @@ export function CashHealthDashboard({
               {metrics.pixBreakdown.c6PayPostCutoffCents > 0 ? ` • C6 Pós ${formatCents(metrics.pixBreakdown.c6PayPostCutoffCents)}` : ''}
             </p>
           )}
+          {(result.crossDayDeductedByCat?.pix || 0) > 0 && (
+            <p className="text-[10px] font-bold text-amber-600 dark:text-amber-300 mt-0.5 truncate">
+              Abatido Agenda Cross-Dias: -{formatCents(result.crossDayDeductedByCat?.pix)}
+            </p>
+          )}
         </button>
 
         {/* Cartões */}
@@ -852,6 +875,11 @@ export function CashHealthDashboard({
                 <p className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 mt-0.5 truncate">
                   Dif. {acquirerComparison.rateSpreadPctPoints.toFixed(2).replace('.', ',')} p.p. • Economia possível:{' '}
                   +{formatCents(acquirerComparison.headlineSavingsCents)}
+                </p>
+              )}
+              {(result.crossDayDeductedByCat?.cartao || 0) > 0 && (
+                <p className="text-[10px] font-bold text-amber-600 dark:text-amber-300 mt-0.5 truncate">
+                  Abatido Agenda Cross-Dias: -{formatCents(result.crossDayDeductedByCat?.cartao)}
                 </p>
               )}
             </>

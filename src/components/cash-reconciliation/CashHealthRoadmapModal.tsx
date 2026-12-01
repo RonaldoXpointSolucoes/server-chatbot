@@ -35,6 +35,10 @@ import {
 import { CashManualReconciliationTable } from './CashManualReconciliationTable';
 import { CashOperationDetailModal, CashSystemCategoryTarget } from './CashOperationDetailModal';
 import { CashSuggestionCard } from './CashSuggestionCard';
+import {
+  CrossDayAgendaSuggestion,
+  CrossDayAgendaSuggestionCard
+} from './CrossDayAgendaSuggestionCard';
 
 export type HealthRoadmapTabKey = 'roteiro' | 'batimento' | 'composicao';
 
@@ -43,6 +47,7 @@ interface CashHealthRoadmapModalProps {
   manualInputs: CashManualInputs;
   manualResolutions?: CashResolutionAction[];
   agendaItems?: CashPendingAgendaItem[];
+  crossDaySuggestions?: CrossDayAgendaSuggestion[];
   initialTab?: HealthRoadmapTabKey;
   onUpdateManualInputs: (patch: Partial<CashManualInputs>) => void;
   onConfirmSuggestion: (suggestionId: string) => void;
@@ -53,6 +58,10 @@ interface CashHealthRoadmapModalProps {
   onReclassifySystemItems?: (systemIds: string[], targetCategory: CashSystemCategoryTarget) => void;
   onScheduleAgendaFromItem?: (item: CashReconciliationItem) => void;
   onSettleCrossDayAgendaMatch?: (agendaItem: CashPendingAgendaItem, bankItem: CashReconciliationItem) => void;
+  onConfirmCrossDaySuggestion?: (suggestion: CrossDayAgendaSuggestion) => void;
+  onEditCrossDaySuggestion?: (suggestion: CrossDayAgendaSuggestion) => void;
+  onRejectCrossDaySuggestion?: (suggestionId: string) => void;
+  onOpenAgenda?: () => void;
   onUndoLastResolution?: () => void;
   onOpenMirrorCategory?: (mirrorKey: string) => void;
   onOpenChecklist?: () => void;
@@ -78,6 +87,7 @@ export function CashHealthRoadmapModal({
   manualInputs,
   manualResolutions = [],
   agendaItems = [],
+  crossDaySuggestions = [],
   initialTab,
   onUpdateManualInputs,
   onConfirmSuggestion,
@@ -88,6 +98,10 @@ export function CashHealthRoadmapModal({
   onReclassifySystemItems,
   onScheduleAgendaFromItem,
   onSettleCrossDayAgendaMatch,
+  onConfirmCrossDaySuggestion,
+  onEditCrossDaySuggestion,
+  onRejectCrossDaySuggestion,
+  onOpenAgenda,
   onUndoLastResolution,
   onOpenMirrorCategory,
   onOpenChecklist,
@@ -396,13 +410,15 @@ export function CashHealthRoadmapModal({
 
                 <div className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-3.5">
                   <p className="text-[10px] font-black uppercase text-amber-600 dark:text-amber-300">
-                    Sugestões Prontas ({suggestions.length})
+                    Sugestões Prontas ({suggestions.length + crossDaySuggestions.length})
                   </p>
                   <p className="text-2xl font-black text-amber-600 dark:text-amber-300 tabular-nums mt-0.5">
                     +{plan.sugRecoverablePts} pts
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-[#8696a0]">
-                    Ganhos imediatos ao revisar cada card
+                    {crossDaySuggestions.length > 0
+                      ? `Inclui ${crossDaySuggestions.length} quitação(ões) da Agenda Cross-Dias`
+                      : 'Ganhos imediatos ao revisar cada card'}
                   </p>
                 </div>
 
@@ -479,6 +495,50 @@ export function CashHealthRoadmapModal({
                   </div>
                 )}
               </div>
+
+              {/* Sugestões Cross-Dias da Agenda Financeira */}
+              {crossDaySuggestions.length > 0 && onConfirmCrossDaySuggestion && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-black uppercase tracking-wider text-amber-600 dark:text-amber-300 flex items-center gap-1.5">
+                      <Sparkles size={14} /> Pagamentos da Agenda Cross-Dias Encontrados Hoje ({crossDaySuggestions.length})
+                    </h4>
+                  </div>
+                  <div className="space-y-2.5">
+                    {crossDaySuggestions.map((sug) => (
+                      <CrossDayAgendaSuggestionCard
+                        key={sug.id}
+                        suggestion={sug}
+                        variant="compact"
+                        onConfirmCrossDaySuggestion={onConfirmCrossDaySuggestion}
+                        onEditCrossDaySuggestion={onEditCrossDaySuggestion}
+                        onRejectCrossDaySuggestion={onRejectCrossDaySuggestion}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {crossDaySuggestions.length === 0 &&
+                extraItems.length > 0 &&
+                agendaItems.some((a) => a.status === 'waiting' && a.kind === 'payment_awaiting') &&
+                onOpenAgenda && (
+                  <div className="rounded-2xl border border-cyan-500/35 bg-cyan-500/[0.06] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-cyan-900 dark:text-cyan-200 font-semibold">
+                      Há pendência(s) na Agenda Financeira em espera e recebimentos sem venda hoje. Algum pagamento de outro dia caiu aqui?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenAgenda();
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-700 text-white text-[11px] font-black shrink-0"
+                    >
+                      Associar & Baixar na Agenda
+                    </button>
+                  </div>
+                )}
 
               {/* Sugestões Prontas inline para resolver em 1 clique */}
               {suggestions.length > 0 && (

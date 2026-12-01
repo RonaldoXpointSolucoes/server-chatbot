@@ -712,6 +712,96 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.5.9',
+    date: '2026-12-01',
+    summary: 'Conferência de Caixa 100%: Corte UTC 21h C6 Pay, Agenda Cross-Dias com Abatimento Parcial, Coerência N:1 e Roteiro Saúde do Caixa',
+    notes: [
+      {
+        id: 'feat-cash-agenda-cross-day-partial-859',
+        category: 'features',
+        title: 'Agenda Financeira Cross-Dias com Abatimento Parcial e Associação Livre',
+        description: 'Documente falhas de pagamento ("Em Espera") ou compras sem nota/cupom fiscal e acompanhe em todos os caixas até quitar. Nos fechamentos seguintes, o motor detecta recebimentos 1:1, divididos 2:1 e até sobras embutidas em pagamentos mistos (ex.: R$ 108,00 = venda de R$ 36,00 do dia + R$ 72,00 da Agenda), abatendo parcialmente via partial_agenda_deduction sem apagar a venda de hoje e permitindo associar manualmente qualquer sobra no modal Baixar.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Agenda Cross-Dias & Baixa Parcial',
+          purpose: 'Rastrear pagamentos de clientes em espera e notas fiscais pendentes entre diferentes dias, conciliando automaticamente ou manualmente inclusive quando o pagamento cai somado a uma compra do dia.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Na barra superior clique em "📅 Agenda" ou use o botão "Em Espera / Nota Depois" em qualquer pendência',
+            '3. Em outro dia, clique em "Confirmar Abatimento (Parcial)" na sugestão Cross-Dias ou em "Baixar" e marque o recebimento do caixa'
+          ],
+          howToTest: [
+            '1. Abra /conferencia-caixa e clique em "Agenda" para cadastrar ou localizar uma pendência em espera.',
+            '2. No caixa em que o cliente pagou junto com um consumo do dia, selecione o recebimento na aba Baixar.',
+            '3. Marque a opção "Recebimento misto: abater apenas o valor da pendência" e confirme para zerar a diferença sem remover a venda do dia.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Banner & Modal Agenda Cross-Dias',
+            contextElements: ['🔄 Salvar Rascunho', '✔ Fechar Caixa', '📊 Saúde do Caixa'],
+            targetButtonLabel: '📅 Agenda • Baixar / Abater Parcial',
+            targetButtonPosition: 'Topo direito da Conferência de Caixa e cards de sugestão na aba Tabela/Sugestões',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'feat-cash-health-roadmap-859',
+        category: 'features',
+        title: 'Botão Interativo Saúde do Caixa (Roteiro 100%) e Fechamento Forçado com Aviso',
+        description: 'Clicar no card "Saúde do Caixa" abre o roteiro passo a passo explicando cada ponto pendente para alcançar 100%, com links diretos para resolver sugestões, sobras, faltas ou gaveta e opção auditada de forçar 100% preservando Sobra/Falta real com indicador pulsante.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Termômetro Saúde do Caixa',
+          purpose: 'Orientar o conferente com dicas acionáveis sobre exatamente o que falta resolver para atingir 100% na conciliação ou concluir com sobra/falta justificada.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Importe ou abra um fechamento salvo',
+            '3. Clique diretamente no card superior direito "Saúde do Caixa (Resolver >)"'
+          ],
+          howToTest: [
+            '1. Em um caixa com saúde abaixo de 100%, clique no card "Saúde do Caixa".',
+            '2. Confira a decomposição da pontuação (diferença %, sugestões, faltas, sobras) e execute as ações sugeridas.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Cabeçalho Financeiro',
+            contextElements: ['Total Sistema (PDV)', 'Total Real Apurado', 'Diferença Geral'],
+            targetButtonLabel: '📈 Saúde do Caixa (Resolver >)',
+            targetButtonPosition: 'Card à direita no resumo superior da Conferência de Caixa',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Ir para Saúde do Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'imp-cash-utc-cutoff-multi-day-859',
+        category: 'improvements',
+        title: 'Isolamento Automático de Corte UTC 21h C6 Pay e Blindagem de Relatórios Multi-Dias',
+        description: 'O motor identifica automaticamente terminais C6 Pay que viram a data contábil às 21h00 BRT (00h00 UTC), aprende esses PDCs no perfil da empresa e isola lançamentos de ontem (>= 21h) sem remover vendas locais noturnas. Também bloqueia arquivos duplicados idênticos e deduplica transações sobrepostas entre extratos de 7 dias.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'fix-cash-drawer-n1-coherence-859',
+        category: 'fixes',
+        title: 'Coerência da Gaveta em N:1, Soma swappedToDigitalCents e Rodapé de Adquirentes',
+        description: 'Bloqueado falso agrupamento N:1 com vendas em Dinheiro quando a gaveta fechou sem falta ou quando há pedido fechado > 45 min após a passagem do cartão; somadas trocas de Dinheiro em vínculos manuais/N:1 no resumo da gaveta e corrigido o rodapé Rede + C6 Pay para considerar apenas lançamentos ativos.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.5.8',
     date: '2026-11-30',
     summary: 'Autoatendimento Comercial 24/7 com Concierge Totem Pro Ao Vivo, Robôs B2B + RAG Canônico, Diagnóstico de Rede Externa e Credenciais no ConectaZap',
