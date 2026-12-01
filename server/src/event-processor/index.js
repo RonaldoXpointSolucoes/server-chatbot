@@ -9,6 +9,10 @@ import * as tus from 'tus-js-client';
 import FlowEngine from '../flow-runtime/index.js';
 import AutomationWorker from '../automation-worker/agent.js';
 import {
+    formatAudioTranscriptForAi,
+    transcribeAndPersistAudioMessage
+} from '../automation-worker/audio-transcriber.js';
+import {
     pauseAiImmediatelyForHumanOperator,
     evaluateRecentHumanConversationGuard,
     DEFAULT_HUMAN_CONVERSATION_WINDOW_MS
@@ -1821,9 +1825,13 @@ class EventProcessor {
                              // Otimização de Performance: Para arquivos comuns (<6MB como imagens, áudios e vídeos leves),
                              // realiza upload direto buffer/multipart (<200ms) sem o overhead do protocolo TUS resumable.
                              let directUploadSuccess = false;
+                             let cachedAudioBuffer = null;
                              if (fileSize < 6 * 1024 * 1024) {
                                  try {
                                      const fileBuffer = fs.readFileSync(tmpFilePath);
+                                     if (b.msgType === 'audio' && b.direction === 'inbound' && !b.isHistory) {
+                                         cachedAudioBuffer = fileBuffer;
+                                     }
                                      const { error: directErr } = await supabase.storage
                                          .from('chat_media')
                                          .upload(storagePath, fileBuffer, {
@@ -1867,6 +1875,12 @@ class EventProcessor {
                                  });
                              }
 
+                             const audioBuffer = cachedAudioBuffer || (
+                                 (b.msgType === 'audio' && b.direction === 'inbound' && !b.isHistory && fileSize <= 12 * 1024 * 1024)
+                                     ? (() => { try { return fs.readFileSync(tmpFilePath); } catch (_) { return null; } })()
+                                     : null
+                             );
+
                              try { fs.unlinkSync(tmpFilePath); } catch(e){}
 
                              const { data: publicUrlData } = supabase.storage.from('chat_media').getPublicUrl(storagePath);
@@ -1877,11 +1891,14 @@ class EventProcessor {
                                  duration: mediaMeta.seconds, width: mediaMeta.width, height: mediaMeta.height,
                                  page_count: mediaMeta.pageCount, is_voice_note: mediaMeta.ptt || false
                              };
-                             return { mediaUrl, metadata };
+                             return { mediaUrl, metadata, audioBuffer };
                          };
 
                          // Inicia a promise de upload UMA ÚNICA VEZ para evitar colisões de stream
                          const uploadPromise = doUpload();
+                         if (b.msgType === 'audio' && b.direction === 'inbound' && !b.isHistory) {
+                             b._uploadPromise = uploadPromise;
+                         }
 
                          // Janela síncrona ágil de 1.2s: imagens, áudios e vídeos leves concluem instantaneamente (<200ms)
                          let mediaDeferTimer;
@@ -1892,6 +1909,7 @@ class EventProcessor {
                              const res = await Promise.race([uploadPromise, timeoutPromise]).finally(() => clearTimeout(mediaDeferTimer));
                              b.mediaUrl = res.mediaUrl;
                              b.mediaMetadata = res.metadata;
+                             if (res.audioBuffer) b._audioBuffer = res.audioBuffer;
                          } catch (raceErr) {
                              if (raceErr.message === 'MEDIA_BACKGROUND_DEFER') {
                                  console.log(`[BatchProcessor] Upload de mídia diferido para background para não bloquear entrega imediata da mensagem. MsgId: ${b.rawMsg?.key?.id}`);
@@ -2132,8 +2150,14 @@ class EventProcessor {
                              (b.convStatus === 'bot' || b.convStatus === 'teste_robo' || b.convStatus === 'open')
                          ) {
                              const existingTrigger = aiTriggerMap.get(b.conversationId);
-                             if (!existingTrigger || new Date(msg.timestamp) > new Date(existingTrigger.msg.timestamp)) {
-                                 aiTriggerMap.set(b.conversationId, { msg, b });
+                             if (!existingTrigger) {
+                                 aiTriggerMap.set(b.conversationId, { msg, b, items: [{ msg, b }] });
+                             } else {
+                                 existingTrigger.items.push({ msg, b });
+                                 if (new Date(msg.timestamp) >= new Date(existingTrigger.msg.timestamp)) {
+                                     existingTrigger.msg = msg;
+                                     existingTrigger.b = b;
+                                 }
                              }
                          }
                      }
@@ -2248,11 +2272,22 @@ class EventProcessor {
                           }
                       }
 
+                      const releaseTriggerBuffers = () => {
+                          const cleanupItems = Array.isArray(triggerData.items) ? triggerData.items : [{ b }];
+                          for (const it of cleanupItems) {
+                              if (it?.b) {
+                                  it.b._audioBuffer = null;
+                                  it.b._uploadPromise = null;
+                              }
+                          }
+                      };
+
                       // 0. Se a IA estiver pausada (ai_paused: true), aborta imediatamente (prioridade absoluta do atendente humano)
                       // Exceção controlada: telefone homologado no Modo Sandbox (bot_test_numbers) sem intervenção humana nos últimos 30m
                       const isSandboxForceAllowed = hasTestNumbers && isTestAllowed && !b.isMemHumanPaused && !b.isDbHumanGuarded;
                       if (b.aiPaused && !isSandboxForceAllowed) {
                           console.log(`[EventProcessor] IA está pausada para a conversa ${b.conversationId} (contato: ${b.phone}). Silenciando robô.`);
+                          releaseTriggerBuffers();
                           return;
                       }
 
@@ -2260,6 +2295,7 @@ class EventProcessor {
                       if (b.convStatus === 'open') {
                           if (!isTestAllowed) {
                               console.log(`[EventProcessor] Conversa está aberta (operador humano) para o contato ${b.phone}. Silenciando robô.`);
+                              releaseTriggerBuffers();
                               return;
                           }
                           console.log(`[EventProcessor] Sandbox Ativo: Forçando resposta da IA em chat 'open' para o celular homologado (${b.phone}).`);
@@ -2267,11 +2303,18 @@ class EventProcessor {
                           // Para status 'bot' ou 'teste_robo', se houver whitelist de testes configurada, o cliente precisa estar nela
                           if (testNumbers.length > 0 && !isTestAllowed) {
                               console.log(`[EventProcessor] Sandbox da Instância Ativo: Mensagem do celular (${b.phone}) não está na whitelist de testes da instância. Silenciando robô.`);
+                              releaseTriggerBuffers();
                               return;
                           }
                       }
 
                       try {
+                          const {
+                              resolvedText: effectiveAiText,
+                              resolvedTranscription,
+                              resolvedMediaUrl
+                          } = await this._resolveTriggerBatchText(triggerData);
+
                           if (!EventProcessor.tenantAiConfigCache) EventProcessor.tenantAiConfigCache = new Map();
                           const tenantCacheKey = String(b.tenantId || 'default');
                           let cachedTenantAi = EventProcessor.tenantAiConfigCache.get(tenantCacheKey);
@@ -2300,9 +2343,10 @@ class EventProcessor {
                                       instanceId: b.instanceId,
                                       conversationId: b.conversationId,
                                       jid: b.jid,
-                                      textMessage: b.textMessage,
-                                      mediaUrl: b.mediaUrl || null,
+                                      textMessage: effectiveAiText,
+                                      mediaUrl: resolvedMediaUrl,
                                       messageType: b.msgType || 'text',
+                                      transcription: resolvedTranscription,
                                       rawPayload: b.rawMsg,
                                       sock: b.sock
                                   });
@@ -2354,7 +2398,7 @@ class EventProcessor {
                                   console.log(`[EventProcessor] Múltiplos especialistas ativos (${eligibleSpecialists.length}) elegíveis. Iniciando roteamento por assunto...`);
                                   botData = await AutomationWorker.routeMessageToBot(
                                       eligibleSpecialists, 
-                                      b.textMessage, 
+                                      effectiveAiText, 
                                       b.tenantId, 
                                       b.conversationId,
                                       orchestratorBot?.systemPrompt
@@ -2414,7 +2458,12 @@ class EventProcessor {
                                   conversationId: b.conversationId,
                                   contactId: contactIdMap.get(`${b.tenantId}_${b.phone}`),
                                   jid: b.jid,
-                                  textMessage: b.textMessage,
+                                  textMessage: effectiveAiText,
+                                  messageId: msg.id,
+                                  whatsappMessageId: msg.whatsapp_message_id || b.rawMsg?.key?.id || null,
+                                  messageType: b.msgType || 'text',
+                                  mediaUrl: resolvedMediaUrl,
+                                  transcription: resolvedTranscription,
                                   botId: botData.id,
                                   botSettings: botData,
                                   sock: b.sock,
@@ -2424,8 +2473,17 @@ class EventProcessor {
                           }
                       } catch (err) {
                           console.error("[EventProcessor] Erro ao buscar dados do banco ou no roteamento inteligente:", err);
+                      } finally {
+                          releaseTriggerBuffers();
                       }
                   }).catch(e => console.error("[BatchProcessor] Erro ao buscar config da instância:", e));
+             }
+
+             for (const item of activeBatch) {
+                 if (!aiTriggerMap.has(item.conversationId)) {
+                     item._audioBuffer = null;
+                     item._uploadPromise = null;
+                 }
              }
              
              // Emitir trigger de recarregamento se houver mensagens de history no lote (pra interface atualizar em massa)
@@ -2607,6 +2665,82 @@ class EventProcessor {
 
     extractTextFromMessage(msg) {
         return extractTextFromMessage(msg);
+    }
+
+    /**
+     * Resolve e consolida o texto efetivo das mensagens de um lote para a IA,
+     * transcrevendo automaticamente áudios recebidos antes de acionar FlowEngine ou Luna.
+     */
+    async _resolveTriggerBatchText(triggerData) {
+        const { msg, b } = triggerData;
+        const items = Array.isArray(triggerData.items) && triggerData.items.length > 0
+            ? [...triggerData.items].sort((x, y) => new Date(x.msg.timestamp) - new Date(y.msg.timestamp))
+            : [{ msg, b }];
+
+        const resolvedParts = [];
+        for (const item of items) {
+            const itemB = item.b;
+            const itemMsg = item.msg;
+            if (!itemB || !itemMsg) continue;
+
+            try {
+                if (itemB.msgType === 'audio') {
+                    if (!itemB.mediaUrl && !itemB._audioBuffer && itemB._uploadPromise) {
+                        let waitTimer;
+                        try {
+                            const uploadRes = await Promise.race([
+                                itemB._uploadPromise,
+                                new Promise((_, reject) => {
+                                    waitTimer = setTimeout(() => reject(new Error('AUDIO_UPLOAD_WAIT_TIMEOUT')), 6000);
+                                })
+                            ]).finally(() => clearTimeout(waitTimer));
+                            if (uploadRes?.mediaUrl && !itemB.mediaUrl) itemB.mediaUrl = uploadRes.mediaUrl;
+                            if (uploadRes?.metadata && !itemB.mediaMetadata) itemB.mediaMetadata = uploadRes.metadata;
+                            if (uploadRes?.audioBuffer && !itemB._audioBuffer) itemB._audioBuffer = uploadRes.audioBuffer;
+                        } catch (_) {}
+                    }
+
+                    const tr = await transcribeAndPersistAudioMessage({
+                        supabase,
+                        realtime,
+                        tenantId: itemB.tenantId,
+                        instanceId: itemB.instanceId,
+                        conversationId: itemB.conversationId,
+                        messageId: itemMsg.id,
+                        whatsappMessageId: itemMsg.whatsapp_message_id || itemB.rawMsg?.key?.id,
+                        mediaUrl: itemB.mediaUrl || itemMsg.media_url,
+                        audioBuffer: itemB._audioBuffer || null,
+                        mimeType: itemB.mediaMetadata?.mime_type || itemMsg.media_metadata?.mime_type || '',
+                        messageType: itemB.msgType,
+                        textMessage: itemB.textMessage,
+                        transcription: itemMsg.transcription || itemB.transcription || null
+                    });
+
+                    if (tr?.transcription) {
+                        itemB.transcription = tr.transcription;
+                        itemMsg.transcription = tr.transcription;
+                    }
+                    resolvedParts.push(tr?.aiText || itemB.textMessage);
+                } else {
+                    const fallbackText = itemMsg.transcription
+                        ? formatAudioTranscriptForAi(itemMsg.transcription)
+                        : itemB.textMessage;
+                    if (fallbackText) resolvedParts.push(fallbackText);
+                }
+            } catch (trErr) {
+                console.warn(`[EventProcessor] Aviso ao resolver transcrição de áudio (${itemMsg?.whatsapp_message_id || 'sem_id'}):`, trErr?.message || trErr);
+                if (itemB.textMessage) resolvedParts.push(itemB.textMessage);
+            } finally {
+                itemB._audioBuffer = null;
+                itemB._uploadPromise = null;
+            }
+        }
+
+        return {
+            resolvedText: resolvedParts.filter(t => String(t || '').trim() !== '').join('\n') || b.textMessage,
+            resolvedTranscription: b.transcription || msg.transcription || null,
+            resolvedMediaUrl: b.mediaUrl || msg.media_url || null
+        };
     }
 
     extractMediaMeta(rawMsg, msgType) {

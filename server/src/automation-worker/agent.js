@@ -58,6 +58,17 @@ import {
   createTotemOrder,
   lookupTotemOrderStatus
 } from './totem-pro-integration.js';
+import {
+  formatAudioTranscriptForAi,
+  resolveMessageTextForAi,
+  transcribeAndPersistAudioMessage
+} from './audio-transcriber.js';
+import {
+  buildAssistantIdentityPrompt,
+  buildAudioUnderstandingPrompt,
+  detectDuplicateBotReply,
+  ConversationTurnCoordinator
+} from './turn-coordinator.js';
 
 const tenantStorage = new AsyncLocalStorage();
 
@@ -1580,6 +1591,8 @@ class AutomationWorker {
         this.genAICache = new Map();
         this.recentHumanPauseMap = new Map();
         this.pendingHandoffConvs = new Set();
+        this.turnCoordinator = new ConversationTurnCoordinator();
+        this.recentInboundMsgIds = new BoundedSet(2000);
     }
 
     _buildHumanPauseKeys({ conversationId = null, instanceId = null, contactId = null, jid = null, phone = null } = {}) {
@@ -2189,7 +2202,7 @@ class AutomationWorker {
         if (!conversationId) return [];
         try {
             const { data } = await supabase.from('messages')
-                .select('text_content, sender_type, direction, timestamp, raw_payload')
+                .select('id, text_content, transcription, message_type, sender_type, direction, timestamp, raw_payload')
                 .eq('tenant_id', tenantId)
                 .eq('conversation_id', conversationId)
                 .order('timestamp', { ascending: false })
@@ -2245,7 +2258,7 @@ class AutomationWorker {
                     m.direction === 'outbound';
 
                 if (!isStoreSide) {
-                    return `Cliente: ${m.text_content || ''}`;
+                    return `Cliente: ${resolveMessageTextForAi(m)}`;
                 }
                 if (m.sender_type === 'bot') {
                     const botName = m.raw_payload?.bot_name || 'Luna IA';
@@ -2387,8 +2400,10 @@ class AutomationWorker {
 
         const recentMsgs = sessionMsgs.slice(-limit);
         const rawHistory = recentMsgs
-            .filter(m => m.sender_type !== 'system' && String(m.text_content || '').trim() !== '')
             .map(m => {
+                if (m.sender_type === 'system') return null;
+                const resolvedText = resolveMessageTextForAi(m);
+                if (!resolvedText) return null;
                 const isStoreSide =
                     m.sender_type === 'bot' ||
                     m.sender_type === 'human' ||
@@ -2397,9 +2412,10 @@ class AutomationWorker {
                     m.direction === 'outbound';
                 return {
                     role: isStoreSide ? 'model' : 'user',
-                    parts: [{ text: String(m.text_content || '').trim() }]
+                    parts: [{ text: resolvedText }]
                 };
-            });
+            })
+            .filter(Boolean);
 
         // Sanitize history for Gemini (Must start with 'user', roles must alternate)
         const sanitizedHistory = [];
@@ -2414,8 +2430,73 @@ class AutomationWorker {
         return sanitizedHistory;
     }
 
+    _buildInboundJobItem(params = {}) {
+        const {
+            textMessage = '',
+            messageType = 'text',
+            mediaUrl = null,
+            transcription = null,
+            messageId = null,
+            whatsappMessageId = null
+        } = params;
+        const cleanTranscript = String(transcription || '').trim();
+        const normalizedText = cleanTranscript ? formatAudioTranscriptForAi(cleanTranscript) : String(textMessage || '');
+        return {
+            rawText: String(textMessage || ''),
+            resolvedText: normalizedText,
+            messageType: messageType || 'text',
+            mediaUrl: mediaUrl || null,
+            transcription: cleanTranscript || null,
+            messageId: messageId || null,
+            whatsappMessageId: whatsappMessageId || null
+        };
+    }
+
+    async _resolvePendingAudioItems(job) {
+        if (!job || !Array.isArray(job.inboundItems) || job.inboundItems.length === 0) {
+            return;
+        }
+        const { tenantId, instanceId, conversationId } = job.params || {};
+        let realtimeClient = null;
+        for (let i = 0; i < job.inboundItems.length; i++) {
+            const item = job.inboundItems[i];
+            if (!item) continue;
+            const looksLikeAudio = item.messageType === 'audio' || item.rawText === '🎵 Áudio' || item.rawText === '🎧 Áudio';
+            if (!looksLikeAudio || item.transcription) {
+                if (item.transcription && job.textMessages[i] !== item.resolvedText) {
+                    job.textMessages[i] = item.resolvedText;
+                }
+                continue;
+            }
+            try {
+                if (!realtimeClient) {
+                    realtimeClient = (await import('../realtime-publisher/index.js')).default;
+                }
+                const res = await transcribeAndPersistAudioMessage({
+                    supabase,
+                    realtime: realtimeClient,
+                    tenantId,
+                    instanceId,
+                    conversationId,
+                    messageId: item.messageId,
+                    whatsappMessageId: item.whatsappMessageId,
+                    mediaUrl: item.mediaUrl,
+                    messageType: item.messageType,
+                    textMessage: item.rawText
+                });
+                if (res?.transcription) {
+                    item.transcription = res.transcription;
+                    item.resolvedText = res.aiText;
+                    job.textMessages[i] = res.aiText;
+                }
+            } catch (err) {
+                console.warn(`[AutomationWorker] Aviso na transcrição fallback de áudio (${item.whatsappMessageId || item.messageId || 'sem_id'}):`, err?.message || err);
+            }
+        }
+    }
+
     async processMessage(params) {
-        const { tenantId, instanceId, conversationId, contactId, jid, textMessage, botId, botSettings, sock, botDelay, botInstructions } = params;
+        const { instanceId, conversationId, contactId, jid, whatsappMessageId } = params;
         const key = conversationId || jid;
 
         const recentPauseReason = this.isRecentlyHumanPaused({ conversationId, instanceId, contactId, jid });
@@ -2424,13 +2505,30 @@ class AutomationWorker {
             return;
         }
 
+        if (!this.recentInboundMsgIds) {
+            this.recentInboundMsgIds = new BoundedSet(2000);
+        }
+        if (whatsappMessageId) {
+            const dedupIdKey = `${instanceId || 'inst'}_${whatsappMessageId}`;
+            if (this.recentInboundMsgIds.has(dedupIdKey)) {
+                console.log(`[AutomationWorker] Mensagem inbound duplicada ignorada em processMessage (${dedupIdKey}).`);
+                return;
+            }
+            this.recentInboundMsgIds.add(dedupIdKey);
+        }
+
+        if (!this.turnCoordinator) {
+            this.turnCoordinator = new ConversationTurnCoordinator();
+        }
         if (!this.pendingJobs) {
             this.pendingJobs = new Map();
         }
 
+        const item = this._buildInboundJobItem(params);
+        const msgSeq = this.turnCoordinator.bumpInboundSeq(key);
         let job = this.pendingJobs.get(key);
-        if (job) {
-            // Cancela os cronômetros pendentes
+
+        if (job && !job.dispatched && !job.cancelled) {
             if (job.generationTimeout) {
                 clearTimeout(job.generationTimeout);
                 job.generationTimeout = null;
@@ -2440,37 +2538,43 @@ class AutomationWorker {
                 job.sendTimeout = null;
             }
 
-            // Descarta a resposta anterior pendente para evitar duplicação ou concatenação
             job.responseText = null;
             job.cancelled = false;
-            job.textMessages.push(textMessage);
-            job.params = params; // Atualiza parâmetros para usar os mais recentes
+            job.seq = msgSeq;
+            job.textMessages.push(item.resolvedText);
+            job.inboundItems.push(item);
+            job.params = params;
 
-            if (job.generating) {
-                // Se a IA está gerando agora, marca como obsoleta para regerar ao finalizar com o texto atualizado
+            if (job.composing || job.generating) {
+                // Novo recado antes do envio: acorda digitação pré-envio e consolida todo o lote numa única resposta.
                 job.obsolete = true;
-                console.log(`[AutomationWorker] Novas mensagens recebidas durante a geração para ${key}. Resposta atual será regerada com o lote consolidado.`);
+                this.turnCoordinator.supersedePreDispatchWait(key, 'new_inbound_message');
+                console.log(`[AutomationWorker] Nova mensagem recebida durante ${job.composing ? 'digitação pré-envio' : 'geração'} para ${key}. Consolidando e gerando resposta única.`);
             } else {
-                // Re-agenda a geração após 1.5s de silêncio (debounce de entrada)
-                job.generationTimeout = setTimeout(() => this.triggerGeneration(key), 1500);
+                job.generationTimeout = setTimeout(() => this.triggerGeneration(key, job), 1500);
                 console.log(`[AutomationWorker] Nova mensagem adicionada ao job para ${key}. Reiniciando debounce de 1.5s.`);
             }
         } else {
+            // Nenhum job ativo ou o turno anterior já iniciou disparo real: novo job aguarda o mutex serializado pós-DB commit.
             job = {
-                key: key,
-                textMessages: [textMessage],
-                params: params,
+                key,
+                seq: msgSeq,
+                textMessages: [item.resolvedText],
+                inboundItems: [item],
+                params,
                 generationTimeout: null,
                 sendTimeout: null,
                 typingTimeout: null,
                 generating: false,
+                composing: false,
+                dispatched: false,
                 obsolete: false,
                 cancelled: false,
                 responseText: null,
                 lastGeneratedUserText: null
             };
             this.pendingJobs.set(key, job);
-            job.generationTimeout = setTimeout(() => this.triggerGeneration(key), 1500);
+            job.generationTimeout = setTimeout(() => this.triggerGeneration(key, job), 1500);
             console.log(`[AutomationWorker] Iniciada nova fila de processamento pós-debounce para ${key}. Resposta será gerada após 1.5s.`);
         }
     }
@@ -2501,7 +2605,9 @@ class AutomationWorker {
                 console.log(`[AutomationWorker] Cancelando e abortando job de IA para ${k} (Motivo: ${reason}).`);
                 job.cancelled = true;
                 job.generating = false;
+                job.composing = false;
                 job.obsolete = false;
+                this.turnCoordinator?.supersedePreDispatchWait(k, reason);
                 if (job.params?.conversationId) {
                     this.pendingHandoffConvs?.delete(job.params.conversationId);
                 }
@@ -2524,105 +2630,122 @@ class AutomationWorker {
         }
     }
 
-    async triggerGeneration(key) {
-        const job = this.pendingJobs?.get(key);
-        if (!job || job.cancelled) return;
+    async triggerGeneration(key, expectedJob = null) {
+        const job = expectedJob || this.pendingJobs?.get(key);
+        if (!job || job.cancelled || this.pendingJobs?.get(key) !== job) return;
 
-        // Pre-generation check: abort immediately if a human operator replied during the debounce window
-        const preCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid, supabase, job.params.instanceId);
-        if (!preCheck.allowed) {
-            console.log(`[AutomationWorker] Geração abortada antes de chamar IA para ${key}: ${preCheck.reason}`);
-            job.cancelled = true;
-            this.pendingJobs.delete(key);
-            return;
+        if (!this.turnCoordinator) {
+            this.turnCoordinator = new ConversationTurnCoordinator();
         }
 
-        job.generating = true;
-        job.obsolete = false;
-        job.generationTimeout = null;
+        return await this.turnCoordinator.runSerialized(key, async () => {
+            if (job.cancelled || this.pendingJobs?.get(key) !== job) return;
 
-        const messagesCount = job.textMessages.length;
-        const combinedText = job.textMessages.join('\n');
-        job.lastGeneratedUserText = combinedText;
-        console.log(`[AutomationWorker] Iniciando geração da IA para ${key} com lote de mensagens:\n"${combinedText}"`);
-
-        try {
-            // Carrega o histórico oficial do banco de dados
-            let dbHistory = [];
-            try {
-                dbHistory = await this.getConversationHistory(job.params.tenantId, job.params.conversationId, 12);
-            } catch (histErr) {
-                console.error('[AutomationWorker] Erro ao obter histórico do banco de dados no triggerGeneration:', histErr);
-            }
-
-            let responseText = await this.generateResponse({
-                ...job.params,
-                textMessage: combinedText,
-                history: dbHistory
-            });
-
-            // Se o job foi cancelado durante a chamada assíncrona ao Gemini, aborta imediatamente
-            if (job.cancelled || !this.pendingJobs?.has(key)) {
-                console.log(`[AutomationWorker] Geração concluída para ${key}, mas o job foi cancelado durante o processamento. Descartando.`);
-                return;
-            }
-
-            const postGenCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid, supabase, job.params.instanceId);
-            if (!postGenCheck.allowed) {
-                console.log(`[AutomationWorker] Resposta descartada após geração para ${key}: ${postGenCheck.reason}`);
+            // Pre-generation check: abort immediately if a human operator replied during the debounce window
+            const preCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid, supabase, job.params.instanceId);
+            if (!preCheck.allowed) {
+                console.log(`[AutomationWorker] Geração abortada antes de chamar IA para ${key}: ${preCheck.reason}`);
                 job.cancelled = true;
-                this.pendingHandoffConvs?.delete(job.params.conversationId);
-                this.pendingJobs.delete(key);
+                if (this.pendingJobs?.get(key) === job) this.pendingJobs.delete(key);
                 return;
             }
 
-            if (!responseText || typeof responseText !== 'string' || responseText.trim() === '') {
-                console.warn(`[AutomationWorker] ⚠️ Resposta da IA vazia ou nula para a conversa ${key}. Aplicando resposta amigável de contingência inteligente.`);
-                responseText = await this.generateContingencyResponse({
-                    textMessage: combinedText,
-                    tenantId: job.params.tenantId,
-                    conversationId: job.params.conversationId,
-                    contactId: job.params.contactId,
-                    jid: job.params.jid
-                });
-            }
+            job.generating = true;
+            job.composing = false;
+            job.obsolete = false;
+            job.generationTimeout = null;
 
-            // Se novas mensagens chegaram durante a geração, descarta e agenda nova geração com todo o texto acumulado
-            if (job.obsolete) {
-                console.log(`[AutomationWorker] Novas mensagens chegaram para ${key} durante a API do Gemini. Descartando resposta parcial e regerando.`);
-                job.textMessages = job.textMessages.slice(messagesCount);
-                job.generating = false;
-                job.obsolete = false;
-                job.responseText = null;
-                job.generationTimeout = setTimeout(() => this.triggerGeneration(key), 1500);
-                return;
-            }
+            try {
+                // Garante transcrição automática de qualquer áudio no lote antes de consultar histórico e gerar resposta
+                await this._resolvePendingAudioItems(job);
 
-            job.generating = false;
-            job.responseText = responseText;
+                const genStartSeq = this.turnCoordinator.getInboundSeq(key);
+                const combinedText = job.textMessages.filter(t => String(t || '').trim() !== '').join('\n') || String(job.params?.textMessage || '');
+                job.lastGeneratedUserText = combinedText;
+                console.log(`[AutomationWorker] Iniciando geração da IA para ${key} (seq=${genStartSeq}) com lote:\n"${combinedText}"`);
 
-            console.log(`[AutomationWorker] Resposta gerada com sucesso para ${key}. Aguardando 15s de silêncio para envio.`);
-
-            if (job.sendTimeout) clearTimeout(job.sendTimeout);
-
-            job.sendTimeout = setTimeout(async () => {
+                let dbHistory = [];
                 try {
-                    const activeJob = this.pendingJobs?.get(key);
-                    if (activeJob && !activeJob.cancelled && activeJob.responseText === responseText) {
-                        console.log(`[AutomationWorker] Fim do cronômetro de 15s para ${key}. Disparando envio da resposta final.`);
-                        this.pendingJobs.delete(key);
-                        await this.sendFinalResponse(activeJob.params, responseText);
-                    }
-                } catch (sendErr) {
-                    console.error('[AutomationWorker] Erro ao enviar resposta após 15s:', sendErr);
+                    dbHistory = await this.getConversationHistory(job.params.tenantId, job.params.conversationId, 12);
+                } catch (histErr) {
+                    console.error('[AutomationWorker] Erro ao obter histórico do banco de dados no triggerGeneration:', histErr);
                 }
-            }, 15000);
 
-        } catch (genErr) {
-            console.error('[AutomationWorker] Falha ao processar AI no triggerGeneration:', genErr);
-            job.generating = false;
-            this.pendingJobs.delete(key);
-        }
+                let responseText = await this.generateResponse({
+                    ...job.params,
+                    textMessage: combinedText,
+                    history: dbHistory
+                });
+
+                if (job.cancelled || this.pendingJobs?.get(key) !== job) {
+                    console.log(`[AutomationWorker] Geração concluída para ${key}, mas o job foi cancelado ou substituído. Descartando.`);
+                    return;
+                }
+
+                const postGenCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid, supabase, job.params.instanceId);
+                if (!postGenCheck.allowed) {
+                    console.log(`[AutomationWorker] Resposta descartada após geração para ${key}: ${postGenCheck.reason}`);
+                    job.cancelled = true;
+                    this.pendingHandoffConvs?.delete(job.params.conversationId);
+                    if (this.pendingJobs?.get(key) === job) this.pendingJobs.delete(key);
+                    return;
+                }
+
+                if (!responseText || typeof responseText !== 'string' || responseText.trim() === '') {
+                    console.warn(`[AutomationWorker] ⚠️ Resposta da IA vazia ou nula para a conversa ${key}. Aplicando resposta amigável de contingência inteligente.`);
+                    responseText = await this.generateContingencyResponse({
+                        textMessage: combinedText,
+                        tenantId: job.params.tenantId,
+                        conversationId: job.params.conversationId,
+                        contactId: job.params.contactId,
+                        jid: job.params.jid
+                    });
+                }
+
+                // Se novas mensagens chegaram durante a geração, mantém TODAS as mensagens não respondidas e regera uma resposta única
+                if (job.obsolete || this.turnCoordinator.getInboundSeq(key) !== genStartSeq) {
+                    console.log(`[AutomationWorker] Novas mensagens chegaram para ${key} durante a API do Gemini. Consolidando lote completo e regerando.`);
+                    job.generating = false;
+                    job.obsolete = false;
+                    job.responseText = null;
+                    if (job.generationTimeout) clearTimeout(job.generationTimeout);
+                    job.generationTimeout = setTimeout(() => this.triggerGeneration(key, job), 1500);
+                    return;
+                }
+
+                job.generating = false;
+                job.composing = true;
+                job.responseText = responseText;
+
+                const sendOutcome = await this.sendFinalResponse(job.params, responseText, {
+                    key,
+                    job,
+                    expectedSeq: genStartSeq
+                });
+
+                if (sendOutcome?.reason === 'superseded_by_new_inbound' && !job.cancelled && this.pendingJobs?.get(key) === job) {
+                    console.log(`[AutomationWorker] Digitação/envio pré-disparo interceptado em ${key} por nova mensagem do cliente. Consolidando lote completo.`);
+                    job.composing = false;
+                    job.obsolete = false;
+                    job.responseText = null;
+                    if (job.generationTimeout) clearTimeout(job.generationTimeout);
+                    job.generationTimeout = setTimeout(() => this.triggerGeneration(key, job), 1500);
+                    return;
+                }
+
+                job.composing = false;
+                if (this.pendingJobs?.get(key) === job) {
+                    this.pendingJobs.delete(key);
+                }
+            } catch (genErr) {
+                console.error('[AutomationWorker] Falha ao processar AI no triggerGeneration:', genErr);
+                job.generating = false;
+                job.composing = false;
+                if (this.pendingJobs?.get(key) === job) {
+                    this.pendingJobs.delete(key);
+                }
+            }
+        });
     }
 
     async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, botId, botSettings, sock, botDelay, botInstructions, history: passedHistory }) {
@@ -2925,21 +3048,14 @@ class AutomationWorker {
             // 2. Prepara o System Prompt Modular (respeitando estritamente o papel do especialista ativo)
             let basePrompt = botSettings.systemPrompt || botSettings.system_prompt || "Você é um assistente prestativo.";
             
-            // Regra Global Estrita: Ocultar arquitetura interna de sub-robôs e manter identidade coerente com a marca
-            if (domainCaps.isExplicitNonFoodCategory) {
-                const publicBrand = vars.nomeIa || companyName || 'Atendimento Comercial';
-                basePrompt += `\n\n### DIRETRIZES DE IDENTIDADE E CONFIDENCIALIDADE (ESTRITAS) ###\n` +
-                              `1. Você representa oficialmente a equipe comercial da ${publicBrand}. Nunca chame o cliente de "Luna" nem se apresente como "Luna" se o nome da empresa for outro.\n` +
-                              `2. NUNCA mencione nomes internos de robôs ou arquitetura multiagente (ex: "Closer de Vendas", "Qualificador SDR", "Orquestrador", "Agendador", "Recuperador", "RAG") na conversa com o cliente.\n` +
-                              `3. Assuma integralmente a conversa de forma contínua, consultiva e natural como parte oficial da ${publicBrand}.\n` +
-                              `4. Se o nome do cliente não tiver sido informado na seção de dados do contato, cumprimente sem inventar nomes aleatórios.\n`;
-            } else {
-                basePrompt += `\n\n### DIRETRIZES DE IDENTIDADE E CONFIDENCIALIDADE (ESTRITAS) ###\n` +
-                              `1. Sua identidade pública para o cliente é unicamente "Luna". Você deve se apresentar e se comportar apenas como Luna.\n` +
-                              `2. NUNCA mencione termos de arquitetura interna de robôs ou outros nomes de robôs (como "Luna Menu", "Luna Pedido", "Luna SAC", "Luna Agendador", etc.) na conversa com o cliente.\n` +
-                              `3. Jamais diga coisas como "posso chamar a Luna Pedido" ou "a Luna Menu vai te ajudar". Em vez disso, assuma toda a responsabilidade pela interação ou diga que você mesma (Luna) ajudará o cliente com o que for necessário (pedido, cardápio, agendamento, etc.).\n` +
-                              `4. Para o cliente, você é única e seu nome é apenas Luna.\n`;
-            }
+            // Regra Global Estrita: Secretária virtual Luna, ocultando arquitetura interna de sub-robôs
+            basePrompt += buildAssistantIdentityPrompt({
+                domainCaps,
+                companyName,
+                nomeIa: vars.nomeIa,
+                assistantName: 'Luna'
+            });
+            basePrompt += buildAudioUnderstandingPrompt();
 
             // Regra Global de Humanização do Atendimento (WhatsApp Brasil)
             basePrompt += `\n\n### DIRETRIZES DE HUMANIZAÇÃO, FOCO CONTEXTUAL E TOM DE VOZ (ESTRITAS) ###\n` +
@@ -3061,7 +3177,7 @@ class AutomationWorker {
                 const recentTranscript = activeSessionMsgs.slice(-6).map(m => {
                     const isStore = m.sender_type === 'bot' || m.sender_type === 'human' || m.sender_type === 'agent' || m.direction === 'outbound';
                     const who = !isStore ? 'Cliente' : (m.sender_type === 'bot' ? 'Luna' : `Atendente (${m.raw_payload?.operator_name || 'Equipe'})`);
-                    return `  - ${who}: "${String(m.text_content || '').replace(/\s+/g, ' ').slice(0, 220)}"`;
+                    return `  - ${who}: "${resolveMessageTextForAi(m).replace(/\s+/g, ' ').slice(0, 220)}"`;
                 }).join('\n');
 
                 basePrompt += `\n\n### DIRETRIZES DE CONVERSA JÁ EM ANDAMENTO NESTA SESSÃO ###\n` +
@@ -3136,7 +3252,8 @@ class AutomationWorker {
             const companyMemoryText = `\n\n### MEMÓRIA OPERACIONAL DA EMPRESA (DADOS DE CONFIGURAÇÃO DO SISTEMA) ###\n` +
                                        `- Razão Social: ${companySettings.corporateName || 'Não cadastrado'}\n` +
                                        `- CNPJ: ${companySettings.cnpj || 'Não cadastrado'}\n` +
-                                       `- Nome Fantasia da I.A: ${vars.nomeIa}\n` +
+                                       `- Nome da Empresa / Atendimento: ${vars.nomeIa}\n` +
+                                       `- Nome da Secretária Virtual de I.A.: Luna\n` +
                                        `- Endereço Comercial Completo: ${vars.endereco || 'Não cadastrado'}\n` +
                                        `- CEP Comercial: ${companySettings.zipCode || 'Não cadastrado'}\n` +
                                        `- Wi-Fi da Loja (Senha): ${companySettings.wifiPassword || 'Não cadastrado'}\n` +
@@ -5317,26 +5434,39 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
         }
     }
 
-    async sendFinalResponse(params, finalResponseText) {
+    async sendFinalResponse(params, finalResponseText, coordOpts = null) {
         const { tenantId, instanceId, conversationId, contactId, jid, botSettings, sock, botDelay } = params;
-        
+        const convKey = coordOpts?.key || conversationId || jid;
+        const isSuperseded = () => Boolean(
+            coordOpts?.job?.cancelled ||
+            (coordOpts?.expectedSeq != null && convKey && this.turnCoordinator?.getInboundSeq(convKey) !== coordOpts.expectedSeq)
+        );
+
         try {
             // DOUBLE CHECK 1: Validação no banco de dados ANTES de simular digitação
             const check1 = await this.checkCanSendAiResponse(conversationId, contactId, jid, supabase, instanceId);
             if (!check1.allowed) {
                 console.log(`[AutomationWorker] Envio de IA abortado no Double-Check 1 para conversa ${conversationId}: ${check1.reason}`);
                 this.pendingHandoffConvs?.delete(conversationId);
-                return;
+                return { sent: false, reason: check1.reason };
+            }
+
+            if (isSuperseded()) {
+                return { sent: false, reason: 'superseded_by_new_inbound' };
             }
 
             finalResponseText = formatAiMessageForWhatsApp(finalResponseText);
             if (finalResponseText && sock) {
-                // Simulação de digitação (Atraso Humano) baseada no botDelay (mínimo de 5 a 10 segundos para IA)
+                if (!this.turnCoordinator) {
+                    this.turnCoordinator = new ConversationTurnCoordinator();
+                }
+
+                // Simulação de digitação interruptível (Atraso Humano) baseada no botDelay
                 let delaySec = Number(botDelay) || 0;
                 if (delaySec < 5) {
                     delaySec = Math.floor(Math.random() * 6) + 5; // Gera valor entre 5 e 10 segundos
                 }
-                
+
                 if (delaySec > 0) {
                     const isSocketReady = sock && sock.ws && (sock.ws.readyState === 1 || sock.ws.readyState === undefined) && sock.user;
                     if (isSocketReady) {
@@ -5346,11 +5476,14 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                             console.warn('[AutomationWorker] Falha não-bloqueante ao enviar presença composing:', e.message || e);
                         }
                     }
-                    await new Promise(resolve => setTimeout(resolve, delaySec * 1000));
+                    const waitResult = await this.turnCoordinator.interruptibleSleep(convKey, delaySec * 1000, isSuperseded);
                     if (isSocketReady) {
                         try {
                             await sock.sendPresenceUpdate('paused', jid);
                         } catch (e) {}
+                    }
+                    if (waitResult?.superseded || isSuperseded()) {
+                        return { sent: false, reason: 'superseded_by_new_inbound' };
                     }
                 }
 
@@ -5362,7 +5495,27 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     try {
                         await sock.sendPresenceUpdate('paused', jid);
                     } catch (e) {}
-                    return;
+                    return { sent: false, reason: check2.reason };
+                }
+
+                if (isSuperseded()) {
+                    return { sent: false, reason: 'superseded_by_new_inbound' };
+                }
+
+                let recentMsgsForDedup = [];
+                if (conversationId) {
+                    try {
+                        recentMsgsForDedup = await this.getActiveSessionMessages(tenantId, conversationId, 4);
+                    } catch (_) {}
+                }
+                const dupCheck = detectDuplicateBotReply({
+                    candidateText: finalResponseText,
+                    recentSentEntry: this.turnCoordinator.getRecentSentReply(convKey),
+                    activeSessionMsgs: recentMsgsForDedup
+                });
+                if (dupCheck.duplicate) {
+                    console.warn(`[AutomationWorker] Envio duplicado bloqueado (${dupCheck.reason}) para conversa ${convKey}.`);
+                    return { sent: false, reason: `duplicate_${dupCheck.reason}` };
                 }
 
                 // Garante socket ativo ou acorda conexão caso tenha oscilado durante o delay de digitação
@@ -5473,6 +5626,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                         console.warn('[AutomationWorker] Aviso ao registrar mensagem pendente de fallback no BD:', saveErr.message);
                     }
                 };
+
+                if (coordOpts?.job) {
+                    coordOpts.job.dispatched = true;
+                }
 
                 if (!isReady) {
                     await deliverViaFallback(`Socket da instância ${instanceId} desconectado ou em reconexão`);
@@ -5586,9 +5743,14 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     }).eq('id', conversationId);
                     console.log(`[AutomationWorker] Transferência humana efetivada APÓS envio da resposta na conversa ${conversationId}.`);
                 }
+
+                this.turnCoordinator?.recordSentReply(convKey, finalResponseText);
+                return { sent: true, reason: null };
             }
+            return { sent: false, reason: 'missing_sock_or_text' };
         } catch (err) {
             console.error('[AutomationWorker] Falha ao registrar ou enviar resposta final no BD:', err);
+            return { sent: false, reason: err?.message || 'send_error' };
         }
     }
 }

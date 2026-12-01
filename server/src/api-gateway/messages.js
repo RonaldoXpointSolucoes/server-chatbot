@@ -4,6 +4,7 @@ import { supabase, resolveTargetJid } from '../supabase.js';
 import realtime from '../realtime-publisher/index.js';
 import AutomationWorker from '../automation-worker/agent.js';
 import { pauseAiImmediatelyForHumanOperator } from '../automation-worker/human-pause.js';
+import { formatAudioTranscriptForAi } from '../automation-worker/audio-transcriber.js';
 import { forwardInternalInstanceRequest } from './external-message-routing.js';
 
 const router = express.Router();
@@ -520,7 +521,7 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
             supabase.from('bots').select('*').eq('tenant_id', tenantId),
             supabase.from('whatsapp_instances').select('settings').eq('id', conv.instance_id).maybeSingle(),
             supabase.from('messages')
-                .select('id, text_content, sender_type, direction, timestamp')
+                .select('id, text_content, transcription, message_type, media_url, whatsapp_message_id, sender_type, direction, timestamp')
                 .eq('tenant_id', tenantId)
                 .eq('conversation_id', conversationId)
                 .neq('sender_type', 'system')
@@ -545,6 +546,10 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
         const jid = await resolveTargetJid(sock, rawTarget, tenantId);
         AutomationWorker.clearHumanPauseOverride?.(conversationId, jid, conv.contact_id, conv.instance_id);
 
+        const effectiveLastText = lastMsg.transcription
+            ? formatAudioTranscriptForAi(lastMsg.transcription)
+            : lastMsg.text_content;
+
         // 1. Prioridade para o FlowEngine (Fluxos Typebot ativos na empresa)
         try {
             const { default: FlowEngine } = await import('../flow-runtime/index.js');
@@ -553,8 +558,9 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
                 instanceId: conv.instance_id,
                 conversationId,
                 jid,
-                textMessage: lastMsg.text_content,
-                messageType: 'text',
+                textMessage: effectiveLastText,
+                mediaUrl: lastMsg.media_url || null,
+                messageType: lastMsg.message_type || 'text',
                 sock
             });
             if (handledByFlow) {
@@ -618,7 +624,12 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
             contactId: conv.contact_id,
             jid,
             phone: conv.contacts?.phone || String(jid).split('@')[0],
-            textMessage: lastMsg.text_content,
+            textMessage: effectiveLastText,
+            messageId: lastMsg.id,
+            whatsappMessageId: lastMsg.whatsapp_message_id || null,
+            messageType: lastMsg.message_type || 'text',
+            mediaUrl: lastMsg.media_url || null,
+            transcription: lastMsg.transcription || null,
             botId: selectedBot.id,
             botSettings: selectedBot,
             sock,
