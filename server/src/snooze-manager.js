@@ -1,4 +1,5 @@
 import { supabase, isTransientSupabaseError, nodeSupabaseCircuitBreaker, retryWithBackoff } from './supabase.js';
+import { buildOutboxRowFromScheduled } from './session-manager/outbox-classifier.js';
 
 class SnoozeManager {
   constructor() {
@@ -10,6 +11,7 @@ class SnoozeManager {
     console.log('[SnoozeManager] Inicializando monitor de conversas adiadas...');
     // Roda a checagem a cada 30 segundos
     this.intervalId = setInterval(() => this.checkSnoozedConversations(), 30000);
+    this.intervalId.unref?.();
     // Roda uma checagem imediata no boot
     this.checkSnoozedConversations();
   }
@@ -166,22 +168,10 @@ class SnoozeManager {
           }
 
           const dispatchNow = new Date().toISOString();
+          const outboxRow = buildOutboxRowFromScheduled(claimed, targetInstanceId, dispatchNow);
           const { error: outboxErr } = await supabase
             .from('wa_outgoing_messages')
-            .insert([{
-              tenant_id: claimed.tenant_id,
-              instance_id: targetInstanceId,
-              chat_jid: claimed.chat_jid,
-              content: claimed.message_text,
-              media_url: claimed.media_url || null,
-              media_type: claimed.media_type || null,
-              status: 'pending',
-              priority: 5,
-              attempts: 0,
-              max_attempts: 3,
-              scheduled_at: dispatchNow,
-              created_at: dispatchNow
-            }]);
+            .insert([outboxRow]);
 
           if (outboxErr) throw outboxErr;
 

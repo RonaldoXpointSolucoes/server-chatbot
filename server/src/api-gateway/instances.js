@@ -2,6 +2,7 @@ import express from 'express';
 import sessionManager, { isSocketOpen, isInstanceAllowedForNode } from '../session-manager/index.js';
 import queueProcessor from '../session-manager/queue-processor.js';
 import { supabase, NODE_ID, resolveTargetJid, retryWithBackoff } from '../supabase.js';
+import { BoundedMap } from '../utils/boundedCache.js';
 import { activePairingAttempts, logAndNotifyConnectionEvent } from '../event-processor/connection-notifier.js';
 import { beginConnectionAttempt, getConnectionDiagnostics, connectDecision, shouldClearCredentials, connectionProgress, diagnosticLogDetails } from '../session-manager/connection-lifecycle.js';
 import { recordStructuredEvent } from '../diagnostics/telemetry.js';
@@ -28,14 +29,20 @@ const router = express.Router();
 const pendingConnectionStarts = new Set();
 const connectionSnapshot = instanceId => sessionConnectionDiagnostics(sessionManager, instanceId);
 
-// Cache em memória (TTL 120s) para metadados de autenticação de instâncias, eliminando round-trip ao Supabase em cada requisição /invoke ou /status
-const instanceAuthCache = new Map();
+// Cache em memória (TTL 120s, teto 2000 entradas) para metadados de autenticação de instâncias, eliminando round-trip ao Supabase em cada requisição /invoke ou /status
+const instanceAuthCache = new BoundedMap(2000);
 const INSTANCE_AUTH_CACHE_TTL_MS = 120 * 1000;
 
 const requireTenant = async (req, res, next) => {
     const tenantId = req.headers['x-tenant-id'];
     const apiKey = req.headers['apikey'];
-    const isMasterKey = apiKey === 'chatboot-secret-key' || apiKey === '356c087d9-4073-4ceb-986a-09083992518c' || apiKey === 'INTERNAL_KEY';
+    const configuredMasterKeys = [
+        process.env.VITE_EVOLUTION_GLOBAL_API_KEY,
+        process.env.INTERNAL_MASTER_API_KEY,
+        process.env.SUPABASE_SERVICE_ROLE_KEY
+    ].filter(Boolean);
+    const isMasterKey = Boolean(apiKey && configuredMasterKeys.includes(apiKey));
+    const isLegacyTenantKey = apiKey === 'chatboot-secret-key' || apiKey === '356c087d9-4073-4ceb-986a-09083992518c';
 
     const instanceId = req.params.instanceId;
     if (instanceId) {
@@ -91,7 +98,8 @@ const requireTenant = async (req, res, next) => {
 
         // Se a chamada enviar a chave API (integração externa), valida com a api_key da instância.
         if (apiKey && data.api_key) {
-             if (data.api_key !== apiKey && !isMasterKey) return res.status(401).json({ error: 'Invalid API Key provided for this instance' });
+             const allowLegacyScoped = isLegacyTenantKey && (matchesTenant || isStandalone);
+             if (data.api_key !== apiKey && !isMasterKey && !allowLegacyScoped) return res.status(401).json({ error: 'Invalid API Key provided for this instance' });
         }
     } else {
         if (!tenantId && !isMasterKey) return res.status(400).json({ error: 'x-tenant-id header missing' });

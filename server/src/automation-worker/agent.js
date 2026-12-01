@@ -6,6 +6,7 @@ import { getBrPhoneVariations, getCanonicalBrPhone } from '../event-processor/he
 import { gastrofoodCache } from './gastrofood-cache.js';
 import { normalizeUrlsInText } from '../flow-runtime/url-helper.js';
 import { decryptGeminiKey } from '../utils/geminiVault.js';
+import { BoundedMap, BoundedSet } from '../utils/boundedCache.js';
 import {
   semanticChunkDocument,
   computeNormalizedHash,
@@ -125,10 +126,10 @@ class GeminiCircuitBreakerManager {
 
 const geminiCircuitBreaker = new GeminiCircuitBreakerManager();
 
-// Blacklist temporária em memória para chaves que retornaram 401/403 (evita bombardeio de requisições falhas)
-const invalidGeminiKeysBlacklist = new Set();
-const geminiAuthWarnTracker = new Map();
-const botRouterWarnTracker = new Map();
+// Blacklist temporária em memória para chaves que retornaram 401/403 (evita bombardeio de requisições falhas, com teto)
+const invalidGeminiKeysBlacklist = new BoundedSet(500);
+const geminiAuthWarnTracker = new BoundedMap(1000);
+const botRouterWarnTracker = new BoundedMap(1000);
 
 function blacklistGeminiKey(key, reason = 'Falha 401/403 ou credenciais inválidas') {
   if (!key || typeof key !== 'string') return;
@@ -790,12 +791,13 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
 
     if (hasSteps) {
         if (normId) {
-            await supabase
-                .from('cardapio_passos')
-                .delete()
-                .eq('tenant_id', tenantId)
-                .eq('id', `no_steps_${normId}`)
-                .catch(() => {});
+            try {
+                await supabase
+                    .from('cardapio_passos')
+                    .delete()
+                    .eq('tenant_id', tenantId)
+                    .eq('id', `no_steps_${normId}`);
+            } catch {}
         }
 
         const passosToUpsert = passos.map((ps, idx) => ({
@@ -2029,9 +2031,14 @@ class AutomationWorker {
                 if (contactInfo?.id) {
                     supabase.from('contacts').update({
                         bot_paused_until: pauseUntil
-                    }).eq('id', contactInfo.id).catch(err => {
-                        console.warn('[AvisoImpressao] Erro ao salvar bot_paused_until no contato:', err.message);
-                    });
+                    }).eq('id', contactInfo.id).then(
+                        ({ error }) => {
+                            if (error) console.warn('[AvisoImpressao] Erro ao salvar bot_paused_until no contato:', error.message);
+                        },
+                        (err) => {
+                            console.warn('[AvisoImpressao] Erro ao salvar bot_paused_until no contato:', err?.message || err);
+                        }
+                    );
                 }
             }
 

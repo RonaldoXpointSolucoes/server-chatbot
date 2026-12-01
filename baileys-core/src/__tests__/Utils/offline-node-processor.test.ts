@@ -67,6 +67,7 @@ describe('makeOfflineNodeProcessor', () => {
 			const callIds: string[] = []
 			const receiptIds: string[] = []
 			const notificationIds: string[] = []
+			const statusIds: string[] = []
 
 			const handlers = new Map<MessageType, (node: BinaryNode) => Promise<void>>([
 				[
@@ -92,6 +93,12 @@ describe('makeOfflineNodeProcessor', () => {
 					async n => {
 						notificationIds.push(n.attrs.id!)
 					}
+				],
+				[
+					'status',
+					async n => {
+						statusIds.push(n.attrs.id!)
+					}
 				]
 			])
 
@@ -100,12 +107,14 @@ describe('makeOfflineNodeProcessor', () => {
 			processor.enqueue('call', makeNode('call-1', 'call'))
 			processor.enqueue('receipt', makeNode('rcpt-1', 'receipt'))
 			processor.enqueue('notification', makeNode('notif-1', 'notification'))
+			processor.enqueue('status', makeNode('status-1', 'status'))
 
 			await new Promise(r => setTimeout(r, 10))
 			expect(messageIds).toEqual(['msg-1'])
 			expect(callIds).toEqual(['call-1'])
 			expect(receiptIds).toEqual(['rcpt-1'])
 			expect(notificationIds).toEqual(['notif-1'])
+			expect(statusIds).toEqual(['status-1'])
 		})
 	})
 
@@ -313,6 +322,42 @@ describe('makeOfflineNodeProcessor', () => {
 			await new Promise(r => setTimeout(r, 10))
 			expect(processed).toEqual(['msg-1', 'msg-3'])
 			expect(mockOnUnexpectedError).toHaveBeenCalledTimes(2)
+		})
+
+		it('resets isProcessing in finally if yieldToEventLoop throws unexpectedly', async () => {
+			const processed: string[] = []
+			let failNextYield = true
+			const processor = makeOfflineNodeProcessor(
+				new Map([
+					[
+						'message',
+						async n => {
+							processed.push(n.attrs.id!)
+						}
+					]
+				]),
+				{
+					isWsOpen: () => isWsOpen,
+					onUnexpectedError: mockOnUnexpectedError,
+					yieldToEventLoop: async () => {
+						if (failNextYield) {
+							failNextYield = false
+							throw new Error('yield failure')
+						}
+					}
+				},
+				1
+			)
+
+			processor.enqueue('message', makeNode('m1'))
+			processor.enqueue('message', makeNode('m2'))
+			await new Promise(r => setTimeout(r, 20))
+			expect(processed).toEqual(['m1'])
+
+			// Enqueueing again after loop failure must recover instead of deadlocking with isProcessing=true
+			processor.enqueue('message', makeNode('m3'))
+			await new Promise(r => setTimeout(r, 20))
+			expect(processed).toEqual(['m1', 'm2', 'm3'])
 		})
 	})
 })

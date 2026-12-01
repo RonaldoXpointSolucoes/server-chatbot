@@ -22,6 +22,7 @@ import {
     parseCoordinate
 } from './public-rest-helpers.js';
 import { getBrPhoneVariants } from '../utils/brPhone.js';
+import { BoundedMap } from '../utils/boundedCache.js';
 import multer from 'multer';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -46,7 +47,7 @@ export function createPublicRestRouter({
 const router = express.Router();
 const routeExternalMessage = createExternalMessageRouting({ nodeId, isInstanceAllowed, alphaUrl });
 const audit = externalAudit || createExternalApiAudit({ supabase, sessionManager, persistSystemLog });
-const clientReportRateLimit = new Map();
+const clientReportRateLimit = new BoundedMap(2000);
 
 // Helper de obtenção de socket com retry, auto-reconnect e backoff inteligente
 async function getSocketWithRetry(tenantId, instanceId, maxRetries = 1) {
@@ -108,8 +109,8 @@ const API_FAST_SEND_OPTIONS = {
     sendTimeoutMs: 10000
 };
 
-// Cache em memória para instâncias resolvidas (TTL 60s)
-const instanceResolutionCache = new Map();
+// Cache em memória para instâncias resolvidas (TTL 60s, teto 2000 entradas)
+const instanceResolutionCache = new BoundedMap(2000);
 const INSTANCE_CACHE_TTL_MS = 60000;
 
 async function markAutomationSent(instanceId, msgResult) {
@@ -1617,90 +1618,98 @@ router.post(['/message/probe', '/message/probe/:instance'], requireApiKey, route
 });
 
 router.post(['/api/v1/public/client-report', '/public/client-report'], async (req, res) => {
-    res.locals.externalAuditSkipStatus = true;
-    const rawIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || 'N/A';
-    const clientIp = String(rawIp).split(',')[0].trim();
-    const rateKey = `cr:${clientIp}`;
-    const now = Date.now();
-    const prevRate = clientReportRateLimit.get(rateKey) || [];
-    const recentRate = prevRate.filter((ts) => (now - ts) < 60000);
-    if (recentRate.length >= 15) {
-        return res.status(429).json({
-            error: 'Limite de envios de diagnóstico por minuto atingido.',
-            code: 'CLIENT_REPORT_RATE_LIMIT'
+    try {
+        res.locals.externalAuditSkipStatus = true;
+        const rawIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || 'N/A';
+        const clientIp = String(rawIp).split(',')[0].trim();
+        const rateKey = `cr:${clientIp}`;
+        const now = Date.now();
+        const prevRate = clientReportRateLimit.get(rateKey) || [];
+        const recentRate = prevRate.filter((ts) => (now - ts) < 60000);
+        if (recentRate.length >= 15) {
+            return res.status(429).json({
+                error: 'Limite de envios de diagnóstico por minuto atingido.',
+                code: 'CLIENT_REPORT_RATE_LIMIT'
+            });
+        }
+        recentRate.push(now);
+        clientReportRateLimit.set(rateKey, recentRate);
+
+        const apiKey = extractPublicApiKey(req.headers, req.query) || String(req.body?.api_key || '').trim();
+        const instanceRef = String(req.body?.instance_id || req.body?.instance || req.params?.instance || '').trim();
+        if (!apiKey || !instanceRef) {
+            return res.status(401).json({
+                error: 'Unauthorized client diagnostic report.',
+                code: 'UNAUTHORIZED_CLIENT_REPORT'
+            });
+        }
+
+        const inst = await resolveInstanceSmart(instanceRef);
+        let authorized = Boolean(inst?.id && inst.api_key && inst.api_key === apiKey);
+        if (!authorized && inst?.tenant_id) {
+            const { data: comp } = await supabase
+                .from('companies')
+                .select('global_api_key')
+                .eq('id', inst.tenant_id)
+                .maybeSingle();
+            authorized = Boolean(comp?.global_api_key && comp.global_api_key === apiKey);
+        }
+
+        if (!authorized || !inst?.id) {
+            return res.status(401).json({
+                error: 'Unauthorized client diagnostic report.',
+                code: 'UNAUTHORIZED_CLIENT_REPORT'
+            });
+        }
+
+        const diagnosisCode = String(req.body?.diagnosis_code || 'CLIENT_EXTERNAL_FAULT').slice(0, 64).toUpperCase();
+        const advice = CLIENT_REPORT_ADVICE[diagnosisCode] || {
+            severity: 'warn',
+            treated: redactDiagnosticSecrets(req.body?.client_message || 'Falha isolada reportada pela máquina do cliente ao tentar comunicar com a API.', [apiKey]).slice(0, 400),
+            action: 'Analisar as métricas de DNS, TLS, proxy e timeout registradas no laudo da estação do cliente.'
+        };
+
+        const source = String(req.body?.source || 'external_station_probe').slice(0, 80);
+        const reportedVia = String(req.body?.reported_via || 'direct_node').slice(0, 40);
+        const clientSummary = redactDiagnosticSecrets(req.body?.client_message || advice.treated, [apiKey]).slice(0, 400);
+        const metrics = req.body?.metrics && typeof req.body.metrics === 'object' ? req.body.metrics : {};
+        const traceId = String(req.traceId || req.body?.trace_id || `PROBE-${Date.now().toString(36).toUpperCase()}`);
+
+        const { whatsappDelivery } = await audit.persistClientReport({
+            inst,
+            diagnosisCode,
+            severity: advice.severity,
+            clientSummary,
+            recommendedAction: advice.action,
+            treatedMessage: advice.treated,
+            source,
+            reportedVia,
+            clientIp: String(req.body?.client_ip || clientIp),
+            userAgent: String(req.headers['user-agent'] || '').slice(0, 180),
+            metrics,
+            checks: Array.isArray(req.body?.checks) ? req.body.checks.slice(0, 12) : [],
+            traceId,
+            rawExtra: req.body?.extra_detail ? String(req.body.extra_detail) : ''
+        });
+
+        return res.json({
+            ok: true,
+            trace_id: traceId,
+            instance_id: inst.id,
+            display_name: inst.display_name,
+            diagnosis_code: diagnosisCode,
+            treated_message: advice.treated,
+            recommended_action: advice.action,
+            notified_support: Boolean(whatsappDelivery?.sent),
+            whatsapp_delivery: whatsappDelivery
+        });
+    } catch (err) {
+        console.error('[API Gateway] [/public/client-report] Erro inesperado:', err?.message || err);
+        return res.status(500).json({
+            ok: false,
+            error: 'Erro interno ao processar diagnóstico do cliente.'
         });
     }
-    recentRate.push(now);
-    clientReportRateLimit.set(rateKey, recentRate);
-
-    const apiKey = extractPublicApiKey(req.headers, req.query) || String(req.body?.api_key || '').trim();
-    const instanceRef = String(req.body?.instance_id || req.body?.instance || req.params?.instance || '').trim();
-    if (!apiKey || !instanceRef) {
-        return res.status(401).json({
-            error: 'Unauthorized client diagnostic report.',
-            code: 'UNAUTHORIZED_CLIENT_REPORT'
-        });
-    }
-
-    const inst = await resolveInstanceSmart(instanceRef);
-    let authorized = Boolean(inst?.id && inst.api_key && inst.api_key === apiKey);
-    if (!authorized && inst?.tenant_id) {
-        const { data: comp } = await supabase
-            .from('companies')
-            .select('global_api_key')
-            .eq('id', inst.tenant_id)
-            .maybeSingle();
-        authorized = Boolean(comp?.global_api_key && comp.global_api_key === apiKey);
-    }
-
-    if (!authorized || !inst?.id) {
-        return res.status(401).json({
-            error: 'Unauthorized client diagnostic report.',
-            code: 'UNAUTHORIZED_CLIENT_REPORT'
-        });
-    }
-
-    const diagnosisCode = String(req.body?.diagnosis_code || 'CLIENT_EXTERNAL_FAULT').slice(0, 64).toUpperCase();
-    const advice = CLIENT_REPORT_ADVICE[diagnosisCode] || {
-        severity: 'warn',
-        treated: redactDiagnosticSecrets(req.body?.client_message || 'Falha isolada reportada pela máquina do cliente ao tentar comunicar com a API.', [apiKey]).slice(0, 400),
-        action: 'Analisar as métricas de DNS, TLS, proxy e timeout registradas no laudo da estação do cliente.'
-    };
-
-    const source = String(req.body?.source || 'external_station_probe').slice(0, 80);
-    const reportedVia = String(req.body?.reported_via || 'direct_node').slice(0, 40);
-    const clientSummary = redactDiagnosticSecrets(req.body?.client_message || advice.treated, [apiKey]).slice(0, 400);
-    const metrics = req.body?.metrics && typeof req.body.metrics === 'object' ? req.body.metrics : {};
-    const traceId = String(req.traceId || req.body?.trace_id || `PROBE-${Date.now().toString(36).toUpperCase()}`);
-
-    const { whatsappDelivery } = await audit.persistClientReport({
-        inst,
-        diagnosisCode,
-        severity: advice.severity,
-        clientSummary,
-        recommendedAction: advice.action,
-        treatedMessage: advice.treated,
-        source,
-        reportedVia,
-        clientIp: String(req.body?.client_ip || clientIp),
-        userAgent: String(req.headers['user-agent'] || '').slice(0, 180),
-        metrics,
-        checks: Array.isArray(req.body?.checks) ? req.body.checks.slice(0, 12) : [],
-        traceId,
-        rawExtra: req.body?.extra_detail ? String(req.body.extra_detail) : ''
-    });
-
-    return res.json({
-        ok: true,
-        trace_id: traceId,
-        instance_id: inst.id,
-        display_name: inst.display_name,
-        diagnosis_code: diagnosisCode,
-        treated_message: advice.treated,
-        recommended_action: advice.action,
-        notified_support: Boolean(whatsappDelivery?.sent),
-        whatsapp_delivery: whatsappDelivery
-    });
 });
 
 // Rotas de compatibilidade para integradores de Bots (Typebot, EvolutionBot, Dify, Flowise, n8n, etc.)

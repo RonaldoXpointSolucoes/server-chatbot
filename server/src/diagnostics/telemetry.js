@@ -1,6 +1,7 @@
 import { monitorEventLoopDelay } from 'perf_hooks';
 import sessionManager from '../session-manager/index.js';
 import { getConnectionDiagnostics } from '../session-manager/connection-lifecycle.js';
+import { BoundedMap } from '../utils/boundedCache.js';
 
 // Monitor nativo de Event Loop do Node.js (resolução de 10ms) com janela deslizante de 15s
 let eldMonitor = null;
@@ -45,8 +46,8 @@ const MAX_HISTORY = 100;
 const snapshotHistory = [];
 const eventHistory = [];
 
-// Contadores de instâncias para detecção de tempestade de reconexões
-const instanceReconnectStats = new Map();
+// Contadores de instâncias para detecção de tempestade de reconexões (teto 500 instâncias)
+const instanceReconnectStats = new BoundedMap(500);
 
 /**
  * Registra um evento de conexão/desconexão para rastreamento de reconnect storm

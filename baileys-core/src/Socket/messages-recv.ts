@@ -6,7 +6,6 @@ import { proto } from '../../WAProto/index.js'
 import {
 	DEFAULT_CACHE_TTLS,
 	KEY_BUNDLE_TYPE,
-	MIN_PREKEY_COUNT,
 	PLACEHOLDER_MAX_AGE_SECONDS,
 	STATUS_EXPIRY_SECONDS
 } from '../Defaults'
@@ -44,6 +43,7 @@ import {
 	getStatusFromReceiptType,
 	getPlatformType,
 	handleIdentityChange,
+	handleServerEncryptNotification,
 	hkdf,
 	makeShortcakeFlow,
 	MISSING_KEYS_ERROR_TEXT,
@@ -805,24 +805,12 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	const handleEncryptNotification = async (node: BinaryNode) => {
 		const from = node.attrs.from
 		if (from === S_WHATSAPP_NET) {
-			const stanzaId = node.attrs.id
-			if (stanzaId && inFlightPreKeyLow.has(stanzaId)) {
-				return
-			}
-
-			const countChild = getBinaryNodeChild(node, 'count')
-			const count = +countChild!.attrs.value!
-			const shouldUploadMorePreKeys = count < MIN_PREKEY_COUNT
-
-			logger.debug({ count, shouldUploadMorePreKeys }, 'recv pre-key count')
-			if (shouldUploadMorePreKeys) {
-				if (stanzaId) inFlightPreKeyLow.add(stanzaId)
-				try {
-					await uploadPreKeys()
-				} finally {
-					if (stanzaId) inFlightPreKeyLow.delete(stanzaId)
-				}
-			}
+			await handleServerEncryptNotification(node, {
+				query,
+				uploadPreKeys,
+				inFlightPreKeyLow,
+				logger
+			})
 		} else {
 			const result = await handleIdentityChange(node, {
 				meId: authState.creds.me?.id,
@@ -1357,6 +1345,17 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		await msgRetryCache.set(key, newValue)
 	}
 
+	const acceptRetryIds = async (ids: string[], participant: string) => {
+		const accepted: string[] = []
+		for (const id of ids) {
+			if (id && (await willSendMessageAgain(id, participant))) {
+				accepted.push(id)
+				await updateSendMessageAgainCount(id, participant)
+			}
+		}
+		return accepted
+	}
+
 	const sendMessagesAgain = async (
 		key: WAMessageKey,
 		ids: string[],
@@ -1484,11 +1483,11 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		)
 
 		for (const [i, msg] of msgs.entries()) {
-			if (!ids[i]) continue
+			const id = ids[i]
+			if (!id) continue
 
-			if (msg && (await willSendMessageAgain(ids[i], participant))) {
-				await updateSendMessageAgainCount(ids[i], participant)
-				const msgRelayOpts: MessageRelayOptions = { messageId: ids[i] }
+			if (msg) {
+				const msgRelayOpts: MessageRelayOptions = { messageId: id }
 
 				if (sendToAll) {
 					msgRelayOpts.useUserDevicesCache = false
@@ -1501,7 +1500,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 				await relayMessage(key.remoteJid!, msg, msgRelayOpts)
 			} else {
-				logger.debug({ jid: key.remoteJid, id: ids[i] }, 'recv retry request, but message not available')
+				logger.debug({ jid: key.remoteJid, id }, 'recv retry request, but message not available')
 			}
 		}
 	}
@@ -1569,23 +1568,23 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						// correctly set who is asking for the retry
 						key.participant = key.participant || attrs.from
 						const retryNode = getBinaryNodeChild(node, 'retry')
-						if (ids[0] && key.participant && (await willSendMessageAgain(ids[0], key.participant))) {
-							if (key.fromMe) {
-								try {
-									await updateSendMessageAgainCount(ids[0], key.participant)
-									logger.debug({ attrs, key }, 'recv retry request')
-									await sendMessagesAgain(key, ids, retryNode!, node)
-								} catch (error: unknown) {
-									logger.error(
-										{ key, ids, trace: error instanceof Error ? error.stack : 'Unknown error' },
-										'error in sending message again'
-									)
-								}
-							} else {
-								logger.info({ attrs, key }, 'recv retry for not fromMe message')
+						if (!key.fromMe) {
+							logger.info({ attrs, key }, 'recv retry for not fromMe message')
+							return
+						}
+						try {
+							const acceptedIds = key.participant ? await acceptRetryIds(ids, key.participant) : []
+							if (acceptedIds.length === 0) {
+								logger.info({ attrs, key }, 'will not send message again, as sent too many times')
+								return
 							}
-						} else {
-							logger.info({ attrs, key }, 'will not send message again, as sent too many times')
+							logger.debug({ attrs, key }, 'recv retry request')
+							await sendMessagesAgain(key, acceptedIds, retryNode!, node)
+						} catch (error: unknown) {
+							logger.error(
+								{ key, ids, trace: error instanceof Error ? error.stack : 'Unknown error' },
+								'error in sending message again'
+							)
 						}
 					}
 				})
@@ -2014,12 +2013,25 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
+	// Some accounts now get contacts' statuses as a top-level <status> stanza
+	// instead of <message from="status@broadcast">. It isn't decoded here, but it
+	// must be acked: otherwise the server ends the stream ~50 minutes later with
+	// <stream:error><ack class="status"/></stream:error> and redelivers it on reconnect.
+	const handleStatus = async (node: BinaryNode) => {
+		try {
+			await sendMessageAck(node)
+		} catch (error: unknown) {
+			onUnexpectedError(error instanceof Error ? error : new Error(String(error)), 'acking status stanza')
+		}
+	}
+
 	const offlineNodeProcessor = makeOfflineNodeProcessor(
 		new Map<MessageType, (node: BinaryNode) => Promise<void>>([
 			['message', handleMessage],
 			['call', handleCall],
 			['receipt', handleReceipt],
-			['notification', handleNotification]
+			['notification', handleNotification],
+			['status', handleStatus]
 		]),
 		{
 			isWsOpen: () => ws.isOpen,
@@ -2092,6 +2104,12 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		} catch (err: any) {
 			logger.warn({ err: err?.message || err }, 'failed processing incoming notification node')
 		}
+	})
+
+	ws.on('CB:status', async (node: BinaryNode) => {
+		await processNode('status', node, 'acking status stanza', handleStatus).catch(error =>
+			onUnexpectedError(error instanceof Error ? error : new Error(String(error)), 'acking status stanza')
+		)
 	})
 	ws.on('CB:ack,class:message', (node: BinaryNode) => {
 		handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'))

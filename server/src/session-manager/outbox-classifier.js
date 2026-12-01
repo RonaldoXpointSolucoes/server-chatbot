@@ -43,3 +43,33 @@ export function resolveOutboxMediaSpec(msg = {}) {
         explicitMessageType
     };
 }
+
+/**
+ * Converte um registro de `scheduled_messages` no payload canônico da tabela `wa_outgoing_messages`.
+ */
+export function buildOutboxRowFromScheduled(claimed = {}, targetInstanceId, nowIso = new Date().toISOString()) {
+    const hasMedia = Boolean(claimed?.media_url);
+    const normalizedMediaType = claimed?.media_type ? String(claimed.media_type).trim().toLowerCase() : null;
+    const rawPhoneDigits = String(claimed?.contact_phone || '').replace(/\D/g, '');
+    const chatJid = claimed?.chat_jid || (rawPhoneDigits ? `${rawPhoneDigits}@s.whatsapp.net` : null);
+
+    return {
+        tenant_id: claimed?.tenant_id,
+        instance_id: targetInstanceId,
+        chat_jid: chatJid,
+        message_type: hasMedia ? 'media' : 'text',
+        body: claimed?.message_text ?? '',
+        media_url: claimed?.media_url || null,
+        response_type: 'STANDARD',
+        options: {
+            ...(claimed?.id ? { scheduledMessageId: claimed.id } : {}),
+            ...(hasMedia && normalizedMediaType ? { messageType: normalizedMediaType } : {}),
+            ...(hasMedia && claimed?.media_name ? { fileName: claimed.media_name } : {})
+        },
+        status: 'pending',
+        priority: 5,
+        attempts: 0,
+        scheduled_at: nowIso,
+        created_at: nowIso
+    };
+}

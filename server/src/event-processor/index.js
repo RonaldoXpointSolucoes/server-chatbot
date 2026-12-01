@@ -119,6 +119,7 @@ class EventProcessor {
 
     async reconcileMissingMessages() {
         try {
+            if (process.env.NODE_TEST_CONTEXT || process.env.IS_LOCAL_DEV === 'true' || process.env.DISABLE_AUTO_START_SESSIONS === 'true') return;
             if (nodeSupabaseCircuitBreaker.isCircuitOpen()) return;
             if (!this.reconciliationAttempts) {
                 this.reconciliationAttempts = new Set();
@@ -495,18 +496,18 @@ class EventProcessor {
                 // Ignora stubs de falha de descriptografia (ex: Message absent from node) na validação do cache,
                 // permitindo que o retry natural do WhatsApp/Baileys seja processado com sucesso.
                 const isDecryptionFailureStub = msg.messageStubType && !msg.message;
-                const isHistorySync = m.type === 'append' || m.type === 'reconcile';
+                const isBulkHistoryDump = m.isHistorySyncDump === true;
 
-                // Calcula a idade da mensagem para NUNCA descartar mensagens recentes (minutos/poucas horas atrás).
-                // O Baileys usa m.type = 'append' para mensagens enviadas pelo próprio celular (fromMe) e mensagens entregues pós-reconexão!
+                // Calcula a idade da mensagem para NUNCA descartar mensagens offline reais atrasadas (pós-reconexão).
+                // O Baileys usa m.type = 'append' tanto para offline catch-up quanto para histórico; apenas dumps de
+                // messaging-history.set (>4h) devem respeitar sync_history=false / is_api_only=true.
                 const rawTimestamp = typeof msg.messageTimestamp === 'number'
                     ? msg.messageTimestamp
                     : (msg.messageTimestamp?.low || Math.floor(Date.now() / 1000));
                 const msgAgeSecs = Math.floor(Date.now() / 1000) - rawTimestamp;
                 const isAncientHistory = msgAgeSecs > 4 * 3600; // Mais de 4 horas
 
-                // Apenas ignora se for histórico verdadeiramente antigo (> 4h) E sync_history for false E não for fromMe recente
-                if ((instanceConfig.sync_history === false || instanceConfig.is_api_only === true) && isHistorySync && isAncientHistory && !msg.key?.fromMe) {
+                if ((instanceConfig.sync_history === false || instanceConfig.is_api_only === true) && isBulkHistoryDump && isAncientHistory && !msg.key?.fromMe) {
                     console.log(`[EventProcessor] Ignorando payload de histórico antigo/legado (${Math.round(msgAgeSecs / 3600)}h atrás) para instância ${instanceId}. ID: ${msgId}`);
                     continue;
                 }
@@ -2543,7 +2544,7 @@ class EventProcessor {
                     // Processa em lotes de 100 mensagens por vez para alta performance sem travar a CPU
                     for (let i = 0; i < chronologicMessages.length; i += 100) {
                         const chunk = chronologicMessages.slice(i, i + 100);
-                        await this.handleMessageUpsert(tenantId, instanceId, sock, { messages: chunk, type: 'append' });
+                        await this.handleMessageUpsert(tenantId, instanceId, sock, { messages: chunk, type: 'append', isHistorySyncDump: true });
                         await new Promise(r => setTimeout(r, 50));
                     }
 
@@ -3157,7 +3158,9 @@ class EventProcessor {
     }
 }
 
-const defaultEventProcessor = new EventProcessor();
+const defaultEventProcessor = new EventProcessor({
+    startBackgroundLoops: !process.env.NODE_TEST_CONTEXT
+});
 
 // Pontes estáticas na classe EventProcessor para garantir compatibilidade polimórfica total
 // (evita quebra se módulos importarem EventProcessor como classe ou default como instância)

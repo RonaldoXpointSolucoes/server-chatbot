@@ -29,6 +29,7 @@ import {
 	buildPairingQRData,
 	bytesToCrockford,
 	configureSuccessfulPairing,
+	createOfflineBatchController,
 	Curve,
 	derivePairingCodeKey,
 	generateLoginNode,
@@ -38,6 +39,7 @@ import {
 	getCompanionPlatformId,
 	getErrorCodeFromStreamError,
 	getNextPreKeysNode,
+	getPreKeyRefillCount,
 	makeEventBuffer,
 	makeNoiseHandler,
 	promiseTimeout,
@@ -243,7 +245,7 @@ export const makeSocket = (config: SocketConfig) => {
 		})
 		const digestNode = getBinaryNodeChild(res, 'digest')
 		if (!digestNode) {
-			await uploadPreKeys()
+			await uploadPreKeys(INITIAL_PREKEY_COUNT)
 			throw new Error('encrypt/get digest returned no digest node')
 		}
 	}
@@ -391,6 +393,17 @@ export const makeSocket = (config: SocketConfig) => {
 	let keepAliveReq: NodeJS.Timeout
 	let qrTimer: NodeJS.Timeout
 	let closed = false
+
+	const offlineBatchController = createOfflineBatchController({
+		sendBatchRequest: () =>
+			sendNode({
+				tag: 'ib',
+				attrs: {},
+				content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
+			}),
+		isClosed: () => closed,
+		logger
+	})
 
 	const socketEndHandlers: Array<(error: Error | undefined) => void | Promise<void>> = []
 
@@ -555,16 +568,14 @@ export const makeSocket = (config: SocketConfig) => {
 
 	const uploadPreKeysToServerIfRequired = async () => {
 		try {
-			let count = 0
 			const preKeyCount = await getAvailablePreKeysOnServer()
-			if (preKeyCount === 0) count = INITIAL_PREKEY_COUNT
-			else count = MIN_PREKEY_COUNT
+			const count = getPreKeyRefillCount(preKeyCount)
 			const { exists: currentPreKeyExists, currentPreKeyId } = await verifyCurrentPreKeyExists()
 
 			logger.info(`${preKeyCount} pre-keys found on server`)
 			logger.info(`Current prekey ID: ${currentPreKeyId}, exists in storage: ${currentPreKeyExists}`)
 
-			const lowServerCount = preKeyCount <= count
+			const lowServerCount = preKeyCount <= MIN_PREKEY_COUNT
 			const missingCurrentPreKey = !currentPreKeyExists && currentPreKeyId > 0
 
 			const shouldUpload = lowServerCount || missingCurrentPreKey
@@ -635,10 +646,12 @@ export const makeSocket = (config: SocketConfig) => {
 
 		clearInterval(keepAliveReq)
 		clearTimeout(qrTimer)
+		offlineBatchController.dispose()
 
 		ws.removeAllListeners('close')
 		ws.removeAllListeners('open')
 		ws.removeAllListeners('message')
+		ws.off('frame', offlineBatchController.onFrame)
 
 		signalRepository.close?.()
 
@@ -1011,17 +1024,11 @@ export const makeSocket = (config: SocketConfig) => {
 		void end(new Boom('Multi-device beta not joined', { statusCode: DisconnectReason.multideviceMismatch }))
 	})
 
+	ws.on('frame', offlineBatchController.onFrame)
+
 	ws.on('CB:ib,,offline_preview', async (node: BinaryNode) => {
-		logger.info('offline preview received', JSON.stringify(node))
-		try {
-			await sendNode({
-				tag: 'ib',
-				attrs: {},
-				content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
-			})
-		} catch (err: any) {
-			logger.warn({ err: err?.message || err }, 'failed to send offline_preview response')
-		}
+		logger.info({ offlinePreview: node.content ?? node.attrs }, 'offline preview received')
+		await offlineBatchController.onOfflinePreview()
 	})
 
 	ws.on('CB:ib,,edge_routing', (node: BinaryNode) => {
@@ -1047,6 +1054,7 @@ export const makeSocket = (config: SocketConfig) => {
 
 	// called when all offline notifs are handled
 	ws.on('CB:ib,,offline', (node: BinaryNode) => {
+		offlineBatchController.onOfflineComplete()
 		const child = getBinaryNodeChild(node, 'offline')
 		const offlineNotifs = +(child?.attrs.count || 0)
 

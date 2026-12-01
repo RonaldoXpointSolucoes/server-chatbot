@@ -1,14 +1,15 @@
 import { supabase, retryWithBackoff } from '../supabase.js';
 import sessionManager, { isSocketOpen } from '../session-manager/index.js';
 import { diagnosticLogDetails, getConnectionDiagnostics } from '../session-manager/connection-lifecycle.js';
+import { BoundedMap } from '../utils/boundedCache.js';
 
-// Cache para prevenção estrita de loops e spam (TTL de 2 minutos por evento/instância)
-const notificationCooldownMap = new Map();
+// Cache para prevenção estrita de loops e spam (TTL de 2 minutos por evento/instância, teto 2000 entradas)
+const notificationCooldownMap = new BoundedMap(2000);
 const COOLDOWN_MS = 120000; // 2 minutos
 
 // Rastreamento estrito de tentativas de pareamento ativas (QR Code ou Pairing Code gerados nos últimos 5 minutos)
 // Garante que mensagens no WhatsApp NUNCA sejam disparadas por reboots de servidor, leases ou reconexões automáticas.
-export const activePairingAttempts = new Map();
+export const activePairingAttempts = new BoundedMap(1000);
 const PAIRING_EXPIRY_MS = 300000; // 5 minutos
 
 // Número oficial da caixa Suporte X-Point (11 4135-1987)

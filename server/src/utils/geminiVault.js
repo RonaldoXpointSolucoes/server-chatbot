@@ -1,15 +1,16 @@
 import crypto from 'crypto';
+import { BoundedMap } from './boundedCache.js';
 
 const VAULT_PREFIX = 'ENCv1:';
 const SHIELD_TOKEN_PREFIX = 'cbshield_v1_';
 
-// Cache em memória RAM de curta duração (60s) para evitar leituras repetitivas no banco
-const tenantKeyMemoryCache = new Map();
+// Cache em memória RAM de curta duração (60s, teto 1000 tenants) para evitar leituras repetitivas no banco
+const tenantKeyMemoryCache = new BoundedMap(1000);
 const CACHE_TTL_MS = 60 * 1000;
 
-// Rate Limiter & Banimento Automático de IPs Abusivos
-const ipRateWindows = new Map();
-const bannedIps = new Map();
+// Rate Limiter & Banimento Automático de IPs Abusivos (com teto em memória)
+const ipRateWindows = new BoundedMap(5000);
+const bannedIps = new BoundedMap(2000);
 const RATE_WINDOW_MS = 60 * 1000;
 const MAX_REQ_PER_MIN = 20;
 const BAN_DURATION_MS = 15 * 60 * 1000; // 15 minutos de bloqueio para IPs que tentarem flood/ataque

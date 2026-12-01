@@ -148,7 +148,6 @@ function interceptConsole() {
         text.includes('mmg.whatsapp.net') ||
         text.includes('Handshake transitório') ||
         text.includes('TIMEOUT_SOCKET_WAKE_FASTFAIL') ||
-        text.includes('wa_outgoing_messages') ||
         text.includes('[SnoozeManager] Conexão com o Supabase indisponível temporariamente') ||
         text.includes('USync fetch yielded no results') ||
         text.includes('pending PNs') ||
@@ -176,7 +175,6 @@ function interceptConsole() {
                                            (text.includes('[EventProcessor] Erro ao buscar config da instância') && text.includes('TimeoutError')) ||
                                            text.includes('Contato não pôde ser inserido nem recuperado: Error: Supabase Node CircuitBreaker') ||
                                            text.includes('[BatchProcessor] Erro ao buscar instâncias válidas') ||
-                                           text.includes('nodeSupabaseCircuitBreaker.canExecute is not a function') ||
                                            text.includes("constava como 'connected' no banco mas está sem") ||
                                            text.includes('Timeout ao inicializar sessão Baileys para') ||
                                            text.includes('[SnoozeManager] Erro ao buscar conversas expiradas: TimeoutError') ||

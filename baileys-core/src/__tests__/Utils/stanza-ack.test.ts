@@ -61,6 +61,28 @@ describe('buildAckStanza', () => {
 			const ack = buildAckStanza(node)
 			expect(ack.attrs.class).toBe('call')
 		})
+
+		it('should build ACK for status node preserving type', () => {
+			const node: BinaryNode = {
+				tag: 'status',
+				attrs: {
+					id: 'status-001',
+					from: 'status@broadcast',
+					type: 'media'
+				}
+			}
+
+			const ack = buildAckStanza(node)
+			expect(ack).toEqual({
+				tag: 'ack',
+				attrs: {
+					id: 'status-001',
+					to: 'status@broadcast',
+					class: 'status',
+					type: 'media'
+				}
+			})
+		})
 	})
 
 	describe('error codes (NACK)', () => {

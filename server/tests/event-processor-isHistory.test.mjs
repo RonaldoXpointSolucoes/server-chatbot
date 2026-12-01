@@ -200,3 +200,35 @@ test('event-processor/index.js has no undefined sock in flushQueue or undefined 
     'handleMessagingHistorySet must not reference unimported module-level sessionManager directly without dynamic import'
   );
 });
+
+test('handleMessageUpsert preserves delayed (>4h) offline catch-up client messages even with sync_history=false, while still skipping bulk history dumps', async (t) => {
+  mockSupabaseForUnitTests(t);
+  const ep = createTestableProcessor();
+  ep.getInstanceConfig = async () => ({ sync_history: false, is_api_only: true, enabled_groups: [] });
+
+  const sixHoursAgoSec = Math.floor((Date.now() - 6 * 3600 * 1000) / 1000);
+  const delayedOfflineMsg = {
+    key: { id: `OFFLINE_DELAYED_${Date.now()}`, fromMe: false, remoteJid: '5511975960999@s.whatsapp.net' },
+    message: { conversation: 'Mensagem real atrasada na fila offline' },
+    messageTimestamp: sixHoursAgoSec
+  };
+  const bulkHistoryMsg = {
+    key: { id: `BULK_DUMP_${Date.now()}`, fromMe: false, remoteJid: '5511975960999@s.whatsapp.net' },
+    message: { conversation: 'Dump antigo de onboarding' },
+    messageTimestamp: sixHoursAgoSec
+  };
+
+  await ep.handleMessageUpsert(TEST_TENANT, TEST_INSTANCE, { user: { id: '5511943216659:1@s.whatsapp.net' } }, {
+    type: 'append',
+    messages: [delayedOfflineMsg]
+  });
+
+  await ep.handleMessageUpsert(TEST_TENANT, TEST_INSTANCE, { user: { id: '5511943216659:1@s.whatsapp.net' } }, {
+    type: 'append',
+    isHistorySyncDump: true,
+    messages: [bulkHistoryMsg]
+  });
+
+  assert.equal(ep.messageQueue.length, 1);
+  assert.equal(ep.messageQueue[0].rawMsg.key.id, delayedOfflineMsg.key.id);
+});

@@ -3,6 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { supabase as defaultSupabase } from '../supabase.js';
 import { persistSystemLog as defaultPersistSystemLog } from '../system-logger.js';
 import { extractPublicApiKey, isSafeExternalMediaUrl } from './public-rest-helpers.js';
+import { BoundedMap } from '../utils/boundedCache.js';
 
 export const RONALDO_INSTANCE_ID = '5c78d358-d449-41c4-b396-a04ab20a39e4';
 export const SUPORTE_XPOINT_NUMBER = '551141351987';
@@ -271,7 +272,7 @@ export function createWhatsappSupportNotifier({
     fetchImpl = fetch,
     cooldownMs = DEFAULT_ALERT_COOLDOWN_MS
 } = {}) {
-    const alertCooldowns = new Map();
+    const alertCooldowns = new BoundedMap(2000);
     let cachedRonaldoKey = null;
     let cachedKeyAt = 0;
 

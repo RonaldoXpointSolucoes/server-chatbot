@@ -340,12 +340,13 @@ app.get('/debug/healthz', async (req, res) => {
     // Tenta ler o historico de releases para o front (data e hora reais do banco se possível)
     let releaseHistory = [];
     try {
-        const { data: dbReleases } = await supabase.from('server_releases')
+        const { data: dbReleases, error: relErr } = await supabase.from('server_releases')
             .select('*')
             .order('compile_date', { ascending: false })
             .limit(10);
-            
-        releaseHistory = dbReleases || [];
+        if (!relErr && Array.isArray(dbReleases)) {
+            releaseHistory = dbReleases;
+        }
     } catch(err) { /* ignore */ }
 
     return res.json({ 
@@ -1076,8 +1077,13 @@ async function runMigrations() {
 app.post('/api/v1/admin/run-migrations', async (req, res) => {
     try {
         const apiKey = req.headers['x-api-key'] || req.headers['apikey'] || req.headers['authorization'];
-        const validKey = process.env.VITE_EVOLUTION_GLOBAL_API_KEY || '356c087d9-4073-4ceb-986a-09083992518c';
-        if (!apiKey || (!apiKey.includes(validKey) && apiKey !== validKey)) {
+        const allowedAdminKeys = [
+            process.env.SUPABASE_SERVICE_ROLE_KEY,
+            process.env.VITE_EVOLUTION_GLOBAL_API_KEY,
+            process.env.INTERNAL_MASTER_API_KEY
+        ].filter(Boolean);
+        const rawToken = String(apiKey || '').replace(/^Bearer\s+/i, '').trim();
+        if (!rawToken || !allowedAdminKeys.includes(rawToken)) {
             return res.status(401).json({ error: 'Chave administrativa inválida' });
         }
         await runMigrations();
@@ -1103,27 +1109,30 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
         console.error("[Migration] Erro não impeditivo ao rodar migrações:", migErr.message);
     }
     
-    // Registrar o deploy no banco Supabase
+    // Registrar o deploy no banco Supabase (opcional caso server_releases exista)
     try {
-        // Tenta com a coluna novidades "changelog_details", se falhar, tenta sem.
         const { error: err1 } = await supabase.from('server_releases').insert([{
             version: ENGINE_VERSION,
             compile_date: COMPILE_DATE,
-            environment: 'production',
+            environment: process.env.APP_ENV || 'production',
             changelog_notes: JSON.stringify(serverChangelog)
         }]);
 
-        if (err1 && err1.message.includes('column')) {
-            // Se a coluna "changelog_notes" não existir, envia apenas o essencial (fallback)
-            await supabase.from('server_releases').insert([{
+        const isMissingTable = err1 && (err1.code === 'PGRST205' || err1.code === '42P01' || String(err1.message || '').includes('schema cache'));
+        if (err1 && !isMissingTable && String(err1.message || '').includes('column')) {
+            const { error: err2 } = await supabase.from('server_releases').insert([{
                 version: ENGINE_VERSION,
                 compile_date: COMPILE_DATE,
-                environment: 'production'
+                environment: process.env.APP_ENV || 'production'
             }]);
+            if (!err2) {
+                console.log(`[Auditoria] Deploy registrado: ${ENGINE_VERSION} e População Novidades Executada!`);
+            }
+        } else if (!err1) {
+            console.log(`[Auditoria] Deploy registrado: ${ENGINE_VERSION} e População Novidades Executada!`);
         }
-        console.log(`[Auditoria] Deploy registrado: ${ENGINE_VERSION} e População Novidades Executada!`);
     } catch(err) {
-        console.error("[Auditoria] Falha ao registrar deploy", err.message);
+        console.warn("[Auditoria] Aviso ao registrar deploy:", err.message);
     }
 
     try {

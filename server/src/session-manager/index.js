@@ -165,6 +165,21 @@ class SessionManager {
         this.maxConcurrentInits = 3;
         this.initSlotQueue = [];
 
+        // Rate limit por instância+erro para falhas de descriptografia (visibilidade sem spam de log)
+        const decryptLogCooldowns = new Map();
+        const shouldRateLimitLog = (instanceKey, signature) => {
+            const k = `${instanceKey || 'global'}:${signature}`;
+            const now = Date.now();
+            const last = decryptLogCooldowns.get(k);
+            if (last && (now - last) < 60000) return true;
+            if (decryptLogCooldowns.size >= 500) {
+                const oldest = decryptLogCooldowns.keys().next().value;
+                if (oldest !== undefined) decryptLogCooldowns.delete(oldest);
+            }
+            decryptLogCooldowns.set(k, now);
+            return false;
+        };
+
         // Pino stream configurado para enviar logs para nosso SSE e para o stdout
         const pinoStream = {
             write: (msg) => {
@@ -175,19 +190,11 @@ class SessionManager {
                 try {
                     const parsed = JSON.parse(msg);
                     
-                    // Filtra avisos nativos do Baileys que são inofensivos e poluem o terminal/logs
+                    // Filtra avisos nativos do Baileys que são inofensivos e poluem o terminal/logs.
+                    // Nunca silencia 'Buffer timeout reached' nem 'transaction failed, rolling back' para preservar diagnósticos de fila.
                     const ignoredLogs = [
-                        'Buffer timeout reached',
                         'Timeout after',
                         'timed out waiting for message',
-                        'transaction failed, rolling back',
-                        'failed to decrypt message',
-                        'PreKeyError',
-                        'SessionError',
-                        'Invalid PreKey ID',
-                        'No session record',
-                        'Incompatible version',
-                        'Incompatible version number on WhisperMessage',
                         'conflict',
                         'replaced',
                         'Stream Errored (conflict)',
@@ -214,14 +221,23 @@ class SessionManager {
                         'Own LID session created successfully',
                         'sent retry receipt',
                         'Decrypted message with closed session',
-                        'Bad MAC',
-                        'verifyMAC',
-                        'Session error:Error: Bad MAC',
-                        'Failed to decrypt message with any known session',
                         'Unhandled mex newsletter notification',
                         'Unhandled mex',
                         'mex newsletter',
                         'newsletter notification'
+                    ];
+                    const rateLimitedDecryptLogs = [
+                        'failed to decrypt message',
+                        'PreKeyError',
+                        'SessionError',
+                        'Invalid PreKey ID',
+                        'No session record',
+                        'Incompatible version',
+                        'Incompatible version number on WhisperMessage',
+                        'Bad MAC',
+                        'verifyMAC',
+                        'Session error:Error: Bad MAC',
+                        'Failed to decrypt message with any known session'
                     ];
                     
                     // Auto-resync ativo de chave de App State ausente (ex: regular_low blocked on missing key "AAAAAGNY")
@@ -234,6 +250,13 @@ class SessionManager {
                             this.requestMissingAppStateSyncKey(parsed.instanceId || null, keyMatch[1]).catch(() => {});
                         }
                         return; // Solicita a chave silenciosamente ao celular principal sem poluir logs com falso WARN
+                    }
+
+                    const decryptMatch = rateLimitedDecryptLogs.find(text =>
+                        (parsed.msg && parsed.msg.includes(text)) || (rawErrorText && rawErrorText.includes(text))
+                    );
+                    if (decryptMatch && shouldRateLimitLog(parsed.instanceId, decryptMatch)) {
+                        return; // Mantém 1 log a cada 60s por instância para não inundar stdout
                     }
 
                     if (parsed.msg && ignoredLogs.some(text => parsed.msg.includes(text))) {
@@ -274,6 +297,10 @@ class SessionManager {
         };
 
         this.logger = pino({ level: 'info' }, pinoStream);
+
+        if (process.env.NODE_TEST_CONTEXT) {
+            return;
+        }
 
         // Loop de renovação do Lease (Heartbeat) - roda a cada 15 segundos
         setInterval(async () => {
@@ -366,7 +393,7 @@ class SessionManager {
                     console.error("[SessionManager/Heartbeat] Erro ao renovar leases:", e.message);
                 }
             }
-        }, 15000);
+        }, 15000).unref?.();
 
         // Watchdog de Conexão: Limpa instâncias presas em 'connecting' / 'reconnecting' sem socket ativo
         // Garante a regra: "Ou a instância está conectada, ou não está", liberando o botão para reconexão imediata
@@ -450,7 +477,7 @@ class SessionManager {
             } catch (err) {
                 console.error('[SessionManager/Watchdog] Erro ao varrer conexões travadas:', err.message);
             }
-        }, 45000);
+        }, 45000).unref?.();
 
         // Supervisor de Auto-Healing Proativo (a cada 25 segundos)
         // Garante que nenhuma instância que deveria estar conectada permaneça offline/órfã
@@ -639,7 +666,7 @@ class SessionManager {
             } catch (healErr) {
                 console.error('[SessionManager/AutoHealing] Erro no ciclo de auto-healing:', healErr.message);
             }
-        }, 25000);
+        }, 25000).unref?.();
 
         // Limpeza periódica preventiva de locks órfãos/expirados no banco de dados (a cada 60s)
         setInterval(async () => {
@@ -659,7 +686,7 @@ class SessionManager {
                     .lt('lease_until', expiredThreshold)
                     .eq('assigned_node_id', NODE_ID);
             } catch (errClean) {}
-        }, 60000);
+        }, 60000).unref?.();
     }
 
     isSocketOpen(sock) {
@@ -2917,8 +2944,14 @@ class SessionManager {
 
             let tenantId = inst?.tenant_id || this.sessions.get(instanceId)?.tenantId || options?.tenantId;
             if (!tenantId) {
-                const { data: dbTenant } = await supabase.from('whatsapp_instances').select('tenant_id').eq('id', instanceId).maybeSingle().catch(() => ({ data: null }));
-                tenantId = dbTenant?.tenant_id;
+                try {
+                    const { data: dbTenant } = await supabase
+                        .from('whatsapp_instances')
+                        .select('tenant_id')
+                        .eq('id', instanceId)
+                        .maybeSingle();
+                    tenantId = dbTenant?.tenant_id;
+                } catch {}
             }
 
             try {

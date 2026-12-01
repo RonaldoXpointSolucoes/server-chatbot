@@ -6,7 +6,7 @@ import { proto } from '../../WAProto/index.js';
 import { DEF_CALLBACK_PREFIX, DEF_TAG_PREFIX, INITIAL_PREKEY_COUNT, MIN_PREKEY_COUNT, NOISE_WA_HEADER, PROCESSABLE_HISTORY_TYPES, TimeMs, UPLOAD_TIMEOUT } from '../Defaults/index.js';
 import { QueryIds, ReachoutTimelockEnforcementType } from '../Types/index.js';
 import { DisconnectReason, XWAPaths } from '../Types/index.js';
-import { addTransactionCapability, aesEncryptCTR, bindWaitForConnectionUpdate, buildPairingQRData, bytesToCrockford, configureSuccessfulPairing, Curve, derivePairingCodeKey, generateLoginNode, generateMdTagPrefix, generateRegistrationNode, getCodeFromWSError, getCompanionPlatformId, getErrorCodeFromStreamError, getNextPreKeysNode, makeEventBuffer, makeNoiseHandler, promiseTimeout, signedKeyPair, xmppSignedPreKey } from '../Utils/index.js';
+import { addTransactionCapability, aesEncryptCTR, bindWaitForConnectionUpdate, buildPairingQRData, bytesToCrockford, configureSuccessfulPairing, createOfflineBatchController, Curve, derivePairingCodeKey, generateLoginNode, generateMdTagPrefix, generateRegistrationNode, getCodeFromWSError, getCompanionPlatformId, getErrorCodeFromStreamError, getNextPreKeysNode, getPreKeyRefillCount, makeEventBuffer, makeNoiseHandler, promiseTimeout, signedKeyPair, xmppSignedPreKey } from '../Utils/index.js';
 import { assertNodeErrorFree, binaryNodeToString, encodeBinaryNode, getAllBinaryNodeChildren, getBinaryNodeChild, getBinaryNodeChildren, isLidUser, jidDecode, jidEncode, S_WHATSAPP_NET } from '../WABinary/index.js';
 import { BinaryInfo } from '../WAM/BinaryInfo.js';
 import { USyncQuery, USyncUser } from '../WAUSync/index.js';
@@ -147,7 +147,7 @@ export const makeSocket = (config) => {
         });
         const digestNode = getBinaryNodeChild(res, 'digest');
         if (!digestNode) {
-            await uploadPreKeys();
+            await uploadPreKeys(INITIAL_PREKEY_COUNT);
             throw new Error('encrypt/get digest returned no digest node');
         }
     };
@@ -274,6 +274,15 @@ export const makeSocket = (config) => {
     let keepAliveReq;
     let qrTimer;
     let closed = false;
+    const offlineBatchController = createOfflineBatchController({
+        sendBatchRequest: () => sendNode({
+            tag: 'ib',
+            attrs: {},
+            content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
+        }),
+        isClosed: () => closed,
+        logger
+    });
     const socketEndHandlers = [];
     /** log & process any unexpected errors */
     const onUnexpectedError = (err, msg) => {
@@ -408,16 +417,12 @@ export const makeSocket = (config) => {
     };
     const uploadPreKeysToServerIfRequired = async () => {
         try {
-            let count = 0;
             const preKeyCount = await getAvailablePreKeysOnServer();
-            if (preKeyCount === 0)
-                count = INITIAL_PREKEY_COUNT;
-            else
-                count = MIN_PREKEY_COUNT;
+            const count = getPreKeyRefillCount(preKeyCount);
             const { exists: currentPreKeyExists, currentPreKeyId } = await verifyCurrentPreKeyExists();
             logger.info(`${preKeyCount} pre-keys found on server`);
             logger.info(`Current prekey ID: ${currentPreKeyId}, exists in storage: ${currentPreKeyExists}`);
-            const lowServerCount = preKeyCount <= count;
+            const lowServerCount = preKeyCount <= MIN_PREKEY_COUNT;
             const missingCurrentPreKey = !currentPreKeyExists && currentPreKeyId > 0;
             const shouldUpload = lowServerCount || missingCurrentPreKey;
             if (shouldUpload) {
@@ -478,9 +483,11 @@ export const makeSocket = (config) => {
         logger.info({ trace: error?.stack }, error ? 'connection errored' : 'connection closed');
         clearInterval(keepAliveReq);
         clearTimeout(qrTimer);
+        offlineBatchController.dispose();
         ws.removeAllListeners('close');
         ws.removeAllListeners('open');
         ws.removeAllListeners('message');
+        ws.off('frame', offlineBatchController.onFrame);
         signalRepository.close?.();
         if (!ws.isClosed && !ws.isClosing) {
             try {
@@ -811,18 +818,10 @@ export const makeSocket = (config) => {
     ws.on('CB:ib,,downgrade_webclient', () => {
         void end(new Boom('Multi-device beta not joined', { statusCode: DisconnectReason.multideviceMismatch }));
     });
+    ws.on('frame', offlineBatchController.onFrame);
     ws.on('CB:ib,,offline_preview', async (node) => {
-        logger.info('offline preview received', JSON.stringify(node));
-        try {
-            await sendNode({
-                tag: 'ib',
-                attrs: {},
-                content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
-            });
-        }
-        catch (err) {
-            logger.warn({ err: err?.message || err }, 'failed to send offline_preview response');
-        }
+        logger.info({ offlinePreview: node.content ?? node.attrs }, 'offline preview received');
+        await offlineBatchController.onOfflinePreview();
     });
     ws.on('CB:ib,,edge_routing', (node) => {
         const edgeRoutingNode = getBinaryNodeChild(node, 'edge_routing');
@@ -844,6 +843,7 @@ export const makeSocket = (config) => {
     });
     // called when all offline notifs are handled
     ws.on('CB:ib,,offline', (node) => {
+        offlineBatchController.onOfflineComplete();
         const child = getBinaryNodeChild(node, 'offline');
         const offlineNotifs = +(child?.attrs.count || 0);
         logger.info(`handled ${offlineNotifs} offline messages/notifications`);

@@ -1,6 +1,7 @@
 import { jest } from '@jest/globals'
+import { INITIAL_PREKEY_COUNT, MIN_PREKEY_COUNT } from '../../Defaults'
 import type { SignalRepositoryWithLIDStore } from '../../Types'
-import { parseAndInjectE2ESessions } from '../../Utils/signal'
+import { getPreKeyRefillCount, parseAndInjectE2ESessions } from '../../Utils/signal'
 import type { BinaryNode } from '../../WABinary/types'
 
 describe('parseAndInjectE2ESessions', () => {
@@ -65,5 +66,25 @@ describe('parseAndInjectE2ESessions', () => {
 		expect(mockRepository.injectE2ESession).toHaveBeenCalledWith(
 			expect.objectContaining({ jid: 'user3@s.whatsapp.net' })
 		)
+	})
+})
+
+describe('getPreKeyRefillCount', () => {
+	it('refills an empty pool back up to INITIAL_PREKEY_COUNT', () => {
+		expect(getPreKeyRefillCount(0)).toBe(INITIAL_PREKEY_COUNT)
+	})
+
+	it('refills a low pool (e.g. 3 or 4) back to INITIAL_PREKEY_COUNT instead of adding MIN_PREKEY_COUNT', () => {
+		expect(getPreKeyRefillCount(3)).toBe(INITIAL_PREKEY_COUNT - 3)
+		expect(getPreKeyRefillCount(4) + 4).toBe(INITIAL_PREKEY_COUNT)
+	})
+
+	it('never uploads fewer than MIN_PREKEY_COUNT', () => {
+		expect(getPreKeyRefillCount(INITIAL_PREKEY_COUNT)).toBe(MIN_PREKEY_COUNT)
+		expect(getPreKeyRefillCount(INITIAL_PREKEY_COUNT + 50)).toBe(MIN_PREKEY_COUNT)
+	})
+
+	it('treats negative server count like an empty pool', () => {
+		expect(getPreKeyRefillCount(-5)).toBe(INITIAL_PREKEY_COUNT)
 	})
 })

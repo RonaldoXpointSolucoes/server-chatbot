@@ -1,4 +1,4 @@
-import { KEY_BUNDLE_TYPE } from '../Defaults'
+import { INITIAL_PREKEY_COUNT, KEY_BUNDLE_TYPE, MIN_PREKEY_COUNT } from '../Defaults'
 import type { SignalRepositoryWithLIDStore } from '../Types'
 import type {
 	AuthenticationCreds,
@@ -236,6 +236,14 @@ export const getNextPreKeys = async ({ creds, keys }: AuthenticationState, count
 
 	return { update, preKeys }
 }
+
+/**
+ * Number of one-time pre-keys to upload so the server pool returns to
+ * INITIAL_PREKEY_COUNT instead of topping up by only MIN_PREKEY_COUNT and keeping
+ * busy accounts near zero (#2951).
+ */
+export const getPreKeyRefillCount = (serverCount: number) =>
+	Math.max(INITIAL_PREKEY_COUNT - Math.max(serverCount, 0), MIN_PREKEY_COUNT)
 
 export const getNextPreKeysNode = async (state: AuthenticationState, count: number) => {
 	const { creds } = state
