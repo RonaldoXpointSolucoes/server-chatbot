@@ -712,6 +712,37 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.6.1',
+    date: '2026-12-02',
+    summary: 'Estabilidade Global Fila Dev (Server v8.4.2 + App v8.6.1): Auditoria Anti-Flood API Gateway, Silenciamento de Oscilações/Retries 5xx no DevLogger & Correção Neural Analyze-Logs',
+    notes: [
+      {
+        id: 'fix-devlogger-network-supabase-retry-filter-861',
+        category: 'fixes',
+        title: 'Fim de Falsos Erros "Failed to fetch" e "HTTP 500 em GET" Durante Retries Automáticos',
+        description: 'O DevLogger agora correlaciona oscilações transitórias de rede entre window.fetch, console.error e unhandledrejection (evitando alertas vermelhos duplicados de Failed to fetch) e silencia códigos 5xx intermediários do Supabase enquanto o customFetch ainda possui orçamento de retentativa automático ativo.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      },
+      {
+        id: 'fix-analyze-logs-tenant-scope-handler-861',
+        category: 'fixes',
+        title: 'Correção Definitiva de ReferenceError (tenant_id / apiKey) na Análise de Logs com I.A.',
+        description: 'Extraído o handler modularizado POST /v1/ai/analyze-logs no backend resolvendo tenant_id a partir do body/headers e mantendo resolvedApiKey/promptParts no escopo seguro de fallback, com envio automático de x-tenant-id pelo geminiService.',
+        tag: 'CORREÇÃO CRÍTICA',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      },
+      {
+        id: 'imp-gateway-cooldown-gastrofood-circuitbreaker-861',
+        category: 'improvements',
+        title: 'API Gateway Anti-Flood (INSTANCE_DISCONNECTED/NOT_FOUND), Timeout Gastrofood & HALF_OPEN Gate (Server v8.4.2)',
+        description: 'Adicionado cooldown inteligente de logs (10 min) para polling repetitivo de ERPs externos com resposta enriquecida (actionable_hint, reconnect_url e trace_id), timeout explícito (15s) no proxy GetCardapioCompleto para acionar stale-while-revalidate, silenciamento do flood de 60+ logs JIT em background e gate de requisição piloto única no GeminiCircuitBreakerManager.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      }
+    ]
+  },
+  {
     version: '8.6.0',
     date: '2026-12-01',
     summary: 'Estabilidade Crítica E2E (Server v8.4.0 + App v8.6.0): Zero Perda de Mensagens na Fila Offline, Agendamentos Resilientes, Kanbans & Importação XLSX Blindada',

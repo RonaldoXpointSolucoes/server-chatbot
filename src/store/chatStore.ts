@@ -8684,7 +8684,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         );
       }
     } catch (e: any) {
-      console.error('Erro ao atualizar campo da conversa:', e?.message || e);
+      const errDetail = e?.message || (typeof e === 'object' ? JSON.stringify(e) : String(e || 'Falha desconhecida'));
+      console.warn('Erro ao atualizar campo da conversa:', errDetail);
     }
   },
 

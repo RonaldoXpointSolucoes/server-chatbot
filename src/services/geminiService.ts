@@ -217,7 +217,10 @@ class GeminiService {
   }
 
   private async executeResilientGenerateContent(modelParams: any, requestInput: any, customKey?: string): Promise<any> {
-    const requestedModel = String(modelParams?.model || 'gemini-2.5-flash').replace(/^models\//, '');
+    const rawRequestedModel = String(modelParams?.model || 'gemini-2.5-flash').replace(/^models\//, '');
+    const requestedModel = (!rawRequestedModel || /1\.0|1\.5|2\.0|gemini-pro/i.test(rawRequestedModel))
+      ? 'gemini-2.5-flash'
+      : rawRequestedModel;
     const { payload, hasBinaryInlineData, extractedPromptText } = this.normalizeRequestPayload(requestInput, modelParams);
     const cleanedCustom = this.sanitizeKey(customKey);
     const sanitizedCustom =
@@ -640,7 +643,7 @@ Exemplo do JSON final esperado dentro do bloco:
   "name": "Nome sugerido",
   "description": "Pequena descrição de 1 linha",
   "systemPrompt": "Aqui entra o textão de System Prompt.\\nTodo o comportamento, regras e exemplos pro llm.\\n\\nQuanto mais rico, melhor.",
-  "model": "gemini-1.5-pro",
+  "model": "gemini-2.5-flash",
   "temperature": 0.5
 }
 \`\`\`
@@ -1941,10 +1944,15 @@ DIRETRIZES TÉCNICAS OBRIGATÓRIAS:
     // 2. Fallback via Servidor Node.js Backend Proxy
     try {
       const engineUrl = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || 'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io';
+      const activeTenantId = useChatStore.getState()?.tenantInfo?.id || (typeof window !== 'undefined' ? localStorage.getItem('current_tenant_id') : null) || null;
       const backendRes = await fetch(`${engineUrl}/api/v1/ai/analyze-logs`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(activeTenantId ? { 'x-tenant-id': activeTenantId } : {})
+        },
         body: JSON.stringify({
+          tenant_id: activeTenantId || undefined,
           consoleLogs: params.consoleLogs,
           serverErrors: params.serverErrors,
           gastrofoodLogs: params.gastrofoodLogs || [],

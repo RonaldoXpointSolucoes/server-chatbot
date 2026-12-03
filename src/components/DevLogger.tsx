@@ -11,6 +11,7 @@ import { DevLoggerModalShell } from './devlogger/DevLoggerModalShell';
 import { DevLoggerMetaModals } from './devlogger/DevLoggerMetaModals';
 import { DevLoggerGastrofoodTab } from './devlogger/DevLoggerGastrofoodTab';
 import { isDevHmrNoise } from '../utils/errorLogger';
+import { isTransientNetworkFetchMessage, shouldSuppressConsoleNetworkError, isSupabaseRetryScopeActive } from '../utils/devLoggerNetworkFilter';
 
 export default function DevLogger() {
   const navigate = useNavigate();
@@ -1241,6 +1242,16 @@ export default function DevLogger() {
         originalConsoleError.apply(console, args);
         return;
       }
+      if (shouldSuppressConsoleNetworkError({
+        message: firstMsg || joinedArgs,
+        rawDetails: joinedArgs,
+        navigatorOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+        lastNetworkLogAt: lastSupabaseErrorTime,
+        nowMs: Date.now()
+      })) {
+        originalConsoleError.apply(console, args);
+        return;
+      }
       // Evitar spam do wacalls
       if (typeof args[0] === 'string' && (args[0].includes('[useWaCallsStore') || args[0].includes('wacalls') || args[0].includes('WaCalls'))) return;
       // Evitar spam de lock do Supabase gotrue-js
@@ -1258,10 +1269,15 @@ export default function DevLogger() {
         return arg;
       });
 
+      const resolvedErrMsg = args[0]?.message || (typeof args[0] === 'string' ? args[0] : 'Erro App Frontend (React/Code)');
+      // Evita duplicar "Failed to fetch" como erro crítico isolado no console quando o navegador apenas oscilou
+      const isBareFetchNoise = isTransientNetworkFetchMessage(resolvedErrMsg);
       addLog({
-        type: 'error',
-        message: args[0]?.message || (typeof args[0] === 'string' ? args[0] : 'Erro App Frontend (React/Code)'),
-        source: 'Console (Frontend)',
+        type: isBareFetchNoise ? 'info' : 'error',
+        message: isBareFetchNoise
+          ? 'Oscilação temporária de rede detectada pelo navegador (Failed to fetch).'
+          : resolvedErrMsg,
+        source: isBareFetchNoise ? 'Rede Instável (Console)' : 'Console (Frontend)',
         details: serializedArgs
       });
       originalConsoleError.apply(console, args);
@@ -1339,8 +1355,11 @@ export default function DevLogger() {
           
           if (!response.ok && !url.includes('/debug/healthz') && !url.includes('/debug/metrics') && !url.includes('/debug/recent-errors') && !url.includes('/realtime/') && !url.includes('/wacalls/') && !url.includes('/ai/analyze-logs') && !url.includes('system_logs') && !isExpectedOfflineError && !isAstsTest && !isLocalFrontend && !isStatus404) {
              
-             // Desduplicação de erros do Supabase
+             // Desduplicação de erros do Supabase e silenciamento de 5xx intermediários em retentativa
              if (url.includes('supabase.co')) {
+               if (response.status >= 500 && isSupabaseRetryScopeActive(method, url)) {
+                 return response;
+               }
                const now = Date.now();
                if (now - lastSupabaseErrorTime < 5000) {
                  // Ignorar spam de erros repetidos do Supabase
@@ -1406,7 +1425,7 @@ export default function DevLogger() {
             throw err;
           }
 
-          const isNetworkError = err.message === 'Failed to fetch' || (typeof navigator !== 'undefined' && !navigator.onLine);
+          const isNetworkError = isTransientNetworkFetchMessage(err.message) || (typeof navigator !== 'undefined' && !navigator.onLine);
           
           // Desduplicação de erros críticos do Supabase ou falhas normais de rede
           let skipLog = false;
@@ -1465,10 +1484,22 @@ export default function DevLogger() {
       if (isDevHmrNoise(reasonMsg, reasonStack)) {
         return;
       }
+      if (shouldSuppressConsoleNetworkError({
+        message: reasonMsg,
+        rawDetails: reasonStack,
+        navigatorOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+        lastNetworkLogAt: lastSupabaseErrorTime,
+        nowMs: Date.now()
+      })) {
+        return;
+      }
+      const isBareFetchNoise = isTransientNetworkFetchMessage(reasonMsg);
       addLog({
-        type: 'error',
-        message: reasonMsg || 'Unhandled Promise Rejection',
-        source: 'Promise Rejection',
+        type: isBareFetchNoise ? 'info' : 'error',
+        message: isBareFetchNoise
+          ? 'Oscilação temporária de rede em requisição assíncrona (Failed to fetch).'
+          : (reasonMsg || 'Unhandled Promise Rejection'),
+        source: isBareFetchNoise ? 'Rede Instável (Promise)' : 'Promise Rejection',
         details: { stack: event.reason?.stack }
       });
     };

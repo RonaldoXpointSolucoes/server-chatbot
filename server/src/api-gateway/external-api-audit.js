@@ -10,7 +10,15 @@ export const SUPORTE_XPOINT_NUMBER = '551141351987';
 export const DEFAULT_ALPHA_API_URL = 'https://wh1ss8sy848ufj6zh8t492y7.69.62.92.212.sslip.io';
 const SLOW_CLIENT_TRANSFER_MS = 8000;
 const DEFAULT_ALERT_COOLDOWN_MS = 10 * 60 * 1000;
+const DEFAULT_FAULT_LOG_COOLDOWN_MS = 10 * 60 * 1000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const POLLING_FAULT_LOG_CODES = new Set([
+    'INSTANCE_DISCONNECTED',
+    'INSTANCE_NOT_FOUND',
+    'ROUTE_NOT_FOUND',
+    'INVALID_APIKEY',
+    'APIKEY_STRIPPED_OR_MISSING'
+]);
 
 const EXTERNAL_PATH_PREFIXES = [
     '/message/',
@@ -349,10 +357,12 @@ export function createExternalApiAudit({
     supabase = defaultSupabase,
     persistSystemLog = defaultPersistSystemLog,
     whatsappNotifier = null,
-    sessionManager = null
+    sessionManager = null,
+    logCooldownMs = DEFAULT_FAULT_LOG_COOLDOWN_MS
 } = {}) {
     const notifySupport = whatsappNotifier || createWhatsappSupportNotifier({ supabase, sessionManager });
     const apiKeyInstanceCache = new Map();
+    const faultLogCooldowns = new BoundedMap(2000);
 
     async function resolveInstanceContext(req) {
         if (req.instanceData?.id) return req.instanceData;
@@ -419,6 +429,18 @@ export function createExternalApiAudit({
             `[API Gateway] [ClientFault] [${diagnosis.code}] ${req.method} ${route} | Instância: ${inst?.id || inst?.display_name || 'N/A'} | IP: ${clientIp} | Cliente: ${clientTransferMs}ms • Servidor: ${serverProcessMs}ms | ${diagnosis.clientMessage}`,
             [extractPublicApiKey(req.headers || {}, req.query || {})]
         );
+
+        const logNowMs = Date.now();
+        const isPollingFault = POLLING_FAULT_LOG_CODES.has(diagnosis.code);
+        const faultLogKey = `${diagnosis.code}:${inst?.id || inst?.display_name || 'N/A'}:${clientIp}`;
+        const prevLoggedAt = faultLogCooldowns.get(faultLogKey) || 0;
+        if (!bypassCooldown && isPollingFault && prevLoggedAt > 0 && (logNowMs - prevLoggedAt) < logCooldownMs) {
+            console.info(`${sanitizedMessage} [polling repetido em cooldown]`);
+            return { diagnosis, traceId, clientTransferMs, serverProcessMs, deduplicated: true };
+        }
+        if (isPollingFault) {
+            faultLogCooldowns.set(faultLogKey, logNowMs);
+        }
 
         console[diagnosis.level === 'error' ? 'error' : 'warn'](sanitizedMessage);
 

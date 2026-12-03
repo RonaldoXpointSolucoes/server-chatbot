@@ -6,6 +6,7 @@ import { buildWhatsAppMessage } from '../session-manager/message-builder.js';
 import { createExternalMessageRouting } from './external-message-routing.js';
 import { persistSystemLog as defaultPersistSystemLog } from '../system-logger.js';
 import {
+    buildClientFallbackGuideUrl,
     createExternalApiAudit,
     redactDiagnosticSecrets
 } from './external-api-audit.js';
@@ -112,6 +113,19 @@ const API_FAST_SEND_OPTIONS = {
 // Cache em memória para instâncias resolvidas (TTL 60s, teto 2000 entradas)
 const instanceResolutionCache = new BoundedMap(2000);
 const INSTANCE_CACHE_TTL_MS = 60000;
+
+function sendDisconnectedResponse(res, req, routeTag, id, displayName, sockErr) {
+    console.log(`[API Gateway] [${routeTag}] Fast-Fail 400 (instância inativa/desconectada): ${sockErr.message} | Instância: ${id} ("${displayName}")`);
+    return res.status(400).json({
+        error: sockErr.message,
+        code: 'INSTANCE_DISCONNECTED',
+        instance_id: id,
+        status: sockErr.instanceStatus,
+        actionable_hint: 'Abra o link ReconectaZap da sua instância e leia o QR Code para reconectar o aparelho.',
+        reconnect_url: buildClientFallbackGuideUrl(id),
+        trace_id: req.traceId || null
+    });
+}
 
 async function markAutomationSent(instanceId, msgResult) {
     try {
@@ -620,13 +634,7 @@ router.post([
             sock = await getSocketWithRetry(tenant_id, id, 3);
         } catch (sockErr) {
             if (sockErr.isDefinitive) {
-                console.log(`[API Gateway] [sendText] Fast-Fail 400 (instância inativa/desconectada): ${sockErr.message} | Instância: ${id} ("${display_name}")`);
-                return res.status(400).json({
-                    error: sockErr.message,
-                    code: 'INSTANCE_DISCONNECTED',
-                    instance_id: id,
-                    status: sockErr.instanceStatus
-                });
+                return sendDisconnectedResponse(res, req, 'sendText', id, display_name, sockErr);
             }
             throw sockErr;
         }
@@ -893,13 +901,7 @@ async function handleSendMedia(req, res, forcedMediatype = null) {
             sock = await getSocketWithRetry(tenant_id, id, 3);
         } catch (sockErr) {
             if (sockErr.isDefinitive) {
-                console.log(`[API Gateway] [sendMedia] Fast-Fail 400 (instância inativa/desconectada): ${sockErr.message} | Instância: ${id} ("${display_name}")`);
-                return res.status(400).json({
-                    error: sockErr.message,
-                    code: 'INSTANCE_DISCONNECTED',
-                    instance_id: id,
-                    status: sockErr.instanceStatus
-                });
+                return sendDisconnectedResponse(res, req, 'sendMedia', id, display_name, sockErr);
             }
             throw sockErr;
         }
@@ -1170,13 +1172,7 @@ router.post(['/message/sendLocation', '/message/sendLocation/:instance'], requir
             sock = await getSocketWithRetry(tenant_id, id, 3);
         } catch (sockErr) {
             if (sockErr.isDefinitive) {
-                console.log(`[API Gateway] [sendLocation] Fast-Fail 400 (instância inativa/desconectada): ${sockErr.message} | Instância: ${id} ("${display_name}")`);
-                return res.status(400).json({
-                    error: sockErr.message,
-                    code: 'INSTANCE_DISCONNECTED',
-                    instance_id: id,
-                    status: sockErr.instanceStatus
-                });
+                return sendDisconnectedResponse(res, req, 'sendLocation', id, display_name, sockErr);
             }
             throw sockErr;
         }
@@ -1257,13 +1253,7 @@ router.post(['/message/sendContact', '/message/sendContact/:instance'], requireA
             sock = await getSocketWithRetry(tenant_id, id, 3);
         } catch (sockErr) {
             if (sockErr.isDefinitive) {
-                console.log(`[API Gateway] [sendContact] Fast-Fail 400 (instância inativa/desconectada): ${sockErr.message} | Instância: ${id} ("${display_name}")`);
-                return res.status(400).json({
-                    error: sockErr.message,
-                    code: 'INSTANCE_DISCONNECTED',
-                    instance_id: id,
-                    status: sockErr.instanceStatus
-                });
+                return sendDisconnectedResponse(res, req, 'sendContact', id, display_name, sockErr);
             }
             throw sockErr;
         }
@@ -1358,13 +1348,7 @@ router.post(['/message/sendReaction', '/message/sendReaction/:instance'], requir
             sock = await getSocketWithRetry(tenant_id, id, 3);
         } catch (sockErr) {
             if (sockErr.isDefinitive) {
-                console.log(`[API Gateway] [sendReaction] Fast-Fail 400 (instância inativa/desconectada): ${sockErr.message} | Instância: ${id} ("${display_name}")`);
-                return res.status(400).json({
-                    error: sockErr.message,
-                    code: 'INSTANCE_DISCONNECTED',
-                    instance_id: id,
-                    status: sockErr.instanceStatus
-                });
+                return sendDisconnectedResponse(res, req, 'sendReaction', id, display_name, sockErr);
             }
             throw sockErr;
         }

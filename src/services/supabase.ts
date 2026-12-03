@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { isNetworkFetchError, isOfflineBrowser, resolveSupabaseRetryPolicy } from '../utils/mediaUploadResilience.mjs';
+import { enterSupabaseRetryScope, exitSupabaseRetryScope } from '../utils/devLoggerNetworkFilter.mjs';
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL?.trim();
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY?.trim();
@@ -88,13 +89,26 @@ const customFetch = async (
   });
   const remainingRetries = policyOverride ? retries : policy.maxRetries;
 
+  const method = String(init?.method || 'GET').toUpperCase();
+  const hasRetryBudget = remainingRetries > 0 && !isOfflineBrowser() && !init?.signal?.aborted;
+
   // Proteção de Circuit Breaker para chamadas de banco de dados
   if (!isAuthRequest && !policy.shouldBypassBreaker && supabaseCircuitBreaker.isCircuitOpen() && remainingRetries < policy.maxRetries) {
     throw new TypeError('Failed to fetch (Supabase CircuitBreaker: requisição abortada para alívio do gateway)');
   }
 
   try {
-    const response = await fetch(input, init);
+    if (hasRetryBudget) {
+      enterSupabaseRetryScope(method, urlStr);
+    }
+    let response: Response;
+    try {
+      response = await fetch(input, init);
+    } finally {
+      if (hasRetryBudget) {
+        exitSupabaseRetryScope(method, urlStr);
+      }
+    }
 
     // Identificar erros HTTP 5xx de servidor/infraestrutura Supabase
     if (response.status >= 500) {

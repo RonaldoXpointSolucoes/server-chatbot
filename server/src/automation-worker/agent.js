@@ -97,6 +97,7 @@ class GeminiCircuitBreakerManager {
     this.failureThreshold = 3; // 3 falhas consecutivas críticas acionam abertura
     this.cooldownPeriod = 25000; // 25s de cooldown em estado OPEN
     this.windowTime = 60000; // janela de 60s
+    this.halfOpenProbeInFlight = false;
   }
 
   isOpen() {
@@ -104,10 +105,18 @@ class GeminiCircuitBreakerManager {
     if (this.state === 'OPEN') {
       if (now - this.lastFailureTime >= this.cooldownPeriod) {
         this.state = 'HALF_OPEN';
+        this.halfOpenProbeInFlight = true;
         console.log('[GeminiCircuitBreaker] Estado transicionado de OPEN para HALF_OPEN. Testando requisição piloto...');
         return false;
       }
       return true;
+    }
+    if (this.state === 'HALF_OPEN') {
+      if (this.halfOpenProbeInFlight) {
+        return true;
+      }
+      this.halfOpenProbeInFlight = true;
+      return false;
     }
     return false;
   }
@@ -117,6 +126,7 @@ class GeminiCircuitBreakerManager {
       console.log('[GeminiCircuitBreaker] Requisição piloto bem-sucedida. Estado restaurado para CLOSED.');
     }
     this.failureCount = 0;
+    this.halfOpenProbeInFlight = false;
     this.state = 'CLOSED';
   }
 
@@ -127,6 +137,7 @@ class GeminiCircuitBreakerManager {
     }
     this.failureCount++;
     this.lastFailureTime = now;
+    this.halfOpenProbeInFlight = false;
 
     if (this.failureCount >= this.failureThreshold || this.state === 'HALF_OPEN') {
       this.state = 'OPEN';
@@ -1302,7 +1313,7 @@ async function autoHealAndIndexCardapio(tenantId, companySettings, data) {
                 const product = finalProductsToSync[i];
                 if (i > 0) await new Promise(resolve => setTimeout(resolve, 600));
                 try {
-                    const passos = await fetchAndPersistProductStepsJIT(tenantId, companySettings, product, null, { logCalls: true });
+                    const passos = await fetchAndPersistProductStepsJIT(tenantId, companySettings, product, null, { logCalls: false });
                     if (passos.length > 0) syncedPassosCount++;
                 } catch (stepErr) {
                     console.warn(`[AutoHealing] Aviso ao sincronizar passos de ${product.name}:`, stepErr.message);
@@ -5756,5 +5767,5 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 }
 
 export const AutomationAgent = AutomationWorker;
-export { AutomationWorker };
+export { AutomationWorker, GeminiCircuitBreakerManager };
 export default new AutomationWorker();
