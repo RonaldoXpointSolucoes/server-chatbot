@@ -1125,6 +1125,9 @@ interface ChatState {
     completed: boolean
   ) => Promise<void>;
 
+  requestTranscription: (messageId: string, mediaUrl: string) => Promise<void>;
+  requestImageAnalysis: (messageId: string, mediaUrl: string, caption?: string) => Promise<void>;
+
   appointments: AppointmentType[];
   fetchAppointments: () => Promise<void>;
   createAppointment: (appointment: Omit<AppointmentType, 'id' | 'created_at' | 'tenant_id'>) => Promise<void>;
@@ -2685,28 +2688,93 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   requestTranscription: async (messageId: string, mediaUrl: string) => {
     try {
-      const { geminiService } = await import('../services/geminiService');
-      const text = await geminiService.transcribeAudio(mediaUrl);
+      const tenantId = get().tenantInfo?.id;
+      const ENGINE_URL = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim();
+      let text = '';
 
-      // Save to Supabase
-      const transQuery = supabase.from('messages').update({ transcription: text });
-      const { error } = await (isValidUuid(messageId)
-        ? transQuery.eq('id', messageId)
-        : transQuery.eq('whatsapp_message_id', messageId));
+      if (ENGINE_URL && tenantId) {
+        try {
+          const resp = await fetch(`${ENGINE_URL}/api/v1/knowledge/transcribe-audio`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-tenant-id': tenantId
+            },
+            body: JSON.stringify({ messageId, mediaUrl })
+          });
+          if (resp.ok) {
+            const payload = await resp.json().catch(() => ({}));
+            if (payload?.transcription) text = payload.transcription;
+          }
+        } catch (_) {}
+      }
 
-      if (error) {
-        console.error('Erro ao salvar transcrição:', error);
-      } else {
-        // Update local state
+      if (!text) {
+        const { geminiService } = await import('../services/geminiService');
+        text = await geminiService.transcribeAudio(mediaUrl);
+
+        // Save to Supabase
+        const transQuery = supabase.from('messages').update({ transcription: text });
+        const { error } = await (isValidUuid(messageId)
+          ? transQuery.eq('id', messageId)
+          : transQuery.eq('whatsapp_message_id', messageId));
+        if (error) {
+          console.error('Erro ao salvar transcrição:', error);
+        }
+      }
+
+      if (text) {
         set(state => ({
           contacts: state.contacts.map(c => ({
             ...c,
-            messages: c.messages.map(m => m.id === messageId ? { ...m, transcription: text } : m)
+            messages: c.messages.map(m => (m.id === messageId || m.whatsapp_id === messageId) ? { ...m, transcription: text } : m)
           }))
         }));
       }
     } catch (e) {
       console.error('Erro na transcrição de áudio:', e);
+      throw e;
+    }
+  },
+
+  requestImageAnalysis: async (messageId: string, mediaUrl: string, caption?: string) => {
+    try {
+      const tenantId = get().tenantInfo?.id;
+      const ENGINE_URL = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim();
+      if (!ENGINE_URL || !tenantId) {
+        throw new Error('Servidor de I.A. não configurado para análise visual.');
+      }
+
+      const resp = await fetch(`${ENGINE_URL}/api/v1/knowledge/analyze-image`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-tenant-id': tenantId
+        },
+        body: JSON.stringify({ messageId, mediaUrl, caption: caption || '' })
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (!resp.ok || !payload?.analysis) {
+        throw new Error(payload?.error || 'Não foi possível analisar a imagem no momento.');
+      }
+
+      const mergedMeta = payload.media_metadata || {
+        image_analysis: payload.analysis,
+        image_analysis_model: payload.modelUsed || 'gemini-3.8-flash'
+      };
+
+      set(state => ({
+        contacts: state.contacts.map(c => ({
+          ...c,
+          messages: c.messages.map(m =>
+            (m.id === messageId || m.whatsapp_id === messageId)
+              ? { ...m, mediaMetadata: { ...(m.mediaMetadata || {}), ...mergedMeta } }
+              : m
+          )
+        }))
+      }));
+    } catch (e) {
+      console.error('Erro na análise visual da imagem:', e);
       throw e;
     }
   },
@@ -6550,9 +6618,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
             text: m.text_content,
             sender: m.sender_type,
             timestamp: new Date(m.timestamp),
+            mediaUrl: m.media_url,
             mediaType: m.message_type,
+            mediaMetadata: m.media_metadata || undefined,
             status: m.status,
-            transcription: m.transcription
+            transcription: m.transcription,
+            payload: m.raw_payload || m.payload
           })).sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
 
           const mappedLabels = Array.isArray(conv?.conversation_labels)
@@ -7764,7 +7835,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // Query direta e antecipada de mensagens se knownConvId já for conhecido e da mesma instância (usa índice primário conversation_id + timestamp sem interseção redundante de tenant_id)
         const directMsgPromise = (knownConvId && isUuid(knownConvId))
           ? supabase.from('messages')
-            .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, raw_payload')
+            .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, media_metadata, raw_payload')
             .eq('conversation_id', knownConvId)
             .order('timestamp', { ascending: false })
             .limit(80)
@@ -7814,6 +7885,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               sender: m.sender_type,
               mediaUrl: m.media_url,
               mediaType: advanced.mediaType,
+              mediaMetadata: m.media_metadata || undefined,
               status: m.status,
               timestamp: realTimestamp,
               quoted: advanced.quoted,
@@ -7911,7 +7983,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const safeConvIds = convIds.filter(id => isUuid(id));
         if (rawFetchedMsgs.length === 0 && safeConvIds.length > 0) {
           let msgQuery = supabase.from('messages')
-            .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, raw_payload')
+            .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, media_metadata, raw_payload')
             .in('conversation_id', convIds);
 
           if (hasValidInstanceId) {
@@ -7944,7 +8016,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           const allContactConvIds = (contactConvs || []).map(c => c.id).filter(id => isUuid(id));
           if (allContactConvIds.length > 0) {
             let fallbackMsgQuery = supabase.from('messages')
-              .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, raw_payload')
+              .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, media_metadata, raw_payload')
               .eq('tenant_id', tenant.id)
               .in('conversation_id', allContactConvIds);
 
@@ -8046,7 +8118,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 // 1ª checagem intermediária
                 if (validConvIds.length > 0) {
                   const { data: firstBatch } = await supabase.from('messages')
-                    .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, raw_payload')
+                    .select('id, whatsapp_message_id, text_content, sender_type, media_url, media_metadata, message_type, status, timestamp, transcription, raw_payload')
                     .eq('tenant_id', tenant.id)
                     .in('conversation_id', validConvIds)
                     .order('timestamp', { ascending: false })
@@ -8063,7 +8135,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 let fetchNewMsgs: any[] | null = null;
                 if (validConvIds.length > 0) {
                   const { data: finalBatch } = await supabase.from('messages')
-                    .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, raw_payload')
+                    .select('id, whatsapp_message_id, text_content, sender_type, media_url, media_metadata, message_type, status, timestamp, transcription, raw_payload')
                     .eq('tenant_id', tenant.id)
                     .in('conversation_id', validConvIds)
                     .order('timestamp', { ascending: false })
@@ -8140,13 +8212,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       const [beforeRes, afterRes] = await Promise.all([
         supabase.from('messages')
-          .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, raw_payload')
+          .select('id, whatsapp_message_id, text_content, sender_type, media_url, media_metadata, message_type, status, timestamp, transcription, raw_payload')
           .eq('conversation_id', conversationId)
           .lte('timestamp', timestampIso)
           .order('timestamp', { ascending: false })
           .limit(30),
         supabase.from('messages')
-          .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, raw_payload')
+          .select('id, whatsapp_message_id, text_content, sender_type, media_url, media_metadata, message_type, status, timestamp, transcription, raw_payload')
           .eq('conversation_id', conversationId)
           .gt('timestamp', timestampIso)
           .order('timestamp', { ascending: true })
@@ -8165,6 +8237,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           sender: m.sender_type,
           mediaUrl: m.media_url,
           mediaType: advanced.mediaType,
+          mediaMetadata: m.media_metadata || undefined,
           status: m.status,
           timestamp: new Date(m.timestamp),
           quoted: advanced.quoted,
@@ -9243,7 +9316,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
             data.whatsapp_message_id
           );
         }
-        if (data.media_url || data.media_metadata || data.text_content !== undefined || data.raw_payload) {
+        if (data.media_url || data.media_metadata || data.transcription || data.text_content !== undefined || data.raw_payload || data.message) {
+          const nextTranscription = data.transcription ?? data.message?.transcription;
+          const nextMediaMetadata = data.media_metadata ?? data.message?.media_metadata;
+          const nextPayload = data.raw_payload ?? data.message?.raw_payload;
           get().updateMessageLocally(
             {
               whatsapp_id: data.whatsapp_message_id,
@@ -9252,10 +9328,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
             },
             {
               ...(data.media_url ? { mediaUrl: data.media_url } : {}),
-              ...(data.media_metadata ? { mediaMetadata: data.media_metadata } : {}),
+              ...(nextMediaMetadata ? { mediaMetadata: nextMediaMetadata } : {}),
+              ...(nextTranscription ? { transcription: nextTranscription } : {}),
               ...(data.text_content !== undefined ? { text: data.text_content } : {}),
               ...(data.status ? { status: data.status } : {}),
-              ...(data.raw_payload ? { raw_payload: data.raw_payload } : {})
+              ...(nextPayload ? { payload: nextPayload } : {})
             }
           );
         }
@@ -9297,7 +9374,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
             mediaMetadata: updated.media_metadata || undefined,
             transcription: updated.transcription || undefined,
             status: updated.status || undefined,
-            text: updated.text_content || undefined
+            text: updated.text_content || undefined,
+            payload: updated.raw_payload || undefined
           }
         );
       })
@@ -9540,6 +9618,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           sender: m.sender_type || 'client',
           mediaUrl: m.media_url,
           mediaType: advanced.mediaType,
+          mediaMetadata: m.media_metadata || undefined,
           status: m.status,
           timestamp: new Date(m.timestamp),
           quoted: advanced.quoted,

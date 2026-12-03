@@ -61,12 +61,21 @@ import {
 import {
   formatAudioTranscriptForAi,
   resolveMessageTextForAi,
-  transcribeAndPersistAudioMessage
+  transcribeAndPersistAudioMessage,
+  resolveSpeakerRoleFromMessageRow
 } from './audio-transcriber.js';
+import {
+  analyzeAndPersistImageMessage,
+  buildImageUnderstandingPrompt,
+  loadImageBase64
+} from './image-analyzer.js';
 import {
   buildAssistantIdentityPrompt,
   buildAudioUnderstandingPrompt,
   detectDuplicateBotReply,
+  hasSessionGreetingAlreadySent,
+  stripRedundantSessionGreeting,
+  evaluateResponseAttribution,
   ConversationTurnCoordinator
 } from './turn-coordinator.js';
 
@@ -2213,7 +2222,7 @@ class AutomationWorker {
         if (!conversationId) return [];
         try {
             const { data } = await supabase.from('messages')
-                .select('id, text_content, transcription, message_type, sender_type, direction, timestamp, raw_payload')
+                .select('id, text_content, transcription, message_type, sender_type, direction, timestamp, raw_payload, media_metadata, media_url')
                 .eq('tenant_id', tenantId)
                 .eq('conversation_id', conversationId)
                 .order('timestamp', { ascending: false })
@@ -2273,13 +2282,13 @@ class AutomationWorker {
                 }
                 if (m.sender_type === 'bot') {
                     const botName = m.raw_payload?.bot_name || 'Luna IA';
-                    return `IA (${botName}): ${m.text_content || ''}`;
+                    return `IA (${botName}): ${resolveMessageTextForAi(m)}`;
                 }
                 if (m.sender_type === 'automation') {
-                    return `Automação: ${m.text_content || ''}`;
+                    return `Automação: ${resolveMessageTextForAi(m)}`;
                 }
                 const opName = m.raw_payload?.operator_name || 'Equipe Humana';
-                return `Atendente Humano (${opName}): ${m.text_content || ''}`;
+                return `Atendente Humano (${opName}): ${resolveMessageTextForAi(m)}`;
             });
 
             return formatted.join('\n');
@@ -2331,7 +2340,7 @@ class AutomationWorker {
                 return candidates[0];
             }
 
-            const model = activeGenAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+            const model = activeGenAI.getGenerativeModel({ model: 'gemini-3.8-flash' });
 
             let historyText = '';
             if (tenantId && conversationId) {
@@ -2447,17 +2456,34 @@ class AutomationWorker {
             messageType = 'text',
             mediaUrl = null,
             transcription = null,
+            mediaMetadata = null,
+            imageAnalysis = null,
+            mimeType = '',
+            base64Image = null,
             messageId = null,
-            whatsappMessageId = null
+            whatsappMessageId = null,
+            mediaItems = []
         } = params;
-        const cleanTranscript = String(transcription || '').trim();
-        const normalizedText = cleanTranscript ? formatAudioTranscriptForAi(cleanTranscript) : String(textMessage || '');
+        const matchedItem = Array.isArray(mediaItems)
+            ? mediaItems.find((mi) => (messageId && mi?.messageId === messageId) || (whatsappMessageId && mi?.whatsappMessageId === whatsappMessageId))
+            : null;
+        const cleanTranscript = String(transcription || matchedItem?.transcription || '').trim();
+        const cleanImgAnalysis = String(imageAnalysis || matchedItem?.imageAnalysis || mediaMetadata?.image_analysis || matchedItem?.mediaMetadata?.image_analysis || '').trim();
+        const normalizedText = cleanTranscript
+            ? formatAudioTranscriptForAi(cleanTranscript)
+            : (cleanImgAnalysis
+                ? String(matchedItem?.textMessage || textMessage || '')
+                : String(textMessage || ''));
         return {
             rawText: String(textMessage || ''),
             resolvedText: normalizedText,
-            messageType: messageType || 'text',
-            mediaUrl: mediaUrl || null,
+            messageType: messageType || matchedItem?.messageType || 'text',
+            mediaUrl: mediaUrl || matchedItem?.mediaUrl || null,
             transcription: cleanTranscript || null,
+            imageAnalysis: cleanImgAnalysis || null,
+            mediaMetadata: mediaMetadata || matchedItem?.mediaMetadata || null,
+            mimeType: mimeType || matchedItem?.mimeType || mediaMetadata?.mime_type || '',
+            base64Image: base64Image || matchedItem?.base64Image || null,
             messageId: messageId || null,
             whatsappMessageId: whatsappMessageId || null
         };
@@ -2473,35 +2499,71 @@ class AutomationWorker {
             const item = job.inboundItems[i];
             if (!item) continue;
             const looksLikeAudio = item.messageType === 'audio' || item.rawText === '🎵 Áudio' || item.rawText === '🎧 Áudio';
-            if (!looksLikeAudio || item.transcription) {
-                if (item.transcription && job.textMessages[i] !== item.resolvedText) {
-                    job.textMessages[i] = item.resolvedText;
+            const looksLikeImage = item.messageType === 'image';
+
+            if (looksLikeAudio) {
+                if (item.transcription) {
+                    if (job.textMessages[i] !== item.resolvedText) {
+                        job.textMessages[i] = item.resolvedText;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            try {
-                if (!realtimeClient) {
-                    realtimeClient = (await import('../realtime-publisher/index.js')).default;
+                try {
+                    if (!realtimeClient) {
+                        realtimeClient = (await import('../realtime-publisher/index.js')).default;
+                    }
+                    const res = await transcribeAndPersistAudioMessage({
+                        supabase,
+                        realtime: realtimeClient,
+                        tenantId,
+                        instanceId,
+                        conversationId,
+                        messageId: item.messageId,
+                        whatsappMessageId: item.whatsappMessageId,
+                        mediaUrl: item.mediaUrl,
+                        messageType: item.messageType,
+                        textMessage: item.rawText
+                    });
+                    if (res?.transcription) {
+                        item.transcription = res.transcription;
+                        item.resolvedText = res.aiText;
+                        job.textMessages[i] = res.aiText;
+                    }
+                } catch (err) {
+                    console.warn(`[AutomationWorker] Aviso na transcrição fallback de áudio (${item.whatsappMessageId || item.messageId || 'sem_id'}):`, err?.message || err);
                 }
-                const res = await transcribeAndPersistAudioMessage({
-                    supabase,
-                    realtime: realtimeClient,
-                    tenantId,
-                    instanceId,
-                    conversationId,
-                    messageId: item.messageId,
-                    whatsappMessageId: item.whatsappMessageId,
-                    mediaUrl: item.mediaUrl,
-                    messageType: item.messageType,
-                    textMessage: item.rawText
-                });
-                if (res?.transcription) {
-                    item.transcription = res.transcription;
-                    item.resolvedText = res.aiText;
-                    job.textMessages[i] = res.aiText;
+            } else if (looksLikeImage && !item.imageAnalysis && (item.mediaUrl || item.messageId || item.whatsappMessageId)) {
+                try {
+                    if (!realtimeClient) {
+                        realtimeClient = (await import('../realtime-publisher/index.js')).default;
+                    }
+                    const imgRes = await analyzeAndPersistImageMessage({
+                        supabase,
+                        realtime: realtimeClient,
+                        tenantId,
+                        instanceId,
+                        conversationId,
+                        messageId: item.messageId,
+                        whatsappMessageId: item.whatsappMessageId,
+                        mediaUrl: item.mediaUrl,
+                        mimeType: item.mimeType || item.mediaMetadata?.mime_type || '',
+                        messageType: item.messageType,
+                        textMessage: item.rawText,
+                        mediaMetadata: item.mediaMetadata,
+                        caption: item.rawText,
+                        speakerRole: 'client'
+                    });
+                    if (imgRes?.analysis) {
+                        item.imageAnalysis = imgRes.analysis;
+                        item.resolvedText = imgRes.aiText;
+                        item.mediaMetadata = imgRes.mediaMetadata || item.mediaMetadata;
+                        if (imgRes.base64Image) item.base64Image = imgRes.base64Image;
+                        if (imgRes.mimeType) item.mimeType = imgRes.mimeType;
+                        job.textMessages[i] = imgRes.aiText;
+                    }
+                } catch (err) {
+                    console.warn(`[AutomationWorker] Aviso na análise visual fallback de imagem (${item.whatsappMessageId || item.messageId || 'sem_id'}):`, err?.message || err);
                 }
-            } catch (err) {
-                console.warn(`[AutomationWorker] Aviso na transcrição fallback de áudio (${item.whatsappMessageId || item.messageId || 'sem_id'}):`, err?.message || err);
             }
         }
     }
@@ -2682,10 +2744,13 @@ class AutomationWorker {
                     console.error('[AutomationWorker] Erro ao obter histórico do banco de dados no triggerGeneration:', histErr);
                 }
 
+                let latestAttribution = null;
                 let responseText = await this.generateResponse({
                     ...job.params,
                     textMessage: combinedText,
-                    history: dbHistory
+                    history: dbHistory,
+                    mediaItems: job.inboundItems || job.params?.mediaItems || [],
+                    onAttribution: (attr) => { latestAttribution = attr; }
                 });
 
                 if (job.cancelled || this.pendingJobs?.get(key) !== job) {
@@ -2731,7 +2796,8 @@ class AutomationWorker {
                 const sendOutcome = await this.sendFinalResponse(job.params, responseText, {
                     key,
                     job,
-                    expectedSeq: genStartSeq
+                    expectedSeq: genStartSeq,
+                    attribution: latestAttribution
                 });
 
                 if (sendOutcome?.reason === 'superseded_by_new_inbound' && !job.cancelled && this.pendingJobs?.get(key) === job) {
@@ -2759,7 +2825,7 @@ class AutomationWorker {
         });
     }
 
-    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, botId, botSettings, sock, botDelay, botInstructions, history: passedHistory }) {
+    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, botId, botSettings, sock, botDelay, botInstructions, history: passedHistory, mediaItems = [], onAttribution = null }) {
         return tenantStorage.run(tenantId, async () => {
         let companyName = '';
         let companySettings = {};
@@ -3042,12 +3108,66 @@ class AutomationWorker {
 
             // Determina a sessão ativa atual (pós último ticket Resolvido ou hiato > 8h) e papel modular do especialista
             const activeSessionMsgs = conversationId ? await this.getActiveSessionMessages(tenantId, conversationId, 24) : [];
+
+            // Self-healing de memória multimodal da sessão: se existir imagem ainda sem análise ou áudio sem transcrição
+            // na sessão ativa (ex: enviados antes desta atualização), enriquece até 2 itens recentes para memória completa.
+            if (activeSessionMsgs.length > 0 && tenantId && conversationId) {
+                let healedCount = 0;
+                for (let idx = activeSessionMsgs.length - 1; idx >= 0 && healedCount < 2; idx--) {
+                    const sm = activeSessionMsgs[idx];
+                    if (!sm || !sm.media_url) continue;
+                    const speakerRole = resolveSpeakerRoleFromMessageRow(sm);
+                    if (sm.message_type === 'image' && !sm.media_metadata?.image_analysis) {
+                        healedCount++;
+                        try {
+                            const imgHeal = await analyzeAndPersistImageMessage({
+                                supabase,
+                                tenantId,
+                                instanceId: safeInboxInstanceId,
+                                conversationId,
+                                messageId: sm.id,
+                                mediaUrl: sm.media_url,
+                                mimeType: sm.media_metadata?.mime_type || '',
+                                messageType: 'image',
+                                textMessage: sm.text_content,
+                                mediaMetadata: sm.media_metadata,
+                                caption: sm.text_content,
+                                speakerRole
+                            });
+                            if (imgHeal?.mediaMetadata) {
+                                sm.media_metadata = imgHeal.mediaMetadata;
+                            }
+                        } catch (_) {}
+                    } else if (sm.message_type === 'audio' && !sm.transcription) {
+                        healedCount++;
+                        try {
+                            const trHeal = await transcribeAndPersistAudioMessage({
+                                supabase,
+                                tenantId,
+                                instanceId: safeInboxInstanceId,
+                                conversationId,
+                                messageId: sm.id,
+                                mediaUrl: sm.media_url,
+                                mimeType: sm.media_metadata?.mime_type || '',
+                                messageType: 'audio',
+                                textMessage: sm.text_content,
+                                speakerRole
+                            });
+                            if (trHeal?.transcription) {
+                                sm.transcription = trHeal.transcription;
+                            }
+                        } catch (_) {}
+                    }
+                }
+            }
+
             const hasStoreReplyInCurrentSession = activeSessionMsgs.some(m =>
                 m.sender_type === 'bot' ||
                 m.sender_type === 'human' ||
                 m.sender_type === 'agent' ||
                 m.direction === 'outbound'
             );
+            const hasGreetingInCurrentSession = hasSessionGreetingAlreadySent(activeSessionMsgs);
             const hasMenuLinkAlreadySent = Boolean(vars.linkCardapio) && activeSessionMsgs.some(m =>
                 (m.sender_type === 'bot' || m.sender_type === 'human' || m.direction === 'outbound') &&
                 String(m.text_content || '').toLowerCase().includes(vars.linkCardapio.replace(/^https?:\/\/(www\.)?/i, '').toLowerCase())
@@ -3067,6 +3187,7 @@ class AutomationWorker {
                 assistantName: 'Luna'
             });
             basePrompt += buildAudioUnderstandingPrompt();
+            basePrompt += buildImageUnderstandingPrompt();
 
             // Regra Global de Humanização do Atendimento (WhatsApp Brasil)
             basePrompt += `\n\n### DIRETRIZES DE HUMANIZAÇÃO, FOCO CONTEXTUAL E TOM DE VOZ (ESTRITAS) ###\n` +
@@ -3193,9 +3314,10 @@ class AutomationWorker {
 
                 basePrompt += `\n\n### DIRETRIZES DE CONVERSA JÁ EM ANDAMENTO NESTA SESSÃO ###\n` +
                               `1. A conversa JÁ ESTÁ EM ANDAMENTO nesta sessão (um atendente ou você mesma já falou com o cliente agora há pouco).\n` +
-                              `2. PROIBIÇÃO ABSOLUTA DE REPETIR BOAS-VINDAS: NUNCA repita textos formais de boas-vindas ("Olá, seja muito bem-vindo(a)", "Agradecemos pelo seu contato", "${saudacaoHorario}! Aqui é a Luna"). Continue a conversa de forma fluida e direta!\n` +
-                              `3. ${hasMenuLinkAlreadySent ? `ATENÇÃO: O link do cardápio (${vars.linkCardapio}) JÁ FOI ENVIADO nesta sessão! Não reenvie o link novamente a menos que o cliente peça de novo.` : `Se o cliente estiver pedindo o cardápio agora (ex: "gostaria do cardápio", "cardápio", "menu"), responda de forma curta, simpática e direta enviando [LINK_CARDAPIO] e colocando-se à disposição, sem pedir cadastro ou CEP.`}\n` +
-                              (recentTranscript ? `4. Resumo fiel das últimas mensagens desta sessão ativa:\n${recentTranscript}\n` : '');
+                              `2. PROIBIÇÃO ABSOLUTA DE REPETIR SAUDAÇÕES OU BOAS-VINDAS: Já houve saudação nesta sessão${hasGreetingInCurrentSession ? ' (CUMPRIMENTO JÁ REALIZADO)' : ''}. Mesmo que o cliente envie "Bom dia", "Boa tarde", "Boa noite" ou "Oi" novamente no meio da conversa, NUNCA repita "Bom dia! Tudo bem por aí?", "Boa tarde!" ou "Seja muito bem-vindo(a)". Responda direto ao ponto dando continuidade natural!\n` +
+                              `3. MEMÓRIA ATIVA DE IMAGENS E ÁUDIOS: Considere todos os detalhes de fotos, prints de anúncios (como preços e anúncios do Mercado Livre) e áudios transcritos (tanto do cliente quanto do atendente) que aparecerem no histórico como fatos conhecidos nesta conversa.\n` +
+                              `4. ${hasMenuLinkAlreadySent ? `ATENÇÃO: O link do cardápio (${vars.linkCardapio}) JÁ FOI ENVIADO nesta sessão! Não reenvie o link novamente a menos que o cliente peça de novo.` : `Se o cliente estiver pedindo o cardápio agora (ex: "gostaria do cardápio", "cardápio", "menu"), responda de forma curta, simpática e direta enviando [LINK_CARDAPIO] e colocando-se à disposição, sem pedir cadastro ou CEP.`}\n` +
+                              (recentTranscript ? `5. Resumo fiel das últimas mensagens desta sessão ativa:\n${recentTranscript}\n` : '');
             }
 
             // Playbook Comportamental consolidado por Análise Profunda da Caixa (fonte única em knowledge_documents)
@@ -3255,6 +3377,7 @@ class AutomationWorker {
                 basePrompt += `\n\n### INTEGRAÇÃO AO VIVO COM SITE TOTEM PRO (${domainCaps.totemSiteUrl}) ###\n` +
                               `- Você possui acesso em tempo real ao catálogo, preços PIX/Cartão 10x, cálculo de frete por CEP, gerador de links /montagem e lançamento de pedidos do site ${domainCaps.totemSiteUrl}.\n` +
                               `- Sempre que o cliente perguntar preços, modelos, kits, cores ou frete — MESMO que a pergunta seja genérica como "Quanto custa o gabinete?" ou "Qual o valor do totem?" sem especificar o modelo — CHAME IMEDIATAMENTE 'Consultar_catalogo_totem' (com filtro vazio) na 1ª resposta e JÁ entregue os valores reais dos 3 modelos (Parede, Balcão e Piso) em PIX e Cartão + o link ${domainCaps.totemSiteUrl}/monte-seu-totem?modelo=cabinet-wall&etapa=1&cor=color-white! NUNCA segure o preço esperando o cliente escolher o modelo primeiro.\n` +
+                              `- REGRA CRÍTICA CONTRA ALUCINAÇÃO DE PREÇOS: JAMAIS invente, estime ou combine valores de cabeça (ex: nunca invente pacotes fictícios como R$ 2.499,00). Toda cotação de gabinete, kit completo/monitor, impressora ou leitor DEVE vir estritamente de 'Consultar_catalogo_totem', 'Gerar_configuracao_totem' ou da Base RAG oficial. Quando um monitor/periférico no catálogo estiver com acréscimo R$ 0,00, esclareça que se trata do corte/compatibilidade no gabinete (cliente fornece a tela) e só informe valor de hardware se constar em um Kit pago real retornado pela ferramenta.\n` +
                               `- Quando gerar configuração específica, envie o link compartilhável (/montagem/CODIGO) retornado por 'Gerar_configuracao_totem' junto com a cotação de frete real se houver CEP.\n` +
                               `- Se o cliente enviar dados cadastrais e quiser concluir a compra, chame 'Criar_pedido_totem' para gerar o pedido oficial com PIX copia-e-cola ou Link de Cartão em até 10x + URL de acompanhamento!\n`;
             }
@@ -3369,17 +3492,18 @@ class AutomationWorker {
                 history.pop();
             }
 
-            let modelName = botSettings.model || 'gemini-2.5-flash';
-            // Normalização de modelos legados ou descontinuados pela Google (1.5 e 2.0 retornam 404)
+            let modelName = botSettings.model || 'gemini-3.8-flash';
+            // Normalização de modelos legados ou descontinuados pela Google (1.x, 2.0 e 2.5 -> gemini-3.8-flash)
             if (
                 !modelName ||
+                modelName.includes('2.5') ||
                 modelName.includes('2.0') ||
                 modelName.includes('1.5') ||
                 modelName.includes('1.0') ||
                 modelName === 'gemini-pro' ||
                 !modelName.toLowerCase().startsWith('gemini')
             ) {
-                modelName = 'gemini-2.5-flash';
+                modelName = 'gemini-3.8-flash';
             }
             // Filtra declarações de funções com base nos endpoints habilitados no robô
             const endpointToolsMap = {
@@ -3723,13 +3847,33 @@ class AutomationWorker {
                 validatedGastrofoodCpf: null
             };
 
+            const initialTurnImageParts = [];
+            const imageItemsInTurn = (Array.isArray(mediaItems) ? mediaItems : [])
+                .filter((it) => it && it.messageType === 'image' && (it.base64Image || it.mediaUrl))
+                .slice(0, 3);
+            for (const imgIt of imageItemsInTurn) {
+                try {
+                    const b64 = imgIt.base64Image || await loadImageBase64({ mediaUrl: imgIt.mediaUrl });
+                    if (b64) {
+                        initialTurnImageParts.push({
+                            inlineData: {
+                                mimeType: imgIt.mimeType || 'image/jpeg',
+                                data: b64
+                            }
+                        });
+                    }
+                } catch (_) {}
+            }
+
             // Executa com Function Calling Loop
             while (keepLooping && loopCount < MAX_LOOPS) {
                 loopCount++;
                 try {
                     // Sanitização e validação de payload antes do envio para mitigar erros 500 do Gemini
                     let safePayload = currentMessageText;
-                    if (safePayload === undefined || safePayload === null) {
+                    if (Array.isArray(safePayload)) {
+                        safePayload = safePayload.length > 0 ? safePayload : "Olá";
+                    } else if (safePayload === undefined || safePayload === null) {
                         safePayload = "Olá";
                     } else if (typeof safePayload !== 'string') {
                         try {
@@ -3739,6 +3883,10 @@ class AutomationWorker {
                         }
                     } else if (safePayload.trim() === '') {
                         safePayload = "Olá";
+                    }
+
+                    if (loopCount === 1 && initialTurnImageParts.length > 0 && typeof safePayload === 'string') {
+                        safePayload = [{ text: safePayload }, ...initialTurnImageParts];
                     }
 
                     const result = await callWithGeminiRetry(
@@ -5318,7 +5466,44 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 finalResponseText = await this.generateContingencyResponse({ textMessage, companySettings, companyName, conversationId, contactInfo, tenantId, isClosed, vars });
             }
 
+            finalResponseText = stripRedundantSessionGreeting(finalResponseText, {
+                hasGreetingInCurrentSession
+            });
             finalResponseText = formatAiMessageForWhatsApp(finalResponseText);
+
+            const usedImageVision = Boolean(
+                initialTurnImageParts.length > 0 ||
+                /An[áa]lise Visual \(Gemini Vision\)/i.test(String(textMessage || '')) ||
+                activeSessionMsgs.some((sm) => Boolean(sm?.media_metadata?.image_analysis))
+            );
+            const usedAudioTranscript = Boolean(
+                /\[[ÁA]udio[^\]]*transcrito\]/i.test(String(textMessage || '')) ||
+                activeSessionMsgs.some((sm) => Boolean(sm?.transcription))
+            );
+            const attribution = evaluateResponseAttribution({
+                semanticMatches,
+                queryText: expandedQueryText || textMessage,
+                responseText: finalResponseText,
+                toolExecutionHistory,
+                usedImageVision,
+                usedAudioTranscript,
+                usedMemoryHistory: history.length > 0 || activeSessionMsgs.length > 0,
+                usedReasoningCorrections: Boolean(correctionsText)
+            });
+
+            if (!this.lastAttributionByConv) this.lastAttributionByConv = new Map();
+            const attrKey = conversationId || jid;
+            if (attrKey) {
+                if (this.lastAttributionByConv.size > 500) {
+                    const firstAttrKey = this.lastAttributionByConv.keys().next().value;
+                    if (firstAttrKey) this.lastAttributionByConv.delete(firstAttrKey);
+                }
+                this.lastAttributionByConv.set(attrKey, attribution);
+            }
+            if (typeof onAttribution === 'function') {
+                try { onAttribution(attribution); } catch (_) {}
+            }
+
             return finalResponseText;
 
         } catch (error) {
@@ -5556,6 +5741,15 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 }
 
                 let msgResult = null;
+                const attribution = coordOpts?.attribution || this.lastAttributionByConv?.get(conversationId || convKey) || null;
+                const attributionPayloadFields = attribution ? {
+                    response_source: attribution.response_source,
+                    rag_sources: attribution.rag_sources,
+                    tools_used: attribution.tools_used,
+                    multimodal_context: attribution.multimodal_context,
+                    retrieved_chunks_count: attribution.retrieved_chunks_count,
+                    grounded_chunks_count: attribution.grounded_chunks_count
+                } : {};
                 const { isSocketOpen: sManagerIsOpen } = await import('../session-manager/index.js').catch(() => ({}));
                 const isReady = isSockReady(activeSock) || (sManagerIsOpen && sManagerIsOpen(activeSock));
 
@@ -5572,7 +5766,8 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                                     isBot: true,
                                     isAutomation: true,
                                     botName: botSettings?.name || 'Luna IA',
-                                    botId: botSettings?.id || null
+                                    botId: botSettings?.id || null,
+                                    ...attributionPayloadFields
                                 }
                             });
                         } else {
@@ -5589,7 +5784,8 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                                     isAutomation: true,
                                     senderType: 'bot',
                                     botName: botSettings?.name || 'Luna IA',
-                                    botId: botSettings?.id || null
+                                    botId: botSettings?.id || null,
+                                    ...attributionPayloadFields
                                 }
                             });
                         }
@@ -5613,7 +5809,8 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                             raw_payload: {
                                 fallback: true,
                                 bot_name: botSettings?.name || 'IA ChatBoot',
-                                bot_id: botSettings?.id
+                                bot_id: botSettings?.id,
+                                ...attributionPayloadFields
                             }
                         }).select('*').single();
 
@@ -5699,7 +5896,8 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     const botPayload = {
                         ...msgResult,
                         bot_name: botSettings?.name || 'Luna IA',
-                        bot_id: botSettings?.id
+                        bot_id: botSettings?.id,
+                        ...attributionPayloadFields
                     };
                     let { data: savedMsg, error: insBotErr } = await supabase.from('messages').insert({
                         tenant_id: tenantId,

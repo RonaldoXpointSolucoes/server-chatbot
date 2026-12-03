@@ -1,5 +1,173 @@
 const DEFAULT_ASSISTANT_NAME = 'Luna';
 
+const PT_BR_ATTRIBUTION_STOPWORDS = new Set([
+    'a', 'o', 'e', 'de', 'do', 'da', 'dos', 'das', 'em', 'no', 'na', 'nos', 'nas',
+    'por', 'para', 'com', 'sem', 'sob', 'que', 'qual', 'quais', 'como', 'onde',
+    'quando', 'porque', 'porquê', 'uma', 'um', 'uns', 'umas', 'ele', 'ela', 'eles',
+    'elas', 'você', 'voce', 'voces', 'vocês', 'seu', 'sua', 'seus', 'suas', 'meu',
+    'minha', 'meus', 'minhas', 'nosso', 'nossa', 'nossos', 'nossas', 'este', 'esta',
+    'esse', 'essa', 'isso', 'isto', 'aqui', 'ali', 'mais', 'menos', 'muito', 'muita',
+    'tem', 'ter', 'ser', 'estar', 'fazer', 'pode', 'posso', 'quero', 'bom', 'dia',
+    'boa', 'tarde', 'noite', 'ola', 'olá', 'tudo', 'bem', 'sim', 'nao', 'não',
+    'sobre', 'para', 'pelo', 'pela', 'pelos', 'pelas', 'ate', 'até', 'ainda', 'ja', 'já'
+]);
+
+const GREETING_DETECTION_PATTERN = /\b(bom dia|boa tarde|boa noite|seja(?:\s+muito)?\s+bem[- ]vind[oa]|tudo bem(?:\s+por\s+a[íi])?|ol[áa])\b/i;
+
+function tokenizeForAttribution(text = '') {
+    return String(text || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
+        .split(/\s+/)
+        .filter((t) => (t.length >= 3 || /^\d+$/.test(t)) && !PT_BR_ATTRIBUTION_STOPWORDS.has(t));
+}
+
+/**
+ * Verifica se alguma resposta do bot ou atendente humano na sessão ativa já enviou saudação.
+ */
+export function hasSessionGreetingAlreadySent(activeSessionMsgs = []) {
+    if (!Array.isArray(activeSessionMsgs) || activeSessionMsgs.length === 0) return false;
+    return activeSessionMsgs.some((m) => {
+        if (!m) return false;
+        const isStore =
+            m.sender_type === 'bot' ||
+            m.sender_type === 'human' ||
+            m.sender_type === 'agent' ||
+            m.direction === 'outbound';
+        if (!isStore) return false;
+        const txt = String(m.text_content || m.transcription || '').trim();
+        return txt.length > 0 && GREETING_DETECTION_PATTERN.test(txt);
+    });
+}
+
+/**
+ * Remove saudação repetitiva no início da resposta quando já houve cumprimento nesta sessão,
+ * preservando integralmente o restante da resposta útil ao cliente.
+ */
+export function stripRedundantSessionGreeting(text = '', { hasGreetingInCurrentSession = false } = {}) {
+    const raw = String(text || '');
+    if (!hasGreetingInCurrentSession || !raw.trim()) return raw;
+
+    const lines = raw.split('\n');
+    const isRedundantGreetingLine = (line = '') => {
+        const cleaned = String(line || '')
+            .replace(/[\p{Extended_Pictographic}\u2600-\u27BF\uFE0F\u200D]/gu, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        if (!cleaned) return true;
+        if (cleaned.length > 90) return false;
+        return /^(?:(?:ol[áa]|oi|bom\s+dia|boa\s+tarde|boa\s+noite|tudo\s+bem(?:\s+por\s+a[íi])?|seja(?:\s+muito)?\s+bem[- ]vind[oa](?:\s+[àa]\s+[^!?.]+)?)(?:[\s,!?.:-]*(?:e\s+a[íi]|por\s+a[íi]|novamente|amigo|cliente|[^\s,!?.:-]{2,20}))*[\s,!?.:-]*)$/i.test(cleaned);
+    };
+
+    let idx = 0;
+    let strippedAny = false;
+    while (idx < lines.length && isRedundantGreetingLine(lines[idx])) {
+        if (lines[idx].trim()) strippedAny = true;
+        idx++;
+    }
+
+    if (!strippedAny) return raw;
+    const remainder = lines.slice(idx).join('\n').trim();
+    return remainder || raw;
+}
+
+/**
+ * Avalia de forma objetiva e auditável quais fontes (RAG, Ferramentas ao Vivo, Visão Multimodal, Áudio, Memória)
+ * realmente embasaram a resposta final da IA, para pontuação transparente no histórico e UI.
+ */
+export function evaluateResponseAttribution({
+    semanticMatches = [],
+    queryText = '',
+    responseText = '',
+    toolExecutionHistory = [],
+    usedImageVision = false,
+    usedAudioTranscript = false,
+    usedMemoryHistory = false,
+    usedReasoningCorrections = false
+} = {}) {
+    const queryTokens = new Set(tokenizeForAttribution(queryText));
+    const replyTokens = new Set(tokenizeForAttribution(responseText));
+
+    const toolsUsed = Array.from(
+        new Set(
+            (Array.isArray(toolExecutionHistory) ? toolExecutionHistory : [])
+                .map((t) => String(t?.toolName || '').trim())
+                .filter(Boolean)
+        )
+    );
+
+    const evaluatedMatches = (Array.isArray(semanticMatches) ? semanticMatches : []).map((m) => {
+        const chunkTokens = tokenizeForAttribution(`${m.document_name || ''} ${m.section || ''} ${m.content || ''}`);
+        const chunkTokenSet = new Set(chunkTokens);
+        let sharedWithQuery = 0;
+        let sharedWithReply = 0;
+
+        for (const tk of queryTokens) {
+            if (chunkTokenSet.has(tk)) sharedWithQuery++;
+        }
+        for (const tk of replyTokens) {
+            if (chunkTokenSet.has(tk)) sharedWithReply++;
+        }
+
+        const vectorSim = Number(m.vector_similarity || 0);
+        const lexicalScore = Number(m.lexical_score || 0);
+        const rrfScore = Number(m.rrf_score || 0);
+        const isRelevant =
+            vectorSim >= 0.42 ||
+            lexicalScore >= 0.05 ||
+            sharedWithReply >= 3 ||
+            (sharedWithQuery >= 2 && sharedWithReply >= 1) ||
+            (rrfScore >= 0.045 && sharedWithReply >= 2);
+
+        return {
+            document_name: String(m.document_name || 'Base de Conhecimento').trim(),
+            section: String(m.section || '').trim(),
+            source: String(m.metadata?.source || 'rag').trim(),
+            similarity: Number(vectorSim.toFixed(2)),
+            lexical_score: Number(lexicalScore.toFixed(3)),
+            shared_reply_tokens: sharedWithReply,
+            isRelevant
+        };
+    });
+
+    const groundedSources = evaluatedMatches
+        .filter((m) => m.isRelevant)
+        .sort((a, b) => (b.shared_reply_tokens - a.shared_reply_tokens) || (b.similarity - a.similarity))
+        .slice(0, 4)
+        .map(({ isRelevant, ...rest }) => rest);
+
+    const hasRag = groundedSources.length > 0;
+    const hasTools = toolsUsed.length > 0;
+    const hasStrongRagGrounding = hasRag && !hasTools && groundedSources.some(
+        (s) => s.shared_reply_tokens >= 3 || s.similarity >= 0.55 || s.lexical_score >= 0.08
+    );
+
+    let responseSource = 'IA';
+    if (hasStrongRagGrounding) {
+        responseSource = 'RAG';
+    } else if (hasRag) {
+        responseSource = 'IA + RAG';
+    } else if (hasTools) {
+        responseSource = 'IA + Sistema';
+    }
+
+    return {
+        response_source: responseSource,
+        rag_sources: groundedSources,
+        tools_used: toolsUsed,
+        retrieved_chunks_count: evaluatedMatches.length,
+        grounded_chunks_count: groundedSources.length,
+        multimodal_context: {
+            used_image_vision: Boolean(usedImageVision),
+            used_audio_transcript: Boolean(usedAudioTranscript),
+            used_memory_history: Boolean(usedMemoryHistory),
+            used_reasoning_corrections: Boolean(usedReasoningCorrections)
+        }
+    };
+}
+
 /**
  * Resolve o nome da empresa/marca exibido ao cliente durante o atendimento.
  */

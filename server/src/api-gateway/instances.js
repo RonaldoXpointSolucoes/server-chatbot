@@ -2144,6 +2144,7 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
                     storageUploadPromise
                 ]);
                 const realWaId = directRes?.key?.id || `FAST_${Date.now()}`;
+                const audioBufCopy = (messageType === 'audio' && Buffer.isBuffer(file.buffer)) ? Buffer.from(file.buffer) : null;
 
                 Promise.resolve().then(async () => {
                     try {
@@ -2153,6 +2154,16 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
                             if (!epClass.humanMessagesCache) epClass.humanMessagesCache = new Map();
                             epClass.humanMessagesCache.set(`${instanceId}_${realWaId}`, true);
                             setTimeout(() => epClass.humanMessagesCache && epClass.humanMessagesCache.delete(`${instanceId}_${realWaId}`), 60000);
+                            if (mediaUrl) {
+                                if (!epClass.pendingMediaCache) epClass.pendingMediaCache = new Map();
+                                epClass.pendingMediaCache.set(realWaId, mediaUrl);
+                                setTimeout(() => epClass.pendingMediaCache && epClass.pendingMediaCache.delete(realWaId), 60000);
+                            }
+                            if (audioBufCopy) {
+                                if (!epClass.pendingAudioBufferCache) epClass.pendingAudioBufferCache = new Map();
+                                epClass.pendingAudioBufferCache.set(realWaId, { buffer: audioBufCopy, mimeType: 'audio/ogg' });
+                                setTimeout(() => epClass.pendingAudioBufferCache && epClass.pendingAudioBufferCache.delete(realWaId), 60000);
+                            }
                         }
                         const msgPayload = directRes?.message || (
                             messageType === 'image' ? { imageMessage: { url: mediaUrl, mimetype: file.mimetype, caption: caption || '' } } :

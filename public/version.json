@@ -1,5 +1,5 @@
 {
-  "version": "8.6.1",
-  "buildDate": "2026-12-03T01:02:48.229Z",
-  "summary": "Estabilidade Global Fila Dev (Server v8.4.2 + App v8.6.1): Auditoria Anti-Flood API Gateway, Silenciamento de Oscilações/Retries 5xx no DevLogger & Correção Neural Analyze-Logs"
+  "version": "8.6.2",
+  "buildDate": "2026-12-03T18:43:08.894Z",
+  "summary": "IA Multimodal Completa (Server v8.4.3 + App v8.6.2): Gemini Vision em Imagens/Anúncios, Transcrição de Áudios Humanos para o RAG, Selo de Origem (RAG/IA/Sistema) & Fim de Saudações Repetidas"
 }

@@ -4,6 +4,9 @@ import { pipeline } from '../embeddings/pipeline.js';
 import { supabase as defaultSupabase } from '../supabase.js';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import autoRagTrainer from '../automation-worker/auto-rag-trainer.js';
+import { analyzeAndPersistImageMessage } from '../automation-worker/image-analyzer.js';
+import { transcribeAndPersistAudioMessage } from '../automation-worker/audio-transcriber.js';
+import realtime from '../realtime-publisher/index.js';
 import {
     isValidUuid,
     sanitizeRagText,
@@ -830,6 +833,90 @@ router.post('/manual-train', async (req, res) => {
         res.json({ success: true, message: 'Treinamento manual RAG iniciado.' });
     } catch(e) {
         res.status(500).json({ error: e.message });
+    }
+});
+
+// Analisa visualmente uma imagem do chat via Google Gemini Vision (gemini-3.8-flash), persiste em media_metadata e emite realtime
+router.post('/analyze-image', async (req, res) => {
+    try {
+        const tenant_id = req.headers['x-tenant-id'] || req.body?.tenant_id;
+        const { messageId = null, whatsappMessageId = null, mediaUrl = '', mimeType = '', caption = '', speakerRole = 'client', conversationId = null, instanceId = null } = req.body || {};
+
+        if (!tenant_id) return res.status(400).json({ error: 'x-tenant-id required' });
+        if (!messageId && !whatsappMessageId && !mediaUrl) {
+            return res.status(400).json({ error: 'messageId or mediaUrl required' });
+        }
+
+        const result = await analyzeAndPersistImageMessage({
+            supabase,
+            realtime,
+            tenantId: tenant_id,
+            instanceId,
+            conversationId,
+            messageId: isValidUuid(messageId) ? messageId : null,
+            whatsappMessageId: !isValidUuid(messageId) ? (whatsappMessageId || messageId) : whatsappMessageId,
+            mediaUrl,
+            mimeType,
+            messageType: 'image',
+            textMessage: caption,
+            caption,
+            speakerRole
+        });
+
+        if (!result?.analysis) {
+            return res.status(422).json({ ok: false, error: 'Não foi possível analisar a imagem no momento.' });
+        }
+
+        return res.json({
+            ok: true,
+            analysis: result.analysis,
+            modelUsed: result.modelUsed || null,
+            media_metadata: result.mediaMetadata || null,
+            reusedExisting: Boolean(result.reusedExisting)
+        });
+    } catch (e) {
+        console.error('[Knowledge API] Erro em /analyze-image:', e);
+        return res.status(500).json({ error: e.message });
+    }
+});
+
+// Transcreve áudio do chat (cliente ou atendente humano) via Google Gemini no servidor, persiste e emite realtime
+router.post('/transcribe-audio', async (req, res) => {
+    try {
+        const tenant_id = req.headers['x-tenant-id'] || req.body?.tenant_id;
+        const { messageId = null, whatsappMessageId = null, mediaUrl = '', mimeType = '', speakerRole = 'client', conversationId = null, instanceId = null } = req.body || {};
+
+        if (!tenant_id) return res.status(400).json({ error: 'x-tenant-id required' });
+        if (!messageId && !whatsappMessageId && !mediaUrl) {
+            return res.status(400).json({ error: 'messageId or mediaUrl required' });
+        }
+
+        const result = await transcribeAndPersistAudioMessage({
+            supabase,
+            realtime,
+            tenantId: tenant_id,
+            instanceId,
+            conversationId,
+            messageId: isValidUuid(messageId) ? messageId : null,
+            whatsappMessageId: !isValidUuid(messageId) ? (whatsappMessageId || messageId) : whatsappMessageId,
+            mediaUrl,
+            mimeType,
+            messageType: 'audio',
+            speakerRole
+        });
+
+        if (!result?.transcription) {
+            return res.status(422).json({ ok: false, error: 'Não foi possível transcrever este áudio no momento.' });
+        }
+
+        return res.json({
+            ok: true,
+            transcription: result.transcription,
+            reusedExisting: Boolean(result.reusedExisting)
+        });
+    } catch (e) {
+        console.error('[Knowledge API] Erro em /transcribe-audio:', e);
+        return res.status(500).json({ error: e.message });
     }
 });
 // Atualiza o documento enviando um novo conteúdo em formato de texto (Re-vetorização Semântica 2.0)

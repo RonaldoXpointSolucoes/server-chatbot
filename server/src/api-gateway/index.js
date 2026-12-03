@@ -620,6 +620,7 @@ router.post('/v1/bots/simulate', async (req, res) => {
         // 3. Executar o robô no AutomationWorker (generateResponse) com o histórico recebido
         console.log(`[SimulationRoute] Executando simulação usando o bot "${targetBot.name}" (${targetBot.id}) para tenant ${tenantId}`);
         
+        let attribution = null;
         const reply = await AutomationWorker.generateResponse({
             tenantId,
             instanceId: 'simulador',
@@ -632,14 +633,16 @@ router.post('/v1/bots/simulate', async (req, res) => {
             sock: null,
             botDelay: 0,
             botInstructions: targetBot.systemPrompt || targetBot.system_prompt || '',
-            history: history || []
+            history: history || [],
+            onAttribution: (attr) => { attribution = attr; }
         });
 
         return res.json({
             intent,
             agentId: chosenBotId,
             reasoning,
-            reply: reply || "Desculpe, o robô não gerou uma resposta."
+            reply: reply || "Desculpe, o robô não gerou uma resposta.",
+            attribution
         });
 
     } catch (e) {

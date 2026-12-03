@@ -77,12 +77,28 @@ export function isEligibleAuthoredMessage(msg) {
     const msgType = String(msg.message_type || '').toLowerCase().trim();
     const rawTranscription = typeof msg.transcription === 'string' ? msg.transcription.trim() : '';
     const rawText = typeof msg.text_content === 'string' ? msg.text_content.trim() : '';
+    const rawImageAnalysis = typeof msg.media_metadata?.image_analysis === 'string'
+        ? msg.media_metadata.image_analysis.trim()
+        : '';
 
     let text = '';
-    if (msgType === 'audio' && rawTranscription.length >= 4) {
-        text = rawTranscription;
+    if (msgType === 'audio') {
+        if (rawTranscription.length >= 4) {
+            text = rawTranscription;
+        } else {
+            const isAudioPlaceholder = /^[\[(]?\s*(?:🎵|🎧)?\s*(?:áudio|audio)\s*[\])]?$/iu.test(rawText);
+            text = isAudioPlaceholder ? '' : rawText;
+        }
+    } else if (msgType === 'image') {
+        const isImagePlaceholder = /^[\[(]?\s*(?:📸\uFE0F?|📷\uFE0F?)?\s*(?:imagem\s*\/\s*foto|imagem|foto)\s*[\])]?$/iu.test(rawText);
+        const cleanCaption = rawText && !isImagePlaceholder ? rawText : '';
+        if (rawImageAnalysis.length >= 10) {
+            text = cleanCaption ? `${cleanCaption}\n[Imagem analisada]: ${rawImageAnalysis}` : `[Imagem analisada]: ${rawImageAnalysis}`;
+        } else {
+            text = cleanCaption;
+        }
     } else {
-        text = rawText || rawTranscription;
+        text = rawText || rawTranscription || (rawImageAnalysis ? `[Imagem analisada]: ${rawImageAnalysis}` : '');
     }
 
     if (!text) return { eligible: false, text: '', role: null };
@@ -719,7 +735,7 @@ export async function collectEligibleInboxMessages({
     while (true) {
         let query = supabase
             .from('messages')
-            .select('id, conversation_id, sender_type, message_type, text_content, transcription, timestamp')
+            .select('id, conversation_id, sender_type, message_type, text_content, transcription, media_metadata, timestamp')
             .eq('tenant_id', tenantId)
             .eq('instance_id', instanceId)
             .in('sender_type', [...ALLOWED_AUTHOR_SENDER_TYPES])

@@ -2743,6 +2743,7 @@ export default function ChatDashboard() {
   const [isGeminiPopoverOpen, setIsGeminiPopoverOpen] = useState(false);
   const [isGeminiProcessing, setIsGeminiProcessing] = useState(false);
   const [transcribingIds, setTranscribingIds] = useState<Record<string, boolean>>({});
+  const [analyzingImageIds, setAnalyzingImageIds] = useState<Record<string, boolean>>({});
   const [geminiSuggestion, setGeminiSuggestion] = useState<string | null>(null);
   const [aiSuggestionsList, setAiSuggestionsList] = useState<string[]>([]);
   const [geminiModalState, setGeminiModalState] = useState<{
@@ -5841,6 +5842,18 @@ export default function ChatDashboard() {
       alert(e.message || "Erro ao transcrever áudio.");
     } finally {
       setTranscribingIds(s => ({ ...s, [msgId]: false }));
+    }
+  };
+
+  const handleAnalyzeImage = async (msgId: string, mediaUrl: string, caption?: string) => {
+    if (!mediaUrl || analyzingImageIds[msgId] || !activeChatId) return;
+    setAnalyzingImageIds(s => ({ ...s, [msgId]: true }));
+    try {
+      await useChatStore.getState().requestImageAnalysis(msgId, mediaUrl, caption);
+    } catch (e: any) {
+      alert(e.message || "Erro ao analisar imagem.");
+    } finally {
+      setAnalyzingImageIds(s => ({ ...s, [msgId]: false }));
     }
   };
 
@@ -11124,6 +11137,8 @@ export default function ChatDashboard() {
                         setFullscreenImage={setFullscreenImage}
                         handleTranscribeAudio={handleTranscribeAudio}
                         transcribingIds={transcribingIds}
+                        handleAnalyzeImage={handleAnalyzeImage}
+                        analyzingImageIds={analyzingImageIds}
                         handleOpenVCardContact={handleOpenVCardContact}
                         renderMessageText={renderMessageText}
                         showDateSeparator={showDateSeparator}

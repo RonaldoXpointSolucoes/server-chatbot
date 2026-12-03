@@ -1,7 +1,11 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { resolveServerOrTenantGeminiKey } from '../utils/geminiVault.js';
+import { formatImageAnalysisForAi, isImagePlaceholderText } from './image-analyzer.js';
 
 export const EMPTY_AUDIO_PLACEHOLDER = '[Áudio sem fala detectável]';
+
+const DEFAULT_PRIMARY_TRANSCRIPTION_MODEL = 'gemini-3.8-flash';
+const DEFAULT_FALLBACK_TRANSCRIPTION_MODEL = 'gemini-2.5-flash';
 
 const DEFAULT_TRANSCRIPTION_PROMPT =
     'Você é um sistema especializado em transcrição de áudios em Português. ' +
@@ -33,40 +37,68 @@ export function resolveAudioMimeType(mimeType = '', mediaUrl = '') {
     return 'audio/ogg';
 }
 
+export function resolveSpeakerRoleFromMessageRow(msgRow = {}) {
+    const senderType = String(msgRow?.sender_type || '').toLowerCase().trim();
+    if (senderType === 'bot') return 'bot';
+    if (senderType === 'human' || senderType === 'agent' || senderType === 'attendant') return 'human';
+    if (msgRow?.direction === 'outbound' && senderType !== 'automation' && senderType !== 'system') {
+        return 'human';
+    }
+    return 'client';
+}
+
 /**
- * Formata uma transcrição de áudio de forma inequívoca para o raciocínio da IA.
+ * Formata uma transcrição de áudio de forma inequívoca para o raciocínio e memória da IA.
  */
-export function formatAudioTranscriptForAi(transcription) {
+export function formatAudioTranscriptForAi(transcription, speakerRole = 'client') {
     const clean = String(transcription || '').trim();
+    const role = String(speakerRole || 'client').toLowerCase().trim();
+    const isHuman = role === 'human' || role === 'agent' || role === 'attendant';
+    const isBot = role === 'bot' || role === 'ia';
+
     if (!clean) return '🎵 Áudio';
     if (clean === EMPTY_AUDIO_PLACEHOLDER) {
+        if (isHuman) return '[Áudio do atendente sem fala detectável]';
+        if (isBot) return '[Áudio da IA sem fala detectável]';
         return '[Áudio do cliente sem fala detectável]';
     }
+    if (isHuman) return `[Áudio do atendente transcrito]: "${clean}"`;
+    if (isBot) return `[Áudio enviado por Luna transcrito]: "${clean}"`;
     return `[Áudio do cliente transcrito]: "${clean}"`;
 }
 
 /**
- * Resolve o texto efetivo de uma mensagem salva no banco para histórico, roteamento e resumo da IA.
- * Prioriza `transcription` quando a mensagem for um áudio transcrito.
+ * Resolve o texto efetivo de uma mensagem salva no banco para histórico, roteamento, RAG e memória da IA.
+ * Prioriza `transcription` para áudios (com identificação de quem falou) e `media_metadata.image_analysis` para imagens.
  */
 export function resolveMessageTextForAi(msgRow) {
     if (!msgRow || typeof msgRow !== 'object') return '';
+    const speakerRole = resolveSpeakerRoleFromMessageRow(msgRow);
     const transcription = String(msgRow.transcription || '').trim();
     const rawText = String(msgRow.text_content || '').trim();
     const isAudioRow = msgRow.message_type === 'audio' || rawText === '🎵 Áudio' || rawText === '🎧 Áudio';
 
     if (transcription) {
-        const formatted = formatAudioTranscriptForAi(transcription);
+        const formatted = formatAudioTranscriptForAi(transcription, speakerRole);
         if (rawText && !isAudioRow && rawText !== transcription) {
             return `${rawText}\n${formatted}`;
         }
         return formatted;
     }
 
+    const imageAnalysis = String(msgRow.media_metadata?.image_analysis || msgRow.raw_payload?.image_analysis || '').trim();
+    const isImageRow = msgRow.message_type === 'image' || isImagePlaceholderText(rawText);
+    if (imageAnalysis) {
+        return formatImageAnalysisForAi(imageAnalysis, {
+            caption: isImageRow && isImagePlaceholderText(rawText) ? '' : rawText,
+            speakerRole
+        });
+    }
+
     return rawText;
 }
 
-function isAudioMessageNeedingTranscription({ messageType, textMessage, transcription }) {
+export function isAudioMessageNeedingTranscription({ messageType, textMessage, transcription }) {
     if (String(transcription || '').trim()) return false;
     if (messageType === 'audio') return true;
     const trimmed = String(textMessage || '').trim();
@@ -101,7 +133,8 @@ async function loadAudioBase64({ audioBuffer = null, mediaUrl = '', fetchFn = fe
 }
 
 /**
- * Executa a transcrição de áudio via Gemini 2.5 Flash usando inlineData (buffer local ou mediaUrl).
+ * Executa a transcrição de áudio via Gemini (gemini-3.8-flash com fallback para gemini-2.5-flash)
+ * usando inlineData (buffer local ou mediaUrl).
  */
 export async function transcribeAudioWithGemini({
     geminiKey,
@@ -131,19 +164,31 @@ export async function transcribeAudioWithGemini({
             rawText = typeof res === 'string' ? res : (res?.response?.text?.() || res?.text || '');
         } else {
             const genAI = new GoogleGenerativeAI(geminiKey);
-            const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
-            let timeoutHandle;
-            try {
-                const result = await Promise.race([
-                    model.generateContent(contents),
-                    new Promise((_, reject) => {
-                        timeoutHandle = setTimeout(() => reject(new Error('GEMINI_TRANSCRIPTION_TIMEOUT')), GEMINI_TRANSCRIPTION_TIMEOUT_MS);
-                    })
-                ]);
-                rawText = result?.response?.text?.() || '';
-            } finally {
-                clearTimeout(timeoutHandle);
+            const candidates = [DEFAULT_PRIMARY_TRANSCRIPTION_MODEL, DEFAULT_FALLBACK_TRANSCRIPTION_MODEL];
+            let lastErr = null;
+            for (const modelName of candidates) {
+                let timeoutHandle;
+                try {
+                    const model = genAI.getGenerativeModel({ model: modelName });
+                    const result = await Promise.race([
+                        model.generateContent(contents),
+                        new Promise((_, reject) => {
+                            timeoutHandle = setTimeout(() => reject(new Error('GEMINI_TRANSCRIPTION_TIMEOUT')), GEMINI_TRANSCRIPTION_TIMEOUT_MS);
+                        })
+                    ]);
+                    rawText = result?.response?.text?.() || '';
+                    if (String(rawText || '').trim()) break;
+                } catch (err) {
+                    lastErr = err;
+                    const msg = String(err?.message || err || '');
+                    if (/401|403|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg)) {
+                        throw err;
+                    }
+                } finally {
+                    clearTimeout(timeoutHandle);
+                }
             }
+            if (!rawText && lastErr) throw lastErr;
         }
 
         const clean = String(rawText || '').trim();
@@ -191,8 +236,11 @@ async function persistAudioTranscription({ supabase, realtime, tenantId, convers
 
     if (updatedMsg && realtime?.publishInboxEvent && tenantId) {
         realtime.publishInboxEvent(tenantId, 'message.update', {
-            message: updatedMsg,
-            conversation_id: updatedMsg.conversation_id || conversationId || null
+            id: updatedMsg.id,
+            whatsapp_message_id: updatedMsg.whatsapp_message_id,
+            conversation_id: updatedMsg.conversation_id || conversationId || null,
+            transcription: updatedMsg.transcription,
+            message: updatedMsg
         }).catch(() => {});
     }
 
@@ -200,7 +248,7 @@ async function persistAudioTranscription({ supabase, realtime, tenantId, convers
 }
 
 /**
- * Transcreve automaticamente um áudio recebido (caso ainda não possua transcrição salva),
+ * Transcreve automaticamente qualquer áudio do chat (recebido do cliente ou enviado pelo atendente humano),
  * persiste no campo `messages.transcription` e notifica o inbox em tempo real.
  */
 export async function transcribeAndPersistAudioMessage({
@@ -217,6 +265,7 @@ export async function transcribeAndPersistAudioMessage({
     messageType = 'audio',
     textMessage = '',
     transcription = '',
+    speakerRole = 'client',
     fetchFn = fetch,
     generateContentFn = null,
     resolveKeyFn = resolveServerOrTenantGeminiKey,
@@ -226,7 +275,7 @@ export async function transcribeAndPersistAudioMessage({
         const cleanExisting = String(transcription || '').trim();
         return {
             transcription: cleanExisting || null,
-            aiText: cleanExisting ? formatAudioTranscriptForAi(cleanExisting) : String(textMessage || ''),
+            aiText: cleanExisting ? formatAudioTranscriptForAi(cleanExisting, speakerRole) : String(textMessage || ''),
             reusedExisting: true
         };
     }
@@ -240,7 +289,7 @@ export async function transcribeAndPersistAudioMessage({
             const existingText = String(existingRow.transcription).trim();
             return {
                 transcription: existingText,
-                aiText: formatAudioTranscriptForAi(existingText),
+                aiText: formatAudioTranscriptForAi(existingText, speakerRole),
                 reusedExisting: true
             };
         }
@@ -285,7 +334,7 @@ export async function transcribeAndPersistAudioMessage({
 
     return {
         transcription: generatedTranscript,
-        aiText: formatAudioTranscriptForAi(generatedTranscript),
+        aiText: formatAudioTranscriptForAi(generatedTranscript, speakerRole),
         reusedExisting: false
     };
 }

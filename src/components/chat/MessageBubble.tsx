@@ -6,7 +6,8 @@ import {
   FileText, MapPin, Sparkles, Check, CheckCheck, RefreshCw,
   LayoutTemplate, Smartphone, Eye, EyeOff, ClipboardList, CheckSquare,
   UserCheck, Copy, Ticket, BrainCircuit, Calendar, Zap, ExternalLink,
-  AlertCircle, Clock, Pin, Star, ShoppingBag
+  AlertCircle, Clock, Pin, Star, ShoppingBag,
+  BookOpen, Wrench, ChevronDown, ChevronUp, Loader2
 } from 'lucide-react';
 import { format, isToday, isYesterday } from 'date-fns';
 import { cn, getContactDisplayName, formatPhoneNumber } from '../../pages/ChatDashboard';
@@ -34,6 +35,8 @@ interface MessageBubbleProps {
   setFullscreenImage: (url: string | null) => void;
   handleTranscribeAudio: (id: string, url: string) => void;
   transcribingIds: Record<string, boolean>;
+  handleAnalyzeImage?: (id: string, url: string, caption?: string) => void;
+  analyzingImageIds?: Record<string, boolean>;
   handleOpenVCardContact: (vcardWaid: string | undefined, text: string | undefined) => void;
   renderMessageText: (text: string | undefined) => React.ReactNode;
   showDateSeparator: boolean;
@@ -64,6 +67,8 @@ export const MessageBubble = memo(({
   setFullscreenImage,
   handleTranscribeAudio,
   transcribingIds,
+  handleAnalyzeImage,
+  analyzingImageIds,
   handleOpenVCardContact,
   renderMessageText,
   showDateSeparator,
@@ -87,6 +92,8 @@ export const MessageBubble = memo(({
   const [dropdownCoords, setDropdownCoords] = useState<{x: number, y: number} | null>(null);
   const [showDeletedContent, setShowDeletedContent] = useState(false);
   const [showEditedOriginal, setShowEditedOriginal] = useState(false);
+  const [showSourceDetails, setShowSourceDetails] = useState(false);
+  const [showImageAnalysis, setShowImageAnalysis] = useState(false);
 
   const handleDownloadMedia = async (url: string, mediaType: string, id: string) => {
     try {
@@ -739,18 +746,130 @@ export const MessageBubble = memo(({
            </div>
          )}
 
-         {(msg.sender === 'bot' || msg.sender === 'automation') && (
-          <div
-            className={cn(
-              "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider mb-1 select-none border",
-              msg.sender === 'automation'
-                ? "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300"
-                : "border-indigo-500/30 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
-            )}
-          >
-            <Bot size={10} strokeWidth={2.5} /> {msg.payload?.bot_name || (msg.sender === 'automation' ? 'Automação / Pedido' : 'Luna IA')}
-          </div>
-        )}
+         {(msg.sender === 'bot' || msg.sender === 'automation') && (() => {
+          const msgPayload = msg.payload || msg.raw_payload || {};
+          const responseSource = typeof msgPayload.response_source === 'string' ? msgPayload.response_source : '';
+          const ragSources = Array.isArray(msgPayload.rag_sources) ? msgPayload.rag_sources : [];
+          const toolsUsed = Array.isArray(msgPayload.tools_used) ? msgPayload.tools_used : [];
+          const multimodalCtx = msgPayload.multimodal_context || {};
+          const hasImageCtx = Boolean(
+            multimodalCtx.used_image_vision || multimodalCtx.has_image || multimodalCtx.image || multimodalCtx.images
+          );
+          const hasAudioCtx = Boolean(
+            multimodalCtx.used_audio_transcript || multimodalCtx.has_audio || multimodalCtx.has_audio_transcript || multimodalCtx.audio || multimodalCtx.audios
+          );
+          const hasMemoryCtx = Boolean(
+            multimodalCtx.used_memory_history || multimodalCtx.used_reasoning_corrections
+          );
+          const hasSourceMeta = Boolean(responseSource);
+
+          const sourceBadgeStyle =
+            responseSource === 'RAG'
+              ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+              : responseSource === 'IA + RAG'
+              ? 'border-cyan-500/35 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+              : responseSource === 'IA + Sistema'
+              ? 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              : 'border-purple-500/30 bg-purple-500/15 text-purple-700 dark:text-purple-300';
+
+          return (
+            <div className="mb-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div
+                  className={cn(
+                    "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider select-none border",
+                    msg.sender === 'automation'
+                      ? "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                      : "border-indigo-500/30 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+                  )}
+                >
+                  <Bot size={10} strokeWidth={2.5} /> {msgPayload.bot_name || (msg.sender === 'automation' ? 'Automação / Pedido' : 'Luna IA')}
+                </div>
+
+                {hasSourceMeta && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowSourceDetails((prev) => !prev);
+                    }}
+                    title="Ver detalhes da origem da resposta (RAG, ferramentas do sistema e contexto multimodal)"
+                    className={cn(
+                      "inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider border transition-opacity hover:opacity-90 cursor-pointer",
+                      sourceBadgeStyle
+                    )}
+                  >
+                    {responseSource === 'RAG' || responseSource === 'IA + RAG' ? (
+                      <BookOpen size={10} strokeWidth={2.4} />
+                    ) : responseSource === 'IA + Sistema' ? (
+                      <Wrench size={10} strokeWidth={2.4} />
+                    ) : (
+                      <Sparkles size={10} strokeWidth={2.4} />
+                    )}
+                    <span>{responseSource}</span>
+                    {(ragSources.length > 0 || toolsUsed.length > 0 || hasImageCtx || hasAudioCtx || hasMemoryCtx) && (
+                      showSourceDetails ? <ChevronUp size={10} /> : <ChevronDown size={10} />
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {hasSourceMeta && showSourceDetails && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="mt-1.5 rounded-lg border border-black/10 dark:border-white/10 bg-black/5 dark:bg-black/25 px-2.5 py-2 text-[11px] space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5 font-semibold text-gray-800 dark:text-gray-200">
+                    <span>Origem: {responseSource}</span>
+                    {hasImageCtx && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px]">
+                        <ImageIcon size={10} /> Visão IA
+                      </span>
+                    )}
+                    {hasAudioCtx && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px]">
+                        <Mic size={10} /> Áudio
+                      </span>
+                    )}
+                    {hasMemoryCtx && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300 text-[10px]">
+                        <BrainCircuit size={10} /> Memória
+                      </span>
+                    )}
+                  </div>
+
+                  {ragSources.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wide opacity-75">
+                        Fontes RAG consultadas ({ragSources.length}):
+                      </div>
+                      <ul className="space-y-0.5 pl-1">
+                        {ragSources.slice(0, 5).map((src: any, idx: number) => {
+                          const docTitle = src?.document_name || src?.title || src?.source_title || src?.source_name || 'Base RAG';
+                          const section = src?.section ? ` — ${src.section}` : '';
+                          const simPct = typeof src?.similarity === 'number' && src.similarity > 0
+                            ? ` (${Math.round(src.similarity * 100)}%)`
+                            : '';
+                          return (
+                            <li key={idx} className="text-[10.5px] opacity-90 truncate">
+                              • {docTitle}{section}{simPct}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
+
+                  {toolsUsed.length > 0 && (
+                    <div className="text-[10.5px] opacity-90">
+                      <span className="font-semibold">Sistema:</span> {toolsUsed.join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
         {msg.sender === 'human' && (() => {
           const payloadOpName = typeof msg.payload?.operator_name === 'string' ? msg.payload.operator_name.trim() : '';
           const isDeviceMsg = msg.payload?.operator_source === 'whatsapp_device';
@@ -982,20 +1101,79 @@ export const MessageBubble = memo(({
                   </div>
                )}
                
-               {msg.mediaUrl && msg.mediaType === 'image' && (
-                  <div 
-                    className="relative group overflow-hidden rounded-xl border border-black/5 dark:border-white/5 mb-1 bg-black/5 dark:bg-black/20 cursor-pointer"
-                    onClick={(e) => { e.stopPropagation(); setFullscreenImage(msg.mediaUrl || null); }}
-                    onContextMenu={(e) => { e.preventDefault(); setFullscreenImage(msg.mediaUrl || null); }}
-                  >
-                    <img src={msg.mediaUrl} alt="Imagem" className="max-w-full h-auto max-h-[350px] object-cover hover:scale-[1.02] transition-transform duration-300 pointer-events-none" />
-                    <div className="absolute inset-0 bg-black/0 group-hover:bg-black/10 transition-colors flex items-center justify-center opacity-0 group-hover:opacity-100">
-                      <div className="bg-black/50 text-white p-2 rounded-full backdrop-blur-md">
-                        <ImageIcon size={20} />
+               {msg.mediaUrl && msg.mediaType === 'image' && (() => {
+                  const imageAnalysis = typeof msg.mediaMetadata?.image_analysis === 'string'
+                    ? msg.mediaMetadata.image_analysis.trim()
+                    : '';
+                  const isAnalyzingImg = Boolean(analyzingImageIds?.[msg.id]);
+
+                  return (
+                    <div className="mb-1 space-y-1.5">
+                      <div
+                        className="relative group overflow-hidden rounded-xl border border-black/5 dark:border-white/5 bg-black/5 dark:bg-black/20 cursor-pointer"
+                        onClick={(e) => { e.stopPropagation(); setFullscreenImage(msg.mediaUrl || null); }}
+                        onContextMenu={(e) => { e.preventDefault(); setFullscreenImage(msg.mediaUrl || null); }}
+                      >
+                        <img src={msg.mediaUrl} alt="Imagem" className="max-w-full h-auto max-h-[350px] object-cover hover:scale-[1.02] transition-transform duration-300 pointer-events-none" />
+                        <div className="absolute inset-0 bg-black/0 group-hover:bg-black/10 transition-colors flex items-center justify-center opacity-0 group-hover:opacity-100">
+                          <div className="bg-black/50 text-white p-2 rounded-full backdrop-blur-md">
+                            <ImageIcon size={20} />
+                          </div>
+                        </div>
                       </div>
+
+                      {imageAnalysis ? (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="rounded-lg border border-indigo-500/20 bg-indigo-500/10 dark:bg-indigo-950/35 px-2.5 py-1.5 text-[11px]"
+                        >
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setShowImageAnalysis((prev) => !prev);
+                            }}
+                            className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300 truncate">
+                              <Sparkles size={12} className="shrink-0" />
+                              <span className="truncate">
+                                Visão IA{!showImageAnalysis ? `: ${imageAnalysis.replace(/\s+/g, ' ').slice(0, 68)}${imageAnalysis.length > 68 ? '...' : ''}` : ''}
+                              </span>
+                            </span>
+                            {showImageAnalysis ? <ChevronUp size={13} className="shrink-0 opacity-75" /> : <ChevronDown size={13} className="shrink-0 opacity-75" />}
+                          </button>
+
+                          {showImageAnalysis && (
+                            <div className="mt-1.5 pt-1.5 border-t border-indigo-500/15 whitespace-pre-wrap leading-relaxed text-[11.5px] opacity-95 select-text">
+                              {imageAnalysis}
+                            </div>
+                          )}
+                        </div>
+                      ) : handleAnalyzeImage ? (
+                        <button
+                          type="button"
+                          disabled={isAnalyzingImg}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleAnalyzeImage(msg.id, msg.mediaUrl, msg.text);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-indigo-500/25 bg-indigo-500/10 hover:bg-indigo-500/20 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 transition-colors disabled:opacity-60 cursor-pointer"
+                        >
+                          {isAnalyzingImg ? (
+                            <>
+                              <Loader2 size={12} className="animate-spin" /> Analisando imagem...
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles size={12} /> Analisar Imagem (IA)
+                            </>
+                          )}
+                        </button>
+                      ) : null}
                     </div>
-                  </div>
-               )}
+                  );
+                })()}
                
                {msg.mediaUrl && (msg.mediaType === 'video' || msg.mediaUrl.endsWith('.mp4')) && (
                   (msg.raw_payload?.ptv || msg.payload?.ptv || msg.text?.includes('PTV')) ? (
@@ -1350,15 +1528,22 @@ export const MessageBubble = memo(({
   );
 }, (prevProps, nextProps) => {
   // Apenas re-renderiza se estas propriedades fundamentais mudarem.
+  const prevPayload = prevProps.msg.payload || prevProps.msg.raw_payload;
+  const nextPayload = nextProps.msg.payload || nextProps.msg.raw_payload;
   return (
     prevProps.msg.id === nextProps.msg.id &&
     prevProps.msg.status === nextProps.msg.status &&
     prevProps.msg.text === nextProps.msg.text &&
     prevProps.msg.transcription === nextProps.msg.transcription &&
     prevProps.msg.mediaUrl === nextProps.msg.mediaUrl &&
-    prevProps.msg.payload?.read_receipt?.read_at === nextProps.msg.payload?.read_receipt?.read_at &&
+    prevPayload?.read_receipt?.read_at === nextPayload?.read_receipt?.read_at &&
+    prevPayload?.response_source === nextPayload?.response_source &&
+    JSON.stringify(prevPayload?.rag_sources || []) === JSON.stringify(nextPayload?.rag_sources || []) &&
+    JSON.stringify(prevPayload?.tools_used || []) === JSON.stringify(nextPayload?.tools_used || []) &&
     (prevProps.activeMsgDropdown === prevProps.msg.id) === (nextProps.activeMsgDropdown === nextProps.msg.id) &&
     Boolean(prevProps.transcribingIds?.[prevProps.msg.id]) === Boolean(nextProps.transcribingIds?.[nextProps.msg.id]) &&
+    Boolean(prevProps.analyzingImageIds?.[prevProps.msg.id]) === Boolean(nextProps.analyzingImageIds?.[nextProps.msg.id]) &&
+    Boolean(prevProps.handleAnalyzeImage) === Boolean(nextProps.handleAnalyzeImage) &&
     prevProps.showDateSeparator === nextProps.showDateSeparator &&
     prevProps.msg.taskCompleted === nextProps.msg.taskCompleted &&
     JSON.stringify(prevProps.msg.checklistItems || []) === JSON.stringify(nextProps.msg.checklistItems || []) &&

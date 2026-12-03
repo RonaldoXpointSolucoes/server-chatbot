@@ -1,0 +1,377 @@
+import { GoogleGenerativeAI } from '@google/generative-ai';
+import { resolveServerOrTenantGeminiKey } from '../utils/geminiVault.js';
+
+export const EMPTY_IMAGE_PLACEHOLDER_PATTERNS = new Set([
+    '📸 imagem / foto',
+    'imagem / foto',
+    'imagem',
+    'foto',
+    '[imagem]',
+    '[foto]',
+    '[foto/imagem]',
+    '[image]',
+    '📷 imagem',
+    '📷 foto'
+]);
+
+const DEFAULT_PRIMARY_VISION_MODEL = 'gemini-3.8-flash';
+const DEFAULT_FALLBACK_VISION_MODEL = 'gemini-2.5-flash';
+const MAX_VISION_IMAGE_BYTES = 12 * 1024 * 1024;
+const IMAGE_FETCH_TIMEOUT_MS = 15000;
+const GEMINI_VISION_TIMEOUT_MS = 25000;
+
+const DEFAULT_IMAGE_ANALYSIS_PROMPT =
+    'Você é um especialista sênior em análise visual e OCR para atendimento comercial e técnico no WhatsApp.\n' +
+    'Analise a imagem enviada em Português do Brasil com foco em extrair todo o contexto útil para responder ao cliente com precisão.\n\n' +
+    'Inclua de forma objetiva e organizada:\n' +
+    '1. TIPO E CONTEXTO: Diga o que é a imagem (ex: print de anúncio no Mercado Livre/e-commerce, foto de loja/parede/balcão, foto de monitor/tablet/impressora/leitor/pinpad, comprovante, erro de tela, documento/CNPJ).\n' +
+    '2. TEXTOS E DADOS VISÍVEIS (OCR): Transcreva fielmente títulos, nomes de produtos, preços à vista e parcelados, condições de frete, nome da loja/vendedor, cidade/estado, medidas, polegadas, marcas, códigos ou links visíveis.\n' +
+    '3. DETALHES VISUAIS E INTENÇÃO: Descreva brevemente o produto/ambiente retratado (ex: gabinete de parede/piso/balcão, cor, aberturas de tela/impressora) e a provável intenção ou dúvida do cliente ao enviar essa foto.\n\n' +
+    'Seja fiel apenas ao que está visível na imagem, sem inventar dados. Limite a resposta a no máximo 1100 caracteres, em formato limpo e direto (sem saudações).';
+
+export function isImagePlaceholderText(text = '') {
+    const clean = String(text || '').trim().toLowerCase();
+    return !clean || EMPTY_IMAGE_PLACEHOLDER_PATTERNS.has(clean);
+}
+
+/**
+ * Normaliza o MIME type de uma imagem para o formato esperado pela Gemini InlineData API.
+ */
+export function resolveImageMimeType(mimeType = '', mediaUrl = '') {
+    const baseMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+    if (baseMime.startsWith('image/')) {
+        if (baseMime === 'image/jpg') return 'image/jpeg';
+        return baseMime;
+    }
+
+    const lowerUrl = String(mediaUrl || '').toLowerCase();
+    if (lowerUrl.includes('.png')) return 'image/png';
+    if (lowerUrl.includes('.webp')) return 'image/webp';
+    if (lowerUrl.includes('.gif')) return 'image/gif';
+    return 'image/jpeg';
+}
+
+function resolveSpeakerLabel(speakerRole = 'client') {
+    const role = String(speakerRole || '').toLowerCase().trim();
+    if (role === 'human' || role === 'agent' || role === 'attendant') return 'pelo Atendente';
+    if (role === 'bot' || role === 'ia') return 'por Luna';
+    return 'pelo Cliente';
+}
+
+/**
+ * Formata o contexto visual extraído da imagem de forma inequívoca para RAG, roteamento e memória da IA.
+ */
+export function formatImageAnalysisForAi(analysis, { caption = '', speakerRole = 'client' } = {}) {
+    const cleanAnalysis = String(analysis || '').trim();
+    const cleanCaption = isImagePlaceholderText(caption) ? '' : String(caption || '').trim();
+    const speakerLabel = resolveSpeakerLabel(speakerRole);
+
+    if (!cleanAnalysis) {
+        return cleanCaption ? `[Imagem enviada ${speakerLabel} com legenda]: "${cleanCaption}"` : '📸 Imagem / Foto';
+    }
+
+    const header = `[Imagem enviada ${speakerLabel} — Análise Visual (Gemini Vision)]: ${cleanAnalysis}`;
+    return cleanCaption ? `[Legenda da imagem]: "${cleanCaption}"\n${header}` : header;
+}
+
+export function buildImageUnderstandingPrompt() {
+    return `\n### COMPREENSÃO VISUAL DE IMAGENS E ANÚNCIOS ENVIADOS NO CHAT ###\n` +
+        `- Quando o cliente enviar uma foto, print de anúncio (Mercado Livre, site, concorrente), foto de ambiente ou foto de equipamento, o sistema entrega a análise visual detalhada em \`[Imagem enviada pelo Cliente — Análise Visual (Gemini Vision)]: ...\` (e/ou a própria imagem anexada).\n` +
+        `- USE EXPLICITAMENTE o que está visível na imagem para responder de forma inteligente e consultiva.\n` +
+        `- PROIBIÇÃO: Se a análise visual descreve o conteúdo da foto, NUNCA responda perguntas genéricas ignorando a foto (como "Como você mandou uma foto, me conta se é o espaço ou um modelo que você viu"). Mostre que você viu e entendeu exatamente o produto/anúncio/preço/equipamento da imagem!\n` +
+        `- Se a imagem for um anúncio nosso (ex: Mercado Livre / loja "X-Design Techwood" ou Totem Pro), reconheça imediatamente o modelo, compare com naturalidade o preço do anúncio versus compra direta via WhatsApp/PIX (sem taxas de marketplace) conforme nossa base RAG/catálogo, e mantenha essa informação na memória por toda a conversa.\n`;
+}
+
+export async function loadImageBase64({ imageBuffer = null, mediaUrl = '', fetchFn = fetch }) {
+    if (Buffer.isBuffer(imageBuffer) && imageBuffer.length > 0) {
+        if (imageBuffer.length > MAX_VISION_IMAGE_BYTES) {
+            throw new Error(`IMAGE_TOO_LARGE:${imageBuffer.length}`);
+        }
+        return imageBuffer.toString('base64');
+    }
+
+    if (!mediaUrl) return null;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS);
+    try {
+        const response = await fetchFn(mediaUrl, { signal: controller.signal });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status} ao baixar imagem para análise visual`);
+        }
+        const arrayBuf = await response.arrayBuffer();
+        if (arrayBuf.byteLength > MAX_VISION_IMAGE_BYTES) {
+            throw new Error(`IMAGE_TOO_LARGE:${arrayBuf.byteLength}`);
+        }
+        return Buffer.from(arrayBuf).toString('base64');
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function generateVisionTextWithFallback({ geminiKey, modelCandidates, contents, mimeType, base64Image, generateContentFn }) {
+    const genAI = typeof generateContentFn === 'function' ? null : new GoogleGenerativeAI(geminiKey);
+    let lastErr = null;
+
+    for (const modelName of modelCandidates) {
+        let timeoutHandle;
+        try {
+            const rawResult = await Promise.race([
+                typeof generateContentFn === 'function'
+                    ? generateContentFn({ contents, mimeType, base64Image, model: modelName, modelName })
+                    : genAI.getGenerativeModel({ model: modelName }).generateContent(contents),
+                new Promise((_, reject) => {
+                    timeoutHandle = setTimeout(() => reject(new Error('GEMINI_VISION_TIMEOUT')), GEMINI_VISION_TIMEOUT_MS);
+                })
+            ]);
+            const rawText = String(
+                typeof rawResult === 'string'
+                    ? rawResult
+                    : (rawResult?.response?.text?.() || rawResult?.text || '')
+            ).trim();
+            if (rawText) {
+                return { text: rawText, modelUsed: modelName };
+            }
+        } catch (err) {
+            lastErr = err;
+            const msg = String(err?.message || err || '');
+            const isAuth = /401|403|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg);
+            if (isAuth) throw err;
+        } finally {
+            clearTimeout(timeoutHandle);
+        }
+    }
+
+    if (lastErr) throw lastErr;
+    return { text: '', modelUsed: null };
+}
+
+/**
+ * Executa análise visual multimodal via Google Gemini (gemini-3.8-flash com fallback para gemini-2.5-flash).
+ */
+export async function analyzeImageWithGemini({
+    geminiKey,
+    imageBuffer = null,
+    mediaUrl = '',
+    mimeType = '',
+    caption = '',
+    fetchFn = fetch,
+    generateContentFn = null,
+    logger = console
+}) {
+    if (!geminiKey && !generateContentFn) return null;
+    if (!imageBuffer && !mediaUrl) return null;
+
+    try {
+        const base64Image = await loadImageBase64({ imageBuffer, mediaUrl, fetchFn });
+        if (!base64Image) return null;
+
+        const resolvedMime = resolveImageMimeType(mimeType, mediaUrl);
+        const cleanCaption = isImagePlaceholderText(caption) ? '' : String(caption || '').trim();
+        const promptText = cleanCaption
+            ? `${DEFAULT_IMAGE_ANALYSIS_PROMPT}\n\nLegenda informada junto da imagem pelo remetente: "${cleanCaption}"`
+            : DEFAULT_IMAGE_ANALYSIS_PROMPT;
+
+        const contents = [
+            { text: promptText },
+            { inlineData: { mimeType: resolvedMime, data: base64Image } }
+        ];
+
+        const { text, modelUsed } = await generateVisionTextWithFallback({
+            geminiKey,
+            modelCandidates: [DEFAULT_PRIMARY_VISION_MODEL, DEFAULT_FALLBACK_VISION_MODEL],
+            contents,
+            mimeType: resolvedMime,
+            base64Image,
+            generateContentFn
+        });
+
+        if (!text) return null;
+        return { analysis: text, modelUsed, base64Image, mimeType: resolvedMime };
+    } catch (err) {
+        logger?.warn?.(`[ImageAnalyzer] Falha ao analisar imagem (${mediaUrl ? 'mediaUrl' : 'buffer'}): ${err?.message || err}`);
+        return null;
+    }
+}
+
+async function fetchExistingImageMetadata({ supabase, messageId, whatsappMessageId, instanceId }) {
+    if (!supabase || (!messageId && !whatsappMessageId)) return null;
+    try {
+        let query = supabase.from('messages').select('id, text_content, media_url, media_metadata, conversation_id, sender_type');
+        if (messageId) {
+            query = query.eq('id', messageId);
+        } else {
+            query = query.eq('whatsapp_message_id', whatsappMessageId);
+            if (instanceId) query = query.eq('instance_id', instanceId);
+        }
+        const { data } = await query.maybeSingle();
+        return data || null;
+    } catch {
+        return null;
+    }
+}
+
+async function persistImageAnalysisMetadata({
+    supabase,
+    realtime,
+    tenantId,
+    conversationId,
+    messageId,
+    whatsappMessageId,
+    instanceId,
+    mergedMetadata
+}) {
+    if (!supabase || !mergedMetadata) return null;
+    if (!messageId && !whatsappMessageId) return null;
+
+    let query = supabase.from('messages').update({ media_metadata: mergedMetadata });
+    if (messageId) {
+        query = query.eq('id', messageId);
+    } else {
+        query = query.eq('whatsapp_message_id', whatsappMessageId);
+        if (instanceId) query = query.eq('instance_id', instanceId);
+    }
+
+    const { data: updatedMsg, error } = await query.select('*').maybeSingle();
+    if (error) {
+        console.warn(`[ImageAnalyzer] Erro ao persistir media_metadata.image_analysis em messages: ${error.message}`);
+        return null;
+    }
+
+    if (updatedMsg && realtime?.publishInboxEvent && tenantId) {
+        realtime.publishInboxEvent(tenantId, 'message.update', {
+            id: updatedMsg.id,
+            whatsapp_message_id: updatedMsg.whatsapp_message_id,
+            conversation_id: updatedMsg.conversation_id || conversationId || null,
+            media_metadata: updatedMsg.media_metadata,
+            message: updatedMsg
+        }).catch(() => {});
+    }
+
+    return updatedMsg;
+}
+
+/**
+ * Analisa automaticamente uma imagem enviada no chat (caso ainda não possua `media_metadata.image_analysis`),
+ * persiste em `messages.media_metadata` e notifica o inbox em tempo real.
+ */
+export async function analyzeAndPersistImageMessage({
+    supabase = null,
+    realtime = null,
+    tenantId,
+    instanceId = null,
+    conversationId = null,
+    messageId = null,
+    whatsappMessageId = null,
+    mediaUrl = '',
+    imageBuffer = null,
+    mimeType = '',
+    messageType = 'image',
+    textMessage = '',
+    mediaMetadata = null,
+    caption = '',
+    speakerRole = 'client',
+    fetchFn = fetch,
+    generateContentFn = null,
+    resolveKeyFn = resolveServerOrTenantGeminiKey,
+    logger = console
+}) {
+    if (messageType !== 'image' && !imageBuffer) {
+        return {
+            analysis: null,
+            aiText: String(textMessage || ''),
+            reusedExisting: false
+        };
+    }
+
+    const effectiveCaption = caption || (isImagePlaceholderText(textMessage) ? '' : textMessage);
+    const cachedAnalysis = String(mediaMetadata?.image_analysis || '').trim();
+    if (cachedAnalysis) {
+        return {
+            analysis: cachedAnalysis,
+            modelUsed: mediaMetadata?.image_analysis_model || null,
+            aiText: formatImageAnalysisForAi(cachedAnalysis, { caption: effectiveCaption, speakerRole }),
+            reusedExisting: true
+        };
+    }
+
+    let resolvedMediaUrl = mediaUrl;
+    let resolvedMime = mimeType || mediaMetadata?.mime_type || '';
+    let existingMetaObj = (mediaMetadata && typeof mediaMetadata === 'object') ? { ...mediaMetadata } : {};
+
+    if (supabase && (messageId || whatsappMessageId)) {
+        const existingRow = await fetchExistingImageMetadata({ supabase, messageId, whatsappMessageId, instanceId });
+        if (existingRow?.media_metadata && typeof existingRow.media_metadata === 'object') {
+            existingMetaObj = { ...existingRow.media_metadata, ...existingMetaObj };
+            const existingAnalysis = String(existingRow.media_metadata.image_analysis || '').trim();
+            if (existingAnalysis) {
+                return {
+                    analysis: existingAnalysis,
+                    modelUsed: existingRow.media_metadata.image_analysis_model || null,
+                    aiText: formatImageAnalysisForAi(existingAnalysis, { caption: effectiveCaption, speakerRole }),
+                    reusedExisting: true
+                };
+            }
+        }
+        if (!resolvedMediaUrl && existingRow?.media_url) {
+            resolvedMediaUrl = existingRow.media_url;
+        }
+        if (!resolvedMime && existingRow?.media_metadata?.mime_type) {
+            resolvedMime = existingRow.media_metadata.mime_type;
+        }
+    }
+
+    const geminiKey = await resolveKeyFn(supabase, tenantId);
+    if (!geminiKey && !generateContentFn) {
+        logger?.info?.(`[ImageAnalyzer] Nenhuma chave Gemini disponível para analisar imagem do tenant ${tenantId}.`);
+        return { analysis: null, aiText: formatImageAnalysisForAi('', { caption: effectiveCaption, speakerRole }), reusedExisting: false };
+    }
+
+    const result = await analyzeImageWithGemini({
+        geminiKey,
+        imageBuffer,
+        mediaUrl: resolvedMediaUrl,
+        mimeType: resolvedMime,
+        caption: effectiveCaption,
+        fetchFn,
+        generateContentFn,
+        logger
+    });
+
+    if (!result?.analysis) {
+        return {
+            analysis: null,
+            aiText: formatImageAnalysisForAi('', { caption: effectiveCaption, speakerRole }),
+            reusedExisting: false
+        };
+    }
+
+    const mergedMetadata = {
+        ...existingMetaObj,
+        ...(resolvedMime && !existingMetaObj.mime_type ? { mime_type: resolvedMime } : {}),
+        image_analysis: result.analysis,
+        image_analysis_model: result.modelUsed || DEFAULT_PRIMARY_VISION_MODEL,
+        image_analyzed_at: new Date().toISOString()
+    };
+
+    await persistImageAnalysisMetadata({
+        supabase,
+        realtime,
+        tenantId,
+        conversationId,
+        messageId,
+        whatsappMessageId,
+        instanceId,
+        mergedMetadata
+    });
+
+    return {
+        analysis: result.analysis,
+        modelUsed: result.modelUsed,
+        mediaMetadata: mergedMetadata,
+        base64Image: result.base64Image,
+        mimeType: result.mimeType,
+        aiText: formatImageAnalysisForAi(result.analysis, { caption: effectiveCaption, speakerRole }),
+        reusedExisting: false
+    };
+}

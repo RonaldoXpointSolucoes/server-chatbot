@@ -1307,7 +1307,10 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
                     if (newConv && newConv.status === 'resolved') {
                         if (oldConv && oldConv.status !== 'resolved' && !notifiedResolvedConvs.has(newConv.id)) {
                             notifiedResolvedConvs.add(newConv.id);
-                            console.log(`[AutoRagTrainer] Conversa ${newConv.id} marcada como RESOLVIDA. (Treinamento automático desativado)`);
+                            console.log(`[AutoRagTrainer] Conversa ${newConv.id} marcada como RESOLVIDA. Iniciando auto-aprendizado multimodal (áudios, imagens e texto) para o RAG 2.0.`);
+                            autoRagTrainer.trainFromResolvedConversation(newConv.tenant_id, newConv.id).catch(err => {
+                                console.error(`[AutoRagTrainer] Erro ao treinar conversa resolvida ${newConv.id}:`, err?.message || err);
+                            });
 
                             (async () => {
                                 try {

@@ -1,13 +1,24 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
-import { supabase } from '../supabase.js';
+import { supabase as defaultSupabase } from '../supabase.js';
 import { pipeline } from '../embeddings/pipeline.js';
-import { decryptGeminiKey } from '../utils/geminiVault.js';
+import { resolveServerOrTenantGeminiKey } from '../utils/geminiVault.js';
 import {
     sanitizeRagText,
     computeNormalizedHash,
     detectSensitiveOrNoisyPatterns,
     fetchAllTenantChunks
 } from '../api-gateway/knowledge-curator.js';
+import {
+    transcribeAndPersistAudioMessage,
+    resolveMessageTextForAi,
+    resolveSpeakerRoleFromMessageRow,
+    isAudioMessageNeedingTranscription
+} from './audio-transcriber.js';
+import { analyzeAndPersistImageMessage } from './image-analyzer.js';
+
+const DEFAULT_PRIMARY_RAG_MODEL = 'gemini-3.8-flash';
+const DEFAULT_FALLBACK_RAG_MODEL = 'gemini-2.5-flash';
+const MAX_MEDIA_ENRICH_PER_TRAINING_RUN = 12;
 
 class LocalEmbeddingsPipeline {
   static task = 'feature-extraction';
@@ -22,35 +33,195 @@ class LocalEmbeddingsPipeline {
   }
 }
 
-class AutoRagTrainer {
+export class AutoRagTrainer {
     constructor() {
-        this.genAI = null;
-        this.keySuspended = false;
+        this.pendingTimers = new Map();
+        this.trainedConversationHashes = new Map();
+        this.inFlightConversations = new Map();
     }
 
-    init() {
-        if (this.keySuspended) return;
-        const rawKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
-        const apiKey = rawKey ? decryptGeminiKey(rawKey) : '';
-        if (apiKey && !this.genAI) {
-            this.genAI = new GoogleGenerativeAI(apiKey);
+    /**
+     * Agenda uma rodada debounced de auto-aprendizado RAG após interação humana (especialmente áudios),
+     * garantindo que o RAG aprenda mesmo antes do ticket ser clicado como resolvido.
+     */
+    scheduleHumanLearningPass(tenantId, conversationId, delayMs = 180000) {
+        if (process.env.NODE_TEST_CONTEXT) return;
+        if (!tenantId || !conversationId) return;
+        const key = `${tenantId}_${conversationId}`;
+        const existingTimer = this.pendingTimers.get(key);
+        if (existingTimer) clearTimeout(existingTimer);
+
+        if (this.pendingTimers.size > 500) {
+            const firstKey = this.pendingTimers.keys().next().value;
+            const firstTimer = firstKey ? this.pendingTimers.get(firstKey) : null;
+            if (firstTimer) clearTimeout(firstTimer);
+            if (firstKey) this.pendingTimers.delete(firstKey);
+        }
+
+        const timer = setTimeout(() => {
+            this.pendingTimers.delete(key);
+            this.trainFromResolvedConversation(tenantId, conversationId).catch((err) => {
+                console.warn(`[AutoRagTrainer] Falha no aprendizado pós-áudio/humano (${conversationId}):`, err?.message || err);
+            });
+        }, delayMs);
+
+        if (typeof timer.unref === 'function') timer.unref();
+        this.pendingTimers.set(key, timer);
+    }
+
+    async _generateFactsWithGemini({ geminiKey, systemPrompt, userPrompt, generateContentFn }) {
+        if (typeof generateContentFn === 'function') {
+            const out = await generateContentFn({ systemPrompt, userPrompt });
+            return typeof out === 'string' ? out : (out?.response?.text?.() || out?.text || '');
+        }
+
+        const genAI = new GoogleGenerativeAI(geminiKey);
+        const candidates = [DEFAULT_PRIMARY_RAG_MODEL, DEFAULT_FALLBACK_RAG_MODEL];
+        let lastErr = null;
+
+        for (const modelName of candidates) {
+            try {
+                const model = genAI.getGenerativeModel({ model: modelName });
+                const result = await model.generateContent([
+                    { text: systemPrompt },
+                    { text: userPrompt }
+                ]);
+                const txt = result?.response?.text?.()?.trim() || '';
+                if (txt) return txt;
+            } catch (err) {
+                lastErr = err;
+                const msg = String(err?.message || err || '');
+                if (/401|403|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg)) {
+                    throw err;
+                }
+            }
+        }
+        if (lastErr) throw lastErr;
+        return '';
+    }
+
+    /**
+     * Enriquecimento pré-RAG: garante que TODOS os áudios (do cliente E do atendente humano) e imagens
+     * dentro da janela da conversa tenham transcrição / análise visual persistidas antes da extração de conhecimento.
+     */
+    async _enrichConversationMedia({
+        supabase,
+        realtime,
+        tenantId,
+        conversationId,
+        instanceId,
+        messages,
+        transcribeFn,
+        analyzeImageFn
+    }) {
+        let enrichedCount = 0;
+        for (const m of messages) {
+            if (!m || enrichedCount >= MAX_MEDIA_ENRICH_PER_TRAINING_RUN) continue;
+            if (!m.media_url) continue;
+            const speakerRole = resolveSpeakerRoleFromMessageRow(m);
+
+            if (isAudioMessageNeedingTranscription({
+                messageType: m.message_type,
+                textMessage: m.text_content,
+                transcription: m.transcription
+            })) {
+                enrichedCount++;
+                try {
+                    const tr = await transcribeFn({
+                        supabase,
+                        realtime,
+                        tenantId,
+                        instanceId,
+                        conversationId,
+                        messageId: m.id,
+                        mediaUrl: m.media_url,
+                        mimeType: m.media_metadata?.mime_type || '',
+                        messageType: 'audio',
+                        textMessage: m.text_content || '🎵 Áudio',
+                        transcription: m.transcription || '',
+                        speakerRole
+                    });
+                    if (tr?.transcription) {
+                        m.transcription = tr.transcription;
+                    }
+                } catch (_) {}
+            } else if (m.message_type === 'image' && !m.media_metadata?.image_analysis) {
+                enrichedCount++;
+                try {
+                    const imgRes = await analyzeImageFn({
+                        supabase,
+                        realtime,
+                        tenantId,
+                        instanceId,
+                        conversationId,
+                        messageId: m.id,
+                        mediaUrl: m.media_url,
+                        mimeType: m.media_metadata?.mime_type || '',
+                        messageType: 'image',
+                        textMessage: m.text_content || '',
+                        mediaMetadata: m.media_metadata || null,
+                        caption: m.text_content || '',
+                        speakerRole
+                    });
+                    if (imgRes?.mediaMetadata) {
+                        m.media_metadata = imgRes.mediaMetadata;
+                    } else if (imgRes?.analysis) {
+                        m.media_metadata = { ...(m.media_metadata || {}), image_analysis: imgRes.analysis };
+                    }
+                } catch (_) {}
+            }
         }
     }
 
     /**
-     * Treina a base RAG do tenant a partir de uma conversa humanizada concluída.
+     * Treina a base RAG do tenant a partir de uma conversa (incluindo transcrições de áudios humanos/clientes e análises visuais de imagens).
      */
-    async trainFromResolvedConversation(tenantId, conversationId) {
+    async trainFromResolvedConversation(tenantId, conversationId, deps = {}) {
+        if (!tenantId || !conversationId) return { insertedCount: 0, skippedReason: 'missing_ids' };
+
+        const lockKey = `${tenantId}_${conversationId}`;
+        if (this.inFlightConversations.has(lockKey)) {
+            return await this.inFlightConversations.get(lockKey);
+        }
+
+        const pendingTimer = this.pendingTimers.get(lockKey);
+        if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            this.pendingTimers.delete(lockKey);
+        }
+
+        const taskPromise = this._executeTraining(tenantId, conversationId, deps).finally(() => {
+            this.inFlightConversations.delete(lockKey);
+        });
+        this.inFlightConversations.set(lockKey, taskPromise);
+        return await taskPromise;
+    }
+
+    async _executeTraining(tenantId, conversationId, deps = {}) {
+        const supabase = deps.supabase || defaultSupabase;
+        const resolveKeyFn = deps.resolveKeyFn || resolveServerOrTenantGeminiKey;
+        const transcribeFn = deps.transcribeFn || transcribeAndPersistAudioMessage;
+        const analyzeImageFn = deps.analyzeImageFn || analyzeAndPersistImageMessage;
+        const generateContentFn = deps.generateContentFn || null;
+        const embedFn = deps.embedFn || null;
+
         try {
-            this.init();
-            if (!this.genAI || this.keySuspended) {
-                console.info("[AutoRagTrainer] GEMINI_API_KEY ausente ou em contingência. Treinamento ignorado.");
-                return;
+            let realtimeClient = deps.realtime || null;
+            if (!realtimeClient && !deps.supabase) {
+                try {
+                    realtimeClient = (await import('../realtime-publisher/index.js')).default;
+                } catch (_) {}
             }
 
-            console.log(`[AutoRagTrainer] Iniciando análise de auto-aprendizado para chat: ${conversationId}`);
+            const geminiKey = await resolveKeyFn(supabase, tenantId);
+            if (!geminiKey && !generateContentFn) {
+                console.info('[AutoRagTrainer] Chave Gemini ausente para o tenant. Treinamento ignorado.');
+                return { insertedCount: 0, skippedReason: 'missing_gemini_key' };
+            }
 
-            // 1. Busca a caixa da conversa para isolar o conhecimento por instance_id + mensagens reais
+            console.log(`[AutoRagTrainer] Iniciando análise de auto-aprendizado multimodal para chat: ${conversationId}`);
+
+            // 1. Busca a caixa da conversa + mensagens completas (incluindo transcription, media_url e media_metadata)
             const [{ data: convMeta }, { data: messages, error: msgErr }] = await Promise.all([
                 supabase.from('conversations')
                     .select('instance_id')
@@ -58,83 +229,114 @@ class AutoRagTrainer {
                     .eq('id', conversationId)
                     .maybeSingle(),
                 supabase.from('messages')
-                    .select('text_content, sender_type, timestamp')
+                    .select('id, text_content, transcription, message_type, sender_type, direction, media_url, media_metadata, timestamp')
                     .eq('tenant_id', tenantId)
                     .eq('conversation_id', conversationId)
+                    .neq('sender_type', 'system')
                     .order('timestamp', { ascending: false })
-                    .limit(20)
+                    .limit(45)
             ]);
             const conversationInstanceId = convMeta?.instance_id || null;
 
-            if (messages) messages.reverse(); // Coloca em ordem cronológica novamente
+            if (messages) messages.reverse();
 
             if (msgErr || !messages || messages.length === 0) {
                 console.log(`[AutoRagTrainer] Nenhuma mensagem encontrada para o chat ${conversationId}`);
-                return;
+                return { insertedCount: 0, skippedReason: 'no_messages' };
             }
 
-            // Filtra conversas que foram encerradas em lote ou que não possuem interações humanas reais
             const isBatchResolved = messages.some(m => m.text_content && m.text_content.includes('Resolvido em lote'));
             if (isBatchResolved) {
-                console.log(`[AutoRagTrainer] Conversa ${conversationId} foi resolvida em lote. Análise de I.A ignorada.`);
-                return;
+                console.log(`[AutoRagTrainer] Conversa ${conversationId} foi resolvida em lote. Análise ignorada.`);
+                return { insertedCount: 0, skippedReason: 'batch_resolved' };
             }
 
-            const hasHumanMessages = messages.some(m => m.sender_type === 'human');
+            const hasHumanMessages = messages.some(m => m.sender_type === 'human' || m.sender_type === 'agent');
             if (!hasHumanMessages) {
                 console.log(`[AutoRagTrainer] Conversa ${conversationId} não possui respostas humanas. Ignorando aprendizado.`);
-                return;
+                return { insertedCount: 0, skippedReason: 'no_human_messages' };
             }
 
-            // 2. Formata a conversa como diálogo limpo
-            const dialogLines = messages.map(m => {
-                const role = m.sender_type === 'client' ? 'Cliente' : (m.sender_type === 'human' ? 'Atendente Humano' : 'I.A. (Bot)');
-                return `${role}: ${m.text_content || ''}`;
+            // 2. Garante transcrição de TODOS os áudios (atendente humano e cliente) + análise de imagens pendentes
+            await this._enrichConversationMedia({
+                supabase,
+                realtime: realtimeClient,
+                tenantId,
+                conversationId,
+                instanceId: conversationInstanceId,
+                messages,
+                transcribeFn,
+                analyzeImageFn
             });
+
+            // 3. Formata diálogo limpo aproveitando áudios transcritos e análises visuais de imagens
+            const dialogLines = messages.map(m => {
+                const role = m.sender_type === 'client'
+                    ? 'Cliente'
+                    : ((m.sender_type === 'human' || m.sender_type === 'agent') ? 'Atendente Humano' : 'I.A. (Bot)');
+                const resolved = resolveMessageTextForAi(m);
+                return resolved ? `${role}: ${resolved}` : '';
+            }).filter(Boolean);
+
             const chatTranscript = dialogLines.join('\n');
+            if (!chatTranscript || chatTranscript.length < 30) {
+                return { insertedCount: 0, skippedReason: 'empty_transcript' };
+            }
 
-            // 3. Monta o prompt especializado para extração de conhecimento comercial
-            const systemPrompt = `Você é um Analista de Conhecimento Comercial experiente e SRE de Inteligência Artificial.
-Sua missão é ler a transcrição de um atendimento entre um cliente e um atendente humano e extrair fatos de conhecimento e regras de negócios cruciais discutidos e resolvidos na conversa.
+            const windowHash = computeNormalizedHash(chatTranscript);
+            const hashKey = `${tenantId}_${conversationId}`;
+            if (this.trainedConversationHashes.get(hashKey) === windowHash) {
+                console.log(`[AutoRagTrainer] Janela da conversa ${conversationId} já treinada anteriormente sem novidades.`);
+                return { insertedCount: 0, skippedReason: 'already_trained_window' };
+            }
 
-Você deve extrair fatos que sirvam para enriquecer o cérebro RAG (Geração Aumentada de Recuperação) do nosso robô agente para que ele aprenda com os atendentes humanos.
+            // 4. Monta o prompt especializado para extração de conhecimento comercial, técnico E estilo humanizado (inclusive de áudios humanos)
+            const systemPrompt = `Você é um Analista de Conhecimento Comercial experiente e Arquiteto de RAG Sênior.
+Sua missão é ler a transcrição completa de um atendimento entre um Cliente, a IA e o Atendente Humano — incluindo áudios transcritos do Atendente Humano e análises de fotos/prints enviadas no chat — e extrair fatos duradouros de conhecimento, regras de negócio, orientações técnicas e práticas de atendimento humanizado.
+
+Extraia APENAS regras reutilizáveis para alimentar o cérebro RAG da secretária virtual Luna, garantindo que ela aprenda o máximo possível com o atendimento humano real (especialmente as explicações em áudio do atendente humano!).
 
 REGRAS DE EXTRAÇÃO E BLINDAGEM DE QUALIDADE (ESTRITAS):
-1. Extraia APENAS regras de negócio duradouras, globais e reutilizáveis em português brasileiro claro.
-2. PROIBIÇÕES ABSOLUTAS (LGPD e LIXO):
-   - NUNCA mencione endereços residenciais, condomínios, blocos ou apartamentos de clientes.
-   - NUNCA mencione telefones pessoais, CPFs, chaves PIX pessoais de terceiros/motoboys ou nomes de clientes.
-   - NUNCA extraia conversas internas de equipe (ex: desligar totem, sistemas internos administrativos como DataDivas/alarmes) ou falhas momentâneas/passageiras (ex: falta temporária de ingrediente ou restrição de um único dia).
-   - NUNCA extraia taxas de entrega avulsas por endereço/bairro (taxas são calculadas dinamicamente por CEP) nem opções numéricas obsoletas de URA ("digite 1", "digite 2").
-   - NUNCA extraia nomes, descrições ou preços de produtos do cardápio (o cardápio oficial é sincronizado diretamente pelo ERP).
-3. Ignore cumprimentos, conversas informais ou casos específicos sem regra geral. Se não houver nenhuma regra nova duradoura, retorne ABSOLUTAMENTE VAZIO.
+1. Extraia em Português do Brasil claro, direto e autocontido (que faça sentido lido isoladamente).
+2. Capture especialmente:
+   - Diferenças técnicas, recomendações de hardware/sistema operacional (ex: quando usar Windows vs Android/Play Store, câmera, impressora, medidas de tela/gabinete);
+   - Regras comerciais, comparação de canal direto vs marketplace (ex: Mercado Livre vs WhatsApp/PIX), condições de pagamento, orçamento e prazos;
+   - Técnica humanizada e consultiva demonstrada pelo atendente humano (como explicar opções ao cliente indeciso sem confundi-lo).
+3. PROIBIÇÕES ABSOLUTAS (LGPD e RUÍDO):
+   - NUNCA mencione e-mails pessoais, telefones pessoais, CPFs, CNPJs de clientes, nomes de clientes ou links privados do cliente (como links pessoais do Adobe Acrobat/Drive).
+   - NUNCA mencione endereços residenciais, condomínios ou dados específicos de um único frete/CEP isolado.
+   - NUNCA extraia conversas internas passageiras ou falhas momentâneas de sistema.
+   - Para empresas de gastronomia: NUNCA extraia cardápio/preço de lanche (vem do ERP) nem taxa avulsa por bairro.
+4. Ignore cumprimentos isolados sem substância ("oi", "bom dia"). Se não houver nenhum conhecimento útil novo, retorne ABSOLUTAMENTE VAZIO.
 
 Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem numeração, sem marcadores (- ou *) e sem explicações.`;
 
-            const modelName = 'gemini-2.5-flash';
-            const model = this.genAI.getGenerativeModel({ model: modelName });
-            
-            const result = await model.generateContent([
-                { text: systemPrompt },
-                { text: `Aqui está o histórico completo do atendimento comercial:\n\n${chatTranscript}` }
-            ]);
+            const responseText = await this._generateFactsWithGemini({
+                geminiKey,
+                systemPrompt,
+                userPrompt: `Histórico multimodal completo do atendimento (incluindo transcrições de áudios do atendente humano e análises visuais de imagens):\n\n${chatTranscript}`,
+                generateContentFn
+            });
 
-            const responseText = result.response.text()?.trim();
             if (!responseText || responseText.length < 5) {
                 console.log(`[AutoRagTrainer] Nenhum conhecimento útil extraído da conversa ${conversationId}.`);
-                return;
+                if (this.trainedConversationHashes.size > 1000) {
+                    const first = this.trainedConversationHashes.keys().next().value;
+                    if (first) this.trainedConversationHashes.delete(first);
+                }
+                this.trainedConversationHashes.set(hashKey, windowHash);
+                return { insertedCount: 0, skippedReason: 'no_facts_extracted' };
             }
 
-            // 4. Trata e filtra os fatos extraídos pelo Gemini
+            // 5. Trata e filtra os fatos extraídos
             const rawFacts = responseText.split('\n').map(f => f.replace(/^[-*•\d.\s]+/, '').trim()).filter(f => f.length > 10);
             if (rawFacts.length === 0) {
-                console.log(`[AutoRagTrainer] Nenhum fato válido extraído da resposta do Gemini para conversa ${conversationId}.`);
-                return;
+                return { insertedCount: 0, skippedReason: 'no_valid_facts' };
             }
 
             console.log(`[AutoRagTrainer] ${rawFacts.length} fatos novos extraídos via Gemini:`, rawFacts);
 
-            // 5. Busca ou cria o documento do Auto-Aprendizado isolado pela caixa da conversa
+            // 6. Busca ou cria o documento único do Auto-Aprendizado isolado pela caixa da conversa
             const autoDocName = 'Auto-Aprendizado Dinâmico (Conversas)';
             let docQuery = supabase
                 .from('knowledge_documents')
@@ -152,8 +354,8 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                 .maybeSingle();
 
             if (docSeekErr) {
-                console.error("[AutoRagTrainer] Falha ao consultar documento virtual de aprendizado:", docSeekErr);
-                return;
+                console.error('[AutoRagTrainer] Falha ao consultar documento virtual de aprendizado:', docSeekErr);
+                return { insertedCount: 0, skippedReason: 'doc_seek_error' };
             }
 
             if (!doc) {
@@ -178,22 +380,22 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                     .single();
 
                 if (createErr || !newDoc) {
-                    console.error("[AutoRagTrainer] Falha ao criar documento virtual de aprendizado:", createErr);
-                    return;
+                    console.error('[AutoRagTrainer] Falha ao criar documento virtual de aprendizado:', createErr);
+                    return { insertedCount: 0, skippedReason: 'doc_create_error' };
                 }
                 doc = newDoc;
             }
 
             const docId = doc.id;
 
-            // 6. Pré-carrega hashes existentes para bloquear duplicatas exatas e testa similaridade vetorial (< 0.84)
+            // 7. Pré-carrega hashes existentes e testa similaridade vetorial (< 0.84)
             const existingChunks = await fetchAllTenantChunks(supabase, tenantId, false);
             const existingHashes = new Set(
                 existingChunks.map(c => c.metadata?.chunk_hash || computeNormalizedHash(String(c.content || '').replace(/^\[[^\]]+\]\s*/, '')))
             );
             let currentDocChunksCount = existingChunks.filter(c => c.document_id === docId).length;
 
-            const transformer = await LocalEmbeddingsPipeline.getInstance();
+            const transformer = embedFn ? null : await LocalEmbeddingsPipeline.getInstance();
             let insertedCount = 0;
 
             for (const rawFact of rawFacts) {
@@ -214,19 +416,35 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                     }
 
                     const enrichedContent = `[${autoDocName} > Aprendizado Validado]\n${cleanFact}`;
-                    const output = await transformer(enrichedContent, { pooling: 'mean', normalize: true });
-                    const embeddingVector = Array.from(output.data);
+                    const embeddingVector = embedFn
+                        ? await embedFn(enrichedContent)
+                        : Array.from((await transformer(enrichedContent, { pooling: 'mean', normalize: true })).data);
 
                     // Bloqueia paráfrases semânticas redundantes (>= 0.84 de similaridade)
-                    const { data: simHits } = await supabase.rpc('match_knowledge_chunks', {
+                    let simHits = null;
+                    const rpcRes = await supabase.rpc('match_knowledge_chunks', {
                         query_embedding: embeddingVector,
                         match_threshold: 0.84,
                         match_count: 1,
                         p_tenant_id: tenantId,
-                        p_agent_id: null
+                        p_agent_id: null,
+                        p_instance_id: conversationInstanceId
                     });
+                    if (rpcRes?.error && /p_instance_id/i.test(String(rpcRes.error.message || ''))) {
+                        const fallbackRpc = await supabase.rpc('match_knowledge_chunks', {
+                            query_embedding: embeddingVector,
+                            match_threshold: 0.84,
+                            match_count: 1,
+                            p_tenant_id: tenantId,
+                            p_agent_id: null
+                        });
+                        simHits = fallbackRpc?.data || null;
+                    } else {
+                        simHits = rpcRes?.data || null;
+                    }
+
                     if (simHits && simHits.length > 0) {
-                        console.log(`[AutoRagTrainer] Fato semanticamente redundante ignorado (sim=${simHits[0].similarity.toFixed(2)}): "${cleanFact}"`);
+                        console.log(`[AutoRagTrainer] Fato semanticamente redundante ignorado (sim=${simHits[0].similarity?.toFixed?.(2) ?? '?'}): "${cleanFact}"`);
                         continue;
                     }
 
@@ -251,7 +469,7 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                     });
 
                     if (chunkErr) {
-                        console.error(`[AutoRagTrainer] Erro ao inserir chunk do fato no Supabase:`, chunkErr);
+                        console.error('[AutoRagTrainer] Erro ao inserir chunk do fato no Supabase:', chunkErr);
                     } else {
                         existingHashes.add(factHash);
                         currentDocChunksCount++;
@@ -259,7 +477,7 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                         console.log(`[AutoRagTrainer] Fato inédito indexado na base vetorial RAG 2.0: "${cleanFact}"`);
                     }
                 } catch (embErr) {
-                    console.error(`[AutoRagTrainer] Falha ao vetorizar/indexar fato individual:`, embErr);
+                    console.error('[AutoRagTrainer] Falha ao vetorizar/indexar fato individual:', embErr);
                 }
             }
 
@@ -279,17 +497,23 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                 }).eq('id', docId);
             }
 
+            if (this.trainedConversationHashes.size > 1000) {
+                const first = this.trainedConversationHashes.keys().next().value;
+                if (first) this.trainedConversationHashes.delete(first);
+            }
+            this.trainedConversationHashes.set(hashKey, windowHash);
+
             console.log(`[AutoRagTrainer] Treinamento concluído para chat ${conversationId}. Novos fatos adicionados: ${insertedCount}/${rawFacts.length}.`);
+            return { insertedCount, totalExtracted: rawFacts.length };
 
         } catch (err) {
             const errMsg = String(err?.message || err || '');
             if (errMsg.includes('401') || errMsg.includes('403') || errMsg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') || errMsg.includes('UNAUTHENTICATED') || errMsg.includes('API key not valid')) {
-                this.keySuspended = true;
-                this.genAI = null;
-                console.info('[AutoRagTrainer] Chave Gemini suspensa por falha 401/403. Auto-treinamento em modo contingência.');
-                return;
+                console.info('[AutoRagTrainer] Chave Gemini suspensa/inválida por falha 401/403. Auto-treinamento em contingência.');
+                return { insertedCount: 0, skippedReason: 'gemini_auth_error' };
             }
             console.error('[AutoRagTrainer] Falha crítica no pipeline de auto-treinamento:', err);
+            return { insertedCount: 0, skippedReason: 'unexpected_error' };
         }
     }
 }

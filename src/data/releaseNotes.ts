@@ -712,6 +712,99 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.6.2',
+    date: '2026-12-03',
+    summary: 'IA Multimodal Completa (Server v8.4.3 + App v8.6.2): Gemini Vision em Imagens/Anúncios, Transcrição de Áudios Humanos para o RAG, Selo de Origem (RAG/IA/Sistema) & Fim de Saudações Repetidas',
+    notes: [
+      {
+        id: 'feat-gemini-vision-chat-images-862',
+        category: 'features',
+        title: 'Compreensão Visual de Fotos e Prints de Anúncios com Gemini Vision',
+        description: 'A IA agora enxerga e interpreta automaticamente fotos e prints enviados no WhatsApp (como anúncios do Mercado Livre, telas e equipamentos) via Gemini 3.8 Flash, mantendo a análise visual em memória durante toda a conversa e exibindo o card expansível "Visão IA" e o botão "Analisar Imagem (IA)" direto no histórico.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'chat-bubble',
+          moduleLabel: 'Chat ao Vivo • Bolha de Imagem & Memória da IA',
+          purpose: 'Garantir que a Luna IA compreenda produtos, preços, lojas e detalhes visuais em prints e fotos enviadas pelo cliente (sem respostas genéricas), além de permitir que atendentes visualizem ou analisem qualquer foto antiga em 1 clique.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. Abra uma conversa que contenha fotos ou prints enviados',
+            '3. Abaixo da miniatura da foto, clique em "✨ Visão IA" para expandir o OCR/leitura visual ou em "✨ Analisar Imagem (IA)" caso a foto ainda não tenha sido analisada'
+          ],
+          howToTest: [
+            '1. Envie pelo WhatsApp o print de um anúncio ou foto de equipamento/ambiente para uma caixa conectada.',
+            '2. Observe na bolha da imagem no ChatBoot o card "✨ Visão IA" com os detalhes extraídos e confirme que a resposta seguinte da Luna cita exatamente o que está na foto.',
+            '3. Em fotos antigas sem análise, clique em "✨ Analisar Imagem (IA)" e veja a descrição aparecer instantaneamente.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Bolha de Mensagem com Imagem',
+            contextElements: ['🖼️ Foto / Print do Cliente', '💬 Legenda', '⬇️ Download'],
+            targetButtonLabel: '✨ Visão IA / Analisar Imagem (IA)',
+            targetButtonPosition: 'Logo abaixo da imagem exibida dentro do balão de mensagem',
+            visualPreviewVariant: 'chat-bubble-star'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'feat-rag-response-attribution-badge-862',
+        category: 'features',
+        title: 'Selo Transparente de Origem da Resposta (RAG, IA + RAG, IA + Sistema, IA)',
+        description: 'Cada resposta enviada pela secretária virtual exibe agora um selo clicável ao lado do nome do agente indicando exatamente de onde veio a informação (RAG, IA + RAG, IA + Sistema ou IA), com painel expansível listando documentos RAG consultados, ferramentas executadas e contexto multimodal.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'chat-bubble',
+          moduleLabel: 'Chat ao Vivo • Auditoria de Respostas da IA & RAG',
+          purpose: 'Dar transparência imediata ao gestor e ao atendente sobre quando a IA usou conhecimento do RAG, consultou ferramentas do sistema ou respondeu por modelo generativo puro, facilitando ajustes finos na base.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. Localize qualquer mensagem automática enviada por um agente IA (ex: Qualificador de Leads / SDR ou Luna IA)',
+            '3. Clique no selo colorido ao lado do badge do bot ("RAG", "IA + RAG", "IA + Sistema" ou "IA") para abrir as fontes e ferramentas usadas'
+          ],
+          howToTest: [
+            '1. Faça uma pergunta coberta por regra cadastrada no Playbook/RAG da caixa e outra sobre frete ou catálogo.',
+            '2. Verifique o selo exibido ao lado do nome do agente IA na mensagem respondida.',
+            '3. Clique no selo para conferir o nome do documento RAG, a seção correspondente e eventuais sinais de Visão IA, Áudio ou Memória.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Cabeçalho do Balão do Bot',
+            contextElements: ['🤖 QUALIFICADOR DE LEADS / SDR', '✓✓ Horário'],
+            targetButtonLabel: '📖 RAG / IA + RAG / 🔧 IA + Sistema / ✨ IA',
+            targetButtonPosition: 'Topo interno do balão enviado pela IA, logo ao lado do identificador do agente',
+            visualPreviewVariant: 'chat-bubble-star'
+          },
+          quickAction: {
+            label: 'Auditar Mensagens no Chat',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'imp-bidirectional-audio-rag-trainer-862',
+        category: 'improvements',
+        title: 'Transcrição de Áudios Humanos (Atendente + Cliente) e Auto-Aprendizado Contínuo no RAG (Server v8.4.3)',
+        description: 'Áudios recebidos (mesmo com IA pausada) e áudios enviados por atendentes humanos (pelo app Web ou pelo aparelho WhatsApp) passam a ser transcritos automaticamente na conversa e processados pelo AutoRagTrainer (com pré-enriquecimento visual/áudio, filtro LGPD e deduplicação vetorial por caixa).',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'fix-greeting-dedup-and-price-guardrail-862',
+        category: 'fixes',
+        title: 'Eliminação de Saudações Repetidas na Sessão e Blindagem Contra Preços Inventados (Server v8.4.3)',
+        description: 'O Turn Coordinator agora detecta quando já houve saudação na sessão ativa e remove cumprimentos duplicados caso o cliente envie novo "Bom dia", além de reforçar os guardrails de catálogo vivo/RAG para evitar alucinações de preços.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.6.1',
     date: '2026-12-02',
     summary: 'Estabilidade Global Fila Dev (Server v8.4.2 + App v8.6.1): Auditoria Anti-Flood API Gateway, Silenciamento de Oscilações/Retries 5xx no DevLogger & Correção Neural Analyze-Logs',

@@ -662,6 +662,11 @@ class QueueProcessor {
 
                     if (processor && result && result.key) {
                         this.registerDispatchCache(instanceId, result.key.id, outboxMeta, epClass);
+                        if (msg.media_url && epClass) {
+                            if (!epClass.pendingMediaCache) epClass.pendingMediaCache = new Map();
+                            epClass.pendingMediaCache.set(result.key.id, msg.media_url);
+                            setTimeout(() => epClass.pendingMediaCache && epClass.pendingMediaCache.delete(result.key.id), 60000);
+                        }
                         const mockUpsert = {
                             messages: [result],
                             type: 'notify'

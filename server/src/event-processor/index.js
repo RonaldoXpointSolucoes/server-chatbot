@@ -10,8 +10,14 @@ import FlowEngine from '../flow-runtime/index.js';
 import AutomationWorker from '../automation-worker/agent.js';
 import {
     formatAudioTranscriptForAi,
-    transcribeAndPersistAudioMessage
+    transcribeAndPersistAudioMessage,
+    resolveSpeakerRoleFromMessageRow
 } from '../automation-worker/audio-transcriber.js';
+import {
+    analyzeAndPersistImageMessage,
+    formatImageAnalysisForAi
+} from '../automation-worker/image-analyzer.js';
+import autoRagTrainer from '../automation-worker/auto-rag-trainer.js';
 import {
     pauseAiImmediatelyForHumanOperator,
     evaluateRecentHumanConversationGuard,
@@ -1744,11 +1750,20 @@ class EventProcessor {
                      }).catch(() => {});
                  }
                  
-                 // Tenta recuperar a URL do cache de mídias pendentes (outbound)
+                 // Tenta recuperar a URL/buffers do cache de mídias pendentes (outbound / Fast-Path)
                  if (!b.mediaUrl && b.rawMsg?.key?.id && EventProcessor.pendingMediaCache) {
                      const cachedUrl = EventProcessor.pendingMediaCache.get(b.rawMsg.key.id);
                      if (cachedUrl) {
                          b.mediaUrl = cachedUrl;
+                     }
+                 }
+                 if (!b._audioBuffer && b.rawMsg?.key?.id && EventProcessor.pendingAudioBufferCache) {
+                     const cachedAudio = EventProcessor.pendingAudioBufferCache.get(b.rawMsg.key.id);
+                     if (cachedAudio?.buffer) {
+                         b._audioBuffer = cachedAudio.buffer;
+                         if (cachedAudio.mimeType && !b.mediaMetadata) {
+                             b.mediaMetadata = { mime_type: cachedAudio.mimeType };
+                         }
                      }
                  }
                  
@@ -1826,11 +1841,14 @@ class EventProcessor {
                              // realiza upload direto buffer/multipart (<200ms) sem o overhead do protocolo TUS resumable.
                              let directUploadSuccess = false;
                              let cachedAudioBuffer = null;
+                             let cachedImageBuffer = null;
                              if (fileSize < 6 * 1024 * 1024) {
                                  try {
                                      const fileBuffer = fs.readFileSync(tmpFilePath);
-                                     if (b.msgType === 'audio' && b.direction === 'inbound' && !b.isHistory) {
+                                     if (b.msgType === 'audio' && !b.isHistory) {
                                          cachedAudioBuffer = fileBuffer;
+                                     } else if (b.msgType === 'image' && !b.isHistory) {
+                                         cachedImageBuffer = fileBuffer;
                                      }
                                      const { error: directErr } = await supabase.storage
                                          .from('chat_media')
@@ -1876,7 +1894,12 @@ class EventProcessor {
                              }
 
                              const audioBuffer = cachedAudioBuffer || (
-                                 (b.msgType === 'audio' && b.direction === 'inbound' && !b.isHistory && fileSize <= 12 * 1024 * 1024)
+                                 (b.msgType === 'audio' && !b.isHistory && fileSize <= 12 * 1024 * 1024)
+                                     ? (() => { try { return fs.readFileSync(tmpFilePath); } catch (_) { return null; } })()
+                                     : null
+                             );
+                             const imageBuffer = cachedImageBuffer || (
+                                 (b.msgType === 'image' && !b.isHistory && fileSize <= 8 * 1024 * 1024)
                                      ? (() => { try { return fs.readFileSync(tmpFilePath); } catch (_) { return null; } })()
                                      : null
                              );
@@ -1891,12 +1914,12 @@ class EventProcessor {
                                  duration: mediaMeta.seconds, width: mediaMeta.width, height: mediaMeta.height,
                                  page_count: mediaMeta.pageCount, is_voice_note: mediaMeta.ptt || false
                              };
-                             return { mediaUrl, metadata, audioBuffer };
+                             return { mediaUrl, metadata, audioBuffer, imageBuffer };
                          };
 
                          // Inicia a promise de upload UMA ÚNICA VEZ para evitar colisões de stream
                          const uploadPromise = doUpload();
-                         if (b.msgType === 'audio' && b.direction === 'inbound' && !b.isHistory) {
+                         if (!b.isHistory && (b.msgType === 'audio' || b.msgType === 'image')) {
                              b._uploadPromise = uploadPromise;
                          }
 
@@ -1910,6 +1933,7 @@ class EventProcessor {
                              b.mediaUrl = res.mediaUrl;
                              b.mediaMetadata = res.metadata;
                              if (res.audioBuffer) b._audioBuffer = res.audioBuffer;
+                             if (res.imageBuffer) b._imageBuffer = res.imageBuffer;
                          } catch (raceErr) {
                              if (raceErr.message === 'MEDIA_BACKGROUND_DEFER') {
                                  console.log(`[BatchProcessor] Upload de mídia diferido para background para não bloquear entrega imediata da mensagem. MsgId: ${b.rawMsg?.key?.id}`);
@@ -1918,15 +1942,25 @@ class EventProcessor {
                                      if (bgRes?.mediaUrl) {
                                          const msgId = b.rawMsg?.key?.id;
                                          if (msgId) {
-                                             await supabase.from('messages')
+                                             const { data: updRows } = await supabase.from('messages')
                                                  .update({ media_url: bgRes.mediaUrl, media_metadata: bgRes.metadata })
-                                                 .eq('whatsapp_message_id', msgId);
+                                                 .eq('whatsapp_message_id', msgId)
+                                                 .select('*');
 
                                              realtime.publishInboxEvent(b.tenantId, 'message.update', {
                                                  whatsapp_message_id: msgId,
                                                  media_url: bgRes.mediaUrl,
                                                  media_metadata: bgRes.metadata
                                              }).catch(() => {});
+
+                                             const dbRow = Array.isArray(updRows) ? updRows[0] : null;
+                                             if (!b.isHistory && dbRow && (b.msgType === 'audio' || b.msgType === 'image')) {
+                                                 b.mediaUrl = bgRes.mediaUrl;
+                                                 b.mediaMetadata = bgRes.metadata;
+                                                 if (bgRes.audioBuffer) b._audioBuffer = bgRes.audioBuffer;
+                                                 if (bgRes.imageBuffer) b._imageBuffer = bgRes.imageBuffer;
+                                                 this._triggerMediaEnrichment(dbRow, b).catch(() => {});
+                                             }
                                          }
                                      }
                                  }).catch(bgErr => console.log('[BatchProcessor] Aviso: Mídia expirada/inacessível no upload background:', bgErr?.message || bgErr));
@@ -2008,6 +2042,7 @@ class EventProcessor {
                   // 4.2.1 Reconciliação atômica de placeholders outbound temporários (OUT_, EDGE_, optimistic-)
                   const outboundMessages = messagesToInsert.filter(m => m.direction === 'outbound' && m.whatsapp_message_id && m.text_content);
                   const placeholdersReconciled = new Set();
+                  const reconciledMessagesForMedia = [];
                   const usedPlaceholderIds = new Set();
 
                   if (outboundMessages.length > 0) {
@@ -2044,6 +2079,7 @@ class EventProcessor {
                                       })
                                       .eq('id', placeholder.id);
                                   placeholdersReconciled.add(m.whatsapp_message_id);
+                                  reconciledMessagesForMedia.push({ ...m, id: placeholder.id });
                                   console.log(`[BatchProcessor] 🔄 Mensagem temporária ${placeholder.whatsapp_message_id} reconciliada para ID oficial do WhatsApp ${m.whatsapp_message_id}`);
                               }
                           } catch (phErr) {}
@@ -2277,6 +2313,7 @@ class EventProcessor {
                           for (const it of cleanupItems) {
                               if (it?.b) {
                                   it.b._audioBuffer = null;
+                                  it.b._imageBuffer = null;
                                   it.b._uploadPromise = null;
                               }
                           }
@@ -2312,7 +2349,8 @@ class EventProcessor {
                           const {
                               resolvedText: effectiveAiText,
                               resolvedTranscription,
-                              resolvedMediaUrl
+                              resolvedMediaUrl,
+                              resolvedMediaItems
                           } = await this._resolveTriggerBatchText(triggerData);
 
                           if (!EventProcessor.tenantAiConfigCache) EventProcessor.tenantAiConfigCache = new Map();
@@ -2464,6 +2502,7 @@ class EventProcessor {
                                   messageType: b.msgType || 'text',
                                   mediaUrl: resolvedMediaUrl,
                                   transcription: resolvedTranscription,
+                                  mediaItems: resolvedMediaItems || [],
                                   botId: botData.id,
                                   botSettings: botData,
                                   sock: b.sock,
@@ -2479,9 +2518,26 @@ class EventProcessor {
                   }).catch(e => console.error("[BatchProcessor] Erro ao buscar config da instância:", e));
              }
 
+             // Inicia enriquecimento multimodal automático (Áudios Cliente/Humano + Imagens) para TODAS as mensagens
+             // não-históricas inseridas ou reconciliadas no lote, inclusive em chats pausados/abertos ou enviados por humanos (fromMe).
+             const enrichCandidates = [...realInserted, ...reconciledMessagesForMedia];
+             for (const msg of enrichCandidates) {
+                 const b = activeBatch.find(x => x.rawMsg.key.id === msg.whatsapp_message_id && x.instanceId === msg.instance_id);
+                 if (!b || (b.isHistory && !b.isLiveHumanOutbound)) continue;
+                 const needsAudioEnrich = b.msgType === 'audio' && (b.mediaUrl || b._audioBuffer || b._uploadPromise);
+                 const needsImageEnrich = b.msgType === 'image' && (b.mediaUrl || b._imageBuffer || b._uploadPromise);
+                 if (needsAudioEnrich || needsImageEnrich) {
+                     this._triggerMediaEnrichment(msg, b).catch(() => {});
+                 }
+                 if (b.senderType === 'human' && b.msgType !== 'audio' && String(b.textMessage || '').trim().length >= 12) {
+                     autoRagTrainer.scheduleHumanLearningPass?.(b.tenantId, b.conversationId);
+                 }
+             }
+
              for (const item of activeBatch) {
                  if (!aiTriggerMap.has(item.conversationId)) {
                      item._audioBuffer = null;
+                     item._imageBuffer = null;
                      item._uploadPromise = null;
                  }
              }
@@ -2668,38 +2724,57 @@ class EventProcessor {
     }
 
     /**
-     * Resolve e consolida o texto efetivo das mensagens de um lote para a IA,
-     * transcrevendo automaticamente áudios recebidos antes de acionar FlowEngine ou Luna.
+     * Garante transcrição automática de áudio (cliente ou atendente humano) e análise visual de imagem
+     * de forma idempotente (deduplicada por mensagem), alimentando histórico, UI e RAG.
      */
-    async _resolveTriggerBatchText(triggerData) {
-        const { msg, b } = triggerData;
-        const items = Array.isArray(triggerData.items) && triggerData.items.length > 0
-            ? [...triggerData.items].sort((x, y) => new Date(x.msg.timestamp) - new Date(y.msg.timestamp))
-            : [{ msg, b }];
+    _triggerMediaEnrichment(itemMsg, itemB) {
+        if (!itemMsg || !itemB) return Promise.resolve(null);
+        const dedupKey = String(itemMsg.id || itemMsg.whatsapp_message_id || `${itemB.instanceId}_${itemB.rawMsg?.key?.id || ''}`);
+        if (!EventProcessor._mediaEnrichInFlight) EventProcessor._mediaEnrichInFlight = new Map();
+        if (dedupKey && EventProcessor._mediaEnrichInFlight.has(dedupKey)) {
+            return EventProcessor._mediaEnrichInFlight.get(dedupKey);
+        }
 
-        const resolvedParts = [];
-        for (const item of items) {
-            const itemB = item.b;
-            const itemMsg = item.msg;
-            if (!itemB || !itemMsg) continue;
+        const speakerRole = resolveSpeakerRoleFromMessageRow({
+            sender_type: itemB.senderType || itemMsg.sender_type,
+            direction: itemB.direction || itemMsg.direction
+        });
+        const capturedAudioBuffer = itemB._audioBuffer || null;
+        const capturedImageBuffer = itemB._imageBuffer || null;
+        const capturedUploadPromise = itemB._uploadPromise || null;
 
+        const taskPromise = (async () => {
             try {
-                if (itemB.msgType === 'audio') {
-                    if (!itemB.mediaUrl && !itemB._audioBuffer && itemB._uploadPromise) {
-                        let waitTimer;
-                        try {
-                            const uploadRes = await Promise.race([
-                                itemB._uploadPromise,
-                                new Promise((_, reject) => {
-                                    waitTimer = setTimeout(() => reject(new Error('AUDIO_UPLOAD_WAIT_TIMEOUT')), 6000);
-                                })
-                            ]).finally(() => clearTimeout(waitTimer));
-                            if (uploadRes?.mediaUrl && !itemB.mediaUrl) itemB.mediaUrl = uploadRes.mediaUrl;
-                            if (uploadRes?.metadata && !itemB.mediaMetadata) itemB.mediaMetadata = uploadRes.metadata;
-                            if (uploadRes?.audioBuffer && !itemB._audioBuffer) itemB._audioBuffer = uploadRes.audioBuffer;
-                        } catch (_) {}
-                    }
+                let effectiveMediaUrl = itemB.mediaUrl || itemMsg.media_url || '';
+                let effectiveMime = itemB.mediaMetadata?.mime_type || itemMsg.media_metadata?.mime_type || '';
+                let audioBuf = capturedAudioBuffer;
+                let imageBuf = capturedImageBuffer;
+                let mediaMetaObj = itemMsg.media_metadata || itemB.mediaMetadata || null;
 
+                if ((itemB.msgType === 'audio' || itemB.msgType === 'image') && !effectiveMediaUrl && !audioBuf && !imageBuf && capturedUploadPromise) {
+                    let waitTimer;
+                    try {
+                        const uploadRes = await Promise.race([
+                            capturedUploadPromise,
+                            new Promise((_, reject) => {
+                                waitTimer = setTimeout(() => reject(new Error('MEDIA_UPLOAD_WAIT_TIMEOUT')), 6000);
+                            })
+                        ]).finally(() => clearTimeout(waitTimer));
+                        if (uploadRes?.mediaUrl) {
+                            effectiveMediaUrl = uploadRes.mediaUrl;
+                            itemB.mediaUrl = uploadRes.mediaUrl;
+                        }
+                        if (uploadRes?.metadata) {
+                            mediaMetaObj = mediaMetaObj || uploadRes.metadata;
+                            itemB.mediaMetadata = itemB.mediaMetadata || uploadRes.metadata;
+                            if (!effectiveMime) effectiveMime = uploadRes.metadata.mime_type || '';
+                        }
+                        if (uploadRes?.audioBuffer && !audioBuf) audioBuf = uploadRes.audioBuffer;
+                        if (uploadRes?.imageBuffer && !imageBuf) imageBuf = uploadRes.imageBuffer;
+                    } catch (_) {}
+                }
+
+                if (itemB.msgType === 'audio') {
                     const tr = await transcribeAndPersistAudioMessage({
                         supabase,
                         realtime,
@@ -2708,38 +2783,130 @@ class EventProcessor {
                         conversationId: itemB.conversationId,
                         messageId: itemMsg.id,
                         whatsappMessageId: itemMsg.whatsapp_message_id || itemB.rawMsg?.key?.id,
-                        mediaUrl: itemB.mediaUrl || itemMsg.media_url,
-                        audioBuffer: itemB._audioBuffer || null,
-                        mimeType: itemB.mediaMetadata?.mime_type || itemMsg.media_metadata?.mime_type || '',
+                        mediaUrl: effectiveMediaUrl,
+                        audioBuffer: audioBuf,
+                        mimeType: effectiveMime,
                         messageType: itemB.msgType,
                         textMessage: itemB.textMessage,
-                        transcription: itemMsg.transcription || itemB.transcription || null
+                        transcription: itemMsg.transcription || itemB.transcription || null,
+                        speakerRole
                     });
 
                     if (tr?.transcription) {
                         itemB.transcription = tr.transcription;
                         itemMsg.transcription = tr.transcription;
+                        if (speakerRole === 'human' && itemB.tenantId && itemB.conversationId) {
+                            autoRagTrainer.scheduleHumanLearningPass?.(itemB.tenantId, itemB.conversationId);
+                        }
                     }
+                    return { kind: 'audio', ...tr };
+                }
+
+                if (itemB.msgType === 'image') {
+                    const imgRes = await analyzeAndPersistImageMessage({
+                        supabase,
+                        realtime,
+                        tenantId: itemB.tenantId,
+                        instanceId: itemB.instanceId,
+                        conversationId: itemB.conversationId,
+                        messageId: itemMsg.id,
+                        whatsappMessageId: itemMsg.whatsapp_message_id || itemB.rawMsg?.key?.id,
+                        mediaUrl: effectiveMediaUrl,
+                        imageBuffer: imageBuf,
+                        mimeType: effectiveMime,
+                        messageType: itemB.msgType,
+                        textMessage: itemB.textMessage,
+                        mediaMetadata: mediaMetaObj,
+                        caption: itemB.textMessage,
+                        speakerRole
+                    });
+
+                    if (imgRes?.analysis) {
+                        itemB.imageAnalysis = imgRes.analysis;
+                        itemB.mediaMetadata = imgRes.mediaMetadata || itemB.mediaMetadata;
+                        itemMsg.media_metadata = imgRes.mediaMetadata || itemMsg.media_metadata;
+                    }
+                    return { kind: 'image', ...imgRes };
+                }
+
+                return null;
+            } finally {
+                if (dedupKey) EventProcessor._mediaEnrichInFlight.delete(dedupKey);
+                itemB._audioBuffer = null;
+                itemB._imageBuffer = null;
+                itemB._uploadPromise = null;
+            }
+        })();
+
+        if (dedupKey) {
+            EventProcessor._mediaEnrichInFlight.set(dedupKey, taskPromise);
+        }
+        return taskPromise;
+    }
+
+    /**
+     * Resolve e consolida o texto e os anexos multimodais efetivos de um lote para a IA,
+     * transcrevendo áudios e analisando imagens via Gemini Vision antes de acionar FlowEngine ou Luna.
+     */
+    async _resolveTriggerBatchText(triggerData) {
+        const { msg, b } = triggerData;
+        const items = Array.isArray(triggerData.items) && triggerData.items.length > 0
+            ? [...triggerData.items].sort((x, y) => new Date(x.msg.timestamp) - new Date(y.msg.timestamp))
+            : [{ msg, b }];
+
+        const resolvedParts = [];
+        const resolvedMediaItems = [];
+
+        for (const item of items) {
+            const itemB = item.b;
+            const itemMsg = item.msg;
+            if (!itemB || !itemMsg) continue;
+
+            try {
+                if (itemB.msgType === 'audio') {
+                    const tr = await this._triggerMediaEnrichment(itemMsg, itemB);
                     resolvedParts.push(tr?.aiText || itemB.textMessage);
+                    resolvedMediaItems.push({
+                        messageId: itemMsg.id || null,
+                        whatsappMessageId: itemMsg.whatsapp_message_id || itemB.rawMsg?.key?.id || null,
+                        messageType: 'audio',
+                        mediaUrl: itemB.mediaUrl || itemMsg.media_url || null,
+                        transcription: tr?.transcription || itemMsg.transcription || null,
+                        textMessage: tr?.aiText || itemB.textMessage
+                    });
+                } else if (itemB.msgType === 'image') {
+                    const imgRes = await this._triggerMediaEnrichment(itemMsg, itemB);
+                    resolvedParts.push(imgRes?.aiText || itemB.textMessage);
+                    resolvedMediaItems.push({
+                        messageId: itemMsg.id || null,
+                        whatsappMessageId: itemMsg.whatsapp_message_id || itemB.rawMsg?.key?.id || null,
+                        messageType: 'image',
+                        mediaUrl: itemB.mediaUrl || itemMsg.media_url || null,
+                        mimeType: imgRes?.mimeType || itemB.mediaMetadata?.mime_type || itemMsg.media_metadata?.mime_type || 'image/jpeg',
+                        base64Image: imgRes?.base64Image || null,
+                        imageAnalysis: imgRes?.analysis || itemB.imageAnalysis || null,
+                        mediaMetadata: imgRes?.mediaMetadata || itemMsg.media_metadata || null,
+                        textMessage: imgRes?.aiText || itemB.textMessage
+                    });
                 } else {
                     const fallbackText = itemMsg.transcription
                         ? formatAudioTranscriptForAi(itemMsg.transcription)
-                        : itemB.textMessage;
+                        : (itemMsg.media_metadata?.image_analysis
+                            ? formatImageAnalysisForAi(itemMsg.media_metadata.image_analysis, { caption: itemB.textMessage })
+                            : itemB.textMessage);
                     if (fallbackText) resolvedParts.push(fallbackText);
                 }
             } catch (trErr) {
-                console.warn(`[EventProcessor] Aviso ao resolver transcrição de áudio (${itemMsg?.whatsapp_message_id || 'sem_id'}):`, trErr?.message || trErr);
+                console.warn(`[EventProcessor] Aviso ao resolver mídia/transcrição (${itemMsg?.whatsapp_message_id || 'sem_id'}):`, trErr?.message || trErr);
                 if (itemB.textMessage) resolvedParts.push(itemB.textMessage);
-            } finally {
-                itemB._audioBuffer = null;
-                itemB._uploadPromise = null;
             }
         }
 
         return {
             resolvedText: resolvedParts.filter(t => String(t || '').trim() !== '').join('\n') || b.textMessage,
             resolvedTranscription: b.transcription || msg.transcription || null,
-            resolvedMediaUrl: b.mediaUrl || msg.media_url || null
+            resolvedMediaUrl: b.mediaUrl || msg.media_url || null,
+            resolvedMediaItems
         };
     }
 
@@ -3308,6 +3475,8 @@ EventProcessor.handleChatsUpdate = (...args) => defaultEventProcessor.handleChat
 EventProcessor.handleConnectionUpdate = (...args) => defaultEventProcessor.handleConnectionUpdate(...args);
 
 EventProcessor.pendingMediaCache = new Map();
+EventProcessor.pendingAudioBufferCache = new Map();
+EventProcessor._mediaEnrichInFlight = new Map();
 EventProcessor.humanMessagesCache = new Map();
 EventProcessor.botMessagesCache = new Map();
 EventProcessor.automationMessagesCache = new Map();
