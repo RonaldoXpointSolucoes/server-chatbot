@@ -226,9 +226,32 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
   const tenantLabels = useChatStore(state => state.tenantLabels);
   const instancesStatus = useChatStore(state => state.instancesStatus);
   const crmBoards = useChatStore(state => state.crmBoards) || [];
-  const [instances, setInstances] = useState<any[]>([]);
+  const readCachedSidebarInstances = React.useCallback((tId: string | null) => {
+    if (!tId || typeof window === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem(`cached_sidebar_instances_${tId}`);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+      return [];
+    }
+  }, []);
+
+  const [instances, setInstances] = useState<any[]>(() => readCachedSidebarInstances(tenantId));
   const instancesRef = React.useRef<any[]>([]);
   instancesRef.current = instances;
+  const prevSidebarTenantIdRef = React.useRef<string | null>(tenantId || null);
+
+  useEffect(() => {
+    if (!tenantId) return;
+    const cached = readCachedSidebarInstances(tenantId);
+    if (prevSidebarTenantIdRef.current !== tenantId) {
+      prevSidebarTenantIdRef.current = tenantId;
+      setInstances(cached);
+    } else if (cached.length > 0 && instancesRef.current.length === 0) {
+      setInstances(cached);
+    }
+  }, [tenantId, readCachedSidebarInstances]);
   const userCompaniesRef = React.useRef<any[]>([]);
   const currentCompanyContextRef = React.useRef<any>(null);
 
@@ -566,6 +589,11 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
 
              if (haveInstanceListsChanged(instancesRef.current, finalData)) {
                setInstances(finalData);
+             }
+             if (tenantId && typeof window !== 'undefined') {
+               try {
+                 localStorage.setItem(`cached_sidebar_instances_${tenantId}`, JSON.stringify(finalData));
+               } catch (_) {}
              }
 
              const { setInstanceStatus } = useChatStore.getState();

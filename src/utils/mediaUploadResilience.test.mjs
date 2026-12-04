@@ -3,8 +3,12 @@ import test from 'node:test';
 import {
   classifyUploadFailure,
   isNetworkFetchError,
+  isAuthTokenRefreshUrl,
   probeFileReadable,
   resolveSupabaseRetryPolicy,
+  resolveSupabaseCircuitPolicy,
+  createSupabaseCircuitBreaker,
+  fetchWithTimeoutSignal,
   runFileUploadQueue,
   sendMultipartWithRetry
 } from './mediaUploadResilience.mjs';
@@ -190,4 +194,94 @@ test('runFileUploadQueue congela FileList, captura rejeições sem unhandledreje
   assert.deepEqual(caught, [{ msg: 'Failed to fetch', name: 'um.png' }]);
   assert.deepEqual(processed, ['dois.png']);
   assert.equal(finallyCalled, true);
+});
+
+test('resolveSupabaseCircuitPolicy limita Auth Refresh e queries REST com timeouts curtos sem travar Auth Lock', () => {
+  assert.equal(isAuthTokenRefreshUrl('https://yzbxsxabzncdzuxvlppt.supabase.co/auth/v1/token?grant_type=refresh_token'), true);
+  assert.equal(isAuthTokenRefreshUrl('https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/contacts'), false);
+
+  const authPolicy = resolveSupabaseCircuitPolicy({
+    url: 'https://yzbxsxabzncdzuxvlppt.supabase.co/auth/v1/token?grant_type=refresh_token',
+    method: 'POST',
+    requestedRetries: 5,
+    isOffline: false,
+    signalAborted: false
+  });
+  assert.equal(authPolicy.isAuthRequest, true);
+  assert.equal(authPolicy.maxRetries, 1);
+  assert.equal(authPolicy.timeoutMs, 6000);
+  assert.equal(authPolicy.shouldBypassBreaker, false);
+
+  const restPolicy = resolveSupabaseCircuitPolicy({
+    url: 'https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/conversations?select=*',
+    method: 'GET',
+    requestedRetries: 5,
+    isOffline: false,
+    signalAborted: false
+  });
+  assert.equal(restPolicy.isAuthRequest, false);
+  assert.equal(restPolicy.maxRetries, 2);
+  assert.equal(restPolicy.timeoutMs, 8000);
+  assert.equal(restPolicy.shouldBypassBreaker, false);
+});
+
+test('createSupabaseCircuitBreaker abre após limiar, bloqueia rajadas (inclusive Auth) e libera 1 sonda HALF_OPEN após cooldown', () => {
+  let now = 1000;
+  const breaker = createSupabaseCircuitBreaker({
+    failureThreshold: 4,
+    cooldownMs: 15000,
+    nowFn: () => now
+  });
+
+  assert.equal(breaker.canAttemptRequest(), true);
+  breaker.recordFailure();
+  breaker.recordFailure();
+  breaker.recordFailure();
+  assert.equal(breaker.isCircuitOpen(), false);
+  breaker.recordFailure();
+  assert.equal(breaker.isCircuitOpen(), true);
+  assert.equal(breaker.getStatus().state, 'OPEN');
+
+  // Enquanto OPEN, novas requisições devem falhar imediatamente (fail-fast)
+  assert.equal(breaker.canAttemptRequest(), false);
+  assert.equal(breaker.canAttemptRequest(), false);
+
+  // Após cooldown de 15s, libera EXATAMENTE 1 sonda HALF_OPEN (evita efeito manada)
+  now += 15001;
+  assert.equal(breaker.canAttemptRequest(), true);
+  assert.equal(breaker.getStatus().state, 'HALF_OPEN');
+  assert.equal(breaker.canAttemptRequest(), false);
+
+  // Se a sonda falhar, reabre circuito imediatamente
+  breaker.recordFailure();
+  assert.equal(breaker.getStatus().state, 'OPEN');
+  assert.equal(breaker.canAttemptRequest(), false);
+
+  // Reset manual (botão RECONECTAR) ou sucesso fecha o circuito
+  breaker.recordSuccess();
+  assert.equal(breaker.getStatus().state, 'CLOSED');
+  assert.equal(breaker.canAttemptRequest(), true);
+});
+
+test('fetchWithTimeoutSignal aborta conexões IPv4 presas dentro do timeout sem matar abort externo', async () => {
+  let seenSignal = null;
+  await assert.rejects(
+    () => fetchWithTimeoutSignal(
+      'https://yzbxsxabzncdzuxvlppt.supabase.co/auth/v1/token?grant_type=refresh_token',
+      {},
+      25,
+      (_url, init) => {
+        seenSignal = init.signal;
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted due to timeout');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+    ),
+    (err) => err?.isInternalFetchTimeout === true && err?.name === 'TimeoutError'
+  );
+  assert.ok(seenSignal?.aborted);
 });

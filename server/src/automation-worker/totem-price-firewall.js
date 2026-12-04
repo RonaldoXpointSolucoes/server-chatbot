@@ -118,19 +118,32 @@ export function extractPixReferencesFromText(text) {
     }
 
     const pixRecipientRegex =
-      /\bpix\s*(?:[:\-]|cnpj|cpf|email|e-mail|aleat[oó]ria|celular|telefone|copia\s*e\s*cola|para\s+pagamento)\s*[:\-]?\s*([^\n.;!?]{4,140})/gi;
+      /\bpix\s*(?:[:\-]|cnpj|cpf|email|e-mail|aleat[oó]ria|celular|telefone|copia\s*e\s*cola|para\s+pagamento)\s*[:\-]?\s*([^\n.;!?]{2,140})/gi;
     for (const m of raw.matchAll(pixRecipientRegex)) {
-      const candidate = (m[1] || m[0]).trim();
+      const fullMatch = String(m[0] || '');
+      const candidate = (m[1] || fullMatch).trim();
       // Se o conteúdo após "PIX Copia e Cola:" for um código EMV (000201...), ele já é validado pelo emvRegex
       if (/^000201[0-9A-Za-z]/i.test(candidate)) continue;
-      if (!/^(?:a\s+vista|com\s+desconto|confirmado|ou\s+cart[aã]o|mercado\s+pago)\b/i.test(candidate)) {
+      // Permite legendas de preço ou forma de pagamento ("PIX: R$ 990,00", "PIX: à vista", "PIX: via Mercado Pago", "PIX: geramos no checkout")
+      // desde que NÃO traga chave/CPF/CNPJ/email/telefone de destinatário.
+      const hasRecipientKeyField = /\b(?:cnpj|cpf|email|e-mail|aleat[oó]ria|celular|telefone|chave)\b/i.test(fullMatch);
+      const isCurrencyOrMethodCaption =
+        !hasRecipientKeyField &&
+        (
+          /^(?:R\$|\d{1,3}(?:\.\d{3})*(?:,\d{2})?\b)/i.test(candidate) ||
+          /^(?:a\s+vista|com\s+desconto|confirmado|ou\s+cart[aã]o|mercado\s+pago|qr\s*code|link\s+de\s+pagamento|gerado\s+no|no\s+checkout)\b/i.test(candidate)
+        ) &&
+        !/@|[0-9a-f]{8}-[0-9a-f]{4}-|\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/i.test(candidate);
+      if (!isCurrencyOrMethodCaption) {
         pushRef('pix_disclosure', m[0]);
       }
     }
 
     const cnpjNearPixRegex = /\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g;
     for (const m of raw.matchAll(cnpjNearPixRegex)) {
-      if (/chave|pix\s*(?:cnpj|em|no|da|do)|transfer|pagar\s+no\s+cnpj/i.test(raw)) {
+      const idx = m.index ?? 0;
+      const localWindow = raw.slice(Math.max(0, idx - 60), Math.min(raw.length, idx + m[0].length + 60));
+      if (/chave|pix\s*(?:cnpj|em|no|da|do|:|-)|transfer|pagar\s+no\s+cnpj|banco\s+cora/i.test(localWindow)) {
         pushRef('pix_cnpj_key', m[0]);
       }
     }
@@ -205,7 +218,7 @@ export function createTotemVerificationLedger() {
       }
     }
 
-    if (toolName === 'Gerar_configuracao_totem') {
+    if (toolName === 'Gerar_configuracao_totem' || toolName === 'Criar_carrinho_pronto_totem' || toolName === 'Enviar_orcamento_pdf_totem') {
       const p = result.pricing || {};
       const pricingFields = [
         'cabinetPixCents',
@@ -222,12 +235,24 @@ export function createTotemVerificationLedger() {
         'totalPixWithShippingCents',
         'totalCard1xWithShippingCents',
         'totalCard10xTotalWithShippingCents',
-        'totalCard10xInstallmentCents'
+        'totalCard10xInstallmentCents',
+        'pixSubtotalCents',
+        'pixTotalCents',
+        'cardTotalCents'
       ];
       for (const field of pricingFields) {
         addAllowedCents(allowedCents, p[field]);
       }
-      for (const q of result.shippingQuotes || []) {
+      for (const topField of ['pixTotalCents', 'pixSubtotalCents', 'cardTotalCents', 'couponDiscountCents', 'shippingCents', 'assemblyServicePriceCents']) {
+        addAllowedCents(allowedCents, result[topField]);
+      }
+      for (const item of result.items || result.itens || []) {
+        addAllowedCents(allowedCents, item.unitPriceCents);
+        addAllowedCents(allowedCents, item.subtotalCents);
+        addAllowedCents(allowedCents, item.pricing?.unitPixCents);
+        addAllowedCents(allowedCents, item.pricing?.subtotalPixCents);
+      }
+      for (const q of result.shippingQuotes || result.opcoes_frete || []) {
         addAllowedCents(allowedCents, q.priceCents ?? q.valor_cents);
       }
       for (const item of result.kitDetails?.includedItems || []) {
@@ -239,7 +264,6 @@ export function createTotemVerificationLedger() {
       if (result.configuration?.color) {
         addAllowedCents(allowedCents, result.configuration.color.adjustmentCents);
       }
-      addAllowedCents(allowedCents, result.assemblyServicePriceCents);
     }
 
     if (toolName === 'Criar_pedido_totem') {
@@ -337,26 +361,31 @@ export function validateTotemResponseAgainstLedger({ text, ledger }) {
   };
 }
 
-export function buildFailClosedTotemFallback({ siteUrl = DEFAULT_FAIL_CLOSED_TOTEM_URL, userMessage = '' } = {}) {
-  const cleanBase = String(siteUrl || DEFAULT_FAIL_CLOSED_TOTEM_URL).replace(/\/+$/, '');
-  const configUrl = `${cleanBase}/monte-seu-totem?modelo=cabinet-wall&etapa=1&cor=color-white`;
+export function buildFailClosedTotemFallback({ userMessage = '', hasActiveSession = false } = {}) {
   const normalized = normalizeAsciiLower(userMessage);
 
   if (/(?:confuso|duvida|qual\s+escolher|ajuda|indica)/.test(normalized)) {
     return (
       `Fica tranquilo, vou simplificar para você passo a passo! 😊\n\n` +
-      `No nosso configurador você escolhe primeiro o formato (*Parede*, *Balcão* ou *Piso*), a cor, e depois decide entre:\n` +
-      `1️⃣ *Apenas o Gabinete CNC* (furação grátis sob medida para a sua própria tela, impressora e leitor)\n` +
-      `2️⃣ *Gabinete + Kit de Montagem* (com All-in-One Touch, impressora térmica e acessórios — podendo incluir ou remover peças do kit e escolher receber desmontado ou montado de fábrica)\n\n` +
-      `Me conta qual formato prefere e se já tem os equipamentos ou quer o kit completo que eu valido o orçamento exato ao vivo para você!\n` +
-      `👉 Você também pode montar em tempo real aqui: ${configUrl}`
+      `Trabalhamos em dois formatos principais sob medida em MDF CNC:\n` +
+      `1️⃣ *Apenas o Gabinete CNC* (furação gratuita exata para a sua própria tela, impressora e leitor)\n` +
+      `2️⃣ *Gabinete + Kit de Montagem* (All-in-One Touch, impressora térmica e acessórios — você escolhe se vai desmontado ou montado de fábrica e pode incluir ou remover peças)\n\n` +
+      `Me conta qual modelo prefere (*Parede*, *Balcão* ou *Piso*), a cor e se já possui equipamentos ou quer o kit completo que já calculo o orçamento oficial e monto tudo certinho para você!`
+    );
+  }
+
+  if (hasActiveSession) {
+    return (
+      `Estou validando os detalhes exatos da sua configuração para não te passar nenhum dado impreciso. 😊\n\n` +
+      `Para eu fechar o orçamento completo ao vivo (com opção de **orçamento em PDF**, **link de carrinho pronto** ou pagamento direto via **PIX / Cartão em até 10x**), me confirme só o modelo desejado (*Parede*, *Balcão* ou *Piso*), cor, se vai querer *só o gabinete* ou *com kit completo* e a quantidade!`
     );
   }
 
   return (
-    `Para garantir 100% de precisão nos valores e na disponibilidade de estoque em tempo real, estou direcionando você para o nosso configurador oficial onde tudo é calculado direto no sistema:\n` +
-    `👉 ${configUrl}\n\n` +
-    `Se preferir, me confirme qual modelo (*Parede*, *Balcão* ou *Piso*), a cor, se deseja *apenas o gabinete* ou *com kit de equipamentos* (e se há peças a incluir/remover) + seu *CEP* que já consulto os valores validados para você!`
+    `Para eu montar o seu orçamento validado ao vivo com total precisão (sem chutes) e já preparar a proposta em PDF ou o pagamento via PIX/Cartão, me confirme:\n` +
+    `1️⃣ Qual modelo prefere (*Parede*, *Balcão* ou *Piso*) e cor?\n` +
+    `2️⃣ Deseja *apenas o gabinete* (furação grátis) ou *com kit de equipamentos* (e se quer remover/ajustar alguma peça)?\n` +
+    `3️⃣ Quantidade e seu *CEP* para o cálculo oficial de frete!`
   );
 }
 

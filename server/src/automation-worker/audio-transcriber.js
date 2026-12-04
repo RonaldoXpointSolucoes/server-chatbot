@@ -95,6 +95,21 @@ export function resolveMessageTextForAi(msgRow) {
         });
     }
 
+    const documentAnalysis = String(msgRow.media_metadata?.document_analysis || msgRow.raw_payload?.document_analysis || '').trim();
+    const docFileName = String(msgRow.media_metadata?.file_name || msgRow.raw_payload?.file_name || '').trim();
+    const isDocRow = msgRow.message_type === 'document' || /^(?:📄|📎|🗂️)?\s*(?:documento|arquivo|pdf)$/i.test(rawText);
+    if (documentAnalysis) {
+        const speakerLabel = speakerRole === 'human'
+            ? 'pelo Atendente Humano'
+            : speakerRole === 'bot'
+            ? 'por Luna IA'
+            : 'pelo Cliente';
+        const fileTag = docFileName ? ` "${docFileName}"` : '';
+        const header = `[Documento${fileTag} enviado ${speakerLabel} — Análise de Conteúdo]: ${documentAnalysis}`;
+        const hasUsefulCaption = rawText && !(isDocRow && (/^(?:📄|📎|🗂️)?\s*(?:documento|arquivo|pdf)$/i.test(rawText) || (docFileName && rawText.toLowerCase() === docFileName.toLowerCase())));
+        return hasUsefulCaption ? `[Legenda do documento]: "${rawText}"\n${header}` : header;
+    }
+
     return rawText;
 }
 

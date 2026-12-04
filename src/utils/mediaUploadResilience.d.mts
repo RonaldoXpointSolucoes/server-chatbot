@@ -5,6 +5,24 @@ export interface SupabaseRetryPolicy {
   shouldEmitCloudWarning: boolean;
 }
 
+export interface SupabaseCircuitPolicy extends SupabaseRetryPolicy {
+  isAuthRequest: boolean;
+  timeoutMs: number;
+}
+
+export interface SupabaseCircuitBreakerInstance {
+  canRequest: () => boolean;
+  canAttemptRequest: () => boolean;
+  recordSuccess: () => void;
+  recordFailure: () => void;
+  isCircuitOpen: () => boolean;
+  getStatus: () => {
+    state: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+    consecutiveFailures: number;
+    isOpen: boolean;
+  };
+}
+
 export interface UploadFailureClassification {
   kind: 'offline' | 'file_unreadable' | 'timeout' | 'network' | 'server';
   logLevel: 'warn' | 'error';
@@ -14,6 +32,8 @@ export interface UploadFailureClassification {
 export function isOfflineBrowser(): boolean;
 export function isAbortOrTimeoutError(err: unknown): boolean;
 export function isNetworkFetchError(err: unknown): boolean;
+export function isAuthTokenRefreshUrl(url?: string): boolean;
+export function resolveSupabaseRequestTimeoutMs(params?: { url?: string; method?: string }): number;
 
 export function resolveSupabaseRetryPolicy(params: {
   url: string;
@@ -22,6 +42,28 @@ export function resolveSupabaseRetryPolicy(params: {
   isOffline?: boolean;
   signalAborted?: boolean;
 }): SupabaseRetryPolicy;
+
+export function resolveSupabaseCircuitPolicy(params: {
+  url?: string;
+  method?: string;
+  requestedRetries?: number;
+  isOffline?: boolean;
+  signalAborted?: boolean;
+}): SupabaseCircuitPolicy;
+
+export function createSupabaseCircuitBreaker(options?: {
+  failureThreshold?: number;
+  cooldownMs?: number;
+  nowFn?: () => number;
+  logger?: Pick<Console, 'info' | 'warn'> | null;
+}): SupabaseCircuitBreakerInstance;
+
+export function fetchWithTimeoutSignal(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  timeoutMs?: number,
+  fetchFn?: typeof fetch
+): Promise<Response>;
 
 export function classifyUploadFailure(
   err: unknown,

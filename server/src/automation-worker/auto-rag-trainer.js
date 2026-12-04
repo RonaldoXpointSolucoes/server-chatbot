@@ -18,6 +18,9 @@ import {
     analyzeAndPersistImageMessage,
     checkConversationAiActiveForAutoVision
 } from './image-analyzer.js';
+import {
+    analyzeAndPersistDocumentMessage
+} from './document-analyzer.js';
 
 const DEFAULT_PRIMARY_RAG_MODEL = 'gemini-3.8-flash';
 const DEFAULT_FALLBACK_RAG_MODEL = 'gemini-2.5-flash';
@@ -116,6 +119,7 @@ export class AutoRagTrainer {
         messages,
         transcribeFn,
         analyzeImageFn,
+        analyzeDocumentFn = analyzeAndPersistDocumentMessage,
         companyData = null,
         instanceConfig = null,
         conversationData = null,
@@ -196,6 +200,50 @@ export class AutoRagTrainer {
                         m.media_metadata = { ...(m.media_metadata || {}), image_analysis: imgRes.analysis };
                     }
                 } catch (_) {}
+            } else if (m.message_type === 'document' && !m.media_metadata?.document_analysis) {
+                if (cachedVisionAccess === null) {
+                    cachedVisionAccess = await checkConversationAiActiveForAutoVision({
+                        supabase,
+                        tenantId,
+                        instanceId,
+                        conversationId,
+                        companyData,
+                        instanceConfig,
+                        conversationData,
+                        contactData
+                    });
+                }
+                if (!cachedVisionAccess.active) {
+                    continue;
+                }
+                enrichedCount++;
+                try {
+                    const docRes = await analyzeDocumentFn({
+                        supabase,
+                        realtime,
+                        tenantId,
+                        instanceId,
+                        conversationId,
+                        messageId: m.id,
+                        mediaUrl: m.media_url,
+                        mimeType: m.media_metadata?.mime_type || '',
+                        fileName: m.media_metadata?.file_name || '',
+                        messageType: 'document',
+                        textMessage: m.text_content || '',
+                        mediaMetadata: m.media_metadata || null,
+                        caption: m.text_content || '',
+                        speakerRole,
+                        companyData: cachedVisionAccess.companyData || companyData,
+                        instanceConfig: cachedVisionAccess.instanceConfig || instanceConfig,
+                        conversationData: cachedVisionAccess.conversationData || conversationData,
+                        contactData: cachedVisionAccess.contactData || contactData
+                    });
+                    if (docRes?.mediaMetadata) {
+                        m.media_metadata = docRes.mediaMetadata;
+                    } else if (docRes?.analysis) {
+                        m.media_metadata = { ...(m.media_metadata || {}), document_analysis: docRes.analysis };
+                    }
+                } catch (_) {}
             }
         }
     }
@@ -229,6 +277,7 @@ export class AutoRagTrainer {
         const resolveKeyFn = deps.resolveKeyFn || resolveServerOrTenantGeminiKey;
         const transcribeFn = deps.transcribeFn || transcribeAndPersistAudioMessage;
         const analyzeImageFn = deps.analyzeImageFn || analyzeAndPersistImageMessage;
+        const analyzeDocumentFn = deps.analyzeDocumentFn || analyzeAndPersistDocumentMessage;
         const generateContentFn = deps.generateContentFn || null;
         const embedFn = deps.embedFn || null;
 
@@ -293,7 +342,8 @@ export class AutoRagTrainer {
                 instanceId: conversationInstanceId,
                 messages,
                 transcribeFn,
-                analyzeImageFn
+                analyzeImageFn,
+                analyzeDocumentFn
             });
 
             // 3. Formata diálogo limpo aproveitando áudios transcritos e análises visuais de imagens

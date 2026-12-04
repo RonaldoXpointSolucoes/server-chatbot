@@ -712,6 +712,63 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.6.4',
+    date: '2026-12-04',
+    summary: 'Leitor de PDFs & Documentos (IA ON), Carrinho Pronto com Pré-Cadastro & Orçamento PDF no WhatsApp + Resiliência Supabase (Server v8.4.6 + App v8.6.4)',
+    notes: [
+      {
+        id: 'feat-pdf-doc-reader-cart-quote-pdf-864',
+        category: 'features',
+        title: 'Leitor Completo de PDFs/Documentos + Carrinho Pronto c/ Pré-Cadastro & Orçamento Oficial em PDF (Server v8.4.6)',
+        description: 'A IA agora lê e extrai automaticamente fichas técnicas de monitor, cotações de frete e dados cadastrais de PDFs/DOCX/XLSX/TXT/CSV enviados no WhatsApp (exclusivamente em caixas com IA ON e conversa ativa), monta carrinhos prontos multi-item no site totem.xpointsolucoes.com.br já pré-cadastrando o cliente e gera Orçamentos Oficiais em PDF enviados direto no WhatsApp sem nunca redirecionar o cliente para "conferir preços no site".',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'chat-bubble',
+          moduleLabel: 'Chat ao Vivo • Documentos PDF & Fechamento Totem Pro',
+          purpose: 'Permitir que a secretária virtual compreenda fichas técnicas e cadastros enviados em PDF e conclua a venda enviando orçamento oficial em PDF ou um Carrinho Pronto no site já preenchido com os itens e dados do comprador.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. Selecione uma caixa com o botão "IA ON" habilitado (ex: Comercial X-Point)',
+            '3. Receba um PDF técnico/cadastral do cliente ou solicite orçamento/carrinho pelo Chat ou Simulador (/settings/bots)'
+          ],
+          howToTest: [
+            '1. Envie um PDF com medidas de monitor ou dados cadastrais/CEP em uma conversa em andamento com IA ativa.',
+            '2. Confira que a IA interpreta o arquivo sem reiniciar a conversa com "Seja bem-vindo" e já aproveita CNPJ/CEP para pré-cadastrar o cliente.',
+            '3. Solicite o orçamento em PDF ou o link do carrinho pronto para validar o recebimento do .pdf no WhatsApp e do link /montagem/ com os dados pré-preenchidos.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Recebimento de PDF & Disparo de Orçamento',
+            contextElements: ['📄 Arquivo PDF do Cliente', '🛒 Carrinho Pronto /montagem/', '📑 Orçamento PDF'],
+            targetButtonLabel: '💬 Chat ao Vivo / 🤖 Closer de Vendas',
+            targetButtonPosition: 'Timeline da conversa com a caixa em modo IA ON',
+            visualPreviewVariant: 'chat-order-cart'
+          },
+          quickAction: {
+            label: 'Abrir Chat ao Vivo',
+            route: '/chat'
+          }
+        }
+      },
+      {
+        id: 'imp-supabase-circuit-breaker-upload-resilience-864',
+        category: 'improvements',
+        title: 'Disjuntor Anti-Travamento Supabase & Upload Resiliente de Anexos no Chat',
+        description: 'Implementado Circuit Breaker inteligente no cliente Supabase (evita rajadas de Auth Refresh quando há oscilação de rede sem travar a interface) e proteção de leitura/envio na fila de anexos (probeFileReadable + reconstrução segura de FormData).',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'fix-mid-session-greeting-pdf-400-firewall-864',
+        category: 'fixes',
+        title: 'Fim de Boas-Vindas no Meio da Conversa, Erro 400 em Anexos e Redirecionamento ao Site (Server v8.4.6)',
+        description: 'Corrigida falha crítica de escopo no flush de mídia (reconciledMessagesForMedia), eliminada a rejeição 400 da API Gemini em anexos sem legenda, bloqueadas saudações "Seja bem-vindo" em contingência quando a sessão já está ativa e removida qualquer mensagem mandando o cliente conferir valores no configurador.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.6.3',
     date: '2026-12-04',
     summary: 'Blindagem Fail-Closed de Preços & PIX Totem Pro (Server v8.4.4 + App v8.6.3): Bloqueio Anti-Alucinação ao Vivo, Montagem Modular Peça a Peça & Selo Contingência no Chat',

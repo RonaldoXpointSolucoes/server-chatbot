@@ -57,8 +57,14 @@ import {
   quoteShipping,
   quoteTotemAndShare,
   createTotemOrder,
-  lookupTotemOrderStatus
+  lookupTotemOrderStatus,
+  upsertTotemCustomer,
+  createSharedCartTotem
 } from './totem-pro-integration.js';
+import {
+  generateTotemQuotePdfBuffer,
+  dispatchTotemQuotePdfOnWhatsapp
+} from './totem-quote-pdf.js';
 import {
   createTotemVerificationLedger,
   validateTotemResponseAgainstLedger,
@@ -77,6 +83,10 @@ import {
   buildImageUnderstandingPrompt,
   loadImageBase64
 } from './image-analyzer.js';
+import {
+  analyzeAndPersistDocumentMessage,
+  buildDocumentUnderstandingPrompt
+} from './document-analyzer.js';
 import {
   buildAssistantIdentityPrompt,
   buildAudioUnderstandingPrompt,
@@ -1771,7 +1781,10 @@ class AutomationWorker {
         contactInfo = null,
         tenantId = null,
         isClosed = false,
-        vars = null
+        vars = null,
+        hasActiveSession = null,
+        hasGreetingInCurrentSession = null,
+        messageType = 'text'
     }) {
         try {
             // Se companySettings ou companyName não foram passados, carrega do Supabase
@@ -1791,18 +1804,40 @@ class AutomationWorker {
                 }
             }
 
+            let effectiveHasActiveSession = typeof hasActiveSession === 'boolean' ? hasActiveSession : null;
+            let effectiveHasGreeting = typeof hasGreetingInCurrentSession === 'boolean' ? hasGreetingInCurrentSession : null;
+            if ((effectiveHasActiveSession === null || effectiveHasGreeting === null) && conversationId && tenantId) {
+                try {
+                    const sessionMsgs = await this.getActiveSessionMessages(tenantId, conversationId, 8);
+                    const hasStoreReply = sessionMsgs.some(m =>
+                        m.sender_type === 'bot' ||
+                        m.sender_type === 'human' ||
+                        m.sender_type === 'agent' ||
+                        m.direction === 'outbound'
+                    );
+                    if (effectiveHasActiveSession === null) {
+                        effectiveHasActiveSession = hasStoreReply || sessionMsgs.length > 1;
+                    }
+                    if (effectiveHasGreeting === null) {
+                        effectiveHasGreeting = hasSessionGreetingAlreadySent(sessionMsgs);
+                    }
+                } catch (_) {}
+            }
+            const isOngoingSession = Boolean(effectiveHasActiveSession || effectiveHasGreeting);
+
             const businessName = companySettings?.nome_ia || companyName || 'nosso estabelecimento';
             const linkCardapio = (companySettings?.link_cardapio || vars?.linkCardapio || '').replace(/\/+$/, '').trim();
             const contingencyCaps = resolveBotDomainCapabilities({ companySettings });
-            const totemUrl = contingencyCaps.totemSiteUrl
-                ? `${contingencyCaps.totemSiteUrl}/monte-seu-totem?modelo=cabinet-wall&etapa=1&cor=color-white`
-                : '';
             const rawMsg = (textMessage || '').trim();
             const normalized = rawMsg
                 .toLowerCase()
                 .normalize('NFD')
                 .replace(/[\u0300-\u036f]/g, '')
                 .trim();
+
+            const finalizeContingencyReply = (reply) => stripRedundantSessionGreeting(reply, {
+                hasGreetingInCurrentSession: isOngoingSession
+            });
 
             // Mecanismo Anti-Looping / Anti-Repetição (janela de 3 minutos)
             const now = Date.now();
@@ -1858,27 +1893,30 @@ class AutomationWorker {
             const isCardapioIntent = /\b(cardapio|cardap|menu|catalogo|precos?|preco|valores|valor|quanto custa|produtos?|totem|gabinete|lanches?|pizzas?|opcoes|sabores|o que tem|o que voces tem|manda o cardapio|ver o cardapio)\b/i.test(normalized);
             if (isCardapioIntent) {
                 if (contingencyCaps.allowTotemProTools) {
-                    return `Olá! 👋 Nosso atendimento digital funciona 24 horas.\n\nVocê pode montar seu Totem de Autoatendimento com valores atualizados, cores e frete em tempo real no configurador oficial:\n👉 ${totemUrl}\n\nSe quiser, me diga qual modelo prefere (*Parede*, *Balcão* ou *Piso*) e seu CEP para eu já calcular aqui!`;
+                    return finalizeContingencyReply(buildFailClosedTotemFallback({
+                        userMessage: rawMsg,
+                        hasActiveSession: isOngoingSession
+                    }));
                 }
                 if (linkCardapio && !contingencyCaps.isExplicitNonFoodCategory) {
-                    return `Olá! 👋 Segue o nosso cardápio digital completo para você conferir nossos produtos e promoções:\n\n👉 ${linkCardapio}\n\nFique à vontade para escolher seus favoritos! Se precisar de ajuda para fechar o pedido ou tiver alguma dúvida, é só me avisar por aqui. 😊`;
+                    return finalizeContingencyReply(`${isOngoingSession ? '' : 'Olá! 👋 '}Segue o nosso cardápio digital completo para você conferir nossos produtos e promoções:\n\n👉 ${linkCardapio}\n\nFique à vontade para escolher seus favoritos! Se precisar de ajuda para fechar o pedido ou tiver alguma dúvida, é só me avisar por aqui. 😊`);
                 }
                 if (contingencyCaps.isExplicitNonFoodCategory) {
-                    return `Olá! 👋 Estamos disponíveis 24h por aqui para te passar valores e configurar a melhor solução para a sua operação.${totemUrl ? `\n\nAcesse também: ${totemUrl}` : ''}\n\nComo posso te ajudar agora?`;
+                    return finalizeContingencyReply(`${isOngoingSession ? '' : 'Olá! 👋 '}Estamos disponíveis 24h por aqui para te passar valores e configurar a melhor solução para a sua operação.\n\nComo posso te ajudar agora?`);
                 }
-                return `Olá! Nosso cardápio está disponível e ficaremos felizes em te atender. Em que posso te ajudar com o seu pedido agora?`;
+                return finalizeContingencyReply(`${isOngoingSession ? '' : 'Olá! '}Nosso cardápio está disponível e ficaremos felizes em te atender. Em que posso te ajudar com o seu pedido agora?`);
             }
 
             // 3. INTENÇÃO DE FAZER PEDIDO / COMPRAR
             const isOrderIntent = /\b(fazer pedido|fazer um pedido|fazer meu pedido|quero pedir|como faco pedido|quero comprar|pedir agora|fechar pedido|finalizar pedido|realizar pedido)\b/i.test(normalized);
             if (isOrderIntent) {
                 if (contingencyCaps.allowTotemProTools) {
-                    return `Perfeito! Podemos gerar o seu pedido do Totem Pro agora mesmo por aqui ou pelo configurador oficial:\n\n👉 ${totemUrl}\n\nMe informe modelo (*Parede*, *Balcão* ou *Piso*), cor, CEP e forma de pagamento (*PIX* ou *Cartão em até 10x*)!`;
+                    return finalizeContingencyReply(`Perfeito! Para eu já montar o seu carrinho/pedido do Totem Pro ao vivo por aqui, me confirme modelo (*Parede*, *Balcão* ou *Piso*), cor, CEP e se prefere fechar via *PIX* ou *Cartão em até 10x*!`);
                 }
                 if (linkCardapio && !contingencyCaps.isExplicitNonFoodCategory) {
-                    return `Para fazer seu pedido de forma rápida e prática, basta acessar nosso link oficial:\n\n👉 ${linkCardapio}\n\nLá você escolhe os itens, informa o endereço e a forma de pagamento em poucos segundos! Se preferir, pode digitar seus itens por aqui também. 🍔🍕`;
+                    return finalizeContingencyReply(`Para fazer seu pedido de forma rápida e prática, basta acessar nosso link oficial:\n\n👉 ${linkCardapio}\n\nLá você escolhe os itens, informa o endereço e a forma de pagamento em poucos segundos! Se preferir, pode digitar seus itens por aqui também. 🍔🍕`);
                 }
-                return `Perfeito! Me informe os itens ou a configuração desejada para darmos sequência ao seu pedido.`;
+                return finalizeContingencyReply(`Perfeito! Me informe os itens ou a configuração desejada para darmos sequência ao seu pedido.`);
             }
 
             // 4. INTENÇÃO DE HORÁRIO DE FUNCIONAMENTO
@@ -1886,12 +1924,12 @@ class AutomationWorker {
             if (isHorarioIntent) {
                 const horarioStr = companySettings?.horario_funcionamento || vars?.horarioFuncionamento;
                 if (contingencyCaps.is24x7SelfServiceAi) {
-                    return `Nosso atendimento comercial digital com I.A. e pedidos online funciona 24 horas por dia, 7 dias por semana!${horarioStr ? `\n\n🏭 Equipe presencial e suporte técnico humano: ${horarioStr}` : ''}\n\nComo posso te ajudar agora?`;
+                    return finalizeContingencyReply(`Nosso atendimento comercial digital com I.A. e pedidos online funciona 24 horas por dia, 7 dias por semana!${horarioStr ? `\n\n🏭 Equipe presencial e suporte técnico humano: ${horarioStr}` : ''}\n\nComo posso te ajudar agora?`);
                 }
                 if (horarioStr) {
-                    return `Nosso horário de funcionamento é:\n\n⏰ ${horarioStr}\n\nPosso te ajudar com um pedido ou alguma dúvida?`;
+                    return finalizeContingencyReply(`Nosso horário de funcionamento é:\n\n⏰ ${horarioStr}\n\nPosso te ajudar com um pedido ou alguma dúvida?`);
                 }
-                return `Estamos à disposição para te atender! Em que posso te ajudar hoje?`;
+                return finalizeContingencyReply(`Estamos à disposição para te atender! Em que posso te ajudar hoje?`);
             }
 
             // 5. INTENÇÃO DE ENDEREÇO / LOCALIZAÇÃO
@@ -1900,13 +1938,27 @@ class AutomationWorker {
                 const enderecoStr = companySettings?.endereco || vars?.endereco;
                 const mapsStr = companySettings?.google_maps || vars?.googleMaps;
                 if (enderecoStr) {
-                    return `Nosso endereço é:\n\n📍 ${enderecoStr}${mapsStr ? `\n🗺️ Veja no mapa: ${mapsStr}` : ''}\n\nFique à vontade para nos visitar ou pedir para entrega!`;
+                    return finalizeContingencyReply(`Nosso endereço é:\n\n📍 ${enderecoStr}${mapsStr ? `\n🗺️ Veja no mapa: ${mapsStr}` : ''}\n\nFique à vontade para nos visitar ou pedir para entrega!`);
                 }
             }
 
-            // 6. SAUDAÇÃO OU DEFAULT COM OPÇÕES
+            // 5B. CONTINUAÇÃO CONTEXTUAL QUANDO JÁ EXISTE SESSÃO ATIVA (NUNCA MANDAR "SEJA BEM-VINDO" NO MEIO DA CONVERSA!)
+            if (isOngoingSession) {
+                if (messageType === 'document' || /documento anexo|arquivo pdf/i.test(rawMsg)) {
+                    return `Recebi o arquivo que você enviou por aqui! 📄 Me confirme o que gostaria de considerar desse documento ou qual o próximo detalhe da sua configuração para darmos sequência.`;
+                }
+                if (contingencyCaps.allowTotemProTools) {
+                    return buildFailClosedTotemFallback({
+                        userMessage: rawMsg,
+                        hasActiveSession: true
+                    });
+                }
+                return `Recebi sua mensagem! Como posso dar sequência ao seu atendimento daqui por diante? 😊`;
+            }
+
+            // 6. SAUDAÇÃO OU DEFAULT COM OPÇÕES (exclusivo para primeira mensagem de sessão)
             if (contingencyCaps.allowTotemProTools) {
-                return `Olá! Seja bem-vindo(a) à ${businessName}! 👋\n\nNosso atendimento digital funciona 24h. Como posso te ajudar agora?\n1️⃣ Consultar valores e modelos de Totem\n2️⃣ Calcular frete pelo CEP ou gerar link de configuração\n👉 Configurador 3D: ${totemUrl}`;
+                return `Olá! Como posso te ajudar hoje com o seu Totem de Autoatendimento da ${businessName}? 😊\n\nMe conte qual formato prefere (*Parede*, *Balcão* ou *Piso*) ou seu projeto que já consulto valores e envio o orçamento certinho por aqui!`;
             }
             if (linkCardapio && !contingencyCaps.isExplicitNonFoodCategory) {
                 return `Olá! Seja muito bem-vindo(a) à ${businessName}! 👋\n\nComo posso te ajudar hoje?\n1️⃣ Ver nosso cardápio: ${linkCardapio}\n2️⃣ Fazer um pedido\n3️⃣ Falar com um atendente humano\n\nÉ só me responder por aqui!`;
@@ -2486,11 +2538,12 @@ class AutomationWorker {
             : null;
         const cleanTranscript = String(transcription || matchedItem?.transcription || '').trim();
         const cleanImgAnalysis = String(imageAnalysis || matchedItem?.imageAnalysis || mediaMetadata?.image_analysis || matchedItem?.mediaMetadata?.image_analysis || '').trim();
+        const cleanDocAnalysis = String(matchedItem?.documentAnalysis || mediaMetadata?.document_analysis || matchedItem?.mediaMetadata?.document_analysis || '').trim();
         const normalizedText = cleanTranscript
             ? formatAudioTranscriptForAi(cleanTranscript)
-            : (cleanImgAnalysis
+            : (cleanImgAnalysis || cleanDocAnalysis)
                 ? String(matchedItem?.textMessage || textMessage || '')
-                : String(textMessage || ''));
+                : String(textMessage || '');
         return {
             rawText: String(textMessage || ''),
             resolvedText: normalizedText,
@@ -2498,6 +2551,8 @@ class AutomationWorker {
             mediaUrl: mediaUrl || matchedItem?.mediaUrl || null,
             transcription: cleanTranscript || null,
             imageAnalysis: cleanImgAnalysis || null,
+            documentAnalysis: cleanDocAnalysis || null,
+            fileName: matchedItem?.fileName || mediaMetadata?.file_name || matchedItem?.mediaMetadata?.file_name || '',
             mediaMetadata: mediaMetadata || matchedItem?.mediaMetadata || null,
             mimeType: mimeType || matchedItem?.mimeType || mediaMetadata?.mime_type || '',
             base64Image: base64Image || matchedItem?.base64Image || null,
@@ -2512,10 +2567,13 @@ class AutomationWorker {
         }
         const { tenantId, instanceId, conversationId, contactId, phone, jid } = job.params || {};
         let realtimeClient = null;
-        const hasPendingImages = job.inboundItems.some(
-            (it) => it && it.messageType === 'image' && !it.imageAnalysis && (it.mediaUrl || it.messageId || it.whatsappMessageId)
+        const hasPendingImagesOrDocs = job.inboundItems.some(
+            (it) => it && (
+                (it.messageType === 'image' && !it.imageAnalysis && (it.mediaUrl || it.messageId || it.whatsappMessageId)) ||
+                (it.messageType === 'document' && !it.documentAnalysis && (it.mediaUrl || it.messageId || it.whatsappMessageId))
+            )
         );
-        const visionAccess = hasPendingImages
+        const visionAccess = hasPendingImagesOrDocs
             ? await checkConversationAiActiveForAutoVision({
                 supabase,
                 tenantId,
@@ -2603,6 +2661,45 @@ class AutomationWorker {
                     }
                 } catch (err) {
                     console.warn(`[AutomationWorker] Aviso na análise visual fallback de imagem (${item.whatsappMessageId || item.messageId || 'sem_id'}):`, err?.message || err);
+                }
+            } else if (item.messageType === 'document' && allowImageVision && !item.documentAnalysis && (item.mediaUrl || item.messageId || item.whatsappMessageId)) {
+                try {
+                    if (!realtimeClient) {
+                        realtimeClient = (await import('../realtime-publisher/index.js')).default;
+                    }
+                    const docRes = await analyzeAndPersistDocumentMessage({
+                        supabase,
+                        realtime: realtimeClient,
+                        tenantId,
+                        instanceId,
+                        conversationId,
+                        contactId,
+                        phone,
+                        jid,
+                        messageId: item.messageId,
+                        whatsappMessageId: item.whatsappMessageId,
+                        mediaUrl: item.mediaUrl,
+                        mimeType: item.mimeType || item.mediaMetadata?.mime_type || '',
+                        fileName: item.fileName || item.mediaMetadata?.file_name || '',
+                        messageType: 'document',
+                        textMessage: item.rawText,
+                        mediaMetadata: item.mediaMetadata,
+                        caption: item.rawText,
+                        speakerRole: 'client',
+                        companyData: visionAccess.companyData || null,
+                        instanceConfig: visionAccess.instanceConfig || null,
+                        conversationData: visionAccess.conversationData || null,
+                        contactData: visionAccess.contactData || null
+                    });
+                    if (docRes?.analysis) {
+                        item.documentAnalysis = docRes.analysis;
+                        item.resolvedText = docRes.aiText;
+                        item.mediaMetadata = docRes.mediaMetadata || item.mediaMetadata;
+                        if (docRes.mimeType) item.mimeType = docRes.mimeType;
+                        job.textMessages[i] = docRes.aiText;
+                    }
+                } catch (err) {
+                    console.warn(`[AutomationWorker] Aviso na leitura fallback de documento (${item.whatsappMessageId || item.messageId || 'sem_id'}):`, err?.message || err);
                 }
             }
         }
@@ -2784,10 +2881,19 @@ class AutomationWorker {
                     console.error('[AutomationWorker] Erro ao obter histórico do banco de dados no triggerGeneration:', histErr);
                 }
 
+                const dominantMessageType = (job.inboundItems || []).some((it) => it?.messageType === 'document')
+                    ? 'document'
+                    : (job.inboundItems || []).some((it) => it?.messageType === 'image')
+                    ? 'image'
+                    : (job.inboundItems || []).some((it) => it?.messageType === 'audio')
+                    ? 'audio'
+                    : (job.params?.messageType || 'text');
+
                 let latestAttribution = null;
                 let responseText = await this.generateResponse({
                     ...job.params,
                     textMessage: combinedText,
+                    messageType: dominantMessageType,
                     history: dbHistory,
                     mediaItems: job.inboundItems || job.params?.mediaItems || [],
                     onAttribution: (attr) => { latestAttribution = attr; }
@@ -2865,13 +2971,16 @@ class AutomationWorker {
         });
     }
 
-    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, botId, botSettings, sock, botDelay, botInstructions, history: passedHistory, mediaItems = [], onAttribution = null }) {
+    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, messageType = 'text', botId, botSettings, sock, botDelay, botInstructions, history: passedHistory, mediaItems = [], onAttribution = null }) {
         return tenantStorage.run(tenantId, async () => {
         let companyName = '';
         let companySettings = {};
         let contactInfo = null;
         let vars = null;
         let isClosed = false;
+        let isOngoingSessionFlag = false;
+        let hasGreetingFlag = false;
+        let activeMessageType = messageType || 'text';
         try {
             this.init();
 
@@ -3207,6 +3316,35 @@ class AutomationWorker {
                                 sm.media_metadata = imgHeal.mediaMetadata;
                             }
                         } catch (_) {}
+                    } else if (sm.message_type === 'document' && allowImageVisionInSession && !sm.media_metadata?.document_analysis) {
+                        healedCount++;
+                        try {
+                            const docHeal = await analyzeAndPersistDocumentMessage({
+                                supabase,
+                                tenantId,
+                                instanceId: safeInboxInstanceId,
+                                conversationId,
+                                contactId: contactInfo?.id || contactId || null,
+                                phone: contactInfo?.phone || phone || null,
+                                jid,
+                                messageId: sm.id,
+                                mediaUrl: sm.media_url,
+                                mimeType: sm.media_metadata?.mime_type || '',
+                                fileName: sm.media_metadata?.file_name || '',
+                                messageType: 'document',
+                                textMessage: sm.text_content,
+                                mediaMetadata: sm.media_metadata,
+                                caption: sm.text_content,
+                                speakerRole,
+                                companyData: sessionVisionAccess.companyData || companyData,
+                                instanceConfig: sessionVisionAccess.instanceConfig || null,
+                                conversationData: sessionVisionAccess.conversationData || null,
+                                contactData: sessionVisionAccess.contactData || contactInfo || null
+                            });
+                            if (docHeal?.mediaMetadata) {
+                                sm.media_metadata = docHeal.mediaMetadata;
+                            }
+                        } catch (_) {}
                     } else if (sm.message_type === 'audio' && !sm.transcription) {
                         healedCount++;
                         try {
@@ -3237,6 +3375,8 @@ class AutomationWorker {
                 m.direction === 'outbound'
             );
             const hasGreetingInCurrentSession = hasSessionGreetingAlreadySent(activeSessionMsgs);
+            hasGreetingFlag = hasGreetingInCurrentSession;
+            isOngoingSessionFlag = hasStoreReplyInCurrentSession || hasGreetingInCurrentSession || activeSessionMsgs.length > 1;
             const hasMenuLinkAlreadySent = Boolean(vars.linkCardapio) && activeSessionMsgs.some(m =>
                 (m.sender_type === 'bot' || m.sender_type === 'human' || m.direction === 'outbound') &&
                 String(m.text_content || '').toLowerCase().includes(vars.linkCardapio.replace(/^https?:\/\/(www\.)?/i, '').toLowerCase())
@@ -3257,6 +3397,7 @@ class AutomationWorker {
             });
             basePrompt += buildAudioUnderstandingPrompt();
             basePrompt += buildImageUnderstandingPrompt();
+            basePrompt += buildDocumentUnderstandingPrompt();
 
             // Regra Global de Humanização do Atendimento (WhatsApp Brasil)
             basePrompt += `\n\n### DIRETRIZES DE HUMANIZAÇÃO, FOCO CONTEXTUAL E TOM DE VOZ (ESTRITAS) ###\n` +
@@ -3443,22 +3584,25 @@ class AutomationWorker {
             basePrompt += storeStatusText;
 
             if (domainCaps.allowTotemProTools) {
-                basePrompt += `\n\n### INTEGRAÇÃO AO VIVO & FLUXO COMPLETO DO CONFIGURADOR TOTEM PRO (${domainCaps.totemSiteUrl}) ###\n` +
-                              `- Você possui integração ao vivo com catálogo, variações peça-a-peça do kit, frete por CEP, links compartilháveis /montagem e checkout PIX/Cartão 10x em ${domainCaps.totemSiteUrl}.\n` +
+                basePrompt += `\n\n### INTEGRAÇÃO AO VIVO & DOMÍNIO COMPLETO DA API TOTEM PRO (${domainCaps.totemSiteUrl}) ###\n` +
+                              `- Você possui acesso direto às APIs de catálogo, variações peça-a-peça do kit, cálculo de frete por CEP, pré-cadastro de cliente, montagem de Carrinho Pronto multi-item (/montagem/CODIGO), emissão de Orçamento Oficial em PDF e geração de checkout PIX/Cartão 10x em ${domainCaps.totemSiteUrl}.\n` +
                               `- COMPREENSÃO OBRIGATÓRIA DO CONFIGURADOR DO SITE (ETAPAS 1 A 6):\n` +
                               `  1. Etapa 1 (Formato): Gabinete de Parede, Balcão ou Piso (MDF 15mm CNC).\n` +
                               `  2. Etapa 2 (Cor): Branco TX (incluso), Preto TX ou Black & White (+ acréscimo de catálogo).\n` +
                               `  3. Etapa 3 — A GRANDE DIFERENÇA (Modalidade):\n` +
                               `     • OPÇÃO A ("Quero APENAS o Gabinete" — Furação Grátis + R$ 0,00): O cliente já tem ou comprará tela/impressora/leitor à parte. Selecionar monitor/impressora/leitor nesta opção gera APENAS o recorte/furação CNC grátis no MDF — NÃO acompanha monitor, computador nem impressora!\n` +
                               `     • OPÇÃO B ("Quero Gabinete + Kit de Montagem"): Inclui o hardware ativo do kit selecionado. ATENÇÃO: Todo kit vai DESMONTADO por padrão (caixas lacradas + guia de montagem). Se o cliente quiser receber 100% MONTADO E TESTADO DE FÁBRICA (Plug & Play), deve adicionar o serviço opcional de Montagem Completa (consulte o valor ao vivo no catálogo).\n` +
-                              `     • Personalização Peça a Peça no Kit: Você pode montar ou ajustar o kit conforme a demanda do cliente usando 'itens_removidos_do_kit' em 'Gerar_configuracao_totem' (ex: remover impressora térmica se não precisar, mantendo All-in-One e acessórios; ou remover monitor do kit informando 'monitor_para_recorte' apenas para corte grátis).\n` +
-                              `- ATENDIMENTO CONSULTIVO INTELIGENTE:\n` +
-                              `  • Não bombardear o cliente com tabela de preços a todo instante nem quando ele apenas demonstrar dúvida/confusão sobre opções. Primeiro ajude a estruturar o cenário dele (formato Parede/Balcão/Piso e se já possui equipamentos ou quer Kit completo desmontado vs montado de fábrica).\n` +
-                              `  • Assim que entender a demanda ou quando o cliente pedir valores: CHAME 'Consultar_catalogo_totem' ou 'Gerar_configuracao_totem' AO VIVO primeiro e só então informe os preços exatos retornados!\n` +
+                              `     • Personalização Peça a Peça no Kit: Você pode montar ou ajustar o kit conforme a demanda do cliente usando 'itens_removidos_do_kit' em 'Gerar_configuracao_totem' ou 'Criar_carrinho_pronto_totem'.\n` +
+                              `- PROIBIÇÃO ABSOLUTA DE MANDAR O CLIENTE CONFERIR PREÇO NO SITE:\n` +
+                              `  • NUNCA peça para o cliente "entrar no configurador para conferir se o valor está certo" nem envie o link genérico da tela 1 quando você mesmo deve responder os valores validados pela API.\n` +
+                              `  • Os valores retornados pelas ferramentas ao vivo SÃO 100% oficiais e auditados: apresente-os com segurança, envie opcionalmente o Orçamento em PDF (\`Enviar_orcamento_pdf_totem\`) ou monte diretamente o Carrinho Pronto (\`Criar_carrinho_pronto_totem\`) com link de revisão/pagamento (/montagem/CODIGO — já pré-preenchido com o cadastro do cliente se você já tiver os dados via chat ou PDF!).\n` +
+                              `  • Se o cliente já enviou ficha cadastral, CNPJ/CPF ou CEP (inclusive por PDF!), chame \`Pre_cadastrar_cliente_totem\` e/ou informe \`cliente\` + \`endereco\` em \`Criar_carrinho_pronto_totem\`.\n` +
+                              `- FECHAMENTO NATURAL DA VENDA:\n` +
+                              `  • Após apresentar o orçamento validado (ou o Carrinho Pronto / PDF), conduza objetivamente perguntando se o cliente prefere fechar à vista no **PIX** ou parcelado no **Cartão (até 10x)** para concluir o pedido (\`Criar_pedido_totem\` ou checkout do carrinho pronto)!\n` +
                               `- REGRA FAIL-CLOSED (BLOQUEIO AUTOMÁTICO ANTI-ALUCINAÇÃO DE PREÇO E PIX):\n` +
-                              `  • É TERMINANTEMENTE PROIBIDO inventar, estimar, somar de cabeça ou citar qualquer preço em R$ que NÃO tenha sido retornado literalmente por uma ferramenta Totem Pro NESTA CONVERSA ATUAL. (O sistema bloqueia automaticamente respostas com valores não validados na API ao vivo!)\n` +
-                              `  • NUNCA divulgue chave PIX estática (CNPJ, Cora, UUID ou e-mail). Só envie código PIX Copia-e-Cola quando gerado oficialmente ao vivo via 'Criar_pedido_totem' ou 'Consultar_pedido_totem'.\n` +
-                              `  • Se o cliente enviar print do configurador/carrinho (${domainCaps.totemSiteUrl}), valide os itens do print via 'Consultar_catalogo_totem'/'Gerar_configuracao_totem', confirme a montagem/desmontagem e conduza para frete (CEP), prazo e fechamento via 'Criar_pedido_totem'!\n`;
+                              `  • É TERMINANTEMENTE PROIBIDO inventar, estimar, somar de cabeça ou citar qualquer preço em R$ que NÃO tenha sido retornado literalmente por uma ferramenta Totem Pro NESTA CONVERSA ATUAL.\n` +
+                              `  • NUNCA divulgue chave PIX estática (CNPJ, Cora, UUID ou e-mail). Código PIX Copia-e-Cola só quando gerado oficialmente ao vivo via 'Criar_pedido_totem' ou 'Consultar_pedido_totem'.\n` +
+                              `  • Se o cliente enviar print do configurador/carrinho (${domainCaps.totemSiteUrl}), valide os itens do print via API, confirme montagem/desmontagem e conduza para CEP, prazo e fechamento PIX/Cartão!\n`;
             }
 
             // Memória Operacional da Empresa (vindas de /settings/account)
@@ -3599,6 +3743,9 @@ class AutomationWorker {
                 Consultar_catalogo_totem: 'totem_pro',
                 Calcular_frete_totem: 'totem_pro',
                 Gerar_configuracao_totem: 'totem_pro',
+                Criar_carrinho_pronto_totem: 'totem_pro',
+                Pre_cadastrar_cliente_totem: 'totem_pro',
+                Enviar_orcamento_pdf_totem: 'totem_pro',
                 Criar_pedido_totem: 'totem_pro',
                 Consultar_pedido_totem: 'totem_pro'
             };
@@ -3888,6 +4035,111 @@ class AutomationWorker {
                             token: { type: "STRING", description: "Token de acompanhamento opcional." }
                         }
                     }
+                },
+                {
+                    name: "Pre_cadastrar_cliente_totem",
+                    description: "Pré-cadastra ou atualiza os dados do cliente (nome/razão social, CPF/CNPJ, WhatsApp, e-mail e endereço/CEP, inclusive os lidos de PDFs enviados) diretamente no site Totem Pro para agilizar carrinho pronto ou fechamento.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            nome: { type: "STRING", description: "Nome completo ou Razão Social." },
+                            cpf_cnpj: { type: "STRING", description: "CPF ou CNPJ (somente números ou formatado)." },
+                            email: { type: "STRING", description: "E-mail do cliente (opcional)." },
+                            whatsapp: { type: "STRING", description: "WhatsApp com DDD (opcional)." },
+                            cep: { type: "STRING", description: "CEP de entrega com 8 dígitos (opcional)." },
+                            rua: { type: "STRING", description: "Rua/logradouro (opcional)." },
+                            numero: { type: "STRING", description: "Número (opcional)." },
+                            complemento: { type: "STRING", description: "Complemento (opcional)." },
+                            bairro: { type: "STRING", description: "Bairro (opcional)." },
+                            cidade: { type: "STRING", description: "Cidade (opcional)." },
+                            estado: { type: "STRING", description: "UF com 2 letras (opcional)." }
+                        }
+                    }
+                },
+                {
+                    name: "Criar_carrinho_pronto_totem",
+                    description: "Monta um carrinho pronto multi-item diretamente no site Totem Pro (retornando link direto /montagem/CODIGO + valores validados ao vivo) já com os produtos escolhidos e pré-preenchimento opcional do cliente/entrega/frete se já informados.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            itens: {
+                                type: "ARRAY",
+                                description: "Lista de totens a adicionar no carrinho pronto (suporta múltiplos modelos/cores/quantidades).",
+                                items: {
+                                    type: "OBJECT",
+                                    properties: {
+                                        modelo: { type: "STRING", description: "'parede', 'balcao' ou 'piso'." },
+                                        cor: { type: "STRING", description: "'branco', 'preto' ou 'preto com branco'." },
+                                        modalidade: { type: "STRING", description: "'cabinet' (apenas gabinete) ou 'kit' (com hardware)." },
+                                        kit_ou_monitor: { type: "STRING", description: "Nome/ID do Kit ou monitor p/ recorte." },
+                                        monitor_para_recorte: { type: "STRING", description: "Opcional: monitor p/ recorte grátis." },
+                                        itens_removidos_do_kit: { type: "ARRAY", items: { type: "STRING" }, description: "Opcional: itens removidos do kit." },
+                                        impressora: { type: "STRING", description: "Opcional: modelo da impressora térmica." },
+                                        leitor: { type: "STRING", description: "Opcional: modelo do leitor 2D." },
+                                        incluir_montagem: { type: "BOOLEAN", description: "Exclusivo Kit: true = montado de fábrica (+R$999), false = desmontado." },
+                                        quantidade: { type: "NUMBER", description: "Quantidade (padrão 1)." }
+                                    },
+                                    required: ["modelo"]
+                                }
+                            },
+                            cep: { type: "STRING", description: "Opcional: CEP para calcular e pré-vincular o frete no carrinho." },
+                            cupom: { type: "STRING", description: "Opcional: cupom de desconto." },
+                            titulo: { type: "STRING", description: "Opcional: título amigável do carrinho/projeto." },
+                            metodo_pagamento: { type: "STRING", description: "Opcional: 'pix' ou 'credit_card'." },
+                            nome: { type: "STRING", description: "Opcional: nome/empresa do cliente p/ pré-cadastro no carrinho." },
+                            cpf_cnpj: { type: "STRING", description: "Opcional: CPF ou CNPJ do cliente p/ pré-cadastro no carrinho." },
+                            email: { type: "STRING", description: "Opcional: e-mail do cliente." },
+                            whatsapp: { type: "STRING", description: "Opcional: WhatsApp do cliente." },
+                            rua: { type: "STRING", description: "Opcional: logradouro de entrega." },
+                            numero: { type: "STRING", description: "Opcional: número do endereço." },
+                            complemento: { type: "STRING", description: "Opcional: complemento." },
+                            bairro: { type: "STRING", description: "Opcional: bairro." },
+                            cidade: { type: "STRING", description: "Opcional: cidade." },
+                            estado: { type: "STRING", description: "Opcional: UF." },
+                            observacoes: { type: "STRING", description: "Opcional: observações técnicas do projeto (ex: bandeja frontal)." }
+                        },
+                        required: ["itens"]
+                    }
+                },
+                {
+                    name: "Enviar_orcamento_pdf_totem",
+                    description: "Gera um Orçamento Oficial em PDF com valores 100% validados ao vivo na API (inclui link do carrinho pronto se aplicável) e envia o arquivo .pdf diretamente para o cliente no WhatsApp.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            itens: {
+                                type: "ARRAY",
+                                description: "Itens validados do orçamento PDF.",
+                                items: {
+                                    type: "OBJECT",
+                                    properties: {
+                                        modelo: { type: "STRING", description: "'parede', 'balcao' ou 'piso'." },
+                                        cor: { type: "STRING", description: "'branco', 'preto' ou 'preto com branco'." },
+                                        modalidade: { type: "STRING", description: "'cabinet' ou 'kit'." },
+                                        kit_ou_monitor: { type: "STRING", description: "Opcional: Kit ou monitor p/ recorte." },
+                                        monitor_para_recorte: { type: "STRING", description: "Opcional: monitor p/ recorte." },
+                                        itens_removidos_do_kit: { type: "ARRAY", items: { type: "STRING" } },
+                                        impressora: { type: "STRING" },
+                                        leitor: { type: "STRING" },
+                                        incluir_montagem: { type: "BOOLEAN" },
+                                        quantidade: { type: "NUMBER" }
+                                    },
+                                    required: ["modelo"]
+                                }
+                            },
+                            titulo: { type: "STRING", description: "Opcional: título da proposta no cabeçalho do PDF." },
+                            cep: { type: "STRING", description: "Opcional: CEP para incluir o frete calculado no PDF." },
+                            cupom: { type: "STRING", description: "Opcional: cupom promocional." },
+                            nome: { type: "STRING", description: "Opcional: nome/empresa do cliente no PDF." },
+                            cpf_cnpj: { type: "STRING", description: "Opcional: CPF/CNPJ do cliente no PDF." },
+                            email: { type: "STRING", description: "Opcional: e-mail." },
+                            whatsapp: { type: "STRING", description: "Opcional: WhatsApp." },
+                            cidade: { type: "STRING", description: "Opcional: cidade." },
+                            estado: { type: "STRING", description: "Opcional: UF." },
+                            observacoes: { type: "STRING", description: "Opcional: observações técnicas (ex: painel liso, bandeja teclado/mouse)." }
+                        },
+                        required: ["itens"]
+                    }
                 }
             ].filter(decl => {
                 const endpointKey = endpointToolsMap[decl.name];
@@ -3959,14 +4211,30 @@ class AutomationWorker {
                 } catch (_) {}
             }
 
-            const safeUserText = (typeof textMessage === 'string' && textMessage.trim() !== '')
-                ? textMessage
-                : (textMessage === undefined || textMessage === null ? 'Olá' : String(textMessage));
+            const nonEmptySafeText = (typeof textMessage === 'string' && textMessage.trim() !== '')
+                ? textMessage.trim()
+                : '';
+            const safeUserText = nonEmptySafeText || (
+                activeMessageType === 'document'
+                    ? '[Cliente enviou um arquivo/documento anexo sem legenda adicional]'
+                    : activeMessageType === 'image'
+                    ? '[Cliente enviou uma imagem sem legenda adicional]'
+                    : 'Olá'
+            );
             const initialUserParts = [{ text: safeUserText }, ...initialTurnImageParts];
             if (conversationContents.length > 0 && conversationContents[conversationContents.length - 1].role === 'user') {
                 conversationContents[conversationContents.length - 1].parts.push(...initialUserParts);
             } else {
                 conversationContents.push({ role: 'user', parts: initialUserParts });
+            }
+            // Garantia anti-400 Gemini API: garante que cada turno tenha ao menos 1 part não vazio e o último turno seja sempre 'user'
+            for (let ci = conversationContents.length - 1; ci >= 0; ci--) {
+                const turn = conversationContents[ci];
+                turn.parts = (turn.parts || []).filter((p) => p && (p.inlineData || p.functionCall || p.functionResponse || (typeof p.text === 'string' && p.text.trim() !== '')));
+                if (turn.parts.length === 0) conversationContents.splice(ci, 1);
+            }
+            if (conversationContents.length === 0 || conversationContents[conversationContents.length - 1].role !== 'user') {
+                conversationContents.push({ role: 'user', parts: [{ text: safeUserText }] });
             }
 
             const executeSingleToolCall = async (call, callSignature) => {
@@ -5295,6 +5563,158 @@ class AutomationWorker {
                             }
                             totemLedger.recordToolResult(call.name, functionResult);
                         }
+                        else if (call.name === "Pre_cadastrar_cliente_totem") {
+                            try {
+                                const baseUrl = domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings);
+                                const apiKey = resolveTotemApiKey(companySettings, botSettings);
+                                functionResult = await upsertTotemCustomer({
+                                    baseUrl,
+                                    apiKey,
+                                    cliente: {
+                                        nome: call.args?.nome || contactInfo?.name || '',
+                                        cpf_cnpj: call.args?.cpf_cnpj || '',
+                                        email: call.args?.email || '',
+                                        whatsapp: call.args?.whatsapp || contactInfo?.phone || ''
+                                    },
+                                    endereco: (call.args?.cep || call.args?.rua || call.args?.cidade) ? {
+                                        cep: call.args?.cep || '',
+                                        rua: call.args?.rua || '',
+                                        numero: call.args?.numero || '',
+                                        complemento: call.args?.complemento || '',
+                                        bairro: call.args?.bairro || '',
+                                        cidade: call.args?.cidade || '',
+                                        estado: call.args?.estado || ''
+                                    } : null,
+                                    cep: call.args?.cep || ''
+                                });
+                            } catch (errCustUpsert) {
+                                functionResult = { ok: false, liveVerified: false, erro: `Erro ao pré-cadastrar cliente Totem Pro: ${errCustUpsert.message}` };
+                            }
+                        }
+                        else if (call.name === "Criar_carrinho_pronto_totem") {
+                            try {
+                                const baseUrl = domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings);
+                                const apiKey = resolveTotemApiKey(companySettings, botSettings);
+                                const hasCustFields = Boolean(call.args?.nome || call.args?.cpf_cnpj || call.args?.email);
+                                functionResult = await createSharedCartTotem({
+                                    baseUrl,
+                                    apiKey,
+                                    itens: call.args?.itens,
+                                    cep: call.args?.cep || '',
+                                    cupom: call.args?.cupom || '',
+                                    titulo: call.args?.titulo || '',
+                                    metodo_pagamento: call.args?.metodo_pagamento || null,
+                                    observacoes: call.args?.observacoes || '',
+                                    cliente: hasCustFields ? {
+                                        nome: call.args?.nome || contactInfo?.name || '',
+                                        cpf_cnpj: call.args?.cpf_cnpj || '',
+                                        email: call.args?.email || '',
+                                        whatsapp: call.args?.whatsapp || contactInfo?.phone || ''
+                                    } : null,
+                                    endereco: (call.args?.cep || call.args?.rua || call.args?.cidade) ? {
+                                        cep: call.args?.cep || '',
+                                        rua: call.args?.rua || '',
+                                        numero: call.args?.numero || '',
+                                        complemento: call.args?.complemento || '',
+                                        bairro: call.args?.bairro || '',
+                                        cidade: call.args?.cidade || '',
+                                        estado: call.args?.estado || ''
+                                    } : null
+                                });
+                            } catch (errCart) {
+                                functionResult = { ok: false, liveVerified: false, erro: `Erro ao criar carrinho pronto Totem Pro: ${errCart.message}` };
+                            }
+                            totemLedger.recordToolResult(call.name, functionResult);
+                        }
+                        else if (call.name === "Enviar_orcamento_pdf_totem") {
+                            try {
+                                const baseUrl = domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings);
+                                const apiKey = resolveTotemApiKey(companySettings, botSettings);
+                                const verifiedCart = await createSharedCartTotem({
+                                    baseUrl,
+                                    apiKey,
+                                    itens: call.args?.itens,
+                                    cep: call.args?.cep || '',
+                                    cupom: call.args?.cupom || '',
+                                    titulo: call.args?.titulo || 'Orçamento Oficial Totem Pro',
+                                    observacoes: call.args?.observacoes || '',
+                                    cliente: (call.args?.nome || call.args?.cpf_cnpj || call.args?.email) ? {
+                                        nome: call.args?.nome || contactInfo?.name || '',
+                                        cpf_cnpj: call.args?.cpf_cnpj || '',
+                                        email: call.args?.email || '',
+                                        whatsapp: call.args?.whatsapp || contactInfo?.phone || ''
+                                    } : null,
+                                    endereco: (call.args?.cep || call.args?.cidade) ? {
+                                        cep: call.args?.cep || '',
+                                        cidade: call.args?.cidade || '',
+                                        estado: call.args?.estado || ''
+                                    } : null
+                                });
+
+                                if (!verifiedCart?.ok || verifiedCart.liveVerified === false) {
+                                    functionResult = verifiedCart || { ok: false, liveVerified: false, erro: 'Falha ao validar valores para o PDF.' };
+                                } else {
+                                    const refCode = verifiedCart.shareCode || `${Date.now().toString(36).toUpperCase().slice(-5)}`;
+                                    const fileName = `Orcamento-TotemPro-${refCode}.pdf`;
+                                    const pdfBuffer = await generateTotemQuotePdfBuffer({
+                                        quoteNumber: `ORC-${refCode}`,
+                                        title: call.args?.titulo || verifiedCart.title || 'Orçamento Oficial Totem Pro',
+                                        companyName: vars?.nomeIa || companyName || 'X-Point Soluções — Totem Pro',
+                                        companyCnpj: companySettings?.cnpj || '',
+                                        siteUrl: baseUrl,
+                                        shareUrl: verifiedCart.shareUrl || '',
+                                        shareCode: verifiedCart.shareCode || '',
+                                        customer: {
+                                            name: call.args?.nome || contactInfo?.name || '',
+                                            document: call.args?.cpf_cnpj || '',
+                                            whatsapp: call.args?.whatsapp || contactInfo?.phone || '',
+                                            email: call.args?.email || ''
+                                        },
+                                        deliveryAddress: (call.args?.cep || call.args?.cidade) ? {
+                                            cep: call.args?.cep || '',
+                                            cidade: call.args?.cidade || '',
+                                            city: call.args?.cidade || '',
+                                            state: call.args?.estado || ''
+                                        } : null,
+                                        items: verifiedCart.items || [],
+                                        selectedShipping: verifiedCart.selectedShipping || null,
+                                        shippingQuotes: verifiedCart.shippingQuotes || [],
+                                        pricing: verifiedCart.pricing || {},
+                                        appliedCoupon: verifiedCart.appliedCoupon || null,
+                                        notes: call.args?.observacoes || ''
+                                    });
+
+                                    let realtimeClient = null;
+                                    try { realtimeClient = (await import('../realtime-publisher/index.js')).default; } catch (_) {}
+
+                                    const dispatchRes = await dispatchTotemQuotePdfOnWhatsapp({
+                                        sock,
+                                        supabase,
+                                        realtime: realtimeClient,
+                                        tenantId,
+                                        instanceId,
+                                        conversationId,
+                                        jid,
+                                        botSettings,
+                                        pdfBuffer,
+                                        fileName,
+                                        caption: `Segue o seu Orçamento Oficial Totem Pro (${verifiedCart.pricing?.totalPixWithShippingFormatted || verifiedCart.pricing?.subtotalPixFormatted} no PIX)!`
+                                    });
+
+                                    functionResult = {
+                                        ...verifiedCart,
+                                        pdfGenerated: true,
+                                        sentToWhatsapp: dispatchRes.sentToWhatsapp,
+                                        fileName: dispatchRes.fileName,
+                                        mediaUrl: dispatchRes.mediaUrl,
+                                        liveVerified: true
+                                    };
+                                }
+                            } catch (errPdfQuote) {
+                                functionResult = { ok: false, liveVerified: false, erro: `Erro ao gerar/enviar orçamento PDF Totem Pro: ${errPdfQuote.message}` };
+                            }
+                            totemLedger.recordToolResult(call.name, functionResult);
+                        }
                 else {
                     functionResult = { erro: "Ferramenta desconhecida" };
                 }
@@ -5367,10 +5787,10 @@ class AutomationWorker {
                                 text: finalResponseText,
                                 ledger: totemLedger
                             });
-                            if (!fwCheck.ok && totemFirewallRetryCount < 1 && loopCount < MAX_LOOPS) {
+                            if (!fwCheck.ok && totemFirewallRetryCount < 2 && loopCount < MAX_LOOPS) {
                                 totemFirewallRetryCount += 1;
                                 const violationSummary = fwCheck.violations.map((v) => v.detail).join(' | ');
-                                console.warn(`[TotemPriceFirewall] Resposta bloqueada na 1ª tentativa (conversa ${conversationId}): ${violationSummary}`);
+                                console.warn(`[TotemPriceFirewall] Resposta bloqueada na tentativa #${totemFirewallRetryCount} (conversa ${conversationId}): ${violationSummary}`);
                                 conversationContents.push({
                                     role: 'model',
                                     parts: candidateParts.length > 0 ? candidateParts : [{ text: finalResponseText }]
@@ -5378,7 +5798,7 @@ class AutomationWorker {
                                 conversationContents.push({
                                     role: 'user',
                                     parts: [{
-                                        text: `[BLOQUEIO DE SEGURANÇA DO SISTEMA — TRAVA FAIL-CLOSED DE PREÇO E PIX]: Sua resposta anterior foi interceptada por conter: ${violationSummary}\nREGRAS INEGOCIÁVEIS:\n1) Se precisa citar QUALQUER valor em R$, CHAME AGORA 'Consultar_catalogo_totem' ou 'Gerar_configuracao_totem' ao vivo e use APENAS os números exatos retornados pela ferramenta.\n2) Se você NÃO chamou ferramenta ou se a API falhar, responda de forma consultiva SEM citar nenhum valor em R$ e SEM mencionar nenhuma chave PIX!\n3) Lembre: "Apenas Gabinete" é só furação CNC grátis (+R$0, sem tela). "Gabinete + Kit" vai DESMONTADO por padrão (+R$ 999 se quiser montado de fábrica).`
+                                        text: `[BLOQUEIO DE SEGURANÇA DO SISTEMA — TRAVA FAIL-CLOSED DE PREÇO E PIX (Tentativa ${totemFirewallRetryCount}/2)]: Sua resposta anterior foi interceptada por conter: ${violationSummary}\nREGRAS INEGOCIÁVEIS:\n1) Se precisa citar QUALQUER valor em R$, CHAME AGORA 'Consultar_catalogo_totem', 'Gerar_configuracao_totem' ou 'Criar_carrinho_pronto_totem' ao vivo e use APENAS os números exatos retornados pela ferramenta.\n2) NUNCA divulgue chave PIX estática (UUID, CNPJ, Cora, e-mail) — código PIX só via 'Criar_pedido_totem' ou 'Consultar_pedido_totem'. Mas citar "PIX: R$ X,XX" com valor validado pela API é permitido.\n3) NUNCA mande o cliente entrar no site para conferir se o preço está certo! Em vez disso, dê a resposta validada por aqui ou gere o carrinho pronto / orçamento PDF.\n4) Lembre: "Apenas Gabinete" é só furação CNC grátis (+R$0, sem tela). "Gabinete + Kit" vai DESMONTADO por padrão (+R$ 999 se quiser montado de fábrica).`
                                     }]
                                 });
                                 continue;
@@ -5610,7 +6030,19 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 
             if (!finalResponseText || typeof finalResponseText !== 'string' || finalResponseText.trim() === '') {
                 usedContingencyFallback = true;
-                finalResponseText = await this.generateContingencyResponse({ textMessage, companySettings, companyName, conversationId, contactInfo, tenantId, isClosed, vars });
+                finalResponseText = await this.generateContingencyResponse({
+                    textMessage,
+                    companySettings,
+                    companyName,
+                    conversationId,
+                    contactInfo,
+                    tenantId,
+                    isClosed,
+                    vars,
+                    hasActiveSession: isOngoingSessionFlag,
+                    hasGreetingInCurrentSession: hasGreetingFlag,
+                    messageType: activeMessageType
+                });
             }
 
             if (domainCaps.allowTotemProTools) {
@@ -5635,8 +6067,8 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     } catch (_) {}
                     usedContingencyFallback = true;
                     finalResponseText = buildFailClosedTotemFallback({
-                        siteUrl: domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings),
-                        userMessage: textMessage
+                        userMessage: textMessage,
+                        hasActiveSession: isOngoingSessionFlag
                     });
                 }
             }
@@ -5699,7 +6131,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 contactInfo: contactInfo || null, 
                 tenantId: tenantId || null, 
                 isClosed: !!isClosed, 
-                vars: vars || null 
+                vars: vars || null,
+                hasActiveSession: isOngoingSessionFlag,
+                hasGreetingInCurrentSession: hasGreetingFlag,
+                messageType: activeMessageType
             });
         }
         });

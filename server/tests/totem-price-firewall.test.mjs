@@ -147,6 +147,14 @@ test('Firewall BLOCKS any PIX key or EMV code unless returned by Criar_pedido_to
   const okOptionMsg = 'O Gabinete de Parede Branco custa R$ 990,00 no PIX ou 10x de R$ 125,73 no cartão.';
   assert.equal(validateTotemResponseAgainstLedger({ text: okOptionMsg, ledger: catalogLedger }).ok, true);
 
+  // Value mention under "PIX:" ("PIX: R$ 990,00") is allowed once verified in ledger; key disclosure stays blocked
+  const pixPriceLabelMsg = 'Resumo do seu orçamento:\n• PIX: R$ 990,00 à vista\n• Cartão 1x: R$ 1.042,11';
+  assert.equal(validateTotemResponseAgainstLedger({ text: pixPriceLabelMsg, ledger: catalogLedger }).ok, true);
+
+  // Customer CNPJ mentioned alongside PIX payment option wording elsewhere in the message is allowed
+  const clientCnpjWithPixMsg = 'Anotei seu CNPJ 50.304.377/0001-02 para o faturamento! O Gabinete de Parede custa R$ 990,00 no PIX.';
+  assert.equal(validateTotemResponseAgainstLedger({ text: clientCnpjWithPixMsg, ledger: catalogLedger }).ok, true);
+
   // Static leaked UUID PIX key from Playbook -> BLOCKED!
   const leakedStaticKeyMsg = 'Para fechar, pague R$ 990,00 na chave PIX 194dc499-e284-4249-9ecc-9182440e3edf (Banco Cora).';
   const resUuid = validateTotemResponseAgainstLedger({ text: leakedStaticKeyMsg, ledger: catalogLedger });
@@ -209,12 +217,13 @@ test('Failed live API tool calls NEVER authorize any price or PIX, and fail-clos
   assert.equal(validateTotemResponseAgainstLedger({ text: priceDuringOutage, ledger }).ok, false);
 
   const safeFallback = buildFailClosedTotemFallback({
-    siteUrl: 'https://totem.xpointsolucoes.com.br',
-    userMessage: 'Quanto custa o gabinete com tela 21.5?'
+    userMessage: 'Quanto custa o gabinete com tela 21.5?',
+    hasActiveSession: true
   });
   assert.equal(extractMonetaryAmountsFromText(safeFallback).length, 0);
   assert.equal(extractPixReferencesFromText(safeFallback).length, 0);
-  assert.ok(safeFallback.includes('https://totem.xpointsolucoes.com.br/monte-seu-totem'));
+  assert.equal(safeFallback.includes('/monte-seu-totem'), false);
+  assert.equal(/seja\s+(?:muito\s+)?bem[- ]vind/i.test(safeFallback), false);
 });
 
 test('sanitizeTotemRagChunksForPrompt strips static PIX keys and obsolete AITEK/off-domain pricing chunks', () => {

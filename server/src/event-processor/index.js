@@ -18,6 +18,10 @@ import {
     formatImageAnalysisForAi
 } from '../automation-worker/image-analyzer.js';
 import {
+    analyzeAndPersistDocumentMessage,
+    formatDocumentAnalysisForAi
+} from '../automation-worker/document-analyzer.js';
+import {
     resolveEffectiveInboxAiEnabled,
     resolveEffectiveConversationAiActive
 } from '../automation-worker/domain-capabilities.js';
@@ -1851,6 +1855,7 @@ class EventProcessor {
                              let directUploadSuccess = false;
                              let cachedAudioBuffer = null;
                              let cachedImageBuffer = null;
+                             let cachedDocumentBuffer = null;
                              if (fileSize < 6 * 1024 * 1024) {
                                  try {
                                      const fileBuffer = fs.readFileSync(tmpFilePath);
@@ -1858,6 +1863,8 @@ class EventProcessor {
                                          cachedAudioBuffer = fileBuffer;
                                      } else if (b.msgType === 'image' && !b.isHistory) {
                                          cachedImageBuffer = fileBuffer;
+                                     } else if (b.msgType === 'document' && !b.isHistory) {
+                                         cachedDocumentBuffer = fileBuffer;
                                      }
                                      const { error: directErr } = await supabase.storage
                                          .from('chat_media')
@@ -1912,6 +1919,11 @@ class EventProcessor {
                                      ? (() => { try { return fs.readFileSync(tmpFilePath); } catch (_) { return null; } })()
                                      : null
                              );
+                             const documentBuffer = cachedDocumentBuffer || (
+                                 (b.msgType === 'document' && !b.isHistory && fileSize <= 12 * 1024 * 1024)
+                                     ? (() => { try { return fs.readFileSync(tmpFilePath); } catch (_) { return null; } })()
+                                     : null
+                             );
 
                              try { fs.unlinkSync(tmpFilePath); } catch(e){}
 
@@ -1923,12 +1935,12 @@ class EventProcessor {
                                  duration: mediaMeta.seconds, width: mediaMeta.width, height: mediaMeta.height,
                                  page_count: mediaMeta.pageCount, is_voice_note: mediaMeta.ptt || false
                              };
-                             return { mediaUrl, metadata, audioBuffer, imageBuffer };
+                             return { mediaUrl, metadata, audioBuffer, imageBuffer, documentBuffer };
                          };
 
                          // Inicia a promise de upload UMA ÚNICA VEZ para evitar colisões de stream
                          const uploadPromise = doUpload();
-                         if (!b.isHistory && (b.msgType === 'audio' || b.msgType === 'image')) {
+                         if (!b.isHistory && (b.msgType === 'audio' || b.msgType === 'image' || b.msgType === 'document')) {
                              b._uploadPromise = uploadPromise;
                          }
 
@@ -1943,6 +1955,7 @@ class EventProcessor {
                              b.mediaMetadata = res.metadata;
                              if (res.audioBuffer) b._audioBuffer = res.audioBuffer;
                              if (res.imageBuffer) b._imageBuffer = res.imageBuffer;
+                             if (res.documentBuffer) b._documentBuffer = res.documentBuffer;
                          } catch (raceErr) {
                              if (raceErr.message === 'MEDIA_BACKGROUND_DEFER') {
                                  console.log(`[BatchProcessor] Upload de mídia diferido para background para não bloquear entrega imediata da mensagem. MsgId: ${b.rawMsg?.key?.id}`);
@@ -1963,17 +1976,19 @@ class EventProcessor {
                                              }).catch(() => {});
 
                                              const dbRow = Array.isArray(updRows) ? updRows[0] : null;
-                                             if (!b.isHistory && dbRow && (b.msgType === 'audio' || b.msgType === 'image')) {
+                                             if (!b.isHistory && dbRow && (b.msgType === 'audio' || b.msgType === 'image' || b.msgType === 'document')) {
                                                  b.mediaUrl = bgRes.mediaUrl;
                                                  b.mediaMetadata = bgRes.metadata;
                                                  if (bgRes.audioBuffer) b._audioBuffer = bgRes.audioBuffer;
                                                  if (bgRes.imageBuffer) b._imageBuffer = bgRes.imageBuffer;
-                                                 if (b.msgType === 'image') {
+                                                 if (bgRes.documentBuffer) b._documentBuffer = bgRes.documentBuffer;
+                                                 if (b.msgType === 'image' || b.msgType === 'document') {
                                                      const visionAccess = await this._isConversationAiActiveForVision(b).catch(() => ({ active: false }));
                                                      if (visionAccess.active) {
                                                          this._triggerMediaEnrichment(dbRow, b).catch(() => {});
                                                      } else {
                                                          b._imageBuffer = null;
+                                                         b._documentBuffer = null;
                                                      }
                                                  } else {
                                                      this._triggerMediaEnrichment(dbRow, b).catch(() => {});
@@ -2036,6 +2051,7 @@ class EventProcessor {
              }
              
              let realInserted = [];
+             const reconciledMessagesForMedia = [];
              
              if (messagesToInsert.length > 0) {
                   // 4.2 Pré-checagem silenciosa de mensagens que já existem no banco (evita disparar erro 23505 no Postgres)
@@ -2060,7 +2076,6 @@ class EventProcessor {
                   // 4.2.1 Reconciliação atômica de placeholders outbound temporários (OUT_, EDGE_, optimistic-)
                   const outboundMessages = messagesToInsert.filter(m => m.direction === 'outbound' && m.whatsapp_message_id && m.text_content);
                   const placeholdersReconciled = new Set();
-                  const reconciledMessagesForMedia = [];
                   const usedPlaceholderIds = new Set();
 
                   if (outboundMessages.length > 0) {
@@ -2544,18 +2559,23 @@ class EventProcessor {
                  if (!b || (b.isHistory && !b.isLiveHumanOutbound)) continue;
                  const needsAudioEnrich = b.msgType === 'audio' && (b.mediaUrl || b._audioBuffer || b._uploadPromise);
                  const needsImageEnrich = b.msgType === 'image' && (b.mediaUrl || b._imageBuffer || b._uploadPromise);
+                 const needsDocEnrich = b.msgType === 'document' && (b.mediaUrl || b._documentBuffer || b._uploadPromise);
                  if (needsAudioEnrich) {
                      this._triggerMediaEnrichment(msg, b).catch(() => {});
-                 } else if (needsImageEnrich) {
+                 } else if (needsImageEnrich || needsDocEnrich) {
                      this._isConversationAiActiveForVision(b)
                          .then((visionAccess) => {
                              if (visionAccess.active) {
                                  return this._triggerMediaEnrichment(msg, b);
                              }
                              b._imageBuffer = null;
+                             b._documentBuffer = null;
                              return null;
                          })
-                         .catch(() => { b._imageBuffer = null; });
+                         .catch(() => {
+                             b._imageBuffer = null;
+                             b._documentBuffer = null;
+                         });
                  }
                  if (b.senderType === 'human' && b.msgType !== 'audio' && String(b.textMessage || '').trim().length >= 12) {
                      autoRagTrainer.scheduleHumanLearningPass?.(b.tenantId, b.conversationId);
@@ -2566,6 +2586,7 @@ class EventProcessor {
                  if (!aiTriggerMap.has(item.conversationId)) {
                      item._audioBuffer = null;
                      item._imageBuffer = null;
+                     item._documentBuffer = null;
                      item._uploadPromise = null;
                  }
              }
@@ -2938,6 +2959,7 @@ class EventProcessor {
         });
         const capturedAudioBuffer = itemB._audioBuffer || null;
         const capturedImageBuffer = itemB._imageBuffer || null;
+        const capturedDocumentBuffer = itemB._documentBuffer || null;
         const capturedUploadPromise = itemB._uploadPromise || null;
 
         const taskPromise = (async () => {
@@ -2946,9 +2968,10 @@ class EventProcessor {
                 let effectiveMime = itemB.mediaMetadata?.mime_type || itemMsg.media_metadata?.mime_type || '';
                 let audioBuf = capturedAudioBuffer;
                 let imageBuf = capturedImageBuffer;
+                let docBuf = capturedDocumentBuffer;
                 let mediaMetaObj = itemMsg.media_metadata || itemB.mediaMetadata || null;
 
-                if ((itemB.msgType === 'audio' || itemB.msgType === 'image') && !effectiveMediaUrl && !audioBuf && !imageBuf && capturedUploadPromise) {
+                if ((itemB.msgType === 'audio' || itemB.msgType === 'image' || itemB.msgType === 'document') && !effectiveMediaUrl && !audioBuf && !imageBuf && !docBuf && capturedUploadPromise) {
                     let waitTimer;
                     try {
                         const uploadRes = await Promise.race([
@@ -2968,6 +2991,7 @@ class EventProcessor {
                         }
                         if (uploadRes?.audioBuffer && !audioBuf) audioBuf = uploadRes.audioBuffer;
                         if (uploadRes?.imageBuffer && !imageBuf) imageBuf = uploadRes.imageBuffer;
+                        if (uploadRes?.documentBuffer && !docBuf) docBuf = uploadRes.documentBuffer;
                     } catch (_) {}
                 }
 
@@ -3047,11 +3071,62 @@ class EventProcessor {
                     return { kind: 'image', ...imgRes };
                 }
 
+                if (itemB.msgType === 'document') {
+                    const visionAccess = await this._isConversationAiActiveForVision(itemB);
+                    const fileName = mediaMetaObj?.file_name || itemB.mediaMetadata?.file_name || '';
+                    if (!visionAccess.active) {
+                        itemB._documentBuffer = null;
+                        return {
+                            kind: 'document',
+                            analysis: null,
+                            aiText: formatDocumentAnalysisForAi('', { fileName, caption: itemB.textMessage, speakerRole }),
+                            reusedExisting: false,
+                            skippedReason: visionAccess.reason || 'conversation_ai_paused'
+                        };
+                    }
+
+                    const docRes = await analyzeAndPersistDocumentMessage({
+                        supabase,
+                        realtime,
+                        tenantId: itemB.tenantId,
+                        instanceId: itemB.instanceId,
+                        conversationId: itemB.conversationId,
+                        contactId: itemB.contactId || null,
+                        phone: itemB.phone || null,
+                        jid: itemB.jid || null,
+                        messageId: itemMsg.id,
+                        whatsappMessageId: itemMsg.whatsapp_message_id || itemB.rawMsg?.key?.id,
+                        mediaUrl: effectiveMediaUrl,
+                        documentBuffer: docBuf,
+                        mimeType: effectiveMime,
+                        fileName,
+                        messageType: itemB.msgType,
+                        textMessage: itemB.textMessage,
+                        mediaMetadata: mediaMetaObj,
+                        caption: itemB.textMessage,
+                        speakerRole,
+                        companyData: visionAccess.companyData || null,
+                        instanceConfig: visionAccess.instanceConfig || null,
+                        conversationData: visionAccess.conversationData || null,
+                        contactData: visionAccess.contactData || null,
+                        isMemHumanPaused: Boolean(visionAccess.isMemHumanPaused),
+                        isDbHumanGuarded: Boolean(visionAccess.isDbHumanGuarded)
+                    });
+
+                    if (docRes?.analysis) {
+                        itemB.documentAnalysis = docRes.analysis;
+                        itemB.mediaMetadata = docRes.mediaMetadata || itemB.mediaMetadata;
+                        itemMsg.media_metadata = docRes.mediaMetadata || itemMsg.media_metadata;
+                    }
+                    return { kind: 'document', ...docRes };
+                }
+
                 return null;
             } finally {
                 if (dedupKey) EventProcessor._mediaEnrichInFlight.delete(dedupKey);
                 itemB._audioBuffer = null;
                 itemB._imageBuffer = null;
+                itemB._documentBuffer = null;
                 itemB._uploadPromise = null;
             }
         })();
@@ -3106,12 +3181,31 @@ class EventProcessor {
                         mediaMetadata: imgRes?.mediaMetadata || itemMsg.media_metadata || null,
                         textMessage: imgRes?.aiText || itemB.textMessage
                     });
+                } else if (itemB.msgType === 'document') {
+                    const docRes = await this._triggerMediaEnrichment(itemMsg, itemB);
+                    resolvedParts.push(docRes?.aiText || itemB.textMessage);
+                    resolvedMediaItems.push({
+                        messageId: itemMsg.id || null,
+                        whatsappMessageId: itemMsg.whatsapp_message_id || itemB.rawMsg?.key?.id || null,
+                        messageType: 'document',
+                        mediaUrl: itemB.mediaUrl || itemMsg.media_url || null,
+                        mimeType: docRes?.mimeType || itemB.mediaMetadata?.mime_type || itemMsg.media_metadata?.mime_type || 'application/pdf',
+                        fileName: docRes?.fileName || itemB.mediaMetadata?.file_name || itemMsg.media_metadata?.file_name || '',
+                        documentAnalysis: docRes?.analysis || itemB.documentAnalysis || null,
+                        mediaMetadata: docRes?.mediaMetadata || itemMsg.media_metadata || null,
+                        textMessage: docRes?.aiText || itemB.textMessage
+                    });
                 } else {
                     const fallbackText = itemMsg.transcription
                         ? formatAudioTranscriptForAi(itemMsg.transcription)
                         : (itemMsg.media_metadata?.image_analysis
                             ? formatImageAnalysisForAi(itemMsg.media_metadata.image_analysis, { caption: itemB.textMessage })
-                            : itemB.textMessage);
+                            : (itemMsg.media_metadata?.document_analysis
+                                ? formatDocumentAnalysisForAi(itemMsg.media_metadata.document_analysis, {
+                                    fileName: itemMsg.media_metadata?.file_name || '',
+                                    caption: itemB.textMessage
+                                })
+                                : itemB.textMessage));
                     if (fallbackText) resolvedParts.push(fallbackText);
                 }
             } catch (trErr) {

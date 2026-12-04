@@ -1,5 +1,11 @@
 import { createClient } from '@supabase/supabase-js';
-import { isNetworkFetchError, isOfflineBrowser, resolveSupabaseRetryPolicy } from '../utils/mediaUploadResilience.mjs';
+import {
+  isNetworkFetchError,
+  isOfflineBrowser,
+  resolveSupabaseCircuitPolicy,
+  createSupabaseCircuitBreaker,
+  fetchWithTimeoutSignal
+} from '../utils/mediaUploadResilience.mjs';
 import { enterSupabaseRetryScope, exitSupabaseRetryScope } from '../utils/devLoggerNetworkFilter.mjs';
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL?.trim();
@@ -9,64 +15,34 @@ if (!supabaseUrl || !supabaseAnonKey) {
   throw new Error("Credenciais do Supabase ausentes no .env");
 }
 
-class SupabaseCircuitBreaker {
-  private state: 'CLOSED' | 'OPEN' | 'HALF_OPEN' = 'CLOSED';
-  private consecutiveFailures = 0;
-  private lastStateChange = Date.now();
-  private readonly failureThreshold = 12;
-  private readonly cooldownMs = 4000;
-
-  public canRequest(): boolean {
-    if (this.state === 'CLOSED') return true;
-    if (this.state === 'OPEN') {
-      if (Date.now() - this.lastStateChange > this.cooldownMs) {
-        this.state = 'HALF_OPEN';
-        this.lastStateChange = Date.now();
-        console.info('[Supabase CircuitBreaker] Testando disponibilidade em HALF_OPEN...');
-        return true;
-      }
-      return false;
-    }
-    return true;
-  }
-
-  public recordSuccess(): void {
-    if (this.state !== 'CLOSED') {
-      console.info('[Supabase CircuitBreaker] Conexão normalizada com sucesso. Circuito FECHADO.');
-    }
-    this.state = 'CLOSED';
-    this.consecutiveFailures = 0;
-    this.lastStateChange = Date.now();
-  }
-
-  public recordFailure(): void {
-    this.consecutiveFailures++;
-    this.lastStateChange = Date.now();
-    if (this.consecutiveFailures >= this.failureThreshold && this.state !== 'OPEN') {
-      this.state = 'OPEN';
-      console.warn(`[Supabase CircuitBreaker] Disjuntor ABERTO após ${this.consecutiveFailures} falhas consecutivas. Pausando retentativas ativas por ${this.cooldownMs / 1000}s para alívio de carga.`);
-    }
-  }
-
-  public isCircuitOpen(): boolean {
-    return this.state === 'OPEN' && (Date.now() - this.lastStateChange <= this.cooldownMs);
-  }
-
-  public getStatus(): { state: 'CLOSED' | 'OPEN' | 'HALF_OPEN'; consecutiveFailures: number; isOpen: boolean } {
-    return {
-      state: this.state,
-      consecutiveFailures: this.consecutiveFailures,
-      isOpen: this.isCircuitOpen(),
-    };
-  }
-}
-
-const supabaseCircuitBreaker = new SupabaseCircuitBreaker();
+const supabaseCircuitBreaker = createSupabaseCircuitBreaker({
+  failureThreshold: 4,
+  cooldownMs: 15000
+});
 let hasReportedServiceError = false;
 let lastSupabaseOscillationLog = 0;
+let lastSupabaseToastEventAt = 0;
+
+function emitSupabaseNetworkErrorToast(urlStr: string, originalMessage: string) {
+  if (typeof window === 'undefined') return;
+  const now = Date.now();
+  hasReportedServiceError = true;
+  if (now - lastSupabaseToastEventAt < 10000) return;
+  lastSupabaseToastEventAt = now;
+  window.dispatchEvent(new CustomEvent('supabase-network-error', {
+    detail: {
+      service: 'Supabase Cloud (Banco de Dados)',
+      title: '☁️ Instabilidade na Nuvem (Supabase)',
+      message: "Instabilidade temporária no servidor do banco de dados (Supabase Cloud). O aplicativo continuará funcionando com os dados salvos.",
+      originalError: originalMessage,
+      url: urlStr
+    }
+  }));
+}
 
 if (typeof window !== 'undefined') {
   window.addEventListener('supabase-manual-retry', () => {
+    lastSupabaseToastEventAt = 0;
     supabaseCircuitBreaker.recordSuccess();
   });
 }
@@ -74,27 +50,29 @@ if (typeof window !== 'undefined') {
 const customFetch = async (
   input: RequestInfo | URL,
   init?: RequestInit,
-  retries = 5,
-  delay = 1000,
-  policyOverride?: ReturnType<typeof resolveSupabaseRetryPolicy>
+  retries = 2,
+  delay = 800,
+  policyOverride?: ReturnType<typeof resolveSupabaseCircuitPolicy>
 ): Promise<Response> => {
   const urlStr = typeof input === 'string' ? input : input.toString();
-  const isAuthRequest = urlStr.includes('/auth/v1/token') || urlStr.includes('grant_type=refresh_token');
-  const policy = policyOverride ?? resolveSupabaseRetryPolicy({
+  const policy = policyOverride ?? resolveSupabaseCircuitPolicy({
     url: urlStr,
     method: init?.method || 'GET',
     requestedRetries: retries,
     isOffline: isOfflineBrowser(),
     signalAborted: Boolean(init?.signal?.aborted)
   });
+  const isAuthRequest = policy.isAuthRequest;
   const remainingRetries = policyOverride ? retries : policy.maxRetries;
 
   const method = String(init?.method || 'GET').toUpperCase();
   const hasRetryBudget = remainingRetries > 0 && !isOfflineBrowser() && !init?.signal?.aborted;
 
-  // Proteção de Circuit Breaker para chamadas de banco de dados
-  if (!isAuthRequest && !policy.shouldBypassBreaker && supabaseCircuitBreaker.isCircuitOpen() && remainingRetries < policy.maxRetries) {
-    throw new TypeError('Failed to fetch (Supabase CircuitBreaker: requisição abortada para alívio do gateway)');
+  // Fail-fast real: quando o disjuntor está ABERTO (ex: queda IPv4/Supabase), bloqueia imediatamente
+  // inclusive chamadas iniciais e Auth Refresh para não congelar o app nem o Auth Lock.
+  if (!policy.shouldBypassBreaker && !supabaseCircuitBreaker.canAttemptRequest()) {
+    emitSupabaseNetworkErrorToast(urlStr, 'Supabase CircuitBreaker OPEN');
+    throw new TypeError('Failed to fetch (Supabase CircuitBreaker: conexão pausada temporariamente para proteção do app)');
   }
 
   try {
@@ -103,7 +81,7 @@ const customFetch = async (
     }
     let response: Response;
     try {
-      response = await fetch(input, init);
+      response = await fetchWithTimeoutSignal(input, init, policy.timeoutMs);
     } finally {
       if (hasRetryBudget) {
         exitSupabaseRetryScope(method, urlStr);
@@ -139,6 +117,7 @@ const customFetch = async (
         }));
       }
     } else if (response.status === 402) {
+      supabaseCircuitBreaker.recordSuccess();
       console.error('[Supabase Cloud] SERVIÇOS RESTRITOS (HTTP 402): A cota de mensagens Realtime foi excedida e o Spend Cap está ativado na organização. Desative o Spend Cap no painel de Billing do Supabase para restaurar o serviço.');
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('supabase-quota-error', {
@@ -151,7 +130,7 @@ const customFetch = async (
           }
         }));
       }
-    } else if (response.ok) {
+    } else {
       supabaseCircuitBreaker.recordSuccess();
       if (hasReportedServiceError) {
         hasReportedServiceError = false;
@@ -169,15 +148,15 @@ const customFetch = async (
 
     return response;
   } catch (error: any) {
-    const isNetworkError = isNetworkFetchError(error);
+    const isNetworkError = isNetworkFetchError(error) || error?.isInternalFetchTimeout === true;
     const isOfflineNow = isOfflineBrowser();
     const signalAborted = Boolean(init?.signal?.aborted);
 
-    if (remainingRetries > 0 && isNetworkError && !isOfflineNow && !signalAborted) {
-      const jitter = Math.floor(Math.random() * 350);
+    if (remainingRetries > 0 && isNetworkError && !isOfflineNow && !signalAborted && !supabaseCircuitBreaker.isCircuitOpen()) {
+      const jitter = Math.floor(Math.random() * 250);
       const waitTime = delay + jitter;
       
-      // Só alerta nos logs quando a aba estiver ativa, houver retentativas longas de banco/auth e persistir até as tentativas finais
+      // Só alerta nos logs quando a aba estiver ativa e persistir até a última retentativa
       const now = Date.now();
       const isTabHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
       if (policy.shouldEmitCloudWarning && !isTabHidden && remainingRetries === 1 && now - lastSupabaseOscillationLog > 60000) {
@@ -188,7 +167,11 @@ const customFetch = async (
         hasReportedServiceError = true;
       }
       await new Promise(resolve => setTimeout(resolve, waitTime));
-      return customFetch(input, init, remainingRetries - 1, Math.min(Math.round(delay * 1.5), 5000), policy);
+      if (!policy.shouldBypassBreaker && supabaseCircuitBreaker.isCircuitOpen()) {
+        emitSupabaseNetworkErrorToast(urlStr, error?.message || 'Timeout');
+        throw error;
+      }
+      return customFetch(input, init, remainingRetries - 1, Math.min(Math.round(delay * 1.5), 3000), policy);
     }
     
     if (isNetworkError && !isOfflineNow && !signalAborted && !policy.shouldBypassBreaker) {
@@ -199,18 +182,7 @@ const customFetch = async (
         lastSupabaseOscillationLog = now;
         console.warn('[Supabase Cloud Network] Falha transitória de conexão com a API do Supabase após retentativas com backoff.');
       }
-      if (typeof window !== 'undefined') {
-        hasReportedServiceError = true;
-        window.dispatchEvent(new CustomEvent('supabase-network-error', {
-          detail: { 
-            service: 'Supabase Cloud (Banco de Dados)',
-            title: '☁️ Instabilidade na Nuvem (Supabase)',
-            message: "Instabilidade temporária no servidor do banco de dados (Supabase Cloud). O aplicativo continuará funcionando com os dados salvos.",
-            originalError: error.message,
-            url: urlStr
-          }
-        }));
-      }
+      emitSupabaseNetworkErrorToast(urlStr, error?.message || 'Failed to fetch');
     }
     throw error;
   }
@@ -400,7 +372,7 @@ if (typeof window !== 'undefined') {
   // Monitor proativo a cada 5 minutos: renova a sessão antes do token expirar (evita InvalidJWTToken no Realtime)
   setInterval(async () => {
     try {
-      if (!window.navigator.onLine) return;
+      if (!window.navigator.onLine || supabaseCircuitBreaker.isCircuitOpen()) return;
       const { data: { session } } = await supabase.auth.getSession();
       if (session) {
         const expiresAt = session.expires_at ? session.expires_at * 1000 : 0;

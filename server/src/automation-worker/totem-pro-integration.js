@@ -1105,6 +1105,274 @@ export async function lookupTotemOrderStatus({
   };
 }
 
+/**
+ * Pré-cadastra ou atualiza cliente + endereço na base oficial do Totem Pro (totem.xpointsolucoes.com.br).
+ */
+export async function upsertTotemCustomer({
+  baseUrl = DEFAULT_TOTEM_SITE_URL,
+  apiKey = DEFAULT_TOTEM_API_KEY,
+  cliente = {},
+  endereco = null,
+  cep = '',
+  fetchImpl = fetch
+} = {}) {
+  const cleanBase = String(baseUrl || DEFAULT_TOTEM_SITE_URL).replace(/\/+$/, '');
+  const cleanCep = String(endereco?.cep || cep || '').replace(/\D/g, '');
+  const cleanDoc = String(cliente?.cpf_cnpj || cliente?.document || '').replace(/\D/g, '');
+
+  const payload = {
+    action: 'upsert_customer',
+    customer: {
+      name: String(cliente?.nome || cliente?.name || '').trim(),
+      email: String(cliente?.email || '').trim().toLowerCase(),
+      whatsapp: String(cliente?.whatsapp || '').trim(),
+      document: cleanDoc,
+      personType: cleanDoc.length === 14 ? 'company' : (cliente?.personType || 'individual')
+    },
+    ...(endereco || cleanCep.length === 8
+      ? {
+          deliveryAddress: {
+            cep: cleanCep,
+            street: String(endereco?.rua || endereco?.street || '').trim(),
+            number: String(endereco?.numero || endereco?.number || '').trim(),
+            complement: String(endereco?.complemento || endereco?.complement || '').trim(),
+            neighborhood: String(endereco?.bairro || endereco?.neighborhood || '').trim(),
+            city: String(endereco?.cidade || endereco?.city || '').trim(),
+            state: String(endereco?.estado || endereco?.state || '').trim().toUpperCase().slice(0, 2)
+          },
+          cep: cleanCep
+        }
+      : {})
+  };
+
+  try {
+    const res = await fetchImpl(`${cleanBase}/api/integrations/ai-concierge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(12000)
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok && json?.ok) {
+      return { ...json, liveVerified: true };
+    }
+    return {
+      ok: false,
+      liveVerified: false,
+      erro: json?.error || `HTTP ${res.status} ao pré-cadastrar cliente no Totem Pro.`
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      liveVerified: false,
+      erro: `Falha de conexão ao pré-cadastrar cliente no Totem Pro: ${err?.message || err}`
+    };
+  }
+}
+
+/**
+ * Monta um carrinho pronto multi-item na plataforma oficial Totem Pro (totem.xpointsolucoes.com.br)
+ * com pré-preenchimento opcional de dados do cliente, endereço, frete e método de pagamento.
+ */
+export async function createSharedCartTotem({
+  baseUrl = DEFAULT_TOTEM_SITE_URL,
+  apiKey = DEFAULT_TOTEM_API_KEY,
+  itens = null,
+  modelo = '',
+  cor = 'branco',
+  modalidade = null,
+  kit_ou_monitor = '',
+  monitor_para_recorte = '',
+  itens_removidos_do_kit = [],
+  impressora = '',
+  leitor = '',
+  incluir_montagem = false,
+  quantidade = 1,
+  cep = '',
+  cupom = '',
+  titulo = '',
+  cliente = null,
+  endereco = null,
+  metodo_pagamento = null,
+  shipping_option_id = '',
+  observacoes = '',
+  fetchImpl = fetch
+} = {}) {
+  const cleanBase = String(baseUrl || DEFAULT_TOTEM_SITE_URL).replace(/\/+$/, '');
+  const rawItemsInput = Array.isArray(itens) && itens.length > 0
+    ? itens
+    : [
+        {
+          modelo: modelo || 'parede',
+          cor: cor || 'branco',
+          modalidade,
+          kit_ou_monitor,
+          monitor_para_recorte,
+          itens_removidos_do_kit,
+          impressora,
+          leitor,
+          incluir_montagem,
+          quantidade
+        }
+      ];
+
+  const mappedItems = rawItemsInput.map((it) => ({
+    model: it.modelo || it.model || it.modelQuery || 'parede',
+    color: it.cor || it.color || it.colorQuery || 'branco',
+    purchaseMode: it.modalidade || it.purchaseMode || null,
+    monitor: it.kit_ou_monitor || it.monitor || it.monitorQuery || '',
+    cutoutMonitor: it.monitor_para_recorte || it.cutoutMonitor || '',
+    removedKitItemIds: Array.isArray(it.itens_removidos_do_kit)
+      ? it.itens_removidos_do_kit
+      : Array.isArray(it.removedKitItemIds)
+      ? it.removedKitItemIds
+      : undefined,
+    printer: it.impressora || it.printer || '',
+    reader: it.leitor || it.reader || '',
+    includeAssemblyService: Boolean(it.incluir_montagem ?? it.includeAssemblyService),
+    quantity: Math.max(1, Math.min(100, Math.round(Number(it.quantidade || it.quantity) || 1)))
+  }));
+
+  const cleanDoc = String(cliente?.cpf_cnpj || cliente?.document || '').replace(/\D/g, '');
+  const cleanCep = String(endereco?.cep || cep || '').replace(/\D/g, '');
+  const hasCustomer = Boolean(
+    cliente && (cliente.nome || cliente.name || cliente.email || cliente.whatsapp || cleanDoc)
+  );
+
+  const conciergePayload = {
+    action: 'create_shared_cart',
+    items: mappedItems.map((m) => ({
+      modelQuery: m.model,
+      colorQuery: m.color,
+      purchaseMode: m.purchaseMode,
+      monitorQuery: m.monitor,
+      cutoutMonitorQuery: m.cutoutMonitor,
+      removedKitItemIds: m.removedKitItemIds,
+      printerQuery: m.printer,
+      readerQuery: m.reader,
+      includeAssemblyService: m.includeAssemblyService,
+      quantity: m.quantity
+    })),
+    cep: cleanCep || undefined,
+    couponCode: cupom || undefined,
+    title: titulo || undefined,
+    shippingOptionId: shipping_option_id || undefined,
+    paymentMethod: metodo_pagamento === 'credit_card' ? 'credit_card' : metodo_pagamento === 'pix' ? 'pix' : undefined,
+    notes: observacoes || undefined,
+    ...(hasCustomer
+      ? {
+          customer: {
+            name: String(cliente.nome || cliente.name || '').trim(),
+            email: String(cliente.email || '').trim().toLowerCase(),
+            whatsapp: String(cliente.whatsapp || '').trim(),
+            document: cleanDoc,
+            personType: cleanDoc.length === 14 ? 'company' : (cliente.personType || 'individual')
+          }
+        }
+      : {}),
+    ...(endereco || cleanCep.length === 8
+      ? {
+          deliveryAddress: {
+            cep: cleanCep,
+            street: String(endereco?.rua || endereco?.street || '').trim(),
+            number: String(endereco?.numero || endereco?.number || '').trim(),
+            complement: String(endereco?.complemento || endereco?.complement || '').trim(),
+            neighborhood: String(endereco?.bairro || endereco?.neighborhood || '').trim(),
+            city: String(endereco?.cidade || endereco?.city || '').trim(),
+            state: String(endereco?.estado || endereco?.state || '').trim().toUpperCase().slice(0, 2)
+          }
+        }
+      : {})
+  };
+
+  try {
+    const res = await fetchImpl(`${cleanBase}/api/integrations/ai-concierge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey },
+      body: JSON.stringify(conciergePayload),
+      signal: AbortSignal.timeout(15000)
+    });
+
+    if (res.status !== 400 && res.status !== 404) {
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json?.ok) {
+        return { ...json, liveVerified: true };
+      }
+      return {
+        ok: false,
+        liveVerified: false,
+        erro: json?.error || `HTTP ${res.status} ao montar carrinho pronto no Totem Pro.`
+      };
+    }
+
+    // Fallback limpo caso o deploy do Concierge novo ainda não tenha ido ao ar (usa quoteTotemAndShare para 1 item)
+    if (mappedItems.length === 1) {
+      const single = mappedItems[0];
+      const fallbackQuote = await quoteTotemAndShare({
+        baseUrl: cleanBase,
+        apiKey,
+        modelQuery: single.model,
+        colorQuery: single.color,
+        purchaseMode: single.purchaseMode,
+        monitorQuery: single.monitor,
+        cutoutMonitorQuery: single.cutoutMonitor,
+        removedKitItemIds: single.removedKitItemIds || [],
+        printerQuery: single.printer,
+        readerQuery: single.reader,
+        includeAssemblyService: single.includeAssemblyService,
+        quantity: single.quantity,
+        cep: cleanCep,
+        couponCode: cupom,
+        title: titulo,
+        fetchImpl
+      });
+      if (fallbackQuote?.ok) {
+        return {
+          ...fallbackQuote,
+          shareCode: fallbackQuote.links?.shareCode || null,
+          shareUrl: fallbackQuote.links?.shareUrl || null,
+          checkoutUrl: fallbackQuote.links?.shareCode
+            ? `${cleanBase}/checkout?montagem=${encodeURIComponent(fallbackQuote.links.shareCode)}`
+            : fallbackQuote.links?.shareUrl || null,
+          items: [
+            {
+              modelId: fallbackQuote.configuration?.model?.id,
+              modelName: fallbackQuote.configuration?.model?.name,
+              colorId: fallbackQuote.configuration?.color?.id,
+              colorName: fallbackQuote.configuration?.color?.name,
+              isKit: fallbackQuote.configuration?.isKit,
+              monitorName: fallbackQuote.configuration?.monitorOrKit?.name || null,
+              cutoutMonitorName: fallbackQuote.configuration?.cutoutMonitor?.name || null,
+              printerName: fallbackQuote.configuration?.printer?.name || null,
+              readerName: fallbackQuote.configuration?.barcodeReader?.name || null,
+              includeAssemblyService: fallbackQuote.configuration?.includeAssemblyService,
+              quantity: fallbackQuote.configuration?.quantity || 1,
+              unitPixCents: fallbackQuote.pricing?.unitPixCents,
+              unitPixFormatted: fallbackQuote.pricing?.unitPixFormatted,
+              subtotalPixCents: fallbackQuote.pricing?.subtotalPixCents,
+              subtotalPixFormatted: fallbackQuote.pricing?.subtotalPixFormatted
+            }
+          ],
+          customerPreRegistered: false,
+          liveVerified: fallbackQuote.liveVerified !== false
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      liveVerified: false,
+      erro: 'Endpoint de carrinho multi-item aguardando publicação em totem.xpointsolucoes.com.br.'
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      liveVerified: false,
+      erro: `Falha ao montar carrinho pronto no Totem Pro: ${err?.message || err}`
+    };
+  }
+}
+
 export async function syncTotemProCatalogToRag({
   supabase,
   tenantId,

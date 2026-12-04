@@ -6984,6 +6984,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return inFlightInitialDataPromise;
     }
 
+    const contactsCacheKey = `cached_contacts_snapshot_${currentFetchKey}`;
+    if (typeof window !== 'undefined' && get().contacts.length === 0) {
+      try {
+        const rawSnapshot = localStorage.getItem(contactsCacheKey);
+        const parsedSnapshot = rawSnapshot ? JSON.parse(rawSnapshot) : null;
+        if (Array.isArray(parsedSnapshot) && parsedSnapshot.length > 0) {
+          const hydratedSnapshot = parsedSnapshot.map((c: any) => ({
+            ...c,
+            messages: Array.isArray(c.messages)
+              ? c.messages.map((m: any) => ({
+                  ...m,
+                  timestamp: m?.timestamp ? new Date(m.timestamp) : new Date()
+                }))
+              : []
+          }));
+          set({ contacts: hydratedSnapshot });
+        }
+      } catch (_) {}
+    }
+
     // Safety fallback timeout to prevent infinite skeleton loader state if network fails
     const safetyTimer = setTimeout(() => {
       if (get().isChannelLoading) {
@@ -7359,6 +7379,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
               seenIds.add(c.id);
               deduplicated.push(c);
             }
+          }
+
+          if (typeof window !== 'undefined' && deduplicated.length > 0) {
+            try {
+              const compactSnapshot = deduplicated.slice(0, 60).map((c) => ({
+                ...c,
+                messages: Array.isArray(c.messages) && c.messages.length > 0 ? [c.messages[c.messages.length - 1]] : []
+              }));
+              localStorage.setItem(contactsCacheKey, JSON.stringify(compactSnapshot));
+            } catch (_) {}
           }
 
           return { contacts: deduplicated };

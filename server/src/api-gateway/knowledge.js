@@ -5,6 +5,7 @@ import { supabase as defaultSupabase } from '../supabase.js';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import autoRagTrainer from '../automation-worker/auto-rag-trainer.js';
 import { analyzeAndPersistImageMessage } from '../automation-worker/image-analyzer.js';
+import { analyzeAndPersistDocumentMessage } from '../automation-worker/document-analyzer.js';
 import { transcribeAndPersistAudioMessage } from '../automation-worker/audio-transcriber.js';
 import realtime from '../realtime-publisher/index.js';
 import {
@@ -877,6 +878,63 @@ router.post('/analyze-image', async (req, res) => {
         });
     } catch (e) {
         console.error('[Knowledge API] Erro em /analyze-image:', e);
+        return res.status(500).json({ error: e.message });
+    }
+});
+
+// Lê e interpreta documentos (PDF, TXT, CSV, XML, DOCX, XLSX) via extrator local + Gemini, persiste e emite realtime
+router.post('/analyze-document', async (req, res) => {
+    try {
+        const tenant_id = req.headers['x-tenant-id'] || req.body?.tenant_id;
+        const {
+            messageId = null,
+            whatsappMessageId = null,
+            mediaUrl = '',
+            mimeType = '',
+            fileName = '',
+            caption = '',
+            speakerRole = 'client',
+            conversationId = null,
+            instanceId = null
+        } = req.body || {};
+
+        if (!tenant_id) return res.status(400).json({ error: 'x-tenant-id required' });
+        if (!messageId && !whatsappMessageId && !mediaUrl) {
+            return res.status(400).json({ error: 'messageId or mediaUrl required' });
+        }
+
+        const result = await analyzeAndPersistDocumentMessage({
+            supabase,
+            realtime,
+            tenantId: tenant_id,
+            instanceId,
+            conversationId,
+            messageId: isValidUuid(messageId) ? messageId : null,
+            whatsappMessageId: !isValidUuid(messageId) ? (whatsappMessageId || messageId) : whatsappMessageId,
+            mediaUrl,
+            mimeType,
+            fileName,
+            messageType: 'document',
+            textMessage: caption,
+            caption,
+            speakerRole,
+            manualOverride: true
+        });
+
+        if (!result?.analysis) {
+            return res.status(422).json({ ok: false, error: 'Não foi possível interpretar este documento no momento.' });
+        }
+
+        return res.json({
+            ok: true,
+            analysis: result.analysis,
+            extractedText: result.extractedText || '',
+            modelUsed: result.modelUsed || null,
+            media_metadata: result.mediaMetadata || null,
+            reusedExisting: Boolean(result.reusedExisting)
+        });
+    } catch (e) {
+        console.error('[Knowledge API] Erro em /analyze-document:', e);
         return res.status(500).json({ error: e.message });
     }
 });
