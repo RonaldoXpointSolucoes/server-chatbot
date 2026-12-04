@@ -770,6 +770,8 @@ export const MessageBubble = memo(({
               ? 'border-cyan-500/35 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
               : responseSource === 'IA + Sistema'
               ? 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              : responseSource === 'Contingência'
+              ? 'border-slate-500/35 bg-slate-500/15 text-slate-700 dark:text-slate-300'
               : 'border-purple-500/30 bg-purple-500/15 text-purple-700 dark:text-purple-300';
 
           return (
@@ -803,6 +805,8 @@ export const MessageBubble = memo(({
                       <BookOpen size={10} strokeWidth={2.4} />
                     ) : responseSource === 'IA + Sistema' ? (
                       <Wrench size={10} strokeWidth={2.4} />
+                    ) : responseSource === 'Contingência' ? (
+                      <AlertCircle size={10} strokeWidth={2.4} />
                     ) : (
                       <Sparkles size={10} strokeWidth={2.4} />
                     )}
@@ -1110,7 +1114,7 @@ export const MessageBubble = memo(({
                   return (
                     <div className="mb-1 space-y-1.5">
                       <div
-                        className="relative group overflow-hidden rounded-xl border border-black/5 dark:border-white/5 bg-black/5 dark:bg-black/20 cursor-pointer"
+                        className="relative w-fit max-w-full group overflow-hidden rounded-xl border border-black/5 dark:border-white/5 bg-black/5 dark:bg-black/20 cursor-pointer"
                         onClick={(e) => { e.stopPropagation(); setFullscreenImage(msg.mediaUrl || null); }}
                         onContextMenu={(e) => { e.preventDefault(); setFullscreenImage(msg.mediaUrl || null); }}
                       >

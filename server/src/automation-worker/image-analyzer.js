@@ -22,11 +22,14 @@ const GEMINI_VISION_TIMEOUT_MS = 25000;
 
 const DEFAULT_IMAGE_ANALYSIS_PROMPT =
     'Você é um especialista sênior em análise visual e OCR para atendimento comercial e técnico no WhatsApp.\n' +
-    'Analise a imagem enviada em Português do Brasil com foco em extrair todo o contexto útil para responder ao cliente com precisão.\n\n' +
+    'Analise a imagem enviada em Português do Brasil com foco em extrair todo o contexto útil para o consultor Closer responder ao cliente com precisão.\n\n' +
+    'REGRA ESPECIAL DE RECONHECIMENTO DE SITE PRÓPRIO (TOTEM PRO / X-POINT SOLUÇÕES — totem.xpointsolucoes.com.br):\n' +
+    '- Se a imagem mostrar interface com frases/elementos como "Você adicionou o Kit de Montagem junto com o Gabinete", "Kit de Montagem (11 peças)", "Editar Peças do Kit", "Remover Kit (Só Gabinete)", "Adicionar ao Carrinho", "Total Atual", "no PIX", "Cartão: 1x", "All-in-One Grasep", "IMPRESSORA PDV - VT-8360" ou valores oficiais de Gabinete (Parede R$ 990 / Balcão R$ 1.100 / Piso R$ 1.790), IDENTIFIQUE EXPLICITAMENTE no item 1 que é um PRINT DO CONFIGURADOR OFICIAL / CARRINHO DO NOSSO SITE (totem.xpointsolucoes.com.br) com ALTA INTENÇÃO DE COMPRA (pedido já configurado).\n' +
+    '- Nesse caso, identifique o modelo correspondente pelo valor do gabinete se visível (R$ 1.790 = Gabinete de Piso; R$ 1.100 = Gabinete de Balcão; R$ 990 = Gabinete de Parede).\n\n' +
     'Inclua de forma objetiva e organizada:\n' +
-    '1. TIPO E CONTEXTO: Diga o que é a imagem (ex: print de anúncio no Mercado Livre/e-commerce, foto de loja/parede/balcão, foto de monitor/tablet/impressora/leitor/pinpad, comprovante, erro de tela, documento/CNPJ).\n' +
-    '2. TEXTOS E DADOS VISÍVEIS (OCR): Transcreva fielmente títulos, nomes de produtos, preços à vista e parcelados, condições de frete, nome da loja/vendedor, cidade/estado, medidas, polegadas, marcas, códigos ou links visíveis.\n' +
-    '3. DETALHES VISUAIS E INTENÇÃO: Descreva brevemente o produto/ambiente retratado (ex: gabinete de parede/piso/balcão, cor, aberturas de tela/impressora) e a provável intenção ou dúvida do cliente ao enviar essa foto.\n\n' +
+    '1. TIPO E CONTEXTO: Diga exatamente o que é a imagem (ex: Print do Configurador Oficial 3D / Carrinho da X-Point Soluções totem.xpointsolucoes.com.br, print de anúncio no Mercado Livre/e-commerce, foto de loja/parede/balcão, equipamento/tela/impressora, comprovante, documento/CNPJ).\n' +
+    '2. TEXTOS E DADOS VISÍVEIS (OCR): Transcreva fielmente títulos, modelo do gabinete, itens do kit, preços à vista no PIX e no cartão, totais, condições de frete, botões de ação ("Adicionar ao Carrinho", etc.), nomes de loja/vendedor, cidade/estado, medidas, polegadas ou links.\n' +
+    '3. DETALHES VISUAIS E INTENÇÃO COMERCIAL: Descreva o produto/carrinho montado (itens selecionados/marcas) e o estágio de compra do cliente (ex: carrinho pronto para fechamento, pagamento PIX vs Cartão, prazo/urgência de entrega, validação técnica pré-compra).\n\n' +
     'Seja fiel apenas ao que está visível na imagem, sem inventar dados. Limite a resposta a no máximo 1100 caracteres, em formato limpo e direto (sem saudações).';
 
 export function isImagePlaceholderText(text = '') {
@@ -75,11 +78,18 @@ export function formatImageAnalysisForAi(analysis, { caption = '', speakerRole =
 }
 
 export function buildImageUnderstandingPrompt() {
-    return `\n### COMPREENSÃO VISUAL DE IMAGENS E ANÚNCIOS ENVIADOS NO CHAT ###\n` +
-        `- Quando o cliente enviar uma foto, print de anúncio (Mercado Livre, site, concorrente), foto de ambiente ou foto de equipamento, o sistema entrega a análise visual detalhada em \`[Imagem enviada pelo Cliente — Análise Visual (Gemini Vision)]: ...\` (e/ou a própria imagem anexada).\n` +
-        `- USE EXPLICITAMENTE o que está visível na imagem para responder de forma inteligente e consultiva.\n` +
-        `- PROIBIÇÃO: Se a análise visual descreve o conteúdo da foto, NUNCA responda perguntas genéricas ignorando a foto (como "Como você mandou uma foto, me conta se é o espaço ou um modelo que você viu"). Mostre que você viu e entendeu exatamente o produto/anúncio/preço/equipamento da imagem!\n` +
-        `- Se a imagem for um anúncio nosso (ex: Mercado Livre / loja "X-Design Techwood" ou Totem Pro), reconheça imediatamente o modelo, compare com naturalidade o preço do anúncio versus compra direta via WhatsApp/PIX (sem taxas de marketplace) conforme nossa base RAG/catálogo, e mantenha essa informação na memória por toda a conversa.\n`;
+    return `\n### COMPREENSÃO VISUAL DE IMAGENS, CARRINHOS DO SITE E ANÚNCIOS ENVIADOS NO CHAT ###\n` +
+        `- Quando o cliente enviar uma foto ou print, o sistema entrega a análise visual detalhada em \`[Imagem enviada pelo Cliente — Análise Visual (Gemini Vision)]: ...\` (e/ou a própria imagem anexada).\n` +
+        `- USE EXPLICITAMENTE o que está visível na imagem para responder de forma inteligente, comercial e consultiva.\n` +
+        `- PROIBIÇÃO: Se a análise visual descreve o conteúdo da foto, NUNCA responda mensagens genéricas ignorando a foto (nem devolva apenas o link padrão dizendo "Você pode montar seu Totem no configurador" se o cliente já mandou o print do que ele montou!). Mostre imediatamente que você viu e entendeu exatamente o que está na imagem!\n` +
+        `- CENÁRIO A — PRINT DO NOSSO PRÓPRIO SITE / CONFIGURADOR 3D (totem.xpointsolucoes.com.br) COM CARRINHO OU KIT MONTADO (ex: "Kit de Montagem", "Total Atual", "Adicionar ao Carrinho", valores R$ 990 / R$ 1.100 / R$ 1.790 / R$ 6.702,00):\n` +
+        `  1. MESMO que a mensagem acompanhando o print seja uma frase automática/padrão do botão do site (ex: "Vi os gabinetes para totem no site. Poderia me enviar o catálogo completo?"), o PRINT DO CARRINHO MONTADO indica que ele JÁ escolheu o produto e está em ETAPA FINAL DE FECHAMENTO (Closer).\n` +
+        `  2. Valide de forma direta e consultiva a configuração exata vista no print (modelo do gabinete + itens principais do kit, garantindo encaixe CNC e peças homologadas), sem despejar tabelas de outros gabinetes nem mandar o link do configurador para ele montar tudo de novo.\n` +
+        `  3. Conduza objetivamente para o FECHAMENTO DE VENDA em até 3 pontos claros:\n` +
+        `     - Confirme as opções de pagamento do pedido dele (**PIX à vista** com o desconto exibido na tela — lembrando que PIX confirmado até 09h30 pode sair no mesmo dia útil — ou **parcelado em até 10x no Cartão**), oferecendo gerar o pagamento/pedido por aqui mesmo (ou ajustar alguma peça se quiser).\n` +
+        `     - Pergunte **OBRIGATORIAMENTE se ele tem urgência ou data prevista para receber** (ex: inauguração ou evento) e peça o **CEP** para calcularmos o frete mais rápido e despacharmos.\n` +
+        `- CENÁRIO B — PRINT DE ANÚNCIO EXTERNO / MARKETPLACE (ex: Mercado Livre / loja "X-Design Techwood" ou concorrente):\n` +
+        `  - Reconheça imediatamente o anúncio, cite os detalhes vistos e compare naturalmente o preço com taxas de marketplace versus compra direta no WhatsApp/PIX, mantendo o dado na memória da conversa.\n`;
 }
 
 export async function loadImageBase64({ imageBuffer = null, mediaUrl = '', fetchFn = fetch }) {

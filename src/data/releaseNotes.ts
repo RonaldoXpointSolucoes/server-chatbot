@@ -712,6 +712,63 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.6.3',
+    date: '2026-12-04',
+    summary: 'Blindagem Fail-Closed de Preços & PIX Totem Pro (Server v8.4.4 + App v8.6.3): Bloqueio Anti-Alucinação ao Vivo, Montagem Modular Peça a Peça & Selo Contingência no Chat',
+    notes: [
+      {
+        id: 'feat-totem-fail-closed-price-pix-firewall-863',
+        category: 'features',
+        title: 'Trava Fail-Closed Anti-Alucinação de Preços & PIX + Configurador Modular Totem Pro (Server v8.4.4)',
+        description: 'Nova camada determinística de segurança (TotemPriceFirewall) impede que os agentes de IA informem qualquer preço em R$ ou chave PIX sem validação em tempo real na API do site Totem Pro no mesmo turno. Os robôs também passaram a dominar todas as etapas do configurador: Apenas Gabinete com furação CNC grátis vs Gabinete + Kit Desmontado vs Montagem de Fábrica (+ R$ 999,00) e remoção/ajuste peça a peça (ex: remover impressora).',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'chat-bubble',
+          moduleLabel: 'Autoatendimento Totem Pro • Blindagem de Preços & PIX',
+          purpose: 'Garantir 100% de assertividade comercial e impedir prejuízos com valores inventados ou chaves PIX não validadas, mantendo conversa consultiva alinhada ao configurador oficial.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Configurações ➔ Robôs (/settings/bots)',
+            '2. Abra a empresa X-Point Soluções e confira os agentes (Qualificador, Closer de Vendas, Recuperador)',
+            '3. No Chat ao Vivo (/chat) ou Simulador de Robôs, envie solicitações sobre modelos, remoção de peças do kit ou orçamento com CEP'
+          ],
+          howToTest: [
+            '1. Envie para a caixa Comercial X-Point uma dúvida sobre configuração (ex: "Quero gabinete de parede branco, tira a impressora do kit e faz montado para CEP 40261065").',
+            '2. Confirme que a resposta diferencia Apenas Gabinete vs Kit Desmontado vs Montado de Fábrica e exibe exatamente os preços ao vivo validados no configurador + link /montagem/.',
+            '3. Verifique que nenhuma chave PIX estática é enviada fora de pedidos gerados oficialmente.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) & Configurações ➔ Robôs (/settings/bots)',
+            contextElements: ['🤖 Closer de Vendas', '🔧 IA + Sistema', '🔗 Link /montagem/...'],
+            targetButtonLabel: 'Testar Simulador / Conversa Comercial X-Point',
+            targetButtonPosition: 'Aba Simulador em Configurações > Robôs ou bolhas da IA no Chat ao Vivo',
+            visualPreviewVariant: 'chat-bubble-star'
+          },
+          quickAction: {
+            label: 'Abrir Robôs & Simulador I.A.',
+            route: '/settings/bots'
+          }
+        }
+      },
+      {
+        id: 'imp-rag-cleanup-contingency-badge-863',
+        category: 'improvements',
+        title: 'Saneamento Completo do RAG X-Point & Selo de Contingência + Enquadramento de Imagens no Chat',
+        description: 'Removidos da base vetorial X-Point chaves PIX estáticas e valores legados divergentes; adicionada exibição dedicada do selo "Contingência" e ajuste w-fit na moldura de imagens recebidas dentro de MessageBubble.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'fix-modular-kit-assembly-guardrail-863',
+        category: 'fixes',
+        title: 'Correção de Paridade no Cálculo de Montagem em Fábrica e Links Pré-Configurados (Server v8.4.4)',
+        description: 'Garantido que o serviço de montagem de fábrica (+ R$ 999,00) seja considerado exclusivamente quando houver Kit selecionado (nunca em "Apenas Gabinete") e habilitado suporte completo ao parâmetro itens_removidos_do_kit e URLs ?modo=kit&kitRemovidos=...&montagem=1.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.6.2',
     date: '2026-12-03',
     summary: 'IA Multimodal Completa (Server v8.4.3 + App v8.6.2): Gemini Vision em Imagens/Anúncios, Transcrição de Áudios Humanos para o RAG, Selo de Origem (RAG/IA/Sistema) & Fim de Saudações Repetidas',

@@ -3,7 +3,7 @@ import { computeNormalizedHash, semanticChunkDocument } from '../api-gateway/kno
 export const DEFAULT_TOTEM_SITE_URL = 'https://totem.xpointsolucoes.com.br';
 export const DEFAULT_TOTEM_API_KEY = 'sk_f069b525379f002b983225c0f4e0cdac';
 export const ASSEMBLY_SERVICE_PRICE_CENTS = 99900;
-const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
+const CATALOG_CACHE_TTL_MS = 2 * 60 * 1000;
 
 let cachedCatalogSnapshot = null;
 let cachedCatalogUrl = '';
@@ -77,11 +77,122 @@ export function canonicalizeColorParam(query) {
   return 'color-white';
 }
 
-export function buildConfiguratorUrl({ baseUrl = DEFAULT_TOTEM_SITE_URL, modelQuery, colorQuery, step = 1 } = {}) {
+export function buildConfiguratorUrl({
+  baseUrl = DEFAULT_TOTEM_SITE_URL,
+  modelQuery,
+  colorQuery,
+  step = 1,
+  purchaseMode = null,
+  monitorId = null,
+  removedKitItemIds = [],
+  cutoutMonitorId = null,
+  printerId = null,
+  readerId = null,
+  includeAssemblyService = false
+} = {}) {
   const cleanBase = String(baseUrl || DEFAULT_TOTEM_SITE_URL).replace(/\/+$/, '');
-  const modelo = canonicalizeModelParam(modelQuery);
-  const cor = canonicalizeColorParam(colorQuery);
-  return `${cleanBase}/monte-seu-totem?modelo=${encodeURIComponent(modelo)}&etapa=${Number(step) || 1}&cor=${encodeURIComponent(cor)}`;
+  const search = new URLSearchParams();
+  search.set('modelo', canonicalizeModelParam(modelQuery));
+  search.set('etapa', String(Number(step) || 1));
+  search.set('cor', canonicalizeColorParam(colorQuery));
+  if (purchaseMode) search.set('modo', purchaseMode);
+  if (monitorId) search.set('monitor', monitorId);
+  if (Array.isArray(removedKitItemIds) && removedKitItemIds.length > 0) {
+    search.set('kitRemovidos', removedKitItemIds.join(','));
+  }
+  if (cutoutMonitorId) search.set('recorteMonitor', cutoutMonitorId);
+  if (printerId) search.set('impressora', printerId);
+  if (readerId) search.set('leitor', readerId);
+  if (includeAssemblyService && purchaseMode === 'kit') {
+    search.set('montagem', '1');
+  }
+  return `${cleanBase}/monte-seu-totem?${search.toString()}`;
+}
+
+function matchesKitRemovalToken(sub, rawToken) {
+  const token = normalizeText(rawToken);
+  if (!token) return false;
+  const subId = normalizeText(sub?.id);
+  const subName = normalizeText(sub?.name);
+  const subCat = normalizeText(sub?.category);
+
+  if (subId && subId === token) return true;
+  if (subName && subName.includes(token)) return true;
+
+  if ((token === 'impressora' || token === 'printer' || token === 'sem impressora') && (subCat === 'printer' || subId === 'kit-imp-001')) {
+    return true;
+  }
+  if ((token === 'monitor' || token === 'tela' || token === 'pc' || token === 'computador' || token === 'all in one' || token === 'sem monitor') && (subCat === 'monitor' || subId.startsWith('kit-monitor'))) {
+    return true;
+  }
+  if ((token.includes('cooler') || token.includes('ventilacao') || token.includes('exaust')) && subId.includes('cool')) {
+    return true;
+  }
+  if ((token.includes('botao') || token.includes('liga')) && subId.includes('bot')) {
+    return true;
+  }
+  if ((token.includes('regua') || token.includes('tomada')) && subId.includes('reg')) {
+    return true;
+  }
+  if (token.includes('cabo') && token.includes('energia') && subId.includes('cab-energia')) {
+    return true;
+  }
+  if (token.includes('parafuso') && subId.includes('par')) {
+    return true;
+  }
+  if (token.includes('organizador') && subId.includes('org')) {
+    return true;
+  }
+  if ((token.includes('fio') || token.includes('conector')) && subId.includes('fio-con')) {
+    return true;
+  }
+  if (token.includes('c14') && subId === 'kit-c14') {
+    return true;
+  }
+  if ((token.includes('acessorio') || token.includes('eletrico')) && subCat === 'accessory') {
+    return true;
+  }
+  return false;
+}
+
+export function applyRemovedKitItems(monitor, removedKitItemIds = [], explicitKitItems = []) {
+  if (!monitor || !monitor.isKit || !Array.isArray(monitor.kitItems)) {
+    return monitor;
+  }
+  const removedList = Array.isArray(removedKitItemIds)
+    ? removedKitItemIds
+    : typeof removedKitItemIds === 'string' && removedKitItemIds.trim()
+    ? removedKitItemIds.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
+  const explicitList = Array.isArray(explicitKitItems) ? explicitKitItems : [];
+
+  const updatedKitItems = monitor.kitItems.map((sub) => {
+    if (sub.paused) {
+      return { ...sub, paused: true, selected: false };
+    }
+    const removedByToken = removedList.some((tok) => matchesKitRemovalToken(sub, tok));
+    const explicitMatch = explicitList.find(
+      (f) =>
+        (f.id && normalizeText(f.id) === normalizeText(sub.id)) ||
+        (f.name && normalizeText(f.name) === normalizeText(sub.name))
+    );
+    const selected = explicitMatch
+      ? Boolean(explicitMatch.selected)
+      : removedByToken
+      ? false
+      : sub.selected !== false;
+    return { ...sub, selected };
+  });
+
+  const activeTotalCents = updatedKitItems
+    .filter((i) => i.selected !== false && !i.paused)
+    .reduce((acc, i) => acc + Math.max(0, Number(i.priceCents || 0)), 0);
+
+  return {
+    ...monitor,
+    kitItems: updatedKitItems,
+    priceAdjustmentCents: activeTotalCents
+  };
 }
 
 function findMatchingModel(models = [], query) {
@@ -153,18 +264,16 @@ export function calculateUnitBreakdownFromCatalog({
     Number(model?.pixPriceCents) || (rawBase >= 120000 ? Math.round(rawBase * 0.825) : rawBase)
   );
   const colorAdjustmentCents = Math.max(0, Number(color?.priceAdjustmentCents || 0));
+  const isKitSelected = Boolean(monitor && (monitor.isKit === true || normalizeText(monitor.displayName).includes('kit')));
   let equipmentAdjustmentCents = 0;
-  if (monitor && Boolean(monitor.isKit) && Array.isArray(monitor.kitItems)) {
+  if (isKitSelected && Array.isArray(monitor.kitItems)) {
     equipmentAdjustmentCents = monitor.kitItems
       .filter((i) => i.selected !== false && !i.paused)
       .reduce((acc, i) => acc + Math.max(0, Number(i.priceCents || 0)), 0);
-  } else {
-    equipmentAdjustmentCents =
-      Math.max(0, Number(monitor?.priceAdjustmentCents || 0)) +
-      Math.max(0, Number(printer?.priceAdjustmentCents || 0)) +
-      Math.max(0, Number(barcodeReader?.priceAdjustmentCents || 0));
+  } else if (isKitSelected) {
+    equipmentAdjustmentCents = Math.max(0, Number(monitor?.priceAdjustmentCents || 0));
   }
-  const assemblyCents = includeAssemblyService ? ASSEMBLY_SERVICE_PRICE_CENTS : 0;
+  const assemblyCents = isKitSelected && includeAssemblyService ? ASSEMBLY_SERVICE_PRICE_CENTS : 0;
   const unitPixCents = pixBasePriceCents + colorAdjustmentCents + equipmentAdjustmentCents + assemblyCents;
   const safeCardChargeCents = unitPixCents > 0 ? Math.ceil(unitPixCents / 0.95) : 0;
   const card10xTotalCents = safeCardChargeCents + Math.round(safeCardChargeCents * 0.2065);
@@ -218,13 +327,28 @@ export function buildFallbackTotemKnowledgeMarkdown(catalog, baseUrl = DEFAULT_T
   }
   lines.push('');
 
-  lines.push('## 3. Kits All-in-One e Periféricos Homologados');
+  lines.push('## 3. Modalidades no Configurador (Etapa 3): Apenas Gabinete vs Gabinete + Kit de Montagem');
+  lines.push(
+    '- **OPÇÃO A — Quero APENAS o Gabinete (Furação Grátis + R$ 0,00):** Cliente já possui ou comprará tela, impressora e leitor à parte. Selecionar qualquer monitor homologado nesta etapa soma **+ R$ 0,00** (recebe apenas a usinagem CNC exata no chassi MDF — **NÃO acompanha monitor/PC/impressora**).',
+    '- **OPÇÃO B — Quero Gabinete + Kit de Montagem (Vai tudo DESMONTADO por padrão):** Inclui gabinete + hardware ativo do Kit. Por padrão, todo kit é enviado **DESMONTADO** em caixas lacradas com parafusos e manual (`Montar por Conta Própria: R$ 0,00`). Se o cliente quiser receber **100% Montado, Cabeado e Testado em Bancada (Plug & Play)**, deve contratar o serviço opcional de **Montagem Completa de Fábrica (+ R$ 999,00)**.',
+    '- **Personalização Peça a Peça:** O cliente pode remover ou manter itens individuais dentro do kit (ex: remover a impressora térmica). Quando desmarca monitor ou impressora do kit, escolhe o modelo próprio apenas para recorte CNC grátis (+ R$ 0,00).'
+  );
+  lines.push('');
+
+  lines.push('### Kits de Hardware e Recortes CNC Homologados');
   for (const mon of monitors) {
     const isKit = Boolean(mon.isKit);
-    const val = Number(mon.priceAdjustmentCents || 0);
+    const val = isKit && Array.isArray(mon.kitItems)
+      ? mon.kitItems.filter((i) => i.selected !== false && !i.paused).reduce((acc, i) => acc + Math.max(0, Number(i.priceCents || 0)), 0)
+      : Number(mon.priceAdjustmentCents || 0);
     lines.push(
-      `- **${mon.displayName}**${isKit ? ' [KIT COMPLETO]' : ''}: ${val > 0 ? `+ ${formatBrlFromCents(val)}` : 'Furação CNC inclusa (cliente fornece equipamento)'}`
+      `- **${mon.displayName}** (\`${mon.id}\`)${isKit ? ' [KIT DE MONTAGEM — VAI DESMONTADO]' : ' [APENAS RECORTE CNC — NÃO INCLUI TELA]'}: ${val > 0 ? `+ ${formatBrlFromCents(val)}` : 'Furação CNC inclusa (R$ 0,00 — cliente fornece equipamento)'}`
     );
+    if (isKit && Array.isArray(mon.kitItems) && mon.kitItems.length > 0) {
+      lines.push(
+        `  - Peças individuais: ${mon.kitItems.map((i) => `${i.name} [${i.id}]: ${i.paused ? 'INDISPONÍVEL/SEM ESTOQUE' : formatBrlFromCents(i.priceCents || 0)}`).join(' | ')}`
+      );
+    }
   }
   lines.push(
     '',
@@ -273,15 +397,45 @@ export async function fetchLiveCatalog({ baseUrl = DEFAULT_TOTEM_SITE_URL, force
 export async function getCatalogSummary({ baseUrl = DEFAULT_TOTEM_SITE_URL, filtroModelo = '', fetchImpl = fetch } = {}) {
   const cleanBase = String(baseUrl || DEFAULT_TOTEM_SITE_URL).replace(/\/+$/, '');
   const catalog = await fetchLiveCatalog({ baseUrl: cleanBase, fetchImpl });
+  const activeModels = (catalog.cabinetModels || []).filter((m) => m.active !== false);
+  if (activeModels.length === 0) {
+    return { ok: false, liveVerified: false, erro: 'Catálogo ao vivo sem modelos ativos.' };
+  }
   const white = findMatchingColor(catalog.colors, 'branco');
   const normFilter = normalizeText(filtroModelo);
 
-  const models = catalog.cabinetModels
-    .filter((m) => m.active !== false)
+  const combinedAuthorizedCents = new Set([0, ASSEMBLY_SERVICE_PRICE_CENTS, 15000, 85000]);
+  const kitsList = catalog.monitors.filter((m) => m.active !== false && Boolean(m.isKit));
+  const cutoutMonitorsList = catalog.monitors.filter((m) => m.active !== false && !m.isKit);
+
+  const models = activeModels
     .filter((m) => !normFilter || normalizeText(`${m.name} ${m.slug} ${m.description}`).includes(normFilter))
     .map((m) => {
       const b = calculateUnitBreakdownFromCatalog({ model: m, color: white });
       const paramId = m.id?.startsWith('cabinet-') ? m.id : canonicalizeModelParam(m.slug || m.name);
+
+      for (const col of (catalog.colors || []).filter((c) => c.active !== false)) {
+        const cb = calculateUnitBreakdownFromCatalog({ model: m, color: col });
+        combinedAuthorizedCents.add(cb.unitPixCents);
+        combinedAuthorizedCents.add(cb.card1xTotalCents);
+        combinedAuthorizedCents.add(cb.card10xTotalCents);
+        combinedAuthorizedCents.add(cb.card10xInstallmentCents);
+
+        for (const kit of kitsList) {
+          const kbDisassembled = calculateUnitBreakdownFromCatalog({ model: m, color: col, monitor: kit, includeAssemblyService: false });
+          combinedAuthorizedCents.add(kbDisassembled.unitPixCents);
+          combinedAuthorizedCents.add(kbDisassembled.card1xTotalCents);
+          combinedAuthorizedCents.add(kbDisassembled.card10xTotalCents);
+          combinedAuthorizedCents.add(kbDisassembled.card10xInstallmentCents);
+
+          const kbAssembled = calculateUnitBreakdownFromCatalog({ model: m, color: col, monitor: kit, includeAssemblyService: true });
+          combinedAuthorizedCents.add(kbAssembled.unitPixCents);
+          combinedAuthorizedCents.add(kbAssembled.card1xTotalCents);
+          combinedAuthorizedCents.add(kbAssembled.card10xTotalCents);
+          combinedAuthorizedCents.add(kbAssembled.card10xInstallmentCents);
+        }
+      }
+
       return {
         id: m.id,
         slug: paramId,
@@ -289,7 +443,11 @@ export async function getCatalogSummary({ baseUrl = DEFAULT_TOTEM_SITE_URL, filt
         descricao: m.description,
         pix_valor_cents: b.unitPixCents,
         pix_valor_formatado: formatBrlFromCents(b.unitPixCents),
+        cartao_1x_cents: b.card1xTotalCents,
         cartao_1x_formatado: formatBrlFromCents(b.card1xTotalCents),
+        cartao_10x_total_cents: b.card10xTotalCents,
+        cartao_10x_total_formatado: formatBrlFromCents(b.card10xTotalCents),
+        cartao_10x_parcela_cents: b.card10xInstallmentCents,
         cartao_10x_parcela_formatado: `10x de ${formatBrlFromCents(b.card10xInstallmentCents)}`,
         dimensoes_mm: m.dimensions || null,
         link_configurador: buildConfiguratorUrl({ baseUrl: cleanBase, modelQuery: paramId, colorQuery: 'color-white' })
@@ -298,8 +456,17 @@ export async function getCatalogSummary({ baseUrl = DEFAULT_TOTEM_SITE_URL, filt
 
   return {
     ok: true,
+    liveVerified: true,
     fonte: catalog.source,
     site_configurador: `${cleanBase}/monte-seu-totem?modelo=cabinet-wall&etapa=1&cor=color-white`,
+    fluxo_configurador_etapas: [
+      'Etapa 1 (Formato): Parede, Balcão ou Piso em MDF 15mm MaDeFibra BP CNC.',
+      'Etapa 2 (Acabamento): Branco TX (incluso), Preto TX ou Black & White.',
+      'Etapa 3A (Apenas Gabinete): Furação CNC Grátis (+ R$ 0,00). O cliente informa monitor/impressora/leitor só para usinagem — NÃO acompanha eletrônicos.',
+      'Etapa 3B (Gabinete + Kit de Montagem): Hardware incluso, VAI DESMONTADO por padrão (+ R$ 0,00 mão de obra). Montagem completa de fábrica (Plug & Play) é opcional por + R$ 999,00. Qualquer peça do kit pode ser removida individualmente.',
+      'Etapa 4 (Impressora): Tectoy Q4 / Epson TM-T20 (berço grátis). Fora do padrão: taxa R$ 150,00 (Bematech MP4200HS incompatível).',
+      'Etapa 5 (Leitor 2D): Gabinete liso ou janela com acrílico cristal (+ R$ 0,00).'
+    ],
     modelos: models,
     cores: catalog.colors
       .filter((c) => c.active !== false)
@@ -307,25 +474,59 @@ export async function getCatalogSummary({ baseUrl = DEFAULT_TOTEM_SITE_URL, filt
         id: c.id,
         slug: c.slug,
         nome: c.name,
+        acrescimo_cents: Number(c.priceAdjustmentCents || 0),
         acrescimo_formatado: Number(c.priceAdjustmentCents || 0) > 0
           ? `+ ${formatBrlFromCents(c.priceAdjustmentCents)}`
           : 'Incluso (R$ 0,00)'
       })),
-    kits_e_monitores: catalog.monitors
-      .filter((m) => m.active !== false)
-      .slice(0, 12)
-      .map((m) => ({
+    kits_de_hardware_completos: kitsList.map((m) => {
+      const kitItems = Array.isArray(m.kitItems) ? m.kitItems : [];
+      const activeCents = kitItems
+        .filter((i) => i.selected !== false && !i.paused)
+        .reduce((acc, i) => acc + Math.max(0, Number(i.priceCents || 0)), 0);
+      return {
         id: m.id,
         nome: m.displayName,
-        is_kit: Boolean(m.isKit),
-        acrescimo_formatado: Number(m.priceAdjustmentCents || 0) > 0
-          ? `+ ${formatBrlFromCents(m.priceAdjustmentCents)}`
-          : 'Furação CNC inclusa (R$ 0,00)',
-        itens_kit: Array.isArray(m.kitItems)
-          ? m.kitItems.filter((i) => i.selected !== false && !i.paused).map((i) => `${i.name} (${formatBrlFromCents(i.priceCents)})`)
-          : []
-      })),
-    servico_montagem_fabrica: `+ ${formatBrlFromCents(ASSEMBLY_SERVICE_PRICE_CENTS)}`
+        is_kit: true,
+        vai_desmontado_por_padrao: true,
+        acrescimo_cents: activeCents,
+        acrescimo_formatado: `+ ${formatBrlFromCents(activeCents)} (DESMONTADO — somente gabinete + peças lacradas; montagem de fábrica opcional + ${formatBrlFromCents(ASSEMBLY_SERVICE_PRICE_CENTS)})`,
+        itens: kitItems.map((i) => ({
+          id: i.id,
+          name: i.name,
+          category: i.category || 'accessory',
+          priceCents: Number(i.priceCents || 0),
+          priceFormatted: formatBrlFromCents(i.priceCents || 0),
+          paused: Boolean(i.paused),
+          pausedReason: i.pausedReason || null,
+          selected: i.selected !== false
+        }))
+      };
+    }),
+    monitores_apenas_recorte_cnc_gratis: cutoutMonitorsList.slice(0, 12).map((m) => ({
+      id: m.id,
+      nome: m.displayName,
+      is_kit: false,
+      acrescimo_cents: 0,
+      observacao: 'APENAS FURAÇÃO CNC GRÁTIS (R$ 0,00) — NÃO INCLUI TELA/MONITOR FÍSICO.'
+    })),
+    impressoras_recorte_gratis: (catalog.printers || []).filter((p) => p.active !== false).map((p) => ({
+      id: p.id,
+      nome: p.displayName,
+      acrescimo_cents: Number(p.priceAdjustmentCents || 0)
+    })),
+    leitores_recorte_gratis: (catalog.barcodeReaders || []).filter((r) => r.active !== false).map((r) => ({
+      id: r.id,
+      nome: r.displayName,
+      acrescimo_cents: Number(r.priceAdjustmentCents || 0)
+    })),
+    servico_montagem_fabrica_cents: ASSEMBLY_SERVICE_PRICE_CENTS,
+    servico_montagem_fabrica: `+ ${formatBrlFromCents(ASSEMBLY_SERVICE_PRICE_CENTS)} (Opcional exclusivo para Kits — transforma kit desmontado em totem 100% montado e testado)`,
+    taxas_especiais_cnc: [
+      { id: 'custom_printer_cutout', nome: 'Adaptação impressora fora do padrão', priceCents: 15000, formatted: 'R$ 150,00' },
+      { id: 'custom_cnc_project', nome: 'Projeto CNC estrutural personalizado', priceCents: 85000, formatted: 'R$ 850,00' }
+    ],
+    valores_combinados_autorizados_cents: Array.from(combinedAuthorizedCents).sort((a, b) => a - b)
   };
 }
 
@@ -360,6 +561,7 @@ export async function quoteShipping({
 
   return {
     ok: true,
+    liveVerified: true,
     cep_destino: cleanCep,
     cidade_uf: json?.destination ? `${json.destination.city || ''}/${json.destination.state || ''}` : null,
     modelo: modelId,
@@ -385,8 +587,12 @@ export async function quoteTotemAndShare({
   modelQuery = 'parede',
   colorQuery = 'branco',
   monitorQuery = '',
+  cutoutMonitorQuery = '',
   printerQuery = '',
   readerQuery = '',
+  purchaseMode = null,
+  removedKitItemIds = [],
+  kitItems = [],
   includeAssemblyService = false,
   quantity = 1,
   cep = '',
@@ -395,6 +601,11 @@ export async function quoteTotemAndShare({
   fetchImpl = fetch
 } = {}) {
   const cleanBase = String(baseUrl || DEFAULT_TOTEM_SITE_URL).replace(/\/+$/, '');
+  const cleanRemovedList = Array.isArray(removedKitItemIds)
+    ? removedKitItemIds.map((x) => String(x || '').trim()).filter(Boolean)
+    : typeof removedKitItemIds === 'string' && removedKitItemIds.trim()
+    ? removedKitItemIds.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
 
   // 1. Tenta API Concierge dedicada (se já publicada em produção no Totem-Landing)
   try {
@@ -409,8 +620,12 @@ export async function quoteTotemAndShare({
         model: modelQuery,
         color: colorQuery,
         monitor: monitorQuery,
+        cutoutMonitor: cutoutMonitorQuery,
         printer: printerQuery,
         reader: readerQuery,
+        purchaseMode,
+        removedKitItemIds: cleanRemovedList,
+        kitItems: Array.isArray(kitItems) && kitItems.length > 0 ? kitItems : undefined,
         includeAssemblyService: Boolean(includeAssemblyService),
         quantity: Number(quantity) || 1,
         cep,
@@ -422,25 +637,43 @@ export async function quoteTotemAndShare({
     });
     if (conciergeRes.ok) {
       const json = await conciergeRes.json().catch(() => null);
-      if (json?.ok) return json;
+      // Garante que endpoints legados sem suporte a kitRemovidos/purchaseMode caiam no fallback soberano sobre /api/catalog ao vivo
+      const supportsGranularPricing = Array.isArray(json?.pricing?.allowedPricesCents) && typeof json?.configuration?.isKit === 'boolean';
+      if (json?.ok && json?.pricing?.unitPixCents > 0 && supportsGranularPricing) {
+        return { ...json, liveVerified: true };
+      }
     }
   } catch {
-    // Fallback automático para rotas já publicadas
+    // Fallback automático para rotas ao vivo já publicadas (/api/catalog + /api/shipping/quote + /api/carts/share)
   }
 
-  // 2. Fallback soberano usando rotas públicas já ativas (/api/catalog + /api/shipping/quote + /api/carts/share)
+  // 2. Fallback soberano usando exclusivamente rotas HTTP AO VIVO do site (/api/catalog + /api/shipping/quote + /api/carts/share)
   const catalog = await fetchLiveCatalog({ baseUrl: cleanBase, fetchImpl });
   const model = findMatchingModel(catalog.cabinetModels, modelQuery);
   const color = findMatchingColor(catalog.colors, colorQuery);
   if (!model || !color) {
-    return { ok: false, erro: 'Catálogo indisponível para montar configuração.' };
+    return { ok: false, liveVerified: false, erro: 'Catálogo indisponível para montar configuração.' };
   }
 
-  const monitor = findOptionalItem(catalog.monitors, monitorQuery, true);
+  const rawMonitorCandidate =
+    purchaseMode === 'cabinet'
+      ? findOptionalItem((catalog.monitors || []).filter((m) => !m.isKit), monitorQuery, false)
+      : findOptionalItem(catalog.monitors, monitorQuery, purchaseMode === 'kit');
+
+  let monitor = rawMonitorCandidate;
+  const cutoutMonitor = cutoutMonitorQuery
+    ? findOptionalItem((catalog.monitors || []).filter((m) => !m.isKit), cutoutMonitorQuery, false)
+    : null;
+
+  if (monitor && Boolean(monitor.isKit)) {
+    monitor = applyRemovedKitItems(monitor, cleanRemovedList, kitItems);
+  }
+
   const printer = findOptionalItem(catalog.printers, printerQuery, false);
   const barcodeReader = findOptionalItem(catalog.barcodeReaders, readerQuery, false);
   const qty = Math.max(1, Math.min(100, Math.round(Number(quantity) || 1)));
-  const includeAssembly = Boolean(includeAssemblyService);
+  const isKit = Boolean(monitor && (monitor.isKit === true || normalizeText(monitor.displayName).includes('kit')));
+  const includeAssembly = Boolean(isKit && includeAssemblyService);
 
   const unit = calculateUnitBreakdownFromCatalog({
     model,
@@ -465,9 +698,17 @@ export async function quoteTotemAndShare({
   }
 
   const bestShipping = shippingQuotes[0] || null;
-  const totalWithShippingPixCents = subtotalPixCents + (bestShipping ? bestShipping.valor_cents : 0);
+  const shippingCents = bestShipping ? bestShipping.valor_cents : 0;
+  const totalWithShippingPixCents = subtotalPixCents + shippingCents;
   const cardSubtotal = subtotalPixCents > 0 ? Math.ceil(subtotalPixCents / 0.95) : 0;
-  const cardSubtotal10x = Math.round((cardSubtotal * 1.2065) / 10);
+  const cardSubtotal10xTotal = cardSubtotal + Math.round(cardSubtotal * 0.2065);
+  const cardSubtotal10x = Math.round(cardSubtotal10xTotal / 10);
+  const cardTotalWithShipping1x = totalWithShippingPixCents > 0 ? Math.ceil(totalWithShippingPixCents / 0.95) : 0;
+  const cardTotalWithShipping10xTotal = cardTotalWithShipping1x + Math.round(cardTotalWithShipping1x * 0.2065);
+  const cardTotalWithShipping10x = Math.round(cardTotalWithShipping10xTotal / 10);
+
+  const kitItemsList = isKit && Array.isArray(monitor?.kitItems) ? monitor.kitItems : [];
+  const removedIdsResolved = kitItemsList.filter((i) => !i.paused && i.selected === false).map((i) => i.id);
 
   let shareUrl = null;
   let shareCode = null;
@@ -483,6 +724,18 @@ export async function quoteTotemAndShare({
             modelId: model.id,
             colorId: color.id,
             monitorId: monitor?.id || null,
+            cutoutMonitorId: cutoutMonitor?.id || null,
+            cutoutMonitorName: cutoutMonitor?.displayName || null,
+            ...(isKit && kitItemsList.length > 0
+              ? {
+                  kitItems: kitItemsList.map((k) => ({
+                    id: k.id,
+                    name: k.name,
+                    category: k.category,
+                    selected: !k.paused && k.selected !== false
+                  }))
+                }
+              : {}),
             printerId: printer?.id || null,
             readerId: barcodeReader?.id || null,
             includeAssemblyService: includeAssembly,
@@ -501,31 +754,107 @@ export async function quoteTotemAndShare({
     // link compartilhável opcional em caso de falha de rede
   }
 
+  const includedKitItems = kitItemsList.filter((i) => i.selected !== false && !i.paused);
+  const removedKitItemsObj = kitItemsList.filter((i) => i.selected === false && !i.paused);
+  const allowedPricesSet = new Set([
+    0,
+    unit.pixBasePriceCents,
+    unit.colorAdjustmentCents,
+    unit.equipmentAdjustmentCents,
+    unit.assemblyCents,
+    unit.unitPixCents,
+    unit.card1xTotalCents,
+    unit.card10xTotalCents,
+    unit.card10xInstallmentCents,
+    subtotalPixCents,
+    cardSubtotal,
+    cardSubtotal10xTotal,
+    cardSubtotal10x,
+    shippingCents,
+    totalWithShippingPixCents,
+    cardTotalWithShipping1x,
+    cardTotalWithShipping10xTotal,
+    cardTotalWithShipping10x,
+    ASSEMBLY_SERVICE_PRICE_CENTS,
+    ...kitItemsList.map((k) => Math.max(0, Number(k.priceCents || 0))),
+    ...shippingQuotes.map((q) => Math.max(0, Number(q.valor_cents || 0)))
+  ]);
+
   return {
     ok: true,
+    liveVerified: true,
     source: `${catalog.source}_fallback`,
     configuration: {
       model: { id: model.id, slug: model.slug, name: model.name },
       color: { id: color.id, slug: color.slug, name: color.name, adjustmentCents: color.priceAdjustmentCents || 0 },
-      monitorOrKit: monitor ? { id: monitor.id, name: monitor.displayName, isKit: Boolean(monitor.isKit) } : null,
+      purchaseMode: isKit ? 'kit' : 'cabinet',
+      isKit,
+      isCutoutOnlyMonitor: Boolean(monitor && !isKit),
+      shipsDisassembled: Boolean(isKit && !includeAssembly),
+      assemblyModeLabel: !isKit
+        ? 'Apenas Gabinete CNC sob medida para equipamentos próprios (sem tela/eletrônicos)'
+        : includeAssembly
+        ? 'Kit 100% Montado, Cabeado e Testado de Fábrica (Plug & Play)'
+        : 'Kit Enviado DESMONTADO em caixas lacradas (Gabinete CNC + peças para montagem própria)',
+      monitorOrKit: monitor ? { id: monitor.id, name: monitor.displayName, isKit } : null,
+      cutoutMonitor: cutoutMonitor ? { id: cutoutMonitor.id, name: cutoutMonitor.displayName } : null,
       printer: printer ? { id: printer.id, name: printer.displayName } : null,
       barcodeReader: barcodeReader ? { id: barcodeReader.id, name: barcodeReader.displayName } : null,
       includeAssemblyService: includeAssembly,
       quantity: qty
     },
+    kitDetails: isKit
+      ? {
+          totalHardwareCents: unit.equipmentAdjustmentCents,
+          totalHardwareFormatted: formatBrlFromCents(unit.equipmentAdjustmentCents),
+          includedCount: includedKitItems.length,
+          removedCount: removedKitItemsObj.length,
+          includedItems: includedKitItems.map((i) => ({
+            id: i.id,
+            name: i.name,
+            category: i.category,
+            priceCents: Number(i.priceCents || 0),
+            priceFormatted: formatBrlFromCents(i.priceCents || 0)
+          })),
+          removedItems: removedKitItemsObj.map((i) => ({
+            id: i.id,
+            name: i.name,
+            category: i.category,
+            priceCents: Number(i.priceCents || 0),
+            priceFormatted: formatBrlFromCents(i.priceCents || 0)
+          }))
+        }
+      : null,
     pricing: {
+      cabinetPixCents: unit.pixBasePriceCents,
+      cabinetPixFormatted: formatBrlFromCents(unit.pixBasePriceCents),
+      colorAdjustmentCents: unit.colorAdjustmentCents,
+      colorAdjustmentFormatted: formatBrlFromCents(unit.colorAdjustmentCents),
+      kitHardwareCents: unit.equipmentAdjustmentCents,
+      kitHardwareFormatted: formatBrlFromCents(unit.equipmentAdjustmentCents),
+      assemblyServiceCents: unit.assemblyCents,
+      assemblyServiceFormatted: formatBrlFromCents(unit.assemblyCents),
       unitPixCents: unit.unitPixCents,
       unitPixFormatted: formatBrlFromCents(unit.unitPixCents),
       subtotalPixCents,
       subtotalPixFormatted: formatBrlFromCents(subtotalPixCents),
       subtotalCard1xCents: cardSubtotal,
       subtotalCard1xFormatted: formatBrlFromCents(cardSubtotal),
+      subtotalCard10xTotalCents: cardSubtotal10xTotal,
+      subtotalCard10xTotalFormatted: formatBrlFromCents(cardSubtotal10xTotal),
       subtotalCard10xInstallmentCents: cardSubtotal10x,
       subtotalCard10xInstallmentFormatted: formatBrlFromCents(cardSubtotal10x),
-      shippingCents: bestShipping ? bestShipping.valor_cents : 0,
-      shippingFormatted: formatBrlFromCents(bestShipping ? bestShipping.valor_cents : 0),
+      shippingCents,
+      shippingFormatted: formatBrlFromCents(shippingCents),
       totalPixWithShippingCents: totalWithShippingPixCents,
-      totalPixWithShippingFormatted: formatBrlFromCents(totalWithShippingPixCents)
+      totalPixWithShippingFormatted: formatBrlFromCents(totalWithShippingPixCents),
+      totalCard1xWithShippingCents: cardTotalWithShipping1x,
+      totalCard1xWithShippingFormatted: formatBrlFromCents(cardTotalWithShipping1x),
+      totalCard10xTotalWithShippingCents: cardTotalWithShipping10xTotal,
+      totalCard10xTotalWithShippingFormatted: formatBrlFromCents(cardTotalWithShipping10xTotal),
+      totalCard10xInstallmentCents: cardTotalWithShipping10x,
+      totalCard10xInstallmentFormatted: formatBrlFromCents(cardTotalWithShipping10x),
+      allowedPricesCents: Array.from(allowedPricesSet).sort((a, b) => a - b)
     },
     shippingQuotes,
     links: {
@@ -533,7 +862,14 @@ export async function quoteTotemAndShare({
         baseUrl: cleanBase,
         modelQuery: model.slug || model.id,
         colorQuery: color.slug || color.id,
-        step: 1
+        step: monitor || isKit ? 6 : 3,
+        purchaseMode: isKit ? 'kit' : monitor ? 'cabinet' : null,
+        monitorId: monitor?.id || null,
+        removedKitItemIds: removedIdsResolved,
+        cutoutMonitorId: cutoutMonitor?.id || null,
+        printerId: printer?.id || null,
+        readerId: barcodeReader?.id || null,
+        includeAssemblyService: includeAssembly
       }),
       shareCode,
       shareUrl
@@ -555,10 +891,22 @@ export async function createTotemOrder({
     return { ok: false, erro: 'Modelo ou cor não encontrado no catálogo oficial.' };
   }
 
-  const monitor = findOptionalItem(catalog.monitors, payload?.kit_ou_monitor || payload?.monitorId, true);
+  let monitor = findOptionalItem(catalog.monitors, payload?.kit_ou_monitor || payload?.monitorId, true);
+  const cutoutMonitor = payload?.monitor_para_recorte || payload?.cutoutMonitorId
+    ? findOptionalItem((catalog.monitors || []).filter((m) => !m.isKit), payload?.monitor_para_recorte || payload?.cutoutMonitorId, false)
+    : null;
+  const removedList = Array.isArray(payload?.itens_removidos_do_kit)
+    ? payload.itens_removidos_do_kit
+    : Array.isArray(payload?.removedKitItemIds)
+    ? payload.removedKitItemIds
+    : [];
+  if (monitor && Boolean(monitor.isKit) && removedList.length > 0) {
+    monitor = applyRemovedKitItems(monitor, removedList);
+  }
   const printer = findOptionalItem(catalog.printers, payload?.impressora || payload?.printerId, false);
   const reader = findOptionalItem(catalog.barcodeReaders, payload?.leitor || payload?.readerId, false);
   const quantity = Math.max(1, Math.min(100, Math.round(Number(payload?.quantidade || payload?.quantity) || 1)));
+  const isKitOrder = Boolean(monitor && monitor.isKit);
 
   let shippingOptionId = payload?.shipping_option_id || payload?.shippingOptionId || '';
   if (!shippingOptionId && payload?.cep) {
@@ -611,9 +959,19 @@ export async function createTotemOrder({
         colorId: color.id,
         colorName: color.name,
         monitorId: monitor?.id || null,
+        cutoutMonitorId: cutoutMonitor?.id || null,
+        cutoutMonitorName: cutoutMonitor?.displayName || null,
+        ...(isKitOrder && Array.isArray(monitor?.kitItems)
+          ? {
+              kitItems: monitor.kitItems.map((k) => ({
+                id: k.id,
+                selected: !k.paused && k.selected !== false
+              }))
+            }
+          : {}),
         printerId: printer?.id || null,
         readerId: reader?.id || null,
-        includeAssemblyService: Boolean(payload?.incluir_montagem),
+        includeAssemblyService: Boolean(isKitOrder && payload?.incluir_montagem),
         customizationNotes: String(payload?.observacoes || ''),
         quantity
       }
@@ -630,8 +988,8 @@ export async function createTotemOrder({
     });
     if (conciergeRes.status !== 404) {
       const json = await conciergeRes.json().catch(() => ({}));
-      if (conciergeRes.ok && json?.ok) return json;
-      return { ok: false, erro: json?.error || `HTTP ${conciergeRes.status} ao gerar pedido.` };
+      if (conciergeRes.ok && json?.ok) return { ...json, liveVerified: true };
+      return { ok: false, liveVerified: false, erro: json?.error || `HTTP ${conciergeRes.status} ao gerar pedido.` };
     }
   } catch {
     // Segue para rota oficial /api/checkout/order já ativa em produção
@@ -657,6 +1015,7 @@ export async function createTotemOrder({
 
   return {
     ok: true,
+    liveVerified: true,
     orderId: oid,
     orderNumber: order.orderNumber,
     status: order.status,
@@ -704,7 +1063,7 @@ export async function lookupTotemOrderStatus({
     });
     if (res.status !== 404) {
       const json = await res.json().catch(() => ({}));
-      if (res.ok && json?.ok) return json;
+      if (res.ok && json?.ok) return { ...json, liveVerified: true };
     }
   } catch {
     // Fallback abaixo se Concierge ainda estiver pendente de deploy
@@ -720,6 +1079,7 @@ export async function lookupTotemOrderStatus({
     if (res.ok && json?.ok) {
       return {
         ok: true,
+        liveVerified: true,
         count: 1,
         orders: [
           {

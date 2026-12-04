@@ -26,6 +26,9 @@ import {
 
 import { AutoRagTrainer } from '../src/automation-worker/auto-rag-trainer.js';
 import { isEligibleAuthoredMessage } from '../src/api-gateway/inbox-knowledge-analyzer.js';
+import { buildBotRoutingPrompt } from '../src/automation-worker/domain-capabilities.js';
+import AutomationWorker from '../src/automation-worker/agent.js';
+import { supabase } from '../src/supabase.js';
 
 test('image-analyzer: normalizes mime types, placeholders and formats speaker-aware Vision context', () => {
     assert.equal(EMPTY_IMAGE_PLACEHOLDER_PATTERNS.has('📸 imagem / foto'), true);
@@ -52,7 +55,7 @@ test('image-analyzer: normalizes mime types, placeholders and formats speaker-aw
     assert.match(humanWithCaption, /\[Imagem enviada pelo Atendente — Análise Visual \(Gemini Vision\)\]:/);
 
     const prompt = buildImageUnderstandingPrompt();
-    assert.match(prompt, /NUNCA responda perguntas genéricas ignorando a foto/);
+    assert.match(prompt, /NUNCA responda mensagens genéricas ignorando a foto/);
 });
 
 test('image-analyzer: uses gemini-3.8-flash primary, falls back to 2.5-flash on transient error, and persists + publishes realtime', async () => {
@@ -415,4 +418,178 @@ test('auto-rag-trainer & inbox-knowledge-analyzer: enrich outbound human audio +
         media_metadata: {}
     });
     assert.equal(ineligibleImg.eligible, false);
+});
+
+test('totem cart screenshots & contingency fallback: prompts instruct Closer behavior and attribution honors fallback', () => {
+    const visionPrompt = buildImageUnderstandingPrompt();
+    assert.match(visionPrompt, /totem\.xpointsolucoes\.com\.br/);
+    assert.match(visionPrompt, /urg[êe]ncia/i);
+    assert.match(visionPrompt, /FECHAMENTO DE VENDA/);
+
+    const routingPrompt = buildBotRoutingPrompt({
+        candidates: [
+            { id: 'sdr-1', name: 'Qualificador de Leads / SDR', description: 'Recepciona leads' },
+            { id: 'closer-1', name: 'Closer de Vendas', description: 'Fecha pedidos e pagamentos' }
+        ],
+        textMessage: 'Olá! Vi os gabinetes...\n[Imagem enviada pelo Cliente — Análise Visual (Gemini Vision)]: Print do Configurador Oficial totem.xpointsolucoes.com.br Total Atual R$ 6.702,00 no PIX',
+        companySettings: { selectedCategory: 'tecnologia', documentationLink: 'https://totem.xpointsolucoes.com.br' }
+    });
+    assert.match(routingPrompt, /Prints do Configurador\/Carrinho do Site/);
+    assert.match(routingPrompt, /Closer de Vendas/);
+
+    const contingencyAttr = evaluateResponseAttribution({
+        semanticMatches: [
+            {
+                document_name: 'Catálogo Oficial Totem Pro',
+                section: 'Modelos',
+                content: 'Gabinete de Piso R$ 1.790,00',
+                vector_similarity: 0.72
+            }
+        ],
+        queryText: 'Valores do totem',
+        responseText: 'Resposta de contingência',
+        toolExecutionHistory: [{ toolName: 'Consultar_catalogo_totem' }],
+        usedImageVision: true,
+        isContingencyFallback: true
+    });
+    assert.equal(contingencyAttr.response_source, 'Contingência');
+    assert.deepEqual(contingencyAttr.rag_sources, []);
+    assert.deepEqual(contingencyAttr.tools_used, ['Consultar_catalogo_totem']);
+});
+
+test('agent.generateResponse: executes multi-turn parallel tool calls using role user (never role function) and preserves thoughtSignature', async () => {
+    const originalGetGenAI = AutomationWorker.getGenAI;
+    const originalFrom = supabase.from;
+    const originalRpc = supabase.rpc;
+
+    const capturedPayloads = [];
+    let callStep = 0;
+
+    const mockSupabaseFrom = (table) => {
+        if (table === 'companies') {
+            return {
+                select() { return this; },
+                eq() { return this; },
+                single: async () => ({
+                    data: {
+                        name: 'X-Point Soluções',
+                        global_ai_enabled: true,
+                        settings: {
+                            selectedCategory: 'tecnologia',
+                            totem_site_url: 'https://totem.xpointsolucoes.com.br'
+                        }
+                    },
+                    error: null
+                }),
+                maybeSingle: async () => ({ data: null, error: null })
+            };
+        }
+        const queryChain = {
+            select() { return this; },
+            eq() { return this; },
+            neq() { return this; },
+            in() { return this; },
+            is() { return this; },
+            not() { return this; },
+            or() { return this; },
+            ilike() { return this; },
+            filter() { return this; },
+            textSearch() { return this; },
+            order() { return this; },
+            limit() { return this; },
+            maybeSingle: async () => ({ data: null, error: null }),
+            single: async () => ({ data: null, error: null }),
+            then: (resolve) => Promise.resolve({ data: [], error: null }).then(resolve)
+        };
+        return queryChain;
+    };
+
+    try {
+        supabase.from = mockSupabaseFrom;
+        supabase.rpc = async () => ({ data: [], error: null });
+
+        AutomationWorker.getGenAI = () => ({
+            getGenerativeModel: () => ({
+                generateContent: async ({ contents }) => {
+                    capturedPayloads.push(JSON.parse(JSON.stringify(contents)));
+                    callStep++;
+                    if (callStep === 1) {
+                        const candidateParts = [
+                            {
+                                functionCall: { name: 'Buscar_janelas_disponiveis', args: { data_referencia: '2026-12-05' }, id: 'call_1' },
+                                thoughtSignature: 'sig_parallel_1'
+                            },
+                            {
+                                functionCall: { name: 'Buscar_agendamentos_do_contato', args: {}, id: 'call_2' },
+                                thoughtSignature: 'sig_parallel_2'
+                            }
+                        ];
+                        return {
+                            response: {
+                                candidates: [{ content: { parts: candidateParts } }],
+                                functionCalls: () => candidateParts.map((p) => p.functionCall),
+                                text: () => ''
+                            }
+                        };
+                    }
+                    return {
+                        response: {
+                            candidates: [{ content: { parts: [{ text: 'Vi sua configuração! Prefere fechar no PIX ou Cartão 10x, e qual seu CEP e urgência de entrega?' }] } }],
+                            functionCalls: () => [],
+                            text: () => 'Vi sua configuração! Prefere fechar no PIX ou Cartão 10x, e qual seu CEP e urgência de entrega?'
+                        }
+                    };
+                }
+            })
+        });
+
+        let attrResult = null;
+        const reply = await AutomationWorker.generateResponse({
+            tenantId: 'tenant-test-38',
+            instanceId: 'simulador',
+            conversationId: null,
+            textMessage: 'Mandei print do carrinho R$ 6.702,00 no PIX',
+            botSettings: {
+                id: 'closer-1',
+                name: 'Closer de Vendas',
+                is_simulation: true,
+                systemPrompt: 'Closer Totem Pro'
+            },
+            history: [
+                { role: 'user', parts: [{ text: 'Oi' }] },
+                { role: 'model', parts: [{ text: 'Olá! Como posso ajudar?' }] }
+            ],
+            mediaItems: [
+                { messageType: 'image', base64Image: Buffer.from('img').toString('base64'), mimeType: 'image/png' }
+            ],
+            onAttribution: (a) => { attrResult = a; }
+        });
+
+        assert.equal(callStep, 2);
+        assert.match(reply, /PIX ou Cartão 10x/);
+        assert.equal(attrResult?.response_source, 'IA + Sistema');
+        assert.deepEqual(attrResult?.tools_used, ['Buscar_janelas_disponiveis', 'Buscar_agendamentos_do_contato']);
+
+        const secondContents = capturedPayloads[1];
+        assert.equal(secondContents.some((turn) => turn.role === 'function'), false);
+
+        const initialUserTurn = secondContents.find((t) => t.role === 'user' && t.parts.some((p) => p.inlineData));
+        assert.ok(initialUserTurn, 'expected inlineData on initial user turn');
+
+        const modelToolTurn = secondContents.find((t) => t.role === 'model' && t.parts.some((p) => p.functionCall));
+        assert.equal(modelToolTurn.parts[0].thoughtSignature, 'sig_parallel_1');
+        assert.equal(modelToolTurn.parts[1].thoughtSignature, 'sig_parallel_2');
+
+        const fnRespTurn = secondContents[secondContents.length - 1];
+        assert.equal(fnRespTurn.role, 'user');
+        assert.equal(fnRespTurn.parts.length, 2);
+        assert.equal(fnRespTurn.parts[0].functionResponse.name, 'Buscar_janelas_disponiveis');
+        assert.equal(fnRespTurn.parts[0].functionResponse.id, 'call_1');
+        assert.equal(fnRespTurn.parts[1].functionResponse.name, 'Buscar_agendamentos_do_contato');
+        assert.equal(fnRespTurn.parts[1].functionResponse.id, 'call_2');
+    } finally {
+        AutomationWorker.getGenAI = originalGetGenAI;
+        supabase.from = originalFrom;
+        supabase.rpc = originalRpc;
+    }
 });

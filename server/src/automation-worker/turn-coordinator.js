@@ -85,8 +85,31 @@ export function evaluateResponseAttribution({
     usedImageVision = false,
     usedAudioTranscript = false,
     usedMemoryHistory = false,
-    usedReasoningCorrections = false
+    usedReasoningCorrections = false,
+    isContingencyFallback = false
 } = {}) {
+    if (isContingencyFallback) {
+        return {
+            response_source: 'Contingência',
+            rag_sources: [],
+            tools_used: Array.from(
+                new Set(
+                    (Array.isArray(toolExecutionHistory) ? toolExecutionHistory : [])
+                        .map((t) => String(t?.toolName || '').trim())
+                        .filter(Boolean)
+                )
+            ),
+            retrieved_chunks_count: Array.isArray(semanticMatches) ? semanticMatches.length : 0,
+            grounded_chunks_count: 0,
+            multimodal_context: {
+                used_image_vision: Boolean(usedImageVision),
+                used_audio_transcript: Boolean(usedAudioTranscript),
+                used_memory_history: Boolean(usedMemoryHistory),
+                used_reasoning_corrections: Boolean(usedReasoningCorrections)
+            }
+        };
+    }
+
     const queryTokens = new Set(tokenizeForAttribution(queryText));
     const replyTokens = new Set(tokenizeForAttribution(responseText));
 

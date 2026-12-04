@@ -5,11 +5,13 @@ import {
   resolveBotDomainCapabilities
 } from '../src/automation-worker/domain-capabilities.js';
 import {
+  applyRemovedKitItems,
   buildConfiguratorUrl,
   calculateUnitBreakdownFromCatalog,
   canonicalizeColorParam,
   canonicalizeModelParam,
   createTotemOrder,
+  getCatalogSummary,
   quoteShipping,
   quoteTotemAndShare,
   syncTotemProCatalogToRag
@@ -118,14 +120,24 @@ test('totem-pro-integration slug resolution, price breakdown, fallback quote + s
     'https://totem.xpointsolucoes.com.br/monte-seu-totem?modelo=cabinet-floor&etapa=2&cor=color-black'
   );
 
-  const unit = calculateUnitBreakdownFromCatalog({
+  const unitOnlyCabinet = calculateUnitBreakdownFromCatalog({
     model: MOCK_CATALOG.cabinetModels[1],
     color: MOCK_CATALOG.colors[1],
+    includeAssemblyService: true // Sem Kit não cobra taxa de montagem (+ R$ 999,00 é exclusivo para Kit)
+  });
+  // 179000 + 18000 = 197000 cents (R$ 1.970,00 PIX)
+  assert.equal(unitOnlyCabinet.unitPixCents, 197000);
+  assert.equal(unitOnlyCabinet.assemblyCents, 0);
+
+  const unitWithKitAndAssembly = calculateUnitBreakdownFromCatalog({
+    model: MOCK_CATALOG.cabinetModels[1],
+    color: MOCK_CATALOG.colors[1],
+    monitor: MOCK_CATALOG.monitors[0],
     includeAssemblyService: true
   });
-  // 179000 + 18000 + 99900 = 296900 cents (R$ 2.969,00 PIX)
-  assert.equal(unit.unitPixCents, 296900);
-  assert.equal(unit.card1xTotalCents, Math.ceil(296900 / 0.95));
+  // 179000 + 18000 + 350000 + 99900 = 646900 cents (R$ 6.469,00 PIX)
+  assert.equal(unitWithKitAndAssembly.unitPixCents, 646900);
+  assert.equal(unitWithKitAndAssembly.card1xTotalCents, Math.ceil(646900 / 0.95));
 
   const mockFetch = async (url, init = {}) => {
     const u = String(url);
@@ -256,4 +268,98 @@ test('totem-pro-integration slug resolution, price breakdown, fallback quote + s
   assert.equal(insertedDocs[0].status, 'ready');
   assert.ok(insertedChunks.length >= 1);
   assert.equal(insertedChunks[0].metadata.source, 'totem_pro_catalog_sync');
+});
+
+test('applyRemovedKitItems and modular quoteTotemAndShare adjust hardware and assembly rules precisely', async () => {
+  const fullGrasepKit = {
+    id: 'kit-grasep-215-i7',
+    displayName: 'Kit de Montagem — All-in-One Grasep 21,5" Touch Core i7',
+    isKit: true,
+    priceAdjustmentCents: 379300,
+    active: true,
+    kitItems: [
+      { id: 'kit-monitor-grasep-dai25t', name: 'PC All-in-One Grasep 21,5"', category: 'monitor', priceCents: 298000, selected: true },
+      { id: 'KIT-IMP-001', name: 'IMPRESSORA PDV - VT-8360', category: 'printer', priceCents: 45000, selected: true },
+      { id: 'KIT-COOL-002', name: 'Cooler', category: 'accessory', priceCents: 36300, selected: true }
+    ]
+  };
+
+  const withoutPrinter = applyRemovedKitItems(fullGrasepKit, ['impressora']);
+  assert.equal(withoutPrinter.priceAdjustmentCents, 334300);
+  assert.equal(withoutPrinter.kitItems.find((k) => k.id === 'KIT-IMP-001').selected, false);
+
+  const nonKitUnit = calculateUnitBreakdownFromCatalog({
+    model: MOCK_CATALOG.cabinetModels[0],
+    color: MOCK_CATALOG.colors[0],
+    monitor: { id: 'mon-grasep-dai25t', displayName: 'Grasep 21.5"', isKit: false, priceAdjustmentCents: 0 },
+    includeAssemblyService: true // Deve ser ignorado em Apenas Gabinete
+  });
+  assert.equal(nonKitUnit.assemblyCents, 0);
+  assert.equal(nonKitUnit.unitPixCents, 99000);
+
+  const customUrl = buildConfiguratorUrl({
+    modelQuery: 'parede',
+    colorQuery: 'branco',
+    step: 6,
+    purchaseMode: 'kit',
+    monitorId: 'kit-grasep-215-i7',
+    removedKitItemIds: ['KIT-IMP-001'],
+    includeAssemblyService: true
+  });
+  assert.ok(customUrl.includes('modo=kit'));
+  assert.ok(customUrl.includes('kitRemovidos=KIT-IMP-001'));
+  assert.ok(customUrl.includes('montagem=1'));
+
+  const mockGrasepFetch = async (url, init = {}) => {
+    const cleanUrl = String(url);
+    if (cleanUrl.endsWith('/api/integrations/ai-concierge')) {
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    }
+    if (cleanUrl.endsWith('/api/catalog')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        source: 'mock_live_grasep',
+        data: {
+          ...MOCK_CATALOG,
+          monitors: [fullGrasepKit]
+        }
+      }), { status: 200 });
+    }
+    if (cleanUrl.endsWith('/api/carts/share')) {
+      const body = JSON.parse(init.body || '{}');
+      return new Response(JSON.stringify({
+        ok: true,
+        shareCode: 'MNT-CUSTOM1',
+        shareUrl: 'https://totem.xpointsolucoes.com.br/montagem/MNT-CUSTOM1',
+        echoedKitItemsCount: body?.items?.[0]?.kitItems?.length || 0
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  };
+
+  const catSummary = await getCatalogSummary({ baseUrl: 'https://mock-grasep.local', fetchImpl: mockGrasepFetch });
+  assert.equal(catSummary.ok, true);
+  assert.equal(catSummary.liveVerified, true);
+  assert.ok(catSummary.valores_combinados_autorizados_cents.includes(99000));
+  assert.ok(catSummary.valores_combinados_autorizados_cents.includes(478300));
+  assert.ok(catSummary.valores_combinados_autorizados_cents.includes(578200));
+
+  const modularQuote = await quoteTotemAndShare({
+    baseUrl: 'https://mock-grasep.local',
+    modelQuery: 'parede',
+    colorQuery: 'branco',
+    purchaseMode: 'kit',
+    monitorQuery: 'kit-grasep-215-i7',
+    removedKitItemIds: ['impressora'],
+    includeAssemblyService: false,
+    fetchImpl: mockGrasepFetch
+  });
+
+  assert.equal(modularQuote.ok, true);
+  assert.equal(modularQuote.liveVerified, true);
+  assert.equal(modularQuote.configuration.shipsDisassembled, true);
+  assert.equal(modularQuote.pricing.unitPixCents, 433300);
+  assert.ok(modularQuote.pricing.allowedPricesCents.includes(433300));
+  assert.ok(modularQuote.pricing.allowedPricesCents.includes(45000));
+  assert.ok(modularQuote.links.configuratorUrl.includes('kitRemovidos=KIT-IMP-001'));
 });
