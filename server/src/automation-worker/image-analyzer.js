@@ -1,5 +1,10 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { resolveServerOrTenantGeminiKey } from '../utils/geminiVault.js';
+import {
+    STANDALONE_TENANT_ID,
+    resolveEffectiveInboxAiEnabled,
+    resolveEffectiveConversationAiActive
+} from './domain-capabilities.js';
 
 export const EMPTY_IMAGE_PLACEHOLDER_PATTERNS = new Set([
     '📸 imagem / foto',
@@ -261,9 +266,213 @@ async function persistImageAnalysisMetadata({
     return updatedMsg;
 }
 
+async function _loadAutoVisionCompanyAndInstance({
+    supabase = null,
+    tenantId = null,
+    instanceId = null,
+    companyData = null,
+    instanceConfig = null,
+    logger = console
+} = {}) {
+    let resolvedCompany = companyData;
+    let resolvedInstance = instanceConfig;
+
+    if (supabase && typeof supabase.from === 'function') {
+        if (!resolvedCompany) {
+            try {
+                const { data, error } = await supabase
+                    .from('companies')
+                    .select('global_ai_enabled, settings')
+                    .eq('id', tenantId)
+                    .maybeSingle();
+                if (error) {
+                    logger?.warn?.(`[ImageAnalyzer] Erro ao verificar IA ON da empresa ${tenantId} (fail-closed): ${error.message}`);
+                    return { failed: true, resolvedCompany: null, resolvedInstance: null };
+                }
+                resolvedCompany = data || null;
+            } catch (err) {
+                logger?.warn?.(`[ImageAnalyzer] Exceção ao verificar IA ON da empresa ${tenantId} (fail-closed): ${err?.message || err}`);
+                return { failed: true, resolvedCompany: null, resolvedInstance: null };
+            }
+        }
+
+        if (!resolvedInstance) {
+            try {
+                const { data } = await supabase
+                    .from('whatsapp_instances')
+                    .select('settings')
+                    .eq('id', instanceId)
+                    .maybeSingle();
+                resolvedInstance = data || null;
+            } catch (_) {
+                resolvedInstance = null;
+            }
+        }
+    }
+
+    return { failed: false, resolvedCompany, resolvedInstance };
+}
+
+/**
+ * Verifica com segurança (fail-closed) se a caixa (`instanceId`) do tenant está com IA ON.
+ */
+export async function isInboxAiEnabledForAutoVision({
+    supabase = null,
+    tenantId = null,
+    instanceId = null,
+    companyData = null,
+    instanceConfig = null,
+    logger = console
+} = {}) {
+    if (!tenantId || tenantId === STANDALONE_TENANT_ID || !instanceId) {
+        return false;
+    }
+
+    const { failed, resolvedCompany, resolvedInstance } = await _loadAutoVisionCompanyAndInstance({
+        supabase,
+        tenantId,
+        instanceId,
+        companyData,
+        instanceConfig,
+        logger
+    });
+    if (failed) return false;
+
+    return resolveEffectiveInboxAiEnabled({
+        tenantId,
+        instanceId,
+        companyData: resolvedCompany,
+        instanceConfig: resolvedInstance,
+        requireExplicitCompanyGlobal: true
+    });
+}
+
+/**
+ * Verifica com segurança (fail-closed) se a I.A. está ATIVA tanto na caixa (`IA ON`)
+ * quanto na conversa específica (não pausada temporariamente/definitivamente, não em atendimento humano,
+ * não adiada/encerrada e dentro do Sandbox caso ativo).
+ */
+export async function checkConversationAiActiveForAutoVision({
+    supabase = null,
+    tenantId = null,
+    instanceId = null,
+    conversationId = null,
+    contactId = null,
+    phone = null,
+    jid = null,
+    companyData = null,
+    instanceConfig = null,
+    conversationData = null,
+    contactData = null,
+    isMemHumanPaused = false,
+    isDbHumanGuarded = false,
+    hasHumanOutboundInBatch = false,
+    requireConversationRecord = true,
+    logger = console
+} = {}) {
+    if (!tenantId || tenantId === STANDALONE_TENANT_ID || !instanceId) {
+        return { active: false, reason: 'inbox_ai_disabled' };
+    }
+
+    const { failed, resolvedCompany, resolvedInstance } = await _loadAutoVisionCompanyAndInstance({
+        supabase,
+        tenantId,
+        instanceId,
+        companyData,
+        instanceConfig,
+        logger
+    });
+    if (failed) {
+        return { active: false, reason: 'company_lookup_failed' };
+    }
+
+    const inboxEnabled = resolveEffectiveInboxAiEnabled({
+        tenantId,
+        instanceId,
+        companyData: resolvedCompany,
+        instanceConfig: resolvedInstance,
+        requireExplicitCompanyGlobal: true
+    });
+    if (!inboxEnabled) {
+        return {
+            active: false,
+            reason: 'inbox_ai_disabled',
+            companyData: resolvedCompany,
+            instanceConfig: resolvedInstance
+        };
+    }
+
+    let resolvedConversation = conversationData;
+    let resolvedContact = contactData;
+
+    if (supabase && typeof supabase.from === 'function') {
+        if (!resolvedConversation && conversationId) {
+            try {
+                const { data, error } = await supabase
+                    .from('conversations')
+                    .select('id, contact_id, status, ai_paused, ai_paused_manually, snoozed_until')
+                    .eq('id', conversationId)
+                    .maybeSingle();
+                if (error) {
+                    logger?.warn?.(`[ImageAnalyzer] Erro ao verificar status da conversa ${conversationId} (fail-closed): ${error.message}`);
+                    return { active: false, reason: 'conversation_lookup_failed' };
+                }
+                resolvedConversation = data || null;
+            } catch (err) {
+                logger?.warn?.(`[ImageAnalyzer] Exceção ao verificar conversa ${conversationId} (fail-closed): ${err?.message || err}`);
+                return { active: false, reason: 'conversation_lookup_failed' };
+            }
+        }
+
+        const effectiveContactId = contactId || resolvedConversation?.contact_id || null;
+        if (!resolvedContact && effectiveContactId) {
+            try {
+                const { data } = await supabase
+                    .from('contacts')
+                    .select('id, phone, whatsapp_jid, bot_status, bot_paused_until')
+                    .eq('id', effectiveContactId)
+                    .maybeSingle();
+                resolvedContact = data || null;
+            } catch (_) {
+                resolvedContact = null;
+            }
+        }
+    }
+
+    const checkResult = resolveEffectiveConversationAiActive({
+        tenantId,
+        instanceId,
+        companyData: resolvedCompany,
+        instanceConfig: resolvedInstance,
+        conversationId,
+        conversationData: resolvedConversation,
+        contactData: resolvedContact,
+        phone,
+        jid,
+        isMemHumanPaused,
+        isDbHumanGuarded,
+        hasHumanOutboundInBatch,
+        requireConversationRecord
+    });
+
+    return {
+        ...checkResult,
+        companyData: resolvedCompany,
+        instanceConfig: resolvedInstance,
+        conversationData: resolvedConversation,
+        contactData: resolvedContact
+    };
+}
+
+export async function isConversationAiActiveForAutoVision(params = {}) {
+    const res = await checkConversationAiActiveForAutoVision(params);
+    return res.active === true;
+}
+
 /**
  * Analisa automaticamente uma imagem enviada no chat (caso ainda não possua `media_metadata.image_analysis`),
  * persiste em `messages.media_metadata` e notifica o inbox em tempo real.
+ * Por padrão exige que a caixa (`instanceId`) esteja com IA ON E a conversa ativa (fail-closed), salvo `manualOverride: true`.
  */
 export async function analyzeAndPersistImageMessage({
     supabase = null,
@@ -271,6 +480,9 @@ export async function analyzeAndPersistImageMessage({
     tenantId,
     instanceId = null,
     conversationId = null,
+    contactId = null,
+    phone = null,
+    jid = null,
     messageId = null,
     whatsappMessageId = null,
     mediaUrl = '',
@@ -281,6 +493,14 @@ export async function analyzeAndPersistImageMessage({
     mediaMetadata = null,
     caption = '',
     speakerRole = 'client',
+    manualOverride = false,
+    companyData = null,
+    instanceConfig = null,
+    conversationData = null,
+    contactData = null,
+    isMemHumanPaused = false,
+    isDbHumanGuarded = false,
+    hasHumanOutboundInBatch = false,
     fetchFn = fetch,
     generateContentFn = null,
     resolveKeyFn = resolveServerOrTenantGeminiKey,
@@ -303,6 +523,37 @@ export async function analyzeAndPersistImageMessage({
             aiText: formatImageAnalysisForAi(cachedAnalysis, { caption: effectiveCaption, speakerRole }),
             reusedExisting: true
         };
+    }
+
+    if (!manualOverride) {
+        const visionAccess = await checkConversationAiActiveForAutoVision({
+            supabase,
+            tenantId,
+            instanceId,
+            conversationId,
+            contactId,
+            phone,
+            jid,
+            companyData,
+            instanceConfig,
+            conversationData,
+            contactData,
+            isMemHumanPaused,
+            isDbHumanGuarded,
+            hasHumanOutboundInBatch,
+            requireConversationRecord: true,
+            logger
+        });
+        if (!visionAccess.active) {
+            const skippedReason = visionAccess.reason || 'conversation_ai_paused';
+            logger?.info?.(`[ImageAnalyzer] Leitura visual automática ignorada (${skippedReason}) — caixa ${instanceId || 'desconhecida'} / conversa ${conversationId || 'desconhecida'}.`);
+            return {
+                analysis: null,
+                aiText: formatImageAnalysisForAi('', { caption: effectiveCaption, speakerRole }),
+                reusedExisting: false,
+                skippedReason
+            };
+        }
     }
 
     let resolvedMediaUrl = mediaUrl;

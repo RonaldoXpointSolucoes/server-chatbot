@@ -47,7 +47,8 @@ import {
 import {
   isExplicitNonFoodCategory,
   resolveBotDomainCapabilities,
-  buildBotRoutingPrompt
+  buildBotRoutingPrompt,
+  resolveEffectiveInboxAiEnabled
 } from './domain-capabilities.js';
 import {
   resolveTotemSiteBaseUrl,
@@ -72,6 +73,7 @@ import {
 } from './audio-transcriber.js';
 import {
   analyzeAndPersistImageMessage,
+  checkConversationAiActiveForAutoVision,
   buildImageUnderstandingPrompt,
   loadImageBase64
 } from './image-analyzer.js';
@@ -2508,8 +2510,24 @@ class AutomationWorker {
         if (!job || !Array.isArray(job.inboundItems) || job.inboundItems.length === 0) {
             return;
         }
-        const { tenantId, instanceId, conversationId } = job.params || {};
+        const { tenantId, instanceId, conversationId, contactId, phone, jid } = job.params || {};
         let realtimeClient = null;
+        const hasPendingImages = job.inboundItems.some(
+            (it) => it && it.messageType === 'image' && !it.imageAnalysis && (it.mediaUrl || it.messageId || it.whatsappMessageId)
+        );
+        const visionAccess = hasPendingImages
+            ? await checkConversationAiActiveForAutoVision({
+                supabase,
+                tenantId,
+                instanceId,
+                conversationId,
+                contactId,
+                phone,
+                jid
+            })
+            : { active: false };
+        const allowImageVision = visionAccess.active === true;
+
         for (let i = 0; i < job.inboundItems.length; i++) {
             const item = job.inboundItems[i];
             if (!item) continue;
@@ -2547,7 +2565,7 @@ class AutomationWorker {
                 } catch (err) {
                     console.warn(`[AutomationWorker] Aviso na transcrição fallback de áudio (${item.whatsappMessageId || item.messageId || 'sem_id'}):`, err?.message || err);
                 }
-            } else if (looksLikeImage && !item.imageAnalysis && (item.mediaUrl || item.messageId || item.whatsappMessageId)) {
+            } else if (looksLikeImage && allowImageVision && !item.imageAnalysis && (item.mediaUrl || item.messageId || item.whatsappMessageId)) {
                 try {
                     if (!realtimeClient) {
                         realtimeClient = (await import('../realtime-publisher/index.js')).default;
@@ -2558,6 +2576,9 @@ class AutomationWorker {
                         tenantId,
                         instanceId,
                         conversationId,
+                        contactId,
+                        phone,
+                        jid,
                         messageId: item.messageId,
                         whatsappMessageId: item.whatsappMessageId,
                         mediaUrl: item.mediaUrl,
@@ -2566,7 +2587,11 @@ class AutomationWorker {
                         textMessage: item.rawText,
                         mediaMetadata: item.mediaMetadata,
                         caption: item.rawText,
-                        speakerRole: 'client'
+                        speakerRole: 'client',
+                        companyData: visionAccess.companyData || null,
+                        instanceConfig: visionAccess.instanceConfig || null,
+                        conversationData: visionAccess.conversationData || null,
+                        contactData: visionAccess.contactData || null
                     });
                     if (imgRes?.analysis) {
                         item.imageAnalysis = imgRes.analysis;
@@ -2863,12 +2888,14 @@ class AutomationWorker {
             // Carrega as variáveis globais da empresa
             companyName = '';
             companySettings = {};
+            let companyData = null;
             try {
-                const { data: companyData } = await supabase
+                const { data: loadedCompany } = await supabase
                     .from('companies')
                     .select('name, settings, global_ai_enabled')
                     .eq('id', tenantId)
                     .single();
+                companyData = loadedCompany || null;
 
                 if (companyData) {
                     companyName = companyData.name || '';
@@ -3133,13 +3160,26 @@ class AutomationWorker {
 
             // Self-healing de memória multimodal da sessão: se existir imagem ainda sem análise ou áudio sem transcrição
             // na sessão ativa (ex: enviados antes desta atualização), enriquece até 2 itens recentes para memória completa.
+            // Leitura visual de imagens só ocorre quando a caixa está com IA ON E a conversa específica está com IA ativa.
             if (activeSessionMsgs.length > 0 && tenantId && conversationId) {
+                const sessionVisionAccess = await checkConversationAiActiveForAutoVision({
+                    supabase,
+                    tenantId,
+                    instanceId: safeInboxInstanceId,
+                    conversationId,
+                    contactId: contactInfo?.id || contactId || null,
+                    phone: contactInfo?.phone || phone || null,
+                    jid,
+                    companyData,
+                    contactData: contactInfo || null
+                });
+                const allowImageVisionInSession = sessionVisionAccess.active === true;
                 let healedCount = 0;
                 for (let idx = activeSessionMsgs.length - 1; idx >= 0 && healedCount < 2; idx--) {
                     const sm = activeSessionMsgs[idx];
                     if (!sm || !sm.media_url) continue;
                     const speakerRole = resolveSpeakerRoleFromMessageRow(sm);
-                    if (sm.message_type === 'image' && !sm.media_metadata?.image_analysis) {
+                    if (sm.message_type === 'image' && allowImageVisionInSession && !sm.media_metadata?.image_analysis) {
                         healedCount++;
                         try {
                             const imgHeal = await analyzeAndPersistImageMessage({
@@ -3147,6 +3187,9 @@ class AutomationWorker {
                                 tenantId,
                                 instanceId: safeInboxInstanceId,
                                 conversationId,
+                                contactId: contactInfo?.id || contactId || null,
+                                phone: contactInfo?.phone || phone || null,
+                                jid,
                                 messageId: sm.id,
                                 mediaUrl: sm.media_url,
                                 mimeType: sm.media_metadata?.mime_type || '',
@@ -3154,7 +3197,11 @@ class AutomationWorker {
                                 textMessage: sm.text_content,
                                 mediaMetadata: sm.media_metadata,
                                 caption: sm.text_content,
-                                speakerRole
+                                speakerRole,
+                                companyData: sessionVisionAccess.companyData || companyData,
+                                instanceConfig: sessionVisionAccess.instanceConfig || null,
+                                conversationData: sessionVisionAccess.conversationData || null,
+                                contactData: sessionVisionAccess.contactData || contactInfo || null
                             });
                             if (imgHeal?.mediaMetadata) {
                                 sm.media_metadata = imgHeal.mediaMetadata;

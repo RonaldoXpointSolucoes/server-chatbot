@@ -14,7 +14,10 @@ import {
     resolveSpeakerRoleFromMessageRow,
     isAudioMessageNeedingTranscription
 } from './audio-transcriber.js';
-import { analyzeAndPersistImageMessage } from './image-analyzer.js';
+import {
+    analyzeAndPersistImageMessage,
+    checkConversationAiActiveForAutoVision
+} from './image-analyzer.js';
 
 const DEFAULT_PRIMARY_RAG_MODEL = 'gemini-3.8-flash';
 const DEFAULT_FALLBACK_RAG_MODEL = 'gemini-2.5-flash';
@@ -112,9 +115,14 @@ export class AutoRagTrainer {
         instanceId,
         messages,
         transcribeFn,
-        analyzeImageFn
+        analyzeImageFn,
+        companyData = null,
+        instanceConfig = null,
+        conversationData = null,
+        contactData = null
     }) {
         let enrichedCount = 0;
+        let cachedVisionAccess = null;
         for (const m of messages) {
             if (!m || enrichedCount >= MAX_MEDIA_ENRICH_PER_TRAINING_RUN) continue;
             if (!m.media_url) continue;
@@ -146,6 +154,21 @@ export class AutoRagTrainer {
                     }
                 } catch (_) {}
             } else if (m.message_type === 'image' && !m.media_metadata?.image_analysis) {
+                if (cachedVisionAccess === null) {
+                    cachedVisionAccess = await checkConversationAiActiveForAutoVision({
+                        supabase,
+                        tenantId,
+                        instanceId,
+                        conversationId,
+                        companyData,
+                        instanceConfig,
+                        conversationData,
+                        contactData
+                    });
+                }
+                if (!cachedVisionAccess.active) {
+                    continue;
+                }
                 enrichedCount++;
                 try {
                     const imgRes = await analyzeImageFn({
@@ -161,7 +184,11 @@ export class AutoRagTrainer {
                         textMessage: m.text_content || '',
                         mediaMetadata: m.media_metadata || null,
                         caption: m.text_content || '',
-                        speakerRole
+                        speakerRole,
+                        companyData: cachedVisionAccess.companyData || companyData,
+                        instanceConfig: cachedVisionAccess.instanceConfig || instanceConfig,
+                        conversationData: cachedVisionAccess.conversationData || conversationData,
+                        contactData: cachedVisionAccess.contactData || contactData
                     });
                     if (imgRes?.mediaMetadata) {
                         m.media_metadata = imgRes.mediaMetadata;

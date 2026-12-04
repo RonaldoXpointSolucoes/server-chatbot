@@ -85,6 +85,46 @@ test('image-analyzer: uses gemini-3.8-flash primary, falls back to 2.5-flash on 
     const realtimeEvents = [];
     const mockSupabase = {
         from(table) {
+            if (table === 'companies') {
+                return {
+                    select() { return this; },
+                    eq() { return this; },
+                    maybeSingle: async () => ({
+                        data: { global_ai_enabled: true, settings: {} },
+                        error: null
+                    })
+                };
+            }
+            if (table === 'whatsapp_instances') {
+                return {
+                    select() { return this; },
+                    eq() { return this; },
+                    maybeSingle: async () => ({
+                        data: { settings: { bot_active: true, chat_enabled: true } },
+                        error: null
+                    })
+                };
+            }
+            if (table === 'conversations') {
+                return {
+                    select() { return this; },
+                    eq() { return this; },
+                    maybeSingle: async () => ({
+                        data: { id: 'conv-1', contact_id: 'contact-1', status: 'bot', ai_paused: false, snoozed_until: null },
+                        error: null
+                    })
+                };
+            }
+            if (table === 'contacts') {
+                return {
+                    select() { return this; },
+                    eq() { return this; },
+                    maybeSingle: async () => ({
+                        data: { id: 'contact-1', bot_status: 'active', bot_paused_until: null },
+                        error: null
+                    })
+                };
+            }
             assert.equal(table, 'messages');
             return {
                 update(payload) {
@@ -315,11 +355,57 @@ test('auto-rag-trainer & inbox-knowledge-analyzer: enrich outbound human audio +
 
     const mockSupabase = {
         from(table) {
+            if (table === 'companies') {
+                return {
+                    select() { return this; },
+                    eq() { return this; },
+                    maybeSingle: async () => ({
+                        data: {
+                            global_ai_enabled: false,
+                            settings: {
+                                inbox_ai_overrides: {
+                                    'inst-comercial-xpoint': true
+                                }
+                            }
+                        },
+                        error: null
+                    })
+                };
+            }
+            if (table === 'whatsapp_instances') {
+                return {
+                    select() { return this; },
+                    eq() { return this; },
+                    maybeSingle: async () => ({
+                        data: { settings: { bot_active: true, chat_enabled: true } },
+                        error: null
+                    })
+                };
+            }
             if (table === 'conversations') {
                 return {
                     select() { return this; },
                     eq() { return this; },
-                    maybeSingle: async () => ({ data: { instance_id: 'inst-comercial-xpoint' }, error: null })
+                    maybeSingle: async () => ({
+                        data: {
+                            instance_id: 'inst-comercial-xpoint',
+                            contact_id: 'contact-5571',
+                            status: 'bot',
+                            ai_paused: false,
+                            snoozed_until: null
+                        },
+                        error: null
+                    })
+                };
+            }
+            if (table === 'contacts') {
+                return {
+                    select() { return this; },
+                    eq() { return this; },
+                    maybeSingle: async () => ({
+                        data: { id: 'contact-5571', bot_status: 'active', bot_paused_until: null },
+                        error: null
+                    })
                 };
             }
             if (table === 'messages') {

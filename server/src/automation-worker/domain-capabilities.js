@@ -1,3 +1,5 @@
+export const STANDALONE_TENANT_ID = '00000000-0000-0000-0000-000000000000';
+
 export const FOOD_DOMAIN_ENDPOINTS = ['cardapio', 'adicionais', 'pedido', 'pix', 'status'];
 export const ALL_FOOD_FALLBACK_ENDPOINTS = [
   'cardapio',
@@ -193,4 +195,177 @@ ${routingRules}
 ${orchestratorInstructions ? `\nDiretrizes adicionais do Orquestrador:\n${orchestratorInstructions}\n` : ''}
 
 ${responseInstruction}`;
+}
+
+/**
+ * Resolves whether Generative AI ("IA ON") is effectively active for a specific inbox.
+ * Matches panel precedence (`MainSidebar` / `ChatDashboard`):
+ * 1. Returns `false` if `tenantId` is missing/standalone or `instanceId` is missing.
+ * 2. Returns `false` if `instanceConfig` disables bots (`bot_active === false` or API-only without chat).
+ * 3. Explicit boolean `companyData.settings.inbox_ai_overrides[instanceId]` overrides `global_ai_enabled`.
+ * 4. Otherwise falls back to `companyData.global_ai_enabled === true` (or `!== false` when `requireExplicitCompanyGlobal` is false).
+ */
+export function resolveEffectiveInboxAiEnabled({
+  tenantId = null,
+  instanceId = null,
+  companyData = null,
+  instanceConfig = null,
+  requireExplicitCompanyGlobal = true
+} = {}) {
+  if (!tenantId || tenantId === STANDALONE_TENANT_ID) {
+    return false;
+  }
+  if (!instanceId) {
+    return false;
+  }
+
+  if (instanceConfig && typeof instanceConfig === 'object') {
+    const icSettings =
+      instanceConfig.settings && typeof instanceConfig.settings === 'object'
+        ? instanceConfig.settings
+        : instanceConfig;
+    const isExclusivelyApiOnly = icSettings.is_api_only === true && icSettings.chat_enabled !== true;
+    const botActive = icSettings.bot_active !== false && !isExclusivelyApiOnly;
+    if (!botActive) {
+      return false;
+    }
+  }
+
+  if (!companyData || typeof companyData !== 'object') {
+    return false;
+  }
+
+  const inboxOverrides = companyData?.settings?.inbox_ai_overrides;
+  const hasInboxOverride =
+    Boolean(inboxOverrides) &&
+    typeof inboxOverrides === 'object' &&
+    typeof inboxOverrides[instanceId] === 'boolean';
+
+  if (hasInboxOverride) {
+    return inboxOverrides[instanceId] === true;
+  }
+
+  if (requireExplicitCompanyGlobal) {
+    return companyData.global_ai_enabled === true;
+  }
+  return companyData.global_ai_enabled !== false;
+}
+
+export function parseInboxTestNumbers(botTestNumbers = '') {
+  return String(botTestNumbers || '')
+    .split(',')
+    .map((n) => n.replace(/\D/g, ''))
+    .filter((n) => n.length > 0);
+}
+
+export function isPhoneInSandboxWhitelist(phoneOrJid = '', botTestNumbers = '') {
+  const testNumbers = parseInboxTestNumbers(botTestNumbers);
+  if (testNumbers.length === 0) {
+    return { hasSandbox: false, allowed: true };
+  }
+  const cleanPhone = String(phoneOrJid || '')
+    .split('@')[0]
+    .split(':')[0]
+    .replace(/\D/g, '');
+  if (!cleanPhone) {
+    return { hasSandbox: true, allowed: false };
+  }
+  const allowed = testNumbers.some(
+    (tn) => cleanPhone.endsWith(tn) || tn.endsWith(cleanPhone)
+  );
+  return { hasSandbox: true, allowed };
+}
+
+/**
+ * Resolves whether Generative AI is actively enabled right now for a SPECIFIC conversation.
+ * Requires BOTH inbox IA ON and active conversation state (not temporary/definitive pause,
+ * not handled manually in 'open' status, not snoozed, and matching sandbox whitelist if set).
+ */
+export function resolveEffectiveConversationAiActive({
+  tenantId = null,
+  instanceId = null,
+  companyData = null,
+  instanceConfig = null,
+  conversationId = null,
+  conversationData = null,
+  contactData = null,
+  phone = null,
+  jid = null,
+  isMemHumanPaused = false,
+  isDbHumanGuarded = false,
+  hasHumanOutboundInBatch = false,
+  requireConversationRecord = true,
+  nowMs = Date.now()
+} = {}) {
+  const inboxOn = resolveEffectiveInboxAiEnabled({
+    tenantId,
+    instanceId,
+    companyData,
+    instanceConfig,
+    requireExplicitCompanyGlobal: true
+  });
+  if (!inboxOn) {
+    return { active: false, reason: 'inbox_ai_disabled' };
+  }
+
+  const icSettings =
+    instanceConfig?.settings && typeof instanceConfig.settings === 'object'
+      ? instanceConfig.settings
+      : instanceConfig;
+  const targetPhone = phone || contactData?.phone || jid || contactData?.whatsapp_jid || '';
+  const sandbox = isPhoneInSandboxWhitelist(targetPhone, icSettings?.bot_test_numbers || '');
+  if (sandbox.hasSandbox && !sandbox.allowed) {
+    return { active: false, reason: 'outside_sandbox_whitelist' };
+  }
+
+  if (hasHumanOutboundInBatch || isMemHumanPaused || isDbHumanGuarded) {
+    return { active: false, reason: 'recent_human_operator' };
+  }
+
+  if (contactData && typeof contactData === 'object') {
+    if (contactData.bot_status === 'paused') {
+      return { active: false, reason: 'contact_bot_paused' };
+    }
+    if (contactData.bot_paused_until) {
+      const pauseUntilMs = new Date(contactData.bot_paused_until).getTime();
+      if (Number.isFinite(pauseUntilMs) && pauseUntilMs > nowMs) {
+        return { active: false, reason: 'contact_temp_paused' };
+      }
+    }
+  }
+
+  if (!conversationData || typeof conversationData !== 'object') {
+    if (requireConversationRecord || conversationId) {
+      return { active: false, reason: 'conversation_not_found' };
+    }
+    return { active: false, reason: 'missing_conversation_context' };
+  }
+
+  if (conversationData.ai_paused === true) {
+    return {
+      active: false,
+      reason: contactData?.bot_paused_until ? 'conversation_temp_paused' : 'conversation_ai_paused'
+    };
+  }
+
+  const convStatus = String(conversationData.status || '').trim().toLowerCase();
+  const snoozedUntilMs = conversationData.snoozed_until
+    ? new Date(conversationData.snoozed_until).getTime()
+    : 0;
+  if (convStatus === 'snoozed' || (Number.isFinite(snoozedUntilMs) && snoozedUntilMs > nowMs)) {
+    return { active: false, reason: 'conversation_snoozed' };
+  }
+
+  if (convStatus === 'open') {
+    if (sandbox.hasSandbox && sandbox.allowed) {
+      return { active: true, reason: 'sandbox_override_open' };
+    }
+    return { active: false, reason: 'conversation_open_human' };
+  }
+
+  if (convStatus !== 'bot' && convStatus !== 'teste_robo') {
+    return { active: false, reason: `conversation_status_${convStatus || 'unknown'}` };
+  }
+
+  return { active: true, reason: 'conversation_ai_active' };
 }

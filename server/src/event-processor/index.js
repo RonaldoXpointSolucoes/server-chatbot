@@ -17,6 +17,10 @@ import {
     analyzeAndPersistImageMessage,
     formatImageAnalysisForAi
 } from '../automation-worker/image-analyzer.js';
+import {
+    resolveEffectiveInboxAiEnabled,
+    resolveEffectiveConversationAiActive
+} from '../automation-worker/domain-capabilities.js';
 import autoRagTrainer from '../automation-worker/auto-rag-trainer.js';
 import {
     pauseAiImmediatelyForHumanOperator,
@@ -1717,8 +1721,10 @@ class EventProcessor {
                      }
                  }
                  
-                 b.convStatus = updatedStatusMap.get(mapKey) || existingConvMap.get(`${b.tenantId}_${b.instanceId}_${cid}`)?.status || existingConvMap.get(`${b.tenantId}_null_instance_${cid}`)?.status || 'bot';
-                 const isConvPaused = updatedAiPausedMap.has(mapKey) ? updatedAiPausedMap.get(mapKey) : (existingConvMap.get(`${b.tenantId}_${b.instanceId}_${cid}`)?.ai_paused || false);
+                 b.contactId = cid;
+                 const matchedConvRow = existingConvMap.get(`${b.tenantId}_${b.instanceId}_${cid}`) || existingConvMap.get(`${b.tenantId}_null_instance_${cid}`);
+                 b.convStatus = updatedStatusMap.get(mapKey) || matchedConvRow?.status || 'bot';
+                 const isConvPaused = updatedAiPausedMap.has(mapKey) ? updatedAiPausedMap.get(mapKey) : (matchedConvRow?.ai_paused || false);
                  const contactBotStatus = contactBotStatusMap.get(cid) || 'active';
                  const isContactPaused = contactBotStatus === 'paused';
                  const isMemHumanPausedItem = Boolean(AutomationWorker.isRecentlyHumanPaused?.({
@@ -1729,6 +1735,9 @@ class EventProcessor {
                      phone: b.phone
                  }));
                  const isDbHumanGuardedItem = Boolean(b.conversationId && recentHumanGuardMap.has(b.conversationId));
+                 b.convAiPaused = Boolean(isConvPaused);
+                 b.contactPaused = Boolean(isContactPaused);
+                 b.convSnoozedUntil = matchedConvRow?.snoozed_until || null;
                  b.isMemHumanPaused = isMemHumanPausedItem;
                  b.isDbHumanGuarded = isDbHumanGuardedItem;
                  b.aiPaused = isConvPaused || isContactPaused || isMemHumanPausedItem || isDbHumanGuardedItem;
@@ -1959,7 +1968,16 @@ class EventProcessor {
                                                  b.mediaMetadata = bgRes.metadata;
                                                  if (bgRes.audioBuffer) b._audioBuffer = bgRes.audioBuffer;
                                                  if (bgRes.imageBuffer) b._imageBuffer = bgRes.imageBuffer;
-                                                 this._triggerMediaEnrichment(dbRow, b).catch(() => {});
+                                                 if (b.msgType === 'image') {
+                                                     const visionAccess = await this._isConversationAiActiveForVision(b).catch(() => ({ active: false }));
+                                                     if (visionAccess.active) {
+                                                         this._triggerMediaEnrichment(dbRow, b).catch(() => {});
+                                                     } else {
+                                                         b._imageBuffer = null;
+                                                     }
+                                                 } else {
+                                                     this._triggerMediaEnrichment(dbRow, b).catch(() => {});
+                                                 }
                                              }
                                          }
                                      }
@@ -2526,8 +2544,18 @@ class EventProcessor {
                  if (!b || (b.isHistory && !b.isLiveHumanOutbound)) continue;
                  const needsAudioEnrich = b.msgType === 'audio' && (b.mediaUrl || b._audioBuffer || b._uploadPromise);
                  const needsImageEnrich = b.msgType === 'image' && (b.mediaUrl || b._imageBuffer || b._uploadPromise);
-                 if (needsAudioEnrich || needsImageEnrich) {
+                 if (needsAudioEnrich) {
                      this._triggerMediaEnrichment(msg, b).catch(() => {});
+                 } else if (needsImageEnrich) {
+                     this._isConversationAiActiveForVision(b)
+                         .then((visionAccess) => {
+                             if (visionAccess.active) {
+                                 return this._triggerMediaEnrichment(msg, b);
+                             }
+                             b._imageBuffer = null;
+                             return null;
+                         })
+                         .catch(() => { b._imageBuffer = null; });
                  }
                  if (b.senderType === 'human' && b.msgType !== 'audio' && String(b.textMessage || '').trim().length >= 12) {
                      autoRagTrainer.scheduleHumanLearningPass?.(b.tenantId, b.conversationId);
@@ -2724,6 +2752,175 @@ class EventProcessor {
     }
 
     /**
+     * Resolve de forma fail-closed se a caixa (`instanceId`) e a conversa (`itemB`) estão com IA ATIVA
+     * para leitura visual automática (exclui pausa temporária, pausa definitiva, humano/'open', adiada/resolvida e fora do sandbox).
+     */
+    async _getVisionTenantAndInstanceConfig(tenantId, instanceId, knownCompanyData = null, knownInstanceConfig = null) {
+        if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000000' || !instanceId) {
+            return { failed: true, companyData: null, instanceConfig: null };
+        }
+
+        let instanceConfig = knownInstanceConfig;
+        if (!instanceConfig) {
+            try {
+                instanceConfig = await this.getInstanceConfig(instanceId);
+            } catch (_) {
+                instanceConfig = null;
+            }
+        }
+
+        let companyData = knownCompanyData;
+        if (!companyData) {
+            if (!EventProcessor.visionCompanyCache) EventProcessor.visionCompanyCache = new Map();
+            const tenantCacheKey = String(tenantId);
+            const cachedTenantAi = EventProcessor.tenantAiConfigCache?.get(tenantCacheKey);
+            const cachedVisionCo = EventProcessor.visionCompanyCache.get(tenantCacheKey);
+
+            if (cachedTenantAi && (Date.now() - cachedTenantAi.timestamp <= 4000)) {
+                companyData = cachedTenantAi.companyData || null;
+            } else if (cachedVisionCo && (Date.now() - cachedVisionCo.timestamp <= 4000)) {
+                companyData = cachedVisionCo.companyData || null;
+            } else {
+                try {
+                    const { data, error } = await supabase
+                        .from('companies')
+                        .select('global_ai_enabled, settings')
+                        .eq('id', tenantId)
+                        .maybeSingle();
+                    if (error) return { failed: true, companyData: null, instanceConfig };
+                    companyData = data || null;
+                    EventProcessor.visionCompanyCache.set(tenantCacheKey, {
+                        companyData,
+                        timestamp: Date.now()
+                    });
+                } catch (_) {
+                    return { failed: true, companyData: null, instanceConfig };
+                }
+            }
+        }
+
+        return { failed: false, companyData, instanceConfig };
+    }
+
+    async _isInboxAiEnabledForVision(tenantId, instanceId, knownCompanyData = null, knownInstanceConfig = null) {
+        const { failed, companyData, instanceConfig } = await this._getVisionTenantAndInstanceConfig(
+            tenantId,
+            instanceId,
+            knownCompanyData,
+            knownInstanceConfig
+        );
+        if (failed) return false;
+
+        return resolveEffectiveInboxAiEnabled({
+            tenantId,
+            instanceId,
+            companyData,
+            instanceConfig,
+            requireExplicitCompanyGlobal: true
+        });
+    }
+
+    async _isConversationAiActiveForVision(itemB, { knownCompanyData = null, knownInstanceConfig = null } = {}) {
+        if (!itemB || !itemB.tenantId || !itemB.instanceId) {
+            return { active: false, reason: 'missing_context' };
+        }
+        if (itemB.isSelfChat || itemB.senderType === 'human') {
+            return { active: false, reason: 'human_or_self_sender' };
+        }
+
+        const liveMemHumanPaused = Boolean(
+            itemB.isMemHumanPaused ||
+            AutomationWorker.isRecentlyHumanPaused?.({
+                conversationId: itemB.conversationId,
+                instanceId: itemB.instanceId,
+                contactId: itemB.contactId,
+                jid: itemB.jid,
+                phone: itemB.phone
+            })
+        );
+        if (itemB.aiPaused || liveMemHumanPaused || itemB.isDbHumanGuarded) {
+            return { active: false, reason: 'conversation_paused_or_human_guard' };
+        }
+
+        const { failed, companyData, instanceConfig } = await this._getVisionTenantAndInstanceConfig(
+            itemB.tenantId,
+            itemB.instanceId,
+            knownCompanyData,
+            knownInstanceConfig
+        );
+        if (failed) {
+            return { active: false, reason: 'company_lookup_failed' };
+        }
+
+        const conversationData = itemB.convStatus !== undefined
+            ? {
+                id: itemB.conversationId || null,
+                status: itemB.convStatus,
+                ai_paused: Boolean(itemB.convAiPaused || itemB.aiPaused),
+                snoozed_until: itemB.convSnoozedUntil || null
+            }
+            : null;
+        const contactData = (itemB.contactId || itemB.contactPaused !== undefined)
+            ? {
+                id: itemB.contactId || null,
+                phone: itemB.phone || null,
+                whatsapp_jid: itemB.jid || null,
+                bot_status: itemB.contactPaused ? 'paused' : 'active',
+                bot_paused_until: null
+            }
+            : null;
+
+        if (!conversationData && itemB.conversationId) {
+            // Se não temos snapshot do lote, delega ao analyzer consultar Supabase de forma fail-closed
+            const inboxActive = resolveEffectiveInboxAiEnabled({
+                tenantId: itemB.tenantId,
+                instanceId: itemB.instanceId,
+                companyData,
+                instanceConfig,
+                requireExplicitCompanyGlobal: true
+            });
+            if (!inboxActive) {
+                return { active: false, reason: 'inbox_ai_disabled', companyData, instanceConfig };
+            }
+            return {
+                active: true,
+                reason: 'requires_db_conversation_check',
+                companyData,
+                instanceConfig,
+                conversationData: null,
+                contactData,
+                isMemHumanPaused: liveMemHumanPaused,
+                isDbHumanGuarded: Boolean(itemB.isDbHumanGuarded)
+            };
+        }
+
+        const convCheck = resolveEffectiveConversationAiActive({
+            tenantId: itemB.tenantId,
+            instanceId: itemB.instanceId,
+            companyData,
+            instanceConfig,
+            conversationId: itemB.conversationId || null,
+            conversationData,
+            contactData,
+            phone: itemB.phone || null,
+            jid: itemB.jid || null,
+            isMemHumanPaused: liveMemHumanPaused,
+            isDbHumanGuarded: Boolean(itemB.isDbHumanGuarded),
+            requireConversationRecord: true
+        });
+
+        return {
+            ...convCheck,
+            companyData,
+            instanceConfig,
+            conversationData,
+            contactData,
+            isMemHumanPaused: liveMemHumanPaused,
+            isDbHumanGuarded: Boolean(itemB.isDbHumanGuarded)
+        };
+    }
+
+    /**
      * Garante transcrição automática de áudio (cliente ou atendente humano) e análise visual de imagem
      * de forma idempotente (deduplicada por mensagem), alimentando histórico, UI e RAG.
      */
@@ -2803,12 +3000,27 @@ class EventProcessor {
                 }
 
                 if (itemB.msgType === 'image') {
+                    const visionAccess = await this._isConversationAiActiveForVision(itemB);
+                    if (!visionAccess.active) {
+                        itemB._imageBuffer = null;
+                        return {
+                            kind: 'image',
+                            analysis: null,
+                            aiText: formatImageAnalysisForAi('', { caption: itemB.textMessage, speakerRole }),
+                            reusedExisting: false,
+                            skippedReason: visionAccess.reason || 'conversation_ai_paused'
+                        };
+                    }
+
                     const imgRes = await analyzeAndPersistImageMessage({
                         supabase,
                         realtime,
                         tenantId: itemB.tenantId,
                         instanceId: itemB.instanceId,
                         conversationId: itemB.conversationId,
+                        contactId: itemB.contactId || null,
+                        phone: itemB.phone || null,
+                        jid: itemB.jid || null,
                         messageId: itemMsg.id,
                         whatsappMessageId: itemMsg.whatsapp_message_id || itemB.rawMsg?.key?.id,
                         mediaUrl: effectiveMediaUrl,
@@ -2818,7 +3030,13 @@ class EventProcessor {
                         textMessage: itemB.textMessage,
                         mediaMetadata: mediaMetaObj,
                         caption: itemB.textMessage,
-                        speakerRole
+                        speakerRole,
+                        companyData: visionAccess.companyData || null,
+                        instanceConfig: visionAccess.instanceConfig || null,
+                        conversationData: visionAccess.conversationData || null,
+                        contactData: visionAccess.contactData || null,
+                        isMemHumanPaused: Boolean(visionAccess.isMemHumanPaused),
+                        isDbHumanGuarded: Boolean(visionAccess.isDbHumanGuarded)
                     });
 
                     if (imgRes?.analysis) {

@@ -860,7 +860,8 @@ router.post('/analyze-image', async (req, res) => {
             messageType: 'image',
             textMessage: caption,
             caption,
-            speakerRole
+            speakerRole,
+            manualOverride: true
         });
 
         if (!result?.analysis) {
