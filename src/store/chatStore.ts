@@ -149,7 +149,8 @@ import {
   resolveSystemMessageConversationId,
   areInstanceIdsShared,
   resolveSharedContactBotStatusSync,
-  shouldIsolateRealtimeContactBotFields
+  shouldIsolateRealtimeContactBotFields,
+  resolveInitialDataMergeFields
 } from '../utils/conversationFieldUpdate.mjs';
 
 const triggerBackendCancelAiImmediately = (
@@ -7256,10 +7257,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
               const avatarFallback = `https://ui-avatars.com/api/?name=${encodeURIComponent(finalName || dbC.phone)}&background=random&color=fff`;
 
-              // validConvs está ordenado por last_message_at DESC.
-              // Se o contato já existe no array, existing possui a conversa MAIS RECENTE.
-              // Não devemos sobrescrever conv_id e conv_status com conversas mais antigas.
-              const isExistingNewer = (existing.lastMsgTimestamp || 0) >= ts;
+              const recentResolvedTs = Math.max(
+                conv.id ? (recentlyResolvedConvAt.get(conv.id) || 0) : 0,
+                recentlyResolvedConvAt.get(`${dbC.id}_${effectiveInst}`) || 0
+              );
+              const mergedFields = resolveInitialDataMergeFields({
+                existing,
+                dbContact: dbC,
+                conv,
+                ts,
+                recentResolvedAt: recentResolvedTs
+              });
 
               newContacts[idx] = {
                 ...existing,
@@ -7268,22 +7276,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 custom_name: finalCustomName,
                 name: finalName,
                 avatar: dbC.profile_picture_url || (existing.avatar?.includes('ui-avatars') ? avatarFallback : (existing.avatar || avatarFallback)),
-                unread: isExistingNewer ? (existing.unread > 0 ? existing.unread : Math.max(unread, existing.unread || 0)) : Math.max(unread, existing.unread || 0),
-                is_favorite: existing.is_favorite || isFavorite,
-                is_pinned: existing.is_pinned || isPinned,
-                lastMsgTimestamp: isExistingNewer ? existing.lastMsgTimestamp : ts,
+                unread: mergedFields.unread,
+                is_favorite: mergedFields.is_favorite,
+                is_pinned: mergedFields.is_pinned,
+                lastMsgTimestamp: mergedFields.lastMsgTimestamp,
                 messages: existing.messages || [],
-                conv_status: isExistingNewer ? (existing.conv_status || conv.status) : conv.status,
-                snoozed_until: isExistingNewer ? existing.snoozed_until : conv.snoozed_until,
-                snoozed_at: isExistingNewer ? existing.snoozed_at : conv.snoozed_at,
-                snoozed_by: isExistingNewer ? existing.snoozed_by : conv.snoozed_by,
-                priority: isExistingNewer ? existing.priority : conv.priority,
-                assigned_to: isExistingNewer ? existing.assigned_to : conv.assigned_to,
-                conv_labels: conv.conversation_labels ? conv.conversation_labels.map((cl: any) => cl.tenant_labels).filter(Boolean) : existing.conv_labels || [],
+                conv_status: mergedFields.conv_status,
+                snoozed_until: mergedFields.snoozed_until,
+                snoozed_at: mergedFields.snoozed_at,
+                snoozed_by: mergedFields.snoozed_by,
+                priority: mergedFields.priority,
+                assigned_to: mergedFields.assigned_to,
+                conv_labels: mergedFields.keepExistingMetadata
+                  ? (existing.conv_labels || [])
+                  : (conv.conversation_labels ? conv.conversation_labels.map((cl: any) => cl.tenant_labels).filter(Boolean) : (existing.conv_labels || [])),
                 instance_id: conv.instance_id || dbC.instance_id || existing.instance_id || null,
-                conv_id: isExistingNewer ? existing.conv_id : conv.id,
-                ai_paused: isExistingNewer ? (existing.ai_paused || dbC.bot_status === 'paused') : (dbC.bot_status === 'paused' || conv.ai_paused || false),
-                ai_paused_manually: isExistingNewer ? (existing.ai_paused_manually || dbC.bot_status === 'paused') : (dbC.bot_status === 'paused' || conv.ai_paused_manually || false),
+                conv_id: mergedFields.conv_id,
+                ai_paused: mergedFields.ai_paused,
+                ai_paused_manually: mergedFields.ai_paused_manually,
                 bot_status: dbC.bot_status || (conv.ai_paused ? 'paused' : 'active'),
                 bot_paused_until: dbC.bot_paused_until || null
               };
@@ -7984,10 +7994,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
               });
 
               const finalMsgs = sortMessagesChronologically([...uniqueMsgs, ...pendingOptimistic]);
+              const histInstKey = targetInstanceId || updated[idx].instance_id || 'default';
+              const recentResolveTs = Math.max(
+                conv?.id ? (recentlyResolvedConvAt.get(conv.id) || 0) : 0,
+                realContactId ? (recentlyResolvedConvAt.get(`${realContactId}_${histInstKey}`) || 0) : 0
+              );
+              const convLastTs = (conv as any)?.last_message_at ? new Date((conv as any).last_message_at).getTime() : 0;
+              const keepOptimisticResolve = Boolean(
+                recentResolveTs > 0 &&
+                (Date.now() - recentResolveTs) < 6000 &&
+                conv?.status !== 'resolved' &&
+                conv?.status !== 'closed' &&
+                (!convLastTs || convLastTs <= recentResolveTs + 500)
+              );
 
               updated[idx] = {
                 ...updated[idx],
                 conv_id: conv?.id || updated[idx].conv_id,
+                ...(conv?.status && !keepOptimisticResolve ? { conv_status: conv.status } : {}),
                 unread: 0,
                 isManuallyUnread: false,
                 lastClientMsgAt: 0,

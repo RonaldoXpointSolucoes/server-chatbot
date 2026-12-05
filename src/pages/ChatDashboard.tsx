@@ -29,6 +29,7 @@ import { InboxDeepAnalysisModal } from '../components/modals/InboxDeepAnalysisMo
 import { ScheduleMessageModal, ContactScheduledMessagesBar, ScheduledMessageRow } from '../components/modals/ScheduleMessageModal';
 import { invokeBaileysAction, getInstanceApiUrl } from '../services/whatsappEngine';
 import { shouldPreserveHumanAiPauseOnResolve } from '../utils/aiPause.mjs';
+import { shouldIgnoreRapidStatusAction } from '../utils/conversationFieldUpdate.mjs';
 import clsx from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { supabase } from '../services/supabase';
@@ -3119,6 +3120,33 @@ export default function ChatDashboard() {
     }
   };
 
+  const statusActionInFlightRef = useRef(false);
+  const statusActionCooldownUntilRef = useRef(0);
+  const statusActionCooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [isStatusActionLocked, setIsStatusActionLocked] = useState(false);
+
+  const activateStatusActionCooldown = useCallback((ms = 850) => {
+    statusActionCooldownUntilRef.current = Date.now() + ms;
+    setIsStatusActionLocked(true);
+    if (statusActionCooldownTimerRef.current) {
+      clearTimeout(statusActionCooldownTimerRef.current);
+    }
+    statusActionCooldownTimerRef.current = setTimeout(() => {
+      statusActionCooldownTimerRef.current = null;
+      if (!statusActionInFlightRef.current) {
+        setIsStatusActionLocked(false);
+      }
+    }, ms);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (statusActionCooldownTimerRef.current) {
+        clearTimeout(statusActionCooldownTimerRef.current);
+      }
+    };
+  }, []);
+
   const executeResolve = async (contactId: string, reactivateAi: boolean, forceReactivateAi = false) => {
     // Limpa o estado de histórico expandido do ticket resolvido (para que uma futura nova conversa abra em 'today')
     delete expandedHistoryByChatRef.current[contactId];
@@ -3166,7 +3194,44 @@ export default function ChatDashboard() {
     }
   };
 
+  const handleReopenConversation = async (contactId: string) => {
+    if (
+      shouldIgnoreRapidStatusAction({
+        inFlight: statusActionInFlightRef.current,
+        cooldownUntil: statusActionCooldownUntilRef.current
+      })
+    ) {
+      return;
+    }
+
+    statusActionInFlightRef.current = true;
+    setIsStatusActionLocked(true);
+    try {
+      await reopenConversation(contactId);
+      activateStatusActionCooldown(700);
+    } finally {
+      statusActionInFlightRef.current = false;
+      if (Date.now() >= statusActionCooldownUntilRef.current) {
+        setIsStatusActionLocked(false);
+      }
+    }
+  };
+
   const handleResolveConversation = async (contactId: string) => {
+    if (
+      shouldIgnoreRapidStatusAction({
+        inFlight: statusActionInFlightRef.current,
+        cooldownUntil: statusActionCooldownUntilRef.current
+      })
+    ) {
+      return;
+    }
+
+    statusActionInFlightRef.current = true;
+    setIsStatusActionLocked(true);
+    let didResolveOrAutoAdvance = false;
+
+    try {
     const contact = contacts.find(c => c.id === contactId);
     if (contact) {
       // 1. Resolve empresas vinculadas via índices em memória O(1)
@@ -3242,6 +3307,7 @@ export default function ChatDashboard() {
               // Fecha e muda de tela instantaneamente (< 50ms) preservando pausa definitiva ou janela recente humana (30m)
               const preserveHumanPause = shouldPreserveHumanAiPauseOnResolve(contact);
               const resolveResultPromise = executeResolve(contactId, !preserveHumanPause, false);
+              didResolveOrAutoAdvance = true;
 
               // Análise de IA e enriquecimento do ticket correm 100% em background
               (async () => {
@@ -3360,7 +3426,16 @@ export default function ChatDashboard() {
     }
 
     const preserveHumanPause = shouldPreserveHumanAiPauseOnResolve(contact);
+    didResolveOrAutoAdvance = true;
     await executeResolve(contactId, !preserveHumanPause, false);
+    } finally {
+      statusActionInFlightRef.current = false;
+      if (didResolveOrAutoAdvance) {
+        activateStatusActionCooldown(850);
+      } else if (Date.now() >= statusActionCooldownUntilRef.current) {
+        setIsStatusActionLocked(false);
+      }
+    }
   };
 
   const handlePrepareDraftChat = async (phoneNumber: string, targetInstance?: string | null) => {
@@ -6090,6 +6165,7 @@ export default function ChatDashboard() {
             const modalTargetContact = contacts.find(c => c.id === targetContactId) || activeChat;
             const hadHumanPauseCooldown = shouldPreserveHumanAiPauseOnResolve(modalTargetContact);
             // Fecha modal e muda a tela imediatamente (< 50ms)
+            activateStatusActionCooldown(850);
             const resolveResultPromise = executeResolve(
               targetContactId,
               reactivateAi,
@@ -9234,8 +9310,9 @@ export default function ChatDashboard() {
                                     {contact.conv_status === 'resolved' ? (
                                       <button 
                                         type="button"
-                                        onClick={(e) => { e.stopPropagation(); reopenConversation(contact.id); setActiveDropdown(null); }}
-                                        className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                        disabled={isStatusActionLocked}
+                                        onClick={(e) => { e.stopPropagation(); handleReopenConversation(contact.id); setActiveDropdown(null); }}
+                                        className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                       >
                                         <RotateCcw size={14} className="text-blue-500 shrink-0" />
                                         <span>Reabrir Conversa</span>
@@ -9243,8 +9320,9 @@ export default function ChatDashboard() {
                                     ) : (
                                       <button 
                                         type="button"
+                                        disabled={isStatusActionLocked}
                                         onClick={(e) => { e.stopPropagation(); handleResolveConversation(contact.id); setActiveDropdown(null); }}
-                                        className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer"
+                                        className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#3b4a54] dark:text-[#d1d7db] hover:bg-[#f5f6f6] dark:hover:bg-white/5 transition-colors flex items-center gap-2.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                       >
                                         <CheckCircle2 size={14} className="text-emerald-500 shrink-0" />
                                         <span>Resolver Conversa</span>
@@ -10317,10 +10395,11 @@ export default function ChatDashboard() {
                 {activeChat.conv_status === 'resolved' ? (
                   <button 
                     type="button"
+                    disabled={isStatusActionLocked}
                     onClick={() => {
-                      reopenConversation(activeChat.id);
+                      handleReopenConversation(activeChat.id);
                     }}
-                    className="chat-cq-btn-xl-auto flex items-center justify-center gap-1.5 h-8 bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-500/20 rounded-full transition-all duration-200 text-xs font-semibold border border-blue-200 dark:border-blue-500/20 shadow-sm active:scale-95 whitespace-nowrap cursor-pointer"
+                    className="chat-cq-btn-xl-auto flex items-center justify-center gap-1.5 h-8 bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-500/20 rounded-full transition-all duration-200 text-xs font-semibold border border-blue-200 dark:border-blue-500/20 shadow-sm active:scale-95 whitespace-nowrap cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed disabled:active:scale-100"
                     title="Reabrir Conversa"
                   >
                     <RotateCcw size={14} className="animate-spin-once" />
@@ -10329,10 +10408,11 @@ export default function ChatDashboard() {
                 ) : (
                   <button 
                     type="button"
+                    disabled={isStatusActionLocked}
                     onClick={() => {
                       handleResolveConversation(activeChat.id);
                     }}
-                    className="chat-cq-btn-xl-auto flex items-center justify-center gap-1.5 h-8 bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 rounded-full transition-all duration-200 text-xs font-semibold border border-emerald-200 dark:border-emerald-500/20 shadow-sm active:scale-95 whitespace-nowrap cursor-pointer"
+                    className="chat-cq-btn-xl-auto flex items-center justify-center gap-1.5 h-8 bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 rounded-full transition-all duration-200 text-xs font-semibold border border-emerald-200 dark:border-emerald-500/20 shadow-sm active:scale-95 whitespace-nowrap cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed disabled:active:scale-100"
                     title="Resolver Conversa"
                   >
                     <CheckCircle2 size={14} />
@@ -10347,8 +10427,10 @@ export default function ChatDashboard() {
               <div className="lg:hidden animate-in zoom-in duration-200">
                 {activeChat.conv_status === 'resolved' ? (
                   <button 
-                    onClick={() => reopenConversation(activeChat.id)}
-                    className="flex items-center justify-center w-8 h-8 rounded-full bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400 border border-blue-200 dark:border-blue-500/20 active:scale-95 transition-all shadow-sm relative group"
+                    type="button"
+                    disabled={isStatusActionLocked}
+                    onClick={() => handleReopenConversation(activeChat.id)}
+                    className="flex items-center justify-center w-8 h-8 rounded-full bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400 border border-blue-200 dark:border-blue-500/20 active:scale-95 transition-all shadow-sm relative group disabled:opacity-60 disabled:cursor-not-allowed"
                     title="Reabrir Conversa"
                   >
                     <RotateCcw size={14} className="group-hover:rotate-180 transition-transform duration-300" />
@@ -10358,8 +10440,10 @@ export default function ChatDashboard() {
                   </button>
                 ) : (
                   <button 
+                    type="button"
+                    disabled={isStatusActionLocked}
                     onClick={() => handleResolveConversation(activeChat.id)}
-                    className="flex items-center justify-center w-8 h-8 rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-[#00a884] border border-emerald-200 dark:border-emerald-500/20 active:scale-95 transition-all shadow-sm relative group"
+                    className="flex items-center justify-center w-8 h-8 rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-[#00a884] border border-emerald-200 dark:border-emerald-500/20 active:scale-95 transition-all shadow-sm relative group disabled:opacity-60 disabled:cursor-not-allowed"
                     title="Resolver Conversa"
                   >
                     <CheckCircle2 size={14} className="group-hover:scale-110 transition-transform text-emerald-600 dark:text-[#00a884]" />
@@ -10436,22 +10520,26 @@ export default function ChatDashboard() {
 
                       {activeChat.conv_status === 'resolved' ? (
                         <button 
+                          type="button"
+                          disabled={isStatusActionLocked}
                           onClick={() => {
-                            reopenConversation(activeChat.id);
+                            handleReopenConversation(activeChat.id);
                             setMobileHeaderMenuOpen(false);
                           }}
-                          className="flex items-center justify-center gap-2 px-3 py-2.5 bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-500/20 rounded-xl transition-all text-sm font-semibold border border-blue-200 dark:border-blue-500/20 w-full shadow-sm hover:scale-[1.02]"
+                          className="flex items-center justify-center gap-2 px-3 py-2.5 bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-500/20 rounded-xl transition-all text-sm font-semibold border border-blue-200 dark:border-blue-500/20 w-full shadow-sm hover:scale-[1.02] disabled:opacity-60 disabled:cursor-not-allowed"
                         >
                           <RotateCcw size={16} />
                           <span>Reabrir Conversa</span>
                         </button>
                       ) : (
                         <button 
+                          type="button"
+                          disabled={isStatusActionLocked}
                           onClick={() => {
                             handleResolveConversation(activeChat.id);
                             setMobileHeaderMenuOpen(false);
                           }}
-                          className="flex items-center justify-center gap-2 px-3 py-2.5 bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 rounded-xl transition-all text-sm font-semibold border border-emerald-200 dark:border-emerald-500/20 w-full shadow-sm hover:scale-[1.02]"
+                          className="flex items-center justify-center gap-2 px-3 py-2.5 bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 rounded-xl transition-all text-sm font-semibold border border-emerald-200 dark:border-emerald-500/20 w-full shadow-sm hover:scale-[1.02] disabled:opacity-60 disabled:cursor-not-allowed"
                         >
                           <CheckCircle2 size={16} />
                           <span>Resolver Conversa</span>

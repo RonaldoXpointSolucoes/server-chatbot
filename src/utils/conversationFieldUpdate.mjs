@@ -145,3 +145,102 @@ export function shouldIsolateRealtimeContactBotFields({
   }
   return Boolean(incomingContact.bot_status === 'paused' || incomingContact.bot_paused_until);
 }
+
+/**
+ * Mescla uma conversa recém-buscada do Supabase (`conv`) com o card já presente em RAM/`localStorage` (`existing`).
+ * Apenas preserva os metadados locais se `existing` pertencer a OUTRA conversa estritamente mais nova
+ * (`existing.conv_id !== conv.id && existing.lastMsgTimestamp > ts`).
+ * Para a mesma conversa (ou cache com mesmo timestamp), o banco (`conv.status`, `conv.unread_count`, etc.)
+ * sempre prevalece — salvo se houver resolução otimista local nos últimos 6s (`recentResolvedAt`).
+ */
+export function resolveInitialDataMergeFields({
+  existing = {},
+  dbContact = {},
+  conv = {},
+  ts = 0,
+  recentResolvedAt = 0,
+  nowMs = Date.now()
+} = {}) {
+  const existingConvId = existing?.conv_id || null;
+  const incomingConvId = conv?.id || null;
+  const existingTs = Number(existing?.lastMsgTimestamp || 0);
+
+  const isDifferentOlderConv = Boolean(
+    existingConvId &&
+    incomingConvId &&
+    existingConvId !== incomingConvId &&
+    existingTs > ts
+  );
+
+  if (isDifferentOlderConv) {
+    return {
+      keepExistingMetadata: true,
+      unread: Number(existing?.unread || 0),
+      lastMsgTimestamp: existingTs,
+      conv_status: existing?.conv_status || conv?.status,
+      snoozed_until: existing?.snoozed_until ?? null,
+      snoozed_at: existing?.snoozed_at ?? null,
+      snoozed_by: existing?.snoozed_by ?? null,
+      priority: existing?.priority,
+      assigned_to: existing?.assigned_to ?? null,
+      conv_id: existingConvId,
+      is_pinned: Boolean(existing?.is_pinned),
+      is_favorite: Boolean(existing?.is_favorite),
+      ai_paused: Boolean(existing?.ai_paused || dbContact?.bot_status === 'paused'),
+      ai_paused_manually: Boolean(existing?.ai_paused_manually || dbContact?.bot_status === 'paused')
+    };
+  }
+
+  const isRecentResolveStaleEcho = Boolean(
+    recentResolvedAt > 0 &&
+    (nowMs - recentResolvedAt) < 6000 &&
+    conv?.status !== 'resolved' &&
+    conv?.status !== 'closed' &&
+    (!ts || ts <= recentResolvedAt + 500)
+  );
+
+  const recentRealMsgTs = Number(existing?.lastRealClientMsgAt || 0);
+  const preserveRecentUnread = Boolean(
+    !isRecentResolveStaleEcho &&
+    recentRealMsgTs > 0 &&
+    (nowMs - recentRealMsgTs) < 12000 &&
+    Number(existing?.unread || 0) > Number(conv?.unread_count || 0) &&
+    conv?.status !== 'resolved' &&
+    conv?.status !== 'closed'
+  );
+
+  const dbPinned = conv?.is_pinned !== undefined ? Boolean(conv.is_pinned) : Boolean(dbContact?.is_pinned);
+  const resolvedUnread = isRecentResolveStaleEcho
+    ? 0
+    : preserveRecentUnread
+      ? Number(existing.unread || 0)
+      : Number(conv?.unread_count ?? 0);
+
+  return {
+    keepExistingMetadata: false,
+    unread: resolvedUnread,
+    lastMsgTimestamp: ts || existingTs,
+    conv_status: isRecentResolveStaleEcho ? 'resolved' : (conv?.status || existing?.conv_status),
+    snoozed_until: isRecentResolveStaleEcho ? null : (conv?.snoozed_until ?? null),
+    snoozed_at: isRecentResolveStaleEcho ? null : (conv?.snoozed_at ?? null),
+    snoozed_by: isRecentResolveStaleEcho ? null : (conv?.snoozed_by ?? null),
+    priority: conv?.priority ?? existing?.priority,
+    assigned_to: isRecentResolveStaleEcho ? null : (conv?.assigned_to ?? null),
+    conv_id: incomingConvId || existingConvId,
+    is_pinned: dbPinned,
+    is_favorite: Boolean(conv?.is_favorite),
+    ai_paused: Boolean(dbContact?.bot_status === 'paused' || conv?.ai_paused),
+    ai_paused_manually: Boolean(dbContact?.bot_status === 'paused' || conv?.ai_paused_manually)
+  };
+}
+
+/**
+ * Impede disparo duplo ou clique acidental no botão Resolver/Reabrir logo após a fila auto-avançar para o próximo chat.
+ */
+export function shouldIgnoreRapidStatusAction({
+  inFlight = false,
+  cooldownUntil = 0,
+  nowMs = Date.now()
+} = {}) {
+  return Boolean(inFlight || (cooldownUntil > 0 && nowMs < cooldownUntil));
+}

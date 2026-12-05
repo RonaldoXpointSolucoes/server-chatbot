@@ -7,7 +7,9 @@ import {
   resolveSystemMessageConversationId,
   areInstanceIdsShared,
   resolveSharedContactBotStatusSync,
-  shouldIsolateRealtimeContactBotFields
+  shouldIsolateRealtimeContactBotFields,
+  resolveInitialDataMergeFields,
+  shouldIgnoreRapidStatusAction
 } from './conversationFieldUpdate.mjs';
 
 test('buildConversationsDbUpdatePayload strips non-schema flags and maps ai_paused status', () => {
@@ -166,4 +168,105 @@ test('shouldIsolateRealtimeContactBotFields prevents generic contacts Realtime u
     }),
     false
   );
+});
+
+test('resolveInitialDataMergeFields overwrites stale cached open/unread status with fresh DB resolved row when same conv or equal timestamp', () => {
+  const ts = new Date('2026-12-04T21:14:53Z').getTime();
+  const staleCachedEwerton = {
+    id: 'ab67488e_5c78',
+    conv_id: 'a378d9ef-8ee8-496d-9137-b6776ea8c3e6',
+    conv_status: 'open',
+    unread: 1,
+    lastMsgTimestamp: ts,
+    is_pinned: false,
+    is_favorite: false,
+    assigned_to: 'ronaldo',
+    ai_paused: false,
+    ai_paused_manually: false
+  };
+  const freshDbConv = {
+    id: 'a378d9ef-8ee8-496d-9137-b6776ea8c3e6',
+    status: 'resolved',
+    unread_count: 0,
+    is_pinned: false,
+    is_favorite: false,
+    snoozed_until: null,
+    snoozed_at: null,
+    snoozed_by: null,
+    priority: 'medium',
+    assigned_to: null,
+    ai_paused: true,
+    ai_paused_manually: true
+  };
+
+  const merged = resolveInitialDataMergeFields({
+    existing: staleCachedEwerton,
+    dbContact: { bot_status: 'active' },
+    conv: freshDbConv,
+    ts,
+    recentResolvedAt: 0,
+    nowMs: Date.now()
+  });
+
+  assert.equal(merged.keepExistingMetadata, false);
+  assert.equal(merged.conv_status, 'resolved');
+  assert.equal(merged.unread, 0);
+  assert.equal(merged.assigned_to, null);
+});
+
+test('resolveInitialDataMergeFields keeps strictly newer different conversation and protects <6s local optimistic resolve echo', () => {
+  const newerTs = new Date('2026-12-04T22:00:00Z').getTime();
+  const olderTs = new Date('2026-12-04T20:00:00Z').getTime();
+
+  const keptNewer = resolveInitialDataMergeFields({
+    existing: {
+      conv_id: 'conv-newer',
+      conv_status: 'open',
+      unread: 2,
+      lastMsgTimestamp: newerTs,
+      ai_paused: false,
+      ai_paused_manually: false
+    },
+    dbContact: { bot_status: 'active' },
+    conv: {
+      id: 'conv-older',
+      status: 'resolved',
+      unread_count: 0
+    },
+    ts: olderTs
+  });
+
+  assert.equal(keptNewer.keepExistingMetadata, true);
+  assert.equal(keptNewer.conv_id, 'conv-newer');
+  assert.equal(keptNewer.conv_status, 'open');
+  assert.equal(keptNewer.unread, 2);
+
+  const nowMs = Date.now();
+  const protectedOptimistic = resolveInitialDataMergeFields({
+    existing: {
+      conv_id: 'conv-flavia',
+      conv_status: 'resolved',
+      unread: 0,
+      lastMsgTimestamp: olderTs
+    },
+    dbContact: { bot_status: 'active' },
+    conv: {
+      id: 'conv-flavia',
+      status: 'open',
+      unread_count: 1
+    },
+    ts: olderTs,
+    recentResolvedAt: nowMs - 2000,
+    nowMs
+  });
+
+  assert.equal(protectedOptimistic.conv_status, 'resolved');
+  assert.equal(protectedOptimistic.unread, 0);
+});
+
+test('shouldIgnoreRapidStatusAction blocks duplicate resolve/reopen clicks during flight or auto-advance cooldown', () => {
+  const now = 1_796_438_500_000;
+  assert.equal(shouldIgnoreRapidStatusAction({ inFlight: true, cooldownUntil: 0, nowMs: now }), true);
+  assert.equal(shouldIgnoreRapidStatusAction({ inFlight: false, cooldownUntil: now + 500, nowMs: now }), true);
+  assert.equal(shouldIgnoreRapidStatusAction({ inFlight: false, cooldownUntil: now - 10, nowMs: now }), false);
 });

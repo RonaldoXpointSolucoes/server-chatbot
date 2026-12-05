@@ -5,6 +5,7 @@ import realtime from '../realtime-publisher/index.js';
 import AutomationWorker from '../automation-worker/agent.js';
 import { pauseAiImmediatelyForHumanOperator } from '../automation-worker/human-pause.js';
 import { formatAudioTranscriptForAi } from '../automation-worker/audio-transcriber.js';
+import { syncContactNameIfMissing } from '../automation-worker/contact-name-memory.js';
 import { forwardInternalInstanceRequest } from './external-message-routing.js';
 
 const router = express.Router();
@@ -67,6 +68,18 @@ router.post(['/', '/send', '/messages/send', '/sendText', '/send-text'], require
                 status: instCheck?.status || 'disconnected',
                 last_error: instCheck?.last_error || null
             });
+        }
+
+        // Auto-cadastra o nome do cliente se a mensagem enviada trouxer o nome e o contato ainda estiver sem nome
+        if (text && contactPhone) {
+            syncContactNameIfMissing({
+                supabase,
+                tenantId,
+                instanceId,
+                phone: contactPhone,
+                text,
+                blockedNames: instCheck?.display_name ? [instCheck.display_name] : []
+            }).catch(() => {});
         }
 
         // Se o socket não existe na memória e pertence a este nó, tenta acordar rapidamente

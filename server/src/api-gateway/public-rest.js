@@ -24,6 +24,7 @@ import {
 } from './public-rest-helpers.js';
 import { getBrPhoneVariants } from '../utils/brPhone.js';
 import { BoundedMap } from '../utils/boundedCache.js';
+import { syncContactNameIfMissing } from '../automation-worker/contact-name-memory.js';
 import multer from 'multer';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -49,6 +50,17 @@ const router = express.Router();
 const routeExternalMessage = createExternalMessageRouting({ nodeId, isInstanceAllowed, alphaUrl });
 const audit = externalAudit || createExternalApiAudit({ supabase, sessionManager, persistSystemLog });
 const clientReportRateLimit = new BoundedMap(2000);
+const queueContactNameSyncFromAutomation = ({ tenantId, instanceId, phone, text, displayName }) => {
+    if (!tenantId || !phone || !text || typeof supabase?.from !== 'function') return;
+    syncContactNameIfMissing({
+        supabase,
+        tenantId,
+        instanceId,
+        phone,
+        text,
+        blockedNames: displayName ? [displayName] : []
+    }).catch(() => {});
+};
 
 // Helper de obtenção de socket com retry, auto-reconnect e backoff inteligente
 async function getSocketWithRetry(tenantId, instanceId, maxRetries = 1) {
@@ -651,6 +663,7 @@ router.post([
                     content: { text },
                     options: { isAutomation: true, senderType: 'automation', isFallback: true, forceQueue: true, tenantId: tenant_id, rawNumber: String(number) }
                 });
+                queueContactNameSyncFromAutomation({ tenantId: tenant_id, instanceId: id, phone: number, text, displayName: display_name });
                 if (queued?.key?.id) {
                     await markAutomationSent(id, queued);
                     return res.json({
@@ -683,6 +696,7 @@ router.post([
         const msgResult = await sock.sendMessage(remoteJid, { text }, API_FAST_SEND_OPTIONS);
 
         await markAutomationSent(id, msgResult);
+        queueContactNameSyncFromAutomation({ tenantId: tenant_id, instanceId: id, phone: number, text, displayName: display_name });
 
         console.log(`[API Gateway] [sendText] ✅ Sucesso no Envio | Instância: ${id} ("${display_name}") | Destino: ${remoteJid} | MsgID: ${msgResult?.key?.id}`);
 
@@ -730,6 +744,7 @@ router.post([
                     content: { text },
                     options: { isAutomation: true, senderType: 'automation', forceQueue: true, isFallback: true, tenantId: tenant_id }
                 });
+                queueContactNameSyncFromAutomation({ tenantId: tenant_id, instanceId: id, phone: number, text, displayName: display_name });
                 return res.status(202).json({
                     message: "Conexão com WhatsApp oscilou durante o envio. A mensagem foi salva no outbox resiliente e será disparada automaticamente assim que a reconexão for restabelecida.",
                     code: 'MESSAGE_QUEUED_RECONNECTING',

@@ -45,6 +45,9 @@ import {
   mergeContactAddressKnowledge
 } from './contact-address-memory.js';
 import {
+  resolveAndHydrateContactName
+} from './contact-name-memory.js';
+import {
   isExplicitNonFoodCategory,
   resolveBotDomainCapabilities,
   buildBotRoutingPrompt,
@@ -3061,12 +3064,18 @@ class AutomationWorker {
                 }
             }
 
-            // Auto-alimenta e hidrata o endereço do contato a partir do histórico de conversas / pedidos PDV (DataDivas/Gastrofood)
+            // Auto-alimenta e hidrata o endereço e o nome do contato a partir do histórico de conversas / pedidos PDV (DataDivas/Gastrofood)
             if (contactInfo) {
                 contactInfo = await resolveAndHydrateContactAddress({
                     supabase,
                     tenantId,
                     contactInfo
+                });
+                contactInfo = await resolveAndHydrateContactName({
+                    supabase,
+                    tenantId,
+                    contactInfo,
+                    blockedNames: [companyName, companySettings?.nome_ia].filter(Boolean)
                 });
             }
 

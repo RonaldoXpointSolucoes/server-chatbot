@@ -45,6 +45,8 @@ import {
     extractTypeFromMessage,
     getCanonicalBrPhone,
     getBrPhoneVariations,
+    isPlaceholderContactName,
+    isPhoneOnlyContactName,
     sanitizeIncomingContactName,
     resolveBatchContactName,
     resolveStatusPriority,
@@ -59,6 +61,12 @@ import {
     classifyNonHumanOutboundPacket,
     resolveAutomatedSenderFromDb
 } from '../session-manager/outbound-dispatch-registry.js';
+import {
+    extractCustomerNameFromAutomationText,
+    isContactNameMissingOrNumeric,
+    peekPendingExtractedContactName,
+    resolveAndHydrateContactName
+} from '../automation-worker/contact-name-memory.js';
 
 class EventProcessor {
     constructor(options = {}) {
@@ -979,13 +987,33 @@ class EventProcessor {
                 }
 
                 // Em memória: empurra pra fila invés de dar AWAIT no BD cru.
+                let resolvedBatchPushName = pushName;
+                if (!isGroup(jid) && !isSelfChat) {
+                    const extractedOrderName = textMessage
+                        ? extractCustomerNameFromAutomationText(textMessage, { phone })
+                        : null;
+                    if (extractedOrderName) {
+                        resolvedBatchPushName = extractedOrderName;
+                    } else if (
+                        !resolvedBatchPushName ||
+                        resolvedBatchPushName === phone ||
+                        isPlaceholderContactName(resolvedBatchPushName) ||
+                        isPhoneOnlyContactName(resolvedBatchPushName, phone)
+                    ) {
+                        const pendingApiName = peekPendingExtractedContactName(tenantId, phone);
+                        if (pendingApiName) {
+                            resolvedBatchPushName = pendingApiName;
+                        }
+                    }
+                }
+
                 this.messageQueue.push({
                     tenantId,
                     instanceId,
                     sock,
                     rawMsg: msg,
                     phone,
-                    pushName,
+                    pushName: resolvedBatchPushName,
                     jid,
                     timestamp: tsDate,
                     senderType,
@@ -1201,6 +1229,13 @@ class EventProcessor {
                          name: b.pushName,
                          whatsapp_jid: b.jid
                      });
+                 } else {
+                     const existingEntry = contactsMap.get(key);
+                     const currentWeak = !existingEntry.name || existingEntry.name === b.phone || isPlaceholderContactName(existingEntry.name) || isPhoneOnlyContactName(existingEntry.name, b.phone);
+                     const incomingStrong = b.pushName && b.pushName !== b.phone && !isPlaceholderContactName(b.pushName) && !isPhoneOnlyContactName(b.pushName, b.phone);
+                     if (currentWeak && incomingStrong) {
+                         existingEntry.name = b.pushName;
+                     }
                  }
              }
 
@@ -1423,6 +1458,26 @@ class EventProcessor {
                  const vars = getBrPhoneVariations(c.phone);
                  for (const v of vars) {
                      contactIdMap.set(`${c.tenant_id}_${v}`, c.id);
+                 }
+             }
+
+             // Auto-hidrata assincronamente contatos sem nome (ou apenas número) a partir do histórico de automação/PDV
+             for (const item of allContactsToProcess) {
+                 if (String(item.whatsapp_jid || '').endsWith('@g.us') || String(item.phone || '').endsWith('@g.us')) continue;
+                 const persistedId = contactIdMap.get(`${item.tenant_id}_${item.phone}`) || item.id;
+                 if (persistedId && isContactNameMissingOrNumeric(item, item.phone)) {
+                     resolveAndHydrateContactName({
+                         supabase,
+                         tenantId: item.tenant_id,
+                         contactInfo: {
+                             id: persistedId,
+                             tenant_id: item.tenant_id,
+                             phone: item.phone,
+                             name: item.name,
+                             custom_name: item.custom_name || null,
+                             whatsapp_jid: item.whatsapp_jid
+                         }
+                     }).catch(() => {});
                  }
              }
              

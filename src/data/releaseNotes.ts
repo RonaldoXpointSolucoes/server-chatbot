@@ -712,6 +712,63 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.6.5',
+    date: '2026-12-05',
+    summary: 'Auto-Cadastro Inteligente de Nomes PDV/IA + Blindagem Anti-Duplo Clique em Resolver & Sincronia Fiel de Tickets (Server v8.4.7 + App v8.6.5)',
+    notes: [
+      {
+        id: 'feat-auto-customer-name-memory-865',
+        category: 'features',
+        title: 'Auto-Cadastro Automático de Nome de Clientes via Automações/PDV (Server v8.4.7)',
+        description: 'Sempre que uma automação ou pedido PDV (DataDivas/Gastrofood) envia o nome do cliente (ex: "*Nome*: Vinicius Greco") e o contato ainda está salvo apenas como número de telefone, o servidor extrai e cadastra o nome automaticamente no contato em tempo real — ignorando blocos de entregador/motoboy e preservando nomes reais já salvos.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'chat-header',
+          moduleLabel: 'Contatos & Chat ao Vivo • Auto-Cadastro PDV/IA',
+          purpose: 'Eliminar contatos salvos apenas com o telefone quando o cliente já enviou o nome anteriormente em pedidos do PDV ou automações integradas, mantendo o CRM e o atendimento da IA Luna personalizados.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) ou Contatos (/contacts)',
+            '2. Abra uma conversa de cliente que recebeu comprovante de pedido automático (ex: "*Segue seu pedido* ➔ *Nome*: ...")',
+            '3. O nome do cliente passa a aparecer automaticamente no cabeçalho do chat e na lista lateral sem sobrescrever nomes já editados manualmente'
+          ],
+          howToTest: [
+            '1. Envie ou receba uma mensagem automática de pedido contendo "*Nome*: Nome do Cliente" para um contato sem nome cadastrado.',
+            '2. Confira que o contato é atualizado automaticamente com o nome do comprador em tempo real (sem capturar o nome do entregador caso haja bloco "Informações do Entregador").',
+            '3. Verifique que contatos já nomeados ou com nome personalizado permanecem intactos.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Cabeçalho e Lista de Contatos',
+            contextElements: ['👤 Nome Auto-Cadastrado', '🛵 Proteção Anti-Entregador', '⚡ Sync Realtime'],
+            targetButtonLabel: '💬 Ficha do Contato',
+            targetButtonPosition: 'Topo da conversa ativa e cartão do cliente na sidebar',
+            visualPreviewVariant: 'chat-header-modify'
+          },
+          quickAction: {
+            label: 'Ver Contatos no Chat',
+            route: '/chat'
+          }
+        }
+      },
+      {
+        id: 'imp-ticket-status-db-sync-865',
+        category: 'improvements',
+        title: 'Sincronização Fiel de Status e Não Lidas com o Banco de Dados',
+        description: 'Corrigida a mesclagem do cache local no carregamento inicial (fetchInitialData) e abertura do histórico (loadHistoricalMessages) para que conversas já resolvidas ou lidas em outra sessão não reapareçam como tickets abertos/não lidos ao reabrir o painel.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'fix-resolve-double-click-lock-865',
+        category: 'fixes',
+        title: 'Trava Anti-Duplo Clique no Botão Resolver / Reabrir (Fim do Encerramento Acidental)',
+        description: 'Implementado bloqueio em voo e cooldown de 850ms após resolver ou reabrir uma conversa, evitando que cliques repetidos no botão "Resolver" atinjam o próximo ticket que assumiu o foco logo abaixo do cursor.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.6.4',
     date: '2026-12-04',
     summary: 'Leitor de PDFs & Documentos (IA ON), Carrinho Pronto com Pré-Cadastro & Orçamento PDF no WhatsApp + Resiliência Supabase (Server v8.4.6 + App v8.6.4)',

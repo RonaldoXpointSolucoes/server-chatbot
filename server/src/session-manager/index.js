@@ -19,6 +19,7 @@ import { isTransportOpen, getSessionSocket, hasPairedCreds } from './socket-stat
 import { sanitizeOutboxOptions } from '../api-gateway/public-rest-helpers.js';
 import { classifyOutboxMessage } from './outbox-classifier.js';
 import { preRegisterOutboundMessage, registerPostSendResult } from './outbound-dispatch-registry.js';
+import { syncContactNameIfMissing } from '../automation-worker/contact-name-memory.js';
 
 export const HOMOLOG_ALLOWED_INSTANCES = [
     'cc4efe36-f391-4b3d-a24c-ddcd8a293cf6', // FoodNext (11 94775-8860) - Caixa de testes
@@ -2973,6 +2974,16 @@ class SessionManager {
             const bodyText = normalizeUrlsInText(typeof content === 'string' ? content : (content?.text || content?.caption || ''));
             const resolvedMediaUrl = options?.mediaUrl || content?.image?.url || content?.video?.url || content?.audio?.url || content?.document?.url || null;
             const resolvedMessageType = resolvedMediaUrl ? 'media' : (type || 'text');
+
+            if (bodyText && tenantId && targetJid && !String(targetJid).endsWith('@g.us')) {
+                syncContactNameIfMissing({
+                    supabase,
+                    tenantId,
+                    instanceId,
+                    jid: targetJid,
+                    text: bodyText
+                }).catch(() => {});
+            }
 
             if (isDefinitiveOffline) {
                 console.log(`[SessionManager] enqueueMessage: Instância ${instanceId} está ${inst?.status}. Gravando mensagem em wa_outgoing_messages...`);
