@@ -712,6 +712,29 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.6.6',
+    date: '2026-12-05',
+    summary: 'Reorganização Inteligente de Alertas de API Externa: Janela 08h–20h BRT & Máximo 2 Alertas/Dia por Cliente (Server v8.4.8 + App v8.6.6)',
+    notes: [
+      {
+        id: 'imp-external-api-alert-business-hours-866',
+        category: 'improvements',
+        title: 'Janela Exclusiva de Alertas via WhatsApp das 08h às 20h BRT (Server v8.4.8)',
+        description: 'Os alertas de falha de API externa enviados ao suporte via Ronaldo-Web agora respeitam estritamente o horário comercial das 08h00 às 19h59 (America/Sao_Paulo). Ocorrências de madrugada/noite continuam gravadas em system_logs sem interromper o descanso nem consumir a cota do cliente.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'fix-external-api-alert-daily-client-cap-866',
+        category: 'fixes',
+        title: 'Limite Máximo de 2 Alertas por Dia por Cliente com Memória Persistente (Server v8.4.8)',
+        description: 'Reorganizada a deduplicação diária por cliente (incluindo instâncias identificadas por slug em falhas INVALID_APIKEY, mesmo entre IPs distintos ou após reinícios via hidratação na tabela messages), bloqueando disparos excessivos após o 2º alerta no dia até a virada da meia-noite BRT.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.6.5',
     date: '2026-12-05',
     summary: 'Auto-Cadastro Inteligente de Nomes PDV/IA + Blindagem Anti-Duplo Clique em Resolver & Sincronia Fiel de Tickets (Server v8.4.7 + App v8.6.5)',

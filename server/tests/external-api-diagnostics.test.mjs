@@ -29,9 +29,11 @@ async function listen(t, app) {
     return { server, baseUrl: `http://127.0.0.1:${server.address().port}` };
 }
 
-function createDiagnosticMocks() {
+function createDiagnosticMocks(overrides = {}) {
     const logs = [];
     const whatsappDispatches = [];
+    const messageRows = overrides.messageRows || [];
+    const nowFn = overrides.nowFn || (() => Date.parse('2026-12-05T14:00:00-03:00'));
     const instances = [
         {
             id: INST_CLIENT,
@@ -54,10 +56,12 @@ function createDiagnosticMocks() {
     const supabase = {
         from(table) {
             const filters = [];
+            const gteFilters = [];
             const chain = {
                 select() { return chain; },
                 eq(col, val) { filters.push(['eq', col, val]); return chain; },
                 ilike(col, val) { filters.push(['ilike', col, val]); return chain; },
+                gte(col, val) { gteFilters.push([col, val]); return chain; },
                 or() { return chain; },
                 limit() { return chain; },
                 async maybeSingle() {
@@ -78,6 +82,21 @@ function createDiagnosticMocks() {
                     const arr = Array.isArray(rows) ? rows : [rows];
                     for (const row of arr) logs.push({ table, ...row });
                     return { data: arr, error: null };
+                },
+                then(resolve, reject) {
+                    if (table === 'messages') {
+                        const matched = messageRows.filter((row) => {
+                            const eqOk = filters.every(([op, col, val]) =>
+                                op === 'eq'
+                                    ? row[col] === val
+                                    : String(row[col] || '').toLowerCase().includes(String(val || '').replace(/%/g, '').toLowerCase())
+                            );
+                            const gteOk = gteFilters.every(([col, val]) => String(row[col] || '') >= String(val || ''));
+                            return eqOk && gteOk;
+                        });
+                        return Promise.resolve({ data: matched, error: null }).then(resolve, reject);
+                    }
+                    return Promise.resolve({ data: [], error: null }).then(resolve, reject);
                 }
             };
             return chain;
@@ -91,6 +110,8 @@ function createDiagnosticMocks() {
     const whatsappNotifier = createWhatsappSupportNotifier({
         supabase,
         cooldownMs: 60000,
+        nowFn,
+        ...overrides.notifierOptions,
         fetchImpl: async (url, init) => {
             whatsappDispatches.push({ url, init, body: JSON.parse(init.body) });
             return new Response(JSON.stringify({ key: { id: 'WA_DIAG_1' }, status: 'PENDING' }), { status: 200 });
@@ -321,4 +342,119 @@ test('GET /api/v1/public/network-probe and POST /message/probe inspect headers a
     assert.equal(dryBody.dry_run, true);
     assert.equal(dryBody.socket_ready, true);
     assert.equal(sendCalls, 0);
+});
+
+test('notifySupport enforces 08:00-20:00 BRT window without consuming daily client quota overnight', async () => {
+    let fakeNowMs = Date.parse('2026-12-05T05:58:00-03:00');
+    const { whatsappNotifier, whatsappDispatches } = createDiagnosticMocks({
+        nowFn: () => fakeNowMs,
+        notifierOptions: { cooldownMs: 1000 }
+    });
+
+    const sampleReport = {
+        instanceDisplayName: 'jmrfood',
+        instanceId: '',
+        diagnosisCode: 'INVALID_APIKEY',
+        diagnosisSummary: 'Chave incorreta',
+        recommendation: 'Atualizar chave',
+        clientIp: '168.228.200.121',
+        sourceLabel: 'POST /message/sendText'
+    };
+
+    // 05:58 BRT e 07:59 BRT bloqueados
+    const nightRes = await whatsappNotifier(sampleReport);
+    assert.equal(nightRes.sent, false);
+    assert.equal(nightRes.reason, 'outside_business_hours');
+
+    fakeNowMs = Date.parse('2026-12-05T07:59:59-03:00');
+    const preOpenRes = await whatsappNotifier(sampleReport);
+    assert.equal(preOpenRes.sent, false);
+    assert.equal(preOpenRes.reason, 'outside_business_hours');
+
+    // 20:00 BRT bloqueado
+    fakeNowMs = Date.parse('2026-12-05T20:00:00-03:00');
+    const afterCloseRes = await whatsappNotifier(sampleReport);
+    assert.equal(afterCloseRes.sent, false);
+    assert.equal(afterCloseRes.reason, 'outside_business_hours');
+    assert.equal(whatsappDispatches.length, 0);
+
+    // 08:00 BRT e 19:59 BRT permitidos (e notificações da madrugada NÃO consumiram a cota diária!)
+    fakeNowMs = Date.parse('2026-12-05T08:00:00-03:00');
+    const res1 = await whatsappNotifier(sampleReport);
+    assert.equal(res1.sent, true);
+
+    fakeNowMs = Date.parse('2026-12-05T19:59:00-03:00');
+    const res2 = await whatsappNotifier({ ...sampleReport, diagnosisCode: 'INSTANCE_DISCONNECTED' });
+    assert.equal(res2.sent, true);
+    assert.equal(whatsappDispatches.length, 2);
+});
+
+test('notifySupport caps alerts at 2 per client per BRT day across IPs/errors, isolates separate clients, and hydrates from DB after restart', async () => {
+    let fakeNowMs = Date.parse('2026-12-05T09:00:00-03:00');
+    const { whatsappNotifier, whatsappDispatches, supabase } = createDiagnosticMocks({
+        nowFn: () => fakeNowMs,
+        notifierOptions: { cooldownMs: 1000 }
+    });
+
+    const jmr = {
+        instanceDisplayName: 'jmrfood',
+        instanceId: '',
+        diagnosisCode: 'INVALID_APIKEY',
+        clientIp: '168.228.200.121'
+    };
+
+    // 1o alerta jmrfood
+    const r1 = await whatsappNotifier(jmr);
+    assert.equal(r1.sent, true);
+
+    // 2o alerta jmrfood (mesmo com outro IP/codigo apos cooldown)
+    fakeNowMs += 5000;
+    const r2 = await whatsappNotifier({ ...jmr, clientIp: '10.0.0.5', diagnosisCode: 'CLIENT_UPLOAD_ABORTED' });
+    assert.equal(r2.sent, true);
+
+    // 3o alerta jmrfood no mesmo dia deve ser bloqueado (mesmo com bypassCooldown)
+    fakeNowMs += 5000;
+    const r3 = await whatsappNotifier({ ...jmr, bypassCooldown: true, clientIp: '10.0.0.99' });
+    assert.equal(r3.sent, false);
+    assert.equal(r3.reason, 'daily_client_limit_reached');
+
+    // Outro cliente no mesmo dia ainda pode receber ate 2 alertas
+    const otherRes = await whatsappNotifier({
+        instanceDisplayName: 'hbipizza2',
+        instanceId: INST_CLIENT,
+        diagnosisCode: 'INVALID_JSON_PAYLOAD',
+        clientIp: '187.10.20.30'
+    });
+    assert.equal(otherRes.sent, true);
+    assert.equal(whatsappDispatches.length, 3);
+
+    // Dia seguinte em BRT (08:05) reseta a cota do jmrfood
+    fakeNowMs = Date.parse('2026-12-06T08:05:00-03:00');
+    const nextDayRes = await whatsappNotifier(jmr);
+    assert.equal(nextDayRes.sent, true);
+    assert.equal(whatsappDispatches.length, 4);
+
+    // Nova instância após restart do servidor respeita os 2 alertas já gravados no banco no mesmo dia
+    const restartedMocks = createDiagnosticMocks({
+        nowFn: () => Date.parse('2026-12-05T15:00:00-03:00'),
+        messageRows: [
+            {
+                instance_id: RONALDO_INSTANCE_ID,
+                direction: 'outbound',
+                timestamp: '2026-12-05T11:30:00.000Z',
+                text_content: '🚨 *ALERTA DE CONEXÃO API EXTERNA*\n📱 *Instância:* jmrfood\n🏷️ *Código:* INVALID_APIKEY'
+            },
+            {
+                instance_id: RONALDO_INSTANCE_ID,
+                direction: 'outbound',
+                timestamp: '2026-12-05T13:45:00.000Z',
+                text_content: '🚨 *ALERTA DE CONEXÃO API EXTERNA*\n📱 *Instância:* jmrfood\n🏷️ *Código:* CLIENT_UPLOAD_ABORTED'
+            }
+        ]
+    });
+    const blockedAfterRestart = await restartedMocks.whatsappNotifier(jmr);
+    assert.equal(blockedAfterRestart.sent, false);
+    assert.equal(blockedAfterRestart.reason, 'daily_client_limit_reached');
+    assert.equal(restartedMocks.whatsappDispatches.length, 0);
+    assert.ok(supabase);
 });

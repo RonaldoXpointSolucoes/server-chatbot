@@ -1,5 +1,5 @@
 {
-  "version": "8.6.5",
-  "buildDate": "2026-12-05T11:51:22.496Z",
-  "summary": "Auto-Cadastro Inteligente de Nomes PDV/IA + Blindagem Anti-Duplo Clique em Resolver & Sincronia Fiel de Tickets (Server v8.4.7 + App v8.6.5)"
+  "version": "8.6.6",
+  "buildDate": "2026-12-06T00:32:44.282Z",
+  "summary": "Reorganização Inteligente de Alertas de API Externa: Janela 08h–20h BRT & Máximo 2 Alertas/Dia por Cliente (Server v8.4.8 + App v8.6.6)"
 }

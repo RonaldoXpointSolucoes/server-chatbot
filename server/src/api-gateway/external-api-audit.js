@@ -11,6 +11,10 @@ export const DEFAULT_ALPHA_API_URL = 'https://wh1ss8sy848ufj6zh8t492y7.69.62.92.
 const SLOW_CLIENT_TRANSFER_MS = 8000;
 const DEFAULT_ALERT_COOLDOWN_MS = 10 * 60 * 1000;
 const DEFAULT_FAULT_LOG_COOLDOWN_MS = 10 * 60 * 1000;
+export const DEFAULT_ALERT_TIMEZONE = 'America/Sao_Paulo';
+export const DEFAULT_ALERT_START_HOUR_BRT = 8;
+export const DEFAULT_ALERT_END_HOUR_BRT = 20;
+export const DEFAULT_MAX_ALERTS_PER_CLIENT_PER_DAY = 2;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const POLLING_FAULT_LOG_CODES = new Set([
     'INSTANCE_DISCONNECTED',
@@ -272,20 +276,167 @@ export function formatSupportDiagnosticWhatsapp({
     ].filter(Boolean).join('\n');
 }
 
+const alertTimeFormatters = new Map();
+
+function getZonedDateTimeFormatter(timeZone = DEFAULT_ALERT_TIMEZONE) {
+    if (!alertTimeFormatters.has(timeZone)) {
+        alertTimeFormatters.set(
+            timeZone,
+            new Intl.DateTimeFormat('en-CA', {
+                timeZone,
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+                hourCycle: 'h23'
+            })
+        );
+    }
+    return alertTimeFormatters.get(timeZone);
+}
+
+/**
+ * Extrai data local, hora (0-23) e início do dia em UTC para o fuso configurado (padrão BRT).
+ */
+export function getAlertTimeContext(nowMs = Date.now(), timeZone = DEFAULT_ALERT_TIMEZONE) {
+    const safeNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const parts = getZonedDateTimeFormatter(timeZone).formatToParts(new Date(safeNowMs));
+    const readPart = (type) => parts.find((p) => p.type === type)?.value || '00';
+    const year = Number(readPart('year'));
+    const month = Number(readPart('month'));
+    const day = Number(readPart('day'));
+    const hour = Number(readPart('hour')) % 24;
+    const minute = Number(readPart('minute')) % 60;
+    const second = Number(readPart('second')) % 60;
+    const dateKey = `${readPart('year')}-${readPart('month')}-${readPart('day')}`;
+
+    const truncatedNowMs = Math.floor(safeNowMs / 1000) * 1000;
+    const localAsUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+    const offsetMs = localAsUtcMs - truncatedNowMs;
+    const startOfDayUtcIso = new Date(Date.UTC(year, month - 1, day, 0, 0, 0) - offsetMs).toISOString();
+
+    return { dateKey, hour, startOfDayUtcIso };
+}
+
+export function isWithinAlertWindow({
+    hour,
+    startHour = DEFAULT_ALERT_START_HOUR_BRT,
+    endHour = DEFAULT_ALERT_END_HOUR_BRT
+} = {}) {
+    if (!Number.isFinite(Number(hour))) return true;
+    return Number(hour) >= startHour && Number(hour) < endHour;
+}
+
+/**
+ * Normaliza o identificador único do cliente para cota diária de alertas.
+ * Prioriza instanceId, mas preserva slug/nome (ex.: jmrfood em INVALID_APIKEY) antes de tenant/IP.
+ */
+export function resolveSupportAlertClientKey(report = {}) {
+    const instId = String(report.instanceId || '').trim().toLowerCase();
+    if (instId) return `inst:${instId}`;
+
+    const normName = String(report.instanceDisplayName || '').trim().toLowerCase();
+    if (normName && normName !== 'não identificada' && normName !== 'nao identificada') {
+        return `name:${normName}`;
+    }
+
+    const tenantId = String(report.tenantId || '').trim().toLowerCase();
+    if (tenantId && tenantId !== '00000000-0000-0000-0000-000000000000') {
+        return `tenant:${tenantId}`;
+    }
+
+    const clientIp = String(report.clientIp || '').trim();
+    if (clientIp && clientIp !== 'N/A') return `ip:${clientIp}`;
+
+    return 'unknown';
+}
+
+function doesAlertMessageMatchClient(textContent = '', report = {}) {
+    const text = String(textContent || '');
+    const lowerText = text.toLowerCase();
+    const instId = String(report.instanceId || '').trim().toLowerCase();
+    const normName = String(report.instanceDisplayName || '').trim().toLowerCase();
+    const hasSpecificName = Boolean(normName && normName !== 'não identificada' && normName !== 'nao identificada');
+
+    if (instId) {
+        if (lowerText.includes(instId) || lowerText.includes(`(${instId.slice(0, 8)}...)`)) {
+            return true;
+        }
+        const rowPrefixMatch = text.match(/📱\s*\*?Instância:\*?\s*[^\n]*\(([0-9a-f]{8})\.\.\.\)/i);
+        if (rowPrefixMatch?.[1] && rowPrefixMatch[1].toLowerCase() !== instId.slice(0, 8)) {
+            return false;
+        }
+    }
+
+    if (hasSpecificName) {
+        const instLineMatch = text.match(/📱\s*\*?Instância:\*?\s*([^\n]+)/i);
+        const lineValue = String(instLineMatch?.[1] || '').trim().toLowerCase();
+        if (lineValue === normName || lineValue.startsWith(`${normName} (`)) {
+            return true;
+        }
+    }
+
+    if (!instId && !hasSpecificName) {
+        const ip = String(report.clientIp || '').trim();
+        if (ip && ip !== 'N/A') {
+            const ipMatch = text.match(/🌐\s*\*?IP Cliente:\*?\s*([^\n]+)/i);
+            if (String(ipMatch?.[1] || '').trim() === ip) return true;
+        }
+    }
+
+    return false;
+}
+
+async function countSentAlertsTodayFromDb({ supabase, startOfDayUtcIso, report }) {
+    try {
+        const tableBuilder = supabase?.from?.('messages');
+        if (!tableBuilder || typeof tableBuilder.select !== 'function') return 0;
+
+        let query = tableBuilder
+            .select('id, text_content')
+            .eq('instance_id', RONALDO_INSTANCE_ID)
+            .eq('direction', 'outbound')
+            .ilike('text_content', '%ALERTA DE CONEXÃO API EXTERNA%');
+
+        if (typeof query?.gte === 'function' && startOfDayUtcIso) {
+            query = query.gte('timestamp', startOfDayUtcIso);
+        }
+        if (typeof query?.limit === 'function') {
+            query = query.limit(200);
+        }
+
+        const { data, error } = await query;
+        if (error || !Array.isArray(data)) return 0;
+        return data.filter((row) => doesAlertMessageMatchClient(row?.text_content, report)).length;
+    } catch {
+        return 0;
+    }
+}
+
 export function createWhatsappSupportNotifier({
     supabase = defaultSupabase,
     sessionManager = null,
     nodeId = process.env.NODE_ID || '',
     alphaUrl = process.env.ALPHA_API_URL || DEFAULT_ALPHA_API_URL,
     fetchImpl = fetch,
-    cooldownMs = DEFAULT_ALERT_COOLDOWN_MS
+    cooldownMs = DEFAULT_ALERT_COOLDOWN_MS,
+    nowFn = () => Date.now(),
+    timeZone = DEFAULT_ALERT_TIMEZONE,
+    startHour = DEFAULT_ALERT_START_HOUR_BRT,
+    endHour = DEFAULT_ALERT_END_HOUR_BRT,
+    maxPerClientPerDay = DEFAULT_MAX_ALERTS_PER_CLIENT_PER_DAY
 } = {}) {
     const alertCooldowns = new BoundedMap(2000);
+    const dailyAlertCounts = new BoundedMap(2000);
+    const pendingHydrations = new Map();
     let cachedRonaldoKey = null;
     let cachedKeyAt = 0;
 
     async function getRonaldoApiKey() {
-        if (cachedRonaldoKey && (Date.now() - cachedKeyAt) < 60000) return cachedRonaldoKey;
+        const now = nowFn();
+        if (cachedRonaldoKey && (now - cachedKeyAt) < 60000) return cachedRonaldoKey;
         const { data } = await supabase
             .from('whatsapp_instances')
             .select('api_key')
@@ -293,58 +444,118 @@ export function createWhatsappSupportNotifier({
             .maybeSingle();
         if (data?.api_key) {
             cachedRonaldoKey = data.api_key;
-            cachedKeyAt = Date.now();
+            cachedKeyAt = now;
         }
         return cachedRonaldoKey;
     }
 
     return async function notifySupport(report = {}) {
-        const dedupKey = `${report.instanceId || 'unknown'}:${report.diagnosisCode || 'UNKNOWN'}:${report.clientIp || 'N/A'}`;
-        const now = Date.now();
+        const now = nowFn();
+        const { dateKey, hour, startOfDayUtcIso } = getAlertTimeContext(now, timeZone);
+
+        if (!report.bypassScheduleQuota && !isWithinAlertWindow({ hour, startHour, endHour })) {
+            return { sent: false, reason: 'outside_business_hours', hour, dateKey };
+        }
+
+        const clientKey = resolveSupportAlertClientKey(report);
+        const dailyKey = `${dateKey}:${clientKey}`;
+        let sentToday = dailyAlertCounts.get(dailyKey);
+        if (sentToday === undefined) {
+            if (!pendingHydrations.has(dailyKey)) {
+                pendingHydrations.set(
+                    dailyKey,
+                    countSentAlertsTodayFromDb({ supabase, startOfDayUtcIso, report })
+                        .finally(() => pendingHydrations.delete(dailyKey))
+                );
+            }
+            const dbCount = await pendingHydrations.get(dailyKey);
+            const existingInMemory = dailyAlertCounts.get(dailyKey);
+            if (existingInMemory === undefined) {
+                sentToday = dbCount;
+                dailyAlertCounts.set(dailyKey, dbCount);
+            } else {
+                sentToday = existingInMemory;
+            }
+        }
+
+        if (!report.bypassScheduleQuota && sentToday >= maxPerClientPerDay) {
+            return {
+                sent: false,
+                reason: 'daily_client_limit_reached',
+                count: sentToday,
+                limit: maxPerClientPerDay,
+                clientKey
+            };
+        }
+
+        const dedupKey = `${report.instanceId || report.instanceDisplayName || 'unknown'}:${report.diagnosisCode || 'UNKNOWN'}:${report.clientIp || 'N/A'}`;
         const prev = alertCooldowns.get(dedupKey);
         if (!report.bypassCooldown && prev && (now - prev) < cooldownMs) {
             return { sent: false, reason: 'cooldown' };
         }
 
-        const text = formatSupportDiagnosticWhatsapp(report);
-
-        // Se a instância Ronaldo-Web estiver aberta localmente na RAM (alpha-worker), envia direto sem hop HTTP extra.
-        const localSock = sessionManager?.sessions?.get?.(RONALDO_INSTANCE_ID)?.sock;
-        if (localSock?.user?.id && typeof localSock.sendMessage === 'function') {
-            try {
-                await localSock.sendMessage(`${SUPORTE_XPOINT_NUMBER}@s.whatsapp.net`, { text }, { isAutomation: true, skipDelay: true });
-                alertCooldowns.set(dedupKey, now);
-                return { sent: true, via: 'local_socket' };
-            } catch (err) {
-                console.warn('[ExternalApiAudit] Fallback HTTP ao enviar alerta via Ronaldo-Web:', err?.message);
-            }
-        }
-
-        const apiKey = await getRonaldoApiKey();
-        if (!apiKey) {
-            return { sent: false, reason: 'missing_ronaldo_apikey' };
-        }
-
-        const cleanAlpha = String(alphaUrl || DEFAULT_ALPHA_API_URL).replace(/\/+$/, '');
-        const response = await fetchImpl(`${cleanAlpha}/message/sendText/${RONALDO_INSTANCE_ID}`, {
-            method: 'POST',
-            signal: AbortSignal.timeout(12000),
-            headers: {
-                'Content-Type': 'application/json',
-                apikey: apiKey,
-                'x-diagnostic-alert': '1'
-            },
-            body: JSON.stringify({
-                number: SUPORTE_XPOINT_NUMBER,
-                text
-            })
-        });
-
-        if (!response.ok) {
-            return { sent: false, reason: `http_${response.status}` };
-        }
+        // Reserva otimista antes dos awaits para impedir rajadas concorrentes de furarem o limite diário
+        dailyAlertCounts.set(dailyKey, sentToday + 1);
         alertCooldowns.set(dedupKey, now);
-        return { sent: true, via: 'alpha_http' };
+
+        const rollbackReservation = () => {
+            const currentCount = dailyAlertCounts.get(dailyKey);
+            if (typeof currentCount === 'number') {
+                dailyAlertCounts.set(dailyKey, Math.max(0, currentCount - 1));
+            }
+            if (alertCooldowns.get(dedupKey) === now) {
+                if (prev !== undefined) {
+                    alertCooldowns.set(dedupKey, prev);
+                } else {
+                    alertCooldowns.delete(dedupKey);
+                }
+            }
+        };
+
+        try {
+            const text = formatSupportDiagnosticWhatsapp(report);
+
+            // Se a instância Ronaldo-Web estiver aberta localmente na RAM (alpha-worker), envia direto sem hop HTTP extra.
+            const localSock = sessionManager?.sessions?.get?.(RONALDO_INSTANCE_ID)?.sock;
+            if (localSock?.user?.id && typeof localSock.sendMessage === 'function') {
+                try {
+                    await localSock.sendMessage(`${SUPORTE_XPOINT_NUMBER}@s.whatsapp.net`, { text }, { isAutomation: true, skipDelay: true });
+                    return { sent: true, via: 'local_socket' };
+                } catch (err) {
+                    console.warn('[ExternalApiAudit] Fallback HTTP ao enviar alerta via Ronaldo-Web:', err?.message);
+                }
+            }
+
+            const apiKey = await getRonaldoApiKey();
+            if (!apiKey) {
+                rollbackReservation();
+                return { sent: false, reason: 'missing_ronaldo_apikey' };
+            }
+
+            const cleanAlpha = String(alphaUrl || DEFAULT_ALPHA_API_URL).replace(/\/+$/, '');
+            const response = await fetchImpl(`${cleanAlpha}/message/sendText/${RONALDO_INSTANCE_ID}`, {
+                method: 'POST',
+                signal: AbortSignal.timeout(12000),
+                headers: {
+                    'Content-Type': 'application/json',
+                    apikey: apiKey,
+                    'x-diagnostic-alert': '1'
+                },
+                body: JSON.stringify({
+                    number: SUPORTE_XPOINT_NUMBER,
+                    text
+                })
+            });
+
+            if (!response.ok) {
+                rollbackReservation();
+                return { sent: false, reason: `http_${response.status}` };
+            }
+            return { sent: true, via: 'alpha_http' };
+        } catch (err) {
+            rollbackReservation();
+            throw err;
+        }
     };
 }
 
@@ -478,6 +689,7 @@ export function createExternalApiAudit({
             await notifySupport({
                 instanceDisplayName: inst?.display_name || 'Não identificada',
                 instanceId: inst?.id || '',
+                tenantId: inst?.tenant_id || null,
                 diagnosisCode: diagnosis.code,
                 diagnosisSummary: diagnosis.supportDiagnosis,
                 recommendation: diagnosis.supportRecommendation,
@@ -638,6 +850,7 @@ export function createExternalApiAudit({
         const whatsappDelivery = await notifySupport({
             instanceDisplayName: inst.display_name,
             instanceId: inst.id,
+            tenantId: inst.tenant_id || null,
             diagnosisCode,
             diagnosisSummary: clientSummary,
             recommendation: recommendedAction,
