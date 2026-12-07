@@ -1371,3 +1371,192 @@ test('buildCashFileDedupKey unifica uploads duplicados e compaction preserva per
   assert.equal(snapFile.summary.originalPeriodEnd, '2026-11-30');
   assert.equal(snapFile.summary.originalTotalRows, 3);
 });
+
+test('buildMirrorExpressValidation diagnostica sobra com compensação cruzada Cartão <-> PIX e fontes completas', async () => {
+  const { buildMirrorExpressValidation } = await import('./cashReconciliationServiceHelper.mjs');
+
+  const result = {
+    referenceDate: '2026-11-25',
+    systemTotalCents: 530919,
+    realTotalCents: 531822,
+    diffTotalCents: 903,
+    mirrorRows: [
+      { key: 'saldo_dinheiro', label: 'Saldo em Dinheiro', systemCents: 33019, realCents: 33010, hasRealInput: true, diffCents: -9, isAuto: false, sourceNote: '' },
+      { key: 'cartao', label: 'Crédito, Débito e Voucher', systemCents: 329010, realCents: 328415, hasRealInput: true, diffCents: -595, isAuto: true, sourceNote: 'Rede + C6 Pay' },
+      { key: 'pendentes', label: 'Pendentes', systemCents: 43338, realCents: 43338, hasRealInput: true, diffCents: 0, isAuto: false, sourceNote: '' },
+      { key: 'pix', label: 'Pix', systemCents: 125552, realCents: 127059, hasRealInput: true, diffCents: 1507, isAuto: true, sourceNote: 'OFX + Rede PIX + C6 Pay pós-corte' }
+    ],
+    cashDrawerSummary: {
+      countedCents: 33010,
+      sangriaCents: 20000,
+      swappedToDigitalCents: 0
+    },
+    financialMetrics: {
+      cardBreakdown: { redeCardCents: 120000, c6PayCardCents: 208415 },
+      pixBreakdown: { ofxCents: 110000, redePixCents: 17059, c6PayPostCutoffCents: 0, deduplicatedC6PayCents: 0 }
+    },
+    periodDiagnostics: {
+      integrityChecks: {
+        pdvPendentesCents: 43338,
+        relConfPendentesCents: 43338,
+        txtDebtorsSumCents: 43338,
+        pendentesMatchAcrossReports: true
+      },
+      validationWarnings: []
+    },
+    suggestions: [{ id: 'sug-1', reasonType: 'swapped_method' }]
+  };
+
+  const parsedFiles = [
+    { fileType: 'adquirente_rede', fileName: 'Rede.xlsx', periodStart: '2026-11-25', periodEnd: '2026-11-25', rows: [] },
+    { fileType: 'adquirente_c6pay', fileName: 'C6Pay.xlsx', periodStart: '2026-11-25', periodEnd: '2026-11-25', rows: [] },
+    { fileType: 'extrato_ofx', fileName: 'Extrato.ofx', periodStart: '2026-11-25', periodEnd: '2026-11-26', rows: [] }
+  ];
+
+  const validation = buildMirrorExpressValidation(result, parsedFiles);
+
+  assert.equal(validation.status, 'surplus');
+  assert.equal(validation.totals.diffTotalCents, 903);
+  assert.equal(validation.totals.cashDiffCents, -9);
+  assert.equal(validation.totals.digitalDiffCents, 912);
+  assert.equal(validation.channelCompensation.hasCompensation, true);
+  assert.equal(validation.confidenceChecks.length, 4);
+  assert.equal(validation.confidenceChecks.every((c) => c.status === 'ok'), true);
+  assert.equal(validation.rowValidations.pendentes.status, 'ok');
+  assert.equal(validation.rowValidations.pendentes.canConfirmSystem, false);
+  assert.equal(validation.rowValidations.cartao.status, 'shortage');
+  assert.equal(validation.rowValidations.pix.status, 'surplus');
+});
+
+test('buildMirrorExpressValidation sinaliza bloqueio quando faltam maquininhas e oferece ações Express para Pendentes e Só Sangria', async () => {
+  const { buildMirrorExpressValidation } = await import('./cashReconciliationServiceHelper.mjs');
+
+  const result = {
+    referenceDate: '2026-12-03',
+    systemTotalCents: 891028,
+    realTotalCents: 217348,
+    diffTotalCents: -673680,
+    mirrorRows: [
+      { key: 'saldo_dinheiro', label: 'Saldo em Dinheiro', systemCents: 30000, realCents: 25000, hasRealInput: false, diffCents: -5000, isAuto: false, sourceNote: '' },
+      { key: 'cartao', label: 'Crédito, Débito e Voucher', systemCents: 402680, realCents: 0, hasRealInput: false, diffCents: -402680, isAuto: true, sourceNote: 'Rede + C6 Pay' },
+      { key: 'pendentes', label: 'Pendentes', systemCents: 58830, realCents: 0, hasRealInput: false, diffCents: -58830, isAuto: false, sourceNote: '' },
+      { key: 'pix', label: 'Pix', systemCents: 192348, realCents: 192348, hasRealInput: true, diffCents: 0, isAuto: true, sourceNote: 'OFX' }
+    ],
+    cashDrawerSummary: {
+      countedCents: null,
+      sangriaCents: 25000,
+      swappedToDigitalCents: 0
+    },
+    financialMetrics: {
+      cardBreakdown: { redeCardCents: 0, c6PayCardCents: 0 },
+      pixBreakdown: { ofxCents: 192348, redePixCents: 0, c6PayPostCutoffCents: 0 }
+    },
+    periodDiagnostics: {
+      integrityChecks: {
+        pdvPendentesCents: 58830,
+        relConfPendentesCents: 58830,
+        txtDebtorsSumCents: 58830,
+        pendentesMatchAcrossReports: true
+      }
+    }
+  };
+
+  const parsedFiles = [
+    { fileType: 'extrato_ofx', fileName: 'Extrato.ofx', periodStart: '2026-12-03', periodEnd: '2026-12-03', rows: [{ source: 'ofx', dateStr: '2026-12-03', memo: 'PIX', isCredit: true, ofxClass: 'pix_cliente', amountCents: 192348 }] }
+  ];
+
+  const validation = buildMirrorExpressValidation(result, parsedFiles);
+
+  assert.equal(validation.status, 'blocked_missing_sources');
+  assert.equal(validation.missingSources.missingAcquirers, true);
+  assert.equal(validation.missingSources.onlyOfxLoaded, true);
+  assert.equal(validation.missingSources.missingPendentesConfirm, true);
+  assert.equal(validation.missingSources.missingDrawerInput, true);
+  assert.equal(validation.rowValidations.cartao.status, 'missing_source');
+  assert.equal(validation.rowValidations.pendentes.canConfirmSystem, true);
+  assert.equal(validation.rowValidations.saldo_dinheiro.canConfirmZeroDrawer, true);
+  assert.equal(validation.quickActions.some((a) => a.action === 'confirm_pendentes_system'), true);
+  assert.equal(validation.quickActions.some((a) => a.action === 'confirm_cash_zero_sangria'), true);
+});
+
+test('buildMirrorExpressValidation comprova PAYGO D+1 útil, consolidação Sex+Sáb na Segunda e aguardo em fim de semana', async () => {
+  const { buildMirrorExpressValidation } = await import('./cashReconciliationServiceHelper.mjs');
+
+  const ofxFile = {
+    fileType: 'extrato_ofx',
+    fileName: 'Extrato_C6Bank.ofx',
+    periodStart: '2026-11-21',
+    periodEnd: '2026-12-06',
+    rows: [
+      { source: 'ofx', dateStr: '2026-11-27', memo: 'CREDITO LIQUIDACAO PAYGO ADMINISTR', isCredit: true, ofxClass: 'liquidacao_maquininha', amountCents: 100000 },
+      { source: 'ofx', dateStr: '2026-11-27', memo: 'DEBITO LIQUIDACAO PAYGO ADMINISTR', isCredit: true, ofxClass: 'liquidacao_maquininha', amountCents: 66255 },
+      { source: 'ofx', dateStr: '2026-11-30', memo: 'CREDITO LIQUIDACAO PAYGO ADMINISTR', isCredit: true, ofxClass: 'liquidacao_maquininha', amountCents: 267995 },
+      { source: 'ofx', dateStr: '2026-11-30', memo: 'DEBITO LIQUIDACAO PAYGO ADMINISTR', isCredit: true, ofxClass: 'liquidacao_maquininha', amountCents: 150000 }
+    ]
+  };
+
+  // A) Quinta 26/11 -> Sexta 27/11 bate exato R$ 1.662,55
+  const thuValidation = buildMirrorExpressValidation({
+    referenceDate: '2026-11-26',
+    mirrorRows: [
+      { key: 'cartao', label: 'Crédito, Débito e Voucher', systemCents: 200000, realCents: 200000, hasRealInput: true, diffCents: 0, isAuto: true }
+    ],
+    activeRealItems: [
+      { id: 'c1', source: 'c6pay', category: 'cartao', dateStr: '2026-11-26', amountCents: 170000, feeCents: 3745, netAmountCents: 166255 }
+    ],
+    financialMetrics: { cardBreakdown: { redeCardCents: 30000, c6PayCardCents: 170000 } }
+  }, [ofxFile, { fileType: 'adquirente_c6pay', fileName: 'C6.xlsx', periodStart: '2026-11-26', periodEnd: '2026-11-26', rows: [] }]);
+
+  assert.equal(thuValidation.paygoSettlementProof.status, 'matched');
+  assert.equal(thuValidation.paygoSettlementProof.expectedSettlementDate, '2026-11-27');
+  assert.equal(thuValidation.paygoSettlementProof.c6NetCents, 166255);
+  assert.equal(thuValidation.paygoSettlementProof.paygoBankCents, 166255);
+  assert.match(thuValidation.paygoSettlementProof.redeNote, /Rede/i);
+
+  // B) Sexta 27/11 (2831,69) + Sábado 28/11 (1348,26) = R$ 4.179,95 na Segunda 30/11
+  const friValidation = buildMirrorExpressValidation({
+    referenceDate: '2026-11-27',
+    mirrorRows: [
+      { key: 'cartao', label: 'Crédito, Débito e Voucher', systemCents: 445249, realCents: 445249, hasRealInput: true, diffCents: 0, isAuto: true }
+    ],
+    activeRealItems: [
+      { id: 'f1', source: 'c6pay', category: 'cartao', dateStr: '2026-11-27', amountCents: 289000, feeCents: 5831, netAmountCents: 283169 }
+    ],
+    financialMetrics: { cardBreakdown: { redeCardCents: 156249, c6PayCardCents: 289000 } }
+  }, [
+    ofxFile,
+    {
+      fileType: 'adquirente_c6pay',
+      fileName: 'C6_Multi.xlsx',
+      periodStart: '2026-11-27',
+      periodEnd: '2026-11-28',
+      rows: [
+        { source: 'c6pay', isApproved: true, category: 'cartao', dateStr: '2026-11-27', amountCents: 289000, feeCents: 5831, netCents: 283169 },
+        { source: 'c6pay', isApproved: true, category: 'cartao', dateStr: '2026-11-28', amountCents: 138000, feeCents: 3174, netCents: 134826 }
+      ]
+    }
+  ]);
+
+  assert.equal(friValidation.paygoSettlementProof.status, 'matched_consolidated');
+  assert.equal(friValidation.paygoSettlementProof.expectedSettlementDate, '2026-11-30');
+  assert.equal(friValidation.paygoSettlementProof.c6NetCents, 283169);
+  assert.equal(friValidation.paygoSettlementProof.companionDate, '2026-11-28');
+  assert.equal(friValidation.paygoSettlementProof.companionNetCents, 134826);
+  assert.equal(friValidation.paygoSettlementProof.paygoBankCents, 417995);
+
+  // C) Sábado 05/12 com OFX somente até Domingo 06/12 -> aguardando Segunda 07/12
+  const satValidation = buildMirrorExpressValidation({
+    referenceDate: '2026-12-05',
+    mirrorRows: [
+      { key: 'cartao', label: 'Crédito, Débito e Voucher', systemCents: 250000, realCents: 250000, hasRealInput: true, diffCents: 0, isAuto: true }
+    ],
+    activeRealItems: [
+      { id: 's1', source: 'c6pay', category: 'cartao', dateStr: '2026-12-05', amountCents: 180000, feeCents: 3600, netAmountCents: 176400 }
+    ],
+    financialMetrics: { cardBreakdown: { redeCardCents: 70000, c6PayCardCents: 180000 } }
+  }, [ofxFile, { fileType: 'adquirente_c6pay', fileName: 'C6_Sab.xlsx', periodStart: '2026-12-05', periodEnd: '2026-12-05', rows: [] }]);
+
+  assert.equal(satValidation.paygoSettlementProof.status, 'awaiting_business_day');
+  assert.equal(satValidation.paygoSettlementProof.expectedSettlementDate, '2026-12-07');
+});
+

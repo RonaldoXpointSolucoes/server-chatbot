@@ -1,5 +1,5 @@
 {
-  "version": "8.6.6",
-  "buildDate": "2026-12-06T00:32:44.282Z",
-  "summary": "Reorganização Inteligente de Alertas de API Externa: Janela 08h–20h BRT & Máximo 2 Alertas/Dia por Cliente (Server v8.4.8 + App v8.6.6)"
+  "version": "8.6.7",
+  "buildDate": "2026-12-07T02:52:38.521Z",
+  "summary": "Conferência Express (Sobra/Falta) no Espelho RelConferencia, Confirmação em 1 Clique & Prova PAYGO D+1 Útil no OFX (App v8.6.7)"
 }

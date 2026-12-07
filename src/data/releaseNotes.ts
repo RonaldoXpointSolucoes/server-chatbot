@@ -712,6 +712,63 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.6.7',
+    date: '2026-12-06',
+    summary: 'Conferência Express (Sobra/Falta) no Espelho RelConferencia, Confirmação em 1 Clique & Prova PAYGO D+1 Útil no OFX (App v8.6.7)',
+    notes: [
+      {
+        id: 'feat-cash-mirror-express-validation-867',
+        category: 'features',
+        title: 'Painel Conferência Express (Sobra ou Falta) com Validação das 4 Fontes e Ações em 1 Clique',
+        description: 'Nova leitura expressa no topo do Espelho RelConferencia mostrando na hora se o caixa bateu, sobrou, faltou ou aguarda arquivos, com decomposição em Gaveta, Digital Líquido (Cartão + PIX) e Pendentes, detector de compensação cruzada Cartão <-> PIX e botões 1-clique "= Sistema" e "Só Sangria".',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Espelho RelConferencia Express',
+          purpose: 'Permitir que o operador descubra em segundos se houve sobra ou falta real antes mesmo de conciliar cada transação manualmente, evitando falsos alarmes quando faltam relatórios das maquininhas e acelerando a confirmação de Gaveta e Pendentes.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Carregue os arquivos do dia (ou abra um rascunho) e permaneça na primeira aba "Espelho RelConferencia"',
+            '3. Observe o cartão "Conferência Express • Sobra/Falta", as 4 Pílulas de Confiabilidade e os botões inline "= Sistema" / "Só Sangria"'
+          ],
+          howToTest: [
+            '1. Envie o movimento do PDV + OFX (sem as maquininhas) e veja o alerta automático bloqueando falso negativo em Cartões.',
+            '2. Envie Rede + C6 Pay e clique no botão "= Sistema" em Pendentes (ou "Só Sangria" em Saldo em Dinheiro) para confirmar em 1 clique.',
+            '3. Confira no banner de compensação quando Cartão e PIX tiverem sinais opostos e veja o saldo Digital Líquido (Cartão + PIX).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Espelho RelConferencia Express',
+            contextElements: ['💰 Gaveta Contada', '💳 Maquininhas', '⚡ Extrato PIX', '📝 Pendentes = TXT'],
+            targetButtonLabel: '✨ Conferência Express • = Sistema / Só Sangria',
+            targetButtonPosition: 'Painel direito da aba Espelho RelConferencia acima da tabela espelho e ações inline na coluna Real',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Abrir Conferência Express',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'imp-cash-paygo-d1-ofx-proof-867',
+        category: 'improvements',
+        title: 'Prova Bancária D+1 Útil C6 Pay × PAYGO ADMINISTR no OFX (com Consolidação Sex+Sáb na Segunda)',
+        description: 'Cruza automaticamente o líquido pós-MDR de cartão C6 Pay com os créditos PAYGO ADMINISTR no extrato OFX do próximo dia útil bancário (incluindo consolidação de Sexta + Sábado na Segunda-feira) e informa explicitamente quando está aguardando dia útil ou que a Rede liquida em outro banco.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'imp-cash-mirror-mobile-ui-ux-867',
+        category: 'improvements',
+        title: 'Espelho RelConferencia Responsivo Mobile-First com Cards e Glassmorphism',
+        description: 'Refatoração visual completa da área direita do Espelho com cards empilhados sem rolagem horizontal no celular, alvos de toque confortáveis, pílulas clicáveis de auditoria e tabela desktop refinada para leitura imediata em modo claro e escuro.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      }
+    ]
+  },
+  {
     version: '8.6.6',
     date: '2026-12-05',
     summary: 'Reorganização Inteligente de Alertas de API Externa: Janela 08h–20h BRT & Máximo 2 Alertas/Dia por Cliente (Server v8.4.8 + App v8.6.6)',

@@ -32,6 +32,7 @@ import {
   CashReconciliationItem,
   CashReconciliationResult,
   CashSuggestion,
+  ParsedCashFileResult,
   SavedCashFilePassword,
   formatCents
 } from '../../types/cashReconciliation';
@@ -46,6 +47,7 @@ import { CashAgendaInitialDraft } from './CashPendingAgendaModal';
 import {
   RECONCILIATION_GLOSSARY,
   buildLinkableSystemPool,
+  buildMirrorExpressValidation,
   buildPairedItemsByIdMap,
   filterVisibleMirrorRows,
   formatDateBr,
@@ -71,12 +73,18 @@ import {
   CashMirrorRowDetailPanel,
   CashSystemCategoryTarget
 } from './CashMirrorRowDetailPanel';
+import {
+  CashMirrorExpressPanel,
+  MirrorExpressValidationData
+} from './CashMirrorExpressPanel';
 
 type TabKey = 'espelho' | 'pedidos' | 'tabela' | 'sugestoes' | 'faltam' | 'sobram' | 'auditoria' | 'ia';
 
 interface CashReconciliationWorkbenchProps {
   result: CashReconciliationResult;
   manualInputs: CashManualInputs;
+  parsedFiles?: ParsedCashFileResult[];
+  onOpenChecklist?: () => void;
   selectedMirrorKey?: string | null;
   onSelectMirrorKey?: (key: string | null) => void;
   onUpdateManualInputs: (patch: Partial<CashManualInputs>) => void;
@@ -123,6 +131,8 @@ function centsToInputStr(cents: number | null | undefined): string {
 export function CashReconciliationWorkbench({
   result,
   manualInputs,
+  parsedFiles = [],
+  onOpenChecklist,
   selectedMirrorKey: controlledMirrorKey,
   onSelectMirrorKey,
   onUpdateManualInputs,
@@ -246,6 +256,14 @@ export function CashReconciliationWorkbench({
   const pdvOrdersCount = useMemo(
     () => (buildPdvOrdersCatalog(result) as { orders: unknown[] }).orders.length,
     [result]
+  );
+
+  const expressValidation = useMemo(
+    () =>
+      buildMirrorExpressValidation(result, parsedFiles, {
+        crossDaySuggestions
+      }) as MirrorExpressValidationData,
+    [result, parsedFiles, crossDaySuggestions]
   );
 
   const tabs: Array<{ key: TabKey; label: string; count?: number; highlight?: string }> = [
@@ -511,6 +529,7 @@ export function CashReconciliationWorkbench({
                     </button>
                   </div>
                   <BrlCurrencyInput
+                    data-cash-counted-input="true"
                     valueCents={manualInputs.cashDrawerZeroConfirmed ? 0 : (manualInputs.cashCountedCents ?? null)}
                     onChangeCents={(parsed) => {
                       const nextOverrides = { ...(manualInputs.categoryRealOverrides || {}) };
@@ -871,156 +890,35 @@ export function CashReconciliationWorkbench({
                 </div>
               </div>
 
-              {/* Tabela Espelho SISTEMA x REAL x DIF */}
-              <div className="lg:col-span-2 space-y-2.5 overflow-x-auto">
-                <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-                  <span className="text-[11px] font-medium text-slate-500 dark:text-[#8696a0]">
-                    Clique em uma linha para ver a conciliação, diferenças e ajustar a forma manualmente.
-                  </span>
-                  {mirrorVisibility.hiddenCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowZeroMirrorRows((v) => !v)}
-                      className="text-[11px] font-bold text-[#00a884] hover:underline"
-                    >
-                      {showZeroMirrorRows
-                        ? `Ocultar ${mirrorVisibility.hiddenCount} linha(s) zerada(s)`
-                        : `Mostrar ${mirrorVisibility.hiddenCount} linha(s) zerada(s)`}
-                    </button>
-                  )}
-                </div>
-
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-200 dark:border-[#2a3942] text-[10px] uppercase tracking-wider text-slate-500 dark:text-[#8696a0]">
-                      <th className="py-2.5 px-3 font-black">Descrição</th>
-                      <th className="py-2.5 px-3 font-black text-right">Sistema</th>
-                      <th className="py-2.5 px-3 font-black text-right">Real</th>
-                      <th className="py-2.5 px-3 font-black text-right">Diferença</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-[#2a3942]/70 text-xs sm:text-sm">
-                    {mirrorVisibility.visibleRows.map((row: CashMirrorRow) => {
-                      const diff = Number(row.diffCents || 0);
-                      const isEditable = !row.isAuto;
-                      const isSelected = expandedMirrorKey === row.key;
-                      const overrideVal = manualInputs.categoryRealOverrides?.[row.key];
-                      const effectiveCents =
-                        editingMirrorKey === row.key
-                          ? overrideVal !== undefined
-                            ? overrideVal
-                            : (row.hasRealInput ? row.realCents : null)
-                          : (row.hasRealInput ? row.realCents : null);
-
-                      return (
-                        <tr
-                          key={row.key}
-                          onClick={() => setExpandedMirrorKey(isSelected ? null : row.key)}
-                          title="Clique para abrir a conciliação em tela cheia e ajustar lançamentos desta categoria"
-                          className={`cursor-pointer transition-colors ${
-                            isSelected
-                              ? 'bg-[#00a884]/8 dark:bg-[#00a884]/10'
-                              : 'hover:bg-slate-50/70 dark:hover:bg-[#111b21]/50'
-                          }`}
-                        >
-                          <td className="py-2.5 px-3">
-                            <div className="font-bold text-slate-800 dark:text-[#e9edef] flex items-center gap-1.5 flex-wrap">
-                              <ChevronRight
-                                size={14}
-                                className={isSelected ? 'text-[#00a884] shrink-0' : 'text-slate-400 shrink-0'}
-                              />
-                              <span>{row.label}</span>
-                              {row.isAuto && (
-                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[9.5px] font-bold">
-                                  AUTO
-                                </span>
-                              )}
-                              {row.key === 'saldo_dinheiro' && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setDrawerDetailTab('dinheiro');
-                                  }}
-                                  className="px-2 py-0.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[10px] font-black whitespace-nowrap"
-                                  title="Abrir detalhamento completo do Saldo em Dinheiro, Vales e Sangrias"
-                                >
-                                  Detalhar composição
-                                </button>
-                              )}
-                            </div>
-                            {row.sourceNote && (
-                              <p className="text-[10.5px] pl-5 text-slate-500 dark:text-[#8696a0]">{row.sourceNote}</p>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-semibold text-slate-700 dark:text-[#d1d7db] tabular-nums">
-                            {formatCents(row.systemCents)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-bold text-slate-900 dark:text-white tabular-nums">
-                            {isEditable ? (
-                              <BrlCurrencyInput
-                                valueCents={effectiveCents}
-                                onClick={(e) => e.stopPropagation()}
-                                onFocus={(e) => {
-                                  setEditingMirrorKey(row.key);
-                                  e.target.select();
-                                }}
-                                onChangeCents={(parsed) => {
-                                  const nextOverrides = { ...(manualInputs.categoryRealOverrides || {}) };
-                                  if (parsed === null) delete nextOverrides[row.key];
-                                  else nextOverrides[row.key] = parsed;
-                                  onUpdateManualInputs({
-                                    categoryRealOverrides: nextOverrides,
-                                    ...(row.key === 'pendentes' ? { pendentesTouched: true, pendentesAutoSynced: false } : {})
-                                  });
-                                }}
-                                onBlur={() => {
-                                  setEditingMirrorKey((curr) => (curr === row.key ? null : curr));
-                                }}
-                                placeholder="0,00"
-                                aria-label={`Valor real de ${row.label}`}
-                                className="w-24 sm:w-28 text-right px-2.5 py-1 rounded-lg border border-slate-300 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#00a884]"
-                              />
-                            ) : (
-                              formatCents(row.realCents)
-                            )}
-                          </td>
-                          <td
-                            className={`py-2.5 px-3 text-right font-black tabular-nums ${
-                              Math.abs(diff) <= 1
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : diff < 0
-                                  ? 'text-rose-600 dark:text-rose-400'
-                                  : 'text-indigo-600 dark:text-indigo-400'
-                            }`}
-                          >
-                            {diff > 0 ? '+' : ''}{formatCents(diff)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                    <tr className="bg-slate-100/80 dark:bg-[#111b21] font-black text-sm">
-                      <td className="py-3 px-3 text-slate-900 dark:text-white">TOTAL GERAL</td>
-                      <td className="py-3 px-3 text-right text-slate-900 dark:text-white tabular-nums">
-                        {formatCents(result.systemTotalCents)}
-                      </td>
-                      <td className="py-3 px-3 text-right text-emerald-600 dark:text-emerald-400 tabular-nums">
-                        {formatCents(result.realTotalCents)}
-                      </td>
-                      <td
-                        className={`py-3 px-3 text-right tabular-nums ${
-                          Math.abs(result.diffTotalCents) <= 100
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : result.diffTotalCents < 0
-                              ? 'text-rose-600 dark:text-rose-400'
-                              : 'text-indigo-600 dark:text-indigo-400'
-                        }`}
-                      >
-                        {result.diffTotalCents > 0 ? '+' : ''}{formatCents(result.diffTotalCents)}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
+              {/* Painel Conferência Express + Tabela Espelho SISTEMA x REAL x DIF */}
+              <div className="lg:col-span-2 space-y-3 min-w-0">
+                <CashMirrorExpressPanel
+                  result={result}
+                  manualInputs={manualInputs}
+                  validation={expressValidation}
+                  visibleRows={mirrorVisibility.visibleRows}
+                  hiddenCount={mirrorVisibility.hiddenCount}
+                  showZeroMirrorRows={showZeroMirrorRows}
+                  onToggleShowZeroRows={() => setShowZeroMirrorRows((v) => !v)}
+                  expandedMirrorKey={expandedMirrorKey}
+                  onSelectMirrorKey={setExpandedMirrorKey}
+                  editingMirrorKey={editingMirrorKey}
+                  onSetEditingMirrorKey={setEditingMirrorKey}
+                  onUpdateManualInputs={onUpdateManualInputs}
+                  onOpenDrawerDetail={() => setDrawerDetailTab('dinheiro')}
+                  onOpenChecklist={onOpenChecklist}
+                  onOpenSugestoes={() => setActiveTab('sugestoes')}
+                  onFocusCashInput={() => {
+                    const el = document.querySelector<HTMLInputElement>('[data-cash-counted-input="true"]');
+                    if (el) {
+                      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      el.focus();
+                      el.select();
+                    } else {
+                      setDrawerDetailTab('dinheiro');
+                    }
+                  }}
+                />
 
                 {(() => {
                   const cashAnomalies = (result.suggestions || []).filter(

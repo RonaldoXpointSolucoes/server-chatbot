@@ -288,17 +288,21 @@ export default function CashReconciliationPage() {
     }
   }, [tenantId, hydratedTenantId, agendaSummary.overdueCount, agendaSummary.dueTodayCount, agendaSummary.totalOverdueOrTodayCents, notifyToast]);
 
+  const validParsedFiles = useMemo<ParsedCashFileResult[]>(
+    () => files.map((f) => f.parsed).filter((p) => p && p.status === 'ok'),
+    [files]
+  );
+
   const reconciliationResult = useMemo<CashReconciliationResult | null>(() => {
-    const validParsed = files.map(f => f.parsed).filter(p => p && p.status === 'ok');
-    if (validParsed.length === 0) return null;
+    if (validParsedFiles.length === 0) return null;
     return runCashReconciliation({
-      parsedFiles: validParsed,
+      parsedFiles: validParsedFiles,
       rulesConfig,
       manualInputs,
       manualResolutions,
       companyRoutineProfile: routineProfile
     }) as CashReconciliationResult;
-  }, [files, rulesConfig, manualInputs, manualResolutions, routineProfile]);
+  }, [validParsedFiles, rulesConfig, manualInputs, manualResolutions, routineProfile]);
 
   const crossDayAgendaSuggestions = useMemo<CrossDayAgendaSuggestion[]>(() => {
     if (!reconciliationResult) return [];
@@ -2486,6 +2490,11 @@ export default function CashReconciliationPage() {
                               key={workbenchResetKey}
                               result={reconciliationResult}
                               manualInputs={manualInputs}
+                              parsedFiles={validParsedFiles}
+                              onOpenChecklist={() => {
+                                setOpenChecklistNonce((n) => n + 1);
+                                dropzoneContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                              }}
                               selectedMirrorKey={selectedMirrorKey}
                               onSelectMirrorKey={setSelectedMirrorKey}
                               onUpdateManualInputs={(patch) => {
