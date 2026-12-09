@@ -1966,6 +1966,17 @@ export function CashReconciliationWorkbench({
           />
         );
       })()}
+
+      <CashOperationDetailModal
+        operationItem={inspectedOp?.item || null}
+        pairedItems={inspectedOp?.paired || []}
+        result={result}
+        agendaItems={agendaItems}
+        onReclassifySystemItem={onReclassifySystemItem}
+        onScheduleAgendaFromItem={onScheduleAgendaFromItem}
+        onOpenAgendaItem={onOpenAgendaItem}
+        onClose={() => setInspectedOp(null)}
+      />
     </div>
   );
 }
@@ -2175,17 +2186,6 @@ function CashAuditInsightsSection({ insights }: { insights: CashAuditInsights })
           )}
         </div>
       )}
-
-      <CashOperationDetailModal
-        operationItem={inspectedOp?.item || null}
-        pairedItems={inspectedOp?.paired || []}
-        result={result}
-        agendaItems={agendaItems}
-        onReclassifySystemItem={onReclassifySystemItem}
-        onScheduleAgendaFromItem={onScheduleAgendaFromItem}
-        onOpenAgendaItem={onOpenAgendaItem}
-        onClose={() => setInspectedOp(null)}
-      />
     </div>
   );
 }

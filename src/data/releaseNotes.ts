@@ -712,6 +712,37 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.7.2',
+    date: '2026-12-09',
+    summary: 'Correção definitiva de ReferenceError na Conferência Caixa e Blindagem de Escopo TSX (App v8.7.2)',
+    notes: [
+      {
+        id: 'fix-cash-health-dashboard-issummarymode-scope-872',
+        category: 'fixes',
+        title: 'Correção de Erro de Renderização (isSummaryMode is not defined) na Conferência Caixa',
+        description: 'Removido bloco JSX duplicado fora de escopo em CashHealthHistoryCard (CashHealthDashboard.tsx) que causava falha ReferenceError ao abrir o histórico/resumo da Conferência de Caixa.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      },
+      {
+        id: 'fix-cash-workbench-inspectedop-scope-872',
+        category: 'fixes',
+        title: 'Ajuste de Escopo do Modal de Inspeção de Operação (Auditoria & Taxas)',
+        description: 'Reposicionado CashOperationDetailModal dentro de CashReconciliationWorkbench em vez de CashAuditInsightsSection, eliminando ReferenceError de inspectedOp na aba Auditoria & Taxas e garantindo inspeção de pedidos em todas as abas.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      },
+      {
+        id: 'imp-cash-tsx-scope-regression-guard-872',
+        category: 'improvements',
+        title: 'Teste Automatizado de Escopo & TDZ TypeScript para Componentes da Conferência de Caixa',
+        description: 'Adicionada verificação automatizada (cashComponentScope.test.mjs) via compilador TypeScript para barrar referências fora de escopo (TS2304/TS2448/TS2552) em todos os componentes TSX de Conferência de Caixa.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      }
+    ]
+  },
+  {
     version: '8.7.1',
     date: '2026-12-09',
     summary: 'API Externa do PDV por CNPJ + Portal do Desenvolvedor, Sincronização Multi-PC Blindada, BI Executivo & Visão do Dono e Envio de Vídeos Mobile Resiliente (App v8.7.1 • Server v8.5.0)',

@@ -1,5 +1,5 @@
 {
-  "version": "8.7.1",
-  "buildDate": "2026-12-09T17:16:49.446Z",
-  "summary": "API Externa do PDV por CNPJ + Portal do Desenvolvedor, Sincronização Multi-PC Blindada, BI Executivo & Visão do Dono e Envio de Vídeos Mobile Resiliente (App v8.7.1 • Server v8.5.0)"
+  "version": "8.7.2",
+  "buildDate": "2026-12-09T17:38:59.270Z",
+  "summary": "Correção definitiva de ReferenceError na Conferência Caixa e Blindagem de Escopo TSX (App v8.7.2)"
 }
