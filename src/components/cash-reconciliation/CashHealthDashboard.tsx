@@ -29,6 +29,13 @@ import {
   formatCents
 } from '../../types/cashReconciliation';
 import {
+  BankOfxLogoBadge,
+  C6PayLogoBadge,
+  PdvSourceBadge,
+  PixLogoBadge,
+  RedeLogoBadge
+} from './CashSourceBadge';
+import {
   buildAcquirerFeeComparison,
   buildMirrorRowDetails,
   formatDateBr,
@@ -790,8 +797,8 @@ export function CashHealthDashboard({
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold text-slate-600 dark:text-[#aebac1] flex items-center gap-1.5 min-w-0 truncate">
-              <QrCode size={15} className="text-cyan-500 shrink-0" />
-              <span className="truncate">PIX (OFX + Maquininhas)</span>
+              <PixLogoBadge compact />
+              <span className="truncate">OFX + Maquininhas</span>
             </span>
             <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap ${
               pixRow.diffCents === 0 ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
@@ -801,11 +808,15 @@ export function CashHealthDashboard({
           </div>
           <div className="mt-2.5 flex items-baseline justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-[10px] uppercase font-bold text-slate-400 truncate">Real Confirmado</p>
+              <p className="text-[10px] uppercase font-bold text-indigo-500 dark:text-indigo-300 truncate flex items-center gap-1">
+                Real Confirmado <BankOfxLogoBadge compact />
+              </p>
               <p className="text-base sm:text-lg font-black text-slate-900 dark:text-white tabular-nums whitespace-nowrap">{formatCents(pixRow.realCents)}</p>
             </div>
             <div className="text-right min-w-0">
-              <p className="text-[10px] uppercase font-bold text-slate-400 truncate">Sistema</p>
+              <p className="text-[10px] uppercase font-bold text-slate-400 truncate flex items-center justify-end gap-1">
+                <PdvSourceBadge compact tone="neutral" />
+              </p>
               <p className="text-xs sm:text-sm font-bold text-slate-600 dark:text-[#aebac1] tabular-nums whitespace-nowrap">{formatCents(pixRow.systemCents)}</p>
             </div>
           </div>
@@ -835,7 +846,8 @@ export function CashHealthDashboard({
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold text-slate-600 dark:text-[#aebac1] flex items-center gap-1.5 min-w-0 truncate">
               <CreditCard size={15} className="text-indigo-500 shrink-0" />
-              <span className="truncate">Cartões (Rede + C6 Pay)</span>
+              <RedeLogoBadge compact />
+              <C6PayLogoBadge compact />
             </span>
             <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap ${
               cardRow.diffCents === 0 ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
@@ -845,11 +857,13 @@ export function CashHealthDashboard({
           </div>
           <div className="mt-2.5 flex items-baseline justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-[10px] uppercase font-bold text-slate-400 truncate">Real Bruto</p>
+              <p className="text-[10px] uppercase font-bold text-indigo-500 dark:text-indigo-300 truncate">Real Bruto (Maq.)</p>
               <p className="text-base sm:text-lg font-black text-slate-900 dark:text-white tabular-nums whitespace-nowrap">{formatCents(cardRow.realCents)}</p>
             </div>
             <div className="text-right min-w-0">
-              <p className="text-[10px] uppercase font-bold text-slate-400 truncate">Sistema</p>
+              <p className="text-[10px] uppercase font-bold text-slate-400 truncate flex items-center justify-end gap-1">
+                <PdvSourceBadge compact tone="neutral" />
+              </p>
               <p className="text-xs sm:text-sm font-bold text-slate-600 dark:text-[#aebac1] tabular-nums whitespace-nowrap">{formatCents(cardRow.systemCents)}</p>
             </div>
           </div>

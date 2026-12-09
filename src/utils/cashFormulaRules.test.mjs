@@ -4,7 +4,10 @@ import {
   DEFAULT_FORMULA_CONFIG,
   mergeCompanyFormulaRules,
   normalizePdvPayment,
-  classifyOfxCredit
+  classifyOfxCredit,
+  extractOfxOriginPattern,
+  extractOfxRulePattern,
+  evaluateNonPdvTransferCandidate
 } from './cashFormulaRules.mjs';
 
 test('normalizePdvPayment maps DataDivas payment methods and irregular administradoras consistently', () => {
@@ -61,4 +64,39 @@ test('classifyOfxCredit recognizes UUID-backed Pix without "Pix" prefix, PAYGO s
   assert.equal(classifyOfxCredit('ANTECIP. - PAYGO ADMINISTR - Elo Crédito', '202611190000290119179', 7142, cfg), 'liquidacao_maquininha');
   assert.equal(classifyOfxCredit('CART. DEBIT - PAYGO ADMINISTR - Maestro ', '202611190000279490031', 92044, cfg), 'liquidacao_maquininha');
   assert.equal(classifyOfxCredit('Pix recebido de LOCASERV MARKETING E SERVICOS LTDA', '01a1f443-9631-0ebe-d222-1b4905cf6ace', 790000, cfg), 'credito_nao_pdv');
+});
+
+test('extractOfxOriginPattern e evaluateNonPdvTransferCandidate detectam transferências PJ/grupo como Não-PDV (caso 07/12)', () => {
+  assert.equal(extractOfxOriginPattern('Pix recebido de COMPLEXA CONSTRUCOES LTDA'), 'COMPLEXA CONSTRUCOES LTDA');
+  assert.equal(extractOfxOriginPattern('Pix recebido de X POINT ST (Confirmado C6 Pay)'), 'X POINT ST');
+  assert.equal(extractOfxOriginPattern('Pix qr code recebido de MARIA DA SILVA'), 'MARIA DA SILVA');
+
+  const complexa = evaluateNonPdvTransferCandidate(
+    { source: 'ofx', description: 'Pix recebido de COMPLEXA CONSTRUCOES LTDA', amountCents: 85500 },
+    { openSystemAmounts: [2000, 3900], avgTicketCents: 5500 }
+  );
+  assert.equal(complexa.isLikelyTransfer, true);
+  assert.equal(complexa.suggestedPattern, 'COMPLEXA CONSTRUCOES LTDA');
+
+  const xpoint = evaluateNonPdvTransferCandidate(
+    { source: 'ofx', description: 'Pix recebido de X POINT ST', amountCents: 28000 },
+    { openSystemAmounts: [2000, 3900], avgTicketCents: 5500 }
+  );
+  assert.equal(xpoint.isLikelyTransfer, true);
+  assert.equal(xpoint.suggestedPattern, 'X POINT ST');
+
+  const clienteComum = evaluateNonPdvTransferCandidate(
+    { source: 'ofx', description: 'Pix recebido de JOAO PEDRO', amountCents: 4200 },
+    { openSystemAmounts: [4200], avgTicketCents: 5500 }
+  );
+  assert.equal(clienteComum.isLikelyTransfer, false);
+
+  // Regra gerada para transferência direta "Pix recebido de X POINT ST" NÃO pode bloquear compra "Pix qr code recebido de X POINT ST"
+  const rulePattern = extractOfxRulePattern('Pix recebido de X POINT ST');
+  assert.equal(rulePattern, 'PIX RECEBIDO DE X POINT ST');
+  const ruleCfg = mergeCompanyFormulaRules([
+    { rule_type: 'ignore_ofx_memo', pattern: rulePattern, target_value: 'credito_nao_pdv', is_active: true }
+  ]);
+  assert.equal(classifyOfxCredit('Pix recebido de X POINT ST', '01a25245-04c3-dc1c-166f-ad0b671d89c9', 28000, ruleCfg), 'credito_nao_pdv');
+  assert.equal(classifyOfxCredit('Pix qr code recebido de X POINT ST', '01a2507a-a2ff-9a96-bf6e-6e92d6ae884b', 5950, ruleCfg), 'pix_cliente');
 });

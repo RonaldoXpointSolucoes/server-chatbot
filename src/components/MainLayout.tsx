@@ -92,7 +92,7 @@ export function MainLayout() {
         className={`fixed lg:static inset-y-0 left-0 z-[100] lg:z-auto flex shrink-0 transition-all duration-300 bg-transparent ${
           showMainSidebar 
             ? "translate-x-0 opacity-100 shadow-2xl lg:shadow-none" 
-            : "-translate-x-full lg:translate-x-0 lg:w-0 opacity-0 overflow-hidden pointer-events-none lg:pointer-events-auto"
+            : "-translate-x-full lg:translate-x-0 lg:w-0 opacity-0 overflow-hidden pointer-events-none"
         }`}
       >
         <MainSidebar onClose={React.useCallback(() => {

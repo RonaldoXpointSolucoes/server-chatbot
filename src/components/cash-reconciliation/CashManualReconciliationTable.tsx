@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Ban,
   CalendarClock,
   Check,
   CheckCircle2,
@@ -27,6 +28,15 @@ import {
   formatDateBrShort,
   sortItemsByTargetMatch
 } from '../../utils/cashReconciliationServiceHelper.mjs';
+import { extractOfxOriginPattern } from '../../utils/cashFormulaRules.mjs';
+import {
+  BankOfxLogoBadge,
+  C6PayLogoBadge,
+  CashItemSourceBadges,
+  PdvSourceBadge,
+  PixLogoBadge,
+  RedeLogoBadge
+} from './CashSourceBadge';
 
 const CATEGORY_BADGE: Record<string, { label: string; cls: string }> = {
   pix: { label: 'PIX', cls: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/25' },
@@ -50,6 +60,7 @@ export interface CashManualReconciliationTableProps {
   currentReferenceDate?: string;
   onManualLink: (systemIds: string[], realIds: string[], note?: string) => void;
   onIgnoreItem: (side: 'system' | 'real', id: string) => void;
+  onAlwaysIgnoreOfxOrigin?: (item: CashReconciliationItem) => void;
   onInspectOperation?: (item: CashReconciliationItem) => void;
   onScheduleAgendaFromItem?: (item: CashReconciliationItem) => void;
   onSettleCrossDayAgendaMatch?: (agendaItem: CashPendingAgendaItem, bankItem: CashReconciliationItem) => void;
@@ -78,6 +89,7 @@ export function CashManualReconciliationTable({
   currentReferenceDate = '',
   onManualLink,
   onIgnoreItem,
+  onAlwaysIgnoreOfxOrigin,
   onInspectOperation,
   onScheduleAgendaFromItem,
   onSettleCrossDayAgendaMatch,
@@ -396,12 +408,15 @@ export function CashManualReconciliationTable({
         {/* TABELA ESQUERDA: VENDAS SEM RECEBIMENTO (PDV) */}
         <div className="rounded-2xl border border-rose-500/25 bg-white/90 dark:bg-[#111b21]/90 overflow-hidden shadow-sm">
           <div className="px-4 py-3 border-b border-rose-500/20 bg-rose-500/10 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h4 className="text-xs font-black uppercase tracking-wider text-rose-700 dark:text-rose-300">
-                Vendas sem recebimento — PDV ({filteredSystemRows.length})
-              </h4>
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <h4 className="text-xs font-black uppercase tracking-wider text-rose-700 dark:text-rose-300">
+                  Registrado no PDV ({filteredSystemRows.length})
+                </h4>
+                <PdvSourceBadge compact tone="rose" />
+              </div>
               <p className="text-[10.5px] text-rose-800/80 dark:text-rose-200/80">
-                A venda está no PDV • Selecione para localizar o recebimento no banco
+                Venda lançada no PDV sem recebimento localizado • Selecione para vincular
               </p>
             </div>
             <div className="text-right shrink-0">
@@ -529,9 +544,7 @@ export function CashManualReconciliationTable({
                           ) : null}
                         </td>
                         <td className="py-2.5 px-2.5 align-middle whitespace-nowrap">
-                          <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${catMeta.cls}`}>
-                            {catMeta.label}
-                          </span>
+                          <CashItemSourceBadges item={it} sideOverride="system" pdvTone="rose" compact />
                         </td>
                         <td
                           className="py-2.5 px-3 align-middle text-right whitespace-nowrap"
@@ -604,12 +617,18 @@ export function CashManualReconciliationTable({
         {/* TABELA DIREITA: RECEBIMENTOS SEM VENDA (BANCO / MAQUININHA) */}
         <div className="rounded-2xl border border-indigo-500/25 bg-white/90 dark:bg-[#111b21]/90 overflow-hidden shadow-sm">
           <div className="px-4 py-3 border-b border-indigo-500/20 bg-indigo-500/10 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h4 className="text-xs font-black uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
-                Recebimentos sem venda — Banco / Maquininha ({filteredRealRows.length})
-              </h4>
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <h4 className="text-xs font-black uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
+                  Entrou no Banco / Maquininha ({filteredRealRows.length})
+                </h4>
+                <BankOfxLogoBadge compact />
+                <C6PayLogoBadge compact />
+                <RedeLogoBadge compact />
+                <PixLogoBadge compact />
+              </div>
               <p className="text-[10.5px] text-indigo-800/80 dark:text-indigo-200/80">
-                O recebimento está no banco • Selecione para vincular à venda no PDV
+                Recebimento real apurado (sem venda equivalente no PDV) • Selecione para vincular
               </p>
             </div>
             <div className="text-right shrink-0">
@@ -696,14 +715,7 @@ export function CashManualReconciliationTable({
                           </p>
                         </td>
                         <td className="py-2.5 px-2.5 align-middle whitespace-nowrap">
-                          <div className="flex flex-col items-start gap-0.5">
-                            <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-[#202c33] text-[10px] font-bold text-slate-600 dark:text-[#aebac1]">
-                              {SOURCE_LABELS[String(it.source || '').toLowerCase()] || String(it.source || '').toUpperCase()}
-                            </span>
-                            <span className={`px-2 py-0.5 rounded-full border text-[9.5px] font-bold ${catMeta.cls}`}>
-                              {catMeta.label}
-                            </span>
-                          </div>
+                          <CashItemSourceBadges item={it} sideOverride="real" compact />
                         </td>
                         <td
                           className="py-2.5 px-3 align-middle text-right whitespace-nowrap"
@@ -744,6 +756,18 @@ export function CashManualReconciliationTable({
                             >
                               <EyeOff size={11} /> Não-PDV
                             </button>
+                            {onAlwaysIgnoreOfxOrigin &&
+                              String(it.source || '').toLowerCase() === 'ofx' &&
+                              Boolean(extractOfxOriginPattern(it.description)) && (
+                                <button
+                                  type="button"
+                                  onClick={() => onAlwaysIgnoreOfxOrigin(it)}
+                                  className="px-2 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-[10.5px] font-bold text-rose-700 dark:text-rose-300 inline-flex items-center gap-1"
+                                  title={`Sempre ignorar "${extractOfxOriginPattern(it.description)}" como Não-PDV`}
+                                >
+                                  <Ban size={11} /> Sempre
+                                </button>
+                              )}
                           </div>
                         </td>
                       </tr>

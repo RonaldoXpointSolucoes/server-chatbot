@@ -1,11 +1,16 @@
 import React from 'react';
-import { ArrowRightLeft, CheckCircle2, ShoppingBag, Sparkles, Truck, XCircle } from 'lucide-react';
+import { ArrowRightLeft, Ban, CheckCircle2, EyeOff, ShoppingBag, Sparkles, Truck, XCircle } from 'lucide-react';
 import {
   CashReconciliationItem,
   CashSuggestion,
   formatCents
 } from '../../types/cashReconciliation';
-import { RECONCILIATION_GLOSSARY } from '../../utils/cashReconciliationServiceHelper.mjs';
+import {
+  CashItemSourceBadges,
+  CashOriginStatusPill,
+  PdvSourceBadge
+} from './CashSourceBadge';
+import { extractOfxOriginPattern } from '../../utils/cashFormulaRules.mjs';
 
 export type CashSystemCategoryTarget = 'dinheiro' | 'cartao' | 'pix' | 'pendente';
 
@@ -14,6 +19,8 @@ interface CashSuggestionCardProps {
   variant?: 'default' | 'compact';
   onConfirmSuggestion: (suggestionId: string) => void;
   onRejectSuggestion: (suggestionId: string) => void;
+  onIgnoreRealItemsAsNonPdv?: (realIds: string[]) => void;
+  onAlwaysIgnoreOfxOrigin?: (item: CashReconciliationItem) => void;
   onReclassifySystemItems?: (systemIds: string[], targetCategory: CashSystemCategoryTarget) => void;
   onInspectOperation?: (item: CashReconciliationItem) => void;
 }
@@ -30,9 +37,19 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
   variant = 'default',
   onConfirmSuggestion,
   onRejectSuggestion,
+  onIgnoreRealItemsAsNonPdv,
+  onAlwaysIgnoreOfxOrigin,
   onReclassifySystemItems,
   onInspectOperation
 }) => {
+  const realIds = (suggestion.realIds?.length
+    ? suggestion.realIds
+    : (suggestion.realItems || []).map((r) => r.id)
+  ).filter(Boolean);
+  const firstOfxReal = (suggestion.realItems || []).find(
+    (r) => String(r.source || '').toLowerCase() === 'ofx'
+  );
+  const suggestedOfxOrigin = firstOfxReal ? extractOfxOriginPattern(firstOfxReal.description) : '';
   const isCashToPending = suggestion.reasonType === 'cash_to_pending';
   const isSurplusToCash = suggestion.reasonType === 'surplus_to_cash';
   const isCashSimilarity = suggestion.reasonType === 'cash_similarity';
@@ -118,45 +135,77 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
           {suggestion.reasonText}
         </p>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1 text-[11px]">
-          <div className="rounded-xl bg-white/85 dark:bg-[#111b21]/85 px-3 py-2 border border-slate-200/70 dark:border-[#2a3942]">
-            <p className="font-bold text-slate-400 uppercase text-[9.5px]">
-              PDV (Sistema) • clique no valor p/ ver itens
+        <div className="grid grid-cols-1 md:grid-cols-[1fr_auto_1fr] gap-2.5 pt-1.5 items-stretch text-[11px]">
+          {/* Bloco Esquerdo: Valor lançado no PDV */}
+          <div className="rounded-xl bg-white/95 dark:bg-[#0b141a]/90 px-3 py-2.5 border border-slate-200/80 dark:border-[#2a3942] border-l-4 border-l-rose-500/75 space-y-1.5">
+            <div className="flex items-center justify-between gap-1.5 flex-wrap">
+              <PdvSourceBadge compact tone="rose" />
+              <span className="text-[10px] font-black uppercase tracking-wide text-rose-700 dark:text-rose-300">
+                Registrado no PDV
+              </span>
+            </div>
+            <p className="text-[10px] text-slate-500 dark:text-[#8696a0]">
+              Lançado no caixa • clique no valor para ver os itens
             </p>
-            {(suggestion.systemItems || []).map((s) => {
-              const itemCount = s.metadata?.orderDetail?.items?.length || 0;
-              return (
-                <p key={s.id} className="text-slate-700 dark:text-[#e9edef] font-medium flex flex-wrap items-center gap-1 mt-0.5">
-                  <span>
-                    {s.timeStr || '-'} • {s.description} —
-                  </span>
-                  {onInspectOperation ? (
-                    <button
-                      type="button"
-                      onClick={() => onInspectOperation(s)}
-                      title="Clique para ver quais itens fazem parte deste pedido do PDV"
-                      className="inline-flex items-center gap-1 font-black text-rose-600 dark:text-rose-300 hover:text-[#00a884] dark:hover:text-[#00a884] underline decoration-rose-500/45 hover:decoration-[#00a884] decoration-dotted underline-offset-4 cursor-pointer active:scale-95 transition-all"
-                    >
-                      <span>{formatCents(s.amountCents)}</span>
-                      <ShoppingBag size={11} className="opacity-75 shrink-0" />
-                    </button>
-                  ) : (
-                    <strong className="tabular-nums">{formatCents(s.amountCents)}</strong>
-                  )}
-                  {itemCount > 0 && (
-                    <span className="text-[10px] font-bold text-[#008f6f] dark:text-[#00a884]">
-                      ({itemCount} {itemCount === 1 ? 'item' : 'itens'})
-                    </span>
-                  )}
-                </p>
-              );
-            })}
+            <div className="space-y-1">
+              {(suggestion.systemItems || []).map((s) => {
+                const itemCount = s.metadata?.orderDetail?.items?.length || 0;
+                return (
+                  <div
+                    key={s.id}
+                    className="rounded-lg bg-slate-50/90 dark:bg-[#111b21] border border-slate-200/60 dark:border-[#2a3942]/80 px-2 py-1.5 flex flex-wrap items-center justify-between gap-1.5"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <CashItemSourceBadges item={s} sideOverride="system" pdvTone="rose" compact />
+                      <span className="text-slate-700 dark:text-[#e9edef] font-semibold">
+                        {s.timeStr || '-'} • {s.description}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onInspectOperation ? (
+                        <button
+                          type="button"
+                          onClick={() => onInspectOperation(s)}
+                          title="Clique para ver quais itens fazem parte deste pedido do PDV"
+                          className="inline-flex items-center gap-1 font-black text-rose-600 dark:text-rose-300 hover:text-[#00a884] dark:hover:text-[#00a884] underline decoration-rose-500/45 hover:decoration-[#00a884] decoration-dotted underline-offset-4 cursor-pointer active:scale-95 transition-all tabular-nums"
+                        >
+                          <span>{formatCents(s.amountCents)}</span>
+                          <ShoppingBag size={11} className="opacity-75 shrink-0" />
+                        </button>
+                      ) : (
+                        <strong className="tabular-nums text-rose-600 dark:text-rose-300">
+                          {formatCents(s.amountCents)}
+                        </strong>
+                      )}
+                      {itemCount > 0 && (
+                        <span className="text-[10px] font-bold text-[#008f6f] dark:text-[#00a884]">
+                          ({itemCount} {itemCount === 1 ? 'item' : 'itens'})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
-          <div className="rounded-xl bg-white/85 dark:bg-[#111b21]/85 px-3 py-2 border border-slate-200/70 dark:border-[#2a3942]">
+          {/* Conector Visual Central */}
+          <div className="flex items-center justify-center py-0.5 md:px-0.5">
+            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full border border-amber-500/35 bg-amber-500/12 text-amber-800 dark:text-amber-200 text-[9.5px] font-black uppercase tracking-wide whitespace-nowrap">
+              <ArrowRightLeft size={11} className="shrink-0" />
+              <span className="md:hidden">Equivale a</span>
+            </span>
+          </div>
+
+          {/* Bloco Direito: Dinheiro real no Banco / Maquininha ou Impacto na Gaveta */}
+          <div
+            className={`rounded-xl bg-white/95 dark:bg-[#0b141a]/90 px-3 py-2.5 border border-slate-200/80 dark:border-[#2a3942] border-l-4 ${
+              isDrawerAnomaly ? 'border-l-amber-500/80' : 'border-l-indigo-500/80'
+            } space-y-1.5`}
+          >
             {isDrawerAnomaly ? (
               <>
-                <p className="font-bold text-slate-400 uppercase text-[9.5px]">
+                <p className="font-bold text-slate-500 dark:text-[#8696a0] uppercase text-[9.5px]">
                   {isCashToPending ? 'Impacto na Gaveta de Dinheiro' : 'Impacto na Conferência'}
                 </p>
                 <p className="text-slate-700 dark:text-[#e9edef] font-medium mt-0.5 tabular-nums">
@@ -189,14 +238,33 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
               </>
             ) : (
               <>
-                <p className="font-bold text-slate-400 uppercase text-[9.5px]">
-                  {RECONCILIATION_GLOSSARY.extra.title} (Banco / Maquininha)
+                <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                  <span className="text-[10px] font-black uppercase tracking-wide text-indigo-700 dark:text-indigo-300">
+                    Entrou no Banco / Maquininha
+                  </span>
+                  <CashOriginStatusPill origin="bank_unmatched" compact />
+                </div>
+                <p className="text-[10px] text-slate-500 dark:text-[#8696a0]">
+                  Recebimento real apurado (ainda sem venda vinculada no PDV)
                 </p>
-                {(suggestion.realItems || []).map((r) => (
-                  <p key={r.id} className="text-slate-700 dark:text-[#e9edef] font-medium mt-0.5">
-                    {r.timeStr || '-'} • {r.description} — <strong className="tabular-nums">{formatCents(r.amountCents)}</strong>
-                  </p>
-                ))}
+                <div className="space-y-1">
+                  {(suggestion.realItems || []).map((r) => (
+                    <div
+                      key={r.id}
+                      className="rounded-lg bg-slate-50/90 dark:bg-[#111b21] border border-slate-200/60 dark:border-[#2a3942]/80 px-2 py-1.5 flex flex-wrap items-center justify-between gap-1.5"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <CashItemSourceBadges item={r} sideOverride="real" compact />
+                        <span className="text-slate-700 dark:text-[#e9edef] font-semibold">
+                          {r.timeStr || '-'} • {r.description}
+                        </span>
+                      </div>
+                      <strong className="tabular-nums text-indigo-700 dark:text-indigo-300 shrink-0">
+                        {formatCents(r.amountCents)}
+                      </strong>
+                    </div>
+                  ))}
+                </div>
               </>
             )}
           </div>
@@ -243,6 +311,28 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
         >
           <XCircle size={14} /> Rejeitar
         </button>
+
+        {!isDrawerAnomaly && realIds.length > 0 && onIgnoreRealItemsAsNonPdv && (
+          <button
+            type="button"
+            onClick={() => onIgnoreRealItemsAsNonPdv(realIds)}
+            title="Marcar a entrada do banco/extrato como Não-PDV (transferência/crédito externo) para desconsiderar desta sugestão e dos totais do caixa"
+            className="px-3 py-2 min-h-[40px] rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-200 text-xs font-bold flex items-center gap-1 active:scale-95 transition-all"
+          >
+            <EyeOff size={14} /> Não é PDV (Desconsiderar)
+          </button>
+        )}
+
+        {!isDrawerAnomaly && firstOfxReal && suggestedOfxOrigin && onAlwaysIgnoreOfxOrigin && (
+          <button
+            type="button"
+            onClick={() => onAlwaysIgnoreOfxOrigin(firstOfxReal)}
+            title={`Salvar regra permanente na Fórmula 1 para ignorar sempre "${suggestedOfxOrigin}" como Não-PDV`}
+            className="px-3 py-2 min-h-[40px] rounded-xl border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-1 active:scale-95 transition-all"
+          >
+            <Ban size={13} /> Sempre Ignorar ({suggestedOfxOrigin.slice(0, 18)})
+          </button>
+        )}
       </div>
     </div>
   );

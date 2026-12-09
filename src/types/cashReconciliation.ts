@@ -200,6 +200,7 @@ export interface CashReconciliationItem {
   terminalName: string;
   operatorName: string;
   matchStatus?: string;
+  isManualIgnore?: boolean;
   linkedOfxId?: string;
   matchReason?: string;
   metadata?: {

@@ -6,6 +6,7 @@ import {
   ArrowRightLeft,
   RotateCcw,
   EyeOff,
+  Ban,
   Search,
   ShoppingBag,
   X,
@@ -38,6 +39,14 @@ import {
 import { CashManualReconciliationTable } from './CashManualReconciliationTable';
 import { CashOperationDetailModal } from './CashOperationDetailModal';
 import { CashSuggestionCard } from './CashSuggestionCard';
+import {
+  evaluateNonPdvTransferCandidate,
+  extractOfxOriginPattern
+} from '../../utils/cashFormulaRules.mjs';
+import {
+  CashItemSourceBadges,
+  CashOriginStatusPill
+} from './CashSourceBadge';
 
 export type CashSystemCategoryTarget = 'dinheiro' | 'cartao' | 'pix' | 'pendente';
 type DetailTabKey = 'sobras' | 'faltas' | 'tabela' | 'sugestoes' | 'conciliados' | 'todos';
@@ -90,6 +99,8 @@ interface CashMirrorRowDetailPanelProps {
   onRejectSuggestion: (suggestionId: string) => void;
   onManualLink: (systemIds: string[], realIds: string[], note?: string) => void;
   onIgnoreItem: (side: 'system' | 'real', id: string) => void;
+  onIgnoreRealItems?: (realIds: string[]) => void;
+  onAlwaysIgnoreOfxOrigin?: (item: CashReconciliationItem) => void;
   onReclassifySystemItem: (systemId: string, targetCategory: CashSystemCategoryTarget | null) => void;
   onReclassifySystemItems?: (systemIds: string[], targetCategory: CashSystemCategoryTarget) => void;
   onClose: () => void;
@@ -104,6 +115,8 @@ export function CashMirrorRowDetailPanel({
   onRejectSuggestion,
   onManualLink,
   onIgnoreItem,
+  onIgnoreRealItems,
+  onAlwaysIgnoreOfxOrigin,
   onReclassifySystemItem,
   onReclassifySystemItems,
   onClose
@@ -697,17 +710,40 @@ export function CashMirrorRowDetailPanel({
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                     {filteredExtra.map((ex) => {
                       const bestCandidate = candidateByExtraId.get(ex.id);
+                      const transferHint = evaluateNonPdvTransferCandidate(ex, {
+                        openSystemAmounts: missingItems.map((m) => Number(m.amountCents || 0)),
+                        avgTicketCents: Number(result.financialMetrics?.averageTicketCents || 0),
+                        companyTerms: result.storeName ? [result.storeName] : []
+                      }) as { isLikelyTransfer: boolean; reasons: string[]; suggestedPattern: string };
+                      const ofxPattern =
+                        String(ex.source || '').toLowerCase() === 'ofx'
+                          ? transferHint.suggestedPattern || extractOfxOriginPattern(ex.description)
+                          : '';
                       return (
                         <div
                           key={ex.id}
-                          className="rounded-2xl bg-white dark:bg-[#202c33] border border-indigo-500/25 hover:border-indigo-500/50 p-3.5 space-y-2.5 shadow-sm transition-all"
+                          className={`rounded-2xl bg-white dark:bg-[#202c33] border p-3.5 space-y-2.5 shadow-sm transition-all ${
+                            transferHint.isLikelyTransfer
+                              ? 'border-amber-500/45 bg-amber-500/[0.04]'
+                              : 'border-indigo-500/25 hover:border-indigo-500/50'
+                          }`}
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-base font-black text-indigo-600 dark:text-indigo-400 tabular-nums">
-                              {formatCents(ex.amountCents)}
-                            </span>
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <CashItemSourceBadges item={ex} sideOverride="real" compact />
+                              <span className="text-base font-black text-indigo-600 dark:text-indigo-400 tabular-nums">
+                                {formatCents(ex.amountCents)}
+                              </span>
+                              {transferHint.isLikelyTransfer ? (
+                                <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] font-black text-amber-700 dark:text-amber-300">
+                                  Possível Transferência / Não-PDV
+                                </span>
+                              ) : (
+                                <CashOriginStatusPill origin="bank_unmatched" compact />
+                              )}
+                            </div>
                             <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-[#111b21] text-[10.5px] font-bold uppercase text-slate-600 dark:text-[#aebac1]">
-                              {SOURCE_LABELS[ex.source?.toLowerCase()] || ex.source} • {formatDateBr(ex.dateStr)} {ex.timeStr}
+                              {formatDateBr(ex.dateStr)} {ex.timeStr}
                             </span>
                           </div>
                           <p className="text-xs font-semibold text-slate-800 dark:text-[#e9edef] break-words">
@@ -716,6 +752,11 @@ export function CashMirrorRowDetailPanel({
                           <p className="text-[11px] text-slate-500 dark:text-[#8696a0]">
                             Terminal: {ex.terminalName || '-'} • Ref: {ex.referenceCode || '-'}
                           </p>
+                          {transferHint.isLikelyTransfer && transferHint.reasons.length > 0 && (
+                            <p className="text-[10.5px] font-medium text-amber-700 dark:text-amber-300/90">
+                              Indício: {transferHint.reasons.join(' • ')}
+                            </p>
+                          )}
 
                           {bestCandidate && (
                             <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -760,6 +801,16 @@ export function CashMirrorRowDetailPanel({
                             >
                               <EyeOff size={11} /> Ignorar (Não-PDV)
                             </button>
+                            {ofxPattern && onAlwaysIgnoreOfxOrigin && (
+                              <button
+                                type="button"
+                                onClick={() => onAlwaysIgnoreOfxOrigin(ex)}
+                                title={`Salvar regra permanente para sempre ignorar "${ofxPattern}" como Não-PDV`}
+                                className="px-2.5 py-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-[11px] font-black text-rose-700 dark:text-rose-300 flex items-center gap-1 active:scale-95 transition-all"
+                              >
+                                <Ban size={11} /> Sempre Ignorar ({ofxPattern.slice(0, 18)})
+                              </button>
+                            )}
                           </div>
 
                           {linkingExtraId === ex.id && (
@@ -836,15 +887,19 @@ export function CashMirrorRowDetailPanel({
                         key={it.id}
                         className="rounded-2xl bg-white dark:bg-[#202c33] border border-rose-500/25 p-3.5 space-y-2 shadow-sm"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setInspectedOp({ item: it, paired: pairedByItemId.get(it.id) || [] })}
-                            title="Clique no valor para ver os itens do pedido"
-                            className="text-base font-black text-rose-600 dark:text-rose-400 hover:text-[#00a884] dark:hover:text-[#00a884] tabular-nums underline decoration-rose-500/45 hover:decoration-[#00a884] decoration-dotted underline-offset-4 active:scale-95 transition-all"
-                          >
-                            {formatCents(it.amountCents)}
-                          </button>
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <CashItemSourceBadges item={it} sideOverride="system" pdvTone="rose" compact />
+                            <button
+                              type="button"
+                              onClick={() => setInspectedOp({ item: it, paired: pairedByItemId.get(it.id) || [] })}
+                              title="Clique no valor para ver os itens do pedido"
+                              className="text-base font-black text-rose-600 dark:text-rose-400 hover:text-[#00a884] dark:hover:text-[#00a884] tabular-nums underline decoration-rose-500/45 hover:decoration-[#00a884] decoration-dotted underline-offset-4 active:scale-95 transition-all"
+                            >
+                              {formatCents(it.amountCents)}
+                            </button>
+                            <CashOriginStatusPill origin="pdv_unmatched" compact />
+                          </div>
                           <span className="text-[11px] text-slate-500 dark:text-[#8696a0]">
                             {it.timeStr} • {it.operatorName || '-'} • {it.terminalName || '-'}
                           </span>
@@ -966,6 +1021,7 @@ export function CashMirrorRowDetailPanel({
                 extraSystemPoolItems={linkableSystemPool}
                 onManualLink={onManualLink}
                 onIgnoreItem={onIgnoreItem}
+                onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOrigin}
                 onInspectOperation={(it) => setInspectedOp({ item: it, paired: pairedByItemId.get(it.id) || [] })}
                 emptyMissingMessage={`Nenhuma venda de ${row.label} aguardando recebimento!`}
                 emptyExtraMessage={`Nenhum recebimento de ${row.label} sem venda no PDV!`}
@@ -991,6 +1047,12 @@ export function CashMirrorRowDetailPanel({
                         variant="compact"
                         onConfirmSuggestion={onConfirmSuggestion}
                         onRejectSuggestion={onRejectSuggestion}
+                        onIgnoreRealItemsAsNonPdv={
+                          onIgnoreRealItems
+                            ? (realIds) => onIgnoreRealItems(realIds)
+                            : (realIds) => realIds.forEach((rid) => onIgnoreItem('real', rid))
+                        }
+                        onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOrigin}
                         onReclassifySystemItems={(ids, targetCat) => {
                           if (onReclassifySystemItems) {
                             onReclassifySystemItems(ids, targetCat);
@@ -1062,6 +1124,7 @@ export function CashMirrorRowDetailPanel({
                             <div className="md:col-span-4 min-w-0 space-y-0.5">
                               {(pair.systemItems || []).map((s) => (
                                 <div key={s.id} className="truncate flex items-center gap-1.5 flex-wrap">
+                                  <CashItemSourceBadges item={s} sideOverride="system" compact />
                                   <span className="font-mono text-[11px] text-slate-500">{s.timeStr}</span>
                                   <span className="font-semibold text-slate-800 dark:text-[#e9edef]">{s.description}</span>
                                   {s.metadata?.debtorName && (
@@ -1075,11 +1138,9 @@ export function CashMirrorRowDetailPanel({
 
                             <div className="md:col-span-4 min-w-0 space-y-0.5">
                               {(pair.realItems || []).map((r) => (
-                                <div key={r.id} className="truncate">
-                                  <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#111b21] text-[10px] font-bold uppercase text-slate-600 dark:text-[#aebac1] mr-1.5">
-                                    {SOURCE_LABELS[r.source?.toLowerCase()] || r.source}
-                                  </span>
-                                  <span className="font-mono text-[11px] text-slate-500 mr-1.5">{r.timeStr}</span>
+                                <div key={r.id} className="truncate flex items-center gap-1.5 flex-wrap">
+                                  <CashItemSourceBadges item={r} sideOverride="real" compact />
+                                  <span className="font-mono text-[11px] text-slate-500">{r.timeStr}</span>
                                   <span className="font-medium text-slate-700 dark:text-[#d1d7db]">{r.description}</span>
                                 </div>
                               ))}

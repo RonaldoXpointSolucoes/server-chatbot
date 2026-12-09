@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { parseUploadedCashFile } from './cashFileParsers.mjs';
-import { DEFAULT_FORMULA_CONFIG } from './cashFormulaRules.mjs';
+import { DEFAULT_FORMULA_CONFIG, mergeCompanyFormulaRules } from './cashFormulaRules.mjs';
 import { runCashReconciliation } from './cashReconciliationEngine.mjs';
 import { buildAcquirerFeeComparison } from './cashReconciliationServiceHelper.mjs';
 
@@ -2157,5 +2157,67 @@ test('Regressão 27/11 e 28/11: isola corte UTC 21h C6 Pay (PDC 6553598), bloque
     ]
   });
   assert.equal(linkedCashRes.cashDrawerSummary.swappedToDigitalCents, 4900);
+});
+
+test('Regras ignore_ofx_memo reavaliam OFX já carregado em tempo real e ignore_item remove de sugestões e exibe em nonPdvItems', () => {
+  const pdv07 = {
+    fileName: 'vendas_07_12.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-12-07',
+    periodEnd: '2026-12-07',
+    rows: [
+      { category: 'pix', subType: 'pix', amountCents: 14000, dateStr: '2026-12-07', timeStr: '17:10:00', secondsOfDay: 17 * 3600 + 600, hasTime: true, doc: 'MESA 010', description: 'MESA 010 • PIX' },
+      { category: 'pix', subType: 'pix', amountCents: 14000, dateStr: '2026-12-07', timeStr: '17:25:00', secondsOfDay: 17 * 3600 + 1500, hasTime: true, doc: 'MESA 011', description: 'MESA 011 • PIX' }
+    ]
+  };
+  // OFX já parseado anteriormente com ofxClass congelado como pix_cliente (sem a regra ainda existir!)
+  const ofxPreParsed = {
+    fileName: 'Extrato_C6_07_12.ofx',
+    fileType: 'extrato_ofx',
+    status: 'ok',
+    periodStart: '2026-12-07',
+    periodEnd: '2026-12-07',
+    rows: [
+      { source: 'ofx', isCredit: true, ofxClass: 'pix_cliente', category: 'pix', memo: 'Pix recebido de X POINT ST', refnum: '01a25245-04c3-dc1c-166f-ad0b671d89c9', fitid: 'fit-xpoint', amountCents: 28000, dateStr: '2026-12-07', timeStr: '17:49:46', secondsOfDay: 17 * 3600 + 49 * 60 + 46, hasTime: true },
+      { source: 'ofx', isCredit: true, ofxClass: 'pix_cliente', category: 'pix', memo: 'Pix recebido de COMPLEXA CONSTRUCOES LTDA', refnum: '01a25102-0292-353e-11e1-d6faa315e7f4', fitid: 'fit-complexa', amountCents: 85500, dateStr: '2026-12-07', timeStr: '11:56:57', secondsOfDay: 11 * 3600 + 56 * 60 + 57, hasTime: true }
+    ]
+  };
+
+  // Sem regra e sem ignore_item: 280,00 captura MESA 010 + MESA 011 numa falsa sugestão grouped_n_to_1
+  const baseline = runCashReconciliation({
+    parsedFiles: [pdv07, ofxPreParsed],
+    rulesConfig: DEFAULT_FORMULA_CONFIG
+  });
+  assert.equal(baseline.mirrorRows.find((r) => r.key === 'pix').realCents, 113500);
+  assert.equal(baseline.suggestions.some((s) => s.reasonType === 'grouped_n_to_1'), true);
+
+  // 1) Aplicando ignore_item em X POINT ST e COMPLEXA: falsa sugestão some, PIX Real zera e aparecem em nonPdvItems
+  const ignoredRes = runCashReconciliation({
+    parsedFiles: [pdv07, ofxPreParsed],
+    rulesConfig: DEFAULT_FORMULA_CONFIG,
+    manualResolutions: [
+      { action: 'ignore_item', systemIds: [], realIds: baseline.realItems.map((r) => r.id) }
+    ]
+  });
+  assert.equal(ignoredRes.mirrorRows.find((r) => r.key === 'pix').realCents, 0);
+  assert.equal(ignoredRes.suggestions.length, 0);
+  assert.equal(ignoredRes.extraInBank.length, 0);
+  assert.equal(ignoredRes.missingInBank.length, 2);
+  assert.equal(ignoredRes.nonPdvItems.some((n) => n.isManualIgnore === true && n.description.includes('X POINT ST')), true);
+
+  // 2) Aplicando regra permanente ignore_ofx_memo no MESMO ofxPreParsed (sem re-upload!) -> reclassifica na hora
+  const customCfg = mergeCompanyFormulaRules([
+    { rule_type: 'ignore_ofx_memo', pattern: 'X POINT ST', target_value: 'credito_nao_pdv', is_active: true },
+    { rule_type: 'ignore_ofx_memo', pattern: 'COMPLEXA CONSTRUCOES LTDA', target_value: 'credito_nao_pdv', is_active: true }
+  ]);
+  const ruleRes = runCashReconciliation({
+    parsedFiles: [pdv07, ofxPreParsed],
+    rulesConfig: customCfg
+  });
+  assert.equal(ruleRes.mirrorRows.find((r) => r.key === 'pix').realCents, 0);
+  assert.equal(ruleRes.suggestions.length, 0);
+  assert.equal(ruleRes.extraInBank.length, 0);
+  assert.equal(ruleRes.nonPdvItems.length, 2);
 });
 

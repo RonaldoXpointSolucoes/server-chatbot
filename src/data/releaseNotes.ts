@@ -712,6 +712,89 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.6.8',
+    date: '2026-12-08',
+    summary: 'Identificador Inteligente de Transferências/Não-PDV no PIX, Selos Visuais (PDV × Rede × C6 × PIX), Botão Recalcular e Menu Lateral Retrátil (App v8.6.8)',
+    notes: [
+      {
+        id: 'feat-cash-non-pdv-transfer-detector-rules-868',
+        category: 'features',
+        title: 'Detecção Automática & Exclusão Permanente de Transferências / Entradas Não-PDV (Express + Sugestões + Sobras)',
+        description: 'A Conferência Express agora alerta logo de cara quando há créditos OFX com perfil de transferência entre contas/CNPJ (ex.: X POINT ST, empresas LTDA) e mostra quanto ficará o saldo líquido ao removê-los. Inclui botões "Não é PDV (Desconsiderar)" direto nas Sugestões e "Sempre Ignorar" com extração segura (preservando compras legítimas por QR Code no balcão).',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Filtro Não-PDV & Regras Permanentes',
+          purpose: 'Evitar que transferências entre contas ou recebimentos empresariais fora do caixa inflem o PIX Real, gerem falsas sugestões de agrupamento e precisem ser ignorados manualmente todos os dias.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. No Espelho RelConferencia, observe o alerta âmbar "Possíveis Transferências / Entradas Não-PDV no PIX"',
+            '3. Use também os botões "Não é PDV (Desconsiderar)" ou "Sempre Ignorar" dentro das abas Sugestões, Sobras no Banco ou Tabela Conciliação'
+          ],
+          howToTest: [
+            '1. Em um caixa com entrada PIX de transferência externa (ex.: Pix recebido de X POINT ST ou razão social LTDA), veja o destaque na Conferência Express.',
+            '2. Clique em "Sempre Ignorar" em uma transferência direta ("PIX RECEBIDO DE ...") para gravar na Fórmula 1 sem afetar compras pagas via "PIX QR CODE RECEBIDO DE ...".',
+            '3. Confira na seção colapsável "Liquidações & Créditos Não-PDV Ignorados" que o valor sai dos totais e sugestões e pode ser restaurado a qualquer momento.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Espelho Express & Sugestões',
+            contextElements: ['✓ Confirmar Vínculo', '⊗ Rejeitar', '👁 Ignorar (Não-PDV)'],
+            targetButtonLabel: '🚫 Sempre Ignorar / Não é PDV (Desconsiderar)',
+            targetButtonPosition: 'Alerta âmbar da Conferência Express, rodapé dos cards de Sugestão e lista de Sobras no Banco',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'feat-cash-visual-badges-recalculate-sidebar-868',
+        category: 'features',
+        title: 'Selos Visuais em SVG (PDV × Rede × C6 Pay × Banco C6 × PIX), Botão Recalcular & Tela Ampla',
+        description: 'Logos e selos nítidos diferenciam imediatamente o que foi "Registrado no PDV" do que "Entrou no Banco / Maquininha" em Sugestões, Tabela Lado a Lado, Sobras, Faltas e Cards de Topo. Além disso, o menu lateral fecha automaticamente ao entrar na Conferência (com botão "Abrir Menu / Fechar Menu") e o botão "Recalcular" reprocessa os relatórios já carregados sem exigir reenvio.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Identidade Visual & Recalcular em 1 Clique',
+          purpose: 'Dar leitura instantânea da origem financeira de cada lançamento, maximizar o espaço útil da tela e permitir atualizar sessões antigas com novas regras/versões sem reenviar arquivos.',
+          whereToAccess: [
+            '1. Entre em Conferência Caixa (/conferencia-caixa): o menu lateral recolhe automaticamente, deixando o botão "Abrir Menu" no canto superior esquerdo',
+            '2. Na barra superior da conferência aberta, clique em "🔄 Recalcular" ao lado de "Salvar Rascunho"',
+            '3. Abra a aba "Sugestões" ou "Tabela Conciliação" para ver os selos [PDV], [rede], [C6 Pay], [C6 Bank] e [PIX]'
+          ],
+          howToTest: [
+            '1. Recarregue /conferencia-caixa e valide que o menu lateral inicia recolhido e pode ser reaberto/fechado pelo botão "Abrir Menu".',
+            '2. Abra uma conferência antiga do histórico e clique em "Recalcular" para reavaliar categorias PDV/OFX com os arquivos já salvos.',
+            '3. Na aba Sugestões, confira os dois blocos separados por seta: "Registrado no PDV" à esquerda vs logo do banco/maquininha à direita.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Cabeçalho & Sugestões',
+            contextElements: ['☰ Abrir Menu', '💾 Salvar Rascunho', '✔ Fechar Caixa'],
+            targetButtonLabel: '🔄 Recalcular • [PDV] ⇆ [C6 Pay / rede / PIX]',
+            targetButtonPosition: 'Barra superior do fechamento e cartões comparativos nas abas Sugestões e Conciliação',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Testar na Conferência Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'fix-cash-live-rule-reclassification-868',
+        category: 'fixes',
+        title: 'Reavaliação Instantânea de Regras "ignore_ofx_memo" em Extratos Já Carregados',
+        description: 'Corrigido problema onde regras "ignore_ofx_memo" salvas na Fórmula 1 só afetavam arquivos reenviados após a criação da regra; agora extratos OFX em memória ou rascunho são reclassificados automaticamente em tempo real.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.6.7',
     date: '2026-12-06',
     summary: 'Conferência Express (Sobra/Falta) no Espelho RelConferencia, Confirmação em 1 Clique & Prova PAYGO D+1 Útil no OFX (App v8.6.7)',

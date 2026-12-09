@@ -1560,3 +1560,77 @@ test('buildMirrorExpressValidation comprova PAYGO D+1 útil, consolidação Sex+
   assert.equal(satValidation.paygoSettlementProof.expectedSettlementDate, '2026-12-07');
 });
 
+test('buildMirrorExpressValidation sinaliza suspeitas de Transferência / Não-PDV no PIX logo de cara (cenário 07/12)', async () => {
+  const { buildMirrorExpressValidation } = await import('./cashReconciliationServiceHelper.mjs');
+
+  const res07 = {
+    referenceDate: '2026-12-07',
+    systemTotalCents: 577623,
+    realTotalCents: 691131,
+    diffTotalCents: 113508,
+    mirrorRows: [
+      { key: 'saldo_dinheiro', label: 'Saldo em Dinheiro', systemCents: 64567, realCents: 64575, hasRealInput: true, diffCents: 8, isAuto: false },
+      { key: 'cartao', label: 'Crédito, Débito e Voucher', systemCents: 307318, realCents: 309318, hasRealInput: true, diffCents: 2000, isAuto: true },
+      { key: 'pendentes', label: 'Pendentes', systemCents: 91899, realCents: 91899, hasRealInput: true, diffCents: 0, isAuto: false },
+      { key: 'pix', label: 'Pix', systemCents: 113839, realCents: 225339, hasRealInput: true, diffCents: 111500, isAuto: true }
+    ],
+    cashDrawerSummary: { countedCents: 64575, sangriaCents: 64575 },
+    financialMetrics: { cardBreakdown: { redeCardCents: 30870, c6PayCardCents: 278448 }, pixBreakdown: { ofxCents: 210340, redePixCents: 12400 } },
+    missingInBank: [{ id: 'm1', category: 'pix', amountCents: 2000, description: 'MESA 040 • PIX' }],
+    extraInBank: [
+      { id: 'real_ofx_gk5067_1', source: 'ofx', category: 'pix', amountCents: 85500, timeStr: '11:56:57', description: 'Pix recebido de COMPLEXA CONSTRUCOES LTDA' },
+      { id: 'real_ofx_jttqw1_1', source: 'ofx', category: 'pix', amountCents: 28000, timeStr: '17:49:46', description: 'Pix recebido de X POINT ST' },
+      { id: 'real_c6p_ivdw3x_1', source: 'c6pay', category: 'cartao', amountCents: 2000, timeStr: '22:52:41', description: 'C6 Pay DEBITO' }
+    ]
+  };
+
+  const validation = buildMirrorExpressValidation(res07, []);
+  assert.equal(validation.suspectedNonPdvPix.hasSuspects, true);
+  assert.equal(validation.suspectedNonPdvPix.suspectCount, 2);
+  assert.equal(validation.suspectedNonPdvPix.suspectTotalCents, 113500);
+  assert.equal(validation.suspectedNonPdvPix.remainingDigitalDiffAfterExcludeCents, 0);
+  assert.equal(validation.suspectedNonPdvPix.items[0].suggestedPattern, 'COMPLEXA CONSTRUCOES LTDA');
+  assert.equal(validation.suspectedNonPdvPix.items[1].suggestedPattern, 'X POINT ST');
+});
+
+test('reprocessParsedFilesForRecalculation reclassifica PDV e OFX já carregados sem exigir re-upload', async () => {
+  const { reprocessParsedFilesForRecalculation } = await import('./cashReconciliationServiceHelper.mjs');
+  const { mergeCompanyFormulaRules } = await import('./cashFormulaRules.mjs');
+
+  const cfg = mergeCompanyFormulaRules([
+    { rule_type: 'normalize_admin', pattern: 'VR ALIM', target_value: 'ticket', is_active: true },
+    { rule_type: 'ignore_ofx_memo', pattern: 'PIX RECEBIDO DE X POINT ST', target_value: 'credito_nao_pdv', is_active: true }
+  ]);
+
+  const inputFiles = [
+    {
+      fileName: 'vendas.xlsx',
+      fileType: 'pdv_vendas',
+      status: 'ok',
+      rows: [
+        { formaPagto: 'CARTÃO', administradora: 'VR ALIM REFEICAO', category: 'cartao', subType: 'credito', matchedRule: 'default:cartao', amountCents: 4500 },
+        { formaPagto: 'DINHEIRO', administradora: 'DINHEIRO', category: 'dinheiro', subType: 'dinheiro', matchedRule: 'default:dinheiro', amountCents: 2000 }
+      ]
+    },
+    {
+      fileName: 'extrato.ofx',
+      fileType: 'extrato_ofx',
+      status: 'ok',
+      rows: [
+        { source: 'ofx', isCredit: true, ofxClass: 'pix_cliente', category: 'pix', memo: 'Pix recebido de X POINT ST', refnum: '01a25245-04c3-dc1c-166f-ad0b671d89c9', amountCents: 28000 },
+        { source: 'ofx', isCredit: true, ofxClass: 'pix_cliente', category: 'pix', memo: 'Pix qr code recebido de X POINT ST', refnum: '01a2507a-a2ff-9a96-bf6e-6e92d6ae884b', amountCents: 5950 }
+      ]
+    }
+  ];
+
+  const reprocessed = reprocessParsedFilesForRecalculation(inputFiles, cfg);
+  assert.equal(reprocessed[0].rows[0].category, 'ticket');
+  assert.equal(reprocessed[0].rows[1].category, 'dinheiro');
+  assert.equal(reprocessed[1].rows[0].ofxClass, 'credito_nao_pdv');
+  assert.equal(reprocessed[1].rows[0].category, 'nao_pdv');
+  assert.equal(reprocessed[1].rows[1].ofxClass, 'pix_cliente');
+  assert.equal(reprocessed[1].rows[1].category, 'pix');
+  // Original array não foi mutado in-place
+  assert.equal(inputFiles[0].rows[0].category, 'cartao');
+});
+

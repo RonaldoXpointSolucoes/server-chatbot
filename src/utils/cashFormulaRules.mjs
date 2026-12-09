@@ -10,7 +10,7 @@ export const DEFAULT_FORMULA_CONFIG = Object.freeze({
   swapWindowSec: 2 * 60 * 60,
   splitWindowSec: 3 * 60 * 60,
   exactMatchWindowSec: 4 * 60 * 60,
-  nonPdvOfxKeywords: ['LOCASERV'],
+  nonPdvOfxKeywords: ['LOCASERV', 'TRANSFERENCIA ENTRE CONTAS', 'MESMA TITULARIDADE'],
   settlementOfxKeywords: [
     'PAYGO',
     'ANTECIP.',
@@ -202,4 +202,108 @@ export function classifyOfxCredit(memo, refnum, _amountCents, config = DEFAULT_F
   }
 
   return 'credito_nao_pdv';
+}
+
+const OFX_ORIGIN_PREFIX_RE =
+  /^(?:PIX\s+(?:QR\s+CODE\s+)?(?:RECEBIDO|ENVIADO)|TRANSFERENCIA\s+(?:PIX\s+)?RECEBIDA|CREDITO\s+PIX|TED\s+RECEBIDA|DOC\s+RECEBIDO)\s*(?:DE\s+|-\s*|:?\s*)?/i;
+const CORPORATE_TRANSFER_NAME_RE =
+  /\b(LTDA|EIRELI|EPP|S\/A|HOLDING|CONSTRUCOES|EMPREENDIMENTOS|MARKETING|LOGISTICA|COMERCIO|CONSULTORIA|SOLUCOES|CONTABILIDADE|DISTRIBUIDORA)\b/i;
+const INTERNAL_TRANSFER_NAME_RE =
+  /\b(X[\s-]?POINT|TRANSFERENCIA\s+ENTRE|MESMA\s+TITULARIDADE|APORTE|SOCIO|PROPRIA\s+CONTA)\b/i;
+
+/**
+ * Extrai o nome/origem limpo de uma descrição de extrato OFX (ex.: "Pix recebido de X POINT ST" -> "X POINT ST")
+ * para uso automático como regra permanente `ignore_ofx_memo` na Fórmula 1.
+ */
+function cleanOfxMemoBase(description) {
+  return normalizeAsciiUpper(description)
+    .replace(/\(\s*CONFIRMADO\s+C6\s+PAY\s*\)/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Extrai apenas o nome/origem limpo de uma descrição de extrato OFX (ex.: "Pix recebido de X POINT ST" -> "X POINT ST")
+ * para exibição amigável nos cartões e badges.
+ */
+export function extractOfxOriginPattern(description) {
+  const clean = cleanOfxMemoBase(description);
+  if (!clean) return '';
+
+  const stripped = clean.replace(OFX_ORIGIN_PREFIX_RE, '').replace(/^[-:\s]+/, '').trim();
+  const candidate = stripped.length >= 3 && stripped !== 'PIX' && stripped !== 'TRANSFERENCIA'
+    ? stripped
+    : clean;
+  return candidate.slice(0, 60).trim();
+}
+
+/**
+ * Extrai o padrão seguro de regra `ignore_ofx_memo`: quando se trata de transferência direta
+ * ("PIX RECEBIDO DE ..."), preserva o prefixo para não bloquear compras via QR Code do mesmo pagador
+ * ("PIX QR CODE RECEBIDO DE ...").
+ */
+export function extractOfxRulePattern(description) {
+  const clean = cleanOfxMemoBase(description);
+  if (!clean) return '';
+  if (/^PIX\s+RECEBIDO\s+DE\s+\S+/i.test(clean)) {
+    return clean.slice(0, 80).trim();
+  }
+  return extractOfxOriginPattern(clean);
+}
+
+/**
+ * Avalia se um crédito OFX em sobra tem forte perfil de transferência entre contas / empresa / Não-PDV
+ * (ex.: CNPJ LTDA, grupo/sócio ou valor alto sem venda correspondente no PDV).
+ */
+export function evaluateNonPdvTransferCandidate(
+  item,
+  { openSystemAmounts = [], avgTicketCents = 0, companyTerms = [] } = {}
+) {
+  const source = String(item?.source || '').toLowerCase();
+  if (source !== 'ofx') {
+    return { isLikelyTransfer: false, score: 0, reasons: [], suggestedPattern: '' };
+  }
+
+  const amountCents = Math.round(Number(item?.amountCents || 0));
+  const desc = String(item?.description || item?.memo || '');
+  const originPattern = extractOfxOriginPattern(desc);
+  const upperDesc = normalizeAsciiUpper(desc);
+  const reasons = [];
+  let score = 0;
+
+  if (CORPORATE_TRANSFER_NAME_RE.test(upperDesc)) {
+    score += 3;
+    reasons.push('Razão social / CNPJ (perfil empresarial PJ)');
+  }
+
+  const normalizedCompanyTerms = (Array.isArray(companyTerms) ? companyTerms : [])
+    .map((t) => normalizeAsciiUpper(t))
+    .filter((t) => t.length >= 4);
+  const matchesCompany =
+    INTERNAL_TRANSFER_NAME_RE.test(upperDesc) ||
+    normalizedCompanyTerms.some((term) => upperDesc.includes(term));
+
+  if (matchesCompany) {
+    score += 3;
+    reasons.push('Mesma organização / transferência entre contas');
+  }
+
+  const hasExactPdvMatch = (Array.isArray(openSystemAmounts) ? openSystemAmounts : []).some(
+    (amt) => Math.abs(Number(amt || 0) - amountCents) <= 10
+  );
+  const baseTicket = Math.max(4000, Math.round(Number(avgTicketCents || 0) || 5500));
+  if (!hasExactPdvMatch && amountCents >= Math.max(15000, baseTicket * 3)) {
+    score += 2;
+    reasons.push('Valor acima do ticket médio sem venda equivalente no PDV');
+  }
+  if (!hasExactPdvMatch && amountCents >= 50000) {
+    score += 1;
+  }
+
+  return {
+    isLikelyTransfer: score >= 3,
+    score,
+    reasons,
+    suggestedPattern: originPattern
+  };
 }

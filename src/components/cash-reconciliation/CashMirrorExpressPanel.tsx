@@ -2,8 +2,10 @@ import React from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Ban,
   CheckCircle2,
   ChevronRight,
+  EyeOff,
   Landmark,
   ShieldCheck,
   Sparkles,
@@ -18,6 +20,11 @@ import {
 } from '../../types/cashReconciliation';
 import { formatDateBr } from '../../utils/cashReconciliationServiceHelper.mjs';
 import { BrlCurrencyInput } from '../ui/BrlCurrencyInput';
+import {
+  BankOfxLogoBadge,
+  CashOriginStatusPill,
+  PixLogoBadge
+} from './CashSourceBadge';
 
 export type ExpressVerdictStatus =
   | 'balanced'
@@ -119,6 +126,21 @@ export interface MirrorExpressValidationData {
   confidenceChecks: ExpressConfidenceCheck[];
   rowValidations: Record<string, ExpressRowValidation>;
   paygoSettlementProof: ExpressPaygoSettlementProof;
+  suspectedNonPdvPix?: {
+    hasSuspects: boolean;
+    suspectCount: number;
+    suspectTotalCents: number;
+    remainingDigitalDiffAfterExcludeCents: number;
+    items: Array<{
+      id: string;
+      description: string;
+      amountCents: number;
+      timeStr: string;
+      dateStr: string;
+      suggestedPattern: string;
+      reasons: string[];
+    }>;
+  };
   quickActions: ExpressQuickAction[];
 }
 
@@ -139,6 +161,9 @@ interface CashMirrorExpressPanelProps {
   onOpenChecklist?: () => void;
   onOpenSugestoes: () => void;
   onFocusCashInput: () => void;
+  onIgnoreRealItem?: (id: string) => void;
+  onIgnoreRealItems?: (ids: string[]) => void;
+  onAlwaysIgnoreOfxOrigin?: (item: { id?: string; description?: string; source?: string }) => Promise<void> | void;
 }
 
 function getVerdictTheme(status: ExpressVerdictStatus) {
@@ -270,7 +295,10 @@ export function CashMirrorExpressPanel({
   onOpenDrawerDetail,
   onOpenChecklist,
   onOpenSugestoes,
-  onFocusCashInput
+  onFocusCashInput,
+  onIgnoreRealItem,
+  onIgnoreRealItems,
+  onAlwaysIgnoreOfxOrigin
 }: CashMirrorExpressPanelProps) {
   const verdictTheme = getVerdictTheme(validation.status);
   const paygoTheme = getPaygoProofTheme(validation.paygoSettlementProof.status);
@@ -503,6 +531,111 @@ export function CashMirrorExpressPanel({
           <div className="flex items-start gap-2 rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3 py-2 text-[11px] text-indigo-800 dark:text-indigo-200">
             <ArrowLeftRight size={14} className="shrink-0 mt-0.5 text-indigo-500 dark:text-indigo-300" />
             <span className="leading-snug">{validation.channelCompensation.explanation}</span>
+          </div>
+        )}
+
+        {/* Alerta Express: Possíveis Transferências entre Contas / Entradas Não-PDV no OFX */}
+        {validation.suspectedNonPdvPix?.hasSuspects && (
+          <div className="rounded-xl border border-amber-500/45 bg-amber-500/12 p-3 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5 min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <AlertTriangle size={14} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span className="font-black uppercase text-[10.5px] tracking-wide text-amber-800 dark:text-amber-200">
+                    Possíveis Transferências / Entradas Não-PDV no PIX ({validation.suspectedNonPdvPix.suspectCount} •{' '}
+                    {formatCents(validation.suspectedNonPdvPix.suspectTotalCents)})
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-700 dark:text-[#e9edef] leading-snug">
+                  Créditos no OFX com perfil de transferência/empresa e sem venda igual no PDV. Se desconsiderados, o{' '}
+                  <strong>Digital Líquido (Cartão + PIX)</strong> vai para{' '}
+                  <strong className="tabular-nums text-emerald-700 dark:text-emerald-300">
+                    {formatSignedDiff(validation.suspectedNonPdvPix.remainingDigitalDiffAfterExcludeCents)}
+                  </strong>
+                  .
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {validation.suspectedNonPdvPix.suspectCount > 1 && onIgnoreRealItems && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onIgnoreRealItems(validation.suspectedNonPdvPix!.items.map((x) => x.id))
+                    }
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 text-[11px] font-black inline-flex items-center gap-1 active:scale-95 transition-all"
+                  >
+                    <EyeOff size={12} /> Desconsiderar Todos ({validation.suspectedNonPdvPix.suspectCount})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onSelectMirrorKey('pix')}
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg border border-amber-500/40 bg-white/80 dark:bg-[#111b21] text-amber-800 dark:text-amber-200 text-[11px] font-bold hover:bg-amber-500/15 active:scale-95 transition-all"
+                >
+                  Abrir PIX
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              {validation.suspectedNonPdvPix.items.slice(0, 4).map((sus) => (
+                <div
+                  key={sus.id}
+                  className="rounded-lg border border-amber-500/30 bg-white/80 dark:bg-[#111b21]/85 px-2.5 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <BankOfxLogoBadge compact />
+                      <PixLogoBadge compact />
+                      <span className="font-black text-indigo-700 dark:text-indigo-300 tabular-nums">
+                        {formatCents(sus.amountCents)}
+                      </span>
+                      <span className="font-bold text-slate-800 dark:text-[#e9edef] truncate">
+                        {sus.description}
+                      </span>
+                      <CashOriginStatusPill origin="non_pdv" compact />
+                      {sus.timeStr && (
+                        <span className="text-[10px] font-mono text-slate-500 dark:text-[#8696a0]">
+                          {sus.timeStr}
+                        </span>
+                      )}
+                    </div>
+                    {sus.reasons.length > 0 && (
+                      <p className="text-[10px] text-amber-800 dark:text-amber-300/90">
+                        {sus.reasons.join(' • ')}
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {onIgnoreRealItem && (
+                      <button
+                        type="button"
+                        onClick={() => onIgnoreRealItem(sus.id)}
+                        className="min-h-[32px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-[#2a3942] bg-slate-50 dark:bg-[#202c33] hover:border-amber-500 text-slate-700 dark:text-[#e9edef] text-[10.5px] font-bold inline-flex items-center gap-1 active:scale-95 transition-all"
+                      >
+                        <EyeOff size={11} /> Ignorar (Não-PDV)
+                      </button>
+                    )}
+                    {onAlwaysIgnoreOfxOrigin && sus.suggestedPattern && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onAlwaysIgnoreOfxOrigin({
+                            id: sus.id,
+                            description: sus.description,
+                            source: 'ofx'
+                          })
+                        }
+                        title={`Salvar regra permanente para ignorar sempre "${sus.suggestedPattern}"`}
+                        className="min-h-[32px] px-2.5 py-1 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-[10.5px] font-black inline-flex items-center gap-1 active:scale-95 transition-all"
+                      >
+                        <Ban size={11} /> Sempre Ignorar ({sus.suggestedPattern.slice(0, 16)})
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

@@ -46,6 +46,8 @@ interface CashGeneralDiffModalProps {
   onRejectSuggestion: (suggestionId: string) => void;
   onManualLink: (systemIds: string[], realIds: string[], note?: string) => void;
   onIgnoreItem: (side: 'system' | 'real', id: string) => void;
+  onIgnoreRealItems?: (realIds: string[]) => void;
+  onAlwaysIgnoreOfxOrigin?: (item: CashReconciliationItem) => void;
   onReclassifySystemItem?: (systemId: string, targetCategory: CashSystemCategoryTarget | null) => void;
   onReclassifySystemItems?: (systemIds: string[], targetCategory: CashSystemCategoryTarget) => void;
   onScheduleAgendaFromItem?: (item: CashReconciliationItem) => void;
@@ -74,6 +76,8 @@ export function CashGeneralDiffModal({
   onRejectSuggestion,
   onManualLink,
   onIgnoreItem,
+  onIgnoreRealItems,
+  onAlwaysIgnoreOfxOrigin,
   onReclassifySystemItem,
   onReclassifySystemItems,
   onScheduleAgendaFromItem,
@@ -489,6 +493,12 @@ export function CashGeneralDiffModal({
                         suggestion={sug}
                         onConfirmSuggestion={onConfirmSuggestion}
                         onRejectSuggestion={onRejectSuggestion}
+                        onIgnoreRealItemsAsNonPdv={
+                          onIgnoreRealItems
+                            ? (realIds) => onIgnoreRealItems(realIds)
+                            : (realIds) => realIds.forEach((rid) => onIgnoreItem('real', rid))
+                        }
+                        onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOrigin}
                         onReclassifySystemItems={(ids, cat) => {
                           if (onReclassifySystemItems) {
                             onReclassifySystemItems(ids, cat);

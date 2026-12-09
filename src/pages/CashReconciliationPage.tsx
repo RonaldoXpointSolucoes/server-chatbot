@@ -3,6 +3,8 @@ import { useOutletContext } from 'react-router-dom';
 import {
   Scale,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   Save,
   CheckCheck,
   PlusCircle,
@@ -28,7 +30,11 @@ import {
   logCashReconciliationEvent,
   logCashUnexpectedError
 } from '../utils/cashDevLogger';
-import { mergeCompanyFormulaRules } from '../utils/cashFormulaRules.mjs';
+import {
+  extractOfxRulePattern,
+  mergeCompanyFormulaRules,
+  normalizeAsciiUpper
+} from '../utils/cashFormulaRules.mjs';
 import { runCashReconciliation } from '../utils/cashReconciliationEngine.mjs';
 import { assessCashReportCompleteness } from '../utils/cashReportCompleteness.mjs';
 import { buildCashReconciliationMigrationSql } from '../utils/cashReconciliationSchema.mjs';
@@ -57,6 +63,7 @@ import {
   clearPendingClosedPatchFromStorage,
   buildCashDraftSyncSignature,
   shouldPreferLocalDraftOverSession,
+  reprocessParsedFilesForRecalculation,
   formatDateBr,
   formatDateHeaderBadge,
   parseForcedCashMetaFromSession,
@@ -164,6 +171,14 @@ function formatCreatedTimeHm(rawTimestamp?: string | null): string {
 
 export default function CashReconciliationPage() {
   const outlet = (useOutletContext() as { showMainSidebar?: boolean; setShowMainSidebar?: (v: boolean) => void }) || {};
+  const setMainSidebarRef = useRef(outlet.setShowMainSidebar);
+  setMainSidebarRef.current = outlet.setShowMainSidebar;
+
+  // Ao entrar na Conferência de Caixa, recolhe o menu lateral para liberar 100% da área de conciliação
+  useEffect(() => {
+    setMainSidebarRef.current?.(false);
+  }, []);
+
   const storeTenantId = useChatStore((s) => s.tenantInfo?.id);
   const storeTenantName = useChatStore((s) => s.tenantInfo?.name);
   const storeTenantSettings = useChatStore((s) => s.tenantInfo?.settings);
@@ -193,6 +208,8 @@ export default function CashReconciliationPage() {
   const [aiAnalysis, setAiAnalysis] = useState<CashAiAnalysis | null>(null);
   const [isAnalyzingAi, setIsAnalyzingAi] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isRecalculating, setIsRecalculating] = useState(false);
+  const [recalculationNonce, setRecalculationNonce] = useState(0);
   const [busySessionId, setBusySessionId] = useState<string | null>(null);
   const [isSendingWhatsapp, setIsSendingWhatsapp] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
@@ -295,6 +312,7 @@ export default function CashReconciliationPage() {
 
   const reconciliationResult = useMemo<CashReconciliationResult | null>(() => {
     if (validParsedFiles.length === 0) return null;
+    void recalculationNonce;
     return runCashReconciliation({
       parsedFiles: validParsedFiles,
       rulesConfig,
@@ -302,7 +320,7 @@ export default function CashReconciliationPage() {
       manualResolutions,
       companyRoutineProfile: routineProfile
     }) as CashReconciliationResult;
-  }, [validParsedFiles, rulesConfig, manualInputs, manualResolutions, routineProfile]);
+  }, [validParsedFiles, rulesConfig, manualInputs, manualResolutions, routineProfile, recalculationNonce]);
 
   const crossDayAgendaSuggestions = useMemo<CrossDayAgendaSuggestion[]>(() => {
     if (!reconciliationResult) return [];
@@ -1439,6 +1457,120 @@ export default function CashReconciliationPage() {
     }
   };
 
+  const handleRecalculateCash = async () => {
+    const reqTenantId = tenantId;
+    if (!reqTenantId || isRecalculating) return;
+    setIsRecalculating(true);
+    try {
+      let sourceFiles = filesRef.current;
+      let validSourceParsed = sourceFiles
+        .map((f) => f.parsed)
+        .filter((p) => p && p.status === 'ok');
+
+      if (validSourceParsed.length === 0 && activeSessionIdRef.current) {
+        const fullSession = await loadCashReconciliationSession(reqTenantId, activeSessionIdRef.current);
+        if (activeTenantRef.current !== reqTenantId) return;
+        const snapFiles = Array.isArray(fullSession?.reconciled_summary?.parsedFilesSnapshot)
+          ? (fullSession!.reconciled_summary!.parsedFilesSnapshot as ParsedCashFileResult[]).filter(
+              (pf) => pf && pf.status === 'ok'
+            )
+          : [];
+        if (snapFiles.length > 0) {
+          sourceFiles = snapFiles.map((pf, idx) => ({
+            id: `recalc_${Date.now()}_${idx}`,
+            fileName: pf.fileName,
+            fileSizeBytes: pf.fileSizeBytes,
+            parsed: pf
+          }));
+          validSourceParsed = snapFiles;
+        }
+      }
+
+      if (validSourceParsed.length === 0) {
+        notifyToast('Nenhum relatório carregado para recalcular nesta conferência.', 'warning');
+        return;
+      }
+
+      const prevHealth = reconciliationResult?.healthScore ?? null;
+      const prevDiff = reconciliationResult?.diffTotalCents ?? null;
+
+      const reprocessedParsed = reprocessParsedFilesForRecalculation(
+        validSourceParsed,
+        rulesConfig
+      ) as ParsedCashFileResult[];
+
+      let reIdx = 0;
+      const nextFiles: UploadedCashFileItem[] = sourceFiles.map((f) => {
+        if (f.parsed?.status === 'ok' && reprocessedParsed[reIdx]) {
+          return { ...f, parsed: reprocessedParsed[reIdx++] };
+        }
+        return f;
+      });
+
+      const nextResult = runCashReconciliation({
+        parsedFiles: reprocessedParsed,
+        rulesConfig,
+        manualInputs: manualInputsRef.current,
+        manualResolutions: manualResolutionsRef.current,
+        companyRoutineProfile: routineProfile
+      }) as CashReconciliationResult;
+
+      setFiles(nextFiles);
+      filesRef.current = nextFiles;
+      setRecalculationNonce((n) => n + 1);
+
+      const targetSessionId = activeSessionIdRef.current;
+      if (targetSessionId) {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId
+              ? {
+                  ...s,
+                  health_score: nextResult.healthScore,
+                  system_total_cents: nextResult.systemTotalCents,
+                  real_total_cents: nextResult.realTotalCents,
+                  diff_cents: nextResult.diffTotalCents
+                }
+              : s
+          )
+        );
+      }
+
+      await applyRoutineLearning(reprocessedParsed, nextResult.referenceDate || '', reqTenantId);
+      if (activeTenantRef.current !== reqTenantId) return;
+
+      autoSaveDirtyRef.current = true;
+      persistLocalSafetySnapshot(true);
+      void runBackgroundCloudSync();
+
+      const signedNextDiff = `${nextResult.diffTotalCents > 0 ? '+' : ''}${formatCents(nextResult.diffTotalCents)}`;
+      const changed =
+        prevHealth !== null &&
+        prevDiff !== null &&
+        (prevHealth !== nextResult.healthScore || prevDiff !== nextResult.diffTotalCents);
+
+      notifyToast(
+        changed
+          ? `Caixa recalculado sem reenviar arquivos! Saúde: ${prevHealth}% → ${nextResult.healthScore}% • Dif.: ${signedNextDiff}`
+          : `Caixa recalculado com o motor atual (${reprocessedParsed.length} arquivo(s)): Saúde ${nextResult.healthScore}% • Dif.: ${signedNextDiff}`,
+        'success'
+      );
+    } catch (err: unknown) {
+      if (activeTenantRef.current !== reqTenantId) return;
+      logCashUnexpectedError({
+        action: 'recalcular caixa',
+        err,
+        tenantId: reqTenantId,
+        context: { activeSessionId, filesCount: files.length }
+      });
+      notifyToast(extractCashErrorMessage(err, 'Erro ao recalcular caixa.'), 'error');
+    } finally {
+      if (activeTenantRef.current === reqTenantId) {
+        setIsRecalculating(false);
+      }
+    }
+  };
+
   const persistRoutineProfileChange = async (
     nextProfile: CompanyCashRoutineProfile,
     context: Record<string, unknown>,
@@ -1925,10 +2057,15 @@ export default function CashReconciliationPage() {
               <button
                 type="button"
                 onClick={() => outlet.setShowMainSidebar?.(!outlet.showMainSidebar)}
-                className="p-2 rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] text-slate-600 dark:text-[#aebac1] hover:text-[#00a884] lg:hidden"
-                title="Abrir menu"
+                className={`px-2.5 py-2 min-h-[38px] rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 active:scale-95 transition-all shrink-0 ${
+                  outlet.showMainSidebar
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-white dark:bg-[#202c33] border-slate-200 dark:border-[#2a3942] text-slate-700 dark:text-[#e9edef] hover:border-[#00a884]'
+                }`}
+                title={outlet.showMainSidebar ? 'Fechar menu lateral' : 'Abrir menu lateral'}
               >
-                <Menu size={18} />
+                {outlet.showMainSidebar ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
+                <span className="hidden sm:inline">{outlet.showMainSidebar ? 'Fechar Menu' : 'Abrir Menu'}</span>
               </button>
             )}
             <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#00a884] to-emerald-600 text-white flex items-center justify-center shadow-md shrink-0">
@@ -2096,6 +2233,16 @@ export default function CashReconciliationPage() {
                     Salvo automático{formatCreatedTimeHm(autoSaveState.lastSavedAt) ? ` às ${formatCreatedTimeHm(autoSaveState.lastSavedAt)}` : ''}
                   </span>
                 ) : null}
+                <button
+                  type="button"
+                  disabled={isRecalculating || isSaving}
+                  onClick={() => void handleRecalculateCash()}
+                  title="Recalcular e reclassificar tudo com o motor e regras mais recentes usando os arquivos já carregados (sem precisar reenviar)"
+                  className="px-3 py-2 min-h-[38px] rounded-xl border border-cyan-500/40 bg-cyan-500/12 hover:bg-cyan-500/22 disabled:opacity-50 text-cyan-800 dark:text-cyan-200 text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all"
+                >
+                  <RefreshCw size={14} className={isRecalculating ? 'animate-spin' : ''} />
+                  {isRecalculating ? 'Recalculando...' : 'Recalcular'}
+                </button>
                 <button
                   type="button"
                   disabled={isSaving}
@@ -2421,8 +2568,98 @@ export default function CashReconciliationPage() {
                             }
                           ]);
                           notifyToast(
-                            side === 'real' ? 'Recebimento marcado como Não-PDV. Totais atualizados.' : 'Venda justificada. Totais atualizados.',
+                            side === 'real' ? 'Recebimento marcado como Não-PDV e desconsiderado dos totais e sugestões.' : 'Venda justificada. Totais atualizados.',
                             'info'
+                          );
+                        };
+                        const onIgnoreRealItemsAction = (realIds: string[]) => {
+                          const uniqueIds = Array.from(new Set(realIds.filter(Boolean)));
+                          if (uniqueIds.length === 0) return;
+                          setManualResolutions((prev) => [
+                            ...prev,
+                            {
+                              action: 'ignore_item',
+                              systemIds: [],
+                              realIds: uniqueIds
+                            }
+                          ]);
+                          notifyToast(
+                            `${uniqueIds.length} recebimento(s) marcado(s) como Não-PDV e desconsiderados dos totais e sugestões.`,
+                            'success'
+                          );
+                        };
+                        const onUnignoreItemAction = (side: 'system' | 'real', id: string) => {
+                          setManualResolutions((prev) =>
+                            prev
+                              .map((r) => {
+                                if (r.action !== 'ignore_item') return r;
+                                return {
+                                  ...r,
+                                  systemIds: side === 'system' ? (r.systemIds || []).filter((sid) => sid !== id) : (r.systemIds || []),
+                                  realIds: side === 'real' ? (r.realIds || []).filter((rid) => rid !== id) : (r.realIds || [])
+                                };
+                              })
+                              .filter(
+                                (r) =>
+                                  r.action !== 'ignore_item' ||
+                                  (r.systemIds?.length || 0) > 0 ||
+                                  (r.realIds?.length || 0) > 0
+                              )
+                          );
+                          notifyToast('Item restaurado ao fechamento atual.', 'info');
+                        };
+                        const onAlwaysIgnoreOfxOriginAction = async (item: {
+                          id?: string;
+                          description?: string;
+                          source?: string;
+                        }) => {
+                          const reqTenantId = tenantId;
+                          if (!reqTenantId) return;
+                          const pattern = extractOfxRulePattern(item.description || '');
+                          if (!pattern) {
+                            if (item.id) onIgnoreItemAction('real', item.id);
+                            return;
+                          }
+                          const patternUpper = normalizeAsciiUpper(pattern);
+                          const existing = rules.find(
+                            (r) => r.rule_type === 'ignore_ofx_memo' && normalizeAsciiUpper(r.pattern) === patternUpper
+                          );
+                          if (existing) {
+                            if (!existing.is_active) {
+                              await toggleCashFormulaRule(reqTenantId, existing.id, true);
+                              if (activeTenantRef.current !== reqTenantId) return;
+                              setRules((prev) => prev.map((r) => (r.id === existing.id ? { ...r, is_active: true } : r)));
+                            }
+                          } else {
+                            const saved = await saveCashFormulaRule(reqTenantId, {
+                              rule_type: 'ignore_ofx_memo',
+                              pattern,
+                              target_value: 'credito_nao_pdv',
+                              source_origin: 'user',
+                              notes: 'Ignorado como Não-PDV (transferência / crédito externo)'
+                            });
+                            if (activeTenantRef.current !== reqTenantId) return;
+                            setRules((prev) => [saved.rule, ...prev]);
+                          }
+                          if (item.id) {
+                            setManualResolutions((prev) =>
+                              prev
+                                .map((r) =>
+                                  r.action !== 'ignore_item'
+                                    ? r
+                                    : { ...r, realIds: (r.realIds || []).filter((rid) => rid !== item.id) }
+                                )
+                                .filter(
+                                  (r) =>
+                                    r.action !== 'ignore_item' ||
+                                    (r.systemIds?.length || 0) > 0 ||
+                                    (r.realIds?.length || 0) > 0
+                                )
+                            );
+                          }
+                          notifyToast(
+                            `Regra permanente salva! "${pattern}" sempre será ignorado como Não-PDV nos caixas.`,
+                            'success'
                           );
                         };
                         const onReclassifySystemItemAction = (
@@ -2504,6 +2741,9 @@ export default function CashReconciliationPage() {
                               onRejectSuggestion={onRejectSuggestionAction}
                               onManualLink={onManualLinkAction}
                               onIgnoreItem={onIgnoreItemAction}
+                              onIgnoreRealItems={onIgnoreRealItemsAction}
+                              onUnignoreItem={onUnignoreItemAction}
+                              onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOriginAction}
                               onReclassifySystemItem={onReclassifySystemItemAction}
                               onReclassifySystemItems={onReclassifySystemItemsAction}
                               agendaItems={agendaItems}
@@ -2594,6 +2834,8 @@ export default function CashReconciliationPage() {
                                 onRejectSuggestion={onRejectSuggestionAction}
                                 onManualLink={onManualLinkAction}
                                 onIgnoreItem={onIgnoreItemAction}
+                                onIgnoreRealItems={onIgnoreRealItemsAction}
+                                onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOriginAction}
                                 onReclassifySystemItem={onReclassifySystemItemAction}
                                 onReclassifySystemItems={onReclassifySystemItemsAction}
                                 onScheduleAgendaFromItem={handleScheduleAgendaFromItem}
@@ -2629,6 +2871,8 @@ export default function CashReconciliationPage() {
                                 onRejectSuggestion={onRejectSuggestionAction}
                                 onManualLink={onManualLinkAction}
                                 onIgnoreItem={onIgnoreItemAction}
+                                onIgnoreRealItems={onIgnoreRealItemsAction}
+                                onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOriginAction}
                                 onReclassifySystemItem={onReclassifySystemItemAction}
                                 onReclassifySystemItems={onReclassifySystemItemsAction}
                                 onScheduleAgendaFromItem={handleScheduleAgendaFromItem}

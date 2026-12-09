@@ -1,4 +1,4 @@
-import { DEFAULT_FORMULA_CONFIG } from './cashFormulaRules.mjs';
+import { classifyOfxCredit, DEFAULT_FORMULA_CONFIG } from './cashFormulaRules.mjs';
 import { addDaysIso } from './cashFileParsers.mjs';
 import { assessCashReportCompleteness } from './cashReportCompleteness.mjs';
 import {
@@ -2286,13 +2286,21 @@ export function runCashReconciliation({
       const bankCode = row.bankCode || fileSum.bankCode || '';
       const bankLabel = row.bankLabel || fileSum.bankLabel || row.bankName || 'Banco OFX';
       const acctLast4 = row.acctLast4 || fileSum.acctLast4 || '';
+      const hasRawOfxClassifierInput = Boolean(row.memo || row.refnum);
+      const liveOfxClass =
+        row.isCredit !== false &&
+        Number(row.amountCents || 0) > 0 &&
+        row.ofxClass !== 'debito_saida' &&
+        hasRawOfxClassifierInput
+          ? classifyOfxCredit(row.memo || row.description || '', row.refnum || '', row.amountCents, cfg)
+          : row.ofxClass;
       const terminalName = acctLast4 ? `${bankLabel} ••••${acctLast4}` : bankLabel;
       const base = {
         id: nextId('real_ofx', [row.source || 'ofx', row.fitid || row.refnum, row.dateStr, row.timeStr, row.amountCents, row.memo]),
         side: 'real',
         source: row.source || 'ofx',
-        category: row.ofxClass === 'pix_cliente' ? 'pix' : 'nao_pdv',
-        subCategory: row.ofxClass,
+        category: liveOfxClass === 'pix_cliente' ? 'pix' : 'nao_pdv',
+        subCategory: liveOfxClass,
         amountCents: row.amountCents,
         netAmountCents: row.amountCents,
         feeCents: 0,
@@ -2307,7 +2315,7 @@ export function runCashReconciliation({
           fitid: row.fitid,
           bankId: row.bankId,
           acctId: row.acctId,
-          ofxClass: row.ofxClass,
+          ofxClass: liveOfxClass,
           bankKey,
           bankCode,
           bankLabel,
@@ -2323,19 +2331,19 @@ export function runCashReconciliation({
         recordOutOfPeriodItem(outOfPeriodItems, fileStat, base);
         continue;
       }
-      const isValidOfxReceipt = row.ofxClass === 'pix_cliente' || (Boolean(row.isCredit) && row.amountCents > 0);
+      const isValidOfxReceipt = liveOfxClass === 'pix_cliente' || (Boolean(row.isCredit) && row.amountCents > 0);
       const bankScope = bankKey || acctLast4 || bankCode || 'ofx';
       const cleanFitid = String(row.fitid || '').trim();
       const hasStrongFitid = Boolean(cleanFitid && !/^(0+|n\/?a|none|-)$/i.test(cleanFitid));
       const memoNorm = String(row.memo || '').trim().toUpperCase().replace(/\s+/g, ' ').slice(0, 60);
       const ofxBaseKey = hasStrongFitid
         ? `ofx_id|${bankScope}|${row.dateStr || ''}|${row.amountCents}|${cleanFitid}`
-        : `ofx_row|${bankScope}|${row.dateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${row.ofxClass || ''}|${memoNorm}`;
+        : `ofx_row|${bankScope}|${row.dateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${liveOfxClass || ''}|${memoNorm}`;
       if (checkCrossFileDuplicate(currentFileIdx, fileKeyCounts, ofxBaseKey, fileStat, row.amountCents, isValidOfxReceipt)) {
         continue;
       }
       if (dateClass === 'deferred_rollover') {
-        if (row.ofxClass === 'pix_cliente' && row.amountCents > 0) {
+        if (liveOfxClass === 'pix_cliente' && row.amountCents > 0) {
           deferredRolloverCandidates.push({ item: base, fileStat, sourceKind: 'ofx', categoryBucket: 'ofx_pix' });
         } else {
           recordOutOfPeriodItem(outOfPeriodItems, fileStat, base);
@@ -2343,8 +2351,8 @@ export function runCashReconciliation({
         continue;
       }
       recordKeptFileStatItem(fileStat, row.amountCents, isValidOfxReceipt);
-      if (row.ofxClass === 'pix_cliente') ofxPixItems.push(base);
-      else if (row.ofxClass === 'debito_saida') debitAuditItems.push({ ...base, side: 'audit', matchStatus: 'audit_only' });
+      if (liveOfxClass === 'pix_cliente') ofxPixItems.push(base);
+      else if (liveOfxClass === 'debito_saida') debitAuditItems.push({ ...base, side: 'audit', matchStatus: 'audit_only' });
       else nonPdvItems.push({ ...base, matchStatus: 'ignored_non_pdv' });
     }
   }
@@ -3280,6 +3288,16 @@ export function runCashReconciliation({
   const adjustedCashExpectedCents = expectedAfterSangriaCents - swappedToDigitalCents;
 
   const activeRealItems = realItems.filter(r => !ignoredIds.has(r.id));
+  for (const r of realItems) {
+    if (ignoredIds.has(r.id)) {
+      nonPdvItems.push({
+        ...r,
+        isManualIgnore: true,
+        matchStatus: 'manual_ignored_non_pdv',
+        matchReason: 'Marcado manualmente como Não-PDV (desconsiderado dos totais e sugestões)'
+      });
+    }
+  }
   const realPixCents = activeRealItems.filter(r => r.category === 'pix').reduce((s, r) => s + r.amountCents, 0);
   const realCartaoCents = activeRealItems.filter(r => r.category === 'cartao').reduce((s, r) => s + r.amountCents, 0);
   const { pixBreakdown, cardBreakdown } = buildDigitalChannelBreakdown(activeRealItems, deduplicatedItems);

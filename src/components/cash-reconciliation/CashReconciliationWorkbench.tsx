@@ -15,6 +15,7 @@ import {
   KeyRound,
   Eye,
   EyeOff,
+  Ban,
   AlertTriangle,
   Calendar,
   CalendarClock,
@@ -38,6 +39,10 @@ import {
 } from '../../types/cashReconciliation';
 import { CashRuleRow } from '../../services/cashReconciliationService';
 import { filterVisibleFormulaRules } from '../../utils/cashFilePasswordHelper.mjs';
+import {
+  evaluateNonPdvTransferCandidate,
+  extractOfxOriginPattern
+} from '../../utils/cashFormulaRules.mjs';
 import { formatReopenedTableAudit } from '../../utils/cashOperationItemsHelper.mjs';
 import {
   findCrossDayAgendaMatchesForExtras,
@@ -77,6 +82,10 @@ import {
   CashMirrorExpressPanel,
   MirrorExpressValidationData
 } from './CashMirrorExpressPanel';
+import {
+  CashItemSourceBadges,
+  CashOriginStatusPill
+} from './CashSourceBadge';
 
 type TabKey = 'espelho' | 'pedidos' | 'tabela' | 'sugestoes' | 'faltam' | 'sobram' | 'auditoria' | 'ia';
 
@@ -92,6 +101,9 @@ interface CashReconciliationWorkbenchProps {
   onRejectSuggestion: (suggestionId: string) => void;
   onManualLink: (systemIds: string[], realIds: string[], note?: string) => void;
   onIgnoreItem: (side: 'system' | 'real', id: string) => void;
+  onIgnoreRealItems?: (realIds: string[]) => void;
+  onUnignoreItem?: (side: 'system' | 'real', id: string) => void;
+  onAlwaysIgnoreOfxOrigin?: (item: { id?: string; description?: string; source?: string }) => Promise<void> | void;
   onReclassifySystemItem: (systemId: string, targetCategory: CashSystemCategoryTarget | null) => void;
   onReclassifySystemItems?: (systemIds: string[], targetCategory: CashSystemCategoryTarget) => void;
   agendaItems?: CashPendingAgendaItem[];
@@ -140,6 +152,9 @@ export function CashReconciliationWorkbench({
   onRejectSuggestion,
   onManualLink,
   onIgnoreItem,
+  onIgnoreRealItems,
+  onUnignoreItem,
+  onAlwaysIgnoreOfxOrigin,
   onReclassifySystemItem,
   onReclassifySystemItems,
   agendaItems = [],
@@ -908,6 +923,13 @@ export function CashReconciliationWorkbench({
                   onOpenDrawerDetail={() => setDrawerDetailTab('dinheiro')}
                   onOpenChecklist={onOpenChecklist}
                   onOpenSugestoes={() => setActiveTab('sugestoes')}
+                  onIgnoreRealItem={(id) => onIgnoreItem('real', id)}
+                  onIgnoreRealItems={
+                    onIgnoreRealItems
+                      ? (ids) => onIgnoreRealItems(ids)
+                      : (ids) => ids.forEach((id) => onIgnoreItem('real', id))
+                  }
+                  onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOrigin}
                   onFocusCashInput={() => {
                     const el = document.querySelector<HTMLInputElement>('[data-cash-counted-input="true"]');
                     if (el) {
@@ -1001,6 +1023,7 @@ export function CashReconciliationWorkbench({
             currentReferenceDate={result.referenceDate}
             onManualLink={onManualLink}
             onIgnoreItem={onIgnoreItem}
+            onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOrigin}
             onScheduleAgendaFromItem={onScheduleAgendaFromItem}
             onSettleCrossDayAgendaMatch={onSettleCrossDayAgendaMatch}
             onInspectOperation={(it) => setInspectedOp({ item: it, paired: pairedByItemId.get(it.id) || [] })}
@@ -1081,6 +1104,12 @@ export function CashReconciliationWorkbench({
                     suggestion={sug}
                     onConfirmSuggestion={onConfirmSuggestion}
                     onRejectSuggestion={onRejectSuggestion}
+                    onIgnoreRealItemsAsNonPdv={
+                      onIgnoreRealItems
+                        ? (realIds) => onIgnoreRealItems(realIds)
+                        : (realIds) => realIds.forEach((rid) => onIgnoreItem('real', rid))
+                    }
+                    onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOrigin}
                     onReclassifySystemItems={(ids, cat) => {
                       if (onReclassifySystemItems) {
                         onReclassifySystemItems(ids, cat);
@@ -1213,6 +1242,7 @@ export function CashReconciliationWorkbench({
                   <div key={it.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
+                        <CashItemSourceBadges item={it} sideOverride="system" pdvTone="rose" compact />
                         <button
                           type="button"
                           onClick={() => setInspectedOp({ item: it, paired: pairedByItemId.get(it.id) || [] })}
@@ -1222,6 +1252,7 @@ export function CashReconciliationWorkbench({
                           <span>{formatCents(it.amountCents)}</span>
                           <ShoppingBag size={12} className="opacity-75 shrink-0" />
                         </button>
+                        <CashOriginStatusPill origin="pdv_unmatched" compact />
                         <span className="text-xs font-bold text-slate-800 dark:text-[#e9edef]">{it.description}</span>
                         {it.metadata?.recebidoEmBranco && (
                           <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px] font-bold">
@@ -1347,22 +1378,41 @@ export function CashReconciliationWorkbench({
                       agendaItem: CashPendingAgendaItem;
                     }>
                   )[0];
+                  const transferHint = evaluateNonPdvTransferCandidate(it, {
+                    openSystemAmounts: (result.missingInBank || []).map((m) => Number(m.amountCents || 0)),
+                    avgTicketCents: Number(result.financialMetrics?.averageTicketCents || 0),
+                    companyTerms: result.storeName ? [result.storeName] : []
+                  }) as { isLikelyTransfer: boolean; reasons: string[]; suggestedPattern: string };
+                  const ofxPattern =
+                    String(it.source || '').toLowerCase() === 'ofx'
+                      ? transferHint.suggestedPattern || extractOfxOriginPattern(it.description)
+                      : '';
 
                   return (
                     <div key={it.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <div>
                         <div className="flex items-center gap-2 flex-wrap">
+                          <CashItemSourceBadges item={it} sideOverride="real" compact />
                           <span className="text-sm font-black text-indigo-600 dark:text-indigo-400 tabular-nums">
                             {formatCents(it.amountCents)}
                           </span>
                           <span className="text-xs font-bold text-slate-800 dark:text-[#e9edef]">{it.description}</span>
-                          <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#111b21] text-[10px] font-bold uppercase text-slate-500">
-                            {it.source}
-                          </span>
+                          {transferHint.isLikelyTransfer ? (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] font-black text-amber-700 dark:text-amber-300">
+                              Possível Transferência / Não-PDV
+                            </span>
+                          ) : (
+                            <CashOriginStatusPill origin="bank_unmatched" compact />
+                          )}
                         </div>
                         <p className="text-[11px] text-slate-500 dark:text-[#8696a0]">
                           {formatDateBr(it.dateStr)} {it.timeStr} • Ref: {it.referenceCode || '-'} • Terminal: {it.terminalName || '-'}
                         </p>
+                        {transferHint.isLikelyTransfer && transferHint.reasons.length > 0 && (
+                          <p className="text-[10.5px] text-amber-700 dark:text-amber-300/90 mt-0.5">
+                            Indício: {transferHint.reasons.join(' • ')}
+                          </p>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                         {crossDayMatch && onSettleCrossDayAgendaMatch && (
@@ -1381,6 +1431,16 @@ export function CashReconciliationWorkbench({
                         >
                           Ignorar (Não-PDV)
                         </button>
+                        {ofxPattern && onAlwaysIgnoreOfxOrigin && (
+                          <button
+                            type="button"
+                            onClick={() => onAlwaysIgnoreOfxOrigin(it)}
+                            title={`Salvar regra permanente na Fórmula 1 para sempre ignorar "${ofxPattern}"`}
+                            className="self-start sm:self-center px-3 py-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-[11px] font-black text-rose-700 dark:text-rose-300 inline-flex items-center gap-1"
+                          >
+                            <Ban size={11} /> Sempre Ignorar ({ofxPattern.slice(0, 18)})
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
@@ -1395,17 +1455,54 @@ export function CashReconciliationWorkbench({
                   onClick={() => setShowNonPdv(v => !v)}
                   className="w-full flex items-center justify-between text-xs font-bold text-slate-700 dark:text-[#aebac1]"
                 >
-                  <span>Liquidações de Dias Anteriores & Créditos Não-PDV ({result.nonPdvItems.length})</span>
+                  <span>Liquidações de Dias Anteriores & Créditos Não-PDV Ignorados ({result.nonPdvItems.length})</span>
                   {showNonPdv ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
                 </button>
                 {showNonPdv && (
                   <div className="mt-2.5 divide-y divide-slate-200/70 dark:divide-[#2a3942] text-xs">
-                    {(result.nonPdvItems || []).map((n: CashReconciliationItem) => (
-                      <div key={n.id} className="py-2 flex justify-between gap-2">
-                        <span className="text-slate-600 dark:text-[#aebac1]">{n.timeStr} • {n.description}</span>
-                        <strong className="tabular-nums text-slate-800 dark:text-white">{formatCents(n.amountCents)}</strong>
-                      </div>
-                    ))}
+                    {(result.nonPdvItems || []).map((n: CashReconciliationItem) => {
+                      const canPromotePermanent =
+                        Boolean(n.isManualIgnore) &&
+                        String(n.source || '').toLowerCase() === 'ofx' &&
+                        Boolean(extractOfxOriginPattern(n.description)) &&
+                        Boolean(onAlwaysIgnoreOfxOrigin);
+                      return (
+                        <div key={n.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                            <span className="text-slate-600 dark:text-[#aebac1]">
+                              {n.timeStr} • {n.description}
+                            </span>
+                            {n.isManualIgnore && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
+                                Ignorado manualmente
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <strong className="tabular-nums text-slate-800 dark:text-white">{formatCents(n.amountCents)}</strong>
+                            {canPromotePermanent && (
+                              <button
+                                type="button"
+                                onClick={() => onAlwaysIgnoreOfxOrigin!(n)}
+                                className="px-2 py-0.5 rounded border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-[10.5px] font-bold"
+                                title="Salvar como regra permanente para os próximos caixas"
+                              >
+                                Sempre Ignorar
+                              </button>
+                            )}
+                            {n.isManualIgnore && onUnignoreItem && (
+                              <button
+                                type="button"
+                                onClick={() => onUnignoreItem('real', n.id)}
+                                className="px-2 py-0.5 rounded border border-slate-300 dark:border-[#2a3942] hover:bg-slate-200 dark:hover:bg-[#202c33] text-[10.5px] font-bold text-slate-600 dark:text-[#aebac1]"
+                              >
+                                Restaurar
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1693,7 +1790,12 @@ export function CashReconciliationWorkbench({
                   <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1">Tipo</label>
                   <select
                     value={newRuleType}
-                    onChange={(e) => setNewRuleType(e.target.value as CashRuleRow['rule_type'])}
+                    onChange={(e) => {
+                      const nextType = e.target.value as CashRuleRow['rule_type'];
+                      setNewRuleType(nextType);
+                      if (nextType === 'ignore_ofx_memo') setNewRuleTarget('credito_nao_pdv');
+                      else if (nextType === 'normalize_admin') setNewRuleTarget('pix');
+                    }}
                     className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-xs text-slate-800 dark:text-white"
                   >
                     <option value="normalize_admin">Normalizar Administradora</option>
@@ -1810,6 +1912,8 @@ export function CashReconciliationWorkbench({
             onRejectSuggestion={onRejectSuggestion}
             onManualLink={onManualLink}
             onIgnoreItem={onIgnoreItem}
+            onIgnoreRealItems={onIgnoreRealItems}
+            onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOrigin}
             onReclassifySystemItem={onReclassifySystemItem}
             onReclassifySystemItems={onReclassifySystemItems}
             onClose={() => setExpandedMirrorKey(null)}

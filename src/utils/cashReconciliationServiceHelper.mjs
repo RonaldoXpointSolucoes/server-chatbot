@@ -2,6 +2,12 @@
  * Helpers puros de serialização, validação e agregação histórica para Conferência de Caixa.
  */
 import { addDaysIso, parseMoneyToCents } from './cashFileParsers.mjs';
+import {
+  DEFAULT_FORMULA_CONFIG,
+  classifyOfxCredit,
+  evaluateNonPdvTransferCandidate,
+  normalizePdvPayment
+} from './cashFormulaRules.mjs';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -2544,6 +2550,46 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
 
   const paygoSettlementProof = evaluatePaygoSettlementProof({ result, parsedFiles, referenceDate });
 
+  const openSystemAmounts = (Array.isArray(result?.missingInBank) ? result.missingInBank : [])
+    .map((m) => Number(m?.amountCents || 0))
+    .filter((n) => n > 0);
+  const avgTicketCents = Number(financialMetrics?.averageTicketCents || 0);
+  const companyTerms = result?.storeName ? [String(result.storeName)] : [];
+  const rawExtras = Array.isArray(result?.extraInBank) ? result.extraInBank : [];
+
+  const suspectItems = [];
+  for (const ex of rawExtras) {
+    if (!ex || String(ex.source || '').toLowerCase() !== 'ofx' || ex.category !== 'pix') continue;
+    const evalRes = evaluateNonPdvTransferCandidate(ex, {
+      openSystemAmounts,
+      avgTicketCents,
+      companyTerms
+    });
+    if (!evalRes.isLikelyTransfer) continue;
+    suspectItems.push({
+      id: ex.id,
+      description: ex.description || 'Crédito OFX',
+      amountCents: Number(ex.amountCents || 0),
+      timeStr: ex.timeStr || '',
+      dateStr: ex.dateStr || '',
+      suggestedPattern: evalRes.suggestedPattern,
+      reasons: evalRes.reasons
+    });
+  }
+  suspectItems.sort((a, b) => b.amountCents - a.amountCents);
+  const suspectTotalCents = suspectItems.reduce((s, x) => s + x.amountCents, 0);
+  const suspectedNonPdvPix = {
+    hasSuspects: suspectItems.length > 0,
+    suspectCount: suspectItems.length,
+    suspectTotalCents,
+    remainingDigitalDiffAfterExcludeCents: digitalDiffCents - suspectTotalCents,
+    items: suspectItems
+  };
+
+  if (suspectedNonPdvPix.hasSuspects && rowValidations.pix) {
+    rowValidations.pix.hint = `Suspeita de ${suspectedNonPdvPix.suspectCount} entrada(s) Não-PDV no OFX (${formatExpressBrl(suspectTotalCents)}). Revise em Sobras.`;
+  }
+
   const quickActions = [];
   if (rowValidations.pendentes?.canConfirmSystem && pendentesRow && !pendentesRow.hasRealInput) {
     quickActions.push({
@@ -2620,6 +2666,94 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
     confidenceChecks,
     rowValidations,
     paygoSettlementProof,
+    suspectedNonPdvPix,
     quickActions
   };
+}
+
+/**
+ * Reprocessa e reclassifica as linhas dos arquivos já carregados usando o motor e regras
+ * vigentes da Fórmula 1 sem precisar reenviar nenhum relatório.
+ */
+export function reprocessParsedFilesForRecalculation(parsedFiles = [], rulesConfig = DEFAULT_FORMULA_CONFIG) {
+  const cfg = { ...DEFAULT_FORMULA_CONFIG, ...(rulesConfig || {}) };
+  if (!Array.isArray(parsedFiles)) return [];
+
+  return parsedFiles.map((file) => {
+    if (!file || typeof file !== 'object' || file.status !== 'ok') return file;
+    const rows = Array.isArray(file.rows) ? file.rows : [];
+
+    if (file.fileType === 'pdv_vendas') {
+      const nextRows = rows.map((row) => {
+        if (!row || typeof row !== 'object') return row;
+        if (row.formaPagto === undefined && row.administradora === undefined) return { ...row };
+        const norm = normalizePdvPayment(row.formaPagto || '', row.administradora || '', cfg);
+        return {
+          ...row,
+          category: norm.category,
+          subType: norm.subType,
+          matchedRule: norm.matchedRule
+        };
+      });
+      const totalsByCat = {
+        dinheiro: 0,
+        cartao: 0,
+        pix: 0,
+        ifood: 0,
+        ticket: 0,
+        pendente: 0,
+        consumoInterno: 0,
+        outros: 0
+      };
+      for (const r of nextRows) {
+        const amt = Number(r?.amountCents || 0);
+        if (r?.subType === 'consumo_interno') {
+          totalsByCat.consumoInterno += amt;
+        } else if (r?.category && totalsByCat[r.category] !== undefined) {
+          totalsByCat[r.category] += amt;
+        } else {
+          totalsByCat.outros += amt;
+        }
+      }
+      return {
+        ...file,
+        rows: nextRows,
+        summary: {
+          ...(file.summary || {}),
+          totalsByCat
+        }
+      };
+    }
+
+    if (file.fileType === 'extrato_ofx') {
+      const nextRows = rows.map((row) => {
+        if (!row || typeof row !== 'object') return row;
+        const hasRawClassifierInput = Boolean(row.memo || row.refnum);
+        if (
+          row.isCredit === false ||
+          Number(row.amountCents || 0) <= 0 ||
+          row.ofxClass === 'debito_saida' ||
+          !hasRawClassifierInput
+        ) {
+          return { ...row };
+        }
+        const liveClass = classifyOfxCredit(row.memo || '', row.refnum || '', row.amountCents, cfg);
+        return {
+          ...row,
+          ofxClass: liveClass,
+          category: liveClass === 'pix_cliente' ? 'pix' : 'nao_pdv'
+        };
+      });
+      return {
+        ...file,
+        rows: nextRows
+      };
+    }
+
+    return {
+      ...file,
+      rows: rows.map((r) => (r && typeof r === 'object' ? { ...r } : r)),
+      summary: file.summary ? { ...file.summary } : {}
+    };
+  });
 }
