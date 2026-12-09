@@ -37,7 +37,7 @@ import {
   SavedCashFilePassword,
   formatCents
 } from '../../types/cashReconciliation';
-import { CashRuleRow } from '../../services/cashReconciliationService';
+import { CashRuleRow, type CashSessionRow } from '../../services/cashReconciliationService';
 import { filterVisibleFormulaRules } from '../../utils/cashFilePasswordHelper.mjs';
 import {
   evaluateNonPdvTransferCandidate,
@@ -88,8 +88,10 @@ import {
 } from './CashSourceBadge';
 import {
   CashOwnerIntelligencePanel,
-  OwnerIntelSectionKey
+  type OwnerIntelSectionKey
 } from './CashOwnerIntelligencePanel';
+import { CashBlindCloseReportCard } from './CashBlindCloseReportCard';
+import { CashOutflowOriginModal } from './CashOutflowOriginModal';
 import { buildSessionOwnerIntelligence } from '../../utils/cashExecutiveBiHelper.mjs';
 
 export type CashWorkbenchTabKey =
@@ -108,6 +110,8 @@ interface CashReconciliationWorkbenchProps {
   result: CashReconciliationResult;
   manualInputs: CashManualInputs;
   parsedFiles?: ParsedCashFileResult[];
+  historicalSessions?: CashSessionRow[];
+  onSaveOutflowNote?: (noteKey: string, note: string) => void;
   initialTabRequest?: { tab: CashWorkbenchTabKey; nonce: number } | null;
   initialOwnerSectionRequest?: { section: OwnerIntelSectionKey; nonce: number } | null;
   onOpenChecklist?: () => void;
@@ -161,6 +165,8 @@ export function CashReconciliationWorkbench({
   result,
   manualInputs,
   parsedFiles = [],
+  historicalSessions = [],
+  onSaveOutflowNote,
   initialTabRequest = null,
   initialOwnerSectionRequest = null,
   onOpenChecklist,
@@ -211,6 +217,7 @@ export function CashReconciliationWorkbench({
   };
   const [showZeroMirrorRows, setShowZeroMirrorRows] = useState(false);
   const [drawerDetailTab, setDrawerDetailTab] = useState<DrawerOutflowModalTab | null>(null);
+  const [selectedOutflowOrigin, setSelectedOutflowOrigin] = useState<any | null>(null);
   const [inspectedOp, setInspectedOp] = useState<{
     item: CashReconciliationItem;
     paired: CashReconciliationItem[];
@@ -476,14 +483,34 @@ export function CashReconciliationWorkbench({
                   Fechamento Físico da Gaveta
                 </h4>
                 <div className="space-y-2 text-xs text-slate-600 dark:text-[#aebac1]">
-                  <div className="flex justify-between gap-2">
-                    <span>Fundo de Caixa Manhã:</span>
+                  <button
+                    type="button"
+                    onClick={() => setDrawerDetailTab('dinheiro')}
+                    title="Clique para conferir origem e ajustar Fundo de Caixa Manhã"
+                    className={`w-full flex justify-between items-center gap-2 text-left rounded-lg px-1.5 py-1 -mx-1.5 transition-colors group ${
+                      drawer.drawerDiagnosis?.missingInitialFund
+                        ? 'bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300'
+                        : 'hover:bg-slate-500/10'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1 underline decoration-dotted underline-offset-2">
+                      Fundo de Caixa Manhã:
+                      <ChevronRight size={12} className="opacity-70 group-hover:translate-x-0.5 transition-transform" />
+                    </span>
                     <strong className="tabular-nums whitespace-nowrap shrink-0">{formatCents(drawer.fundoManhaCents)}</strong>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span>(+) Vendas em Dinheiro PDV:</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedMirrorKey('saldo_dinheiro')}
+                    title="Clique para inspecionar todos os pedidos pagos em Dinheiro no PDV"
+                    className="w-full flex justify-between items-center gap-2 text-left rounded-lg px-1.5 py-1 -mx-1.5 hover:bg-emerald-500/10 transition-colors group"
+                  >
+                    <span className="inline-flex items-center gap-1 underline decoration-dotted underline-offset-2 group-hover:text-emerald-600 dark:group-hover:text-emerald-400">
+                      (+) Vendas em Dinheiro PDV:
+                      <ChevronRight size={12} className="opacity-70 group-hover:translate-x-0.5 transition-transform" />
+                    </span>
                     <strong className="tabular-nums whitespace-nowrap shrink-0">{formatCents(drawer.vendaDinheiroCents)}</strong>
-                  </div>
+                  </button>
                   {(drawer.fundoNoiteCents || 0) > 0 && (
                     <div className="flex justify-between gap-2">
                       <span>(+) Fundo de Caixa Noite:</span>
@@ -550,8 +577,35 @@ export function CashReconciliationWorkbench({
                   </button>
                   <div className="pt-1.5 border-t border-emerald-500/20 flex justify-between gap-2 font-bold text-slate-900 dark:text-white">
                     <span>Esperado na Gaveta:</span>
-                    <span className="tabular-nums whitespace-nowrap shrink-0">{formatCents(drawer.expectedAfterSangriaCents)}</span>
+                    <span className={`tabular-nums whitespace-nowrap shrink-0 ${(drawer.expectedAfterSangriaCents || 0) < 0 ? 'text-rose-500' : ''}`}>
+                      {formatCents(drawer.expectedAfterSangriaCents)}
+                    </span>
                   </div>
+                  {drawer.drawerDiagnosis && (drawer.drawerDiagnosis.isSystemNegative || drawer.drawerDiagnosis.missingInitialFund) && (
+                    <div className="mt-2 rounded-lg border border-rose-500/35 bg-rose-500/10 p-2 text-[10.5px] space-y-1.5">
+                      <div className="font-black text-rose-600 dark:text-rose-300">
+                        {drawer.drawerDiagnosis.isSystemNegative
+                          ? `Sistema Negativo (${formatCents(drawer.drawerDiagnosis.systemSaldoCents)})`
+                          : 'Fundo de Caixa Inicial R$ 0,00'}
+                      </div>
+                      <p className="text-slate-700 dark:text-[#d1d7db] leading-snug">
+                        {drawer.drawerDiagnosis.reasons[0] || 'Saídas do turno superam o dinheiro em caixa sem fundo inicial.'}
+                      </p>
+                      {drawer.drawerDiagnosis.previousSession && drawer.drawerDiagnosis.previousSession.cashSangriaCents > 0 && !drawer.drawerDiagnosis.fundoAppliedViaOverride && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateManualInputs({
+                              fundoManhaOverrideCents: drawer.drawerDiagnosis!.previousSession!.cashSangriaCents
+                            })
+                          }
+                          className="w-full py-1 px-2 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[10px]"
+                        >
+                          Aplicar Fundo D-1 ({formatCents(drawer.drawerDiagnosis.previousSession.cashSangriaCents)})
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -885,6 +939,7 @@ export function CashReconciliationWorkbench({
                     <div className="grid grid-cols-2 gap-2 mt-2.5">
                       {(
                         [
+                          { key: 'fundoManhaOverrideCents', label: 'Fundo Manhã (R$)', placeholder: centsToInputStr(drawer.baseFundoManhaCents ?? drawer.fundoManhaCents) || '0,00' },
                           { key: 'outrasSaidasOverrideCents', label: 'Outras Saídas (R$)', placeholder: 'Ex: 55,00' },
                           { key: 'outrasEntradasOverrideCents', label: 'Outras Entradas (R$)', placeholder: '0,00' },
                           { key: 'saidasPagamentosOverrideCents', label: 'Saídas Pagam. (R$)', placeholder: centsToInputStr(drawer.saidasPagamentosCents) || '0,00' },
@@ -1603,6 +1658,17 @@ export function CashReconciliationWorkbench({
             result={result}
             parsedFiles={parsedFiles}
             initialSectionRequest={initialOwnerSectionRequest}
+            outflowNotesByKey={manualInputs.outflowNotesByKey || {}}
+            onSaveOutflowNote={(key, note) => {
+              if (onSaveOutflowNote) {
+                onSaveOutflowNote(key, note);
+                return;
+              }
+              const nextNotes = { ...(manualInputs.outflowNotesByKey || {}) };
+              if (note.trim()) nextNotes[key] = note.trim();
+              else delete nextNotes[key];
+              onUpdateManualInputs({ outflowNotesByKey: nextNotes });
+            }}
           />
         )}
 
@@ -1639,17 +1705,50 @@ export function CashReconciliationWorkbench({
             </div>
 
             <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] p-4 space-y-2">
-              <h4 className="font-black uppercase text-[11px] text-slate-600 dark:text-[#aebac1]">
-                Saídas Pagamentos & Vales ({drawer.saidasDetalhadas?.length || 0})
-              </h4>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="font-black uppercase text-[11px] text-slate-600 dark:text-[#aebac1]">
+                  Saídas Pagamentos & Vales ({drawer.saidasDetalhadas?.length || 0})
+                </h4>
+                <span className="text-[10px] font-semibold text-indigo-500 dark:text-indigo-400">
+                  Clique em qualquer linha para ver origem e OFX
+                </span>
+              </div>
               {drawer.saidasDetalhadas?.length ? (
                 <div className="divide-y divide-slate-100 dark:divide-[#2a3942]">
-                  {drawer.saidasDetalhadas.map((s, idx: number) => (
-                    <div key={idx} className="py-1.5 flex justify-between">
-                      <span className="text-slate-700 dark:text-[#e9edef]">{s.label}</span>
-                      <strong className="tabular-nums text-rose-500">{formatCents(s.amountCents)}</strong>
-                    </div>
-                  ))}
+                  {drawer.saidasDetalhadas.map((s, idx: number) => {
+                    const noteKey = `${s.label}|${Math.abs(Number(s.amountCents || 0))}`;
+                    const savedNote = String(manualInputs.outflowNotesByKey?.[noteKey] || '').trim();
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => setSelectedOutflowOrigin(s)}
+                        className="w-full py-2 px-2 -mx-2 rounded-lg flex items-center justify-between gap-3 text-left hover:bg-indigo-500/10 transition-colors group"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-slate-700 dark:text-[#e9edef] font-semibold group-hover:text-indigo-500 dark:group-hover:text-indigo-300 transition-colors">
+                              {s.label}
+                            </span>
+                            {savedNote && (
+                              <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[10px] font-bold">
+                                Obs: {savedNote}
+                              </span>
+                            )}
+                          </div>
+                          {s.detailNote && (
+                            <span className="block text-[10.5px] text-slate-500 dark:text-[#8696a0]">{s.detailNote}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[10px] font-bold text-indigo-500 dark:text-indigo-400 opacity-75 group-hover:opacity-100">
+                            Ver origem →
+                          </span>
+                          <strong className="tabular-nums text-rose-500">{`-${formatCents(s.amountCents)}`}</strong>
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               ) : (
                 <p className="text-slate-400">Sem detalhamento de saídas do .txt.</p>
@@ -1691,6 +1790,17 @@ export function CashReconciliationWorkbench({
                 <p className="text-slate-400">Nenhuma duplicidade detectada.</p>
               )}
             </div>
+
+            <CashBlindCloseReportCard
+              parsedFiles={parsedFiles}
+              result={result}
+              onInspectOperationItem={(item) => setInspectedOp({ item, paired: [] })}
+              onSelectMirrorCategory={(mirrorKey) => {
+                setActiveTab('espelho');
+                setExpandedMirrorKey(mirrorKey);
+              }}
+              onApplyPreviousFundo={(cents) => onUpdateManualInputs({ fundoManhaOverrideCents: cents })}
+            />
 
             {result.auditInsights && (
               <CashAuditInsightsSection insights={result.auditInsights} />
@@ -1935,11 +2045,20 @@ export function CashReconciliationWorkbench({
           dateBadge={dateBadge}
           outflowNotesByKey={manualInputs.outflowNotesByKey || {}}
           onSaveOutflowNote={(key, note) => {
+            if (onSaveOutflowNote) {
+              onSaveOutflowNote(key, note);
+              return;
+            }
             const nextNotes = { ...(manualInputs.outflowNotesByKey || {}) };
             if (note.trim()) nextNotes[key] = note.trim();
             else delete nextNotes[key];
             onUpdateManualInputs({ outflowNotesByKey: nextNotes });
           }}
+          parsedFiles={parsedFiles}
+          result={result}
+          historicalSessions={historicalSessions}
+          manualInputs={manualInputs}
+          onUpdateManualInputs={onUpdateManualInputs}
           onOpenCashRowDetail={() => setExpandedMirrorKey('saldo_dinheiro')}
           onClose={() => setDrawerDetailTab(null)}
         />
@@ -1953,6 +2072,20 @@ export function CashReconciliationWorkbench({
             row={selectedRow}
             switchableRows={mirrorVisibility.visibleRows}
             result={result}
+            parsedFiles={parsedFiles}
+            outflowNotesByKey={manualInputs.outflowNotesByKey || {}}
+            historicalSessions={historicalSessions}
+            onSaveOutflowNote={(key, note) => {
+              if (onSaveOutflowNote) {
+                onSaveOutflowNote(key, note);
+                return;
+              }
+              const nextNotes = { ...(manualInputs.outflowNotesByKey || {}) };
+              if (note.trim()) nextNotes[key] = note.trim();
+              else delete nextNotes[key];
+              onUpdateManualInputs({ outflowNotesByKey: nextNotes });
+            }}
+            onApplyPreviousFundo={(cents) => onUpdateManualInputs({ fundoManhaOverrideCents: cents })}
             onSelectMirrorKey={(k) => setExpandedMirrorKey(k)}
             onConfirmSuggestion={onConfirmSuggestion}
             onRejectSuggestion={onRejectSuggestion}
@@ -1966,6 +2099,26 @@ export function CashReconciliationWorkbench({
           />
         );
       })()}
+
+      <CashOutflowOriginModal
+        isOpen={Boolean(selectedOutflowOrigin)}
+        outflowItem={selectedOutflowOrigin}
+        result={result}
+        parsedFiles={parsedFiles}
+        outflowNotesByKey={manualInputs.outflowNotesByKey || {}}
+        historicalSessions={historicalSessions}
+        onSaveNote={(key, note) => {
+          if (onSaveOutflowNote) {
+            onSaveOutflowNote(key, note);
+            return;
+          }
+          const nextNotes = { ...(manualInputs.outflowNotesByKey || {}) };
+          if (note.trim()) nextNotes[key] = note.trim();
+          else delete nextNotes[key];
+          onUpdateManualInputs({ outflowNotesByKey: nextNotes });
+        }}
+        onClose={() => setSelectedOutflowOrigin(null)}
+      />
 
       <CashOperationDetailModal
         operationItem={inspectedOp?.item || null}

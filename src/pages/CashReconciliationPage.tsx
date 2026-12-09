@@ -129,8 +129,8 @@ import { CashPasswordPromptModal } from '../components/cash-reconciliation/CashP
 import { CashHealthDashboard } from '../components/cash-reconciliation/CashHealthDashboard';
 import { CashGeneralDiffModal, GeneralDiffTabKey } from '../components/cash-reconciliation/CashGeneralDiffModal';
 import { CashHealthRoadmapModal } from '../components/cash-reconciliation/CashHealthRoadmapModal';
-import { CashReconciliationWorkbench, CashWorkbenchTabKey } from '../components/cash-reconciliation/CashReconciliationWorkbench';
-import { OwnerIntelSectionKey } from '../components/cash-reconciliation/CashOwnerIntelligencePanel';
+import { CashReconciliationWorkbench, type CashWorkbenchTabKey } from '../components/cash-reconciliation/CashReconciliationWorkbench';
+import type { OwnerIntelSectionKey } from '../components/cash-reconciliation/CashOwnerIntelligencePanel';
 import { CashSummaryUrgencyPanel } from '../components/cash-reconciliation/CashSummaryUrgencyPanel';
 import { CashTrainingModal } from '../components/cash-reconciliation/CashTrainingModal';
 import { CashTrainingLessonSpec } from '../components/cash-reconciliation/CashTrainingStage';
@@ -268,6 +268,8 @@ export default function CashReconciliationPage() {
   const [passwordModalFileId, setPasswordModalFileId] = useState<string | null>(null);
 
   const [sessions, setSessions] = useState<CashSessionRow[]>([]);
+  const sessionsRef = useRef<CashSessionRow[]>(sessions);
+  sessionsRef.current = sessions;
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [rules, setRules] = useState<CashRuleRow[]>([]);
   const pdvApiConfig = useMemo(
@@ -412,9 +414,23 @@ export default function CashReconciliationPage() {
       rulesConfig,
       manualInputs,
       manualResolutions,
-      companyRoutineProfile: routineProfile
+      companyRoutineProfile: routineProfile,
+      previousSessions: sessions
     }) as CashReconciliationResult;
-  }, [validParsedFiles, rulesConfig, manualInputs, manualResolutions, routineProfile, recalculationNonce]);
+  }, [validParsedFiles, rulesConfig, manualInputs, manualResolutions, routineProfile, recalculationNonce, sessions]);
+
+  const handleSaveOutflowNote = useCallback((noteKey: string, note: string) => {
+    if (!noteKey) return;
+    setManualInputs((prev) => {
+      const nextNotes = { ...(prev.outflowNotesByKey || {}) };
+      if (note && note.trim()) {
+        nextNotes[noteKey] = note.trim();
+      } else {
+        delete nextNotes[noteKey];
+      }
+      return { ...prev, outflowNotesByKey: nextNotes };
+    });
+  }, []);
 
   const crossDayAgendaSuggestions = useMemo<CrossDayAgendaSuggestion[]>(() => {
     if (!reconciliationResult) return [];
@@ -2008,7 +2024,8 @@ export default function CashReconciliationPage() {
         rulesConfig,
         manualInputs: manualInputsRef.current,
         manualResolutions: manualResolutionsRef.current,
-        companyRoutineProfile: routineProfile
+        companyRoutineProfile: routineProfile,
+        previousSessions: sessionsRef.current
       }) as CashReconciliationResult;
 
       setFiles(nextFiles);
@@ -2245,7 +2262,8 @@ export default function CashReconciliationPage() {
               rulesConfig: rulesConfigRef.current,
               manualInputs: snapManualInputs,
               manualResolutions: snapResolutions,
-              companyRoutineProfile: routineProfileRef.current
+              companyRoutineProfile: routineProfileRef.current,
+              previousSessions: sessionsRef.current
             }) as CashReconciliationResult)
           : null;
 
@@ -3427,6 +3445,13 @@ export default function CashReconciliationPage() {
                               parsedFiles={validParsedFiles}
                               displayMode={workspaceDisplayMode}
                               crossDaySuggestionsCount={crossDayAgendaSuggestions.length}
+                              outflowNotesByKey={manualInputs.outflowNotesByKey || {}}
+                              onSaveOutflowNote={handleSaveOutflowNote}
+                              historicalSessions={sessions}
+                              onUpdateManualInputs={(patch) => {
+                                setManualInputs((prev) => ({ ...prev, ...patch }));
+                              }}
+                              onOpenDetailedAt={openDetailedAt}
                               onOpenMirrorCategory={(mirrorKey) => {
                                 if (workspaceDisplayMode === 'summary') {
                                   openDetailedAt('espelho', mirrorKey);
@@ -3451,6 +3476,8 @@ export default function CashReconciliationPage() {
                                 result={reconciliationResult}
                                 manualInputs={manualInputs}
                                 parsedFiles={validParsedFiles}
+                                historicalSessions={sessions}
+                                onSaveOutflowNote={handleSaveOutflowNote}
                                 agendaItems={agendaItems}
                                 crossDaySuggestions={crossDayAgendaSuggestions}
                                 isActiveSessionClosed={isActiveSessionClosed}
@@ -3487,6 +3514,8 @@ export default function CashReconciliationPage() {
                                 result={reconciliationResult}
                                 manualInputs={manualInputs}
                                 parsedFiles={validParsedFiles}
+                                historicalSessions={sessions}
+                                onSaveOutflowNote={handleSaveOutflowNote}
                                 initialTabRequest={requestedWorkbenchTab}
                                 initialOwnerSectionRequest={requestedOwnerSection}
                                 onOpenChecklist={() => {

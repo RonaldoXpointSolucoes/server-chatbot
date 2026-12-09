@@ -582,3 +582,101 @@ test('parseUploadedCashFile lê Rede CSV 7 dias com UTF-8 BOM, ano de 2 dígitos
   assert.equal(res.rows[1].amountCents, 8550);
   assert.equal(res.rows[2].isApproved, false);
 });
+
+test('parseUploadedCashFile preserva valores negativos no Caixa Cego (CONTROLE e Saldo Final), extrai transferencias de mesas e sinal negativo final no Mov.Caixa', async () => {
+  const blindTape08 = `BURGUER PLUS
+=======================================
+FECHAMENTO DE CAIXA - 08.12.2026
+---------------------------------------
+OPERADOR: MARCELA
+TURNO: 001
+MAQUINA: SERVIDOR
+INICIO DO MOVIMENTO: 07:24:20
+DATA: 08/12/2026 - HORA: 22:51:20
+---------------------------------------
+1. FATURAMENTO........:        4.088,84
+---------------------------------------
+2. FATURAMENTO BRUTO..:        5.996,88
+   descontos. 10%.....:          -86,23
+   pendentes..........:       -1.745,81
+   consumo interno....:         -76,00
+---------------------------------------
+3. FATURAMENTO LIQUIDO:        4.088,84
+ suprimento de Caixa..:            0,00
+---------------------------------------
+4. RECEITA............:        4.088,84
+---------------------------------------
+5. PAGAMENTO A FORNECEDORES     -222,13
+---------------------------------------
+ Saldo final..........:         -159,23
+=======================================
+CAIXA / DESCONTOS
+---------------------------------------
+278939    M090      20:07:29  16,95
+---------------------------------------
+CONTROLE
+---------------------------------------
+F.PAGTO   SISTEMA   INFORMADO DIFERENCA
+=======================================
+DINHEIRO. -159,23   506,50    665,73
+CARTAO... 2.893,24  905,49    1.987,75-
+PIX...... 932,70    932,70*   0,00
+PENDENTE. 1.745,81  1.745,81  0,00
+SANGRIA.. 200,00    200,00    0,00
+---------------------------------------
+TOTAL     5.612,52  4.290,50  1.322,02-
+---------------------------------------
+MESAS TRANSFERIDAS (08/12/2026)
+---------------------------------------
+044 -> 071 R$ 36,01
+003 -> 071 R$ 58,00
+---------------------------------------`;
+
+  const resumo = await parseUploadedCashFile({
+    fileName: 'fechamento_cego_0812.txt',
+    textContent: blindTape08
+  });
+
+  assert.equal(resumo.status, 'ok');
+  assert.equal(resumo.fileType, 'fechamento_resumo_txt');
+  assert.equal(resumo.summary.turnLabel, '001');
+  assert.equal(resumo.summary.machineName, 'SERVIDOR');
+  assert.equal(resumo.summary.suprimentoCaixaCents, 0);
+  assert.equal(resumo.summary.saldoFinalCents, -15923);
+  const dinCtrl = resumo.summary.controleRows.find((r) => r.method === 'DINHEIRO');
+  assert.ok(dinCtrl, 'Linha DINHEIRO negativa em CONTROLE deve ser capturada');
+  assert.equal(dinCtrl.sistemaCents, -15923);
+  assert.equal(dinCtrl.informadoCents, 50650);
+  assert.equal(dinCtrl.diffCents, 66573);
+  assert.ok(resumo.summary.controleTotalRow);
+  assert.equal(resumo.summary.controleTotalRow.diffCents, -132202);
+  assert.equal(resumo.summary.mesasTransferidas.length, 2);
+  assert.equal(resumo.summary.mesasTransferidas[0].kind, 'transfer');
+  assert.equal(resumo.summary.mesasTransferidas[0].fromTable, '044');
+  assert.equal(resumo.summary.mesasTransferidas[0].toTable, '071');
+  assert.equal(resumo.summary.mesasTransferidas[0].amountCents, 3601);
+
+  const movTxt = `BURGUER PLUS
+=======================================
+MOVIMENTO FECHADO:
+INICIO.: 08/12/2026 07:24:20
+FIM ...: 08/12/2026 22:51:20
+OPERADOR: MARCELA
+=======================================
+ENTRADAS NO TOTAL
+SAIDAS NO TOTAL                 VALOR R$
+** Baixa em Contas a Pagar Ref.   152,13*
+   HORTIFRUTI BOM PRECO NF 891
+SANGRIA CX. RET                   506,50
+----------------------------------------
+TOTAL GERAL.........: 658,63
+SALDO DINHEIRO... R$ 1.594,36-`;
+
+  const mov = await parseUploadedCashFile({
+    fileName: 'mov_fechamento_caixa.txt',
+    textContent: movTxt
+  });
+  assert.equal(mov.summary.saldoDinheiroCents, -159436);
+  assert.match(mov.summary.saidasDetalhadas[0].label, /HORTIFRUTI BOM PRECO NF 891/i);
+  assert.equal(mov.summary.saidasDetalhadas[0].amountCents, 15213);
+});

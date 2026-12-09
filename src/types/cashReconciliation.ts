@@ -275,7 +275,36 @@ export interface CashManualCashAdjustment {
   createdAt?: string;
 }
 
+export interface CashDrawerDiagnosis {
+  isSystemNegative: boolean;
+  isExpectedAfterSangriaNegative: boolean;
+  isTxtSaldoNegative: boolean;
+  missingInitialFund: boolean;
+  fundoAppliedViaOverride: boolean;
+  baseFundoManhaCents: number;
+  fundoManhaAppliedCents: number;
+  txtFundoCaixaCents: number | null;
+  suprimentoCegoCents: number | null;
+  systemSaldoCents: number;
+  expectedAfterSangriaCents: number;
+  txtSaldoDinheiroCents: number | null;
+  cegoDinheiroSistemaCents: number | null;
+  cegoSaldoFinalCents: number | null;
+  previousSession?: {
+    id?: string;
+    referenceDate: string;
+    operatorName?: string;
+    cashSangriaCents: number;
+    fundoNoiteCents: number;
+    simulatedFundoCents: number;
+    simulatedSystemSaldoCents: number;
+    simulatedDiffCents: number | null;
+  } | null;
+  reasons: string[];
+}
+
 export interface CashDrawerSummary {
+  baseFundoManhaCents?: number;
   fundoManhaCents?: number;
   vendaDinheiroCents?: number;
   fundoNoiteCents?: number;
@@ -317,7 +346,10 @@ export interface CashDrawerSummary {
     isManualAdjustment?: boolean;
     direction?: 'outflow' | 'inflow';
     operator?: string;
+    outflowCategory?: string;
+    detailNote?: string;
   }>;
+  drawerDiagnosis?: CashDrawerDiagnosis | null;
 }
 
 export interface CashFinancialMetrics {
@@ -374,7 +406,8 @@ export interface CashValidationWarning {
     | 'summary_file_warning'
     | 'duplicate_file_ignored'
     | 'overlapping_transactions_ignored'
-    | 'bank_system_surplus_anomaly';
+    | 'bank_system_surplus_anomaly'
+    | 'cash_drawer_negative_balance';
   severity: 'info' | 'warning' | 'error';
   title: string;
   message: string;
@@ -553,6 +586,7 @@ export interface ParsedCashFileResult {
 
 export interface CashManualInputs {
   cashCountedCents?: number | null;
+  fundoManhaOverrideCents?: number | null;
   sangriaOverrideCents?: number | null;
   fundoNoiteOverrideCents?: number | null;
   outrasEntradasOverrideCents?: number | null;

@@ -15,6 +15,7 @@ import {
   MenuAbcAndComplementsCard,
   TeamBonusAndRiskTableCard
 } from './CashBiVisualWidgets';
+import { CashOutflowOriginModal } from './CashOutflowOriginModal';
 
 export type OwnerIntelSectionKey = 'resumo' | 'cardapio' | 'risco' | 'horarios';
 
@@ -22,14 +23,19 @@ interface CashOwnerIntelligencePanelProps {
   result: CashReconciliationResult;
   parsedFiles: ParsedCashFileResult[];
   initialSectionRequest?: { section: OwnerIntelSectionKey; nonce: number } | null;
+  outflowNotesByKey?: Record<string, string>;
+  onSaveOutflowNote?: (noteKey: string, note: string) => void;
 }
 
 export function CashOwnerIntelligencePanel({
   result,
   parsedFiles,
-  initialSectionRequest
+  initialSectionRequest,
+  outflowNotesByKey = {},
+  onSaveOutflowNote
 }: CashOwnerIntelligencePanelProps) {
   const [section, setSection] = useState<OwnerIntelSectionKey>(() => initialSectionRequest?.section || 'resumo');
+  const [selectedOutflowOrigin, setSelectedOutflowOrigin] = useState<any | null>(null);
 
   useEffect(() => {
     if (initialSectionRequest?.section) {
@@ -231,9 +237,27 @@ export function CashOwnerIntelligencePanel({
             totalOutflowsCents={intel.outflowsInsights.totalOperationalOutflowsCents}
             byCategory={intel.outflowsInsights.byCategory}
             topOutflows={intel.outflowsInsights.topOutflows}
+            onInspectOutflowItem={(o) =>
+              setSelectedOutflowOrigin({
+                label: o.label,
+                amountCents: o.amountCents,
+                isSangria: /SANGRIA/i.test(o.label),
+                source: o.categoryLabel
+              })
+            }
           />
         </div>
       )}
+
+      <CashOutflowOriginModal
+        isOpen={Boolean(selectedOutflowOrigin)}
+        outflowItem={selectedOutflowOrigin}
+        result={result}
+        parsedFiles={parsedFiles}
+        outflowNotesByKey={outflowNotesByKey}
+        onSaveNote={onSaveOutflowNote}
+        onClose={() => setSelectedOutflowOrigin(null)}
+      />
     </div>
   );
 }

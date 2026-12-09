@@ -27,14 +27,16 @@ import {
 } from 'lucide-react';
 
 import {
+  CashManualInputs,
   CashMirrorRow,
   CashReconciliationResult,
   CashSessionOwnerIntelligence,
   ParsedCashFileResult,
   formatCents
 } from '../../types/cashReconciliation';
+import type { CashSessionRow } from '../../services/cashReconciliationService';
 import { buildSessionOwnerIntelligence } from '../../utils/cashExecutiveBiHelper.mjs';
-import { OwnerIntelSectionKey } from './CashOwnerIntelligencePanel';
+import type { OwnerIntelSectionKey } from './CashOwnerIntelligencePanel';
 import {
   BankOfxLogoBadge,
   C6PayLogoBadge,
@@ -54,7 +56,6 @@ import {
   resolveAuditWarningsExpandState,
   resolveNextAuditWarningsUserOverride
 } from '../../utils/cashReportCompleteness.mjs';
-import { CashSessionRow } from '../../services/cashReconciliationService';
 import { CashMetricDetailModal, HealthMetricKey } from './CashMetricDetailModal';
 import { GeneralDiffTabKey } from './CashGeneralDiffModal';
 
@@ -378,6 +379,11 @@ interface CashHealthDashboardProps {
   parsedFiles?: ParsedCashFileResult[];
   displayMode?: 'summary' | 'detailed';
   crossDaySuggestionsCount?: number;
+  outflowNotesByKey?: Record<string, string>;
+  onSaveOutflowNote?: (noteKey: string, note: string) => void;
+  historicalSessions?: CashSessionRow[];
+  onUpdateManualInputs?: (patch: Partial<CashManualInputs>) => void;
+  onOpenDetailedAt?: (tab?: any, mirrorKey?: string | null) => void;
   onOpenMirrorCategory?: (mirrorKey: string) => void;
   onOpenGeneralDiff?: (tab?: GeneralDiffTabKey) => void;
   onOpenHealthRoadmap?: () => void;
@@ -417,6 +423,11 @@ export function CashHealthDashboard({
   parsedFiles = [],
   displayMode = 'detailed',
   crossDaySuggestionsCount = 0,
+  outflowNotesByKey = {},
+  onSaveOutflowNote,
+  historicalSessions = [],
+  onUpdateManualInputs,
+  onOpenDetailedAt,
   onOpenMirrorCategory,
   onOpenGeneralDiff,
   onOpenHealthRoadmap,
@@ -773,22 +784,42 @@ export function CashHealthDashboard({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-              <div className="min-w-0 overflow-hidden rounded-2xl bg-slate-50 dark:bg-[#111b21]/80 border border-slate-200/70 dark:border-[#2a3942] px-3.5 sm:px-4 py-3">
-                <p className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#8696a0] truncate">
-                  Total Sistema (PDV)
-                </p>
+              <button
+                type="button"
+                onClick={() => onOpenGeneralDiff?.('tabela')}
+                className="min-w-0 overflow-hidden text-left group rounded-2xl bg-slate-50 dark:bg-[#111b21]/80 border border-slate-200/80 dark:border-[#2a3942] hover:border-indigo-500/60 px-3.5 sm:px-4 py-3 cursor-pointer active:scale-[0.98] transition-all"
+                title="Clique para detalhar todos os lançamentos que compõem o Total Sistema do PDV"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <p className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#8696a0] truncate">
+                    Total Sistema (PDV)
+                  </p>
+                  <span className="text-[9.5px] font-bold text-indigo-500 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                    Detalhar →
+                  </span>
+                </div>
                 <p className="text-lg sm:text-xl xl:text-[22px] font-black text-slate-900 dark:text-white mt-0.5 tabular-nums whitespace-nowrap truncate">
                   {formatCents(result.systemTotalCents)}
                 </p>
-              </div>
-              <div className="min-w-0 overflow-hidden rounded-2xl bg-slate-50 dark:bg-[#111b21]/80 border border-slate-200/70 dark:border-[#2a3942] px-3.5 sm:px-4 py-3">
-                <p className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#8696a0] truncate">
-                  Total Real Apurado
-                </p>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenGeneralDiff?.('canais')}
+                className="min-w-0 overflow-hidden text-left group rounded-2xl bg-slate-50 dark:bg-[#111b21]/80 border border-slate-200/80 dark:border-[#2a3942] hover:border-emerald-500/60 px-3.5 sm:px-4 py-3 cursor-pointer active:scale-[0.98] transition-all"
+                title="Clique para conferir a origem dos valores reais (Maquininhas, OFX, Pendentes e Gaveta)"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <p className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#8696a0] truncate">
+                    Total Real Apurado
+                  </p>
+                  <span className="text-[9.5px] font-bold text-emerald-500 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                    Origens →
+                  </span>
+                </div>
                 <p className="text-lg sm:text-xl xl:text-[22px] font-black text-emerald-600 dark:text-emerald-400 mt-0.5 tabular-nums whitespace-nowrap truncate">
                   {formatCents(result.realTotalCents)}
                 </p>
-              </div>
+              </button>
               <button
                 type="button"
                 onClick={() => onOpenGeneralDiff?.(hasDigitalPending ? 'tabela' : 'canais')}
@@ -1088,7 +1119,15 @@ export function CashHealthDashboard({
           <div className="mt-2.5 flex items-baseline justify-between gap-2">
             <div className="min-w-0">
               <p className="text-[10px] uppercase font-bold text-slate-400 truncate">Esperado Pós-Sangria</p>
-              <p className="text-base sm:text-lg font-black text-slate-900 dark:text-white tabular-nums whitespace-nowrap">{formatCents(drawer.expectedAfterSangriaCents)}</p>
+              <p
+                className={`text-base sm:text-lg font-black tabular-nums whitespace-nowrap ${
+                  (drawer.expectedAfterSangriaCents || 0) < 0
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-slate-900 dark:text-white'
+                }`}
+              >
+                {formatCents(drawer.expectedAfterSangriaCents)}
+              </p>
             </div>
             <div className="text-right min-w-0">
               <p className="text-[10px] uppercase font-bold text-slate-400 truncate">Contado</p>
@@ -1097,6 +1136,13 @@ export function CashHealthDashboard({
               </p>
             </div>
           </div>
+          {drawer.drawerDiagnosis && (drawer.drawerDiagnosis.isSystemNegative || drawer.drawerDiagnosis.missingInitialFund) && (
+            <div className="mt-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[10.5px] text-rose-700 dark:text-rose-300 font-bold">
+              {drawer.drawerDiagnosis.isSystemNegative
+                ? `Saldo Sistema negativo (${formatCents(drawer.drawerDiagnosis.systemSaldoCents)}) • Suprimento ${formatCents(drawer.drawerDiagnosis.fundoManhaAppliedCents)}`
+                : 'Atenção: Suprimento / Fundo de Caixa inicial R$ 0,00'}
+            </div>
+          )}
           {!isSummaryMode && (drawer.outrasSaidasCents || 0) > 0 && (
             <p className="text-[10px] text-rose-500 dark:text-rose-400 mt-1 truncate">
               Outras saídas descontadas: -{formatCents(drawer.outrasSaidasCents)}

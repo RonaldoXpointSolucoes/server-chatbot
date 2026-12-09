@@ -12,7 +12,17 @@ import {
   Wallet,
   X
 } from 'lucide-react';
-import { CashDrawerSummary, CashMirrorRow, formatCents } from '../../types/cashReconciliation';
+import {
+  CashDrawerSummary,
+  CashManualInputs,
+  CashMirrorRow,
+  CashReconciliationResult,
+  ParsedCashFileResult,
+  formatCents
+} from '../../types/cashReconciliation';
+import type { CashSessionRow } from '../../services/cashReconciliationService';
+import { CashOutflowOriginModal } from './CashOutflowOriginModal';
+import { parseUiMoneyInputToCents } from '../../utils/cashReconciliationServiceHelper.mjs';
 
 export type DrawerOutflowModalTab = 'pagamentos' | 'sangria' | 'dinheiro';
 
@@ -29,6 +39,11 @@ interface CashDrawerOutflowsModalProps {
   outflowNotesByKey?: Record<string, string>;
   onSaveOutflowNote?: (key: string, note: string) => void;
   onOpenCashRowDetail?: () => void;
+  parsedFiles?: ParsedCashFileResult[];
+  result?: CashReconciliationResult | null;
+  historicalSessions?: CashSessionRow[];
+  manualInputs?: CashManualInputs;
+  onUpdateManualInputs?: (patch: Partial<CashManualInputs>) => void;
   onClose: () => void;
 }
 
@@ -41,19 +56,31 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
   outflowNotesByKey = {},
   onSaveOutflowNote,
   onOpenCashRowDetail,
+  parsedFiles = [],
+  result = null,
+  historicalSessions = [],
+  manualInputs,
+  onUpdateManualInputs,
   onClose
 }) => {
   const [activeTab, setActiveTab] = useState<DrawerOutflowModalTab>(initialTab);
   const [editingNoteKey, setEditingNoteKey] = useState<string | null>(null);
   const [draftNoteText, setDraftNoteText] = useState('');
+  const [selectedOriginItem, setSelectedOriginItem] = useState<any | null>(null);
+  const [fundoManhaDraft, setFundoManhaDraft] = useState('');
 
   useEffect(() => {
     if (isOpen) {
       setActiveTab(initialTab);
       setEditingNoteKey(null);
       setDraftNoteText('');
+      setSelectedOriginItem(null);
+      const overrideVal = manualInputs?.fundoManhaOverrideCents;
+      setFundoManhaDraft(
+        overrideVal != null ? (Number(overrideVal) / 100).toFixed(2).replace('.', ',') : ''
+      );
     }
-  }, [isOpen, initialTab]);
+  }, [isOpen, initialTab, manualInputs?.fundoManhaOverrideCents]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -303,6 +330,14 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
                               </p>
                             </div>
                             <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedOriginItem(item)}
+                                className="px-2 py-1 rounded-lg border border-indigo-500/35 bg-indigo-500/10 hover:bg-indigo-500/20 text-[10.5px] font-bold text-indigo-600 dark:text-indigo-300"
+                                title="Rastrear origem nos relatórios e no extrato OFX"
+                              >
+                                Ver origem
+                              </button>
                               {onSaveOutflowNote && !isEditing && (
                                 <button
                                   type="button"
@@ -547,23 +582,116 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
                 </div>
               </div>
 
+              {drawer.drawerDiagnosis && (drawer.drawerDiagnosis.isSystemNegative || drawer.drawerDiagnosis.missingInitialFund || drawer.drawerDiagnosis.fundoAppliedViaOverride) && (
+                <div
+                  className={`rounded-2xl border p-4 space-y-2.5 text-xs ${
+                    drawer.drawerDiagnosis.isSystemNegative
+                      ? 'border-rose-500/40 bg-rose-500/10'
+                      : 'border-amber-500/35 bg-amber-500/10'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-black uppercase tracking-wider text-rose-700 dark:text-rose-300">
+                      Diagnóstico da Gaveta ({drawer.drawerDiagnosis.isSystemNegative ? `Saldo Sistema Negativo: ${formatCents(drawer.drawerDiagnosis.systemSaldoCents)}` : 'Suprimento / Fundo Inicial R$ 0,00'})
+                    </span>
+                    {onUpdateManualInputs && drawer.drawerDiagnosis.previousSession && drawer.drawerDiagnosis.previousSession.cashSangriaCents > 0 && !drawer.drawerDiagnosis.fundoAppliedViaOverride && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateManualInputs({
+                            fundoManhaOverrideCents: drawer.drawerDiagnosis!.previousSession!.cashSangriaCents
+                          })
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-black shadow-sm"
+                      >
+                        Aplicar Fundo D-1 ({drawer.drawerDiagnosis.previousSession.referenceDate}: {formatCents(drawer.drawerDiagnosis.previousSession.cashSangriaCents)})
+                      </button>
+                    )}
+                    {onUpdateManualInputs && drawer.drawerDiagnosis.fundoAppliedViaOverride && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateManualInputs({ fundoManhaOverrideCents: null })}
+                        className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-[#2a3942] text-[11px] font-bold text-slate-700 dark:text-[#d1d7db]"
+                      >
+                        Reverter Fundo Manual (Voltar para {formatCents(drawer.drawerDiagnosis.baseFundoManhaCents)})
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-1 text-slate-700 dark:text-[#d1d7db]">
+                    {drawer.drawerDiagnosis.reasons.map((r, i) => (
+                      <p key={`dd_${i}`}>• {r}</p>
+                    ))}
+                  </div>
+                  {onUpdateManualInputs && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-200/70 dark:border-[#2a3942]">
+                      <span className="text-[11px] font-bold text-slate-700 dark:text-[#aebac1]">
+                        Ajustar Fundo de Caixa Manhã (R$):
+                      </span>
+                      <input
+                        type="text"
+                        value={fundoManhaDraft}
+                        onChange={(e) => setFundoManhaDraft(e.target.value)}
+                        placeholder="0,00"
+                        className="w-28 px-2.5 py-1 rounded-lg bg-white dark:bg-[#111b21] border border-slate-300 dark:border-[#2a3942] text-xs font-bold tabular-nums text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const parsed = parseUiMoneyInputToCents(fundoManhaDraft);
+                          onUpdateManualInputs({
+                            fundoManhaOverrideCents: parsed != null ? Math.max(0, parsed) : null
+                          });
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold"
+                      >
+                        Aplicar Fundo
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33]/75 overflow-hidden text-xs">
-                <div className="px-4 py-2.5 border-b border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#202c33] font-black uppercase tracking-wider text-slate-600 dark:text-[#aebac1]">
-                  Passo a Passo do Cálculo da Gaveta
+                <div className="px-4 py-2.5 border-b border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#202c33] font-black uppercase tracking-wider text-slate-600 dark:text-[#aebac1] flex items-center justify-between gap-2">
+                  <span>Passo a Passo do Cálculo da Gaveta</span>
+                  <span className="text-[10px] font-semibold text-indigo-500 dark:text-indigo-400">
+                    Clique nas linhas para ver a origem
+                  </span>
                 </div>
                 <div className="divide-y divide-slate-100 dark:divide-[#2a3942]">
                   <div className="px-4 py-2.5 flex justify-between items-center gap-2">
                     <span className="flex items-center gap-1.5 text-slate-700 dark:text-[#d1d7db]">
                       <ArrowUpRight size={13} className="text-emerald-500" /> (+) Fundo de Caixa Manhã
+                      {drawer.drawerDiagnosis?.fundoAppliedViaOverride && (
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-500 text-[10px] font-bold">
+                          Ajuste Manual
+                        </span>
+                      )}
                     </span>
-                    <strong className="tabular-nums text-slate-900 dark:text-white">{formatCents(fundoManhaCents)}</strong>
+                    <strong className={`tabular-nums ${fundoManhaCents === 0 ? 'text-rose-500' : 'text-slate-900 dark:text-white'}`}>
+                      {formatCents(fundoManhaCents)}
+                    </strong>
                   </div>
-                  <div className="px-4 py-2.5 flex justify-between items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onOpenCashRowDetail) {
+                        onClose();
+                        onOpenCashRowDetail();
+                      }
+                    }}
+                    className={`w-full px-4 py-2.5 flex justify-between items-center gap-2 text-left transition-colors ${
+                      onOpenCashRowDetail ? 'hover:bg-slate-50 dark:hover:bg-[#111b21]/60 cursor-pointer' : ''
+                    }`}
+                  >
                     <span className="flex items-center gap-1.5 text-slate-700 dark:text-[#d1d7db]">
                       <ArrowUpRight size={13} className="text-emerald-500" /> (+) Vendas em Dinheiro no PDV
+                      {onOpenCashRowDetail && (
+                        <span className="text-[10px] font-bold text-indigo-500 dark:text-indigo-400">(ver pedidos →)</span>
+                      )}
                     </span>
                     <strong className="tabular-nums text-slate-900 dark:text-white">{formatCents(vendaDinheiroCents)}</strong>
-                  </div>
+                  </button>
                   {(fundoNoiteCents > 0 || outrasEntradasCents > 0) && (
                     <div className="px-4 py-2.5 flex justify-between items-center gap-2">
                       <span className="flex items-center gap-1.5 text-slate-700 dark:text-[#d1d7db]">
@@ -574,44 +702,65 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
                       </strong>
                     </div>
                   )}
-                  <div className="px-4 py-2.5 flex justify-between items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('pagamentos')}
+                    className="w-full px-4 py-2.5 flex justify-between items-center gap-2 text-left hover:bg-slate-50 dark:hover:bg-[#111b21]/60 cursor-pointer transition-colors"
+                  >
                     <span className="flex items-center gap-1.5 text-slate-700 dark:text-[#d1d7db]">
                       <ArrowDownRight size={13} className="text-rose-500" /> (-) Saídas Pagamentos (Vales / Contas)
+                      <span className="text-[10px] font-bold text-indigo-500 dark:text-indigo-400">(ver detalhes →)</span>
                     </span>
                     <strong className="tabular-nums text-rose-500">-{formatCents(saidasPagamentosCents)}</strong>
-                  </div>
+                  </button>
                   {sangriaIntermediariaCents > 0 && (
-                    <div className="px-4 py-2.5 flex justify-between items-center gap-2 bg-amber-500/5">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('sangria')}
+                      className="w-full px-4 py-2.5 flex justify-between items-center gap-2 bg-amber-500/5 hover:bg-amber-500/10 text-left cursor-pointer transition-colors"
+                    >
                       <span className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-200">
                         <ArrowDownRight size={13} className="text-amber-500" /> (-) Sangria Intermediária do Turno (SANGRIA)
+                        <span className="text-[10px] font-bold text-amber-600 dark:text-amber-300">(ver sangrias →)</span>
                       </span>
                       <strong className="tabular-nums text-amber-600 dark:text-amber-300">
                         -{formatCents(sangriaIntermediariaCents)}
                       </strong>
-                    </div>
+                    </button>
                   )}
                   {outrasSaidasCents > 0 && (
-                    <div className="px-4 py-2.5 flex justify-between items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('pagamentos')}
+                      className="w-full px-4 py-2.5 flex justify-between items-center gap-2 text-left hover:bg-slate-50 dark:hover:bg-[#111b21]/60 cursor-pointer transition-colors"
+                    >
                       <span className="flex items-center gap-1.5 text-slate-700 dark:text-[#d1d7db]">
                         <ArrowDownRight size={13} className="text-rose-500" /> (-) Outras Saídas / Justificativas
                       </span>
                       <strong className="tabular-nums text-rose-500">-{formatCents(outrasSaidasCents)}</strong>
-                    </div>
+                    </button>
                   )}
                   <div className="px-4 py-2.5 flex justify-between items-center gap-2 bg-slate-50/80 dark:bg-[#111b21]/70">
                     <span className="font-black text-slate-900 dark:text-white">
                       (=) Saldo Esperado em Dinheiro (Sistema PDV)
                     </span>
-                    <strong className="tabular-nums text-slate-900 dark:text-white">{formatCents(sysMirrorCents)}</strong>
+                    <strong className={`tabular-nums ${sysMirrorCents < 0 ? 'text-rose-500' : 'text-slate-900 dark:text-white'}`}>
+                      {formatCents(sysMirrorCents)}
+                    </strong>
                   </div>
-                  <div className="px-4 py-2.5 flex justify-between items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('sangria')}
+                    className="w-full px-4 py-2.5 flex justify-between items-center gap-2 text-left hover:bg-slate-50 dark:hover:bg-[#111b21]/60 cursor-pointer transition-colors"
+                  >
                     <span className="flex items-center gap-1.5 text-slate-700 dark:text-[#d1d7db]">
                       <ArrowDownRight size={13} className="text-emerald-500" /> (-) Sangria Final do Turno (CX. RET)
+                      <span className="text-[10px] font-bold text-indigo-500 dark:text-indigo-400">(ver comprovante →)</span>
                     </span>
                     <strong className="tabular-nums text-emerald-600 dark:text-emerald-400">
                       -{formatCents(sangriaCents)}
                     </strong>
-                  </div>
+                  </button>
                   <div className="px-4 py-3 flex justify-between items-center gap-2 bg-slate-100/80 dark:bg-[#111b21]">
                     <span className="font-black text-slate-900 dark:text-white">
                       (=) Esperado Físico Restante na Gaveta Pós-Sangria
@@ -669,6 +818,17 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
           )}
         </div>
       </div>
+
+      <CashOutflowOriginModal
+        isOpen={Boolean(selectedOriginItem)}
+        outflowItem={selectedOriginItem}
+        result={result}
+        parsedFiles={parsedFiles}
+        outflowNotesByKey={outflowNotesByKey}
+        historicalSessions={historicalSessions}
+        onSaveNote={onSaveOutflowNote}
+        onClose={() => setSelectedOriginItem(null)}
+      />
     </div>
   );
 };

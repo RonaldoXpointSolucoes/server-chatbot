@@ -712,6 +712,128 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.7.4',
+    date: '2026-12-09',
+    summary: 'Relatório Completo do Caixa Cego, Rastreador de Origem de Saídas/Sangrias, Diagnóstico de Gaveta Negativa (Fundo D-1) e Fix CORS WhatsApp (App v8.7.4)',
+    notes: [
+      {
+        id: 'feat-cash-blind-close-report-card-874',
+        category: 'features',
+        title: 'Relatório Completo do Caixa Cego (CONTROLE, Descontos 10%, CMV Interno e Mesas Reabertas)',
+        description: 'Nova seção interativa exibindo a fita completa de Fechamento & Controle: faturamento bruto/líquido, tabela CONTROLE (Sistema × Informado × Diferença), descontos por pedido com inspeção ao clicar e transferências/reaberturas de mesa com detecção de fita duplicada.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Relatório do Caixa Cego',
+          purpose: 'Dar transparência total à fita de Fechamento & Controle (.txt), destacando divergências digitadas pelo operador no PDV, remoção de 10%, custo de consumo interno e mesas reabertas antes mesmo da conciliação bancária.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. No Modo Resumido, role até o card [Fechamento & Controle (Fita Caixa Cego)]',
+            '3. Ou no Modo Detalhado, abra a aba [Auditoria & Taxas] para visualizar e inspecionar cada item'
+          ],
+          howToTest: [
+            '1. Abra qualquer fechamento que contenha a Fita Fechamento & Controle (.txt).',
+            '2. Confira o quadro CONTROLE (Sistema × Informado) e clique em qualquer linha ou desconto para navegar direto para a categoria ou pedido no PDV.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Aba Auditoria & Taxas / Modo Resumido',
+            contextElements: ['Modo Resumido', 'Espelho RelConferencia', 'Auditoria & Taxas'],
+            targetButtonLabel: 'Fechamento & Controle (Caixa Cego)',
+            targetButtonPosition: 'Na seção de auditoria do fechamento e abaixo dos resumos no Modo Resumido',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Abrir Conferência Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'feat-cash-outflow-origin-tracer-874',
+        category: 'features',
+        title: 'Rastreador de Origem de Saídas, Vales, Contas a Pagar e Sangrias com Vínculo OFX',
+        description: 'Novo modal interativo para clicar em qualquer saída, vale de funcionário, baixa em Contas a Pagar ou sangria e rastrear sua origem nas fitas TXT, no RelConferencia, em lançamentos do extrato OFX e no histórico de caixas, permitindo salvar observações persistentes.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Origem de Saídas & Gaveta',
+          purpose: 'Eliminar dúvidas sobre quem gerou ou o que compôs uma Baixa em Contas a Pagar, Vale de Funcionário ou Sangria, cruzando com débitos OFX e mantendo notas auditáveis no rascunho na nuvem.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Clique no card [Dinheiro em Gaveta] ou abra [Saldo em Dinheiro] no Espelho RelConferencia / aba [Auditoria & Taxas]',
+            '3. Clique no botão [Ver origem] ou [Detalhar →] em qualquer item de saída/sangria'
+          ],
+          howToTest: [
+            '1. Abra [Dinheiro em Gaveta] na Conferência de Caixa e clique em [Ver origem] ao lado de um Vale ou Baixa em Contas a Pagar.',
+            '2. Visualize o rastreamento nos relatórios TXT/OFX, escreva uma observação e salve para persistir na nuvem.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Modal Dinheiro em Gaveta / Saídas',
+            contextElements: ['Dinheiro em Gaveta', 'Passo a Passo da Gaveta', 'Saldo em Dinheiro'],
+            targetButtonLabel: 'Ver origem',
+            targetButtonPosition: 'Ao lado direito de cada saída, vale ou sangria nos painéis da gaveta',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Conferência Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'feat-cash-drawer-diagnosis-d1-874',
+        category: 'features',
+        title: 'Diagnóstico Automático de Gaveta Negativa & Aplicação de Fundo D-1 em 1 Clique',
+        description: 'O motor detecta quando o saldo esperado em dinheiro fica negativo por ausência de Fundo de Caixa Manhã (suprimento R$ 0,00), consulta automaticamente a sessão do dia anterior (D-1) e disponibiliza aplicação direta do fundo na Conferência Express, Resumida e Dinheiro em Gaveta.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Diagnóstico da Gaveta (D-1)',
+          purpose: 'Explicar na hora por que o RelConferencia gerou saldo negativo em dinheiro (ex.: turno iniciado zerado sem suprimento da manhã) e corrigir a base da gaveta em 1 clique usando o fechamento anterior.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Quando o caixa estiver com Fundo Manhã zerado ou saldo negativo, observe o alerta na [Conferência Express], [Modo Resumido] ou modal [Dinheiro em Gaveta]',
+            '3. Clique em [Aplicar Fundo D-1] ou ajuste manualmente o campo de Fundo de Caixa Manhã'
+          ],
+          howToTest: [
+            '1. Abra um fechamento cujo Fundo de Caixa Manhã veio R$ 0,00 com saídas em dinheiro maiores que as vendas.',
+            '2. Confira o diagnóstico automático com a sugestão do dia anterior e teste aplicar ou reverter o fundo manual.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Conferência Express / Gaveta',
+            contextElements: ['Espelho RelConferencia', 'Dinheiro em Gaveta', 'Recalcular'],
+            targetButtonLabel: 'Aplicar Fundo D-1',
+            targetButtonPosition: 'Dentro do banner de Diagnóstico da Gaveta no Express, Resumo e Modal de Gaveta',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Conferência Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'imp-cash-kpi-click-drilldown-874',
+        category: 'improvements',
+        title: 'KPIs e Cartões da Conferência de Caixa com Navegação Direta (Click-to-Drill-Down)',
+        description: 'Os cartões Total Sistema (PDV), Total Real Apurado, Diferença Geral, Dinheiro em Gaveta, Taxas, Líquido Digital e Saídas passaram a abrir diretamente seus respectivos modais/abas de detalhamento.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'fix-whatsapp-cors-idempotency-header-and-cash-props-874',
+        category: 'fixes',
+        title: 'Correção de CORS Preflight no Envio WhatsApp (x-idempotency-key) e Wiring de Props da Gaveta',
+        description: 'Removido o header HTTP x-idempotency-key das chamadas fetch de sendNativeMessage no navegador (que sofria bloqueio de preflight CORS por não constar em allowedHeaders do gateway), mantendo a idempotência intacta via meta.clientMessageId no body JSON. Corrigido também o repasse de props no CashMirrorRowDetailPanel para Aplicar Fundo D-1 e Ver Origem.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.7.3',
     date: '2026-12-09',
     summary: 'Blindagem Anti-Duplicação de Mensagens WhatsApp com Idempotência Ponta a Ponta (App v8.7.3 • Server v8.5.2)',

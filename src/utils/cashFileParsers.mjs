@@ -968,8 +968,11 @@ function parseFechamentoTxt(text) {
     else if (upper.startsWith('RESUMO:') || upper.startsWith('SALDO DINHEIRO')) section = 'RESUMO';
 
     const extractTrailingMoney = (ln) => {
-      const m = ln.match(/(-?\d[\d.,]*\*?)\s*$/);
-      return m ? parseMoneyToCents(m[1]) : 0;
+      const m = ln.match(/(-?(?:R\$\s*)?\d[\d.,]*-?)\*?\s*$/i);
+      if (!m) return 0;
+      let tok = m[1].trim();
+      if (tok.endsWith('-') && !tok.startsWith('-')) tok = `-${tok.slice(0, -1)}`;
+      return parseMoneyToCents(tok);
     };
 
     if (upper.includes('VENDAS NO GERAL')) summary.vendasNoGeralCents = extractTrailingMoney(line);
@@ -1016,11 +1019,41 @@ function parseFechamentoTxt(text) {
       } else if (upper.includes('SANGRIA')) {
         const amt = extractTrailingMoney(line);
         summary.sangriaCents += amt;
-        summary.saidasDetalhadas.push({ label: line.replace(/[\d.,]+\*?$/, '').trim(), amountCents: amt, isSangria: true });
+        summary.saidasDetalhadas.push({
+          label: line.replace(/[\d.,-]+\*?$/, '').trim(),
+          amountCents: amt,
+          isSangria: true,
+          outflowCategory: 'sangria'
+        });
       } else if (!line.startsWith('-') && !line.startsWith('=') && /\d[.,]\d{2}/.test(line)) {
         const amt = extractTrailingMoney(line);
+        const outflowCategory = upper.includes('CONTAS A PAGAR')
+          ? 'conta_pagar'
+          : upper.includes('VALE')
+            ? 'vale_funcionario'
+            : 'outras_saidas';
         summary.saidasPagamentosCents += amt;
-        summary.saidasDetalhadas.push({ label: line.replace(/^\*\*\s*/, '').replace(/[\d.,]+\*?$/, '').trim(), amountCents: amt, isSangria: false });
+        summary.saidasDetalhadas.push({
+          label: line.replace(/^\*\*\s*/, '').replace(/[\d.,-]+\*?$/, '').trim(),
+          amountCents: amt,
+          isSangria: false,
+          outflowCategory
+        });
+      } else if (
+        !line.startsWith('-') &&
+        !line.startsWith('=') &&
+        !/\d[.,]\d{2}/.test(line) &&
+        !upper.includes('VALOR R$') &&
+        !upper.startsWith('TOTAL') &&
+        !upper.startsWith('RESUMO:') &&
+        !upper.startsWith('SALDO DINHEIRO') &&
+        summary.saidasDetalhadas.length > 0
+      ) {
+        const prev = summary.saidasDetalhadas[summary.saidasDetalhadas.length - 1];
+        if (prev && !prev.isSangria && line.length >= 3) {
+          prev.detailNote = prev.detailNote ? `${prev.detailNote} • ${line}` : line;
+          prev.label = `${prev.label} (${line})`;
+        }
       }
     }
   }
@@ -1053,16 +1086,62 @@ function parseFechamentoTxt(text) {
   };
 }
 
+/**
+ * Interpreta entradas de `MESAS TRANSFERIDAS` / reaberturas na fita de Caixa Cego DataDivas
+ * (ex.: `"044 -> 071 R$ 36,01"` ou `"Mesa 075 reaberta | Recebimento excluido 2.0 | Codigo: 277713"`).
+ */
+export function parseMesasTransferidasEntry(rawInput) {
+  const line = typeof rawInput === 'string' ? rawInput.trim() : String(rawInput?.rawText || '').trim();
+  const existingObj = rawInput && typeof rawInput === 'object' ? rawInput : null;
+  const transferMatch = line.match(
+    /^(?:MESA\s+)?(\d{1,4})\s*(?:->|→|=>)\s*(?:MESA\s+)?(\d{1,4})(?:\s+R?\$?\s*(-?[\d.,]+))?/i
+  );
+  if (transferMatch) {
+    const fromTable = transferMatch[1];
+    const toTable = transferMatch[2];
+    const amountCents = transferMatch[3] ? Math.abs(parseMoneyToCents(transferMatch[3])) : 0;
+    return {
+      rawText: line,
+      kind: 'transfer',
+      fromTable,
+      toTable,
+      table: toTable,
+      orderNumber: existingObj?.orderNumber || '',
+      amountCents
+    };
+  }
+  const mesaMatch = line.match(/Mesa\s+(\d+)/i);
+  const codMatch = line.match(/C[oó]digo:\s*([A-Z0-9-]+)/i);
+  const moneyMatch = line.match(/R\$\s*([\d.,]+)/i);
+  return {
+    rawText: line,
+    kind: existingObj?.kind || 'reopened',
+    fromTable: existingObj?.fromTable || '',
+    toTable: existingObj?.toTable || '',
+    table: existingObj?.table || (mesaMatch ? mesaMatch[1] : ''),
+    orderNumber: existingObj?.orderNumber || (codMatch ? codMatch[1] : ''),
+    amountCents: existingObj?.amountCents || (moneyMatch ? Math.abs(parseMoneyToCents(moneyMatch[1])) : 0)
+  };
+}
+
 function parseFechamentoResumoTxt(text) {
   const lines = text.split(/\r?\n/);
   let storeName = '';
   let operatorName = '';
+  let turnLabel = '';
+  let machineName = '';
+  let startTime = '';
+  let endTime = '';
   let periodDate = '';
   let section = '';
 
   const summary = {
     storeName: '',
     operatorName: '',
+    turnLabel: '',
+    machineName: '',
+    startTime: '',
+    endTime: '',
     faturamentoBrutoCents: 0,
     descontosCents: 0,
     pendentesCents: 0,
@@ -1075,7 +1154,14 @@ function parseFechamentoResumoTxt(text) {
     saldoFinalCents: 0,
     caixaDescontos: [],
     controleRows: [],
+    controleTotalRow: null,
     mesasTransferidas: []
+  };
+
+  const parseControlSignedMoney = (rawTok) => {
+    const clean = String(rawTok || '').replace(/\s+/g, '').replace(/\*+$/, '');
+    const norm = clean.endsWith('-') && !clean.startsWith('-') ? `-${clean.slice(0, -1)}` : clean;
+    return parseMoneyToCents(norm);
   };
 
   for (const rawLine of lines) {
@@ -1087,11 +1173,22 @@ function parseFechamentoResumoTxt(text) {
     if (upper.startsWith('FECHAMENTO DE CAIXA')) {
       const m = line.match(/(\d{2}[./]\d{2}[./]\d{4})/);
       if (m) periodDate = parseCashDateTime(m[1].replace(/\./g, '/')).dateStr;
-    } else if (upper.startsWith('DATA:') && !periodDate) {
-      const m = line.match(/(\d{2}\/\d{2}\/\d{4})/);
-      if (m) periodDate = parseCashDateTime(m[1]).dateStr;
+    } else if (upper.startsWith('DATA:')) {
+      if (!periodDate) {
+        const m = line.match(/(\d{2}\/\d{2}\/\d{4})/);
+        if (m) periodDate = parseCashDateTime(m[1]).dateStr;
+      }
+      const hMatch = line.match(/HORA:\s*(\d{2}:\d{2}:\d{2})/i);
+      if (hMatch) endTime = hMatch[1];
     } else if (upper.startsWith('OPERADOR:')) {
       operatorName = line.split(':').slice(1).join(':').trim();
+    } else if (upper.startsWith('TURNO:')) {
+      turnLabel = line.split(':').slice(1).join(':').trim();
+    } else if (upper.startsWith('MAQUINA:')) {
+      machineName = line.split(':').slice(1).join(':').trim();
+    } else if (upper.startsWith('INICIO DO MOVIMENTO:')) {
+      const mStart = line.match(/(\d{2}:\d{2}:\d{2})/);
+      if (mStart) startTime = mStart[1];
     }
 
     if (upper === 'CAIXA / DESCONTOS') { section = 'DESCONTOS'; continue; }
@@ -1107,7 +1204,15 @@ function parseFechamentoResumoTxt(text) {
     }
 
     if (section === 'DESCONTOS') {
-      const m = line.match(/^(\d+)\s+([A-Z0-9]+)\s+(\d{2}:\d{2}:\d{2})\s+([\d.,]+)$/i);
+      if (upper.startsWith('TOTAL DE DESCONTOS')) {
+        const mTot = line.match(/(-?[\d.]+,\d{2})/);
+        if (mTot && summary.descontosCents === 0) {
+          summary.descontosCents = Math.abs(parseMoneyToCents(mTot[1]));
+        }
+        section = '';
+        continue;
+      }
+      const m = line.match(/^(\d+)\s+([A-Z0-9_-]+)\s+(\d{2}:\d{2}:\d{2})\s+([\d.,]+)$/i);
       if (m) {
         summary.caixaDescontos.push({
           pedido: m[1],
@@ -1120,48 +1225,56 @@ function parseFechamentoResumoTxt(text) {
     }
 
     if (section === 'CONTROLE') {
-      const m = line.match(/^([A-Z.\s]+?)\s+([\d.]+,\d{2})\s+([\d.]+,\d{2})\*?\s+([\d.]+,\d{2}-?)/i);
-      if (m && !upper.startsWith('TOTAL') && !upper.startsWith('F.PAGTO')) {
-        const rawDiff = m[4].endsWith('-') ? `-${m[4].slice(0, -1)}` : m[4];
-        summary.controleRows.push({
+      const m = line.match(
+        /^([A-Z0-9./\s_-]+?)\s+(-?[\d.]+,\d{2}\s*-?)\s+(-?[\d.]+,\d{2}\s*-?)\*?\s+(-?[\d.]+,\d{2}\s*-?)/i
+      );
+      if (m && !upper.startsWith('F.PAGTO')) {
+        const rowObj = {
           method: m[1].replace(/\.+$/, '').trim(),
-          sistemaCents: parseMoneyToCents(m[2]),
-          informadoCents: parseMoneyToCents(m[3]),
-          diffCents: parseMoneyToCents(rawDiff)
-        });
+          sistemaCents: parseControlSignedMoney(m[2]),
+          informadoCents: parseControlSignedMoney(m[3]),
+          diffCents: parseControlSignedMoney(m[4])
+        };
+        if (upper.startsWith('TOTAL')) {
+          summary.controleTotalRow = rowObj;
+          section = '';
+        } else {
+          summary.controleRows.push(rowObj);
+        }
       }
       continue;
     }
 
     if (section === 'MESAS_TRANSFERIDAS') {
       if (!line.startsWith('-') && !line.startsWith('=')) {
-        const mesaMatch = line.match(/Mesa\s+(\d+)/i);
-        const codMatch = line.match(/C[oó]digo:\s*(\d+)/i);
-        summary.mesasTransferidas.push({
-          rawText: line,
-          table: mesaMatch ? mesaMatch[1] : '',
-          orderNumber: codMatch ? codMatch[1] : ''
-        });
+        summary.mesasTransferidas.push(parseMesasTransferidasEntry(line));
       }
       continue;
     }
 
-    const numMatch = line.match(/(-?[\d.]+,\d{2})\s*$/);
+    const numMatch = line.match(/(-?[\d.]+,\d{2}-?)\s*$/);
     if (!numMatch) continue;
-    const cents = parseMoneyToCents(numMatch[1]);
+    const rawNum = numMatch[1].endsWith('-') && !numMatch[1].startsWith('-')
+      ? `-${numMatch[1].slice(0, -1)}`
+      : numMatch[1];
+    const cents = parseMoneyToCents(rawNum);
     if (upper.includes('FATURAMENTO BRUTO')) summary.faturamentoBrutoCents = Math.abs(cents);
     else if (upper.includes('DESCONTOS.')) summary.descontosCents = Math.abs(cents);
     else if (upper.includes('PENDENTES') && !section) summary.pendentesCents = Math.abs(cents);
     else if (upper.includes('CONSUMO INTERNO') && !upper.includes('CUSTO')) summary.consumoInternoCents = Math.abs(cents);
-    else if (upper.includes('FATURAMENTO LIQUIDO')) summary.faturamentoLiquidoCents = Math.abs(cents);
-    else if (upper.includes('SUPRIMENTO DE CAIXA')) summary.suprimentoCaixaCents = Math.abs(cents);
-    else if (upper.includes('4. RECEITA') || upper.startsWith('RECEITA.')) summary.receitaCents = Math.abs(cents);
+    else if (upper.includes('FATURAMENTO LIQUIDO')) summary.faturamentoLiquidoCents = cents;
+    else if (upper.includes('SUPRIMENTO DE CAIXA')) summary.suprimentoCaixaCents = cents;
+    else if (upper.includes('4. RECEITA') || upper.startsWith('RECEITA.')) summary.receitaCents = cents;
     else if (upper.includes('PAGAMENTO A FORNECEDORES')) summary.pagamentoFornecedoresCents = Math.abs(cents);
-    else if (upper.includes('SALDO FINAL')) summary.saldoFinalCents = Math.abs(cents);
+    else if (upper.includes('SALDO FINAL')) summary.saldoFinalCents = cents;
   }
 
   summary.storeName = storeName;
   summary.operatorName = operatorName;
+  summary.turnLabel = turnLabel;
+  summary.machineName = machineName;
+  summary.startTime = startTime;
+  summary.endTime = endTime;
 
   return {
     fileType: 'fechamento_resumo_txt',

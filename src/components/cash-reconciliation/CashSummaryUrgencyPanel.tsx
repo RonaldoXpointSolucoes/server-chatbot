@@ -40,6 +40,8 @@ import {
 } from '../../utils/cashWorkspaceModeHelper.mjs';
 import { BrlCurrencyInput } from '../ui/BrlCurrencyInput';
 import { CashOperationDetailModal } from './CashOperationDetailModal';
+import { CashBlindCloseReportCard } from './CashBlindCloseReportCard';
+import type { CashSessionRow } from '../../services/cashReconciliationService';
 import { CashSuggestionCard, CashSystemCategoryTarget } from './CashSuggestionCard';
 import {
   BankOfxLogoBadge,
@@ -59,6 +61,8 @@ interface CashSummaryUrgencyPanelProps {
   result: CashReconciliationResult;
   manualInputs: CashManualInputs;
   parsedFiles?: ParsedCashFileResult[];
+  historicalSessions?: CashSessionRow[];
+  onSaveOutflowNote?: (noteKey: string, note: string) => void;
   agendaItems?: CashPendingAgendaItem[];
   crossDaySuggestions?: CrossDayAgendaSuggestion[];
   isActiveSessionClosed?: boolean;
@@ -126,6 +130,8 @@ export function CashSummaryUrgencyPanel({
   result,
   manualInputs,
   parsedFiles = [],
+  historicalSessions = [],
+  onSaveOutflowNote,
   agendaItems = [],
   crossDaySuggestions = [],
   isActiveSessionClosed = false,
@@ -384,7 +390,10 @@ export function CashSummaryUrgencyPanel({
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-[#aebac1]">
                     <span>
-                      Esperado Pós-Sangria: <strong className="text-slate-900 dark:text-white tabular-nums">{formatCents(drawer.expectedAfterSangriaCents)}</strong>
+                      Esperado Pós-Sangria:{' '}
+                      <strong className={`tabular-nums ${(drawer.expectedAfterSangriaCents || 0) < 0 ? 'text-rose-500' : 'text-slate-900 dark:text-white'}`}>
+                        {formatCents(drawer.expectedAfterSangriaCents)}
+                      </strong>
                     </span>
                     <button
                       type="button"
@@ -394,6 +403,33 @@ export function CashSummaryUrgencyPanel({
                       Confirmar Só Sangria (R$ 0,00)
                     </button>
                   </div>
+                  {drawer.drawerDiagnosis && (drawer.drawerDiagnosis.isSystemNegative || drawer.drawerDiagnosis.missingInitialFund) && (
+                    <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-2.5 text-[11px] space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-black text-rose-600 dark:text-rose-300">
+                          {drawer.drawerDiagnosis.isSystemNegative
+                            ? `Sistema Negativo (${formatCents(drawer.drawerDiagnosis.systemSaldoCents)})`
+                            : 'Suprimento / Fundo Inicial R$ 0,00'}
+                        </span>
+                        {drawer.drawerDiagnosis.previousSession && drawer.drawerDiagnosis.previousSession.cashSangriaCents > 0 && !drawer.drawerDiagnosis.fundoAppliedViaOverride && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateManualInputs({
+                                fundoManhaOverrideCents: drawer.drawerDiagnosis!.previousSession!.cashSangriaCents
+                              })
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[10.5px]"
+                          >
+                            Aplicar Fundo D-1 ({formatCents(drawer.drawerDiagnosis.previousSession.cashSangriaCents)})
+                          </button>
+                        )}
+                      </div>
+                      <p className="text-slate-700 dark:text-[#d1d7db] leading-snug">
+                        {drawer.drawerDiagnosis.reasons[0] || 'Saídas e sangria do turno superam o dinheiro em caixa sem fundo inicial.'}
+                      </p>
+                    </div>
+                  )}
                   <BrlCurrencyInput
                     data-summary-cash-input="true"
                     valueCents={manualInputs.cashDrawerZeroConfirmed ? 0 : (manualInputs.cashCountedCents ?? null)}
@@ -741,6 +777,14 @@ export function CashSummaryUrgencyPanel({
           )}
         </>
       )}
+
+      <CashBlindCloseReportCard
+        parsedFiles={parsedFiles}
+        result={result}
+        onInspectOperationItem={(item) => setInspectedOp({ item, paired: [] })}
+        onSelectMirrorCategory={(mirrorKey) => onOpenDetailedAt('espelho', mirrorKey)}
+        onApplyPreviousFundo={(cents) => onUpdateManualInputs({ fundoManhaOverrideCents: cents })}
+      />
 
       {/* Rodapé Convidativo para Modo Detalhado */}
       <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/65 dark:bg-[#202c33]/65 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">

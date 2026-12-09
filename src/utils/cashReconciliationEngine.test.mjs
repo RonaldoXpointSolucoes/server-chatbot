@@ -2221,3 +2221,116 @@ test('Regras ignore_ofx_memo reavaliam OFX já carregado em tempo real e ignore_
   assert.equal(ruleRes.nonPdvItems.length, 2);
 });
 
+test('Cenário 08/12: preserva Saldo em Dinheiro negativo (-R$ 159,23), diagnostica ausência de Fundo de Caixa e simula carry-over de D-1 (R$ 645,75)', () => {
+  const relConf08 = {
+    fileName: 'planilha_conferencia.xlsx',
+    fileType: 'rel_conferencia',
+    status: 'ok',
+    periodStart: '08 Dez',
+    periodEnd: '08 Dez',
+    rows: [],
+    summary: {
+      cashBlock: {
+        fundoManhaCents: 0,
+        fundoNoiteCents: 0,
+        vendaDinheiroCents: 26290,
+        saidasPagamentosCents: 42213,
+        sangriaManhaCents: 0,
+        sangriaNoiteCents: 0,
+        outrasEntradasCents: 0,
+        outrasSaidasCents: 0
+      },
+      systemRows: {
+        saldo_dinheiro: -15923,
+        cartao: 0,
+        pix: 0,
+        pendentes: 0
+      },
+      realRows: {}
+    }
+  };
+
+  const movTxt08 = {
+    fileName: 'mov_fechamento_caixa.txt',
+    fileType: 'fechamento_txt',
+    status: 'ok',
+    periodStart: '2026-12-08',
+    periodEnd: '2026-12-08',
+    rows: [],
+    summary: {
+      fundoCaixaCents: 0,
+      saldoDinheiroCents: -159436,
+      saidasPagamentosCents: 22213,
+      sangriaCents: 70650,
+      saidasDetalhadas: [
+        { label: 'SANGRIA', amountCents: 20000, isSangria: true },
+        { label: 'VALE FUNC. - DAVID', amountCents: 2000, isSangria: false },
+        { label: 'Baixa em Contas a Pagar Ref.', amountCents: 15213, isSangria: false },
+        { label: 'VALE FUNC. - TIAGO BURGUER', amountCents: 5000, isSangria: false },
+        { label: 'SANGRIA CX. RET', amountCents: 50650, isSangria: true }
+      ]
+    }
+  };
+
+  const pdv08 = {
+    fileName: 'vendas_do_dia.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-12-08',
+    periodEnd: '2026-12-08',
+    rows: [
+      {
+        numero: '001',
+        modulo: 'MESA',
+        origem: 'MESA',
+        amountCents: 26290,
+        category: 'dinheiro',
+        subType: 'dinheiro',
+        formaPagto: 'DINHEIRO',
+        administradora: 'DINHEIRO',
+        dateStr: '2026-12-08',
+        timeStr: '12:00:00',
+        secondsOfDay: 43200
+      }
+    ]
+  };
+
+  const previousSessions = [
+    { reference_date: '2026-12-07', cash_sangria_cents: 64575, operator_name: 'MARCELA', status: 'balanced' },
+    { reference_date: '2026-12-05', cash_sangria_cents: 153100, operator_name: 'MARCELA', status: 'shortage' }
+  ];
+
+  const res = runCashReconciliation({
+    parsedFiles: [pdv08, relConf08, movTxt08],
+    manualInputs: { cashCountedCents: 0, cashDrawerZeroConfirmed: true },
+    previousSessions
+  });
+
+  const cashRow = res.mirrorRows.find((r) => r.key === 'saldo_dinheiro');
+  assert.equal(cashRow.systemCents, -15923, 'Saldo negativo de -R$ 159,23 não pode ser mascarado como R$ 0,00');
+  assert.equal(cashRow.realCents, 50650);
+  assert.equal(cashRow.diffCents, 66573, '506,50 - (-159,23) = +R$ 665,73');
+
+  const diag = res.cashDrawerSummary.drawerDiagnosis;
+  assert.ok(diag);
+  assert.equal(diag.isSystemNegative, true);
+  assert.equal(diag.missingInitialFund, true);
+  assert.equal(diag.txtSaldoDinheiroCents, -159436);
+  assert.equal(diag.previousSession.referenceDate, '2026-12-07');
+  assert.equal(diag.previousSession.cashSangriaCents, 64575);
+  assert.equal(diag.previousSession.simulatedSystemCents, 48652);
+  assert.equal(diag.previousSession.simulatedDiffCents, 1998);
+  assert.ok(res.periodDiagnostics.validationWarnings.some((w) => w.code === 'cash_drawer_negative_balance'));
+
+  // Aplicar fundoManhaOverrideCents = 64575 em 1 clique resolve o saldo negativo e deixa dif residual em +19,98
+  const withFund = runCashReconciliation({
+    parsedFiles: [pdv08, relConf08, movTxt08],
+    manualInputs: { cashCountedCents: 0, cashDrawerZeroConfirmed: true, fundoManhaOverrideCents: 64575 },
+    previousSessions
+  });
+  const cashWithFund = withFund.mirrorRows.find((r) => r.key === 'saldo_dinheiro');
+  assert.equal(cashWithFund.systemCents, 48652);
+  assert.equal(cashWithFund.diffCents, 1998);
+  assert.equal(withFund.cashDrawerSummary.drawerDiagnosis.isSystemNegative, false);
+});
+

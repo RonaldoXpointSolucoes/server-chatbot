@@ -1751,3 +1751,100 @@ test('Sincronização multi-PC: cache local antigo nunca apaga Rede enviada em o
   assert.equal(hasRemoteUpdatedAtConflict('2026-12-09T09:50:00.100Z', '2026-12-09T09:50:00.600Z'), false);
 });
 
+test('buildBlindCloseReportSummary e buildOutflowOriginReport consolidam fita do Caixa Cego e rastreiam Baixa em Contas a Pagar', async () => {
+  const {
+    buildBlindCloseReportSummary,
+    buildOutflowOriginReport,
+    buildMirrorExpressValidation
+  } = await import('./cashReconciliationServiceHelper.mjs');
+
+  const parsedFiles = [
+    {
+      fileName: 'fechamento_cego_2811.txt',
+      fileType: 'fechamento_resumo_txt',
+      periodStart: '2026-11-28',
+      periodEnd: '2026-11-28',
+      status: 'ok',
+      summary: {
+        storeName: 'BURGUER PLUS',
+        operatorName: 'JULINHA GERENTE',
+        turnLabel: '001',
+        machineName: 'SERVIDOR',
+        startTime: '07:35:13',
+        endTime: '23:03:09',
+        faturamentoBrutoCents: 446663,
+        descontosCents: 1930,
+        pendentesCents: 41900,
+        consumoInternoCents: 7500,
+        consumoInternoCustoCents: 3120,
+        faturamentoLiquidoCents: 395333,
+        suprimentoCaixaCents: 50090,
+        receitaCents: 445423,
+        pagamentoFornecedoresCents: 14663,
+        saldoFinalCents: 430760,
+        caixaDescontos: [{ pedido: '278939', mod: 'M090', hora: '20:07:29', discountCents: 1695 }],
+        controleRows: [
+          { method: 'DINHEIRO', sistemaCents: -15923, informadoCents: 50650, diffCents: 66573 },
+          { method: 'CARTAO', sistemaCents: 289324, informadoCents: 90549, diffCents: -198775 }
+        ],
+        mesasTransferidas: [
+          { rawText: '044 -> 071 R$ 36,01', fromTable: '044', toTable: '071', table: '071', amountCents: 3601, kind: 'transfer' }
+        ]
+      }
+    }
+  ];
+
+  const mockResult = {
+    referenceDate: '2026-12-08',
+    systemItems: [
+      { id: 'sys_1', side: 'system', referenceCode: '278939', category: 'pix', amountCents: 16950, description: 'MESA 090 • PIX', metadata: { modulo: 'MESA' } },
+      { id: 'sys_2', side: 'system', referenceCode: '71', category: 'cartao', amountCents: 3601, description: 'MESA 071 • CREDITO', metadata: { modulo: 'MESA' } }
+    ],
+    debitAuditItems: [
+      { id: 'deb_1', side: 'audit', source: 'ofx', category: 'nao_pdv', amountCents: -3288, dateStr: '2026-12-08', timeStr: '14:10:00', description: 'PAGAMENTO HORTIFRUTI' }
+    ],
+    financialMetrics: {
+      pendingDebtors: [{ debtor: 'DAVID BURGUERPLUS', amountCents: 3100 }],
+      internalConsumptionCents: 7500,
+      internalConsumptionCostCents: 3120
+    },
+    cashDrawerSummary: {
+      fundoManhaCents: 0,
+      sangriaCents: 50650,
+      countedCents: 0,
+      relConfSaidasPagamentosCents: 42213,
+      drawerDiagnosis: {
+        isSystemNegative: true,
+        missingInitialFund: true,
+        systemSaldoCents: -15923,
+        previousSession: { referenceDate: '2026-12-07', cashSangriaCents: 64575, simulatedDiffCents: 1998 }
+      }
+    },
+    mirrorRows: [
+      { key: 'saldo_dinheiro', label: 'Saldo em Dinheiro', systemCents: -15923, realCents: 50650, hasRealInput: true, diffCents: 66573, isAuto: false }
+    ]
+  };
+
+  const blind = buildBlindCloseReportSummary(parsedFiles, mockResult);
+  assert.equal(blind.hasBlindClose, true);
+  assert.equal(blind.cascade.suprimentoCaixaCents, 50090);
+  assert.equal(blind.discounts[0].matchedOperation?.id, 'sys_1');
+  assert.equal(blind.transfers[0].fromTable, '044');
+  assert.equal(blind.transfers[0].matchedOperations.length, 1);
+
+  const origin = buildOutflowOriginReport(
+    { label: 'Baixa em Contas a Pagar Ref.', amountCents: 3288, isSangria: false, kind: 'pagamento_vale', source: 'Fechamento TXT', includedInRelConfPagamentos: true },
+    mockResult,
+    parsedFiles,
+    { 'Baixa em Contas a Pagar Ref.|3288': 'Cheiro verde e limão' }
+  );
+  assert.equal(origin.outflowCategory, 'conta_pagar');
+  assert.equal(origin.savedNote, 'Cheiro verde e limão');
+  assert.equal(origin.ofxMatchingDebits.length, 1);
+  assert.ok(origin.reportOrigins.length >= 2);
+
+  const expr = buildMirrorExpressValidation(mockResult, parsedFiles);
+  assert.equal(expr.rowValidations.saldo_dinheiro.status, 'surplus');
+  assert.match(expr.rowValidations.saldo_dinheiro.badgeLabel, /Negativo|Sem Fundo/i);
+});
+

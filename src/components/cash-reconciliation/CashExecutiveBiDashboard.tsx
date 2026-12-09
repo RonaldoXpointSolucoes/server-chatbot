@@ -28,6 +28,7 @@ import {
   MenuAbcAndComplementsCard,
   TeamBonusAndRiskTableCard
 } from './CashBiVisualWidgets';
+import { CashOutflowOriginModal } from './CashOutflowOriginModal';
 
 type BiSectionTabKey = 'cascata' | 'cardapio' | 'equipe' | 'heatmap' | 'gaveta';
 
@@ -47,6 +48,7 @@ export function CashExecutiveBiDashboard({
   const [periodKey, setPeriodKey] = useState<string>('30d');
   const [shiftFilter, setShiftFilter] = useState<string>('ALL');
   const [activeTab, setActiveTab] = useState<BiSectionTabKey>('cascata');
+  const [selectedOutflowOrigin, setSelectedOutflowOrigin] = useState<any | null>(null);
 
   const biData = useMemo(
     () =>
@@ -359,10 +361,27 @@ export function CashExecutiveBiDashboard({
               byCategory={biData.outflows.byCategory}
               topOutflows={biData.outflows.topOutflows}
               recurringDebtors={biData.recurringDebtors}
+              onInspectOutflowItem={(o) =>
+                setSelectedOutflowOrigin({
+                  label: o.label,
+                  amountCents: o.amountCents,
+                  isSangria: /SANGRIA/i.test(o.label),
+                  source: `${o.categoryLabel} (Acumulado ${o.count}x)`
+                })
+              }
             />
           )}
         </>
       )}
+
+      <CashOutflowOriginModal
+        isOpen={Boolean(selectedOutflowOrigin)}
+        outflowItem={selectedOutflowOrigin}
+        result={null}
+        parsedFiles={[]}
+        historicalSessions={sessions}
+        onClose={() => setSelectedOutflowOrigin(null)}
+      />
     </div>
   );
 }

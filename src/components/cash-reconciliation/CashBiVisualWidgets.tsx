@@ -801,12 +801,14 @@ export function DrawerOutflowsAndDebtorsCard({
   totalOutflowsCents,
   byCategory,
   topOutflows,
-  recurringDebtors
+  recurringDebtors,
+  onInspectOutflowItem
 }: {
   totalOutflowsCents: number;
   byCategory: CashOutflowCategoryStat[];
   topOutflows: Array<{ name: string; categoryLabel: string; count: number; totalCents: number }>;
   recurringDebtors?: CashMultiSessionBiData['recurringDebtors'];
+  onInspectOutflowItem?: (item: { label: string; amountCents: number; count: number; categoryLabel: string }) => void;
 }) {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -841,13 +843,39 @@ export function DrawerOutflowsAndDebtorsCard({
             ))}
             {topOutflows.length > 0 && (
               <div className="pt-2 border-t border-slate-100 dark:border-[#2a3942] space-y-1 max-h-48 overflow-y-auto">
-                <p className="text-[10px] font-black uppercase text-slate-500 dark:text-[#8696a0]">Principais Lançamentos</p>
-                {topOutflows.slice(0, 8).map((o) => (
-                  <div key={o.name} className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="truncate text-slate-700 dark:text-[#d1d7db]">{o.name} ({o.count}x)</span>
-                    <strong className="tabular-nums text-slate-900 dark:text-white shrink-0">{formatCents(o.totalCents)}</strong>
-                  </div>
-                ))}
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[10px] font-black uppercase text-slate-500 dark:text-[#8696a0]">Principais Lançamentos</p>
+                  {onInspectOutflowItem && (
+                    <span className="text-[10px] font-semibold text-indigo-500 dark:text-indigo-400">Clique p/ detalhar</span>
+                  )}
+                </div>
+                {topOutflows.slice(0, 8).map((o) =>
+                  onInspectOutflowItem ? (
+                    <button
+                      key={o.name}
+                      type="button"
+                      onClick={() =>
+                        onInspectOutflowItem({
+                          label: o.name,
+                          amountCents: o.totalCents,
+                          count: o.count,
+                          categoryLabel: o.categoryLabel
+                        })
+                      }
+                      className="w-full flex items-center justify-between gap-2 text-[11px] text-left rounded-lg px-2 py-1 hover:bg-indigo-500/10 transition-colors group"
+                    >
+                      <span className="truncate text-slate-700 dark:text-[#d1d7db] group-hover:text-indigo-500 dark:group-hover:text-indigo-300">
+                        {o.name} ({o.count}x) <span className="opacity-70 text-[10px]">→</span>
+                      </span>
+                      <strong className="tabular-nums text-slate-900 dark:text-white shrink-0">{formatCents(o.totalCents)}</strong>
+                    </button>
+                  ) : (
+                    <div key={o.name} className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="truncate text-slate-700 dark:text-[#d1d7db]">{o.name} ({o.count}x)</span>
+                      <strong className="tabular-nums text-slate-900 dark:text-white shrink-0">{formatCents(o.totalCents)}</strong>
+                    </div>
+                  )
+                )}
               </div>
             )}
           </div>

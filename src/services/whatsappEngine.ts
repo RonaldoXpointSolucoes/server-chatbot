@@ -115,8 +115,7 @@ export const sendNativeMessage = async (
       headers: { 
         'Content-Type': 'application/json',
         'x-tenant-id': tenantId,
-        'apikey': apiKey,
-        'x-idempotency-key': clientMessageId
+        'apikey': apiKey
       },
       body: JSON.stringify({ method: 'sendMessage', args: [number, { text }], meta: effectiveMeta }),
       signal: controller.signal
@@ -133,8 +132,7 @@ export const sendNativeMessage = async (
           headers: {
             'Content-Type': 'application/json',
             'x-tenant-id': tenantId,
-            'apikey': apiKey,
-            'x-idempotency-key': clientMessageId
+            'apikey': apiKey
           },
           body: JSON.stringify({ method: 'sendMessage', args: [number, { text }], meta: effectiveMeta })
         });

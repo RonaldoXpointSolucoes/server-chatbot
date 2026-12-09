@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   CheckCircle2,
+  AlertTriangle,
   Link2,
   RotateCcw,
   EyeOff,
@@ -21,6 +22,7 @@ import {
   CashMirrorRow,
   CashReconciliationItem,
   CashReconciliationResult,
+  ParsedCashFileResult,
   CashSuggestion,
   formatCents
 } from '../../types/cashReconciliation';
@@ -37,6 +39,8 @@ import {
 } from '../../utils/cashReconciliationServiceHelper.mjs';
 import { CashManualReconciliationTable } from './CashManualReconciliationTable';
 import { CashOperationDetailModal } from './CashOperationDetailModal';
+import { CashOutflowOriginModal } from './CashOutflowOriginModal';
+import type { CashSessionRow } from '../../services/cashReconciliationService';
 import { CashSuggestionCard } from './CashSuggestionCard';
 import {
   evaluateNonPdvTransferCandidate,
@@ -90,10 +94,29 @@ interface ReconciliationBridgeData {
   crossCategoryPairs: NonNullable<CashReconciliationResult['matchedPairs']>;
 }
 
+interface MirrorSaidaDetalhadaItem {
+  label: string;
+  amountCents: number;
+  isSangria: boolean;
+  kind?: string;
+  source?: string;
+  includedInRelConfPagamentos?: boolean;
+  isManualAdjustment?: boolean;
+  direction?: 'outflow' | 'inflow';
+  operator?: string;
+  outflowCategory?: string;
+  detailNote?: string;
+}
+
 interface CashMirrorRowDetailPanelProps {
   row: CashMirrorRow;
   switchableRows?: CashMirrorRow[];
   result: CashReconciliationResult;
+  parsedFiles?: ParsedCashFileResult[];
+  outflowNotesByKey?: Record<string, string>;
+  historicalSessions?: CashSessionRow[];
+  onSaveOutflowNote?: (noteKey: string, note: string) => void;
+  onApplyPreviousFundo?: (cents: number) => void;
   onSelectMirrorKey?: (key: string) => void;
   onConfirmSuggestion: (suggestionId: string) => void;
   onRejectSuggestion: (suggestionId: string) => void;
@@ -110,6 +133,11 @@ export function CashMirrorRowDetailPanel({
   row,
   switchableRows = [],
   result,
+  parsedFiles = [],
+  outflowNotesByKey = {},
+  historicalSessions = [],
+  onSaveOutflowNote,
+  onApplyPreviousFundo,
   onSelectMirrorKey,
   onConfirmSuggestion,
   onRejectSuggestion,
@@ -143,7 +171,7 @@ export function CashMirrorRowDetailPanel({
     systemCategoryItems: CashReconciliationItem[];
     reclassifiedOutItems: CashReconciliationItem[];
     pendingDebtors: Array<{ debtor: string; amountCents: number }>;
-    saidasDetalhadas: Array<{ label: string; amountCents: number; isSangria: boolean; isManualAdjustment?: boolean; direction?: 'outflow' | 'inflow'; operator?: string }>;
+    saidasDetalhadas: MirrorSaidaDetalhadaItem[];
     reconciliationBridge: ReconciliationBridgeData;
   };
 
@@ -171,6 +199,7 @@ export function CashMirrorRowDetailPanel({
     item: CashReconciliationItem;
     paired: CashReconciliationItem[];
   } | null>(null);
+  const [selectedOutflowOrigin, setSelectedOutflowOrigin] = useState<MirrorSaidaDetalhadaItem | null>(null);
 
   const defaultTabArgsRef = useRef({
     diffCents: Number(row.diffCents || 0),
@@ -1420,21 +1449,81 @@ export function CashMirrorRowDetailPanel({
             )}
 
             {/* Específicos das abas Dinheiro / Pendentes */}
+            {row.key === 'saldo_dinheiro' && result.cashDrawerSummary?.drawerDiagnosis?.isSystemNegative && (() => {
+              const diag = result.cashDrawerSummary!.drawerDiagnosis!;
+              return (
+                <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-4 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-black uppercase tracking-wider text-rose-700 dark:text-rose-300 flex items-center gap-1.5">
+                      <AlertTriangle size={14} /> Diagnóstico Saldo Sistema Negativo ({formatCents(diag.systemSaldoCents)})
+                    </span>
+                    {onApplyPreviousFundo && diag.previousSession && diag.previousSession.cashSangriaCents > 0 && !diag.fundoAppliedViaOverride && (
+                      <button
+                        type="button"
+                        onClick={() => onApplyPreviousFundo(diag.previousSession!.cashSangriaCents)}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-black shadow-sm"
+                      >
+                        Aplicar Fundo D-1 ({diag.previousSession.referenceDate}: {formatCents(diag.previousSession.cashSangriaCents)})
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-1 text-slate-700 dark:text-[#d1d7db]">
+                    {diag.reasons.map((r, idx) => (
+                      <p key={`diag_r_${idx}`}>• {r}</p>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
+
             {row.key === 'saldo_dinheiro' &&
               (saidasDetalhadas.length > 0 || (result.cashDrawerSummary?.manualCashAdjustments?.length || 0) > 0) && (
                 <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33]/75 p-4 space-y-2.5">
-                  <p className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-[#aebac1]">
-                    Saídas, Vales, Justificativas e Sangrias Registradas no Turno
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-[#aebac1]">
+                      Saídas, Vales, Justificativas e Sangrias Registradas no Turno
+                    </p>
+                    <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+                      Clique em qualquer card para rastrear o que gerou o valor
+                    </span>
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
                     {saidasDetalhadas
                       .filter((s) => !s.isManualAdjustment)
-                      .map((s, idx) => (
-                        <div key={`det-${idx}`} className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#111b21]">
-                          <span className="text-slate-700 dark:text-[#d1d7db] truncate pr-2">{s.label}</span>
-                          <strong className="text-rose-500 tabular-nums shrink-0 whitespace-nowrap">{`-${formatCents(s.amountCents)}`}</strong>
-                        </div>
-                      ))}
+                      .map((s, idx) => {
+                        const noteKey = `${s.label}|${Math.abs(Number(s.amountCents || 0))}`;
+                        const savedNote = String(outflowNotesByKey?.[noteKey] || '').trim();
+                        return (
+                          <button
+                            key={`det-${idx}`}
+                            type="button"
+                            onClick={() => setSelectedOutflowOrigin(s)}
+                            className="flex flex-col gap-1 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#111b21] border border-transparent hover:border-indigo-500/50 hover:bg-indigo-500/5 text-left transition-all cursor-pointer group"
+                            title="Clique para rastrear origem no Mov.Caixa, Caixa Cego, OFX e histórico"
+                          >
+                            <div className="w-full flex items-center justify-between gap-2">
+                              <span className="text-slate-700 dark:text-[#d1d7db] font-semibold truncate group-hover:text-indigo-500 dark:group-hover:text-indigo-300 transition-colors">
+                                {s.label}
+                              </span>
+                              <strong
+                                className={`tabular-nums shrink-0 whitespace-nowrap ${
+                                  s.isSangria ? 'text-indigo-500 dark:text-indigo-300' : 'text-rose-500'
+                                }`}
+                              >
+                                {`-${formatCents(s.amountCents)}`}
+                              </strong>
+                            </div>
+                            <div className="w-full flex items-center justify-between gap-1.5 text-[10px]">
+                              <span className="text-slate-500 dark:text-[#8696a0] truncate">
+                                {savedNote ? `Obs: ${savedNote}` : s.detailNote || s.source || 'Ver origem'}
+                              </span>
+                              <span className="text-indigo-500 dark:text-indigo-400 font-bold opacity-80 group-hover:opacity-100 shrink-0">
+                                Detalhar →
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
                     {(result.cashDrawerSummary?.manualCashAdjustments || []).map((adj) => {
                       const isInflow = adj.direction === 'inflow';
                       return (
@@ -1529,6 +1618,17 @@ export function CashMirrorRowDetailPanel({
         result={result}
         onReclassifySystemItem={onReclassifySystemItem}
         onClose={() => setInspectedOp(null)}
+      />
+
+      <CashOutflowOriginModal
+        isOpen={Boolean(selectedOutflowOrigin)}
+        outflowItem={selectedOutflowOrigin as any}
+        result={result}
+        parsedFiles={parsedFiles}
+        outflowNotesByKey={outflowNotesByKey}
+        historicalSessions={historicalSessions}
+        onSaveNote={onSaveOutflowNote}
+        onClose={() => setSelectedOutflowOrigin(null)}
       />
     </div>
   );

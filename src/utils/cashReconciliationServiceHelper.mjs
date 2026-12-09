@@ -1,13 +1,17 @@
 /**
  * Helpers puros de serialização, validação e agregação histórica para Conferência de Caixa.
  */
-import { addDaysIso, parseMoneyToCents } from './cashFileParsers.mjs';
+import { addDaysIso, parseMesasTransferidasEntry, parseMoneyToCents } from './cashFileParsers.mjs';
 import {
   DEFAULT_FORMULA_CONFIG,
   classifyOfxCredit,
   evaluateNonPdvTransferCandidate,
   normalizePdvPayment
 } from './cashFormulaRules.mjs';
+import {
+  findMatchingPdvOperationsForAudit,
+  normalizeOrderNumber
+} from './cashOperationItemsHelper.mjs';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -2513,7 +2517,7 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
     Number(pixBreakdown.c6PayPostCutoffCents || 0) > 0;
 
   const missingDrawerInput = Boolean(
-    cashRow && drawer.countedCents == null && !cashRow.hasRealInput && cashRow.systemCents > 0
+    cashRow && drawer.countedCents == null && !cashRow.hasRealInput && cashRow.systemCents !== 0
   );
   const missingAcquirers = Boolean(
     cartaoRow && cartaoRow.systemCents > 0 && cartaoRow.realCents === 0 && !hasAcquirerFiles
@@ -2627,12 +2631,26 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
       const canConfirmZeroDrawer = Boolean(
         drawer.countedCents == null && !row.hasRealInput && Number(drawer.sangriaCents || 0) >= 0
       );
+      const sysVal = Number(row?.systemCents || 0);
+      const diag = drawer?.drawerDiagnosis || null;
+      const badgeLabel = canConfirmZeroDrawer
+        ? 'Confirmar Gaveta'
+        : sysVal < 0
+          ? (diag?.missingInitialFund ? 'Sistema Negativo • Sem Fundo' : 'Sistema Negativo')
+          : Math.abs(diff) <= 10
+            ? 'Gaveta OK'
+            : diff > 0
+              ? 'Sobra em Gaveta'
+              : 'Falta em Gaveta';
+      const hint = canConfirmZeroDrawer
+        ? `Sangria ${formatExpressBrl(drawer.sangriaCents || 0)} lida da fita — informe contado ou clique "Só Sangria".`
+        : sysVal < 0
+          ? `Saldo Sistema negativo (${formatExpressBrl(sysVal)})${diag?.missingInitialFund ? ' com Suprimento/Fundo inicial R$ 0,00' : ''}. Confira saídas e suprimento inicial.`
+          : `Dinheiro líquido esperado pós-sangria e saídas confrontado com a contagem física.`;
       rowValidations[key] = {
         status: canConfirmZeroDrawer ? 'uninformed' : (Math.abs(diff) <= 10 ? 'ok' : diff > 0 ? 'surplus' : 'shortage'),
-        badgeLabel: canConfirmZeroDrawer ? 'Confirmar Gaveta' : (Math.abs(diff) <= 10 ? 'Gaveta OK' : diff > 0 ? 'Sobra em Gaveta' : 'Falta em Gaveta'),
-        hint: canConfirmZeroDrawer
-          ? `Sangria ${formatExpressBrl(drawer.sangriaCents || 0)} lida da fita — informe contado ou clique "Só Sangria".`
-          : `Dinheiro líquido esperado pós-sangria e saídas confrontado com a contagem física.`,
+        badgeLabel,
+        hint,
         canConfirmSystem: false,
         canConfirmZeroDrawer
       };
@@ -2888,6 +2906,18 @@ export function reprocessParsedFilesForRecalculation(parsedFiles = [], rulesConf
       };
     }
 
+    if (file.fileType === 'fechamento_resumo_txt') {
+      const summary = file.summary ? { ...file.summary } : {};
+      if (Array.isArray(summary.mesasTransferidas)) {
+        summary.mesasTransferidas = summary.mesasTransferidas.map((entry) => parseMesasTransferidasEntry(entry));
+      }
+      return {
+        ...file,
+        rows: rows.map((r) => (r && typeof r === 'object' ? { ...r } : r)),
+        summary
+      };
+    }
+
     return {
       ...file,
       rows: rows.map((r) => (r && typeof r === 'object' ? { ...r } : r)),
@@ -2895,3 +2925,380 @@ export function reprocessParsedFilesForRecalculation(parsedFiles = [], rulesConf
     };
   });
 }
+
+function normalizeOutflowSearchText(text) {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function inferOutflowCategory(outflowItem = {}) {
+  if (outflowItem?.outflowCategory) return String(outflowItem.outflowCategory);
+  if (outflowItem?.isSangria) return 'sangria';
+  if (outflowItem?.isManualAdjustment) return 'ajuste_manual';
+  const kind = String(outflowItem?.kind || '').toLowerCase();
+  if (kind === 'justificativa') return 'justificativa';
+  if (kind === 'sangria_intermediaria' || kind === 'sangria_fechamento') return 'sangria';
+  const upper = normalizeOutflowSearchText(outflowItem?.label || '');
+  if (upper.includes('SANGRIA')) return 'sangria';
+  if (upper.includes('VALE') || upper.includes('ADIANT')) return 'vale_funcionario';
+  if (upper.includes('CONTA') || upper.includes('PAGAR') || upper.includes('FORNECEDOR') || upper.includes('BOLETO') || upper.includes('NF')) {
+    return 'conta_pagar';
+  }
+  return 'outras_saidas';
+}
+
+export function collectHistoricalOutflowNotes(sessions = []) {
+  const notesByKey = {};
+  const list = Array.isArray(sessions) ? sessions : [];
+  const sorted = [...list].sort((a, b) =>
+    String(b?.reference_date || b?.referenceDate || '').localeCompare(String(a?.reference_date || a?.referenceDate || ''))
+  );
+
+  for (const s of sorted) {
+    const manualNotes = s?.manual_inputs?.outflowNotesByKey || s?.manualInputs?.outflowNotesByKey;
+    if (!manualNotes || typeof manualNotes !== 'object') continue;
+    const referenceDate = String(s?.reference_date || s?.referenceDate || '');
+    const operatorName = String(s?.operator_name || s?.operatorName || '');
+    for (const [key, rawNote] of Object.entries(manualNotes)) {
+      const note = String(rawNote || '').trim();
+      if (!note) continue;
+      const parts = String(key).split('|');
+      const label = parts[0] || key;
+      const amountCents = parts.length > 1 ? Number(parts[1] || 0) : 0;
+      if (!notesByKey[key]) notesByKey[key] = [];
+      const already = notesByKey[key].some((x) => x.note === note && x.referenceDate === referenceDate);
+      if (!already) {
+        notesByKey[key].push({
+          key,
+          note,
+          referenceDate,
+          operatorName,
+          label,
+          amountCents: Number.isFinite(amountCents) ? amountCents : 0
+        });
+      }
+    }
+  }
+  return { notesByKey };
+}
+
+export function buildBlindCloseReportSummary(parsedFiles = [], result = {}) {
+  const files = Array.isArray(parsedFiles) ? parsedFiles : [];
+  const resumoFiles = files.filter((f) => f?.fileType === 'fechamento_resumo_txt');
+  const primary = resumoFiles.find((f) => f?.status === 'ok' && f?.summary) || resumoFiles[0] || null;
+  if (!primary || !primary.summary) {
+    return {
+      hasBlindClose: false,
+      fileName: '',
+      header: {
+        storeName: '',
+        operatorName: '',
+        turnLabel: '',
+        machineName: '',
+        startTime: '',
+        endTime: '',
+        periodDate: String(result?.referenceDate || '')
+      },
+      cascade: {
+        faturamentoBrutoCents: 0,
+        descontosCents: 0,
+        pendentesCents: 0,
+        consumoInternoCents: 0,
+        consumoInternoCustoCents: 0,
+        faturamentoLiquidoCents: 0,
+        suprimentoCaixaCents: 0,
+        receitaCents: 0,
+        pagamentoFornecedoresCents: 0,
+        saldoFinalCents: 0
+      },
+      controleRows: [],
+      controleTotalRow: null,
+      discounts: [],
+      transfers: [],
+      reopenedTables: [],
+      mesasEvents: [],
+      internalConsumptionItems: []
+    };
+  }
+
+  const s = primary.summary || {};
+  const systemItems = Array.isArray(result?.systemItems) ? result.systemItems : [];
+  const rawDiscounts = Array.isArray(s.caixaDescontos) ? s.caixaDescontos : [];
+  const discounts = rawDiscounts.map((d, idx) => {
+    const pedido = normalizeOrderNumber(d?.pedido || d?.orderNumber || '');
+    const mod = String(d?.mod || '').trim();
+    const hora = String(d?.hora || '').trim();
+    const discountCents = Number(d?.discountCents || 0);
+    const matchedOperations = findMatchingPdvOperationsForAudit({
+      systemItems,
+      orderNumber: pedido,
+      moduleHint: mod,
+      timeStr: hora
+    });
+    return {
+      id: `disc_${idx}_${pedido || 'sem_ped'}`,
+      pedido: pedido || String(d?.pedido || ''),
+      mod,
+      hora,
+      discountCents,
+      rawLine: String(d?.rawLine || ''),
+      matchedOperation: matchedOperations[0] || null,
+      matchedOperations
+    };
+  });
+
+  const rawMesas = Array.isArray(s.mesasTransferidas) ? s.mesasTransferidas : [];
+  const mesasEvents = rawMesas.map((entry, idx) => {
+    const parsed = typeof entry === 'object' && entry !== null && entry.kind
+      ? entry
+      : parseMesasTransferidasEntry(entry);
+    const matchedOperations = findMatchingPdvOperationsForAudit({
+      systemItems,
+      orderNumber: parsed.orderNumber,
+      table: parsed.toTable || parsed.table,
+      extraTables: parsed.fromTable ? [parsed.fromTable] : []
+    });
+    return {
+      id: `mesa_ev_${idx}`,
+      ...parsed,
+      matchedOperation: matchedOperations[0] || null,
+      matchedOperations
+    };
+  });
+
+  const transfers = mesasEvents.filter((m) => m.kind === 'transfer');
+  const reopenedTables = mesasEvents.filter((m) => m.kind !== 'transfer');
+
+  const internalConsumptionItems = systemItems.filter((item) => {
+    const sub = String(item?.metadata?.subType || '').toLowerCase();
+    const cat = String(item?.category || '').toLowerCase();
+    const desc = String(item?.description || '').toLowerCase();
+    return sub === 'consumo_interno' || cat === 'consumo_interno' || desc.includes('consumo interno');
+  });
+
+  const controleRows = Array.isArray(s.controleRows)
+    ? s.controleRows.map((row) => ({
+        method: String(row?.method || '').toUpperCase(),
+        sistemaCents: Number(row?.sistemaCents || 0),
+        informadoCents: Number(row?.informadoCents || 0),
+        diffCents: Number(row?.diffCents != null ? row.diffCents : Number(row?.informadoCents || 0) - Number(row?.sistemaCents || 0))
+      }))
+    : [];
+
+  return {
+    hasBlindClose: true,
+    fileName: String(primary.fileName || ''),
+    header: {
+      storeName: String(s.storeName || ''),
+      operatorName: String(s.operatorName || ''),
+      turnLabel: String(s.turnLabel || ''),
+      machineName: String(s.machineName || ''),
+      startTime: String(s.startTime || ''),
+      endTime: String(s.endTime || ''),
+      periodDate: String(primary.periodStart || result?.referenceDate || '')
+    },
+    cascade: {
+      faturamentoBrutoCents: Number(s.faturamentoBrutoCents ?? s.faturamentoCents ?? 0),
+      descontosCents: Number(s.descontosCents || 0),
+      pendentesCents: Number(s.pendentesCents || 0),
+      consumoInternoCents: Number(s.consumoInternoCents || 0),
+      consumoInternoCustoCents: Number(s.consumoInternoCustoCents || 0),
+      faturamentoLiquidoCents: Number(s.faturamentoLiquidoCents || 0),
+      suprimentoCaixaCents: Number(s.suprimentoCaixaCents ?? s.fundoCaixaCents ?? 0),
+      receitaCents: Number(s.receitaCents || 0),
+      pagamentoFornecedoresCents: Number(s.pagamentoFornecedoresCents || 0),
+      saldoFinalCents: Number(s.saldoFinalCents || 0)
+    },
+    controleRows,
+    controleTotalRow: s.controleTotalRow || null,
+    discounts,
+    transfers,
+    reopenedTables,
+    mesasEvents,
+    internalConsumptionItems
+  };
+}
+
+export function buildOutflowOriginReport(
+  outflowItem = {},
+  result = {},
+  parsedFiles = [],
+  outflowNotesByKey = {},
+  historicalSessions = []
+) {
+  const label = String(outflowItem?.label || 'Saída sem título');
+  const amountCents = Math.abs(Number(outflowItem?.amountCents || 0));
+  const noteKey = `${label}|${amountCents}`;
+  const savedNote = String(outflowNotesByKey?.[noteKey] || '').trim();
+  const detailNote = String(outflowItem?.detailNote || '').trim();
+  const outflowCategory = inferOutflowCategory(outflowItem);
+  const files = Array.isArray(parsedFiles) ? parsedFiles : [];
+
+  const reportOrigins = [];
+  if (outflowItem?.source) {
+    reportOrigins.push({
+      reportName: String(outflowItem.source),
+      fileType: outflowItem.isManualAdjustment ? 'manual' : 'parsed',
+      detail: outflowItem.includedInRelConfPagamentos
+        ? 'Registrado na fita e já somado em SAÍDAS/PAGAMENTOS do RelConferencia.'
+        : 'Lançado como item isolado fora de SAÍDAS/PAGAMENTOS automáticas do RelConferencia.',
+      amountCents
+    });
+  }
+
+  const labelNorm = normalizeOutflowSearchText(label);
+  const labelTokens = labelNorm.split(' ').filter((t) => t.length >= 3 && !['REF', 'EM', 'DE', 'DA', 'DO', 'NO', 'NA', 'COM', 'PARA', 'BAIXA', 'CONTAS', 'PAGAR'].includes(t));
+
+  for (const f of files) {
+    if (!f || f.status !== 'ok') continue;
+    const s = f.summary || {};
+    if (f.fileType === 'fechamento_txt') {
+      const candidates = [
+        ...(Array.isArray(s.saidasRows) ? s.saidasRows : []),
+        ...(Array.isArray(s.sangriasRows) ? s.sangriasRows : [])
+      ];
+      for (const row of candidates) {
+        const rowAmt = Math.abs(Number(row?.amountCents || 0));
+        const rowNorm = normalizeOutflowSearchText(row?.label || '');
+        if (Math.abs(rowAmt - amountCents) <= 5 && (rowNorm === labelNorm || labelNorm.includes(rowNorm) || rowNorm.includes(labelNorm))) {
+          reportOrigins.push({
+            reportName: f.fileName || 'Mov. de Caixa TXT',
+            fileType: f.fileType,
+            detail: row?.detailNote
+              ? `${row.label} (${row.detailNote})`
+              : `${row.label} — constante no bloco de saídas do TXT`,
+            amountCents: rowAmt
+          });
+        }
+      }
+    } else if (f.fileType === 'rel_conferencia') {
+      if (outflowItem?.includedInRelConfPagamentos && Number(s.saidasPagamentosCents || 0) > 0) {
+        reportOrigins.push({
+          reportName: f.fileName || 'RelConferencia',
+          fileType: f.fileType,
+          detail: `Incluso no subtotal Saídas / Pagamentos (${formatExpressBrl(s.saidasPagamentosCents)})`,
+          amountCents: Number(s.saidasPagamentosCents)
+        });
+      } else if (outflowItem?.isSangria && Number(s.sangriaCents || 0) > 0) {
+        reportOrigins.push({
+          reportName: f.fileName || 'RelConferencia',
+          fileType: f.fileType,
+          detail: `Compõe Sangrias / Retiradas do RelConferencia (${formatExpressBrl(s.sangriaCents)})`,
+          amountCents: Number(s.sangriaCents)
+        });
+      }
+    } else if (f.fileType === 'fechamento_resumo_txt') {
+      const fornCents = Number(s.pagamentoFornecedoresCents || 0);
+      if (outflowCategory === 'conta_pagar' && fornCents > 0) {
+        reportOrigins.push({
+          reportName: f.fileName || 'Fita Caixa Cego',
+          fileType: f.fileType,
+          detail: `Total "5. PAGAMENTO A FORNECEDORES" do turno: ${formatExpressBrl(fornCents)}`,
+          amountCents: fornCents
+        });
+      } else if (outflowCategory === 'sangria' && Array.isArray(s.controleRows)) {
+        const sangRow = s.controleRows.find((r) => String(r?.method || '').toUpperCase().includes('SANGRIA'));
+        if (sangRow) {
+          reportOrigins.push({
+            reportName: f.fileName || 'Fita Caixa Cego',
+            fileType: f.fileType,
+            detail: `CONTROLE SANGRIA — Sistema ${formatExpressBrl(sangRow.sistemaCents)} × Informado ${formatExpressBrl(sangRow.informadoCents)}`,
+            amountCents: Number(sangRow.informadoCents || sangRow.sistemaCents || 0)
+          });
+        }
+      }
+    }
+  }
+
+  const debitAuditItems = Array.isArray(result?.debitAuditItems) ? result.debitAuditItems : [];
+  const ofxMatchingDebits = [];
+  const ofxNearDebits = [];
+  for (const deb of debitAuditItems) {
+    const debAbs = Math.abs(Number(deb?.amountCents || 0));
+    if (debAbs <= 0) continue;
+    const diff = Math.abs(debAbs - amountCents);
+    if (diff <= 200) {
+      ofxMatchingDebits.push({
+        ...deb,
+        absAmountCents: debAbs,
+        diffCents: diff,
+        matchStrength: diff <= 5 ? 'exact' : 'close'
+      });
+    } else if (diff <= Math.max(2000, Math.round(amountCents * 0.25))) {
+      ofxNearDebits.push({
+        ...deb,
+        absAmountCents: debAbs,
+        diffCents: diff
+      });
+    }
+  }
+  ofxMatchingDebits.sort((a, b) => a.diffCents - b.diffCents);
+  ofxNearDebits.sort((a, b) => a.diffCents - b.diffCents);
+
+  const debtors = Array.isArray(result?.financialMetrics?.pendingDebtors)
+    ? result.financialMetrics.pendingDebtors
+    : [];
+  const employeeMatches = [];
+  if (outflowCategory === 'vale_funcionario' || labelTokens.length > 0) {
+    for (const d of debtors) {
+      const dNorm = normalizeOutflowSearchText(d?.debtor || '');
+      if (labelTokens.some((t) => dNorm.includes(t))) {
+        employeeMatches.push({
+          debtor: String(d?.debtor || ''),
+          amountCents: Number(d?.amountCents || 0),
+          matchReason: 'Mesmo colaborador/nome encontrado em Devedores Pendentes do dia'
+        });
+      }
+    }
+  }
+
+  const { notesByKey } = collectHistoricalOutflowNotes(historicalSessions);
+  const historicalNoteSuggestions = [...(notesByKey[noteKey] || [])];
+  if (historicalNoteSuggestions.length === 0 && labelTokens.length > 0) {
+    for (const [k, list] of Object.entries(notesByKey)) {
+      const kNorm = normalizeOutflowSearchText(k);
+      if (labelTokens.some((t) => kNorm.includes(t))) {
+        for (const item of list) {
+          if (historicalNoteSuggestions.length >= 5) break;
+          historicalNoteSuggestions.push(item);
+        }
+      }
+    }
+  }
+
+  let guidance = '';
+  if (outflowCategory === 'conta_pagar') {
+    guidance =
+      'No PDV, "Baixa em Contas a Pagar Ref." representa um pagamento quitado com dinheiro vivo da gaveta durante o turno (ex: fornecedor, hortifruti, motoboy ou boleto). O PDV não grava o nome do fornecedor nesta linha da fita — registre abaixo na nota para histórico gerencial e compare com os débitos do OFX ao lado.';
+  } else if (outflowCategory === 'vale_funcionario') {
+    guidance =
+      'Adiantamento/vale retirado da gaveta para colaborador em espécie. Verifique se foi lançado como "Vale" no PDV ou se houve débito/acerto em pendências.';
+  } else if (outflowCategory === 'sangria') {
+    guidance =
+      'Sangria ou retirada de fechamento (CX. RET) conferida na fita. O valor líquido retirado sai da gaveta para o envelope/cofre e entra como Valor Contado/Sangria.';
+  } else {
+    guidance =
+      'Saída/movimentação registrada na gaveta de dinheiro. Adicione uma observação operacional para documentar a origem deste lançamento nos próximos fechamentos.';
+  }
+
+  return {
+    label,
+    amountCents,
+    outflowCategory,
+    detailNote,
+    savedNote,
+    noteKey,
+    reportOrigins,
+    ofxMatchingDebits: ofxMatchingDebits.slice(0, 6),
+    ofxNearDebits: ofxNearDebits.slice(0, 6),
+    employeeMatches,
+    historicalNoteSuggestions: historicalNoteSuggestions.slice(0, 5),
+    guidance
+  };
+}
+

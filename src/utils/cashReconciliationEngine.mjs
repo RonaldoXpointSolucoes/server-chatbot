@@ -370,6 +370,45 @@ function formatBrlDiagnostic(cents) {
   return `R$ ${intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '.')},${decPart}`;
 }
 
+function formatSignedBrlDiagnostic(cents) {
+  const n = Math.round(Number(cents || 0));
+  return `${n < 0 ? '-' : ''}${formatBrlDiagnostic(n)}`;
+}
+
+function resolvePreviousSessionContext({ previousSessions = [], previousSessionContext = null, targetReferenceDate = '' }) {
+  if (previousSessionContext && typeof previousSessionContext === 'object') {
+    const sangria = Number(previousSessionContext.cashSangriaCents ?? previousSessionContext.cash_sangria_cents ?? 0);
+    if (sangria > 0) {
+      return {
+        referenceDate: String(previousSessionContext.referenceDate || previousSessionContext.reference_date || ''),
+        cashSangriaCents: sangria,
+        operatorName: previousSessionContext.operatorName || previousSessionContext.operator_name || ''
+      };
+    }
+  }
+  const ref = String(targetReferenceDate || '').slice(0, 10);
+  if (!ref || !Array.isArray(previousSessions) || previousSessions.length === 0) return null;
+  const candidates = previousSessions
+    .filter((s) => {
+      if (!s) return false;
+      const d = String(s.reference_date || s.referenceDate || '').slice(0, 10);
+      const sangria = Number(s.cash_sangria_cents ?? s.cashSangriaCents ?? 0);
+      return Boolean(d) && d < ref && sangria > 0;
+    })
+    .sort((a, b) =>
+      String(b.reference_date || b.referenceDate || '').localeCompare(
+        String(a.reference_date || a.referenceDate || '')
+      )
+    );
+  if (candidates.length === 0) return null;
+  const best = candidates[0];
+  return {
+    referenceDate: String(best.reference_date || best.referenceDate || '').slice(0, 10),
+    cashSangriaCents: Number(best.cash_sangria_cents ?? best.cashSangriaCents ?? 0),
+    operatorName: best.operator_name || best.operatorName || ''
+  };
+}
+
 function buildProximityDigitalSuggestions({
   systemItems,
   realItems,
@@ -820,13 +859,16 @@ function computeBaseCashDrawerSummary({
   pdvFile,
   pdvTotals,
   manualInputs,
-  reclassifiedDeltaByCat
+  reclassifiedDeltaByCat,
+  previousSessionContext = null
 }) {
   const relSys = relConfFile?.summary?.systemRows || {};
   const relCash = relConfFile?.summary?.cashBlock || {};
   const txtSum = txtFile?.summary || {};
+  const cegoSum = summaryTxtFile?.summary || {};
   const outflowClassification = classifyTxtDrawerOutflows({ txtSum, relCash, summaryTxtFile });
 
+  const baseFundoManhaCents = relCash.fundoManhaCents ?? txtSum.fundoCaixaCents ?? 0;
   const baseFundoNoiteCents = relCash.fundoNoiteCents ?? 0;
   const baseOutrasEntradasCents = relCash.outrasEntradasCents ?? 0;
   const baseSaidasPagamentosCents = outflowClassification.saidasPagamentosCents;
@@ -840,7 +882,7 @@ function computeBaseCashDrawerSummary({
     outflowDetails: manualOutflowDetails
   } = summarizeManualCashAdjustments(manualInputs);
 
-  const fundoManhaCents = relCash.fundoManhaCents ?? txtSum.fundoCaixaCents ?? 0;
+  const fundoManhaCents = manualInputs.fundoManhaOverrideCents ?? baseFundoManhaCents;
   const vendaDinheiroCents = Math.max(
     0,
     (pdvFile ? pdvTotals.dinheiro : relCash.vendaDinheiroCents ?? 0) + reclassifiedDeltaByCat.dinheiro
@@ -856,6 +898,7 @@ function computeBaseCashDrawerSummary({
   const outrasSaidasCents = (manualInputs.outrasSaidasOverrideCents ?? baseOutrasSaidasCents) + manualOutflowsCents;
 
   const drawerManualDeltaCents =
+    (fundoManhaCents - baseFundoManhaCents) +
     (fundoNoiteCents - baseFundoNoiteCents) +
     (outrasEntradasCents - baseOutrasEntradasCents) -
     (saidasPagamentosCents - baseSaidasPagamentosCents) -
@@ -900,18 +943,108 @@ function computeBaseCashDrawerSummary({
       ? countedCents + Math.max(0, sangriaCents - sangriaRelConfCents)
       : (relConfFile?.summary?.realRows?.saldo_dinheiro ?? null);
 
-  const sysSaldoDinheiro = Math.max(
-    0,
+  // Preserva saldo negativo do Sistema no PDV (ex: -R$ 159,23 quando saídas superam vendas + fundo = R$ 0,00)
+  const sysSaldoDinheiro =
     relSys.saldo_dinheiro !== undefined
       ? relSys.saldo_dinheiro + reclassifiedDeltaByCat.dinheiro + drawerManualDeltaCents
-      : expectedTotalCents
-  );
+      : expectedTotalCents;
 
   const effectiveCashReal = overrides.saldo_dinheiro !== undefined ? overrides.saldo_dinheiro : cashRealMirrorCents;
   const hasCashRealInformed = countedCents !== null || overrides.saldo_dinheiro !== undefined;
   const hasCashRealForCoherence = effectiveCashReal !== null && effectiveCashReal !== undefined;
   const baseDrawerDiffCents =
     hasCashRealForCoherence ? effectiveCashReal - sysSaldoDinheiro : 0;
+
+  const txtSaldoDinheiroCents = txtSum.saldoDinheiroCents ?? null;
+  const txtFundoCaixaCents = Number(txtSum.fundoCaixaCents || 0);
+  const suprimentoCegoCents = Number(cegoSum.suprimentoCaixaCents || 0);
+  const cegoDinheiroSistemaCents =
+    outflowClassification?.caixaCegoDinheiro?.sistemaCents ?? null;
+  const cegoSaldoFinalCents =
+    cegoSum.saldoFinalCents !== undefined ? Number(cegoSum.saldoFinalCents) : null;
+
+  const isSystemNegative = sysSaldoDinheiro < 0;
+  const isExpectedAfterSangriaNegative = expectedAfterSangriaCents < 0;
+  const isTxtSaldoNegative = txtSaldoDinheiroCents !== null && txtSaldoDinheiroCents < 0;
+  const hasCashActivity =
+    vendaDinheiroCents > 0 ||
+    saidasPagamentosCents > 0 ||
+    sangriaIntermediariaCents > 0 ||
+    sangriaCents > 0 ||
+    (effectiveCashReal || 0) > 0;
+  const missingInitialFund =
+    hasCashActivity &&
+    baseFundoManhaCents === 0 &&
+    fundoManhaCents === 0 &&
+    txtFundoCaixaCents === 0 &&
+    suprimentoCegoCents === 0;
+
+  let prevSessionDiag = null;
+  if (previousSessionContext && previousSessionContext.cashSangriaCents > 0) {
+    const simulatedSystemCents =
+      fundoManhaCents === 0
+        ? sysSaldoDinheiro + previousSessionContext.cashSangriaCents
+        : sysSaldoDinheiro;
+    const simulatedDiffCents = hasCashRealForCoherence
+      ? Number(effectiveCashReal) - simulatedSystemCents
+      : null;
+    prevSessionDiag = {
+      referenceDate: previousSessionContext.referenceDate,
+      cashSangriaCents: previousSessionContext.cashSangriaCents,
+      operatorName: previousSessionContext.operatorName || '',
+      simulatedSystemCents,
+      simulatedDiffCents
+    };
+  }
+
+  const reasons = [];
+  if (isSystemNegative) {
+    reasons.push({
+      code: 'negative_system_balance',
+      title: `Saldo em Dinheiro no PDV ficou negativo (${formatSignedBrlDiagnostic(sysSaldoDinheiro)})`,
+      detail: `Entradas (${formatBrlDiagnostic(fundoManhaCents + vendaDinheiroCents)}) não cobriram as saídas/sangria do turno (${formatBrlDiagnostic(saidasPagamentosCents + sangriaIntermediariaToSubtract)}). Como Real foi ${formatBrlDiagnostic(effectiveCashReal || 0)}, a diferença real Real − Sistema é +${formatBrlDiagnostic((effectiveCashReal || 0) - sysSaldoDinheiro)}.`
+    });
+  }
+  if (missingInitialFund) {
+    reasons.push({
+      code: 'missing_initial_fund',
+      title: 'Fundo de Caixa / Suprimento Inicial veio R$ 0,00 neste fechamento',
+      detail: 'RelConferencia, Fita Mov.Caixa e Caixa Cego registraram abertura zerada (R$ 0,00). Se havia troco na gaveta ao abrir o caixa, a falta desse lançamento derruba o Saldo Sistema e infla uma sobra artificial igual ao fundo esquecido.'
+    });
+  }
+  if (prevSessionDiag && missingInitialFund && prevSessionDiag.simulatedDiffCents !== null) {
+    reasons.push({
+      code: 'previous_day_fund_match',
+      title: `Fechamento anterior (${formatIsoBr(prevSessionDiag.referenceDate)}) deixou ${formatBrlDiagnostic(prevSessionDiag.cashSangriaCents)} em SANGRIA CX. RET`,
+      detail: `Se os ${formatBrlDiagnostic(prevSessionDiag.cashSangriaCents)} do dia anterior fossem lançados como Fundo Inicial hoje, o Saldo Sistema subiria para ${formatSignedBrlDiagnostic(prevSessionDiag.simulatedSystemCents)} e a diferença cairia para ${prevSessionDiag.simulatedDiffCents > 0 ? '+' : ''}${formatSignedBrlDiagnostic(prevSessionDiag.simulatedDiffCents)}.`
+    });
+  }
+  if (isTxtSaldoNegative) {
+    reasons.push({
+      code: 'txt_negative_tape',
+      title: `Fita Mov.Caixa (.txt) aponta SALDO DINHEIRO negativo (${formatSignedBrlDiagnostic(txtSaldoDinheiroCents)})`,
+      detail: `Na Fita Mov.Caixa, as saídas brutas somaram ${formatBrlDiagnostic(txtSum.saidasTotalCents || (sangriaCents + sangriaIntermediariaCents + saidasPagamentosCents))}, deixando saldo operacional em ${formatSignedBrlDiagnostic(txtSaldoDinheiroCents)}${isExpectedAfterSangriaNegative ? ` e saldo pós-sangria em ${formatSignedBrlDiagnostic(expectedAfterSangriaCents)}` : ''}.`
+    });
+  }
+
+  const drawerDiagnosis = {
+    isSystemNegative,
+    isExpectedAfterSangriaNegative,
+    isTxtSaldoNegative,
+    missingInitialFund,
+    fundoAppliedViaOverride: manualInputs.fundoManhaOverrideCents !== undefined && manualInputs.fundoManhaOverrideCents !== null,
+    baseFundoManhaCents,
+    fundoManhaAppliedCents: fundoManhaCents,
+    txtFundoCaixaCents,
+    suprimentoCegoCents,
+    systemSaldoCents: sysSaldoDinheiro,
+    expectedAfterSangriaCents,
+    txtSaldoDinheiroCents,
+    cegoDinheiroSistemaCents,
+    cegoSaldoFinalCents,
+    previousSession: prevSessionDiag,
+    reasons
+  };
 
   return {
     relSys,
@@ -922,6 +1055,7 @@ function computeBaseCashDrawerSummary({
     manualOutflowsCents,
     manualInflowsCents,
     manualOutflowDetails,
+    baseFundoManhaCents,
     fundoManhaCents,
     vendaDinheiroCents,
     fundoNoiteCents,
@@ -942,7 +1076,8 @@ function computeBaseCashDrawerSummary({
     sysSaldoDinheiro,
     hasCashRealInformed,
     hasCashRealForCoherence,
-    baseDrawerDiffCents
+    baseDrawerDiffCents,
+    drawerDiagnosis
   };
 }
 
@@ -1647,6 +1782,7 @@ function buildPeriodDiagnostics({
   cashRealMirrorCents = null,
   expectedAfterSangriaCents,
   sysSaldoDinheiro,
+  drawerDiagnosis = null,
   sysCartao,
   sysPix = 0,
   realCartaoCents = 0,
@@ -1812,12 +1948,26 @@ function buildPeriodDiagnostics({
       title: 'Saldo em dinheiro na gaveta zerado',
       message: `A Fita Mov.Caixa (.txt) informa saldo esperado de ${formatBrlDiagnostic(txtSum.saldoDinheiroCents)} (restando ${formatBrlDiagnostic(expectedAfterSangriaCents)} após sangria), enquanto o campo "Dinheiro Contado" está com R$ 0,00. Confira a contagem física na aba Espelho.`
     });
-  } else if (sysSaldoDinheiro > 0 && countedCents === null && relConfFile?.summary?.realRows?.saldo_dinheiro === undefined) {
+  } else if (sysSaldoDinheiro !== 0 && countedCents === null && relConfFile?.summary?.realRows?.saldo_dinheiro === undefined) {
     validationWarnings.push({
       code: 'cash_drawer_uninformed',
       severity: 'info',
       title: 'Falta informar o dinheiro contado na gaveta',
-      message: `Informe na aba Espelho quanto havia na gaveta após sangria (esperado pelo sistema: ${formatBrlDiagnostic(expectedAfterSangriaCents)}).`
+      message: `Informe na aba Espelho quanto havia na gaveta após sangria (esperado pelo sistema: ${formatSignedBrlDiagnostic(expectedAfterSangriaCents)}).`
+    });
+  }
+
+  if (drawerDiagnosis && (drawerDiagnosis.isSystemNegative || (drawerDiagnosis.missingInitialFund && realCashGapCents >= 5000))) {
+    const prevPart = drawerDiagnosis.previousSession
+      ? ` O caixa anterior (${formatIsoBr(drawerDiagnosis.previousSession.referenceDate)}) encerrou com ${formatBrlDiagnostic(drawerDiagnosis.previousSession.cashSangriaCents)} em SANGRIA CX. RET (com esse fundo inicial, a diferença cairia para ${drawerDiagnosis.previousSession.simulatedDiffCents > 0 ? '+' : ''}${formatSignedBrlDiagnostic(drawerDiagnosis.previousSession.simulatedDiffCents)}).`
+      : '';
+    validationWarnings.push({
+      code: 'cash_drawer_negative_balance',
+      severity: 'error',
+      title: drawerDiagnosis.isSystemNegative
+        ? `Sistema Dinheiro negativo (${formatSignedBrlDiagnostic(drawerDiagnosis.systemSaldoCents)})${drawerDiagnosis.missingInitialFund ? ' • Sem Fundo de Caixa Inicial' : ''}`
+        : 'Gaveta sem Fundo de Caixa Inicial (R$ 0,00)',
+      message: `${drawerDiagnosis.missingInitialFund ? 'Fundo de Caixa / Suprimento veio R$ 0,00 no PDV/TXT enquanto houve saídas/sangrias na gaveta.' : 'As saídas em dinheiro superaram as entradas no PDV.'}${drawerDiagnosis.txtSaldoDinheiroCents !== null && drawerDiagnosis.txtSaldoDinheiroCents < 0 ? ` Fita Mov.Caixa aponta ${formatSignedBrlDiagnostic(drawerDiagnosis.txtSaldoDinheiroCents)}.` : ''}${prevPart}`
     });
   }
 
@@ -2101,7 +2251,9 @@ export function runCashReconciliation({
   rulesConfig = DEFAULT_FORMULA_CONFIG,
   manualInputs = {},
   manualResolutions = [],
-  companyRoutineProfile = null
+  companyRoutineProfile = null,
+  previousSessions = [],
+  previousSessionContext = null
 }) {
   const cfg = { ...DEFAULT_FORMULA_CONFIG, ...(rulesConfig || {}) };
   const tol = Number.isFinite(cfg.amountToleranceCents) ? cfg.amountToleranceCents : 1;
@@ -2985,6 +3137,11 @@ export function runCashReconciliation({
   realItems = utcLeakResult.filteredRealItems;
 
   // Base única de gaveta em Dinheiro para coerência no Passe 4 e consolidação do Passe 5
+  const resolvedPreviousSession = resolvePreviousSessionContext({
+    previousSessions,
+    previousSessionContext,
+    targetReferenceDate: periodSpec.targetStartDate
+  });
   const baseCashDrawer = computeBaseCashDrawerSummary({
     relConfFile,
     txtFile,
@@ -2992,7 +3149,8 @@ export function runCashReconciliation({
     pdvFile,
     pdvTotals,
     manualInputs,
-    reclassifiedDeltaByCat
+    reclassifiedDeltaByCat,
+    previousSessionContext: resolvedPreviousSession
   });
 
   // 4. Passe 4 — Sugestões: Trocas de forma de pagamento & Split 1:N / N:1
@@ -3480,6 +3638,7 @@ export function runCashReconciliation({
     cashRealMirrorCents,
     expectedAfterSangriaCents,
     sysSaldoDinheiro,
+    drawerDiagnosis: baseCashDrawer.drawerDiagnosis,
     sysCartao,
     sysPix,
     realCartaoCents,
@@ -3520,6 +3679,7 @@ export function runCashReconciliation({
     periodDiagnostics,
     auditInsights,
     cashDrawerSummary: {
+      baseFundoManhaCents: baseCashDrawer.baseFundoManhaCents,
       fundoManhaCents,
       vendaDinheiroCents,
       fundoNoiteCents,
@@ -3541,6 +3701,7 @@ export function runCashReconciliation({
       manualCashAdjustments,
       caixaCegoDinheiro: outflowClassification.caixaCegoDinheiro,
       caixaCegoSangria: outflowClassification.caixaCegoSangria,
+      drawerDiagnosis: baseCashDrawer.drawerDiagnosis,
       saidasDetalhadas: [
         ...outflowClassification.items,
         ...(manualOutflowDetails || []).map((m) => ({ ...m, kind: m?.kind || 'justificativa' }))

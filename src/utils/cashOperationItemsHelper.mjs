@@ -1,3 +1,5 @@
+import { parseMesasTransferidasEntry, parseMoneyToCents } from './cashFileParsers.mjs';
+
 /**
  * Motor de correlação Pedido/Comanda -> Itens Consumidos e geração de
  * inteligência operacional e auditoria a partir dos 7 relatórios do DataDivas.
@@ -212,7 +214,31 @@ export function buildOrderScopeKey(orderNumber, moduleName, origin = '', machine
  * em rótulos e orientação prática em português.
  */
 export function formatReopenedTableAudit(entry) {
-  const rawText = typeof entry === 'string' ? entry : String(entry?.rawText || '').trim();
+  const parsedTransfer = parseMesasTransferidasEntry(entry);
+  const rawText = parsedTransfer.rawText;
+
+  if (parsedTransfer.kind === 'transfer' && parsedTransfer.fromTable && parsedTransfer.toTable) {
+    const valStr = parsedTransfer.amountCents > 0
+      ? ` (R$ ${(parsedTransfer.amountCents / 100).toFixed(2).replace('.', ',')})`
+      : '';
+    return {
+      rawText,
+      kind: 'transfer',
+      fromTable: parsedTransfer.fromTable,
+      toTable: parsedTransfer.toTable,
+      amountCents: parsedTransfer.amountCents,
+      table: parsedTransfer.toTable,
+      orderNumber: parsedTransfer.orderNumber || '',
+      tableLabel: `Mesa ${parsedTransfer.fromTable} ➔ ${parsedTransfer.toTable}`,
+      actionTitle: `Mesa ${parsedTransfer.fromTable} transferida para Mesa ${parsedTransfer.toTable}${valStr}`,
+      eventTag: 'Mesa transferida',
+      eventDetail: parsedTransfer.amountCents > 0
+        ? `Transferência entre mesas registrada na fita de Caixa Cego no valor de R$ ${(parsedTransfer.amountCents / 100).toFixed(2).replace('.', ',')}.`
+        : 'Transferência entre mesas registrada na fita de Caixa Cego.',
+      auditHint: `Confira se os pedidos e pagamentos lançados na Mesa ${parsedTransfer.toTable} contemplam o consumo vindo da Mesa ${parsedTransfer.fromTable}.`
+    };
+  }
+
   const tableMatch = rawText.match(/Mesa\s+(\d+)/i);
   const codeMatch = rawText.match(/C[oó]digo:\s*([A-Z0-9-]+)/i);
   const exclMatch = rawText.match(/Recebimento\s+exclu[ií]do(?:\s+([\d.,]+))?/i);
@@ -256,6 +282,10 @@ export function formatReopenedTableAudit(entry) {
 
   return {
     rawText,
+    kind: parsedTransfer.kind || 'reopened',
+    fromTable: parsedTransfer.fromTable || '',
+    toTable: parsedTransfer.toTable || '',
+    amountCents: parsedTransfer.amountCents || parseMoneyToCents(exclRaw || 0),
     table: tableNum,
     orderNumber: code,
     tableLabel,
@@ -626,11 +656,14 @@ export function buildAuditInsights({
       operator: it.feeRemovalOperator || ''
     }));
 
-  // 4. Mesas reabertas / recebimentos excluídos (fechamento_resumo_txt + zeros em PlanilhaRecebimento)
-  const reopenedTables = (summaryTxtFile?.summary?.mesasTransferidas || []).map((entry) => ({
-    ...entry,
-    ...formatReopenedTableAudit(entry)
-  }));
+  // 4. Mesas transferidas, reabertas e recebimentos excluídos
+  const reopenedTables = (summaryTxtFile?.summary?.mesasTransferidas || []).map((entry) => {
+    const parsedEntry = parseMesasTransferidasEntry(entry);
+    return {
+      ...parsedEntry,
+      ...formatReopenedTableAudit(parsedEntry)
+    };
+  });
   const zeroPdvReceipts = (pdvFile?.rows || [])
     .filter((r) => Number(r.amountCents || 0) === 0 && (r.orderNumber || r.numero))
     .map((r) => {
@@ -1148,4 +1181,67 @@ export function filterPdvOrdersCatalog(
   }
 
   return sorted;
+}
+
+/**
+ * Localiza lançamentos do PDV correspondentes a um pedido, mesa (ex.: M090 / 071) ou código de auditoria.
+ */
+export function findMatchingPdvOperationsForAudit({
+  systemItems = [],
+  orderNumber = '',
+  table = '',
+  extraTables = [],
+  moduleHint = '',
+  timeStr = ''
+} = {}) {
+  const list = Array.isArray(systemItems) ? systemItems : [];
+  if (list.length === 0) return [];
+
+  const normOrder = normalizeOrderNumber(orderNumber);
+  const tableCandidates = new Set(
+    [table, ...extraTables]
+      .map((t) => {
+        const s = String(t || '').trim();
+        const mPrefix = s.match(/^M0*(\d+)$/i);
+        return normalizeOrderNumber(mPrefix ? mPrefix[1] : s);
+      })
+      .filter(Boolean)
+  );
+  const mHintPrefix = String(moduleHint || '').trim().match(/^M0*(\d+)$/i);
+  if (mHintPrefix) {
+    tableCandidates.add(normalizeOrderNumber(mHintPrefix[1]));
+  }
+  const normalizedMod = mHintPrefix ? 'MESA' : normalizeOrderModule(moduleHint || '');
+
+  const scored = [];
+  for (const item of list) {
+    if (!item) continue;
+    const itemOrder = normalizeOrderNumber(item.referenceCode || item.metadata?.orderDetail?.orderNumber || '');
+    const itemMod = normalizeOrderModule(
+      item.metadata?.modulo || item.metadata?.module || item.metadata?.orderDetail?.module || '',
+      item.metadata?.origem || '',
+      item.terminalName || ''
+    );
+    let score = 0;
+
+    if (normOrder && itemOrder && itemOrder === normOrder) {
+      score += 100;
+    }
+    if (tableCandidates.size > 0 && itemOrder && tableCandidates.has(itemOrder)) {
+      if (!normalizedMod || normalizedMod === 'OUTRO' || itemMod === normalizedMod || itemMod === 'OUTRO') {
+        score += 80;
+      } else {
+        score += 20;
+      }
+    }
+    if (score > 0 && timeStr && item.timeStr) {
+      if (item.timeStr.slice(0, 5) === String(timeStr).slice(0, 5)) score += 15;
+    }
+    if (score > 0) {
+      scored.push({ item, score });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map((s) => s.item);
 }
