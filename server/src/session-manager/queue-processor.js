@@ -10,6 +10,10 @@ import {
     generateSafeMessageId,
     DEFAULT_DISPATCH_CACHE_TTL_MS
 } from './outbound-dispatch-registry.js';
+import outboundDedupGuard, {
+    checkDatabaseOutboundDuplicate,
+    normalizeClientMessageId
+} from './outbound-dedup-guard.js';
 
 const OUTBOX_TTL_MS = 10 * 60 * 1000; // TTL estrito de 10 minutos: mensagens mais antigas são descartadas da fila
 
@@ -488,6 +492,70 @@ class QueueProcessor {
                     }
                 }
 
+                // Trava Anti-Duplicação no Outbox: impede que retries de fallback / POSTs duplicados disparem a mesma mensagem mais de 1 vez
+                const clientMessageId = normalizeClientMessageId(msg.options?.clientMessageId);
+                const skipDedupGuard = Boolean(msg.options?.allowDuplicate === true || msg.options?.scheduledMessageId);
+                if (!skipDedupGuard) {
+                    const ramDup = outboundDedupGuard.checkDuplicate({
+                        instanceId,
+                        chatJid: targetJid,
+                        messageType: msg.message_type,
+                        body: msg.body,
+                        mediaUrl: msg.media_url,
+                        clientMessageId
+                    });
+                    const dupCheck = ramDup.duplicate
+                        ? ramDup
+                        : await checkDatabaseOutboundDuplicate({
+                            supabase,
+                            instanceId,
+                            chatJid: targetJid,
+                            messageType: msg.message_type,
+                            body: msg.body,
+                            mediaUrl: msg.media_url,
+                            clientMessageId,
+                            currentOutboxId: msg.id
+                        });
+
+                    if (dupCheck.duplicate) {
+                        console.warn(`[QueueProcessor/Dedup] 🛡️ Duplicata suprimida antes do envio no WhatsApp | msg=${msg.id} | reason=${dupCheck.reason} | originalWaId=${dupCheck.whatsappMessageId || 'N/A'}`);
+                        await supabase.from('wa_outgoing_messages').delete().eq('id', msg.id);
+
+                        const dupMockId = `EDGE_${msg.id.replace(/-/g, '')}`;
+                        if (dupCheck.whatsappMessageId) {
+                            try {
+                                const { data: existingOrig } = await supabase
+                                    .from('messages')
+                                    .select('id')
+                                    .eq('instance_id', instanceId)
+                                    .eq('whatsapp_message_id', dupCheck.whatsappMessageId)
+                                    .limit(1);
+                                if (existingOrig && existingOrig.length > 0) {
+                                    await supabase.from('messages').delete().eq('whatsapp_message_id', dupMockId);
+                                } else {
+                                    await supabase
+                                        .from('messages')
+                                        .update({ whatsapp_message_id: dupCheck.whatsappMessageId, status: 'sent' })
+                                        .eq('whatsapp_message_id', dupMockId);
+                                }
+                            } catch {}
+
+                            try {
+                                const { default: realtime } = await import('../realtime-publisher/index.js');
+                                if (realtime && typeof realtime.publishInboxEvent === 'function') {
+                                    realtime.publishInboxEvent(tenantId, 'message.update', {
+                                        mock_id: dupMockId,
+                                        whatsapp_message_id: dupCheck.whatsappMessageId,
+                                        status: 'sent',
+                                        chat_jid: targetJid
+                                    }).catch(() => {});
+                                }
+                            } catch {}
+                        }
+                        continue;
+                    }
+                }
+
                 let result;
                 const responseType = msg.response_type || msg.options?.responseType || 'STANDARD';
 
@@ -604,6 +672,19 @@ class QueueProcessor {
                     }
                 } else {
                     throw new Error(`Tipo de mensagem não suportado: ${msg.message_type}`);
+                }
+
+                if (result?.key?.id) {
+                    outboundDedupGuard.markSent({
+                        instanceId,
+                        chatJid: targetJid,
+                        messageType: msg.message_type,
+                        body: msg.body,
+                        mediaUrl: msg.media_url,
+                        clientMessageId,
+                        whatsappMessageId: result.key.id,
+                        result
+                    });
                 }
 
                 if (result && targetJid !== msg.chat_jid && !targetJid.endsWith('@lid')) {

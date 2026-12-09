@@ -16,6 +16,11 @@ import {
     preRegisterOutboundMessage,
     registerPostSendResult
 } from '../session-manager/outbound-dispatch-registry.js';
+import outboundDedupGuard, {
+    checkDatabaseOutboundDuplicate,
+    normalizeClientMessageId
+} from '../session-manager/outbound-dedup-guard.js';
+import crypto from 'node:crypto';
 import multer from 'multer';
 import fs from 'fs';
 import path from 'path';
@@ -634,120 +639,90 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                     }).catch(() => {});
                 }
 
-                // Extração do traceId do cabeçalho ou corpo para telemetria E2E
+                // Extração do traceId do cabeçalho ou corpo para telemetria E2E e clientMessageId determinístico para idempotência
                 const traceMatch = (body || '').match(/E2E-[A-Za-z0-9-_]+/);
                 const traceId = req.headers['x-trace-id'] || req.body?.traceId || (traceMatch ? traceMatch[0] : null);
+                const clientMessageId = normalizeClientMessageId(
+                    invokeMeta?.clientMessageId ||
+                    req.body?.clientMessageId ||
+                    req.headers['x-idempotency-key']
+                );
+                const outboxRowId = clientMessageId || crypto.randomUUID();
 
-                recordStructuredEvent({
-                    event: 'MESSAGE_SEND_REQUEST',
-                    traceId,
-                    instanceId,
-                    direction: 'outbound',
-                    details: { targetJid, messageType, length: body?.length || 0 }
-                });
+                const idempotentOutcome = await outboundDedupGuard.runWithClientIdempotency(clientMessageId, async () => {
+                    // Trava Anti-Duplicação Pré-Envio (RAM + Banco)
+                    const ramDup = outboundDedupGuard.checkDuplicate({
+                        instanceId,
+                        chatJid: targetJid,
+                        messageType,
+                        body,
+                        mediaUrl,
+                        clientMessageId
+                    });
+                    const dupCheck = ramDup.duplicate
+                        ? ramDup
+                        : (clientMessageId
+                            ? await checkDatabaseOutboundDuplicate({
+                                supabase,
+                                instanceId,
+                                chatJid: targetJid,
+                                messageType,
+                                body,
+                                mediaUrl,
+                                clientMessageId
+                            })
+                            : ramDup);
 
-                console.log(`[API Gateway] [MSG_TRACE:GATEWAY_RECEIVE] Instância: ${instanceId} | JID: ${targetJid} | Tipo: ${messageType} | TraceId: ${traceId || 'N/A'}`);
-
-                // FAST-PATH: Se a instância pertence a este nó e o socket estiver na memória e conectado, envia IMEDIATAMENTE (< 300ms)
-                let hasCreds = Boolean(activeSock?.authState?.creds?.me?.id || activeSock?.user?.id);
-                let isSockConnected = isAllowedOnThisNode && activeSock && (!activeSock.ws || activeSock.ws.isOpen || activeSock.ws.readyState === 1) && hasCreds;
-
-                // Smart-Wake: se o socket pertencer a este nó e estiver conectando, aguarda no máximo 1.2s
-                if (isAllowedOnThisNode && !isSockConnected && messageType === 'text') {
-                    try {
-                        const { waitForSocketOpen } = await import('../session-manager/index.js');
-                        if (activeSock && activeSock.ws && !activeSock.ws.isClosed && !activeSock.ws.isClosing) {
-                            await waitForSocketOpen(activeSock, 1200);
-                        } else {
-                            const wakePromise = sessionManager.getSocketOrWake(req.tenantId, instanceId, true);
-                            const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_FAST_WAKE')), 1200));
-                            const waked = await Promise.race([wakePromise, timeoutPromise]);
-                            if (waked) activeSock = waked;
-                        }
-                    } catch (e) {}
-                    hasCreds = Boolean(activeSock?.authState?.creds?.me?.id || activeSock?.user?.id);
-                    isSockConnected = activeSock && (!activeSock.ws || activeSock.ws.isOpen || activeSock.ws.readyState === 1) && hasCreds;
-                }
-
-                if (isSockConnected && messageType === 'text') {
-                    let sentResult = null;
-                    let lastFastErr = null;
-                    const sendFn = activeSock.originalSendMessage || activeSock.sendMessage;
-
-                    try {
-                        const tSendStart = Date.now();
-                        recordStructuredEvent({ event: 'BAILEYS_SEND_START', traceId, instanceId, direction: 'outbound', attempt: 1 });
-                        
-                        // Dispara com skipDelay e timeout de 8.0s (tentativa única) para cobrir handshakes Signal a frio sem estourar o timeout HTTP do cliente (18s)
-                        const fastSendOpts = isAutomationSend
-                            ? { skipDelay: true, isAutomation: true }
-                            : { skipDelay: true, isHuman: true, operatorName, operatorId };
-                        const fastDispatch = preRegisterOutboundMessage({
-                            sock: activeSock,
-                            instanceId,
-                            options: fastSendOpts,
-                            content,
-                            EventProcessor
-                        });
-                        const sendPromise = sendFn(targetJid, content, fastDispatch.options);
-                        const timeoutPromise = new Promise((_, reject) => 
-                            setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_SEND')), 8000)
-                        );
-                        sentResult = await Promise.race([sendPromise, timeoutPromise]);
-                        const sendDuration = Date.now() - tSendStart;
-
-                        recordStructuredEvent({
-                            event: 'BAILEYS_SEND_SUCCESS',
-                            traceId,
-                            instanceId,
-                            whatsappMessageId: sentResult?.key?.id,
-                            durationMs: sendDuration,
-                            direction: 'outbound',
-                            attempt: 1
-                        });
-                    } catch (attemptErr) {
-                        lastFastErr = attemptErr;
-                        if (String(attemptErr?.message || '').includes('TIMEOUT_FASTPATH_SEND')) {
-                            activeSock._fastPathTimeouts = (activeSock._fastPathTimeouts || 0) + 1;
-                            if (activeSock._fastPathTimeouts >= 2 && typeof activeSock.end === 'function') {
-                                console.warn(`[API Gateway] Auto-reciclando socket de ${instanceId} após ${activeSock._fastPathTimeouts} timeouts consecutivos no Fast-Path...`);
-                                activeSock._fastPathTimeouts = 0;
-                                try { activeSock.end({ message: 'connection closed', output: { statusCode: 428 } }); } catch (e) {}
-                            }
-                        }
+                    if (dupCheck.duplicate) {
+                        const existingWaId = dupCheck.whatsappMessageId || dupCheck.result?.key?.id || `DEDUP_${outboxRowId.replace(/-/g, '')}`;
+                        console.warn(`[API Gateway] [Invoke/Dedup] 🛡️ Reenvio duplicado suprimido | Instância: ${instanceId} | JID: ${targetJid} | Reason: ${dupCheck.reason} | MsgId: ${existingWaId}`);
+                        const dedupResult = dupCheck.result || {
+                            key: { remoteJid: targetJid, fromMe: true, id: existingWaId }
+                        };
+                        return { ok: true, result: dedupResult, key: dedupResult.key, deduplicated: true };
                     }
 
-                    if (sentResult) {
-                        if (activeSock) activeSock._fastPathTimeouts = 0;
-                        console.log(`[API Gateway] [MSG_TRACE:FASTPATH_SENT] Instância: ${instanceId} | WhatsAppMsgId: ${sentResult?.key?.id} | JID: ${targetJid}`);
+                    recordStructuredEvent({
+                        event: 'MESSAGE_SEND_REQUEST',
+                        traceId,
+                        instanceId,
+                        direction: 'outbound',
+                        details: { targetJid, messageType, length: body?.length || 0, clientMessageId }
+                    });
 
-                        // Grava no outbox já como 'sent' para histórico e auditoria com messageId oficial
-                        supabase.from('wa_outgoing_messages').insert({
-                            instance_id: instanceId,
-                            tenant_id: req.tenantId,
-                            chat_jid: targetJid,
-                            message_type: messageType,
-                            body: body,
-                            media_url: mediaUrl,
-                            status: 'sent',
-                            sent_at: new Date().toISOString(),
-                            options: {
-                                messageId: sentResult?.key?.id,
-                                ...(isAutomationSend ? { isAutomation: true, senderType: 'automation' } : {})
-                            },
-                            priority: isAutomationSend ? 5 : 1
-                        }).then(() => {}).catch(() => {});
+                    console.log(`[API Gateway] [MSG_TRACE:GATEWAY_RECEIVE] Instância: ${instanceId} | JID: ${targetJid} | Tipo: ${messageType} | TraceId: ${traceId || 'N/A'} | ClientMsgId: ${clientMessageId || 'N/A'}`);
 
-                        // Sincroniza com o eventProcessor mantendo a classificação real (automação vs humano)
+                    // FAST-PATH: Se a instância pertence a este nó e o socket estiver na memória e conectado, envia IMEDIATAMENTE (< 300ms)
+                    let hasCreds = Boolean(activeSock?.authState?.creds?.me?.id || activeSock?.user?.id);
+                    let isSockConnected = isAllowedOnThisNode && activeSock && (!activeSock.ws || activeSock.ws.isOpen || activeSock.ws.readyState === 1) && hasCreds;
+
+                    // Smart-Wake: se o socket pertencer a este nó e estiver conectando, aguarda no máximo 1.2s
+                    if (isAllowedOnThisNode && !isSockConnected && messageType === 'text') {
+                        try {
+                            const { waitForSocketOpen } = await import('../session-manager/index.js');
+                            if (activeSock && activeSock.ws && !activeSock.ws.isClosed && !activeSock.ws.isClosing) {
+                                await waitForSocketOpen(activeSock, 1200);
+                            } else {
+                                const wakePromise = sessionManager.getSocketOrWake(req.tenantId, instanceId, true);
+                                const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_FAST_WAKE')), 1200));
+                                const waked = await Promise.race([wakePromise, timeoutPromise]);
+                                if (waked) activeSock = waked;
+                            }
+                        } catch (e) {}
+                        hasCreds = Boolean(activeSock?.authState?.creds?.me?.id || activeSock?.user?.id);
+                        isSockConnected = activeSock && (!activeSock.ws || activeSock.ws.isOpen || activeSock.ws.readyState === 1) && hasCreds;
+                    }
+
+                    const syncSentToEventProcessorAndRealtime = async (finalSentResult, mockIdToReplace = null) => {
                         try {
                             const { EventProcessor: epStatic, default: eventProcessor } = await import('../event-processor/index.js');
                             const processor = eventProcessor || (epStatic?.instance) || (typeof epStatic === 'function' ? new epStatic() : epStatic);
                             const epClass = epStatic || processor?.constructor || EventProcessor;
 
-                            if (processor && sentResult && sentResult.key) {
+                            if (processor && finalSentResult && finalSentResult.key) {
                                 registerPostSendResult({
                                     instanceId,
-                                    result: sentResult,
+                                    result: finalSentResult,
                                     options: isAutomationSend
                                         ? { isAutomation: true }
                                         : { isHuman: true, operatorName, operatorId },
@@ -757,7 +732,7 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
 
                                 if (typeof processor.handleMessageUpsert === 'function') {
                                     processor.handleMessageUpsert(req.tenantId, instanceId, activeSock, {
-                                        messages: [sentResult],
+                                        messages: [finalSentResult],
                                         type: 'notify'
                                     }).catch(epErr => {
                                         console.warn(`[API Gateway] [FastPath] Aviso ao sincronizar EventProcessor para ${instanceId}:`, epErr?.message || epErr);
@@ -766,124 +741,280 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                             }
                         } catch (e) {}
 
-                        // Emite broadcast de baixa latência (<30ms) para refletir 'sent' na UI imediatamente
                         try {
                             const { default: realtime } = await import('../realtime-publisher/index.js');
                             if (realtime && typeof realtime.publishInboxEvent === 'function') {
                                 realtime.publishInboxEvent(req.tenantId, 'message.update', {
-                                    whatsapp_message_id: sentResult?.key?.id,
+                                    ...(mockIdToReplace ? { mock_id: mockIdToReplace } : {}),
+                                    whatsapp_message_id: finalSentResult?.key?.id,
                                     status: 'sent',
                                     chat_jid: targetJid
                                 }).catch(() => {});
                             }
                         } catch (rtErr) {}
+                    };
 
-                        return res.json({ 
-                            ok: true, 
-                            result: sentResult,
-                            key: sentResult?.key 
-                        });
-                    } else if (lastFastErr) {
-                        console.log(`[Invoke/FastPath] Socket transitório indisponível (${lastFastErr.message}), delegando para outbox queue resiliente`);
-                    }
-                }
+                    let inFlightSendPromise = null;
+                    let timedOutFastPath = false;
 
-                // Fallback para Outbox Queue Resiliente: corrige status se estava falsamente connected e aciona reconexão
-                if (isAllowedOnThisNode && !isSockConnected) {
-                    supabase.from('whatsapp_instances')
-                        .update({ status: 'connecting', last_error: 'Reconectando instância para envio de mensagens...', updated_at: new Date().toISOString() })
-                        .eq('id', instanceId)
-                        .then(() => {}, () => {});
-                    const isStartingNow = typeof sessionManager.isConnectingStateActive === 'function' ? sessionManager.isConnectingStateActive(instanceId) : sessionManager.connectingState.has(instanceId);
-                    if (!isStartingNow) {
-                        sessionManager.createSession(req.tenantId, instanceId, false).catch(() => {});
-                    }
-                }
+                    if (isSockConnected && messageType === 'text') {
+                        let sentResult = null;
+                        let lastFastErr = null;
+                        const sendFn = activeSock.originalSendMessage || activeSock.sendMessage;
 
-                // Fallback para Outbox Queue Resiliente
-                const { data: newOutbox, error: outboxErr } = await supabase
-                    .from('wa_outgoing_messages')
-                    .insert({
-                        instance_id: instanceId,
-                        tenant_id: req.tenantId || (await supabase.from('whatsapp_instances').select('tenant_id').eq('id', instanceId).maybeSingle().then(r => r.data?.tenant_id)),
-                        chat_jid: targetJid,
-                        message_type: messageType,
-                        body: body,
-                        media_url: mediaUrl,
-                        status: 'pending',
-                        priority: 1
-                    })
-                    .select()
-                    .maybeSingle();
+                        try {
+                            const tSendStart = Date.now();
+                            recordStructuredEvent({ event: 'BAILEYS_SEND_START', traceId, instanceId, direction: 'outbound', attempt: 1 });
 
-                if (outboxErr) {
-                    console.error('[API Gateway] Erro ao gravar outbox de fallback:', outboxErr.message);
-                }
-
-                const outboxId = newOutbox?.id || `fallback_${Date.now()}`;
-                const mockId = `EDGE_${outboxId.replace(/-/g, '')}`;
-                console.log(`[API Gateway] [MSG_TRACE:OUTBOX_ENQUEUED] Instância: ${instanceId} | OutboxId: ${outboxId} | MockId: ${mockId} | JID: ${targetJid}`);
-
-                // Sincroniza imediatamente na tabela 'messages' para garantir que nunca suma ao recarregar a tela (F5)
-                try {
-                    const cleanPhone = String(targetJid).replace(/\D/g, '');
-                    supabase
-                        .from('contacts')
-                        .select('id')
-                        .eq('tenant_id', req.tenantId)
-                        .eq('phone', cleanPhone)
-                        .limit(1)
-                        .then(({ data: contacts }) => {
-                            if (contacts && contacts.length > 0) {
-                                supabase
-                                    .from('conversations')
-                                    .select('id')
-                                    .eq('contact_id', contacts[0].id)
-                                    .eq('tenant_id', req.tenantId)
-                                    .order('updated_at', { ascending: false })
-                                    .limit(1)
-                                    .then(({ data: convs }) => {
-                                        if (convs && convs.length > 0) {
-                                            supabase.from('messages').upsert({
-                                                conversation_id: convs[0].id,
-                                                tenant_id: req.tenantId,
-                                                instance_id: instanceId,
-                                                direction: 'outbound',
-                                                message_type: messageType || 'text',
-                                                text_content: body,
-                                                sender_type: 'human',
-                                                status: 'pending',
-                                                whatsapp_message_id: mockId,
-                                                raw_payload: {
-                                                    outbox_id: newOutbox?.id || outboxId,
-                                                    enqueued_at: new Date().toISOString()
-                                                },
-                                                timestamp: new Date().toISOString()
-                                            }, { onConflict: 'whatsapp_message_id' }).then(() => {}).catch(() => {});
-                                        }
-                                    }).catch(() => {});
+                            // Dispara com skipDelay e timeout de 12.0s (tentativa única) para cobrir handshakes Signal a frio sem estourar o timeout HTTP do cliente (20s)
+                            const fastSendOpts = isAutomationSend
+                                ? { skipDelay: true, isAutomation: true }
+                                : { skipDelay: true, isHuman: true, operatorName, operatorId };
+                            const fastDispatch = preRegisterOutboundMessage({
+                                sock: activeSock,
+                                instanceId,
+                                options: fastSendOpts,
+                                content,
+                                EventProcessor
+                            });
+                            inFlightSendPromise = Promise.resolve().then(() => sendFn(targetJid, content, fastDispatch.options));
+                            let fastTimer = null;
+                            const timeoutPromise = new Promise((_, reject) => {
+                                fastTimer = setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_SEND')), 12000);
+                            });
+                            try {
+                                sentResult = await Promise.race([inFlightSendPromise, timeoutPromise]);
+                            } finally {
+                                if (fastTimer) clearTimeout(fastTimer);
                             }
-                        }).catch(() => {});
-                } catch (e) {
-                    console.warn('[API Gateway] Aviso ao sincronizar outbox pendente em messages:', e.message);
-                }
+                            const sendDuration = Date.now() - tSendStart;
 
-                // Tenta acordar o socket em segundo plano apenas se pertencer a este nó e engatilha o QueueProcessor
-                if (isAllowedOnThisNode) {
-                    sessionManager.getSocketOrWake(req.tenantId, instanceId).catch(() => {});
-                    queueProcessor.trigger(req.tenantId, instanceId);
-                }
+                            recordStructuredEvent({
+                                event: 'BAILEYS_SEND_SUCCESS',
+                                traceId,
+                                instanceId,
+                                whatsappMessageId: sentResult?.key?.id,
+                                durationMs: sendDuration,
+                                direction: 'outbound',
+                                attempt: 1
+                            });
+                        } catch (attemptErr) {
+                            lastFastErr = attemptErr;
+                            if (String(attemptErr?.message || '').includes('TIMEOUT_FASTPATH_SEND')) {
+                                timedOutFastPath = true;
+                                activeSock._fastPathTimeouts = (activeSock._fastPathTimeouts || 0) + 1;
+                                if (activeSock._fastPathTimeouts >= 3 && typeof activeSock.end === 'function') {
+                                    console.warn(`[API Gateway] Auto-reciclando socket de ${instanceId} após ${activeSock._fastPathTimeouts} timeouts consecutivos no Fast-Path...`);
+                                    activeSock._fastPathTimeouts = 0;
+                                    try { activeSock.end({ message: 'connection closed', output: { statusCode: 428 } }); } catch (e) {}
+                                }
+                            }
+                        }
 
-                return res.json({ 
-                    ok: true, 
-                    result: {
-                        key: {
-                            remoteJid: targetJid,
-                            fromMe: true,
-                            id: mockId
+                        if (sentResult) {
+                            if (activeSock) activeSock._fastPathTimeouts = 0;
+                            console.log(`[API Gateway] [MSG_TRACE:FASTPATH_SENT] Instância: ${instanceId} | WhatsAppMsgId: ${sentResult?.key?.id} | JID: ${targetJid}`);
+
+                            outboundDedupGuard.markSent({
+                                instanceId,
+                                chatJid: targetJid,
+                                messageType,
+                                body,
+                                mediaUrl,
+                                clientMessageId,
+                                whatsappMessageId: sentResult?.key?.id,
+                                result: sentResult
+                            });
+
+                            // Upsert por outboxRowId determinístico já como 'sent': impede qualquer fallback concorrente de criar cópia 'pending'
+                            supabase.from('wa_outgoing_messages').upsert({
+                                id: outboxRowId,
+                                instance_id: instanceId,
+                                tenant_id: req.tenantId,
+                                chat_jid: targetJid,
+                                message_type: messageType,
+                                body: body,
+                                media_url: mediaUrl,
+                                status: 'sent',
+                                sent_at: new Date().toISOString(),
+                                options: {
+                                    messageId: sentResult?.key?.id,
+                                    ...(clientMessageId ? { clientMessageId } : {}),
+                                    ...(operatorName ? { operatorName, operatorId } : {}),
+                                    ...(isAutomationSend ? { isAutomation: true, senderType: 'automation' } : {})
+                                },
+                                priority: isAutomationSend ? 5 : 1
+                            }, { onConflict: 'id' }).then(() => {}).catch(() => {});
+
+                            await syncSentToEventProcessorAndRealtime(sentResult);
+
+                            return {
+                                ok: true,
+                                result: sentResult,
+                                key: sentResult?.key
+                            };
+                        } else if (lastFastErr) {
+                            console.log(`[Invoke/FastPath] Socket transitório indisponível (${lastFastErr.message}), delegando para outbox queue resiliente`);
                         }
                     }
+
+                    // Fallback para Outbox Queue Resiliente: corrige status se estava falsamente connected e aciona reconexão
+                    if (isAllowedOnThisNode && !isSockConnected) {
+                        supabase.from('whatsapp_instances')
+                            .update({ status: 'connecting', last_error: 'Reconectando instância para envio de mensagens...', updated_at: new Date().toISOString() })
+                            .eq('id', instanceId)
+                            .then(() => {}, () => {});
+                        const isStartingNow = typeof sessionManager.isConnectingStateActive === 'function' ? sessionManager.isConnectingStateActive(instanceId) : sessionManager.connectingState.has(instanceId);
+                        if (!isStartingNow) {
+                            sessionManager.createSession(req.tenantId, instanceId, false).catch(() => {});
+                        }
+                    }
+
+                    // Se o Fast-Path deu TIMEOUT_FASTPATH_SEND, inFlightSendPromise AINDA está em voo no Baileys!
+                    // Agendamos uma janela de graça de 8s e ligamos um listener para cancelar o outbox caso o envio em voo conclua,
+                    // eliminando 100% da corrida entre Fast-Path tardio e QueueProcessor.
+                    const graceScheduledAt = timedOutFastPath
+                        ? new Date(Date.now() + 8000).toISOString()
+                        : new Date().toISOString();
+
+                    const resolvedTenantId = req.tenantId || (await supabase.from('whatsapp_instances').select('tenant_id').eq('id', instanceId).maybeSingle().then(r => r.data?.tenant_id));
+                    const { error: outboxErr } = await supabase
+                        .from('wa_outgoing_messages')
+                        .upsert({
+                            id: outboxRowId,
+                            instance_id: instanceId,
+                            tenant_id: resolvedTenantId,
+                            chat_jid: targetJid,
+                            message_type: messageType,
+                            body: body,
+                            media_url: mediaUrl,
+                            status: 'pending',
+                            scheduled_at: graceScheduledAt,
+                            options: {
+                                ...(clientMessageId ? { clientMessageId } : {}),
+                                ...(operatorName ? { operatorName, operatorId } : {}),
+                                ...(isAutomationSend ? { isAutomation: true, senderType: 'automation' } : {})
+                            },
+                            priority: isAutomationSend ? 5 : 1
+                        }, { onConflict: 'id', ignoreDuplicates: true });
+
+                    if (outboxErr) {
+                        console.error('[API Gateway] Erro ao gravar outbox de fallback:', outboxErr.message);
+                    }
+
+                    const mockId = `EDGE_${outboxRowId.replace(/-/g, '')}`;
+                    console.log(`[API Gateway] [MSG_TRACE:OUTBOX_ENQUEUED] Instância: ${instanceId} | OutboxId: ${outboxRowId} | MockId: ${mockId} | JID: ${targetJid} | GraceWait: ${timedOutFastPath}`);
+
+                    if (timedOutFastPath && inFlightSendPromise) {
+                        inFlightSendPromise.then(async (lateResult) => {
+                            if (!lateResult?.key?.id) return;
+                            if (activeSock) activeSock._fastPathTimeouts = 0;
+                            console.log(`[API Gateway] [MSG_TRACE:FASTPATH_LATE_SENT] Envio em voo concluiu após timeout (${lateResult.key.id}). Cancelando reenvio no outbox ${outboxRowId}!`);
+                            outboundDedupGuard.markSent({
+                                instanceId,
+                                chatJid: targetJid,
+                                messageType,
+                                body,
+                                mediaUrl,
+                                clientMessageId,
+                                whatsappMessageId: lateResult.key.id,
+                                result: lateResult
+                            });
+                            await supabase
+                                .from('wa_outgoing_messages')
+                                .update({
+                                    status: 'sent',
+                                    sent_at: new Date().toISOString(),
+                                    options: {
+                                        messageId: lateResult.key.id,
+                                        ...(clientMessageId ? { clientMessageId } : {}),
+                                        ...(operatorName ? { operatorName, operatorId } : {}),
+                                        ...(isAutomationSend ? { isAutomation: true, senderType: 'automation' } : {})
+                                    },
+                                    last_error: null
+                                })
+                                .eq('id', outboxRowId);
+                            supabase.from('messages')
+                                .update({ whatsapp_message_id: lateResult.key.id, status: 'sent' })
+                                .eq('whatsapp_message_id', mockId)
+                                .then(() => {}).catch(() => {});
+                            await syncSentToEventProcessorAndRealtime(lateResult, mockId);
+                        }).catch(async () => {
+                            // O envio em voo realmente falhou: antecipa imediatamente o outbox para o QueueProcessor entregar sem perda!
+                            await supabase
+                                .from('wa_outgoing_messages')
+                                .update({ scheduled_at: new Date().toISOString() })
+                                .eq('id', outboxRowId)
+                                .eq('status', 'pending');
+                            if (isAllowedOnThisNode) {
+                                queueProcessor.trigger(req.tenantId, instanceId);
+                            }
+                        });
+                    }
+
+                    // Sincroniza imediatamente na tabela 'messages' para garantir que nunca suma ao recarregar a tela (F5)
+                    try {
+                        const cleanPhone = String(targetJid).replace(/\D/g, '');
+                        supabase
+                            .from('contacts')
+                            .select('id')
+                            .eq('tenant_id', req.tenantId)
+                            .eq('phone', cleanPhone)
+                            .limit(1)
+                            .then(({ data: contacts }) => {
+                                if (contacts && contacts.length > 0) {
+                                    supabase
+                                        .from('conversations')
+                                        .select('id')
+                                        .eq('contact_id', contacts[0].id)
+                                        .eq('tenant_id', req.tenantId)
+                                        .order('updated_at', { ascending: false })
+                                        .limit(1)
+                                        .then(({ data: convs }) => {
+                                            if (convs && convs.length > 0) {
+                                                supabase.from('messages').upsert({
+                                                    conversation_id: convs[0].id,
+                                                    tenant_id: req.tenantId,
+                                                    instance_id: instanceId,
+                                                    direction: 'outbound',
+                                                    message_type: messageType || 'text',
+                                                    text_content: body,
+                                                    sender_type: 'human',
+                                                    status: 'pending',
+                                                    whatsapp_message_id: mockId,
+                                                    raw_payload: {
+                                                        outbox_id: outboxRowId,
+                                                        enqueued_at: new Date().toISOString()
+                                                    },
+                                                    timestamp: new Date().toISOString()
+                                                }, { onConflict: 'whatsapp_message_id' }).then(() => {}).catch(() => {});
+                                            }
+                                        }).catch(() => {});
+                                }
+                            }).catch(() => {});
+                    } catch (e) {
+                        console.warn('[API Gateway] Aviso ao sincronizar outbox pendente em messages:', e.message);
+                    }
+
+                    // Tenta acordar o socket em segundo plano e só engatilha o QueueProcessor imediatamente se NÃO houver envio em voo
+                    if (isAllowedOnThisNode && !timedOutFastPath) {
+                        sessionManager.getSocketOrWake(req.tenantId, instanceId).catch(() => {});
+                        queueProcessor.trigger(req.tenantId, instanceId);
+                    }
+
+                    return {
+                        ok: true,
+                        result: {
+                            key: {
+                                remoteJid: targetJid,
+                                fromMe: true,
+                                id: mockId
+                            }
+                        }
+                    };
                 });
+
+                return res.json(idempotentOutcome.result);
             }
         }
 
@@ -1901,6 +2032,14 @@ router.post('/instances/:instanceId/send-media-url', requireTenant, express.json
                     } catch (epErr) {
                         console.warn(`[API Gateway] [send-media-url] Aviso ao sincronizar EventProcessor no Fast-Path:`, epErr.message);
                     }
+                    outboundDedupGuard.markSent({
+                        instanceId,
+                        chatJid: targetJid,
+                        messageType: 'media',
+                        body: caption || '',
+                        mediaUrl,
+                        whatsappMessageId: realWaId
+                    });
                     try {
                         await retryWithBackoff(() =>
                             supabase.from('wa_outgoing_messages').insert({
@@ -1919,11 +2058,12 @@ router.post('/instances/:instanceId/send-media-url', requireTenant, express.json
                                     ptv: Boolean(ptv),
                                     viewOnce: Boolean(viewOnce),
                                     responseType: finalResponseType,
+                                    messageId: realWaId,
                                     whatsapp_message_id: realWaId
                                 },
                                 status: 'sent',
                                 priority: 1,
-                                updated_at: new Date().toISOString()
+                                sent_at: new Date().toISOString()
                             })
                         );
                     } catch {}
@@ -2208,6 +2348,14 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
                     } catch (epErr) {
                         console.warn(`[API Gateway] [send-media] Aviso ao sincronizar EventProcessor no Fast-Path:`, epErr.message);
                     }
+                    outboundDedupGuard.markSent({
+                        instanceId,
+                        chatJid: targetJid,
+                        messageType: 'media',
+                        body: caption || '',
+                        mediaUrl: mediaUrl || 'sent_via_fastpath_buffer',
+                        whatsappMessageId: realWaId
+                    });
                     try {
                         await supabase.from('wa_outgoing_messages').insert({
                             instance_id: instanceId,
@@ -2222,11 +2370,12 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
                                 messageType: messageType,
                                 ptt: isPttAudio,
                                 responseType: 'STANDARD',
+                                messageId: realWaId,
                                 whatsapp_message_id: realWaId
                             },
                             status: 'sent',
                             priority: 1,
-                            updated_at: new Date().toISOString()
+                            sent_at: new Date().toISOString()
                         });
                     } catch (auditErr) {}
                 });

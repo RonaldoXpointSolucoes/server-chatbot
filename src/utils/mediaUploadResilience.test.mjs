@@ -8,6 +8,7 @@ import {
   resolveSupabaseRetryPolicy,
   resolveSupabaseRequestTimeoutMs,
   resolveSupabaseCircuitPolicy,
+  generateClientMessageId,
   createSupabaseCircuitBreaker,
   fetchWithTimeoutSignal,
   runFileUploadQueue,
@@ -229,6 +230,40 @@ test('resolveSupabaseCircuitPolicy limita Auth Refresh e queries REST com timeou
   assert.equal(restPolicy.maxRetries, 2);
   assert.equal(restPolicy.timeoutMs, 8000);
   assert.equal(restPolicy.shouldBypassBreaker, false);
+});
+
+test('resolveSupabaseCircuitPolicy bloqueia retentativas cegas de POST nao-idempotente em wa_outgoing_messages e messages sem on_conflict', () => {
+  const blindOutboxInsert = resolveSupabaseCircuitPolicy({
+    url: 'https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/wa_outgoing_messages?select=*',
+    method: 'POST',
+    requestedRetries: 5,
+    isOffline: false,
+    signalAborted: false
+  });
+  assert.equal(blindOutboxInsert.maxRetries, 0);
+
+  const blindMessagesInsert = resolveSupabaseCircuitPolicy({
+    url: 'https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/messages?select=*',
+    method: 'POST',
+    requestedRetries: 5,
+    isOffline: false,
+    signalAborted: false
+  });
+  assert.equal(blindMessagesInsert.maxRetries, 0);
+
+  const idempotentOutboxUpsert = resolveSupabaseCircuitPolicy({
+    url: 'https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/wa_outgoing_messages?on_conflict=id&select=*',
+    method: 'POST',
+    requestedRetries: 5,
+    isOffline: false,
+    signalAborted: false
+  });
+  assert.equal(idempotentOutboxUpsert.maxRetries, 2);
+
+  const id1 = generateClientMessageId();
+  const id2 = generateClientMessageId();
+  assert.match(id1, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  assert.notEqual(id1, id2);
 });
 
 test('createSupabaseCircuitBreaker abre após limiar, bloqueia rajadas (inclusive Auth) e libera 1 sonda HALF_OPEN após cooldown', () => {

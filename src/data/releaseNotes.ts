@@ -712,6 +712,37 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.7.3',
+    date: '2026-12-09',
+    summary: 'Blindagem Anti-Duplicação de Mensagens WhatsApp com Idempotência Ponta a Ponta (App v8.7.3 • Server v8.5.2)',
+    notes: [
+      {
+        id: 'fix-whatsapp-outbound-dedup-idempotency-873',
+        category: 'fixes',
+        title: 'Eliminação Definitiva de Envio Multiplicado de Mensagens no WhatsApp',
+        description: 'Implementada chave de idempotência determinística ponta a ponta (clientMessageId UUID) compartilhada entre o envio HTTP (/invoke) e o fallback da fila Outbox (wa_outgoing_messages ON CONFLICT DO NOTHING), além de alinhamento de timeout cliente/servidor (20s vs 12s) e janela de graça para handshakes Signal a frio.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      },
+      {
+        id: 'fix-supabase-non-idempotent-post-retry-873',
+        category: 'fixes',
+        title: 'Bloqueio de Retentativas Automáticas em Inserts POST Não-Idempotentes',
+        description: 'Impedido que o customFetch (navegador) e o resilientFetch (Node.js) reexecutem POSTs cegos sem cláusula on_conflict nas tabelas wa_outgoing_messages e messages durante oscilações de rede ou timeouts de leitura.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      },
+      {
+        id: 'imp-queue-processor-dedup-guard-873',
+        category: 'improvements',
+        title: 'Guardião Anti-Duplicação no QueueProcessor & Coalescência Single-Flight',
+        description: 'Adicionado filtro em memória e banco (outbound-dedup-guard) antes do disparo Baileys no QueueProcessor e no API Gateway, suprimindo cópias de fallback mesmo de abas legadas sem bloquear múltiplos cliques humanos intencionais ou respostas após interação do cliente.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      }
+    ]
+  },
+  {
     version: '8.7.2',
     date: '2026-12-09',
     summary: 'Correção definitiva de ReferenceError na Conferência Caixa e Blindagem de Escopo TSX (App v8.7.2)',

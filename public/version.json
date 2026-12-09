@@ -1,5 +1,5 @@
 {
-  "version": "8.7.2",
-  "buildDate": "2026-12-09T17:38:59.270Z",
-  "summary": "Correção definitiva de ReferenceError na Conferência Caixa e Blindagem de Escopo TSX (App v8.7.2)"
+  "version": "8.7.3",
+  "buildDate": "2026-12-09T20:13:22.778Z",
+  "summary": "Blindagem Anti-Duplicação de Mensagens WhatsApp com Idempotência Ponta a Ponta (App v8.7.3 • Server v8.5.2)"
 }

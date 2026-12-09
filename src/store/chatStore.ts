@@ -22,6 +22,7 @@ import {
   haveInstanceVisualFieldsChanged,
   haveInstanceListsChanged
 } from '../utils/realtimeEditStability.mjs';
+import { generateClientMessageId } from '../utils/mediaUploadResilience.mjs';
 
 let isGlobalAiToggleInFlight = false;
 
@@ -3481,6 +3482,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       let res: any = null;
       let sendError: any = null;
+      const clientMessageId = generateClientMessageId();
 
       try {
         res = await sendTextMessage(
@@ -3489,8 +3491,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
           targetJid,
           finalMessageText,
           apiKey,
-          10000,
-          resolvedOperatorName ? { operatorName: resolvedOperatorName, operatorId: resolvedOperatorId || undefined } : undefined
+          20000,
+          {
+            clientMessageId,
+            ...(resolvedOperatorName ? { operatorName: resolvedOperatorName, operatorId: resolvedOperatorId || undefined } : {})
+          }
         );
       } catch (callErr: any) {
         sendError = callErr;
@@ -3522,43 +3527,63 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
 
       // Se o envio direto pela API HTTP falhou (Timeout, Falha de Rede ou Servidor Ocupado 5xx),
-      // ativamos o Fallback Resiliente Automático via Outbox Queue do Supabase:
-      const isRecoverableViaOutbox = sendError && (
+      // ativamos o Fallback Resiliente Idempotente via Outbox Queue do Supabase usando `id: clientMessageId`:
+      const errHttpStatus = Number(sendError?.diagnostic?.status || 0);
+      const isDefinitiveClientErr =
+        sendError?.diagnostic?.code === 'INSTANCE_DISCONNECTED' ||
+        (errHttpStatus >= 400 && errHttpStatus < 500 && errHttpStatus !== 408 && errHttpStatus !== 429);
+      const isRecoverableViaOutbox = Boolean(sendError) && !isDefinitiveClientErr && (
         sendError?.diagnostic?.code === 'TIMEOUT' ||
         sendError?.diagnostic?.code === 'NETWORK_ERROR' ||
         sendError?.diagnostic?.code === 'SERVER_ERROR' ||
-        sendError?.diagnostic?.code === 'GATEWAY_ERROR' ||
+        (sendError?.diagnostic?.code === 'GATEWAY_ERROR' && (!errHttpStatus || errHttpStatus >= 500 || errHttpStatus === 408 || errHttpStatus === 429)) ||
         sendError?.name === 'TimeoutError' ||
-        sendError?.name === 'EngineMessageError' ||
         sendError?.message?.includes('Failed to fetch') ||
         sendError?.message?.includes('Tempo limite') ||
         sendError?.message?.includes('Connection Closed') ||
+        sendError?.message?.includes('Status HTTP 5') ||
         sendError?.message?.includes('Status: 5')
       );
 
       if (isRecoverableViaOutbox) {
-        console.log('[sendHumanMessage] Gateway HTTP ocupado/lento. Ativando envio resiliente direto via Outbox do Supabase...');
+        console.log('[sendHumanMessage] Gateway HTTP ocupado/lento. Ativando envio resiliente idempotente via Outbox do Supabase...', { clientMessageId });
         try {
-          const { data: outboxMsg, error: outboxErr } = await supabase
+          // Upsert idempotente com ignoreDuplicates=true (`ON CONFLICT (id) DO NOTHING`):
+          // 1) Se o servidor já enviou pelo Fast-Path com `id = clientMessageId` (`status = 'sent'`), NÃO sobrescreve nem duplica!
+          // 2) Se o customFetch retentar em oscilação de rede, todas as tentativas usam o MESMO `id` e `on_conflict=id`, criando no máximo 1 linha!
+          const { error: outboxUpsertErr } = await supabase
             .from('wa_outgoing_messages')
-            .insert({
+            .upsert({
+              id: clientMessageId,
               tenant_id: state.tenantInfo.id,
               instance_id: resolvedInstanceId,
               chat_jid: targetJid,
               message_type: 'text',
               body: finalMessageText,
               status: 'pending',
-              priority: 1
-            })
-            .select()
-            .single();
+              priority: 1,
+              options: {
+                clientMessageId,
+                ...(resolvedOperatorName ? { operatorName: resolvedOperatorName, operatorId: resolvedOperatorId || undefined } : {})
+              }
+            }, { onConflict: 'id', ignoreDuplicates: true });
 
-          if (!outboxErr && outboxMsg) {
-            const mockId = `EDGE_${outboxMsg.id.replace(/-/g, '')}`;
+          const { data: outboxMsg } = !outboxUpsertErr
+            ? await supabase
+                .from('wa_outgoing_messages')
+                .select('id, status, options')
+                .eq('id', clientMessageId)
+                .maybeSingle()
+            : { data: null };
 
-            // Sincroniza em messages para histórico local consistente
+          if (!outboxUpsertErr) {
+            const effectiveOutboxId = outboxMsg?.id || clientMessageId;
+            const alreadySentWaId = outboxMsg?.status === 'sent' ? outboxMsg?.options?.messageId : null;
+            const resolvedMsgId = alreadySentWaId || `EDGE_${effectiveOutboxId.replace(/-/g, '')}`;
+
+            // Só grava placeholder 'pending' se o servidor ainda não tiver confirmado o envio no Fast-Path
             const targetConvId = contact.conv_id || contactId;
-            if (targetConvId) {
+            if (targetConvId && !alreadySentWaId) {
               supabase.from('messages').upsert({
                 conversation_id: targetConvId,
                 tenant_id: state.tenantInfo.id,
@@ -3568,9 +3593,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 text_content: finalMessageText,
                 sender_type: 'human',
                 status: 'pending',
-                whatsapp_message_id: mockId,
+                whatsapp_message_id: resolvedMsgId,
                 raw_payload: {
-                  outbox_id: outboxMsg.id,
+                  outbox_id: effectiveOutboxId,
+                  client_message_id: clientMessageId,
                   enqueued_at: new Date().toISOString(),
                   fallback_reason: sendError?.diagnostic?.reason || sendError?.message || 'gateway_fallback'
                 },
@@ -3578,7 +3604,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               }, { onConflict: 'whatsapp_message_id' });
             }
 
-            // Atualiza a mensagem na UI com ID do outbox e status 'sent' para dar feedback imediato positivo (1 check)
+            // Atualiza a mensagem na UI com ID oficial (se já enviado no servidor) ou ID do outbox
             set((s) => ({
               contacts: s.contacts.map(c => {
                 if (isContactMatchingTarget(c, contactId, resolvedInstanceId)) {
@@ -3586,8 +3612,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
                     ...c,
                     messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
                       ...m,
-                      id: mockId,
-                      whatsapp_id: mockId,
+                      id: resolvedMsgId,
+                      whatsapp_id: resolvedMsgId,
                       status: 'sent'
                     } : m)
                   };
@@ -3597,17 +3623,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
             }));
 
             // Reconciliação reativa automática para capturar a entrega assim que o worker despachar
-            get().scheduleStatusReconciliation(contactId, mockId, finalMessageText);
+            get().scheduleStatusReconciliation(contactId, resolvedMsgId, finalMessageText);
 
-            window.dispatchEvent(new CustomEvent('toast', { 
-              detail: { 
-                message: 'Mensagem na fila de envio prioritário. Concluindo disparo com o WhatsApp...', 
-                type: 'info', 
-                duration: 3500 
-              } 
-            }));
+            if (!alreadySentWaId) {
+              window.dispatchEvent(new CustomEvent('toast', { 
+                detail: { 
+                  message: 'Mensagem na fila de envio prioritário. Concluindo disparo com o WhatsApp...', 
+                  type: 'info', 
+                  duration: 3500 
+                } 
+              }));
+            }
 
-            return { success: true, messageId: mockId, enqueued: true };
+            return { success: true, messageId: resolvedMsgId, enqueued: !alreadySentWaId };
           }
         } catch (fallbackCatch) {
           console.error('[sendHumanMessage] Fallback resiliente via Supabase também falhou:', fallbackCatch);
@@ -4263,10 +4291,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return;
       }
 
-      // Contingência sem perda: arquivo já está no Storage; garante entrega via tabela wa_outgoing_messages
-      const { data: outboxRow, error: outboxErr } = await supabase
+      // Contingência sem perda: arquivo já está no Storage; garante entrega idempotente via tabela wa_outgoing_messages
+      const mediaClientMsgId = generateClientMessageId();
+      const { error: outboxErr } = await supabase
         .from('wa_outgoing_messages')
-        .insert({
+        .upsert({
+          id: mediaClientMsgId,
           instance_id: resolvedInstanceId,
           tenant_id: state.tenantInfo!.id,
           chat_jid: jid,
@@ -4274,6 +4304,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           body: finalCaption || '',
           media_url: publicUrl,
           options: {
+            clientMessageId: mediaClientMsgId,
             mimetype: safeMime,
             fileName: safeFileName,
             messageType: effectiveMediaType,
@@ -4284,15 +4315,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
           },
           status: 'pending',
           priority: 1
-        })
-        .select()
-        .single();
+        }, { onConflict: 'id', ignoreDuplicates: true });
 
-      if (outboxErr || !outboxRow) {
+      if (outboxErr) {
         throw urlDispatchErr || outboxErr || new Error('Falha ao enfileirar mídia para envio.');
       }
 
-      const mockId = `EDGE_${outboxRow.id.replace(/-/g, '')}`;
+      const mockId = `EDGE_${mediaClientMsgId.replace(/-/g, '')}`;
       promoteOptimisticSuccess({
         mediaUrl: publicUrl,
         officialMsgId: mockId,
@@ -4665,11 +4694,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
         }
 
-        // TIER 4: Contingência Direta no Outbox (wa_outgoing_messages) caso o motor HTTP esteja reiniciando
+        // TIER 4: Contingência Direta Idempotente no Outbox (wa_outgoing_messages) caso o motor HTTP esteja reiniciando
         if (!mediaDelivered && isPublicHttpMedia) {
-          const { data: outboxRow, error: outboxErr } = await supabase
+          const fwdClientMsgId = generateClientMessageId();
+          const { error: outboxErr } = await supabase
             .from('wa_outgoing_messages')
-            .insert({
+            .upsert({
+              id: fwdClientMsgId,
               tenant_id: state.tenantInfo.id,
               instance_id: resolvedInstanceId,
               chat_jid: targetJid,
@@ -4677,19 +4708,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
               body: finalCaption,
               media_url: mediaUrl,
               options: {
+                clientMessageId: fwdClientMsgId,
                 messageType: resolvedMediaType,
                 ptt: resolvedMediaType === 'audio',
                 responseType: 'STANDARD'
               },
               status: 'pending',
               priority: 1
-            })
-            .select()
-            .single();
+            }, { onConflict: 'id', ignoreDuplicates: true });
 
-          if (!outboxErr && outboxRow) {
+          if (!outboxErr) {
             mediaDelivered = true;
-            deliveredWaId = `EDGE_${outboxRow.id.replace(/-/g, '')}`;
+            deliveredWaId = `EDGE_${fwdClientMsgId.replace(/-/g, '')}`;
           }
         }
 
@@ -4909,27 +4939,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return;
       }
 
-      // Fallback para Outbox Queue do Supabase para mídias públicas
+      // Fallback idempotente para Outbox Queue do Supabase para mídias públicas
       if (mediaError && mediaUrl && !mediaUrl.startsWith('blob:') && !mediaUrl.startsWith('data:')) {
         console.warn('[sendMediaFromUrl] Gateway de mídia lento/inacessível. Salvando mídia na outbox queue...');
         try {
-          const { data: outboxMsg, error: outboxErr } = await supabase
+          const urlMediaClientMsgId = generateClientMessageId();
+          const { error: outboxErr } = await supabase
             .from('wa_outgoing_messages')
-            .insert({
+            .upsert({
+              id: urlMediaClientMsgId,
               tenant_id: state.tenantInfo.id,
               instance_id: resolvedInstanceId,
               chat_jid: jid,
               message_type: mediaType,
               body: finalCaption,
               media_url: mediaUrl,
+              options: { clientMessageId: urlMediaClientMsgId },
               status: 'pending',
               priority: 1
-            })
-            .select()
-            .single();
+            }, { onConflict: 'id', ignoreDuplicates: true });
 
-          if (!outboxErr && outboxMsg) {
-            const mockId = `EDGE_${outboxMsg.id.replace(/-/g, '')}`;
+          if (!outboxErr) {
+            const mockId = `EDGE_${urlMediaClientMsgId.replace(/-/g, '')}`;
             set((s) => ({
               contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId, resolvedInstanceId || preferredInst) ? {
                 ...c,

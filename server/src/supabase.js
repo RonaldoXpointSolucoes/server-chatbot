@@ -20,6 +20,7 @@ import { createClient } from '@supabase/supabase-js';
 import WebSocket from 'ws';
 import dns from 'dns';
 import { isSpecialWhatsappJid, parseBrPhone, selectBestOnWhatsAppResult } from './utils/brPhone.js';
+import { isNonIdempotentMessageRestInsert } from './session-manager/outbound-dedup-guard.js';
 
 try {
   dns.setDefaultResultOrder('ipv4first');
@@ -162,8 +163,11 @@ async function resilientFetch(url, options = {}, retries = 2, delay = 600) {
   const urlStr = typeof url === 'string' ? url : String(url || '');
   const isStorageRequest = urlStr.includes('/storage/v1/');
   const isNonCriticalTelemetry = urlStr.includes('/rest/v1/system_logs') || urlStr.includes('/rest/v1/wa_incoming_messages');
+  const isNonIdempotentInsert = isNonIdempotentMessageRestInsert(urlStr, options?.method);
   const timeoutMs = isStorageRequest ? 60000 : 15000;
-  const effectiveRetries = (isStorageRequest || isNonCriticalTelemetry) ? Math.min(retries, 1) : retries;
+  const effectiveRetries = isNonIdempotentInsert
+    ? 0
+    : ((isStorageRequest || isNonCriticalTelemetry) ? Math.min(retries, 1) : retries);
 
   const fetchOptions = (() => {
     const controller = new AbortController();

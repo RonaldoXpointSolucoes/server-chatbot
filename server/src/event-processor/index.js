@@ -1,4 +1,5 @@
 import { supabase, NODE_ID, retryWithBackoff, resolveTargetJid, nodeSupabaseCircuitBreaker, isTransientSupabaseError } from '../supabase.js';
+import outboundDedupGuard from '../session-manager/outbound-dedup-guard.js';
 import realtime from '../realtime-publisher/index.js';
 import qrcode from 'qrcode';
 import { downloadContentFromMessage, decryptPollVote, jidNormalizedUser } from '@whiskeysockets/baileys';
@@ -628,6 +629,10 @@ class EventProcessor {
             // Se salvarmos isso como mensagem vazia, o retry natural da Baileys será descartado por duplicidade de ID.
             if (msg.messageStubType && !msg.message) {
                 continue;
+            }
+
+            if (!msg.key?.fromMe && m.type === 'notify') {
+                outboundDedupGuard.recordInboundActivity(instanceId, jid);
             }
 
             // Grava a mensagem na tabela wa_incoming_messages (logs do Edge) de forma assíncrona (não bloqueia o enfileiramento)

@@ -5155,6 +5155,7 @@ export default function ChatDashboard() {
     try {
       const properTargetInstance = getStrictInstance(activeChat) || activeChannelFilter || connectedInstanceName;
       const { resolveInstanceUuid, getContactJid } = await import('../store/chatStore');
+      const { generateClientMessageId } = await import('../services/whatsappEngine');
       const resolvedInstanceId = await resolveInstanceUuid(tenantInfo?.id || '', properTargetInstance);
       const targetJid = getContactJid(activeChat);
 
@@ -5162,23 +5163,24 @@ export default function ChatDashboard() {
         throw new Error('Instância ou contato não mapeados para envio via outbox.');
       }
 
-      const { data: outboxMsg, error: outboxErr } = await supabase
+      const clientMsgId = sendErrorBanner?.diagnostic?.clientMessageId || generateClientMessageId();
+      const { error: outboxErr } = await supabase
         .from('wa_outgoing_messages')
-        .insert({
+        .upsert({
+          id: clientMsgId,
           tenant_id: tenantInfo.id,
           instance_id: resolvedInstanceId,
           chat_jid: targetJid,
           message_type: 'text',
           body: textToQueue,
           status: 'pending',
-          priority: 1
-        })
-        .select()
-        .single();
+          priority: 1,
+          options: { clientMessageId: clientMsgId }
+        }, { onConflict: 'id', ignoreDuplicates: true });
 
       if (outboxErr) throw outboxErr;
 
-      const mockId = `EDGE_${outboxMsg.id.replace(/-/g, '')}`;
+      const mockId = `EDGE_${clientMsgId.replace(/-/g, '')}`;
 
       // Registra em messages
       const targetConvId = activeChat.conv_id || activeChatId;
@@ -5194,7 +5196,8 @@ export default function ChatDashboard() {
           status: 'pending',
           whatsapp_message_id: mockId,
           raw_payload: {
-            outbox_id: outboxMsg.id,
+            outbox_id: clientMsgId,
+            client_message_id: clientMsgId,
             enqueued_at: new Date().toISOString(),
             manual_outbox_fallback: true
           },

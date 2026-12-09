@@ -27,6 +27,38 @@ export function isNetworkFetchError(err) {
 }
 
 /**
+ * Gera um UUID v4 determinístico por operação de envio no cliente (Idempotency Key),
+ * usado simultaneamente no header/meta do motor HTTP e como chave primária `id` no fallback
+ * `wa_outgoing_messages`, impedindo duplicação de linhas em retentativas ou timeouts.
+ */
+export function generateClientMessageId() {
+  if (typeof globalThis !== 'undefined' && globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+    const rnd = (Math.random() * 16) | 0;
+    const val = ch === 'x' ? rnd : (rnd & 0x3) | 0x8;
+    return val.toString(16);
+  });
+}
+
+/**
+ * Identifica chamadas REST POST não-idempotentes para tabelas de mensagens/outbox
+ * que NÃO possuem cláusula `on_conflict=`. Retentar um POST cego após timeout ou 5xx
+ * insere linhas duplicadas no Postgres e provoca disparos repetidos no WhatsApp.
+ */
+export function isNonIdempotentMessageRestInsert(url = '', method = 'GET') {
+  const normalizedMethod = String(method || 'GET').toUpperCase();
+  if (normalizedMethod !== 'POST') return false;
+  if (typeof url !== 'string') return false;
+  const isTargetTable =
+    url.includes('/rest/v1/wa_outgoing_messages') ||
+    url.includes('/rest/v1/messages');
+  if (!isTargetTable) return false;
+  return !/[?&]on_conflict=/i.test(url);
+}
+
+/**
  * Define a política de retentativas e Circuit Breaker do customFetch Supabase por tipo de requisição.
  * Escritas no Storage e chamadas com navegador offline não devem gerar loops longos nem abrir o breaker do banco.
  */
@@ -59,6 +91,15 @@ export function resolveSupabaseRetryPolicy({
       isStorageObjectWrite: true,
       shouldBypassBreaker: true,
       shouldEmitCloudWarning: false
+    };
+  }
+
+  if (isNonIdempotentMessageRestInsert(url, normalizedMethod)) {
+    return {
+      maxRetries: 0,
+      isStorageObjectWrite: false,
+      shouldBypassBreaker: false,
+      shouldEmitCloudWarning: true
     };
   }
 
@@ -140,7 +181,7 @@ export function resolveSupabaseCircuitPolicy({
   }
 
   return {
-    maxRetries: Math.min(requestedRetries, 2),
+    maxRetries: Math.min(basePolicy.maxRetries, 2),
     isStorageObjectWrite: false,
     isAuthRequest: false,
     timeoutMs,

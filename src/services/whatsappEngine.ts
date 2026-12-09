@@ -1,5 +1,8 @@
 import { supabase } from './supabase';
 import { getCurrentEnvironment, ENVIRONMENTS } from './environmentService';
+import { generateClientMessageId } from '../utils/mediaUploadResilience.mjs';
+
+export { generateClientMessageId };
 
 const ALPHA_OWNED_INSTANCES = new Set([
   'cc4efe36-f391-4b3d-a24c-ddcd8a293cf6', // FoodNext
@@ -73,6 +76,7 @@ export interface MessageSendDiagnostic {
   instanceId: string;
   targetNumber: string;
   timestamp: string;
+  clientMessageId?: string;
 }
 
 export class EngineMessageError extends Error {
@@ -91,13 +95,15 @@ export const sendNativeMessage = async (
   number: string, 
   text: string, 
   apiKey: string,
-  timeoutMs = 10000,
-  meta?: { operatorName?: string; operatorId?: string }
+  timeoutMs = 20000,
+  meta?: { operatorName?: string; operatorId?: string; clientMessageId?: string }
 ) => {
   const apiUrl = getInstanceApiUrl(instanceId);
   const startTime = Date.now();
   const targetUrl = `${apiUrl}/api/v1/instances/${instanceId}/invoke`;
   const fallbackUrl = getInstanceFallbackApiUrl(instanceId);
+  const clientMessageId = meta?.clientMessageId || generateClientMessageId();
+  const effectiveMeta = { ...(meta || {}), clientMessageId };
 
   let res: Response;
   const controller = new AbortController();
@@ -109,20 +115,28 @@ export const sendNativeMessage = async (
       headers: { 
         'Content-Type': 'application/json',
         'x-tenant-id': tenantId,
-        'apikey': apiKey
+        'apikey': apiKey,
+        'x-idempotency-key': clientMessageId
       },
-      body: JSON.stringify({ method: 'sendMessage', args: [number, { text }], ...(meta ? { meta } : {}) }),
+      body: JSON.stringify({ method: 'sendMessage', args: [number, { text }], meta: effectiveMeta }),
       signal: controller.signal
     });
   } catch (fetchErr: any) {
     clearTimeout(timeoutTimer);
     const durationMs = Date.now() - startTime;
-    if (fallbackUrl) {
+    const isTimeout = fetchErr?.name === 'AbortError' || fetchErr?.name === 'TimeoutError';
+    // Nunca dispara segundo POST ao fallbackUrl em caso de TIMEOUT (o servidor primário já pode estar enviando a mensagem em voo)
+    if (fallbackUrl && !isTimeout) {
       try {
         const fbRes = await fetch(`${fallbackUrl}/api/v1/instances/${instanceId}/invoke`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
-          body: JSON.stringify({ method: 'sendMessage', args: [number, { text }], ...(meta ? { meta } : {}) })
+          headers: {
+            'Content-Type': 'application/json',
+            'x-tenant-id': tenantId,
+            'apikey': apiKey,
+            'x-idempotency-key': clientMessageId
+          },
+          body: JSON.stringify({ method: 'sendMessage', args: [number, { text }], meta: effectiveMeta })
         });
         if (fbRes.ok) {
           return await fbRes.json();
@@ -131,7 +145,6 @@ export const sendNativeMessage = async (
         // segue erro original
       }
     }
-    const isTimeout = fetchErr?.name === 'AbortError' || fetchErr?.name === 'TimeoutError';
 
     const diagnostic: MessageSendDiagnostic = {
       code: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
@@ -142,7 +155,8 @@ export const sendNativeMessage = async (
       url: targetUrl,
       instanceId,
       targetNumber: number,
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
+      clientMessageId
     };
 
     throw new EngineMessageError(
@@ -180,7 +194,8 @@ export const sendNativeMessage = async (
       url: targetUrl,
       instanceId,
       targetNumber: number,
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
+      clientMessageId
     };
 
     throw new EngineMessageError(

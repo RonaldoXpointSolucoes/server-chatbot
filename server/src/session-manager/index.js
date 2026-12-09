@@ -2436,6 +2436,14 @@ class SessionManager {
                                 ? Math.min(Math.max(requestedSendTimeoutMs, 3000), 20000)
                                 : 12000;
                             let lastError;
+                            // Pré-gera messageId determinístico UMA ÚNICA VEZ fora do loop de retentativas para preservar idempotência no WhatsApp
+                            const preDispatch = preRegisterOutboundMessage({
+                                sock,
+                                instanceId,
+                                options,
+                                content,
+                                EventProcessor
+                            });
                             
                             while (attempts < maxAttempts) {
                                 try {
@@ -2525,14 +2533,6 @@ class SessionManager {
                                     }
                                     
                                     // Timeout de segurança no envio do Baileys para não travar a fila da instância (12s resiliente)
-                                    // Pré-gera messageId e registra no cache do EventProcessor ANTES do envio no socket (evita race condition com echo/append)
-                                    const preDispatch = preRegisterOutboundMessage({
-                                        sock: activeSock || sock,
-                                        instanceId,
-                                        options,
-                                        content,
-                                        EventProcessor
-                                    });
                                     const sendPromise = sendFn(targetJid, content, preDispatch.options);
                                     let sendTimeoutHandle = null;
                                     const timeoutPromise = new Promise((_, reject) => {
