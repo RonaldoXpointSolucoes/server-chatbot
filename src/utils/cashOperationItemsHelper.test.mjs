@@ -11,7 +11,10 @@ import {
   annotateMissingItemsWithOperationalHints,
   linkPendingDebtorsToSystemItems,
   buildPdvOrdersCatalog,
-  filterPdvOrdersCatalog
+  filterPdvOrdersCatalog,
+  resolvePdvOrderModuleMeta,
+  deduplicateDiscountEvents,
+  isAuditEventMatchingOrderScope
 } from './cashOperationItemsHelper.mjs';
 
 test('formatSoldProductName parses pipe-delimited DataDivas combos into readable names', () => {
@@ -430,4 +433,231 @@ test('normalizeOrderModule, buildPdvOrdersCatalog e filterPdvOrdersCatalog organ
   assert.equal(filterPdvOrdersCatalog(catalog.orders, { query: 'cleiton' }).length, 1);
   assert.equal(filterPdvOrdersCatalog(catalog.orders, { statusFilter: 'em_falta' }).length, 1);
   assert.equal(filterPdvOrdersCatalog(catalog.orders, { paymentFilter: 'dinheiro' }).length, 2);
+});
+
+test('resolvePdvOrderModuleMeta identifica Delivery, Mesa, Balcão e Totem em metadados e fallback de descrição', () => {
+  assert.deepEqual(
+    resolvePdvOrderModuleMeta({
+      side: 'system',
+      source: 'pdv',
+      description: 'MESA 003 • PIX C6 BANK',
+      metadata: { modulo: 'MESA', origem: 'MESA' }
+    }),
+    { key: 'MESA', label: 'Mesa' }
+  );
+
+  assert.deepEqual(
+    resolvePdvOrderModuleMeta({
+      side: 'system',
+      source: 'pdv',
+      description: 'DELIVERY 009 • PIX',
+      metadata: { modulo: 'DELIVERY' }
+    }),
+    { key: 'DELIVERY', label: 'Delivery' }
+  );
+
+  assert.deepEqual(
+    resolvePdvOrderModuleMeta({
+      side: 'system',
+      source: 'pdv',
+      description: '012 • PIX',
+      metadata: { modulo: '', origem: 'PEDIDO BALCÃO' }
+    }),
+    { key: 'BALCAO', label: 'Balcão' }
+  );
+
+  assert.deepEqual(
+    resolvePdvOrderModuleMeta({
+      side: 'system',
+      source: 'pdv',
+      description: 'MESA 007 • PIX'
+    }),
+    { key: 'MESA', label: 'Mesa' }
+  );
+});
+
+test('buildAuditInsights e deduplicateDiscountEvents eliminam repetição de desconto por item mantendo descontos distintos e módulos separados', () => {
+  const repeatedRows = Array.from({ length: 6 }, (_, i) => ({
+    orderNumber: '9',
+    product: `Item ${i + 1}`,
+    qty: 1,
+    totalCents: 3000,
+    discountCents: 1000,
+    discountReason: 'ATRASO NOS PRATOS',
+    discountDetails: 'desconto que ficou de dar da marmita vitada',
+    discountOperator: 'CAIXA',
+    module: 'DELIVERY',
+    origin: 'DELIVERY'
+  }));
+
+  const insights = buildAuditInsights({
+    discountsFile: {
+      rows: [
+        {
+          orderNumber: '9',
+          origin: 'PEDIDO DELIVERY',
+          discountCents: 1000,
+          reason: 'ATRASO NOS PRATOS',
+          details: 'desconto que ficou de dar da marmita vitada',
+          employee: 'CAIXA',
+          timeStr: '15:19:55'
+        }
+      ]
+    },
+    soldItemsFile: {
+      rows: [
+        ...repeatedRows,
+        // Desconto genuinamente distinto no mesmo pedido deve permanecer
+        {
+          orderNumber: '9',
+          product: 'Suco Natural',
+          qty: 1,
+          totalCents: 1200,
+          discountCents: 500,
+          discountReason: 'CORTESIA BEBIDA',
+          discountDetails: 'brinde',
+          discountOperator: 'CAIXA',
+          module: 'DELIVERY'
+        },
+        // Mesmo número #9 em MESA separada não pode colidir com DELIVERY #9
+        {
+          orderNumber: '9',
+          product: 'Chopp',
+          qty: 1,
+          totalCents: 1500,
+          discountCents: 1000,
+          discountReason: 'ATRASO NOS PRATOS',
+          discountDetails: 'desconto mesa 9',
+          discountOperator: 'CAIXA',
+          module: 'MESA'
+        }
+      ]
+    },
+    summaryTxtFile: {
+      summary: {
+        caixaDescontos: [{ pedido: '9', mod: 'DELIVERY', hora: '15:19:55', discountCents: 1000 }]
+      }
+    }
+  });
+
+  // 7 duplicações do desconto de R$ 10,00 em Delivery #9 viram 1 único registro!
+  const deliveryAtDelay = insights.discountDetails.filter(
+    (d) =>
+      normalizeOrderNumber(d.orderNumber) === '9' &&
+      normalizeOrderModule(d.module) === 'DELIVERY' &&
+      d.amountCents === 1000
+  );
+  assert.equal(deliveryAtDelay.length, 1);
+  assert.equal(insights.discountDetails.length, 3);
+
+  // Filtro por escopo (pedido + módulo) não mistura Mesa #9 com Delivery #9
+  const matchedDeliveryOnly = insights.discountDetails.filter((d) =>
+    isAuditEventMatchingOrderScope(
+      { orderNumber: d.orderNumber, module: d.module },
+      '9',
+      'DELIVERY'
+    )
+  );
+  assert.equal(matchedDeliveryOnly.length, 2);
+});
+
+test('deduplicateDiscountEvents consolida registros duplicados vindos de cache/sessão salva', () => {
+  const deduped = deduplicateDiscountEvents([
+    {
+      source: 'Planilha Descontos',
+      orderNumber: '9',
+      module: 'DELIVERY',
+      amountCents: 1000,
+      reason: 'ATRASO NOS PRATOS',
+      details: 'desconto que ficou de dar da marmita vitada',
+      employee: 'CAIXA'
+    },
+    {
+      source: 'Item Vendido',
+      orderNumber: '09',
+      module: 'DELIVERY',
+      amountCents: 1000,
+      reason: 'ATRASO NOS PRATOS',
+      details: 'desconto que ficou de dar da marmita vitada',
+      employee: 'CAIXA'
+    },
+    {
+      source: 'Item Vendido',
+      orderNumber: '9',
+      module: 'DELIVERY',
+      amountCents: 1000,
+      reason: 'ATRASO NOS PRATOS',
+      details: 'desconto que ficou de dar da marmita vitada',
+      employee: 'CAIXA'
+    }
+  ]);
+
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].amountCents, 1000);
+});
+
+test('deduplicateDiscountEvents consolida Desc. Casa com details de formaPagto e Item Vendido sem details', () => {
+  const deduped = deduplicateDiscountEvents([
+    {
+      source: 'Planilha Descontos',
+      orderNumber: '12',
+      module: 'MESA',
+      amountCents: 1500,
+      reason: 'CORTESIA',
+      details: 'cliente vip',
+      employee: 'CAIXA'
+    },
+    {
+      source: 'Item Vendido',
+      orderNumber: '12',
+      module: 'MESA',
+      amountCents: 1500,
+      reason: 'CORTESIA',
+      details: '',
+      employee: 'CAIXA'
+    },
+    {
+      source: 'Planilha PDV (Desc. Casa)',
+      orderNumber: '12',
+      module: 'MESA',
+      amountCents: 1500,
+      reason: 'Desconto Casa',
+      details: 'PIX',
+      employee: 'CAIXA'
+    }
+  ]);
+
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].reason, 'CORTESIA');
+  assert.equal(deduped[0].details, 'cliente vip');
+});
+
+test('isAuditEventMatchingOrderScope casa mesa reaberta tanto por table (050) quanto por orderNumber (277702)', () => {
+  assert.equal(
+    isAuditEventMatchingOrderScope(
+      { table: '050', orderNumber: '277702', module: 'MESA' },
+      '50',
+      'MESA'
+    ),
+    true
+  );
+  assert.equal(
+    isAuditEventMatchingOrderScope(
+      { table: '050', orderNumber: '277702', module: 'MESA' },
+      '50',
+      'DELIVERY'
+    ),
+    false
+  );
+});
+
+test('resolvePdvOrderModuleMeta não atribui módulo de PDV a lançamentos do banco (side=real)', () => {
+  assert.deepEqual(
+    resolvePdvOrderModuleMeta({
+      side: 'real',
+      source: 'ofx',
+      description: 'PIX RECEBIDO ENTREGA RAPIDA LTDA'
+    }),
+    { key: 'OUTROS', label: 'PDV' }
+  );
 });

@@ -27,19 +27,177 @@ export function normalizeOrderModule(rawMod, origin = '', machineName = '') {
   if (u.includes('TOTEM') || u.includes('AUTOATEND') || u.includes('AUTO ATEND') || u.includes('QUIOSQUE')) {
     return 'TOTEM';
   }
-  if (u.startsWith('MESA') || u.includes('COMANDA')) return 'MESA';
-  if (u.startsWith('DELIV') || u.includes('ENTREGA') || u.includes('IFOOD')) return 'DELIVERY';
-  if (u.startsWith('BALC') || u.includes('RETIRA') || u.includes('CAIXA') || u.includes('V.DIRETA')) {
+  if (u.includes('MESA') || u.includes('COMANDA')) return 'MESA';
+  if (u.includes('DELIV') || u.includes('ENTREGA') || u.includes('IFOOD')) return 'DELIVERY';
+  if (u.includes('BALC') || u.includes('RETIRA') || u.includes('CAIXA') || u.includes('V.DIRETA')) {
     if (hint.includes('TOTEM') || hint.includes('AUTOATEND') || hint.includes('AUTO ATEND')) {
       return 'TOTEM';
     }
     return 'BALCAO';
   }
-  if (hint.includes('TOTEM') || hint.includes('AUTOATEND')) return 'TOTEM';
+  if (hint.includes('TOTEM') || hint.includes('AUTOATEND') || hint.includes('AUTO ATEND') || hint.includes('QUIOSQUE')) return 'TOTEM';
   if (hint.includes('DELIV') || hint.includes('ENTREGA') || hint.includes('IFOOD')) return 'DELIVERY';
-  if (hint.includes('MESA')) return 'MESA';
-  if (hint.includes('BALC')) return 'BALCAO';
+  if (hint.includes('MESA') || hint.includes('COMANDA')) return 'MESA';
+  if (hint.includes('BALC') || hint.includes('RETIRA') || hint.includes('V.DIRETA')) return 'BALCAO';
   return u || 'OUTRO';
+}
+
+const KNOWN_PDV_MODULE_LABELS = {
+  DELIVERY: 'Delivery',
+  MESA: 'Mesa',
+  BALCAO: 'Balcão',
+  TOTEM: 'Totem'
+};
+
+/**
+ * Resolve o módulo normalizado e o rótulo legível de um item/operação do PDV
+ * (`Delivery`, `Mesa`, `Balcão`, `Totem` ou `OUTROS`).
+ */
+export function resolvePdvOrderModuleMeta(sysItem) {
+  if (!sysItem) return { key: 'OUTROS', label: 'PDV' };
+  const modRaw =
+    sysItem?.metadata?.modulo ||
+    sysItem?.metadata?.module ||
+    sysItem?.metadata?.orderDetail?.module ||
+    '';
+  if (sysItem?.side && sysItem.side !== 'system' && normalizeAsciiToken(sysItem?.source || '') !== 'PDV') {
+    return { key: 'OUTROS', label: 'PDV' };
+  }
+  const origRaw = sysItem?.metadata?.origem || sysItem?.metadata?.orderDetail?.origin || '';
+  let mod = normalizeOrderModule(modRaw, origRaw, sysItem?.terminalName || '');
+
+  if (!KNOWN_PDV_MODULE_LABELS[mod]) {
+    const descUpper = normalizeAsciiToken(sysItem?.description || '');
+    if (/\b(DELIVERY|ENTREGA|IFOOD|MOTOBOY)\b/.test(descUpper)) mod = 'DELIVERY';
+    else if (/\b(MESA|COMANDA)\b/.test(descUpper)) mod = 'MESA';
+    else if (/\b(BALCAO|RETIRA|V\.DIRETA)\b/.test(descUpper)) mod = 'BALCAO';
+    else if (/\b(TOTEM|AUTOATEND|AUTO ATEND|QUIOSQUE)\b/.test(descUpper)) mod = 'TOTEM';
+  }
+
+  if (KNOWN_PDV_MODULE_LABELS[mod]) {
+    return { key: mod, label: KNOWN_PDV_MODULE_LABELS[mod] };
+  }
+  return { key: 'OUTROS', label: 'PDV' };
+}
+
+/**
+ * Verifica se um evento de auditoria (desconto, cancelamento, remoção de taxa, mesa reaberta)
+ * pertence ao pedido/módulo inspecionado sem colidir Delivery #9 com Mesa #9.
+ */
+export function isAuditEventMatchingOrderScope(event, targetOrderRef, targetModuleKey = 'OUTROS') {
+  const normTarget = normalizeOrderNumber(targetOrderRef);
+  if (!normTarget) return false;
+  const candidateOrders = [event?.orderNumber, event?.table]
+    .map((val) => normalizeOrderNumber(val ?? ''))
+    .filter(Boolean);
+  if (candidateOrders.length === 0 || !candidateOrders.includes(normTarget)) return false;
+
+  const targetMod = String(targetModuleKey || 'OUTROS').toUpperCase();
+  if (!targetMod || targetMod === 'OUTROS' || targetMod === 'OUTRO') return true;
+
+  const eventMod = normalizeOrderModule(event?.module || '');
+  if (!eventMod || eventMod === 'OUTRO' || eventMod === 'OUTROS') return true;
+  if (!KNOWN_PDV_MODULE_LABELS[eventMod]) return true;
+  return eventMod === targetMod;
+}
+
+const DISCOUNT_SOURCE_PRIORITY = {
+  'Planilha Descontos': 4,
+  'Fita Fechamento': 3,
+  'Planilha PDV (Desc. Casa)': 2,
+  'Item Vendido': 1
+};
+
+const GENERIC_DISCOUNT_REASONS = new Set(['', 'DESCONTO', 'DESCONTO 10% / CAIXA', 'DESCONTO CASA']);
+
+function isGenericDiscountEntry(reasonToken, detailsToken) {
+  if (reasonToken === 'DESCONTO CASA') return true;
+  return GENERIC_DISCOUNT_REASONS.has(reasonToken) && !detailsToken;
+}
+
+/**
+ * Consolida descontos idênticos repetidos pelo DataDivas ERP em múltiplas linhas de itens
+ * ou duplicados entre fontes (`pdv_descontos`, `pdv_itens_vendidos` e fita `.txt`),
+ * mantendo módulos distintos (ex.: Mesa #9 × Delivery #9) e descontos distintos separados.
+ */
+export function deduplicateDiscountEvents(rawRows = []) {
+  const result = [];
+
+  for (const raw of rawRows || []) {
+    if (!raw) continue;
+    const normOrder = normalizeOrderNumber(raw.orderNumber);
+    const modRaw = raw.module || '';
+    const modNorm = normalizeOrderModule(modRaw);
+    const modKnown = KNOWN_PDV_MODULE_LABELS[modNorm] ? modNorm : '';
+    const amountCents = Number(raw.amountCents || 0);
+    const reasonNorm = normalizeAsciiToken(raw.reason || '');
+    const detailsNorm = normalizeAsciiToken(raw.details || '');
+    const empNorm = normalizeAsciiToken(raw.employee || '');
+    const isGenericIncoming = isGenericDiscountEntry(reasonNorm, detailsNorm);
+
+    const existingIdx = result.findIndex((existing) => {
+      const exOrder = normalizeOrderNumber(existing.orderNumber);
+      if (normOrder || exOrder) {
+        if (normOrder !== exOrder) return false;
+      } else {
+        if (normalizeAsciiToken(existing.timeStr) !== normalizeAsciiToken(raw.timeStr)) return false;
+      }
+      if (Number(existing.amountCents || 0) !== amountCents) return false;
+
+      const exModNorm = normalizeOrderModule(existing.module || '');
+      const exModKnown = KNOWN_PDV_MODULE_LABELS[exModNorm] ? exModNorm : '';
+      if (modKnown && exModKnown && modKnown !== exModKnown) return false;
+
+      const exReason = normalizeAsciiToken(existing.reason || '');
+      const exDetails = normalizeAsciiToken(existing.details || '');
+      const exEmp = normalizeAsciiToken(existing.employee || '');
+      const isGenericExisting = isGenericDiscountEntry(exReason, exDetails);
+
+      if (isGenericIncoming || isGenericExisting) {
+        return true;
+      }
+      if (reasonNorm !== exReason) return false;
+      if (detailsNorm && exDetails && detailsNorm !== exDetails) return false;
+      if (empNorm && exEmp && empNorm !== exEmp) return false;
+      return true;
+    });
+
+    if (existingIdx === -1) {
+      result.push({ ...raw });
+      continue;
+    }
+
+    const prev = result[existingIdx];
+    const prevPrio = DISCOUNT_SOURCE_PRIORITY[prev.source] || 0;
+    const nextPrio = DISCOUNT_SOURCE_PRIORITY[raw.source] || 0;
+    const prevReason = normalizeAsciiToken(prev.reason || '');
+    const prevGeneric = isGenericDiscountEntry(prevReason, normalizeAsciiToken(prev.details || ''));
+
+    const preferredSource =
+      (!isGenericIncoming && prevGeneric) || nextPrio > prevPrio ? raw.source : prev.source;
+
+    result[existingIdx] = {
+      ...prev,
+      source: preferredSource,
+      module: modKnown ? raw.module || prev.module : prev.module || raw.module,
+      timeStr: prev.timeStr || raw.timeStr || '',
+      reason:
+        !isGenericIncoming && (prevGeneric || (!prev.reason && raw.reason))
+          ? raw.reason
+          : prev.reason || raw.reason || '',
+      details:
+        !isGenericIncoming && prevGeneric
+          ? raw.details || prev.details || ''
+          : isGenericIncoming && !prevGeneric
+            ? prev.details || raw.details || ''
+            : raw.details && (!prev.details || raw.details.length > prev.details.length)
+              ? raw.details
+              : prev.details || '',
+      employee: prev.employee || raw.employee || ''
+    };
+  }
+
+  return result;
 }
 
 export function buildOrderScopeKey(orderNumber, moduleName, origin = '', machineName = '') {
@@ -226,7 +384,19 @@ export function linkSoldItemsToPdvOperations({ systemItems = [], soldItems = [] 
           : roundItems.reduce((max, it) => Math.max(max, Number(it.serviceFeeCents || 0)), 0);
 
       const itemsSubtotalCents = roundItems.reduce((s, it) => s + Number(it.totalCents || 0), 0);
-      const itemDiscountsCents = roundItems.reduce((s, it) => s + Number(it.discountCents || 0), 0);
+      const uniqueItemDiscounts = deduplicateDiscountEvents(
+        roundItems
+          .filter((it) => Number(it.discountCents || 0) > 0 || it.discountReason)
+          .map((it) => ({
+            orderNumber: round.payments[0]?.referenceCode || it.orderNumber || '',
+            module: it.module || '',
+            amountCents: Number(it.discountCents || 0),
+            reason: it.discountReason || '',
+            details: it.discountDetails || '',
+            employee: it.discountOperator || it.operator || ''
+          }))
+      );
+      const itemDiscountsCents = uniqueItemDiscounts.reduce((s, d) => s + Number(d.amountCents || 0), 0);
       const totalOrderPaidCents = round.payments.reduce((s, p) => s + Number(p.amountCents || 0), 0);
 
       const compactItems = roundItems.map((it) => {
@@ -385,10 +555,10 @@ export function buildAuditInsights({
         group: ''
       }));
 
-  // 2. Descontos detalhados (mescla planilha pdv_descontos + fita fechamento_resumo_txt + descontos em itens)
-  const discountRows = [];
+  // 2. Descontos detalhados (mescla planilha pdv_descontos + fita fechamento_resumo_txt + descontos em itens + desc. casa)
+  const rawDiscountRows = [];
   for (const r of discountsFile?.rows || []) {
-    discountRows.push({
+    rawDiscountRows.push({
       source: 'Planilha Descontos',
       orderNumber: r.orderNumber || '',
       module: r.origin || '',
@@ -400,25 +570,20 @@ export function buildAuditInsights({
     });
   }
   for (const d of summaryTxtFile?.summary?.caixaDescontos || []) {
-    const alreadyExists = discountRows.some(
-      (x) => normalizeOrderNumber(x.orderNumber) === normalizeOrderNumber(d.pedido) && x.amountCents === d.discountCents
-    );
-    if (!alreadyExists) {
-      discountRows.push({
-        source: 'Fita Fechamento',
-        orderNumber: d.pedido || '',
-        module: d.mod || '',
-        timeStr: d.hora || '',
-        amountCents: Number(d.discountCents || 0),
-        reason: 'Desconto 10% / Caixa',
-        details: '',
-        employee: summaryTxtFile?.summary?.operatorName || ''
-      });
-    }
+    rawDiscountRows.push({
+      source: 'Fita Fechamento',
+      orderNumber: d.pedido || '',
+      module: d.mod || '',
+      timeStr: d.hora || '',
+      amountCents: Number(d.discountCents || 0),
+      reason: 'Desconto 10% / Caixa',
+      details: '',
+      employee: summaryTxtFile?.summary?.operatorName || ''
+    });
   }
   for (const it of soldRows) {
     if (Number(it.discountCents || 0) > 0 || it.discountReason) {
-      discountRows.push({
+      rawDiscountRows.push({
         source: 'Item Vendido',
         orderNumber: it.orderNumber || '',
         module: `${it.module || ''} ${it.origin || ''}`.trim(),
@@ -433,22 +598,18 @@ export function buildAuditInsights({
   for (const row of pdvFile?.rows || []) {
     const casaDisc = Number(row?.descontoCasaCents || 0);
     if (casaDisc <= 0) continue;
-    const alreadyExists = discountRows.some(
-      (x) => normalizeOrderNumber(x.orderNumber) === normalizeOrderNumber(row.numero) && x.amountCents === casaDisc
-    );
-    if (!alreadyExists) {
-      discountRows.push({
-        source: 'Planilha PDV (Desc. Casa)',
-        orderNumber: row.numero || '',
-        module: `${row.modulo || ''} ${row.origem || ''}`.trim(),
-        timeStr: row.timeStr || '',
-        amountCents: casaDisc,
-        reason: 'Desconto Casa',
-        details: row.formaPagto || '',
-        employee: row.operador || ''
-      });
-    }
+    rawDiscountRows.push({
+      source: 'Planilha PDV (Desc. Casa)',
+      orderNumber: row.numero || '',
+      module: `${row.modulo || ''} ${row.origem || ''}`.trim(),
+      timeStr: row.timeStr || '',
+      amountCents: casaDisc,
+      reason: 'Desconto Casa',
+      details: row.formaPagto || '',
+      employee: row.operador || ''
+    });
   }
+  const discountRows = deduplicateDiscountEvents(rawDiscountRows);
 
   // 3. Remoções de Taxa de Serviço (alerta operacional por comanda/item)
   const feeRemovals = soldRows
@@ -644,15 +805,7 @@ const PAYMENT_CATEGORY_LABELS = {
 };
 
 function resolveOrderModuleKey(sysItem) {
-  const modRaw =
-    sysItem?.metadata?.modulo ||
-    sysItem?.metadata?.module ||
-    sysItem?.metadata?.orderDetail?.module ||
-    '';
-  const origRaw = sysItem?.metadata?.origem || sysItem?.metadata?.orderDetail?.origin || '';
-  const mod = normalizeOrderModule(modRaw, origRaw, sysItem?.terminalName || '');
-  if (mod === 'DELIVERY' || mod === 'MESA' || mod === 'BALCAO' || mod === 'TOTEM') return mod;
-  return 'OUTROS';
+  return resolvePdvOrderModuleMeta(sysItem).key;
 }
 
 /**

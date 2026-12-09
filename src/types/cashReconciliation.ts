@@ -131,6 +131,7 @@ export interface CashAuditInsights {
     qty: number;
     totalCents: number;
     table: string;
+    module?: string;
     timeStr?: string;
     waiter?: string;
     operator?: string;
@@ -165,6 +166,7 @@ export interface CashAuditInsights {
     rawText: string;
     table?: string;
     orderNumber?: string;
+    module?: string;
     tableLabel?: string;
     actionTitle?: string;
     eventTag?: string;
@@ -474,6 +476,7 @@ export interface CashHealthBreakdown {
 
 export interface CashReconciliationResult {
   referenceDate: string;
+  periodEnd?: string;
   storeName?: string;
   operatorName?: string;
   status: 'balanced' | 'attention' | 'shortage' | 'surplus';

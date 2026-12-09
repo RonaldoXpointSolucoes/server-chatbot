@@ -712,6 +712,89 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.7.0',
+    date: '2026-12-08',
+    summary: 'Academia de Treinamento Interativo (4 Níveis • 15 Aulas com Zoom & Prática Guiada), Selos de Módulo PDV (Delivery, Mesa, Balcão, Totem) e Deduplicação de Auditoria no Raio-X (App v8.7.0)',
+    notes: [
+      {
+        id: 'feat-cash-interactive-training-academy-870',
+        category: 'features',
+        title: 'Academia de Treinamento Operacional Interativo na Conferência Caixa (15 Aulas)',
+        description: 'Novo botão "🎓 Treinamento" no cabeçalho da Conferência Caixa que abre um estúdio interativo seguro em sandbox: reprodução animada com câmera Zoom-Out/Zoom-In em spotlight, cursor simulado, comparação fixa "O que você faz × O que esperar", narração opcional em voz pt-BR, prática guiada ("Sua Vez") com progresso salvo por empresa/usuário e ponte "Abrir na Tela Real".',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Academia de Treinamento Interativo',
+          purpose: 'Capacitar operadores e novos usuários a dominar 100% das ferramentas da Conferência Caixa sem risco de alterar dados reais, combinando demonstrações cinematográficas e prática interativa.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Na barra superior principal (visível tanto no Dashboard quanto com um caixa aberto), clique no botão "🎓 Treinamento (0/15)"',
+            '3. Navegue pelos 4 níveis (Primeiros Passos, Básico, Médio e Avançado) ou pesquise por tema (ex.: pix, senha, gaveta)'
+          ],
+          howToTest: [
+            '1. Clique em "🎓 Treinamento" no topo da Conferência Caixa.',
+            '2. Assista a qualquer uma das 15 aulas acompanhando o Zoom-Out panorâmico, o Zoom-In focado e a legenda "O que você faz × O que esperar".',
+            '3. Ao chegar na etapa "Sua Vez", clique no botão amarelo destacado dentro do simulador para concluir a aula e use "Abrir na Tela Real" para ir direto ao recurso no caixa.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Barra Superior Global',
+            contextElements: ['☰ Abrir Menu', 'Agenda', '🕒 Trocar Caixa', '← Voltar ao Dashboard'],
+            targetButtonLabel: '🎓 Treinamento (0/15)',
+            targetButtonPosition: 'Topo direito do cabeçalho principal, ao lado de Agenda e Trocar Caixa',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Abrir Conferência Caixa & Treinamento',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'imp-cash-pdv-module-badges-870',
+        category: 'improvements',
+        title: 'Identificação Clara do Módulo de Venda PDV (Delivery, Mesa, Balcão e Totem)',
+        description: 'Todas as listagens de conciliação (Conciliados Auto, Faltas no PDV, Sugestões, Tabela Lado a Lado, Todos do PDV, Modo Resumido e Raio-X da Operação) passaram a exibir o selo de módulo PDV correspondente, permitindo pesquisar e distinguir na hora pedidos Delivery, Mesa, Balcão ou Totem sem confundir com entradas bancárias.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Selos de Módulo PDV nas Conciliações',
+          purpose: 'Facilitar o rastreamento rápido de vendas e divergências diferenciando imediatamente se o pedido pertence a Delivery, Mesa, Pedido Balcão ou Totem.',
+          whereToAccess: [
+            '1. Abra um fechamento na Conferência Caixa (/conferencia-caixa)',
+            '2. No Modo Detalhado, acesse as abas "Conciliados Auto", "Faltam no Banco", "Sugestões" ou "Tabela Conciliação" (ou o card de Urgências no Modo Resumido)',
+            '3. Clique em qualquer operação para abrir o Raio-X e conferir o selo do módulo no cabeçalho'
+          ],
+          howToTest: [
+            '1. Abra uma conciliação com pedidos de Delivery, Mesa e Balcão.',
+            '2. Confira que os selos coloridos de módulo aparecem apenas nos itens vindos do PDV (nunca em créditos puros do banco OFX).',
+            '3. Digite "delivery", "mesa" ou "balcão" na busca da aba Conciliados Auto/Tabela para filtrar pelo módulo.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conciliação Detalhada (/conferencia-caixa) ➔ Linhas PDV × Banco',
+            contextElements: ['[PDV]', '[PIX]', '🏦 C6 Bank', '💳 Rede / C6 Pay'],
+            targetButtonLabel: '🛵 Delivery | 🍽️ Mesa | 🏪 Balcão',
+            targetButtonPosition: 'Coluna PDV (Sistema) das tabelas de conciliação e cabeçalho do Raio-X',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Conferir Módulos na Conferência Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'fix-cash-audit-dedup-order-table-scope-870',
+        category: 'fixes',
+        title: 'Deduplicação de Descontos/Auditorias Repetidas no Raio-X e Escopo Pedido + Mesa',
+        description: 'Eliminada a repetição múltipla de descontos de pedido no Raio-X (como ocorrências idênticas vindas de múltiplos itens vendidos no DataDivas ou entre "Desconto Casa" e planilhas de auditoria). Também corrigido o pareamento de mesas reabertas considerando tanto o número do pedido quanto o da mesa sem colidir Delivery #N com Mesa #N.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.6.9',
     date: '2026-12-08',
     summary: 'Modos Resumido & Detalhado na Conferência Caixa (com Memória do Último Salvo) + Cabeçalho Limpo Sem Redundância de Data (App v8.6.9)',

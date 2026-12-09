@@ -698,7 +698,7 @@ export function filterMatchedPairsForDetail(matchedPairs = [], { query = '', sou
         pair.reasonText || '',
         (Number(pair.amountCents || 0) / 100).toFixed(2),
         (Number(pair.amountCents || 0) / 100).toFixed(2).replace('.', ','),
-        ...(pair.systemItems || []).map((s) => `${s.description || ''} ${s.timeStr || ''} ${s.referenceCode || ''} ${s.operatorName || ''}`),
+        ...(pair.systemItems || []).map((s) => `${s.description || ''} ${s.timeStr || ''} ${s.referenceCode || ''} ${s.operatorName || ''} ${s.metadata?.modulo || ''} ${s.metadata?.origem || ''} ${s.metadata?.orderDetail?.module || ''}`),
         ...(pair.realItems || []).map((r) => `${r.description || ''} ${r.timeStr || ''} ${r.source || ''} ${r.referenceCode || ''}`)
       ]
         .join(' ')

@@ -21,8 +21,15 @@ import {
   formatCents
 } from '../../types/cashReconciliation';
 import { formatDateBr, formatDateBrShort } from '../../utils/cashReconciliationServiceHelper.mjs';
-import { formatReopenedTableAudit, normalizeOrderNumber } from '../../utils/cashOperationItemsHelper.mjs';
+import {
+  deduplicateDiscountEvents,
+  formatReopenedTableAudit,
+  isAuditEventMatchingOrderScope,
+  normalizeOrderNumber,
+  resolvePdvOrderModuleMeta
+} from '../../utils/cashOperationItemsHelper.mjs';
 import { findExistingWaitingAgendaItem } from '../../utils/cashPendingAgendaHelper.mjs';
+import { PdvModuleBadge } from './CashSourceBadge';
 
 export type CashSystemCategoryTarget = 'dinheiro' | 'cartao' | 'pix' | 'pendente';
 
@@ -82,6 +89,7 @@ export function CashOperationDetailModal({
       : pairedItems.filter((p) => p.side === 'real');
 
   const orderDetail = systemAnchor.metadata?.orderDetail;
+  const sysModuleMeta = resolvePdvOrderModuleMeta(systemAnchor);
   const reclassifiedFrom =
     typeof systemAnchor.metadata?.reclassifiedFrom === 'string' ? systemAnchor.metadata.reclassifiedFrom : '';
   const normRef = normalizeOrderNumber(systemAnchor.referenceCode || orderDetail?.orderNumber || '');
@@ -94,18 +102,35 @@ export function CashOperationDetailModal({
   }) as CashPendingAgendaItem | null;
 
   const audit = result.auditInsights;
-  const linkedCancellations = (audit?.cancelledDetails || []).filter(
-    (c) => normRef && normalizeOrderNumber(c.table) === normRef
+  const linkedCancellations = (audit?.cancelledDetails || []).filter((c) =>
+    isAuditEventMatchingOrderScope(
+      { orderNumber: c.table, module: c.module },
+      normRef,
+      sysModuleMeta.key
+    )
   );
-  const linkedFeeRemovals = (audit?.feeRemovals || []).filter(
-    (f) => normRef && normalizeOrderNumber(f.orderNumber) === normRef
+  const linkedFeeRemovals = (audit?.feeRemovals || []).filter((f) =>
+    isAuditEventMatchingOrderScope(
+      { orderNumber: f.orderNumber, module: f.module },
+      normRef,
+      sysModuleMeta.key
+    )
   );
-  const linkedReopened = (audit?.reopenedTables || []).filter(
-    (r) => normRef && (normalizeOrderNumber(r.table) === normRef || normalizeOrderNumber(r.orderNumber) === normRef)
+  const linkedReopened = (audit?.reopenedTables || []).filter((r) =>
+    isAuditEventMatchingOrderScope(
+      { orderNumber: r.orderNumber, table: r.table, module: r.module || 'MESA' },
+      normRef,
+      sysModuleMeta.key
+    )
   );
-  const linkedDiscounts = (audit?.discountDetails || []).filter(
-    (d) => normRef && normalizeOrderNumber(d.orderNumber) === normRef
+  const matchedDiscounts = (audit?.discountDetails || []).filter((d) =>
+    isAuditEventMatchingOrderScope(
+      { orderNumber: d.orderNumber, module: d.module },
+      normRef,
+      sysModuleMeta.key
+    )
   );
+  const linkedDiscounts = deduplicateDiscountEvents(matchedDiscounts) as typeof matchedDiscounts;
 
   const modal = (
     <div
@@ -130,6 +155,9 @@ export function CashOperationDetailModal({
                 <h3 className="text-sm sm:text-base font-black text-slate-900 dark:text-white truncate">
                   {orderDetail ? `${orderDetail.module} #${orderDetail.orderNumber}` : operationItem.description}
                 </h3>
+                {(systemAnchor.side === 'system' || String(systemAnchor.source || '').toLowerCase() === 'pdv') && (
+                  <PdvModuleBadge item={systemAnchor} />
+                )}
                 <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-black tabular-nums">
                   {formatCents(operationItem.amountCents)}
                 </span>

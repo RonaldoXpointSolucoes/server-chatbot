@@ -1,9 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   CheckCircle2,
   Link2,
-  ArrowRightLeft,
   RotateCcw,
   EyeOff,
   Ban,
@@ -45,7 +44,8 @@ import {
 } from '../../utils/cashFormulaRules.mjs';
 import {
   CashItemSourceBadges,
-  CashOriginStatusPill
+  CashOriginStatusPill,
+  PdvModuleBadge
 } from './CashSourceBadge';
 
 export type CashSystemCategoryTarget = 'dinheiro' | 'cartao' | 'pix' | 'pendente';
@@ -172,21 +172,28 @@ export function CashMirrorRowDetailPanel({
     paired: CashReconciliationItem[];
   } | null>(null);
 
+  const defaultTabArgsRef = useRef({
+    diffCents: Number(row.diffCents || 0),
+    extraCount: extraItems.length,
+    missingCount: missingItems.length,
+    suggestionsCount: suggestions.length,
+    matchedCount: matchedPairs.length
+  });
+  defaultTabArgsRef.current = {
+    diffCents: Number(row.diffCents || 0),
+    extraCount: extraItems.length,
+    missingCount: missingItems.length,
+    suggestionsCount: suggestions.length,
+    matchedCount: matchedPairs.length
+  };
+
   useEffect(() => {
     setSourceFilter('all');
     setOnlyMadrugada(false);
     setOnlyWithCandidate(false);
     setOnlyDeliveryItems(false);
     setSortBy('amount_desc');
-    setActiveTab(
-      resolveDetailPanelDefaultTab({
-        diffCents: Number(row.diffCents || 0),
-        extraCount: extraItems.length,
-        missingCount: missingItems.length,
-        suggestionsCount: suggestions.length,
-        matchedCount: matchedPairs.length
-      }) as DetailTabKey
-    );
+    setActiveTab(resolveDetailPanelDefaultTab(defaultTabArgsRef.current) as DetailTabKey);
   }, [row.key]);
 
   useEffect(() => {
@@ -1121,14 +1128,14 @@ export function CashMirrorRowDetailPanel({
                               </span>
                             </div>
 
-                            <div className="md:col-span-4 min-w-0 space-y-0.5">
+                            <div className="md:col-span-4 min-w-0 space-y-1">
                               {(pair.systemItems || []).map((s) => (
-                                <div key={s.id} className="truncate flex items-center gap-1.5 flex-wrap">
+                                <div key={s.id} className="min-w-0 flex items-center gap-1.5 flex-wrap">
                                   <CashItemSourceBadges item={s} sideOverride="system" compact />
-                                  <span className="font-mono text-[11px] text-slate-500">{s.timeStr}</span>
-                                  <span className="font-semibold text-slate-800 dark:text-[#e9edef]">{s.description}</span>
+                                  <span className="font-mono text-[11px] text-slate-500 shrink-0">{s.timeStr}</span>
+                                  <span className="font-semibold text-slate-800 dark:text-[#e9edef] truncate">{s.description}</span>
                                   {s.metadata?.debtorName && (
-                                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-800 dark:text-cyan-200 text-[10px] font-black">
+                                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-800 dark:text-cyan-200 text-[10px] font-black shrink-0">
                                       {s.metadata.debtorName}
                                     </span>
                                   )}
@@ -1136,12 +1143,12 @@ export function CashMirrorRowDetailPanel({
                               ))}
                             </div>
 
-                            <div className="md:col-span-4 min-w-0 space-y-0.5">
+                            <div className="md:col-span-4 min-w-0 space-y-1">
                               {(pair.realItems || []).map((r) => (
-                                <div key={r.id} className="truncate flex items-center gap-1.5 flex-wrap">
+                                <div key={r.id} className="min-w-0 flex items-center gap-1.5 flex-wrap">
                                   <CashItemSourceBadges item={r} sideOverride="real" compact />
-                                  <span className="font-mono text-[11px] text-slate-500">{r.timeStr}</span>
-                                  <span className="font-medium text-slate-700 dark:text-[#d1d7db]">{r.description}</span>
+                                  <span className="font-mono text-[11px] text-slate-500 shrink-0">{r.timeStr}</span>
+                                  <span className="font-medium text-slate-700 dark:text-[#d1d7db] truncate">{r.description}</span>
                                 </div>
                               ))}
                             </div>
@@ -1268,9 +1275,6 @@ export function CashMirrorRowDetailPanel({
                         const isMatched = matchedIds.has(it.id);
                         const reclassifiedFrom = typeof it.metadata?.reclassifiedFrom === 'string' ? it.metadata.reclassifiedFrom : '';
                         const orderDetail = it.metadata?.orderDetail;
-                        const isDeliveryOrder = /\b(delivery|entrega|ifood|motoboy)\b/i.test(
-                          `${orderDetail?.module || ''} ${it.description || ''}`
-                        );
                         const absCashShortage = row.key === 'saldo_dinheiro' && diff < -100 ? Math.abs(diff) : 0;
                         const shortageSimPct =
                           absCashShortage > 0
@@ -1299,11 +1303,7 @@ export function CashMirrorRowDetailPanel({
                                     {it.description}
                                   </span>
                                 </button>
-                                {isDeliveryOrder && (
-                                  <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px] font-black inline-flex items-center gap-1">
-                                    <Truck size={10} /> Delivery
-                                  </span>
-                                )}
+                                <PdvModuleBadge item={it} compact />
                                 {isHighShortageMatch && (
                                   <span className="px-2 py-0.5 rounded-full bg-orange-500/20 border border-orange-500/35 text-orange-700 dark:text-orange-300 text-[10px] font-black">
                                     {shortageSimPct}% da falta ({formatCents(absCashShortage)})

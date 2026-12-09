@@ -1,6 +1,7 @@
 import React from 'react';
-import { Banknote, Clock, CreditCard } from 'lucide-react';
+import { Banknote, Clock, CreditCard, MonitorSmartphone, Store, Truck, UtensilsCrossed } from 'lucide-react';
 import { CashReconciliationItem } from '../../types/cashReconciliation';
+import { resolvePdvOrderModuleMeta } from '../../utils/cashOperationItemsHelper.mjs';
 
 export type CashBadgeOriginType = 'pdv_unmatched' | 'bank_unmatched' | 'non_pdv' | 'matched';
 
@@ -39,6 +40,55 @@ export function PdvSourceBadge({
         <path d="M5 13.5h6M8 10.5v3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
       </svg>
       <span>PDV</span>
+    </span>
+  );
+}
+
+/** Selo visual do módulo de venda do PDV (`Delivery`, `Mesa`, `Balcão` ou `Totem`). */
+export function PdvModuleBadge({
+  item,
+  compact = false
+}: {
+  item: Partial<CashReconciliationItem>;
+  compact?: boolean;
+}) {
+  const mod = resolvePdvOrderModuleMeta(item);
+  if (mod.key === 'OUTROS') return null;
+
+  const spec =
+    mod.key === 'DELIVERY'
+      ? {
+          icon: <Truck size={compact ? 10 : 11} className="shrink-0" />,
+          cls: 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-200',
+          title: 'Módulo de venda: Delivery'
+        }
+      : mod.key === 'MESA'
+        ? {
+            icon: <UtensilsCrossed size={compact ? 10 : 11} className="shrink-0" />,
+            cls: 'border-teal-500/35 bg-teal-500/12 text-teal-700 dark:text-teal-200',
+            title: 'Módulo de venda: Mesa / Comanda'
+          }
+        : mod.key === 'BALCAO'
+          ? {
+              icon: <Store size={compact ? 10 : 11} className="shrink-0" />,
+              cls: 'border-orange-500/35 bg-orange-500/12 text-orange-700 dark:text-orange-200',
+              title: 'Módulo de venda: Pedido Balcão'
+            }
+          : {
+              icon: <MonitorSmartphone size={compact ? 10 : 11} className="shrink-0" />,
+              cls: 'border-fuchsia-500/35 bg-fuchsia-500/12 text-fuchsia-700 dark:text-fuchsia-200',
+              title: 'Módulo de venda: Totem Autoatendimento'
+            };
+
+  return (
+    <span
+      className={`inline-flex items-center gap-1 rounded-md border font-black uppercase tracking-tight whitespace-nowrap ${
+        compact ? 'px-1.5 py-0.5 text-[9.5px]' : 'px-2 py-0.5 text-[10.5px]'
+      } ${spec.cls}`}
+      title={spec.title}
+    >
+      {spec.icon}
+      <span>{mod.label}</span>
     </span>
   );
 }
@@ -236,22 +286,25 @@ export function CashItemSourceBadges({
   sideOverride,
   pdvTone = 'emerald',
   compact = false,
-  showMethod = true
+  showMethod = true,
+  showModule = true
 }: {
   item: Partial<CashReconciliationItem>;
   sideOverride?: 'system' | 'real';
   pdvTone?: 'emerald' | 'rose' | 'neutral';
   compact?: boolean;
   showMethod?: boolean;
+  showModule?: boolean;
 }) {
   const side = sideOverride || item.side || 'real';
   const src = String(item.source || '').toLowerCase();
   const cat = String(item.category || '').toLowerCase();
   const bankLabel = String(item.metadata?.bankLabel || item.terminalName || 'Banco C6');
+  const isSystemSource = side === 'system' || src === 'pdv';
 
   return (
     <span className="inline-flex items-center gap-1 flex-wrap align-middle">
-      {side === 'system' || src === 'pdv' ? (
+      {isSystemSource ? (
         <PdvSourceBadge compact={compact} tone={pdvTone} />
       ) : src === 'rede' ? (
         <RedeLogoBadge compact={compact} />
@@ -268,6 +321,8 @@ export function CashItemSourceBadges({
           {src ? src.toUpperCase() : 'REAL'}
         </span>
       )}
+
+      {isSystemSource && showModule && <PdvModuleBadge item={item} compact={compact} />}
 
       {showMethod && (
         <>

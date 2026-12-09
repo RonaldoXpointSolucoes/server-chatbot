@@ -2,7 +2,6 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useOutletContext } from 'react-router-dom';
 import {
   Scale,
-  Menu,
   PanelLeftClose,
   PanelLeftOpen,
   Save,
@@ -25,7 +24,8 @@ import {
   ChevronDown,
   Zap,
   Microscope,
-  MoreHorizontal
+  MoreHorizontal,
+  GraduationCap
 } from 'lucide-react';
 import { useChatStore } from '../store/chatStore';
 import { parseUploadedCashFile } from '../utils/cashFileParsers.mjs';
@@ -118,6 +118,14 @@ import { CashGeneralDiffModal, GeneralDiffTabKey } from '../components/cash-reco
 import { CashHealthRoadmapModal } from '../components/cash-reconciliation/CashHealthRoadmapModal';
 import { CashReconciliationWorkbench, CashWorkbenchTabKey } from '../components/cash-reconciliation/CashReconciliationWorkbench';
 import { CashSummaryUrgencyPanel } from '../components/cash-reconciliation/CashSummaryUrgencyPanel';
+import { CashTrainingModal } from '../components/cash-reconciliation/CashTrainingModal';
+import { CashTrainingLessonSpec } from '../components/cash-reconciliation/CashTrainingStage';
+import { getTrainingCatalogOverview } from '../utils/cashTrainingCatalog.mjs';
+import {
+  computeTrainingCompletionStats,
+  loadCashTrainingProgress,
+  mergeTrainingProgressBadge
+} from '../utils/cashTrainingProgressHelper.mjs';
 import {
   loadCashWorkspaceDisplayMode,
   saveCashWorkspaceDisplayMode,
@@ -193,7 +201,10 @@ export default function CashReconciliationPage() {
   const storeTenantId = useChatStore((s) => s.tenantInfo?.id);
   const storeTenantName = useChatStore((s) => s.tenantInfo?.name);
   const storeTenantSettings = useChatStore((s) => s.tenantInfo?.settings);
-  const currentUserEmail = useChatStore((s) => s.currentUserEmail);
+  const currentUserEmail =
+    typeof window !== 'undefined'
+      ? sessionStorage.getItem('current_user_email') || localStorage.getItem('current_user_email') || ''
+      : '';
   const tenantId = storeTenantId || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id') || '';
 
   const [viewMode, setViewMode] = useState<CashViewMode>('dashboard');
@@ -206,6 +217,20 @@ export default function CashReconciliationPage() {
   } | null>(null);
   const [moreActionsOpen, setMoreActionsOpen] = useState(false);
   const moreActionsRef = useRef<HTMLDivElement>(null);
+  const [trainingOpen, setTrainingOpen] = useState(false);
+  const [trainingProgressBadge, setTrainingProgressBadge] = useState<{ completed: number; total: number }>(() => {
+    const overview = getTrainingCatalogOverview();
+    const initial = loadCashTrainingProgress(
+      typeof window !== 'undefined' ? window.localStorage : undefined,
+      tenantId,
+      currentUserEmail
+    );
+    const stats = computeTrainingCompletionStats(overview.lessons, initial.completedLessonIds);
+    return {
+      completed: stats.completedCount,
+      total: stats.totalCount
+    };
+  });
   const [hydratedTenantId, setHydratedTenantId] = useState<string>('');
 
   const [files, setFiles] = useState<UploadedCashFileItem[]>([]);
@@ -323,7 +348,7 @@ export default function CashReconciliationPage() {
         'warning'
       );
     }
-  }, [tenantId, hydratedTenantId, agendaSummary.overdueCount, agendaSummary.dueTodayCount, agendaSummary.totalOverdueOrTodayCents, notifyToast]);
+  }, [tenantId, hydratedTenantId, agendaSummary.overdueCount, agendaSummary.dueTodayCount, agendaSummary.totalOverdueOrTodayCents]);
 
   const validParsedFiles = useMemo<ParsedCashFileResult[]>(
     () => files.map((f) => f.parsed).filter((p) => p && p.status === 'ok'),
@@ -442,6 +467,72 @@ export default function CashReconciliationPage() {
     },
     [handleChangeWorkspaceDisplayMode]
   );
+
+  const handleTrainingProgressChange = useCallback((completed: number, total: number) => {
+    setTrainingProgressBadge((prev) => mergeTrainingProgressBadge(prev, completed, total));
+  }, []);
+
+  const handleNavigateFromTraining = useCallback(
+    (target: CashTrainingLessonSpec['navigateTarget']) => {
+      setTrainingOpen(false);
+      setGeneralDiffTab(null);
+      setHealthRoadmapOpen(false);
+      setSelectedMirrorKey(target.mirrorKey ?? null);
+
+      if (target.area === 'dashboard') {
+        setViewMode('dashboard');
+        return;
+      }
+      if (target.area === 'agenda') {
+        setAgendaModalState({ isOpen: true });
+        return;
+      }
+      if (target.requiresLoadedSession && !reconciliationResultRef.current) {
+        setViewMode('workspace');
+        notifyToast(
+          'Suba os arquivos do dia ou escolha um fechamento em "Trocar Caixa" para praticar esta área na tela real.',
+          'info'
+        );
+        return;
+      }
+      setViewMode('workspace');
+      if (target.displayMode) {
+        handleChangeWorkspaceDisplayMode(target.displayMode);
+      }
+      if (target.tab) {
+        openDetailedAt(target.tab, target.mirrorKey ?? null);
+      }
+      if (target.actionModal === 'checklist') {
+        if (filesRef.current.length > 0) {
+          setOpenChecklistNonce((n) => n + 1);
+        } else {
+          notifyToast(
+            'Área de importação pronta! Suba ao menos 1 arquivo para abrir o Checklist 100% ou configure os relatórios na barra do dropzone.',
+            'info'
+          );
+        }
+        window.setTimeout(() => {
+          dropzoneContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 60);
+      } else if (target.actionModal === 'roadmap') {
+        setHealthRoadmapOpen(true);
+      }
+    },
+    [handleChangeWorkspaceDisplayMode, openDetailedAt]
+  );
+
+  useEffect(() => {
+    const overview = getTrainingCatalogOverview();
+    const saved = loadCashTrainingProgress(
+      typeof window !== 'undefined' ? window.localStorage : undefined,
+      tenantId,
+      currentUserEmail
+    );
+    const stats = computeTrainingCompletionStats(overview.lessons, saved.completedLessonIds);
+    setTrainingProgressBadge((prev) =>
+      mergeTrainingProgressBadge(prev, stats.completedCount, stats.totalCount)
+    );
+  }, [tenantId, currentUserEmail, trainingOpen]);
 
   useEffect(() => {
     if (!moreActionsOpen || typeof document === 'undefined') return;
@@ -2205,6 +2296,19 @@ export default function CashReconciliationPage() {
 
               <button
                 type="button"
+                onClick={() => setTrainingOpen(true)}
+                className="px-3 py-2 min-h-[38px] rounded-xl border border-amber-500/45 bg-amber-500/12 hover:bg-amber-500/22 text-amber-800 dark:text-amber-200 text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all"
+                title="Abrir Academia Interativa de Treinamento (Primeiros Passos, Básico, Médio e Avançado)"
+              >
+                <GraduationCap size={15} className="text-amber-500 shrink-0" />
+                <span>Treinamento</span>
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-[10px] font-black tabular-nums">
+                  {trainingProgressBadge.completed}/{trainingProgressBadge.total}
+                </span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setAgendaModalState({ isOpen: true })}
                 className={`px-3 py-2 min-h-[38px] rounded-xl border text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all ${
                   agendaSummary.urgency === 'urgent'
@@ -3289,6 +3393,16 @@ export default function CashReconciliationPage() {
         onClose={() => {
           if (!isDeletingSession) setDeleteTargetSession(null);
         }}
+      />
+
+      <CashTrainingModal
+        isOpen={trainingOpen}
+        tenantId={tenantId}
+        userEmail={currentUserEmail}
+        hasLoadedSession={Boolean(reconciliationResult)}
+        onClose={() => setTrainingOpen(false)}
+        onNavigateRealTarget={handleNavigateFromTraining}
+        onProgressChange={handleTrainingProgressChange}
       />
     </div>
   );
