@@ -1495,3 +1495,208 @@ export async function fetchCashSessionsByCnpj(params: {
     warning: 'Exibindo dados diretamente do Supabase para este CNPJ (endpoint API Node responde ao vivo após Deploy Server).'
   };
 }
+
+export interface LivePdvApiTestStep {
+  id: 'health' | 'dry_run_ingest' | 'checklist_query';
+  label: string;
+  ok: boolean;
+  httpStatus: number;
+  latencyMs: number;
+  detail: string;
+}
+
+export interface LivePdvApiSelfTestResult {
+  allPassed: boolean;
+  serverBaseUrl: string;
+  cnpj: string;
+  testedAt: string;
+  needsServerDeploy?: boolean;
+  steps: LivePdvApiTestStep[];
+}
+
+/**
+ * Executa validação ponta a ponta ao vivo na API PDV (Health 24/7, POST /ingest?dry_run=true sem gravar no banco e GET /checklist/:cnpj).
+ */
+export async function runLivePdvApiSelfTest(params: {
+  cnpj: string;
+  apiKey: string;
+  storeName?: string;
+}): Promise<LivePdvApiSelfTestResult> {
+  const cleanCnpj = sanitizeCnpjDigits(params.cnpj);
+  if (!isValidCnpjFormat(cleanCnpj)) {
+    throw new Error('Cadastre os 14 dígitos do CNPJ antes de testar a API ao vivo.');
+  }
+  const safeKey = String(params.apiKey || '').trim();
+  if (!safeKey) {
+    throw new Error('Gere ou ative a chave x-api-key desta loja antes de rodar o teste ao vivo.');
+  }
+
+  const rawBackend =
+    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_WHATSAPP_ENGINE_URL) ||
+    DEFAULT_BACKEND_SERVER_URL;
+  const serverBaseUrl = String(rawBackend).trim().replace(/\/+$/, '').replace(/\/api$/i, '');
+  const baseUrl = `${serverBaseUrl}/api/v1/cash-reconciliation`;
+  const steps: LivePdvApiTestStep[] = [];
+  let needsServerDeploy = false;
+
+  // 1. Health Check 24/7
+  const t1 = Date.now();
+  try {
+    const res1 = await fetch(`${baseUrl}/health`, { method: 'GET' });
+    const j1 = (await res1.json().catch(() => null)) as { ok?: boolean; timestamp?: string } | null;
+    const ms1 = Date.now() - t1;
+    steps.push({
+      id: 'health',
+      label: 'Disponibilidade 24/7 (GET /health)',
+      ok: Boolean(res1.ok && j1?.ok),
+      httpStatus: res1.status,
+      latencyMs: ms1,
+      detail:
+        res1.ok && j1?.ok
+          ? `Servidor online e respondendo em ${ms1}ms (${j1.timestamp || 'OK'}).`
+          : `Falha ao consultar health check (HTTP ${res1.status}).`
+    });
+  } catch (err: unknown) {
+    steps.push({
+      id: 'health',
+      label: 'Disponibilidade 24/7 (GET /health)',
+      ok: false,
+      httpStatus: 0,
+      latencyMs: Date.now() - t1,
+      detail: extractCashErrorMessage(err, 'Erro de conexão com o servidor Node.')
+    });
+  }
+
+  // 2. Simulação Segura POST /ingest?dry_run=true (sem alterar caixas reais)
+  const t2 = Date.now();
+  const sampleTxt = [
+    String(params.storeName || 'LOJA TESTE API').toUpperCase(),
+    '========================================',
+    'MOVIMENTO FECHADO:',
+    'INICIO.: 09/12/2026 08:00:00',
+    'FIM ...: 09/12/2026 23:00:00',
+    'OPERADOR: TESTE_API_PDV',
+    '========================================',
+    'VENDAS NO GERAL.......: 100,00',
+    'SAIDAS NO TOTAL                 VALOR R$',
+    'SANGRIA CX. RET                    20,00',
+    'SALDO DINHEIRO... R$     80,00'
+  ].join('\n');
+
+  try {
+    const res2 = await fetch(`${baseUrl}/ingest?dry_run=true`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': safeKey
+      },
+      body: JSON.stringify({
+        cnpj: cleanCnpj,
+        dry_run: true,
+        operator_name: 'TESTE_API_PDV',
+        files: [{ fileName: 'mov_fechamento_caixa.txt', contentText: sampleTxt }]
+      })
+    });
+    const j2 = (await res2.json().catch(() => null)) as {
+      ok?: boolean;
+      dry_run?: boolean;
+      error?: string;
+      files?: Array<{ fileName?: string; fileType?: string; status?: string }>;
+    } | null;
+    const ms2 = Date.now() - t2;
+
+    if (res2.ok && j2?.ok && j2?.dry_run === true) {
+      const detected = j2.files?.[0]?.fileType || 'fechamento_txt';
+      steps.push({
+        id: 'dry_run_ingest',
+        label: 'Autenticação + Envio Dry-Run + Parser (POST /ingest?dry_run=true)',
+        ok: true,
+        httpStatus: res2.status,
+        latencyMs: ms2,
+        detail: `Chave x-api-key, CNPJ ${formatCnpjMask(cleanCnpj)} e parser ("${detected}") validados em ${ms2}ms sem gravar dados reais.`
+      });
+    } else if (res2.ok && j2?.ok && !j2?.dry_run) {
+      needsServerDeploy = true;
+      steps.push({
+        id: 'dry_run_ingest',
+        label: 'Autenticação + Envio Dry-Run (POST /ingest?dry_run=true)',
+        ok: false,
+        httpStatus: res2.status,
+        latencyMs: ms2,
+        detail: 'O servidor aceitou o envio, mas ainda está antes da versão com suporte a dry_run=true (execute Deploy Server).'
+      });
+    } else {
+      steps.push({
+        id: 'dry_run_ingest',
+        label: 'Autenticação + Envio Dry-Run + Parser (POST /ingest?dry_run=true)',
+        ok: false,
+        httpStatus: res2.status,
+        latencyMs: ms2,
+        detail: j2?.error || `Falha no teste de envio (HTTP ${res2.status}).`
+      });
+    }
+  } catch (err: unknown) {
+    steps.push({
+      id: 'dry_run_ingest',
+      label: 'Autenticação + Envio Dry-Run + Parser (POST /ingest?dry_run=true)',
+      ok: false,
+      httpStatus: 0,
+      latencyMs: Date.now() - t2,
+      detail: extractCashErrorMessage(err, 'Erro de rede ao testar POST /ingest?dry_run=true.')
+    });
+  }
+
+  // 3. Confirmação externa GET /checklist/:cnpj usando x-api-key
+  const t3 = Date.now();
+  try {
+    const res3 = await fetch(`${baseUrl}/checklist/${cleanCnpj}`, {
+      method: 'GET',
+      headers: { 'x-api-key': safeKey }
+    });
+    const j3 = (await res3.json().catch(() => null)) as {
+      ok?: boolean;
+      found?: boolean;
+      reference_date?: string;
+      completed_count?: number;
+      expected_count?: number;
+      received_files?: Array<unknown>;
+      error?: string;
+    } | null;
+    const ms3 = Date.now() - t3;
+    const hasReceivedFilesField = Boolean(j3 && Object.prototype.hasOwnProperty.call(j3, 'received_files'));
+    if (res3.ok && j3?.ok && !hasReceivedFilesField && j3?.found) {
+      needsServerDeploy = true;
+    }
+    steps.push({
+      id: 'checklist_query',
+      label: 'Consulta de Confirmação Externa (GET /checklist/:cnpj)',
+      ok: Boolean(res3.ok && j3?.ok),
+      httpStatus: res3.status,
+      latencyMs: ms3,
+      detail:
+        res3.ok && j3?.ok
+          ? j3.found
+            ? `Consulta autorizada em ${ms3}ms (${j3.reference_date || ''}: ${j3.completed_count ?? 0}/${j3.expected_count ?? 10} arquivos${hasReceivedFilesField ? ' + lista de arquivos ativa' : ''}).`
+            : `Consulta autorizada em ${ms3}ms (ainda sem fechamentos salvos na loja).`
+          : j3?.error || `Falha ao consultar checklist (HTTP ${res3.status}).`
+    });
+  } catch (err: unknown) {
+    steps.push({
+      id: 'checklist_query',
+      label: 'Consulta de Confirmação Externa (GET /checklist/:cnpj)',
+      ok: false,
+      httpStatus: 0,
+      latencyMs: Date.now() - t3,
+      detail: extractCashErrorMessage(err, 'Erro de conexão ao consultar checklist.')
+    });
+  }
+
+  return {
+    allPassed: steps.every((s) => s.ok),
+    serverBaseUrl,
+    cnpj: cleanCnpj,
+    testedAt: new Date().toISOString(),
+    needsServerDeploy,
+    steps
+  };
+}

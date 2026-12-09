@@ -538,3 +538,99 @@ test('Segurança crítica: VITE_EVOLUTION_GLOBAL_API_KEY NUNCA concede acesso, J
   });
   assert.equal(jwtIntruderRes.status, 403);
 });
+
+test('API PDV suporta dry_run=true sem gravar no banco, serializa envios concorrentes, mescla rascunho aberto nao-draft e enriquece /checklist', async (t) => {
+  const tenantId = 'tenant-hardening';
+  const apiKey = 'xpt_cash_live_hardening_001';
+  const fakeSb = createFakeSupabase({
+    companies: [{ id: tenantId, name: 'Burguer Plus Hardening', settings: { cnpj: '39768487000192' } }],
+    rules: [
+      {
+        id: 'r-api',
+        tenant_id: tenantId,
+        rule_type: 'engine_setting',
+        pattern: PDV_API_CONFIG_RULE_PATTERN,
+        target_value: JSON.stringify({ enabled: true, key: apiKey }),
+        is_active: true
+      }
+    ],
+    sessions: [
+      {
+        id: 'open-surplus-sess',
+        tenant_id: tenantId,
+        reference_date: '2026-12-08',
+        shift_label: 'Diário',
+        status: 'surplus',
+        closed_at: null,
+        health_score: 40,
+        reconciled_summary: {
+          parsedFilesSnapshot: [
+            { fileName: 'Banco_C6.ofx', fileType: 'extrato_ofx', status: 'ok', rows: [{ id: 'ofx1', amountCents: 10000 }] }
+          ]
+        }
+      }
+    ]
+  });
+
+  const baseUrl = await listenApp(t, fakeSb);
+
+  // 1. dry_run=true valida sem inserir nem alterar banco
+  const dryRes = await fetch(`${baseUrl}/ingest?dry_run=true`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey },
+    body: JSON.stringify({
+      cnpj: '39.768.487/0001-92',
+      reference_date: '09/12/2026',
+      files: [{ fileName: 'fechamento_cego_T1.txt', contentText: SAMPLE_SUMMARY_TXT }]
+    })
+  });
+  assert.equal(dryRes.status, 200);
+  const dryJson = await dryRes.json();
+  assert.equal(dryJson.ok, true);
+  assert.equal(dryJson.dry_run, true);
+  assert.equal(dryJson.reference_date, '2026-12-09');
+  assert.equal(dryJson.session_id, null);
+  assert.equal(fakeSb.db.cash_reconciliation_sessions.length, 1);
+
+  // 2. Mescla em rascunho aberto status='surplus' (closed_at=null) e serializa burst paralelo de múltiplos POSTs
+  const parallelPayloads = [
+    { fileName: 'mov_fechamento_caixa.txt', contentText: SAMPLE_TXT_PDV },
+    { fileName: 'fechamento_cego_T1.txt', contentText: SAMPLE_SUMMARY_TXT }
+  ];
+  const [p1, p2] = await Promise.all(
+    parallelPayloads.map((f) =>
+      fetch(`${baseUrl}/ingest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey },
+        body: JSON.stringify({
+          cnpj: '39768487000192',
+          reference_date: '08/12/2026',
+          files: [f]
+        })
+      })
+    )
+  );
+  assert.equal(p1.status, 200);
+  assert.equal(p2.status, 200);
+  assert.equal(fakeSb.db.cash_reconciliation_sessions.length, 1);
+  const finalSnap = fakeSb.db.cash_reconciliation_sessions[0].reconciled_summary.parsedFilesSnapshot;
+  assert.equal(finalSnap.length, 3, 'Deve preservar OFX + ambos arquivos enviados em paralelo sem lost update');
+
+  // 3. GET /checklist com data brasileira DD/MM/YYYY e por query string ?cnpj= com máscara
+  const chkRes = await fetch(`${baseUrl}/checklist?cnpj=${encodeURIComponent('39.768.487/0001-92')}&date=08/12/2026`, {
+    headers: { 'x-api-key': apiKey }
+  });
+  assert.equal(chkRes.status, 200);
+  const chkJson = await chkRes.json();
+  assert.equal(chkJson.found, true);
+  assert.equal(chkJson.reference_date, '2026-12-08');
+  assert.ok(Array.isArray(chkJson.received_files) && chkJson.received_files.length === 3);
+  assert.ok(chkJson.received_files.some((rf) => rf.fileName === 'mov_fechamento_caixa.txt'));
+
+  // 4. Data inválida no GET /checklist retorna 400 em vez de silenciar
+  const badChkDate = await fetch(`${baseUrl}/checklist/39768487000192?date=31/02/2026`, {
+    headers: { 'x-api-key': apiKey }
+  });
+  assert.equal(badChkDate.status, 400);
+  assert.equal((await badChkDate.json()).error_code, 'INVALID_REFERENCE_DATE');
+});

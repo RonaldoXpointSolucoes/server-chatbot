@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {
   buildPdvApiEndpoints,
   buildPdvApiCodeSnippets,
-  buildPdvApiDeveloperMarkdownGuide
+  buildPdvApiDeveloperMarkdownGuide,
+  buildPostmanCollectionJson
 } from './cashPdvApiDocsHelper.mjs';
 
 test('buildPdvApiEndpoints normaliza barra final da URL base e aplica CNPJ limpo de 14 dígitos', () => {
@@ -51,4 +52,20 @@ test('buildPdvApiDeveloperMarkdownGuide produz manual técnico completo com regr
   for (const code of ['200', '201', '400', '401', '403', '404', '422']) {
     assert.ok(md.includes(code), `manual deve documentar HTTP ${code}`);
   }
+  assert.ok(md.includes('dry_run=true'), 'manual deve documentar modo dry_run para testes seguros');
+  assert.ok(md.includes('/checklist/'), 'manual deve documentar consulta de checklist por arquivo');
+});
+
+test('buildPostmanCollectionJson gera Collection Postman v2.1 completa pronta para importar', () => {
+  const jsonStr = buildPostmanCollectionJson({
+    baseServerUrl: 'https://api.chatboot.test',
+    cnpj: '39.768.487/0001-92',
+    apiKey: 'xpt_cash_live_demo999',
+    storeName: 'Burguer Plus'
+  });
+  const col = JSON.parse(jsonStr);
+  assert.ok(col.info?.schema?.includes('v2.1.0'));
+  assert.equal(col.item.length, 5);
+  assert.ok(jsonStr.includes('39768487000192'));
+  assert.ok(jsonStr.includes('dry_run=true'));
 });

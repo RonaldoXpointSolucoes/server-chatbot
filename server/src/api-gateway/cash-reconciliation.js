@@ -10,6 +10,7 @@ import {
   isValidCnpjFormat,
   isValidCnpjMod11,
   isValidCalendarIsoDate,
+  normalizeFlexibleApiDate,
   extractCompanyCnpj,
   parsePdvApiConfigFromRules,
   decodeIngestedFilePayload,
@@ -452,6 +453,62 @@ async function touchPdvApiLastUsed(dbClient, tenantId, rules, apiConfig) {
   }
 }
 
+// Serializa operações de leitura+mesclagem+gravação por empresa evitando lost update em envios paralelos do PDV
+const tenantIngestLocks = new Map();
+
+async function withTenantIngestLock(tenantId, taskFn) {
+  const key = String(tenantId || 'default');
+  const prev = tenantIngestLocks.get(key) || Promise.resolve();
+  let releaseCurrent;
+  const currentGate = new Promise((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const chained = prev.catch(() => {}).then(() => currentGate);
+  tenantIngestLocks.set(key, chained);
+
+  await prev.catch(() => {});
+  try {
+    return await taskFn();
+  } finally {
+    releaseCurrent();
+    if (tenantIngestLocks.get(key) === chained) {
+      tenantIngestLocks.delete(key);
+    }
+  }
+}
+
+function parseTruthyFlag(val) {
+  if (val === true || val === 1) return true;
+  const clean = String(val || '').trim().toLowerCase();
+  return clean === 'true' || clean === '1' || clean === 'yes' || clean === 'sim';
+}
+
+function extractRequestedCnpj(req) {
+  return String(
+    req.params?.cnpj ||
+      req.params?.[0] ||
+      req.query?.cnpj ||
+      req.body?.cnpj ||
+      req.headers?.['x-company-cnpj'] ||
+      ''
+  ).trim();
+}
+
+function parseOptionalDateFilter(rawDate, res) {
+  const raw = String(rawDate || '').trim();
+  if (!raw) return { ok: true, isoDate: '' };
+  const normalized = normalizeFlexibleApiDate(raw);
+  if (!normalized) {
+    res.status(400).json({
+      ok: false,
+      error_code: 'INVALID_REFERENCE_DATE',
+      error: 'Parâmetro date inválido. Informe data real no formato YYYY-MM-DD ou DD/MM/YYYY (ex.: 2026-12-09).'
+    });
+    return { ok: false, isoDate: '' };
+  }
+  return { ok: true, isoDate: normalized };
+}
+
 /**
  * Factory para rotas da API de Conferência Caixa (com injeção de Supabase para testes HTTP reais).
  */
@@ -496,12 +553,18 @@ export function createCashReconciliationRouter({ supabaseClient } = {}) {
       if (!authCtx) return;
 
       const body = req.body || {};
-      const explicitDateRaw = body.reference_date !== undefined ? String(body.reference_date).trim() : '';
-      if (explicitDateRaw && !isValidCalendarIsoDate(explicitDateRaw)) {
+      const isDryRun =
+        parseTruthyFlag(req.query?.dry_run) ||
+        parseTruthyFlag(body.dry_run) ||
+        parseTruthyFlag(req.headers['x-dry-run']);
+
+      const rawDateInput = body.reference_date !== undefined ? String(body.reference_date).trim() : '';
+      const explicitDateRaw = rawDateInput ? normalizeFlexibleApiDate(rawDateInput) : '';
+      if (rawDateInput && !explicitDateRaw) {
         return res.status(400).json({
           ok: false,
           error_code: 'INVALID_REFERENCE_DATE',
-          error: 'Data reference_date inválida. Utilize data real no formato YYYY-MM-DD (ex.: 2026-12-08).'
+          error: 'Data reference_date inválida. Utilize YYYY-MM-DD ou DD/MM/YYYY válido (ex.: 2026-12-09).'
         });
       }
 
@@ -521,8 +584,8 @@ export function createCashReconciliationRouter({ supabaseClient } = {}) {
         for (const f of body.files) {
           if (f && typeof f === 'object') {
             rawInputs.push({
-              fileName: f.fileName || f.filename || f.name || 'relatorio.dat',
-              contentBase64: f.contentBase64 ?? f.base64 ?? f.content_base64,
+              fileName: f.fileName || f.filename || f.file_name || f.name || 'relatorio.dat',
+              contentBase64: f.contentBase64 ?? f.base64 ?? f.content_base64 ?? f.data_base64,
               contentText: f.contentText ?? f.text ?? f.content_text,
               password: f.password
             });
@@ -619,238 +682,274 @@ export function createCashReconciliationRouter({ supabaseClient } = {}) {
       const referenceDate = resolveBatchReferenceDate(validIncoming, explicitDateRaw);
       const explicitShiftRaw = body.shift_label !== undefined ? String(body.shift_label).trim() : '';
 
-      const { data: sameDateSessions, error: sessLookupErr } = await dbClient
-        .from('cash_reconciliation_sessions')
-        .select('*')
-        .eq('tenant_id', company.id)
-        .eq('reference_date', referenceDate)
-        .order('created_at', { ascending: false });
-
-      if (sessLookupErr) throw sessLookupErr;
-
-      let targetDecision = resolvePdvApiTargetSessionAction({
-        existingSessions: sameDateSessions || [],
-        referenceDate,
-        shiftLabel: explicitShiftRaw
-      });
-
-      const resolvedShiftLabel =
-        explicitShiftRaw ||
-        targetDecision.targetDraftSession?.shift_label ||
-        'Diário';
-
-      let finalParsedFiles = validIncoming;
-      let mergeStats = { replacedCount: 0, addedCount: validIncoming.length, preservedBankCount: 0 };
-      let baseManualInputs = {
-        shiftLabel: resolvedShiftLabel,
-        notes: ''
-      };
-      let baseManualResolutions = [];
-      let existingAiAnalysis = null;
-      let existingOperator = '';
-
-      if (targetDecision.action === 'merge_draft' && targetDecision.targetDraftSession) {
-        const draft = targetDecision.targetDraftSession;
-        const summaryObj = draft.reconciled_summary || {};
-        const existingSnap = Array.isArray(summaryObj.parsedFilesSnapshot)
-          ? summaryObj.parsedFilesSnapshot
-          : [];
-        const mergeRes = mergePdvApiParsedFiles(existingSnap, validIncoming);
-        finalParsedFiles = mergeRes.mergedFiles;
-        mergeStats = {
-          replacedCount: mergeRes.replacedCount,
-          addedCount: mergeRes.addedCount,
-          preservedBankCount: mergeRes.preservedBankCount
-        };
-        if (summaryObj.manualInputs && typeof summaryObj.manualInputs === 'object') {
-          baseManualInputs = { ...summaryObj.manualInputs };
-        }
-        if (Array.isArray(summaryObj.manualResolutions)) {
-          baseManualResolutions = summaryObj.manualResolutions;
-        }
-        existingAiAnalysis = draft.ai_last_analysis || null;
-        existingOperator = draft.operator_name || '';
-      } else {
-        const initMerge = mergePdvApiParsedFiles([], validIncoming);
-        finalParsedFiles = initMerge.mergedFiles;
-      }
-
-      if (body.cash_drawer_counted_cents !== undefined && body.cash_drawer_counted_cents !== '') {
-        const countedCents = Math.round(Number(body.cash_drawer_counted_cents));
-        if (Number.isFinite(countedCents)) {
-          baseManualInputs.cashCountedCents = countedCents;
-        }
-      } else if (body.cash_drawer_counted !== undefined && body.cash_drawer_counted !== '') {
-        const countedReais = Number(String(body.cash_drawer_counted).replace(',', '.'));
-        if (Number.isFinite(countedReais)) {
-          baseManualInputs.cashCountedCents = Math.round(countedReais * 100);
-        }
-      }
-
-      if (body.notes && String(body.notes).trim()) {
-        baseManualInputs.notes = String(body.notes).trim();
-      }
-      baseManualInputs.shiftLabel = resolvedShiftLabel;
-
-      const reconResult = runCashReconciliation({
-        parsedFiles: finalParsedFiles,
-        rulesConfig: rulesConfig || DEFAULT_FORMULA_CONFIG,
-        manualInputs: baseManualInputs,
-        manualResolutions: baseManualResolutions,
-        companyRoutineProfile
-      });
-
-      if (explicitDateRaw && reconResult.referenceDate && reconResult.referenceDate !== explicitDateRaw) {
-        const prevWarn = Array.isArray(reconResult.periodDiagnostics?.validationWarnings)
-          ? reconResult.periodDiagnostics.validationWarnings
-          : [];
-        reconResult.periodDiagnostics = {
-          ...(reconResult.periodDiagnostics || {}),
-          explicitDateOverride: explicitDateRaw,
-          validationWarnings: [
-            ...prevWarn,
-            {
-              code: 'explicit_reference_date_override',
-              severity: 'warning',
-              message: `Competência fixada em ${explicitDateRaw} pela requisição da API PDV (arquivos internos apontavam ${reconResult.referenceDate}).`
-            }
-          ]
-        };
-      }
-      if (explicitDateRaw) {
-        reconResult.referenceDate = explicitDateRaw;
-      }
-
-      const explicitOperator = String(body.operator_name || '').trim();
-      if (explicitOperator) {
-        reconResult.operatorName = explicitOperator;
-      } else if (!reconResult.operatorName && existingOperator) {
-        reconResult.operatorName = existingOperator;
-      }
-      reconResult.storeName = company.name || reconResult.storeName || '';
-      reconResult.status = 'draft';
-
-      const batchId = `pdv_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-      const nowIso = new Date().toISOString();
-      const pdvApiSource = {
-        cnpj: cleanCnpj,
-        lastIngestedAt: nowIso,
-        batchId,
-        shiftLabel: resolvedShiftLabel,
-        sourceChannel: 'pdv_api',
-        filesCountFromApi: finalParsedFiles.filter((f) => PDV_API_FILE_TYPES.has(f.fileType)).length,
-        totalFilesInSession: finalParsedFiles.length,
-        lastFileTypes: validIncoming.map((f) => f.fileType)
-      };
-
-      const { sessionPayload, filePayloads, itemPayloads } = buildSessionPersistencePayload({
-        tenantId: company.id,
-        userEmail: `pdv-api:${cleanCnpj}`,
-        parsedFiles: finalParsedFiles,
-        result: reconResult,
-        manualInputs: baseManualInputs,
-        manualResolutions: baseManualResolutions,
-        aiAnalysis: existingAiAnalysis,
-        pdvApiSource,
-        markClosed: false,
-        preservedClosedAt: null
-      });
-
-      let savedSessionId = '';
-      let actualAction = targetDecision.action;
-
-      if (actualAction === 'merge_draft' && targetDecision.targetDraftSession?.id) {
-        const draftId = targetDecision.targetDraftSession.id;
-        const { data: updatedSess, error: updErr } = await dbClient
+      const responsePayload = await withTenantIngestLock(company.id, async () => {
+        const { data: sameDateSessions, error: sessLookupErr } = await dbClient
           .from('cash_reconciliation_sessions')
-          .update(sessionPayload)
-          .eq('id', draftId)
+          .select('*')
           .eq('tenant_id', company.id)
-          .is('closed_at', null)
-          .eq('status', 'draft')
-          .select('id')
-          .maybeSingle();
-        if (updErr) throw updErr;
+          .eq('reference_date', referenceDate)
+          .order('created_at', { ascending: false });
 
-        if (updatedSess?.id) {
-          savedSessionId = updatedSess.id;
-          const { error: delItemsErr } = await dbClient
-            .from('cash_reconciliation_items')
-            .delete()
-            .eq('session_id', savedSessionId)
-            .eq('tenant_id', company.id);
-          if (delItemsErr) throw delItemsErr;
+        if (sessLookupErr) throw sessLookupErr;
 
-          const { error: delFilesErr } = await dbClient
-            .from('cash_reconciliation_files')
-            .delete()
-            .eq('session_id', savedSessionId)
-            .eq('tenant_id', company.id);
-          if (delFilesErr) throw delFilesErr;
+        let targetDecision = resolvePdvApiTargetSessionAction({
+          existingSessions: sameDateSessions || [],
+          referenceDate,
+          shiftLabel: explicitShiftRaw
+        });
+
+        const resolvedShiftLabel =
+          explicitShiftRaw ||
+          targetDecision.targetDraftSession?.shift_label ||
+          'Diário';
+
+        let finalParsedFiles = validIncoming;
+        let mergeStats = { replacedCount: 0, addedCount: validIncoming.length, preservedBankCount: 0 };
+        let baseManualInputs = {
+          shiftLabel: resolvedShiftLabel,
+          notes: ''
+        };
+        let baseManualResolutions = [];
+        let existingAiAnalysis = null;
+        let existingOperator = '';
+
+        if (targetDecision.action === 'merge_draft' && targetDecision.targetDraftSession) {
+          const draft = targetDecision.targetDraftSession;
+          const summaryObj = draft.reconciled_summary || {};
+          const existingSnap = Array.isArray(summaryObj.parsedFilesSnapshot)
+            ? summaryObj.parsedFilesSnapshot
+            : [];
+          const mergeRes = mergePdvApiParsedFiles(existingSnap, validIncoming);
+          finalParsedFiles = mergeRes.mergedFiles;
+          mergeStats = {
+            replacedCount: mergeRes.replacedCount,
+            addedCount: mergeRes.addedCount,
+            preservedBankCount: mergeRes.preservedBankCount
+          };
+          if (summaryObj.manualInputs && typeof summaryObj.manualInputs === 'object') {
+            baseManualInputs = { ...summaryObj.manualInputs };
+          }
+          if (Array.isArray(summaryObj.manualResolutions)) {
+            baseManualResolutions = summaryObj.manualResolutions;
+          }
+          existingAiAnalysis = draft.ai_last_analysis || null;
+          existingOperator = draft.operator_name || '';
         } else {
-          // Proteção contábil contra corrida: sessão foi fechada concorrentemente entre SELECT e UPDATE
-          actualAction = 'create_alongside_closed';
+          const initMerge = mergePdvApiParsedFiles([], validIncoming);
+          finalParsedFiles = initMerge.mergedFiles;
         }
-      }
 
-      if (actualAction !== 'merge_draft') {
-        const { data: insertedSess, error: insErr } = await dbClient
-          .from('cash_reconciliation_sessions')
-          .insert(sessionPayload)
-          .select('id')
-          .single();
-        if (insErr) throw insErr;
-        savedSessionId = insertedSess.id;
-      }
-
-      if (filePayloads.length > 0) {
-        const { error: insFilesErr } = await dbClient
-          .from('cash_reconciliation_files')
-          .insert(filePayloads.map((f) => ({ ...f, session_id: savedSessionId })));
-        if (insFilesErr) throw insFilesErr;
-      }
-
-      if (itemPayloads.length > 0) {
-        for (let i = 0; i < itemPayloads.length; i += 200) {
-          const chunk = itemPayloads.slice(i, i + 200).map((it) => ({ ...it, session_id: savedSessionId }));
-          const { error: insItemsErr } = await dbClient.from('cash_reconciliation_items').insert(chunk);
-          if (insItemsErr) throw insItemsErr;
+        if (body.cash_drawer_counted_cents !== undefined && body.cash_drawer_counted_cents !== '') {
+          const countedCents = Math.round(Number(body.cash_drawer_counted_cents));
+          if (Number.isFinite(countedCents)) {
+            baseManualInputs.cashCountedCents = countedCents;
+          }
+        } else if (body.cash_drawer_counted !== undefined && body.cash_drawer_counted !== '') {
+          const countedReais = Number(String(body.cash_drawer_counted).replace(',', '.'));
+          if (Number.isFinite(countedReais)) {
+            baseManualInputs.cashCountedCents = Math.round(countedReais * 100);
+          }
         }
-      }
 
-      await touchPdvApiLastUsed(dbClient, company.id, rules, apiConfig);
+        if (body.notes && String(body.notes).trim()) {
+          baseManualInputs.notes = String(body.notes).trim();
+        }
+        baseManualInputs.shiftLabel = resolvedShiftLabel;
 
-      const responseAction =
-        actualAction === 'merge_draft'
-          ? 'merged'
-          : actualAction === 'create_alongside_closed'
-            ? 'created_new_draft_alongside_closed'
-            : 'created';
+        const reconResult = runCashReconciliation({
+          parsedFiles: finalParsedFiles,
+          rulesConfig: rulesConfig || DEFAULT_FORMULA_CONFIG,
+          manualInputs: baseManualInputs,
+          manualResolutions: baseManualResolutions,
+          companyRoutineProfile
+        });
 
-      const httpCode = responseAction === 'merged' ? 200 : 201;
-      const checklistSummary = formatChecklistSummary(reconResult.reportCompleteness);
+        if (explicitDateRaw && reconResult.referenceDate && reconResult.referenceDate !== explicitDateRaw) {
+          const prevWarn = Array.isArray(reconResult.periodDiagnostics?.validationWarnings)
+            ? reconResult.periodDiagnostics.validationWarnings
+            : [];
+          reconResult.periodDiagnostics = {
+            ...(reconResult.periodDiagnostics || {}),
+            explicitDateOverride: explicitDateRaw,
+            validationWarnings: [
+              ...prevWarn,
+              {
+                code: 'explicit_reference_date_override',
+                severity: 'warning',
+                message: `Competência fixada em ${explicitDateRaw} pela requisição da API PDV (arquivos internos apontavam ${reconResult.referenceDate}).`
+              }
+            ]
+          };
+        }
+        if (explicitDateRaw) {
+          reconResult.referenceDate = explicitDateRaw;
+        }
 
-      return res.status(httpCode).json({
-        ok: true,
-        action: responseAction,
-        cnpj: cleanCnpj,
-        tenant_id: company.id,
-        tenant_name: company.name,
-        session_id: savedSessionId,
-        batch_id: batchId,
-        reference_date: reconResult.referenceDate,
-        shift_label: resolvedShiftLabel,
-        status: sessionPayload.status,
-        health_score: sessionPayload.health_score,
-        totals: {
-          system_total_cents: sessionPayload.system_total_cents,
-          real_total_cents: sessionPayload.real_total_cents,
-          diff_cents: sessionPayload.diff_cents
-        },
-        merge_stats: mergeStats,
-        checklist: checklistSummary,
-        files: parsedFilesReport
+        const explicitOperator = String(body.operator_name || '').trim();
+        if (explicitOperator) {
+          reconResult.operatorName = explicitOperator;
+        } else if (!reconResult.operatorName && existingOperator) {
+          reconResult.operatorName = existingOperator;
+        }
+        reconResult.storeName = company.name || reconResult.storeName || '';
+        reconResult.status = 'draft';
+
+        const batchId = `pdv_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const nowIso = new Date().toISOString();
+        const pdvApiSource = {
+          cnpj: cleanCnpj,
+          lastIngestedAt: nowIso,
+          batchId,
+          shiftLabel: resolvedShiftLabel,
+          sourceChannel: 'pdv_api',
+          filesCountFromApi: finalParsedFiles.filter((f) => PDV_API_FILE_TYPES.has(f.fileType)).length,
+          totalFilesInSession: finalParsedFiles.length,
+          lastFileTypes: validIncoming.map((f) => f.fileType)
+        };
+
+        const { sessionPayload, filePayloads, itemPayloads } = buildSessionPersistencePayload({
+          tenantId: company.id,
+          userEmail: `pdv-api:${cleanCnpj}`,
+          parsedFiles: finalParsedFiles,
+          result: reconResult,
+          manualInputs: baseManualInputs,
+          manualResolutions: baseManualResolutions,
+          aiAnalysis: existingAiAnalysis,
+          pdvApiSource,
+          markClosed: false,
+          preservedClosedAt: null
+        });
+
+        const checklistSummary = formatChecklistSummary(reconResult.reportCompleteness);
+
+        if (isDryRun) {
+          return {
+            httpCode: 200,
+            body: {
+              ok: true,
+              dry_run: true,
+              ready_for_production: true,
+              action: 'dry_run_validated',
+              would_action: targetDecision.action,
+              cnpj: cleanCnpj,
+              tenant_id: company.id,
+              tenant_name: company.name,
+              session_id: null,
+              batch_id: null,
+              reference_date: reconResult.referenceDate,
+              shift_label: resolvedShiftLabel,
+              status: 'dry_run',
+              health_score: sessionPayload.health_score,
+              totals: {
+                system_total_cents: sessionPayload.system_total_cents,
+                real_total_cents: sessionPayload.real_total_cents,
+                diff_cents: sessionPayload.diff_cents
+              },
+              merge_stats: mergeStats,
+              checklist: checklistSummary,
+              files: parsedFilesReport
+            }
+          };
+        }
+
+        let savedSessionId = '';
+        let actualAction = targetDecision.action;
+
+        if (actualAction === 'merge_draft' && targetDecision.targetDraftSession?.id) {
+          const draftId = targetDecision.targetDraftSession.id;
+          const { data: updatedSess, error: updErr } = await dbClient
+            .from('cash_reconciliation_sessions')
+            .update(sessionPayload)
+            .eq('id', draftId)
+            .eq('tenant_id', company.id)
+            .is('closed_at', null)
+            .neq('status', 'closed')
+            .select('id')
+            .maybeSingle();
+          if (updErr) throw updErr;
+
+          if (updatedSess?.id) {
+            savedSessionId = updatedSess.id;
+            const { error: delItemsErr } = await dbClient
+              .from('cash_reconciliation_items')
+              .delete()
+              .eq('session_id', savedSessionId)
+              .eq('tenant_id', company.id);
+            if (delItemsErr) throw delItemsErr;
+
+            const { error: delFilesErr } = await dbClient
+              .from('cash_reconciliation_files')
+              .delete()
+              .eq('session_id', savedSessionId)
+              .eq('tenant_id', company.id);
+            if (delFilesErr) throw delFilesErr;
+          } else {
+            // Proteção contábil contra corrida: sessão foi fechada concorrentemente entre SELECT e UPDATE
+            actualAction = 'create_alongside_closed';
+          }
+        }
+
+        if (actualAction !== 'merge_draft') {
+          const { data: insertedSess, error: insErr } = await dbClient
+            .from('cash_reconciliation_sessions')
+            .insert(sessionPayload)
+            .select('id')
+            .single();
+          if (insErr) throw insErr;
+          savedSessionId = insertedSess.id;
+        }
+
+        if (filePayloads.length > 0) {
+          const { error: insFilesErr } = await dbClient
+            .from('cash_reconciliation_files')
+            .insert(filePayloads.map((f) => ({ ...f, session_id: savedSessionId })));
+          if (insFilesErr) throw insFilesErr;
+        }
+
+        if (itemPayloads.length > 0) {
+          for (let i = 0; i < itemPayloads.length; i += 200) {
+            const chunk = itemPayloads.slice(i, i + 200).map((it) => ({ ...it, session_id: savedSessionId }));
+            const { error: insItemsErr } = await dbClient.from('cash_reconciliation_items').insert(chunk);
+            if (insItemsErr) throw insItemsErr;
+          }
+        }
+
+        await touchPdvApiLastUsed(dbClient, company.id, rules, apiConfig);
+
+        const responseAction =
+          actualAction === 'merge_draft'
+            ? 'merged'
+            : actualAction === 'create_alongside_closed'
+              ? 'created_new_draft_alongside_closed'
+              : 'created';
+
+        return {
+          httpCode: responseAction === 'merged' ? 200 : 201,
+          body: {
+            ok: true,
+            action: responseAction,
+            cnpj: cleanCnpj,
+            tenant_id: company.id,
+            tenant_name: company.name,
+            session_id: savedSessionId,
+            batch_id: batchId,
+            reference_date: reconResult.referenceDate,
+            shift_label: resolvedShiftLabel,
+            status: sessionPayload.status,
+            health_score: sessionPayload.health_score,
+            totals: {
+              system_total_cents: sessionPayload.system_total_cents,
+              real_total_cents: sessionPayload.real_total_cents,
+              diff_cents: sessionPayload.diff_cents
+            },
+            merge_stats: mergeStats,
+            checklist: checklistSummary,
+            files: parsedFilesReport
+          }
+        };
       });
+
+      return res.status(responsePayload.httpCode).json(responsePayload.body);
     } catch (err) {
       console.error('[CashPDVApi] Erro em POST /ingest:', err);
       return res.status(500).json({
@@ -871,15 +970,18 @@ export function createCashReconciliationRouter({ supabaseClient } = {}) {
    *       200:
    *         description: Sessões e snapshots encontrados para o CNPJ
    */
-  router.get('/by-cnpj/:cnpj', async (req, res) => {
+  const handleByCnpj = async (req, res) => {
     try {
-      const authCtx = await authorizeRequestByCnpj(req, res, dbClient, req.params.cnpj, {
+      const authCtx = await authorizeRequestByCnpj(req, res, dbClient, extractRequestedCnpj(req), {
         allowTenantUserJwt: true
       });
       if (!authCtx) return;
 
+      const dateCheck = parseOptionalDateFilter(req.query?.date, res);
+      if (!dateCheck.ok) return;
+
       const { cleanCnpj, company } = authCtx;
-      const filterDate = String(req.query?.date || '').trim();
+      const filterDate = dateCheck.isoDate;
       const limit = Math.min(50, Math.max(1, Number(req.query?.limit || 15) || 15));
       const includeFiles = String(req.query?.include_files || '').toLowerCase() === 'true';
 
@@ -888,7 +990,7 @@ export function createCashReconciliationRouter({ supabaseClient } = {}) {
         .select('*')
         .eq('tenant_id', company.id);
 
-      if (isValidCalendarIsoDate(filterDate)) {
+      if (filterDate) {
         query = query.eq('reference_date', filterDate);
       }
 
@@ -916,6 +1018,7 @@ export function createCashReconciliationRouter({ supabaseClient } = {}) {
           realTotalCents: Number(sess.real_total_cents || 0),
           diffCents: Number(sess.diff_cents || 0),
           ingestedViaApi: Boolean(pdvMeta),
+          batchId: pdvMeta?.batchId || null,
           filesCountFromApi: Number(
             pdvMeta?.filesCountFromApi ?? snap.filter((f) => PDV_API_FILE_TYPES.has(f.fileType)).length
           ),
@@ -952,45 +1055,60 @@ export function createCashReconciliationRouter({ supabaseClient } = {}) {
         error: extractCashErrorMessage(err, 'Erro ao consultar conferências pelo CNPJ.')
       });
     }
-  });
+  };
+
+  router.get(['/by-cnpj', '/by-cnpj/:cnpj', '/by-cnpj/*'], handleByCnpj);
 
   /**
    * @openapi
    * /api/v1/cash-reconciliation/checklist/{cnpj}:
    *   get:
-   *     summary: Retorna status resumido dos relatórios recebidos pelo CNPJ na data informada
+   *     summary: Retorna status detalhado e arquivos confirmados para o CNPJ na data/turno informado
    *     tags: [CashReconciliation]
    *     responses:
    *       200:
-   *         description: Resumo do checklist do dia
+   *         description: Resumo do checklist e lista dos arquivos recebidos no dia
    */
-  router.get('/checklist/:cnpj', async (req, res) => {
+  const handleChecklist = async (req, res) => {
     try {
-      const authCtx = await authorizeRequestByCnpj(req, res, dbClient, req.params.cnpj, {
+      const authCtx = await authorizeRequestByCnpj(req, res, dbClient, extractRequestedCnpj(req), {
         allowTenantUserJwt: true
       });
       if (!authCtx) return;
 
+      const dateCheck = parseOptionalDateFilter(req.query?.date, res);
+      if (!dateCheck.ok) return;
+
       const { cleanCnpj, company } = authCtx;
-      const filterDate = String(req.query?.date || '').trim();
+      const filterDate = dateCheck.isoDate;
+      const filterShift = String(req.query?.shift_label || '').trim().toLowerCase();
+      const filterSessionId = String(req.query?.session_id || '').trim();
 
       let query = dbClient
         .from('cash_reconciliation_sessions')
-        .select('id, reference_date, shift_label, status, health_score, reconciled_summary, updated_at')
+        .select('id, reference_date, shift_label, status, closed_at, health_score, reconciled_summary, created_at, updated_at')
         .eq('tenant_id', company.id);
 
-      if (isValidCalendarIsoDate(filterDate)) {
+      if (filterDate) {
         query = query.eq('reference_date', filterDate);
+      }
+      if (filterSessionId) {
+        query = query.eq('id', filterSessionId);
       }
 
       const { data: sessions, error } = await query
         .order('reference_date', { ascending: false })
         .order('created_at', { ascending: false })
-        .limit(1);
+        .limit(10);
 
       if (error) throw error;
 
-      const latest = Array.isArray(sessions) ? sessions[0] : null;
+      const rows = Array.isArray(sessions) ? sessions : [];
+      const matchedRows = filterShift
+        ? rows.filter((s) => String(s?.shift_label || 'Diário').trim().toLowerCase() === filterShift)
+        : rows;
+      const latest = matchedRows[0] || null;
+
       if (!latest) {
         return res.json({
           ok: true,
@@ -999,13 +1117,24 @@ export function createCashReconciliationRouter({ supabaseClient } = {}) {
           found: false,
           reference_date: filterDate || null,
           received_pdv_types: [],
-          missing_reports: []
+          received_files: [],
+          missing_reports: [],
+          sessions_on_date_count: 0
         });
       }
 
       const sum = latest.reconciled_summary || {};
+      const pdvMeta = sum.pdvApiSource || null;
       const snap = Array.isArray(sum.parsedFilesSnapshot) ? sum.parsedFilesSnapshot : [];
       const checklistSummary = formatChecklistSummary(sum.reportCompleteness);
+      const receivedFiles = snap.map((f) => ({
+        fileName: f.fileName,
+        fileType: f.fileType,
+        rowCount: Array.isArray(f.rows) ? f.rows.length : 0,
+        parseStatus: f.status || 'ok',
+        periodStart: f.periodStart || '',
+        periodEnd: f.periodEnd || ''
+      }));
 
       return res.json({
         ok: true,
@@ -1016,12 +1145,17 @@ export function createCashReconciliationRouter({ supabaseClient } = {}) {
         reference_date: latest.reference_date,
         shift_label: latest.shift_label || 'Diário',
         status: latest.status,
+        closed_at: latest.closed_at || null,
+        batch_id: pdvMeta?.batchId || null,
+        last_ingested_at: pdvMeta?.lastIngestedAt || latest.updated_at || latest.created_at || null,
         health_score: Number(latest.health_score ?? 0),
         checklist_score: checklistSummary.score,
         completed_count: checklistSummary.completedCount,
         expected_count: checklistSummary.expectedCount,
         received_pdv_types: snap.filter((f) => PDV_API_FILE_TYPES.has(f.fileType)).map((f) => f.fileType),
-        missing_reports: checklistSummary.missingReports
+        received_files: receivedFiles,
+        missing_reports: checklistSummary.missingReports,
+        sessions_on_date_count: matchedRows.length
       });
     } catch (err) {
       console.error('[CashPDVApi] Erro em GET /checklist/:cnpj:', err);
@@ -1030,7 +1164,9 @@ export function createCashReconciliationRouter({ supabaseClient } = {}) {
         error: extractCashErrorMessage(err, 'Erro ao consultar checklist do PDV pelo CNPJ.')
       });
     }
-  });
+  };
+
+  router.get(['/checklist', '/checklist/:cnpj', '/checklist/*'], handleChecklist);
 
   return router;
 }

@@ -9,6 +9,7 @@ import {
   isValidCnpjFormat,
   isValidCnpjMod11,
   isValidCalendarIsoDate,
+  normalizeFlexibleApiDate,
   extractCompanyCnpj,
   normalizePdvApiConfig,
   parsePdvApiConfigFromRules,
@@ -103,6 +104,9 @@ test('isValidCalendarIsoDate rejeita datas impossíveis como 2026-02-31', () => 
   assert.equal(isValidCalendarIsoDate('2026-02-29'), false);
   assert.equal(isValidCalendarIsoDate('2026-02-31'), false);
   assert.equal(isValidCalendarIsoDate('2026-13-01'), false);
+  assert.equal(normalizeFlexibleApiDate('09/12/2026'), '2026-12-09');
+  assert.equal(normalizeFlexibleApiDate('2026-12-09'), '2026-12-09');
+  assert.equal(normalizeFlexibleApiDate('31/02/2026'), '');
 });
 
 test('resolveBatchReferenceDate prioriza data explícita e fallback majoritário nos arquivos válidos', () => {
@@ -183,6 +187,17 @@ test('resolvePdvApiTargetSessionAction mescla em rascunho aberto e cria rascunho
   });
   assert.equal(crossShiftRes.action, 'create_alongside_closed');
   assert.equal(crossShiftRes.targetDraftSession, null);
+
+  // Rascunho salvo pelo navegador antes da API (status='surplus'/'shortage', mas closed_at=null) DEVE ser mesclado!
+  const browserSavedOpenRes = resolvePdvApiTargetSessionAction({
+    referenceDate: '2026-12-08',
+    shiftLabel: 'Diário',
+    existingSessions: [
+      { id: 'sess-browser-open', reference_date: '2026-12-08', shift_label: 'Diário', status: 'surplus', closed_at: null }
+    ]
+  });
+  assert.equal(browserSavedOpenRes.action, 'merge_draft');
+  assert.equal(browserSavedOpenRes.targetDraftSession?.id, 'sess-browser-open');
 });
 
 test('buildSessionPersistencePayload preserva reconciled_summary.pdvApiSource durante auto-save do frontend', () => {

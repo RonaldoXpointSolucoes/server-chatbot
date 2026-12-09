@@ -159,6 +159,42 @@ export function isValidCalendarIsoDate(raw) {
   );
 }
 
+/**
+ * Converte YYYY-MM-DD ou DD/MM/YYYY validando calendário real para ISO YYYY-MM-DD.
+ */
+export function normalizeFlexibleApiDate(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    return isValidCalendarIsoDate(clean) ? clean : '';
+  }
+  const brMatch = clean.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (brMatch) {
+    const iso = `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
+    return isValidCalendarIsoDate(iso) ? iso : '';
+  }
+  return '';
+}
+
+/**
+ * Retorna a data corrente no fuso de Brasília (America/Sao_Paulo), evitando virada UTC após 21h.
+ */
+export function getTodaySaoPauloIsoDate(now = new Date()) {
+  try {
+    const formatted = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(now);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted;
+  } catch {
+    // Fallback para UTC-3 fixo caso ambiente não possua ICU completa
+  }
+  const brt = new Date(now.getTime() - 3 * 3600 * 1000);
+  return brt.toISOString().slice(0, 10);
+}
+
 function decodeBase64ToUint8Array(rawB64) {
   const clean = String(rawB64 || '')
     .replace(/^data:[^,]*;base64,/i, '')
@@ -232,15 +268,15 @@ export function decodeIngestedFilePayload(fileInput = {}) {
  * Resolve a data de competência majoritária a partir dos arquivos parseados ou override explícito.
  */
 export function resolveBatchReferenceDate(parsedFiles = [], explicitDate = '') {
-  const cleanExplicit = String(explicitDate || '').trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(cleanExplicit)) {
-    return cleanExplicit;
+  const normalizedExplicit = normalizeFlexibleApiDate(explicitDate);
+  if (normalizedExplicit) {
+    return normalizedExplicit;
   }
 
   const counts = new Map();
   for (const f of parsedFiles || []) {
     if (!f || f.status !== 'ok') continue;
-    const d = /^\d{4}-\d{2}-\d{2}$/.test(String(f.periodStart || '')) ? String(f.periodStart) : '';
+    const d = normalizeFlexibleApiDate(f.periodStart || '');
     if (!d) continue;
     const weight = PDV_API_FILE_TYPES.has(f.fileType) ? 3 : 1;
     counts.set(d, (counts.get(d) || 0) + weight);
@@ -256,7 +292,7 @@ export function resolveBatchReferenceDate(parsedFiles = [], explicitDate = '') {
   }
 
   if (bestDate) return bestDate;
-  return new Date().toISOString().slice(0, 10);
+  return getTodaySaoPauloIsoDate();
 }
 
 function normalizeFileNameKey(name) {
@@ -330,7 +366,9 @@ export function resolvePdvApiTargetSessionAction({
     return { action: 'create_fresh', targetDraftSession: null };
   }
 
-  const openDrafts = sameDate.filter((s) => s.status === 'draft' && !s.closed_at);
+  const openDrafts = sameDate.filter(
+    (s) => !s.closed_at && String(s.status || '').toLowerCase() !== 'closed'
+  );
   if (openDrafts.length > 0) {
     if (explicitShift) {
       const exactShiftDraft = openDrafts.find(

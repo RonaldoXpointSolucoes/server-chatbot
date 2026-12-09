@@ -32,13 +32,16 @@ import {
 import {
   buildPdvApiCodeSnippets,
   buildPdvApiDeveloperMarkdownGuide,
-  buildPdvApiEndpoints
+  buildPdvApiEndpoints,
+  buildPostmanCollectionJson
 } from '../../utils/cashPdvApiDocsHelper.mjs';
 import {
   CashPdvApiConfig,
   CashRuleRow,
+  LivePdvApiSelfTestResult,
   PdvApiIngestSessionRecord,
   fetchCashSessionsByCnpj,
+  runLivePdvApiSelfTest,
   saveCashPdvApiConfig,
   saveCompanyCnpjInSettings
 } from '../../services/cashReconciliationService';
@@ -73,9 +76,9 @@ const PDV_7_REPORTS_SPEC = [
 ];
 
 const HTTP_STATUS_TABLE = [
-  { code: '200 OK', color: 'text-emerald-500', meaning: 'Rascunho existente atualizado/mesclado preservando OFX/maquininhas manuais.' },
+  { code: '200 OK', color: 'text-emerald-500', meaning: 'Rascunho existente atualizado/mesclado (ou ?dry_run=true validado sem gravar).' },
   { code: '201 Created', color: 'text-emerald-400', meaning: 'Novo Rascunho criado automaticamente (inclui rascunho paralelo quando já havia caixa fechado).' },
-  { code: '400 Bad Request', color: 'text-amber-500', meaning: 'CNPJ ausente/inválido (`INVALID_CNPJ`) ou nenhum arquivo anexado (`NO_FILES_PROVIDED`).' },
+  { code: '400 Bad Request', color: 'text-amber-500', meaning: 'CNPJ/data inválidos (`INVALID_CNPJ` / `INVALID_REFERENCE_DATE`) ou nenhum arquivo (`NO_FILES_PROVIDED`).' },
   { code: '401 Unauthorized', color: 'text-rose-500', meaning: 'Header `x-api-key` ausente ou chave inválida para o CNPJ.' },
   { code: '403 Forbidden', color: 'text-rose-400', meaning: 'API desativada na empresa ou tentativa de usar chave de outra loja (`FORBIDDEN_TENANT_MISMATCH`).' },
   { code: '404 Not Found', color: 'text-amber-400', meaning: 'Nenhuma empresa cadastrada no ChatBoot possui esse CNPJ salvo.' },
@@ -108,6 +111,8 @@ export function CashPdvApiModal({
   const [isSavingConfig, setIsSavingConfig] = useState(false);
   const [isSavingCnpj, setIsSavingCnpj] = useState(false);
   const [isTestingPull, setIsTestingPull] = useState(false);
+  const [isRunningSelfTest, setIsRunningSelfTest] = useState(false);
+  const [selfTestResult, setSelfTestResult] = useState<LivePdvApiSelfTestResult | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [queriedRecords, setQueriedRecords] = useState<PdvApiIngestSessionRecord[] | null>(null);
@@ -132,6 +137,7 @@ export function CashPdvApiModal({
     setFeedbackBanner(null);
     setQueriedRecords(null);
     setQueriedSource(null);
+    setSelfTestResult(null);
   }, [isOpen, tenantId, rules, companyCnpj]);
 
   useEffect(() => {
@@ -307,22 +313,66 @@ export function CashPdvApiModal({
     }
   };
 
-  const handleDownloadMarkdownGuide = () => {
-    const content = buildPdvApiDeveloperMarkdownGuide({
-      baseServerUrl: backendServerUrl,
-      cnpj: cleanCnpj || '39768487000177',
-      storeName: tenantName,
-      apiKey: includeRealKeyInSnippets ? config.key : ''
-    });
-    const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+  const handleRunLiveSelfTest = async () => {
+    setIsRunningSelfTest(true);
+    setFeedbackBanner(null);
+    try {
+      const res = await runLivePdvApiSelfTest({
+        cnpj: cleanCnpj,
+        apiKey: config.key,
+        storeName: tenantName
+      });
+      setSelfTestResult(res);
+      setFeedbackBanner({
+        type: res.allPassed ? 'success' : 'info',
+        message: res.allPassed
+          ? `Validação ao vivo 100% aprovada para ${formatCnpjMask(res.cnpj)}! A API está pronta para o desenvolvedor.`
+          : 'Validação concluída com avisos. Veja o diagnóstico de cada etapa abaixo.'
+      });
+    } catch (err: unknown) {
+      setFeedbackBanner({
+        type: 'error',
+        message: extractCashErrorMessage(err, 'Falha ao executar teste ao vivo da API PDV.')
+      });
+    } finally {
+      setIsRunningSelfTest(false);
+    }
+  };
+
+  const triggerTextDownload = (content: string, filename: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `manual-api-pdv-${cleanCnpj || 'chatboot'}.md`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadMarkdownGuide = () => {
+    const content = buildPdvApiDeveloperMarkdownGuide({
+      baseServerUrl: backendServerUrl,
+      cnpj: cleanCnpj || '39768487000192',
+      storeName: tenantName,
+      apiKey: includeRealKeyInSnippets ? config.key : ''
+    });
+    triggerTextDownload(content, `manual-api-pdv-${cleanCnpj || 'chatboot'}.md`, 'text/markdown;charset=utf-8');
+  };
+
+  const handleDownloadPostmanCollection = () => {
+    const jsonContent = buildPostmanCollectionJson({
+      baseServerUrl: backendServerUrl,
+      cnpj: cleanCnpj || '39768487000192',
+      storeName: tenantName,
+      apiKey: includeRealKeyInSnippets ? config.key : ''
+    });
+    triggerTextDownload(
+      jsonContent,
+      `postman-api-pdv-${cleanCnpj || 'chatboot'}.postman_collection.json`,
+      'application/json;charset=utf-8'
+    );
   };
 
   if (!isOpen || typeof document === 'undefined') return null;
@@ -535,7 +585,7 @@ export function CashPdvApiModal({
                 </div>
 
                 {/* Endpoints */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
                   <div className="rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] p-3 space-y-1">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] font-black uppercase text-[#00a884]">POST • Enviar 7 Relatórios</span>
@@ -550,6 +600,23 @@ export function CashPdvApiModal({
                     </div>
                     <p className="font-mono text-[10.5px] text-slate-700 dark:text-[#d1d7db] break-all">
                       {endpoints.ingestUrl}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] p-3 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-black uppercase text-emerald-600 dark:text-emerald-400">GET • Confirmar Checklist</span>
+                      <button
+                        type="button"
+                        onClick={() => void copyText('checklist_url', endpoints.checklistUrl)}
+                        className="text-[10.5px] font-bold text-slate-500 hover:text-emerald-500 inline-flex items-center gap-1"
+                      >
+                        {copiedId === 'checklist_url' ? <Check size={11} /> : <Copy size={11} />}
+                        Copiar
+                      </button>
+                    </div>
+                    <p className="font-mono text-[10.5px] text-slate-700 dark:text-[#d1d7db] break-all">
+                      {endpoints.checklistUrl}
                     </p>
                   </div>
 
@@ -570,6 +637,65 @@ export function CashPdvApiModal({
                     </p>
                   </div>
                 </div>
+              </div>
+
+              {/* Validador ao Vivo 24/7 (Sandbox Dry-Run) */}
+              <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/5 dark:bg-[#142520] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs sm:text-sm font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Sparkles size={15} className="text-emerald-500" />
+                      Validação Ao Vivo para o Desenvolvedor (Sem Gravar Caixa Real)
+                    </h3>
+                    <p className="text-[11px] text-slate-600 dark:text-[#aebac1]">
+                      Testa ao vivo disponibilidade 24/7, chave <code className="font-mono">x-api-key</code>, detecção de arquivo (<code className="font-mono">?dry_run=true</code>) e consulta de confirmação <code className="font-mono">/checklist</code>.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isRunningSelfTest}
+                    onClick={() => void handleRunLiveSelfTest()}
+                    className="px-4 py-2 min-h-[42px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-black inline-flex items-center gap-1.5 active:scale-95 transition-all"
+                  >
+                    {isRunningSelfTest ? <Loader2 size={14} className="animate-spin" /> : <PlugZap size={14} />}
+                    {isRunningSelfTest ? 'Validando API...' : 'Validar API Ao Vivo'}
+                  </button>
+                </div>
+
+                {selfTestResult && (
+                  <div className="space-y-2">
+                    {selfTestResult.steps.map((st) => (
+                      <div
+                        key={st.id}
+                        className={`rounded-xl border px-3 py-2 text-[11px] flex items-start justify-between gap-2 ${
+                          st.ok
+                            ? 'border-emerald-500/30 bg-white/80 dark:bg-[#111b21]/80 text-slate-700 dark:text-[#d1d7db]'
+                            : 'border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-black">
+                            {st.ok ? (
+                              <CheckCircle2 size={13} className="text-emerald-500 shrink-0" />
+                            ) : (
+                              <AlertTriangle size={13} className="text-amber-500 shrink-0" />
+                            )}
+                            <span>{st.label}</span>
+                          </div>
+                          <p className="mt-0.5 text-[10.5px] opacity-90">{st.detail}</p>
+                        </div>
+                        <span className="font-mono text-[10px] font-bold shrink-0 px-2 py-0.5 rounded bg-slate-100 dark:bg-[#202c33]">
+                          HTTP {st.httpStatus || 'ERR'} • {st.latencyMs}ms
+                        </span>
+                      </div>
+                    ))}
+                    {selfTestResult.needsServerDeploy && (
+                      <p className="text-[10.5px] font-bold text-amber-600 dark:text-amber-300">
+                        Dica: execute &quot;Deploy Server&quot; para atualizar o backend em nuvem com o modo sandbox dry_run=true e a lista de arquivos no /checklist.
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Consulta / Pull ao Vivo pelo CNPJ */}
@@ -702,8 +828,8 @@ export function CashPdvApiModal({
                   <ul className="space-y-1.5 text-xs text-slate-700 dark:text-[#e9edef] leading-relaxed">
                     <li>• <strong>Sem campo fixo por tipo:</strong> mande todos os arquivos juntos no mesmo campo <code className="font-mono">files</code>; o parser reconhece cada relatório pelo conteúdo interno.</li>
                     <li>• <strong>Lote Único ou Parcial (Híbrido):</strong> envie os 7 juntos no final do dia ou envie gradualmente; entregas extras na mesma data mesclam no rascunho atual sem apagar OFX nem maquininhas manuais.</li>
-                    <li>• <strong>Multipart ou JSON Base64:</strong> funciona via <code className="font-mono">multipart/form-data</code> ou <code className="font-mono">application/json</code> (<code className="font-mono">contentBase64</code> / <code className="font-mono">contentText</code>).</li>
-                    <li>• <strong>Proteção Contábil:</strong> se a data já tiver caixa fechado, um novo rascunho em paralelo é criado sem alterar o caixa auditado.</li>
+                    <li>• <strong>Multipart ou JSON Base64:</strong> funciona via <code className="font-mono">multipart/form-data</code> ou <code className="font-mono">application/json</code> (<code className="font-mono">contentBase64</code> / <code className="font-mono">contentText</code>) 24h por dia, aceitando datas <code className="font-mono">YYYY-MM-DD</code> e <code className="font-mono">DD/MM/YYYY</code>.</li>
+                    <li>• <strong>Sandbox (<code className="font-mono">?dry_run=true</code>) & Proteção Contábil:</strong> o programador pode testar sem gravar caixas usando <code className="font-mono">?dry_run=true</code>; em envios reais, datas já fechadas nunca são alteradas (criam novo rascunho paralelo).</li>
                   </ul>
                 </div>
 
@@ -796,6 +922,14 @@ export function CashPdvApiModal({
                   >
                     <Download size={14} />
                     Baixar Manual (.md)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadPostmanCollection}
+                    className="px-3.5 py-2 min-h-[42px] rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-black inline-flex items-center gap-1.5 active:scale-95 transition-all"
+                  >
+                    <Download size={14} />
+                    Baixar Postman (.json)
                   </button>
                 </div>
               </div>
