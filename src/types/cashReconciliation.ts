@@ -180,7 +180,15 @@ export interface CashAuditInsights {
     operatorName?: string;
   }>;
   topProducts: Array<{ name: string; qty: number; totalCents: number; category?: string }>;
-  byWaiter: Array<{ name: string; itemsCount: number; totalCents: number; feeRemovalsCount: number }>;
+  byWaiter: Array<{
+    name: string;
+    itemsCount: number;
+    totalCents: number;
+    feeRemovalsCount: number;
+    serviceFeeCents?: number;
+    bonusCents?: number;
+    itemDiscountsCents?: number;
+  }>;
   byModule: Array<{ module: string; itemsCount: number; totalCents: number }>;
   bySubGroup: Array<{ name: string; qty: number; totalCents: number }>;
 }
@@ -319,9 +327,17 @@ export interface CashFinancialMetrics {
   cancelledCents?: number;
   cancelledItems?: Array<{ table: string; item: string; qty: number }>;
   internalConsumptionCents?: number;
+  internalConsumptionCostCents?: number;
   discountsCents?: number;
   deliveryFeeCents?: number;
   serviceFeeCents?: number;
+  fiscalCouponsCount?: number;
+  fiscalCouponsCents?: number;
+  grossBillingCents?: number;
+  netBillingCents?: number;
+  supplierPaymentsCents?: number;
+  shiftStartTime?: string;
+  shiftEndTime?: string;
   pendingDebtors?: Array<{ debtor: string; amountCents: number }>;
   guestCount?: number;
   averageTicketCents?: number;
@@ -635,6 +651,316 @@ export interface CashPendingAgendaItem {
   resolvedNotes?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CashFiscalHealthSummary {
+  hasFiscalData: boolean;
+  status: 'ok' | 'attention' | 'critical' | 'unavailable';
+  couponsCount: number;
+  couponsCents: number;
+  salesBaseCents: number;
+  digitalMandatoryCents: number;
+  fiscalCoveragePct: number;
+  unissuedEstimateCents: number;
+  digitalExposureCents: number;
+  avgCouponCents: number;
+  headline: string;
+}
+
+export interface CashWaterfallStep {
+  key: string;
+  label: string;
+  amountCents: number;
+  kind: 'base' | 'pre_loss' | 'subtotal' | 'cost' | 'result';
+}
+
+export interface CashWaterfallSummary {
+  potentialGrossCents: number;
+  receiptsTotalCents: number;
+  discountsCents: number;
+  cancelledCents: number;
+  mdrFeeCents: number;
+  internalConsumptionCents: number;
+  internalConsumptionCostCents: number;
+  effectiveInternalCostCents: number;
+  hasRealCmvCost: boolean;
+  supplierOutflowsCents: number;
+  serviceFeeCents: number;
+  deliveryFeeCents: number;
+  netOperationalCashCents: number;
+  netMarginPct: number;
+  leakageCents: number;
+  leakagePct: number;
+  steps: CashWaterfallStep[];
+}
+
+export interface CashAbcMenuItem {
+  name: string;
+  qty: number;
+  totalCents: number;
+  category?: string;
+  sharePct: number;
+  cumulativePct: number;
+  abcClass: 'A' | 'B' | 'C';
+}
+
+export interface CashEmployeeRiskMetric {
+  key: string;
+  name: string;
+  isUnknown: boolean;
+  roles: string[];
+  itemsCount: number;
+  ordersCount: number;
+  waiterSalesCents: number;
+  operatorSalesCents: number;
+  salesBaseCents: number;
+  serviceFeeCents: number;
+  bonusCents: number;
+  totalCommissionAndBonusCents: number;
+  cancelsCount: number;
+  cancelsCents: number;
+  cancelRatePct: number;
+  feeRemovalsCount: number;
+  feeRemovalBaseCents: number;
+  estimatedLostFeeCents: number;
+  feeRemovalRatePct: number;
+  discountsCount: number;
+  discountsCents: number;
+  discountRatePct: number;
+  zeroReceiptsCount: number;
+  blankReceiptsCount: number;
+  lateNightEventsCount: number;
+  riskScore: number;
+  riskLevel: 'normal' | 'atencao' | 'critico' | 'info';
+  riskFlags: string[];
+}
+
+export interface CashTerminalAuditMetric {
+  key: string;
+  name: string;
+  isUnknown: boolean;
+  ordersCount: number;
+  salesCents: number;
+  cancelsCount: number;
+  cancelsCents: number;
+  blankReceiptsCount: number;
+  zeroReceiptsCount: number;
+  atypicalChangeCount: number;
+  changeTotalCents: number;
+}
+
+export interface CashHourBucket {
+  hour: number;
+  hourLabel: string;
+  salesCents: number;
+  ordersCount: number;
+  itemsCount: number;
+  avgTicketCents: number;
+  cancelledCount: number;
+  cancelledCents: number;
+  discountsCount: number;
+  discountsCents: number;
+  feeRemovalsCount: number;
+  intensityPct: number;
+}
+
+export interface CashOutflowCategoryStat {
+  key: string;
+  label: string;
+  count: number;
+  totalCents: number;
+  sharePct: number;
+}
+
+export interface CashSessionOwnerIntelligence {
+  fiscalHealth: CashFiscalHealthSummary;
+  cashWaterfall: CashWaterfallSummary;
+  outflowsInsights: {
+    totalOperationalOutflowsCents: number;
+    totalSangriaOutflowsCents: number;
+    byCategory: CashOutflowCategoryStat[];
+    topOutflows: Array<{
+      name: string;
+      categoryKey: string;
+      categoryLabel: string;
+      count: number;
+      totalCents: number;
+    }>;
+  };
+  menuEngineering: {
+    totalItemsSoldCount: number;
+    itemsTotalRevenueCents: number;
+    complementsCents: number;
+    complementsSharePct: number;
+    complementsByModule: Array<{ module: string; totalCents: number; count: number }>;
+    complementsByWaiter: Array<{ name: string; totalCents: number; count: number }>;
+    subGroups: CashAbcMenuItem[];
+    topProducts: CashAbcMenuItem[];
+    channels: Array<{
+      module: string;
+      itemsCount: number;
+      totalCents: number;
+      ordersCount: number;
+      sharePct: number;
+      avgTicketCents: number;
+    }>;
+  };
+  hourlyHeatmap: {
+    hours: CashHourBucket[];
+    activeHoursCount: number;
+    peakHour: CashHourBucket | null;
+    lateNightCancelsCount: number;
+    lateNightCancelsCents: number;
+    byTurn: Array<{
+      turn: string;
+      ordersCount: number;
+      itemsCount: number;
+      salesCents: number;
+      cancelsCount: number;
+      cancelsCents: number;
+      discountsCents: number;
+    }>;
+  };
+  fraudRadar: {
+    employees: CashEmployeeRiskMetric[];
+    terminals: CashTerminalAuditMetric[];
+    criticalCount: number;
+    attentionCount: number;
+    totalEstimatedLostFeeCents: number;
+    reopenedTablesCount: number;
+    zeroPdvReceiptsCount: number;
+  };
+}
+
+export interface CashMultiSessionBiData {
+  periodKey: string;
+  minDate: string;
+  maxDate: string;
+  anchorDate: string;
+  availableShifts: string[];
+  totals: {
+    sessionsCount: number;
+    distinctDaysCount: number;
+    balancedCount: number;
+    totalSystemCents: number;
+    totalRealCents: number;
+    totalDiffCents: number;
+    totalMdrFeeCents: number;
+    totalNetDigitalCents: number;
+    totalCancelledCents: number;
+    totalCancelledCount: number;
+    totalDiscountsCents: number;
+    totalInternalConsumptionCents: number;
+    totalInternalConsumptionCostCents: number;
+    totalDeliveryFeeCents: number;
+    totalServiceFeeCents: number;
+    totalEstimatedLostServiceFeeCents: number;
+    totalBonusCents: number;
+    totalItemServiceFeeCents: number;
+    totalComplementsCents: number;
+    totalGuestCount: number;
+    avgTicketPerGuestCents: number;
+    totalSangriaCents: number;
+    totalCashCountedCents: number;
+    totalOperationalOutflowsCents: number;
+  };
+  fiscalHealth: CashFiscalHealthSummary;
+  cashWaterfall: CashWaterfallSummary;
+  acquirerSavings: {
+    hasMultipleSources: boolean;
+    sources: Array<{
+      source: string;
+      label: string;
+      count: number;
+      grossCents: number;
+      feeCents: number;
+      netCents: number;
+      effectiveRatePct: number;
+      creditRatePct: number | null;
+      debitRatePct: number | null;
+    }>;
+    cheapestSource: { label: string; effectiveRatePct: number } | null;
+    mostExpensiveSource: { label: string; effectiveRatePct: number } | null;
+    rateSpreadPctPoints: number;
+    periodSavingsCents: number;
+    projectedMonthlySavingsCents: number;
+    projectedAnnualSavingsCents: number;
+    recommendations: string[];
+  };
+  menuEngineering: {
+    itemsTotalRevenueCents: number;
+    complementsCents: number;
+    complementsSharePct: number;
+    complementsByModule: Array<{ module: string; totalCents: number; count: number }>;
+    complementsByWaiter: Array<{ name: string; totalCents: number; count: number }>;
+    subGroups: CashAbcMenuItem[];
+    topProducts: CashAbcMenuItem[];
+    channels: Array<{
+      module: string;
+      itemsCount: number;
+      totalCents: number;
+      ordersCount: number;
+      sharePct: number;
+      avgTicketCents: number;
+    }>;
+  };
+  fraudRadar: {
+    employees: CashEmployeeRiskMetric[];
+    terminals: CashTerminalAuditMetric[];
+    criticalCount: number;
+    attentionCount: number;
+    totalEstimatedLostFeeCents: number;
+    reopenedTablesCount: number;
+    zeroPdvReceiptsCount: number;
+  };
+  heatmap: {
+    hours: CashHourBucket[];
+    peakHour: CashHourBucket | null;
+    weekdays: Array<{
+      dayIdx: number;
+      label: string;
+      salesCents: number;
+      ordersCount: number;
+      cancelledCount: number;
+      cancelledCents: number;
+      sessionsCount: number;
+      intensityPct: number;
+    }>;
+    bestWeekday: { dayIdx: number; label: string; salesCents: number } | null;
+    cells: Record<
+      string,
+      {
+        dayIdx: number;
+        hour: number;
+        salesCents: number;
+        ordersCount: number;
+        cancelledCount: number;
+        cancelledCents: number;
+      }
+    >;
+    maxCellSalesCents: number;
+  };
+  outflows: {
+    totalOperationalOutflowsCents: number;
+    byCategory: CashOutflowCategoryStat[];
+    topOutflows: Array<{
+      name: string;
+      categoryKey: string;
+      categoryLabel: string;
+      count: number;
+      totalCents: number;
+    }>;
+  };
+  recurringDebtors: Array<{
+    key: string;
+    name: string;
+    occurrencesCount: number;
+    totalCents: number;
+    avgCents: number;
+    maxCents: number;
+    dates: string[];
+    lastSeenDate: string;
+  }>;
 }
 
 export function formatCents(cents: number | null | undefined): string {

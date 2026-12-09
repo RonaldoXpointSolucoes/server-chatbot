@@ -7,6 +7,7 @@ import {
   parseForcedCashMetaFromSession,
   stripForcedCashMarkerTag
 } from './cashReconciliationServiceHelper.mjs';
+import { buildSessionOwnerIntelligence } from './cashExecutiveBiHelper.mjs';
 
 export const CASH_WHATSAPP_RULE_PATTERN = 'whatsapp_notify:phone';
 
@@ -193,7 +194,7 @@ function groupDigitalChannels(realItems = []) {
   };
 }
 
-function resolveExportContext({ result = null, session = null, storeName = '', manualInputs = null } = {}) {
+function resolveExportContext({ result = null, session = null, storeName = '', manualInputs = null, parsedFiles = null } = {}) {
   const res = result || {};
   const sess = session || null;
   const snap = sess?.reconciled_summary || {};
@@ -346,6 +347,7 @@ function resolveExportContext({ result = null, session = null, storeName = '', m
       pendingDebtors: Array.isArray(metrics.pendingDebtors) ? metrics.pendingDebtors : []
     },
     audit,
+    ownerIntel: buildSessionOwnerIntelligence({ result: res, session: sess, parsedFiles }),
     completeness,
     pixByBank,
     cardsByAcquirer,
@@ -447,7 +449,70 @@ export function buildCashWhatsappSummaryMessage(params = {}) {
     `• Descontos: ${formatCentsBr(ctx.metrics.discountsCents)} | Cancelamentos: ${ctx.metrics.cancelledCount}x (${formatCentsBr(ctx.metrics.cancelledCents)})`
   );
 
+  // Bloco Executivo "Visão do Dono"
+  const owner = ctx.ownerIntel;
+  const ownerLines = [];
+  if (ctx.metrics.guestCount > 0 || ctx.metrics.averageTicketCents > 0) {
+    ownerLines.push(
+      `• Público: *${ctx.metrics.guestCount} pessoas* | Ticket Médio: *${formatCentsBr(ctx.metrics.averageTicketCents)}*`
+    );
+  }
+  if (owner?.menuEngineering?.channels?.length > 0) {
+    const chParts = owner.menuEngineering.channels
+      .slice(0, 4)
+      .map((c) => `${c.module}: ${c.sharePct.toFixed(0)}% (${formatCentsBr(c.totalCents)})`);
+    ownerLines.push(`• Canais: ${chParts.join(' | ')}`);
+  }
+  if (owner?.menuEngineering?.topProducts?.length > 0) {
+    const topParts = owner.menuEngineering.topProducts
+      .slice(0, 3)
+      .map((p) => `${safeInt(p.qty, 0)}x ${p.name}`);
+    const compSuffix =
+      owner.menuEngineering.complementsCents > 0
+        ? ` (+ ${formatCentsBr(owner.menuEngineering.complementsCents)} adicionais)`
+        : '';
+    ownerLines.push(`• Top Produtos: ${topParts.join(', ')}${compSuffix}`);
+  }
+  if (owner?.fiscalHealth?.hasFiscalData) {
+    const fh = owner.fiscalHealth;
+    const cov = fh.fiscalCoveragePct.toFixed(1).replace('.', ',');
+    const expAlert =
+      fh.digitalExposureCents > 0
+        ? ` ⚠️ _(${formatCentsBr(fh.digitalExposureCents)} abaixo do PIX+Cartão)_`
+        : '';
+    ownerLines.push(
+      `• Saúde Fiscal (NFC-e): *${fh.couponsCount} cupons* = ${formatCentsBr(fh.couponsCents)} (*${cov}%* da venda)${expAlert}`
+    );
+  }
+  if (
+    owner?.cashWaterfall &&
+    ctx.systemTotalCents > 0 &&
+    (owner.cashWaterfall.mdrFeeCents > 0 ||
+      owner.cashWaterfall.effectiveInternalCostCents > 0 ||
+      owner.cashWaterfall.supplierOutflowsCents > 0)
+  ) {
+    const wf = owner.cashWaterfall;
+    ownerLines.push(
+      `• Caixa Líquido Operacional: *${formatCentsBr(wf.netOperationalCashCents)}* (${wf.netMarginPct.toFixed(1).replace('.', ',')}% após MDR, consumo equipe e fornecedores)`
+    );
+  }
+  if (ownerLines.length > 0) {
+    lines.push('', '📈 *VISÃO DO DONO (GERENCIAL)*', ...ownerLines);
+  }
+
   const alertItems = [];
+  if (owner?.fraudRadar?.employees?.length > 0) {
+    const flagged = owner.fraudRadar.employees.filter((e) => !e.isUnknown && (e.riskLevel === 'critico' || e.riskLevel === 'atencao'));
+    for (const emp of flagged.slice(0, 3)) {
+      const topFlag = emp.riskFlags[0] || `Score risco ${emp.riskScore}/100`;
+      alertItems.push(`Equipe (${emp.name}): ${topFlag}`);
+    }
+  }
+  if (owner?.hourlyHeatmap?.lateNightCancelsCount > 0) {
+    alertItems.push(
+      `${owner.hourlyHeatmap.lateNightCancelsCount} cancelamento(s) após 22h/madrugada (${formatCentsBr(owner.hourlyHeatmap.lateNightCancelsCents)})`
+    );
+  }
   if (ctx.suggestions.length > 0) alertItems.push(`${ctx.suggestions.length} sugestão(ões) de vínculo`);
   if (ctx.missingInBank.length > 0) alertItems.push(`${ctx.missingInBank.length} lançamento(s) PDV sem par no banco`);
   for (const m of ctx.missingInBank) {
@@ -686,6 +751,67 @@ export function buildCashPdfReportHtml(params = {}) {
   }
 
   const totalDiffClass = ctx.diffTotalCents < 0 ? 'neg' : ctx.diffTotalCents > 0 ? 'pos' : 'zero';
+
+  const owner = ctx.ownerIntel;
+  const wf = owner?.cashWaterfall;
+  const fh = owner?.fiscalHealth;
+  const subGroupsHtml =
+    owner?.menuEngineering?.subGroups?.length > 0
+      ? `<ul>${owner.menuEngineering.subGroups
+          .slice(0, 6)
+          .map(
+            (g) =>
+              `<li><strong>[${escapeHtml(g.abcClass)}]</strong> ${escapeHtml(g.name)}: ${escapeHtml(formatCentsBr(g.totalCents))} (${escapeHtml(String(g.sharePct).replace('.', ','))}%)</li>`
+          )
+          .join('')}</ul>`
+      : '<p class="muted">Sem detalhamento de subgrupos neste caixa.</p>';
+
+  const ownerRiskEmployees = (owner?.fraudRadar?.employees || []).filter(
+    (e) => !e.isUnknown && (e.riskLevel === 'critico' || e.riskLevel === 'atencao')
+  );
+  const ownerExecutiveHtml =
+    ctx.systemTotalCents > 0 || fh?.hasFiscalData || owner?.menuEngineering?.subGroups?.length > 0
+      ? `<h2>Visão Executiva do Dono (Fiscal, Cascata Real & Cardápio ABC)</h2>
+      <div class="two-col">
+        <div class="card">
+          <h3>Saúde Fiscal & Geração Líquida</h3>
+          ${
+            fh?.hasFiscalData
+              ? `<div class="kv-row"><span>Cupons Fiscais Emitidos (${safeInt(fh.couponsCount, 0)}x)</span><strong class="num">${escapeHtml(formatCentsBr(fh.couponsCents))} (${escapeHtml(String(fh.fiscalCoveragePct).replace('.', ','))}%)</strong></div>`
+              : `<div class="kv-row"><span>Saúde Fiscal (NFC-e)</span><span class="muted">Sem dados fiscais no .txt</span></div>`
+          }
+          ${
+            wf
+              ? `<div class="kv-row"><span>Receita Base PDV</span><strong class="num">${escapeHtml(formatCentsBr(wf.receiptsTotalCents))}</strong></div>
+                 <div class="kv-row"><span>(-) Taxas Cartão (MDR)</span><strong class="num neg">-${escapeHtml(formatCentsBr(wf.mdrFeeCents))}</strong></div>
+                 <div class="kv-row"><span>(-) ${wf.hasRealCmvCost ? 'Consumo Equipe (CMV)' : 'Consumo Interno'}</span><strong class="num neg">-${escapeHtml(formatCentsBr(wf.effectiveInternalCostCents))}</strong></div>
+                 <div class="kv-row"><span>(-) Fornecedores/Saídas Gaveta</span><strong class="num neg">-${escapeHtml(formatCentsBr(wf.supplierOutflowsCents))}</strong></div>
+                 <div class="kv-row"><span>(=) Caixa Líquido Operacional (${escapeHtml(String(wf.netMarginPct).replace('.', ','))}%)</span><strong class="num pos">${escapeHtml(formatCentsBr(wf.netOperationalCashCents))}</strong></div>`
+              : ''
+          }
+        </div>
+        <div class="card">
+          <h3>Mix Curva ABC & Alertas de Equipe</h3>
+          ${
+            owner?.menuEngineering?.complementsCents > 0
+              ? `<div class="kv-row"><span>Adicionais / Complementos</span><strong class="num">${escapeHtml(formatCentsBr(owner.menuEngineering.complementsCents))}</strong></div>`
+              : ''
+          }
+          ${subGroupsHtml}
+          ${
+            ownerRiskEmployees.length > 0
+              ? `<h4 style="margin-top:8px;">Radar de Risco Operacional</h4><ul>${ownerRiskEmployees
+                  .slice(0, 4)
+                  .map(
+                    (emp) =>
+                      `<li><strong>${escapeHtml(emp.name)}</strong> (${escapeHtml(emp.riskLevel.toUpperCase())}): ${escapeHtml(emp.riskFlags[0] || `Score ${emp.riskScore}`)}</li>`
+                  )
+                  .join('')}</ul>`
+              : ''
+          }
+        </div>
+      </div>`
+      : '';
 
   return `<!doctype html>
 <html lang="pt-BR">
@@ -962,6 +1088,8 @@ export function buildCashPdfReportHtml(params = {}) {
         ${debtorsHtml}
       </div>
     </div>
+
+    ${ownerExecutiveHtml}
 
     <h2>Auditoria de Operação & Itens</h2>
     ${auditSectionHtml}

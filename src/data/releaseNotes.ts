@@ -712,6 +712,97 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.7.1',
+    date: '2026-12-09',
+    summary: 'API Externa do PDV por CNPJ + Portal do Desenvolvedor, Sincronização Multi-PC Blindada, BI Executivo & Visão do Dono e Envio de Vídeos Mobile Resiliente (App v8.7.1 • Server v8.5.0)',
+    notes: [
+      {
+        id: 'feat-cash-pdv-api-cnpj-portal-871',
+        category: 'features',
+        title: 'API Externa do PDV por CNPJ & Portal do Desenvolvedor (Ingestão Automática dos 7 Relatórios)',
+        description: 'Integração REST para o PDV enviar automaticamente os 7 relatórios do fechamento referenciados pelo CNPJ da loja (POST /api/v1/cash-reconciliation/pdv-ingest), gerando ou mesclando o Rascunho na Nuvem com consulta no Painel por CNPJ.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • API PDV & Portal Dev',
+          purpose: 'Eliminar a importação manual diária dos 7 arquivos do PDV: o próprio sistema PDV envia os relatórios via API usando o CNPJ e a x-api-key da empresa, deixando o rascunho pronto para conciliar apenas com OFX e maquininhas.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Abra uma conferência ou clique em [+ Nova Conferência]',
+            '3. Na barra de arquivos, clique no botão [API PDV] ao lado de [+ Adicionar Arquivos]'
+          ],
+          howToTest: [
+            '1. No modal "API PDV Automática & Central do Desenvolvedor", confira ou salve os 14 dígitos do CNPJ e gere a chave "x-api-key".',
+            '2. Use a aba Documentação & Endpoints ou Snippets (cURL, C#, Node, Python, PHP) para testar um envio multipart para /api/v1/cash-reconciliation/pdv-ingest.',
+            '3. Clique em "Consultar Envios por CNPJ" ou "Atualizar Agora" na barra de arquivos para carregar/mesclar o rascunho recebido na nuvem.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Barra de Arquivos',
+            contextElements: ['+ Adicionar Arquivos', 'Gerenciar Arquivos & Checklist', 'Trocar Caixa'],
+            targetButtonLabel: 'API PDV',
+            targetButtonPosition: 'Na barra de arquivos da conferência, ao lado esquerdo de "+ Adicionar Arquivos"',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Conferência Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'feat-cash-executive-bi-owner-intel-871',
+        category: 'features',
+        title: 'BI Executivo & Visão Estratégica do Dono (Fiscal NFC-e, Cardápio ABC, 10% Equipe & Antifraude)',
+        description: 'Nova aba no Painel de Conferência Caixa dedicada à visão estratégica da operação: cobertura fiscal, engenharia de cardápio ABC por canais, radar de descontos/cancelamentos e mapa de calor horário.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • BI Executivo & Antifraude',
+          purpose: 'Dar ao gestor uma leitura executiva de margem, cobertura fiscal, eficiência de canais e anomalias operacionais (cancelamentos, descontos recorrentes e horários de pico) sem precisar garimpar planilhas.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Na tela inicial do Painel Executivo de Caixas, clique na aba [BI Executivo & Antifraude] ao lado de [Caixas & Rotina]',
+            '3. Explore também a sub-aba interna de Inteligência do Dono durante a auditoria de qualquer caixa aberto'
+          ],
+          howToTest: [
+            '1. Na lista inicial de Conferência Caixa, alterne para a aba [BI Executivo & Antifraude].',
+            '2. Valide os indicadores consolidados de Fiscal & Cascata Real, Cardápio ABC & Canais, Equipe/10% & Antifraude e Mapa Horário.',
+            '3. Abra uma conferência ativa para comparar o painel detalhado por turno.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Painel Executivo de Caixas',
+            contextElements: ['Caixas & Rotina', '+ Nova Conferência'],
+            targetButtonLabel: 'BI Executivo & Antifraude',
+            targetButtonPosition: 'Seletor superior direito no cabeçalho do Painel Executivo de Caixas',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Abrir Painel BI Executivo',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'imp-video-media-upload-resilience-871',
+        category: 'improvements',
+        title: 'Envio Resiliente de Vídeos & Mídias Mobile (.mov/.m4v/.mkv/.3gp) e Servidor v8.5.0',
+        description: 'Conversão segura de video/quicktime para video/mp4 no MessageBuilder, reconhecimento de extensões móveis no Baileys, timeout estendido de 180s na fila de envio de vídeo sem reciclar o socket e tratamento resiliente de upload no chat.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      },
+      {
+        id: 'fix-cash-multipc-sync-draft-overwrite-871',
+        category: 'fixes',
+        title: 'Sincronização Multi-PC Blindada na Conferência de Caixa (Proteção Contra Rascunho Local Antigo)',
+        description: 'Corrigido problema em que um PC mantinha rascunho local desatualizado em localStorage e pedia novamente relatórios já enviados de outro computador (como Rede/C6/OFX). Agora o sistema compara updated_at entre nuvem e local, aplica controle otimista de concorrência e ressincroniza ao focar a aba.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+      }
+    ]
+  },
+  {
     version: '8.7.0',
     date: '2026-12-08',
     summary: 'Academia de Treinamento Interativo (4 Níveis • 15 Aulas com Zoom & Prática Guiada), Selos de Módulo PDV (Delivery, Mesa, Balcão, Totem) e Deduplicação de Auditoria no Raio-X (App v8.7.0)',

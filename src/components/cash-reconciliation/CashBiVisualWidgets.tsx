@@ -1,0 +1,964 @@
+import React, { useState } from 'react';
+import {
+  Award,
+  Clock,
+  CreditCard,
+  Flame,
+  Layers,
+  Monitor,
+  Receipt,
+  ShieldAlert,
+  ShieldCheck,
+  ShoppingBag,
+  TrendingDown,
+  TrendingUp,
+  UserCheck,
+  Users,
+  Wallet
+} from 'lucide-react';
+import {
+  CashAbcMenuItem,
+  CashEmployeeRiskMetric,
+  CashFiscalHealthSummary,
+  CashHourBucket,
+  CashMultiSessionBiData,
+  CashOutflowCategoryStat,
+  CashTerminalAuditMetric,
+  CashWaterfallSummary,
+  formatCents
+} from '../../types/cashReconciliation';
+import { WEEKDAY_ORDER_MON_FIRST } from '../../utils/cashExecutiveBiHelper.mjs';
+
+function fmtPct(pct: number | null | undefined, digits = 1): string {
+  return `${Number(pct || 0).toFixed(digits).replace('.', ',')}%`;
+}
+
+function AbcBadge({ abcClass }: { abcClass: 'A' | 'B' | 'C' }) {
+  const cls =
+    abcClass === 'A'
+      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+      : abcClass === 'B'
+        ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/35'
+        : 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-400/30';
+  return (
+    <span className={`px-1.5 py-0.5 rounded border text-[9.5px] font-black uppercase ${cls}`}>
+      {abcClass}
+    </span>
+  );
+}
+
+export function FiscalHealthCard({ fiscal }: { fiscal: CashFiscalHealthSummary }) {
+  const tone =
+    fiscal.status === 'ok'
+      ? {
+          border: 'border-emerald-500/30 bg-emerald-500/5',
+          badge: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35',
+          label: 'Cobertura Saudável',
+          bar: 'bg-emerald-500'
+        }
+      : fiscal.status === 'attention'
+        ? {
+            border: 'border-amber-500/35 bg-amber-500/5',
+            badge: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35',
+            label: 'Atenção Fiscal',
+            bar: 'bg-amber-500'
+          }
+        : fiscal.status === 'critical'
+          ? {
+              border: 'border-rose-500/35 bg-rose-500/5',
+              badge: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35',
+              label: 'Exposição Alta',
+              bar: 'bg-rose-500'
+            }
+          : {
+              border: 'border-slate-200 dark:border-[#2a3942] bg-slate-50/70 dark:bg-[#111b21]/60',
+              badge: 'bg-slate-200 dark:bg-[#2a3942] text-slate-600 dark:text-[#aebac1] border-slate-300 dark:border-[#2a3942]',
+              label: 'Sem Fita .TXT',
+              bar: 'bg-slate-400'
+            };
+
+  return (
+    <div className={`rounded-2xl border ${tone.border} p-4 space-y-3`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-8 h-8 rounded-xl bg-white/80 dark:bg-[#111b21] border border-slate-200/80 dark:border-[#2a3942] flex items-center justify-center shrink-0">
+            <Receipt size={16} className="text-[#00a884]" />
+          </div>
+          <div className="min-w-0">
+            <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white truncate">
+              Termômetro Fiscal (NFC-e / SAT)
+            </h4>
+            <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0] truncate">
+              Cupons emitidos na Fita .TXT × Faturamento & Lastro Digital
+            </p>
+          </div>
+        </div>
+        <span className={`px-2.5 py-0.5 rounded-full border text-[10.5px] font-black ${tone.badge}`}>
+          {tone.label}
+        </span>
+      </div>
+
+      {!fiscal.hasFiscalData ? (
+        <p className="text-xs text-slate-600 dark:text-[#aebac1]">{fiscal.headline}</p>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="rounded-xl bg-white/85 dark:bg-[#111b21]/80 border border-slate-200/70 dark:border-[#2a3942] p-2.5">
+              <p className="text-[10px] font-bold uppercase text-slate-500 dark:text-[#8696a0]">Cobertura NFC-e</p>
+              <p className="text-lg font-black text-slate-900 dark:text-white tabular-nums">{fmtPct(fiscal.fiscalCoveragePct)}</p>
+            </div>
+            <div className="rounded-xl bg-white/85 dark:bg-[#111b21]/80 border border-slate-200/70 dark:border-[#2a3942] p-2.5">
+              <p className="text-[10px] font-bold uppercase text-slate-500 dark:text-[#8696a0]">Cupons ({fiscal.couponsCount}x)</p>
+              <p className="text-sm font-black text-emerald-600 dark:text-emerald-400 tabular-nums">{formatCents(fiscal.couponsCents)}</p>
+              {fiscal.avgCouponCents > 0 && (
+                <p className="text-[10px] text-slate-500 dark:text-[#8696a0] tabular-nums">Médio: {formatCents(fiscal.avgCouponCents)}</p>
+              )}
+            </div>
+            <div className="rounded-xl bg-white/85 dark:bg-[#111b21]/80 border border-slate-200/70 dark:border-[#2a3942] p-2.5">
+              <p className="text-[10px] font-bold uppercase text-slate-500 dark:text-[#8696a0]">Sem Emissão Est.</p>
+              <p className="text-sm font-black text-amber-600 dark:text-amber-400 tabular-nums">{formatCents(fiscal.unissuedEstimateCents)}</p>
+            </div>
+            <div className="rounded-xl bg-white/85 dark:bg-[#111b21]/80 border border-slate-200/70 dark:border-[#2a3942] p-2.5">
+              <p className="text-[10px] font-bold uppercase text-slate-500 dark:text-[#8696a0]">Déficit vs Digital</p>
+              <p
+                className={`text-sm font-black tabular-nums ${
+                  fiscal.digitalExposureCents > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'
+                }`}
+              >
+                {fiscal.digitalExposureCents > 0 ? formatCents(fiscal.digitalExposureCents) : 'Coberto'}
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <div className="h-2.5 w-full rounded-full bg-slate-200/80 dark:bg-[#111b21] overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${tone.bar}`}
+                style={{ width: `${Math.max(2, Math.min(100, Math.round(fiscal.fiscalCoveragePct)))}%` }}
+              />
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-[#aebac1]">{fiscal.headline}</p>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+export function CashWaterfallCard({ waterfall }: { waterfall: CashWaterfallSummary }) {
+  const base = Math.max(1, waterfall.potentialGrossCents, waterfall.receiptsTotalCents);
+
+  return (
+    <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 space-y-3 shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
+            <Wallet size={16} className="text-emerald-600 dark:text-emerald-400" />
+          </div>
+          <div className="min-w-0">
+            <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white truncate">
+              Cascata de Caixa Real ("Quanto Sobrou?")
+            </h4>
+            <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0] truncate">
+              Da venda potencial até o caixa operacional após taxas, consumo equipe e fornecedores
+            </p>
+          </div>
+        </div>
+        <div className="text-right tabular-nums">
+          <span className="text-[10px] font-black uppercase text-slate-500 dark:text-[#8696a0] block">
+            Margem Operacional de Caixa
+          </span>
+          <span
+            className={`text-sm font-black ${
+              waterfall.netOperationalCashCents >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+            }`}
+          >
+            {formatCents(waterfall.netOperationalCashCents)} ({fmtPct(waterfall.netMarginPct)})
+          </span>
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        {waterfall.steps.map((step) => {
+          const abs = Math.abs(step.amountCents);
+          const pct = Math.min(100, Math.max(abs > 0 ? 3 : 0, Math.round((abs / base) * 100)));
+          const barClass =
+            step.kind === 'base'
+              ? 'bg-slate-400 dark:bg-slate-500'
+              : step.kind === 'pre_loss'
+                ? 'bg-amber-500'
+                : step.kind === 'subtotal'
+                  ? 'bg-cyan-500'
+                  : step.kind === 'cost'
+                    ? 'bg-rose-500'
+                    : step.amountCents >= 0
+                      ? 'bg-[#00a884]'
+                      : 'bg-rose-600';
+          const textClass =
+            step.kind === 'result'
+              ? step.amountCents >= 0
+                ? 'text-emerald-600 dark:text-emerald-400 font-black'
+                : 'text-rose-600 dark:text-rose-400 font-black'
+              : step.kind === 'cost' || step.kind === 'pre_loss'
+                ? 'text-rose-600 dark:text-rose-400 font-bold'
+                : 'text-slate-900 dark:text-white font-bold';
+
+          return (
+            <div
+              key={step.key}
+              className={`rounded-xl px-3 py-2 ${
+                step.kind === 'result'
+                  ? 'bg-[#00a884]/10 border border-[#00a884]/35'
+                  : step.kind === 'subtotal'
+                    ? 'bg-slate-50 dark:bg-[#111b21]/80 border border-slate-200/70 dark:border-[#2a3942]'
+                    : 'bg-slate-50/60 dark:bg-[#111b21]/40'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className={`truncate ${step.kind === 'result' || step.kind === 'subtotal' ? 'font-black text-slate-900 dark:text-white' : 'text-slate-700 dark:text-[#d1d7db]'}`}>
+                  {step.label}
+                </span>
+                <span className={`tabular-nums shrink-0 ${textClass}`}>
+                  {step.amountCents < 0 ? `-${formatCents(Math.abs(step.amountCents))}` : formatCents(step.amountCents)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-slate-200/70 dark:bg-[#111b21] overflow-hidden mt-1.5">
+                <div className={`h-full rounded-full ${barClass}`} style={{ width: `${pct}%` }} />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export function MenuAbcAndComplementsCard({
+  subGroups,
+  topProducts,
+  channels,
+  complementsCents,
+  complementsSharePct,
+  complementsByWaiter
+}: {
+  subGroups: CashAbcMenuItem[];
+  topProducts: CashAbcMenuItem[];
+  channels: Array<{ module: string; itemsCount: number; totalCents: number; ordersCount: number; sharePct: number; avgTicketCents: number }>;
+  complementsCents: number;
+  complementsSharePct: number;
+  complementsByWaiter: Array<{ name: string; totalCents: number; count: number }>;
+}) {
+  const maxSubCents = subGroups[0]?.totalCents || 1;
+  const maxProdCents = topProducts[0]?.totalCents || 1;
+
+  return (
+    <div className="space-y-4">
+      {/* Canais & Poder dos Adicionais */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2.5">
+        <div className="rounded-2xl border border-indigo-500/30 bg-indigo-500/5 p-3.5 flex flex-col justify-between">
+          <div>
+            <p className="text-[10px] font-black uppercase text-indigo-600 dark:text-indigo-300 flex items-center gap-1">
+              <Award size={12} /> Adicionais / Upsell
+            </p>
+            <p className="text-lg font-black text-indigo-700 dark:text-indigo-300 tabular-nums mt-1">
+              {formatCents(complementsCents)}
+            </p>
+          </div>
+          <p className="text-[10.5px] text-slate-600 dark:text-[#aebac1] mt-1">
+            Representa <strong>{fmtPct(complementsSharePct)}</strong> da receita de itens
+          </p>
+        </div>
+
+        {channels.slice(0, 4).map((ch) => (
+          <div
+            key={ch.module}
+            className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/85 dark:bg-[#202c33]/85 p-3.5 flex flex-col justify-between"
+          >
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] font-black uppercase text-slate-500 dark:text-[#8696a0] flex items-center gap-1">
+                <Layers size={11} /> {ch.module}
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-black tabular-nums">
+                {fmtPct(ch.sharePct)}
+              </span>
+            </div>
+            <p className="text-base font-black text-slate-900 dark:text-white tabular-nums mt-1">
+              {formatCents(ch.totalCents)}
+            </p>
+            <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0] tabular-nums">
+              {ch.ordersCount > 0
+                ? `${ch.ordersCount} ped. • Médio ${formatCents(ch.avgTicketCents)}`
+                : `${ch.itemsCount} item(ns)`}
+            </p>
+          </div>
+        ))}
+      </div>
+
+      {/* Curva ABC Subgrupos vs Top Produtos */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-[#e9edef] flex items-center gap-1.5">
+              <Layers size={14} className="text-cyan-500" /> Curva ABC por Subgrupo / Categoria ({subGroups.length})
+            </h4>
+            <span className="text-[10px] font-bold text-slate-500 dark:text-[#8696a0]">Pareto 80 / 95%</span>
+          </div>
+
+          {subGroups.length === 0 ? (
+            <p className="text-xs text-slate-400">Importe o relatório de Itens Vendidos para ver os subgrupos.</p>
+          ) : (
+            <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+              {subGroups.slice(0, 14).map((g) => (
+                <div key={g.name} className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <AbcBadge abcClass={g.abcClass} />
+                      <span className="font-bold text-slate-800 dark:text-[#e9edef] truncate">{g.name}</span>
+                      <span className="text-[10px] text-slate-500 dark:text-[#8696a0] shrink-0">({g.qty}x)</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                      <span className="text-[10.5px] font-bold text-slate-500 dark:text-[#8696a0]">{fmtPct(g.sharePct)}</span>
+                      <strong className="text-slate-900 dark:text-white">{formatCents(g.totalCents)}</strong>
+                    </div>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-slate-200/70 dark:bg-[#111b21] overflow-hidden">
+                    <div
+                      className={`h-full rounded-full ${g.abcClass === 'A' ? 'bg-[#00a884]' : g.abcClass === 'B' ? 'bg-cyan-500' : 'bg-slate-400'}`}
+                      style={{ width: `${Math.max(3, Math.round((g.totalCents / maxSubCents) * 100))}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-[#e9edef] flex items-center gap-1.5">
+              <ShoppingBag size={14} className="text-emerald-500" /> Curva ABC de Produtos ({topProducts.length})
+            </h4>
+            {complementsByWaiter.length > 0 && (
+              <span className="text-[10.5px] font-bold text-indigo-500">
+                Top Upsell: {complementsByWaiter[0].name}
+              </span>
+            )}
+          </div>
+
+          {topProducts.length === 0 ? (
+            <p className="text-xs text-slate-400">Importe o relatório de Itens Vendidos para ranquear produtos.</p>
+          ) : (
+            <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+              {topProducts.slice(0, 14).map((p) => (
+                <div key={p.name} className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <AbcBadge abcClass={p.abcClass} />
+                      <span className="font-bold text-slate-800 dark:text-[#e9edef] truncate">{p.name}</span>
+                      <span className="text-[10px] text-slate-500 dark:text-[#8696a0] shrink-0">({p.qty}x)</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                      <span className="text-[10.5px] font-bold text-slate-500 dark:text-[#8696a0]">{fmtPct(p.sharePct)}</span>
+                      <strong className="text-emerald-600 dark:text-emerald-400">{formatCents(p.totalCents)}</strong>
+                    </div>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-slate-200/70 dark:bg-[#111b21] overflow-hidden">
+                    <div
+                      className={`h-full rounded-full ${p.abcClass === 'A' ? 'bg-emerald-500' : p.abcClass === 'B' ? 'bg-cyan-500' : 'bg-slate-400'}`}
+                      style={{ width: `${Math.max(3, Math.round((p.totalCents / maxProdCents) * 100))}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function TeamBonusAndRiskTableCard({
+  employees,
+  terminals,
+  reopenedTablesCount = 0,
+  zeroPdvReceiptsCount = 0
+}: {
+  employees: CashEmployeeRiskMetric[];
+  terminals: CashTerminalAuditMetric[];
+  reopenedTablesCount?: number;
+  zeroPdvReceiptsCount?: number;
+}) {
+  const [riskFilter, setRiskFilter] = useState<'all' | 'flagged' | 'commissions'>('all');
+
+  const visibleEmployees = employees.filter((e) => {
+    if (riskFilter === 'flagged') return !e.isUnknown && (e.riskLevel === 'critico' || e.riskLevel === 'atencao');
+    if (riskFilter === 'commissions') return !e.isUnknown && (e.serviceFeeCents > 0 || e.bonusCents > 0 || e.waiterSalesCents > 0);
+    return true;
+  });
+
+  const criticalCount = employees.filter((e) => !e.isUnknown && e.riskLevel === 'critico').length;
+  const attentionCount = employees.filter((e) => !e.isUnknown && e.riskLevel === 'atencao').length;
+  const totalBonusAndFeeCents = employees.reduce((s, e) => s + e.totalCommissionAndBonusCents, 0);
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2">
+            <div
+              className={`w-8 h-8 rounded-xl border flex items-center justify-center shrink-0 ${
+                criticalCount > 0
+                  ? 'bg-rose-500/15 border-rose-500/35 text-rose-500'
+                  : 'bg-[#00a884]/15 border-[#00a884]/35 text-[#00a884]'
+              }`}
+            >
+              {criticalCount > 0 ? <ShieldAlert size={16} /> : <UserCheck size={16} />}
+            </div>
+            <div>
+              <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white">
+                Equipe 360°: Comissões (10% + Bônus) & Radar Antifraude Proporcional
+              </h4>
+              <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0]">
+                Cruza vendas, taxa de serviço, bônus e taxas proporcionais (%) de cancelamentos, isenções e recebimentos zerados
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {criticalCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/35 text-rose-600 dark:text-rose-300 text-[10px] font-black">
+                {criticalCount} Crítico(s)
+              </span>
+            )}
+            {attentionCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300 text-[10px] font-black">
+                {attentionCount} Atenção
+              </span>
+            )}
+            {totalBonusAndFeeCents > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[10px] font-black tabular-nums">
+                10% + Bônus: {formatCents(totalBonusAndFeeCents)}
+              </span>
+            )}
+            {(reopenedTablesCount > 0 || zeroPdvReceiptsCount > 0) && (
+              <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-[#111b21] border border-slate-200 dark:border-[#2a3942] text-slate-600 dark:text-[#aebac1] text-[10px] font-bold">
+                {reopenedTablesCount} Reabertas • {zeroPdvReceiptsCount} R$ 0,00
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            { key: 'all', label: `Toda Equipe (${employees.length})` },
+            { key: 'commissions', label: 'Garçons & Comissões (10% + Bônus)' },
+            { key: 'flagged', label: `Alertas de Risco (${criticalCount + attentionCount})` }
+          ].map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => setRiskFilter(tab.key as typeof riskFilter)}
+              className={`px-3 py-1 rounded-xl text-[11px] font-bold border transition-all ${
+                riskFilter === tab.key
+                  ? 'border-[#00a884] bg-[#00a884]/15 text-[#008f6f] dark:text-[#00a884]'
+                  : 'border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] text-slate-600 dark:text-[#aebac1]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {visibleEmployees.length === 0 ? (
+          <p className="text-xs text-slate-400 py-2">Nenhum colaborador encontrado neste filtro.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-[#2a3942] text-[10px] uppercase font-black text-slate-500 dark:text-[#8696a0]">
+                  <th className="py-2 pr-3">Colaborador</th>
+                  <th className="py-2 px-2 text-right">Venda Base</th>
+                  <th className="py-2 px-2 text-right">10% + Bônus</th>
+                  <th className="py-2 px-2 text-right">Cancel. %</th>
+                  <th className="py-2 px-2 text-right">Isenção 10%</th>
+                  <th className="py-2 px-2 text-right">Desc. %</th>
+                  <th className="py-2 pl-2">Score & Sinais</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-[#2a3942]">
+                {visibleEmployees.map((emp) => {
+                  const badgeCls =
+                    emp.riskLevel === 'critico'
+                      ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/35'
+                      : emp.riskLevel === 'atencao'
+                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35'
+                        : emp.riskLevel === 'normal'
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'
+                          : 'bg-slate-200/70 dark:bg-[#111b21] text-slate-500 border-slate-300 dark:border-[#2a3942]';
+
+                  return (
+                    <tr key={emp.key} className="hover:bg-slate-50/70 dark:hover:bg-[#111b21]/50">
+                      <td className="py-2.5 pr-3">
+                        <p className="font-bold text-slate-900 dark:text-white">{emp.name}</p>
+                        <p className="text-[10px] text-slate-500 dark:text-[#8696a0]">
+                          {emp.roles.join(' / ') || 'PDV'} • {emp.ordersCount || emp.itemsCount} reg.
+                        </p>
+                      </td>
+                      <td className="py-2.5 px-2 text-right tabular-nums font-bold text-slate-800 dark:text-[#e9edef]">
+                        {formatCents(emp.salesBaseCents)}
+                      </td>
+                      <td className="py-2.5 px-2 text-right tabular-nums">
+                        <span className="font-black text-emerald-600 dark:text-emerald-400">
+                          {formatCents(emp.totalCommissionAndBonusCents)}
+                        </span>
+                        {emp.bonusCents > 0 && (
+                          <span className="block text-[9.5px] text-indigo-500 font-bold">
+                            Bônus {formatCents(emp.bonusCents)}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2 text-right tabular-nums">
+                        <span className={emp.cancelRatePct >= 3 ? 'font-black text-rose-600 dark:text-rose-400' : 'text-slate-600 dark:text-[#aebac1]'}>
+                          {fmtPct(emp.cancelRatePct)}
+                        </span>
+                        {emp.cancelsCount > 0 && (
+                          <span className="block text-[9.5px] text-slate-500">{emp.cancelsCount}x ({formatCents(emp.cancelsCents)})</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2 text-right tabular-nums">
+                        <span className={emp.feeRemovalRatePct >= 10 ? 'font-black text-amber-600 dark:text-amber-400' : 'text-slate-600 dark:text-[#aebac1]'}>
+                          {fmtPct(emp.feeRemovalRatePct)}
+                        </span>
+                        {emp.feeRemovalsCount > 0 && (
+                          <span className="block text-[9.5px] text-slate-500">{emp.feeRemovalsCount}x (-{formatCents(emp.estimatedLostFeeCents)})</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2 text-right tabular-nums">
+                        <span className={emp.discountRatePct >= 4 ? 'font-black text-amber-600 dark:text-amber-400' : 'text-slate-600 dark:text-[#aebac1]'}>
+                          {fmtPct(emp.discountRatePct)}
+                        </span>
+                        {emp.discountsCount > 0 && (
+                          <span className="block text-[9.5px] text-slate-500">{emp.discountsCount}x</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 pl-2">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className={`px-2 py-0.5 rounded-full border text-[10px] font-black uppercase ${badgeCls}`}>
+                            {emp.riskLevel === 'critico' ? `Crítico (${emp.riskScore})` : emp.riskLevel === 'atencao' ? `Atenção (${emp.riskScore})` : emp.riskLevel === 'normal' ? 'Normal' : 'Info'}
+                          </span>
+                          {emp.riskFlags.slice(0, 2).map((flag, idx) => (
+                            <span key={idx} className="text-[10px] text-slate-600 dark:text-[#aebac1]">
+                              • {flag}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Auditoria por Terminal / Caixa PDV */}
+      {terminals.length > 0 && (
+        <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 space-y-2.5">
+          <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-[#e9edef] flex items-center gap-1.5">
+            <Monitor size={14} className="text-indigo-500" /> Auditoria por Terminal / Máquina PDV ({terminals.length})
+          </h4>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {terminals.map((t) => (
+              <div
+                key={t.key}
+                className="rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-slate-50/75 dark:bg-[#111b21]/75 p-3 space-y-1 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-black text-slate-900 dark:text-white truncate">{t.name}</span>
+                  <span className="font-black text-emerald-600 dark:text-emerald-400 tabular-nums shrink-0">
+                    {formatCents(t.salesCents)}
+                  </span>
+                </div>
+                <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0] tabular-nums">
+                  {t.ordersCount} pedidos • Troco apurado: {formatCents(t.changeTotalCents)}
+                </p>
+                {(t.cancelsCount > 0 || t.blankReceiptsCount > 0 || t.zeroReceiptsCount > 0 || t.atypicalChangeCount > 0) && (
+                  <p className="text-[10px] font-bold text-amber-600 dark:text-amber-300">
+                    {t.cancelsCount > 0 ? `${t.cancelsCount} cancel. (${formatCents(t.cancelsCents)}) ` : ''}
+                    {t.blankReceiptsCount > 0 ? `• ${t.blankReceiptsCount} rec. branco ` : ''}
+                    {t.zeroReceiptsCount > 0 ? `• ${t.zeroReceiptsCount} R$ 0,00 ` : ''}
+                    {t.atypicalChangeCount > 0 ? `• ${t.atypicalChangeCount} troco ≥ R$ 150` : ''}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function HourlyHeatmapCard({
+  hours,
+  peakHour,
+  lateNightCancelsCount = 0,
+  lateNightCancelsCents = 0,
+  byTurn = [],
+  multiSessionHeatmap
+}: {
+  hours: CashHourBucket[];
+  peakHour: CashHourBucket | null;
+  lateNightCancelsCount?: number;
+  lateNightCancelsCents?: number;
+  byTurn?: Array<{ turn: string; ordersCount: number; itemsCount: number; salesCents: number; cancelsCount: number; cancelsCents: number }>;
+  multiSessionHeatmap?: CashMultiSessionBiData['heatmap'];
+}) {
+  const activeHours = hours.filter((h) => h.salesCents > 0 || h.ordersCount > 0 || h.cancelledCount > 0);
+  const activeMatrixHours = multiSessionHeatmap
+    ? multiSessionHeatmap.hours.filter((h) => h.salesCents > 0 || h.ordersCount > 0 || h.cancelledCount > 0).map((h) => h.hour)
+    : [];
+  const matrixHourMin = activeMatrixHours.length > 0 ? Math.max(0, Math.min(...activeMatrixHours)) : 10;
+  const matrixHourMax = activeMatrixHours.length > 0 ? Math.min(23, Math.max(...activeMatrixHours)) : 23;
+  const displayMatrixHours: number[] = [];
+  for (let h = matrixHourMin; h <= matrixHourMax; h++) displayMatrixHours.push(h);
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center shrink-0">
+              <Flame size={16} className="text-amber-500" />
+            </div>
+            <div>
+              <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white">
+                Mapa de Calor por Horário, Pico & Turnos
+              </h4>
+              <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0]">
+                Distribuição de vendas, ticket médio e ocorrências sensíveis hora a hora
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {peakHour && (
+              <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[10.5px] font-black tabular-nums">
+                Pico: {peakHour.hourLabel} ({formatCents(peakHour.salesCents)})
+              </span>
+            )}
+            {lateNightCancelsCount > 0 && (
+              <span className="px-2.5 py-1 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-[10.5px] font-black tabular-nums">
+                Pós-22h/Madrugada: {lateNightCancelsCount} cancel. ({formatCents(lateNightCancelsCents)})
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Gráfico por Hora */}
+        {activeHours.length === 0 ? (
+          <p className="text-xs text-slate-400">Sem registros com horário detalhado (PlanilhaRecebimento / Itens Vendidos).</p>
+        ) : (
+          <div className="space-y-1.5">
+            {activeHours.map((h) => {
+              const hasIncident = h.cancelledCount > 0 || h.feeRemovalsCount > 0;
+              return (
+                <div key={h.hour} className="grid grid-cols-[38px_1fr_auto] items-center gap-2.5 text-xs">
+                  <span className="font-mono font-bold text-[11px] text-slate-600 dark:text-[#aebac1]">{h.hourLabel}</span>
+                  <div className="h-3 rounded-full bg-slate-100 dark:bg-[#111b21] overflow-hidden relative">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        h.hour >= 22 || h.hour <= 5
+                          ? 'bg-gradient-to-r from-amber-500 to-rose-500'
+                          : 'bg-gradient-to-r from-[#00a884] to-cyan-500'
+                      }`}
+                      style={{ width: `${Math.max(4, h.intensityPct)}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center gap-2 tabular-nums shrink-0 text-[11px]">
+                    <strong className="text-slate-900 dark:text-white">{formatCents(h.salesCents)}</strong>
+                    {h.ordersCount > 0 && (
+                      <span className="text-[10px] text-slate-500 hidden sm:inline">
+                        ({h.ordersCount} ped. • Méd {formatCents(h.avgTicketCents)})
+                      </span>
+                    )}
+                    {hasIncident && (
+                      <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[9.5px] font-black">
+                        {h.cancelledCount > 0 ? `${h.cancelledCount} cancel.` : ''}
+                        {h.cancelledCount > 0 && h.feeRemovalsCount > 0 ? ' • ' : ''}
+                        {h.feeRemovalsCount > 0 ? `${h.feeRemovalsCount} s/ 10%` : ''}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Turnos */}
+        {byTurn.length > 0 && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-200/70 dark:border-[#2a3942]">
+            {byTurn.map((t) => (
+              <div key={t.turn} className="rounded-xl bg-slate-50 dark:bg-[#111b21]/70 border border-slate-200/70 dark:border-[#2a3942] px-3 py-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-black uppercase text-[10.5px] text-slate-600 dark:text-[#aebac1]">Turno {t.turn}</span>
+                  <strong className="text-emerald-600 dark:text-emerald-400 tabular-nums">{formatCents(t.salesCents)}</strong>
+                </div>
+                <p className="text-[10px] text-slate-500 dark:text-[#8696a0] tabular-nums mt-0.5">
+                  {t.ordersCount} ped. • {t.itemsCount} itens{t.cancelsCount > 0 ? ` • ${t.cancelsCount} cancel. (${formatCents(t.cancelsCents)})` : ''}
+                </p>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Matriz Dia da Semana × Hora (apenas no BI Multi-Sessões) */}
+      {multiSessionHeatmap && displayMatrixHours.length > 0 && (
+        <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white flex items-center gap-1.5">
+              <Clock size={14} className="text-cyan-500" /> Matriz Semanal: Dia da Semana × Hora
+            </h4>
+            {multiSessionHeatmap.bestWeekday && (
+              <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[10.5px] font-black tabular-nums">
+                Dia Campeão: {multiSessionHeatmap.bestWeekday.label} ({formatCents(multiSessionHeatmap.bestWeekday.salesCents)})
+              </span>
+            )}
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-[10px] border-collapse">
+              <thead>
+                <tr>
+                  <th className="py-1.5 px-2 text-left font-black uppercase text-slate-500 dark:text-[#8696a0]">Dia</th>
+                  {displayMatrixHours.map((h) => (
+                    <th key={h} className="py-1.5 px-1 text-center font-mono text-slate-500 dark:text-[#8696a0]">
+                      {String(h).padStart(2, '0')}h
+                    </th>
+                  ))}
+                  <th className="py-1.5 px-2 text-right font-black uppercase text-slate-500 dark:text-[#8696a0]">Total</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-[#2a3942]">
+                {WEEKDAY_ORDER_MON_FIRST.map((dayIdx) => {
+                  const wd = multiSessionHeatmap.weekdays[dayIdx];
+                  return (
+                    <tr key={dayIdx}>
+                      <td className="py-1.5 px-2 font-black text-slate-800 dark:text-white whitespace-nowrap">{wd.label}</td>
+                      {displayMatrixHours.map((h) => {
+                        const cell = multiSessionHeatmap.cells[`${dayIdx}_${h}`];
+                        const ratio = cell && multiSessionHeatmap.maxCellSalesCents > 0
+                          ? cell.salesCents / multiSessionHeatmap.maxCellSalesCents
+                          : 0;
+                        const cellBg = !cell || cell.salesCents === 0
+                          ? 'bg-slate-100/70 dark:bg-[#111b21]/50 text-slate-300 dark:text-slate-700'
+                          : ratio >= 0.7
+                            ? 'bg-emerald-500 text-white font-black'
+                            : ratio >= 0.4
+                              ? 'bg-emerald-500/55 text-slate-900 dark:text-white font-bold'
+                              : ratio >= 0.15
+                                ? 'bg-emerald-500/25 text-slate-800 dark:text-[#e9edef] font-semibold'
+                                : 'bg-emerald-500/10 text-slate-700 dark:text-[#aebac1]';
+
+                        return (
+                          <td key={h} className="p-0.5 text-center">
+                            <div
+                              className={`rounded px-1 py-1.5 tabular-nums ${cellBg} ${cell?.cancelledCount > 0 ? 'ring-1 ring-rose-500/70' : ''}`}
+                              title={
+                                cell
+                                  ? `${wd.label} ${String(h).padStart(2, '0')}h: ${formatCents(cell.salesCents)} (${cell.ordersCount} ped.${cell.cancelledCount > 0 ? `, ${cell.cancelledCount} cancel.` : ''})`
+                                  : `${wd.label} ${String(h).padStart(2, '0')}h: sem movimento`
+                              }
+                            >
+                              {cell && cell.salesCents > 0 ? Math.round(cell.salesCents / 100) : '·'}
+                            </div>
+                          </td>
+                        );
+                      })}
+                      <td className="py-1.5 px-2 text-right font-black tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                        {formatCents(wd.salesCents)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <p className="text-[10px] text-slate-500 dark:text-[#8696a0]">
+            Valores exibidos em R$ inteiros por célula; borda vermelha sinaliza horário com cancelamento registrado. Passe o mouse (ou toque) para detalhar.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function DrawerOutflowsAndDebtorsCard({
+  totalOutflowsCents,
+  byCategory,
+  topOutflows,
+  recurringDebtors
+}: {
+  totalOutflowsCents: number;
+  byCategory: CashOutflowCategoryStat[];
+  topOutflows: Array<{ name: string; categoryLabel: string; count: number; totalCents: number }>;
+  recurringDebtors?: CashMultiSessionBiData['recurringDebtors'];
+}) {
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white flex items-center gap-1.5">
+            <TrendingDown size={14} className="text-rose-500" /> Raio-X das Saídas da Gaveta (Fornecedores & Vales)
+          </h4>
+          <strong className="text-xs font-black text-rose-600 dark:text-rose-400 tabular-nums">
+            {formatCents(totalOutflowsCents)}
+          </strong>
+        </div>
+
+        {byCategory.length === 0 ? (
+          <p className="text-xs text-slate-400">Nenhuma despesa operacional paga em dinheiro da gaveta.</p>
+        ) : (
+          <div className="space-y-2.5">
+            {byCategory.map((cat) => (
+              <div key={cat.key} className="space-y-1">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-slate-800 dark:text-[#e9edef] truncate">
+                    {cat.label} <span className="text-[10px] text-slate-500">({cat.count}x)</span>
+                  </span>
+                  <span className="tabular-nums font-black text-rose-600 dark:text-rose-400">
+                    {formatCents(cat.totalCents)} ({fmtPct(cat.sharePct)})
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-slate-200/70 dark:bg-[#111b21] overflow-hidden">
+                  <div className="h-full rounded-full bg-rose-500" style={{ width: `${Math.max(4, Math.round(cat.sharePct))}%` }} />
+                </div>
+              </div>
+            ))}
+            {topOutflows.length > 0 && (
+              <div className="pt-2 border-t border-slate-100 dark:border-[#2a3942] space-y-1 max-h-48 overflow-y-auto">
+                <p className="text-[10px] font-black uppercase text-slate-500 dark:text-[#8696a0]">Principais Lançamentos</p>
+                {topOutflows.slice(0, 8).map((o) => (
+                  <div key={o.name} className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="truncate text-slate-700 dark:text-[#d1d7db]">{o.name} ({o.count}x)</span>
+                    <strong className="tabular-nums text-slate-900 dark:text-white shrink-0">{formatCents(o.totalCents)}</strong>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {recurringDebtors ? (
+        <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white flex items-center gap-1.5">
+              <Users size={14} className="text-amber-500" /> Radar de Fiado & Notas Pendentes Recorrentes ({recurringDebtors.length})
+            </h4>
+          </div>
+          {recurringDebtors.length === 0 ? (
+            <p className="text-xs text-slate-400">Nenhuma nota pendente nominal registrada no período.</p>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-[#2a3942] max-h-72 overflow-y-auto">
+              {recurringDebtors.slice(0, 15).map((d) => (
+                <div key={d.key} className="py-2 flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-bold text-slate-900 dark:text-white truncate">{d.name}</p>
+                    <p className="text-[10px] text-slate-500 dark:text-[#8696a0]">
+                      {d.occurrencesCount}x no período • Última: {d.lastSeenDate ? d.lastSeenDate.split('-').reverse().join('/') : '-'}
+                    </p>
+                  </div>
+                  <div className="text-right tabular-nums shrink-0">
+                    <strong className="text-amber-600 dark:text-amber-400">{formatCents(d.totalCents)}</strong>
+                    <span className="block text-[10px] text-slate-500">Méd: {formatCents(d.avgCents)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function AcquirerSavingsPeriodCard({ acquirerSavings }: { acquirerSavings: CashMultiSessionBiData['acquirerSavings'] }) {
+  if (!acquirerSavings || acquirerSavings.sources.length === 0) return null;
+
+  return (
+    <div className="rounded-2xl border border-indigo-500/30 bg-gradient-to-br from-indigo-500/5 to-emerald-500/5 p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <CreditCard size={16} className="text-indigo-500" />
+          <div>
+            <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white">
+              Inteligência em Taxas de Maquininha (Período & Projeção Anual)
+            </h4>
+            <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0]">
+              Comparativo acumulado entre adquirentes por bandeira e modalidade
+            </p>
+          </div>
+        </div>
+        {acquirerSavings.hasMultipleSources && acquirerSavings.periodSavingsCents > 0 && (
+          <div className="text-right tabular-nums">
+            <span className="text-[10px] font-black uppercase text-emerald-600 dark:text-emerald-400 block">
+              Economia Projetada (12 meses)
+            </span>
+            <strong className="text-base font-black text-emerald-600 dark:text-emerald-400">
+              +{formatCents(acquirerSavings.projectedAnnualSavingsCents)}/ano
+            </strong>
+          </div>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+        {acquirerSavings.sources.map((src) => (
+          <div
+            key={src.source}
+            className="rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-white/85 dark:bg-[#111b21]/85 p-3 space-y-1 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <strong className="text-slate-900 dark:text-white">{src.label}</strong>
+              <span className="px-2 py-0.5 rounded-full bg-rose-500/10 text-rose-600 dark:text-rose-400 font-black tabular-nums text-[10.5px]">
+                Taxa média {fmtPct(src.effectiveRatePct, 2)}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-[#aebac1] tabular-nums">
+              Bruto: <strong>{formatCents(src.grossCents)}</strong> ({src.count}x) • Taxas: <strong className="text-rose-500">-{formatCents(src.feeCents)}</strong>
+            </p>
+            <p className="text-[10px] text-slate-500 dark:text-[#8696a0] tabular-nums">
+              {src.debitRatePct !== null ? `Déb: ${fmtPct(src.debitRatePct, 2)}` : ''}
+              {src.debitRatePct !== null && src.creditRatePct !== null ? ' • ' : ''}
+              {src.creditRatePct !== null ? `Créd: ${fmtPct(src.creditRatePct, 2)}` : ''}
+            </p>
+          </div>
+        ))}
+      </div>
+
+      {acquirerSavings.recommendations.length > 0 && (
+        <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3 space-y-1 text-[11px] text-emerald-800 dark:text-emerald-200">
+          <p className="font-black uppercase text-[10px] flex items-center gap-1">
+            <TrendingUp size={12} /> Oportunidade de Economia Imediata (+{formatCents(acquirerSavings.periodSavingsCents)} no período / +{formatCents(acquirerSavings.projectedMonthlySavingsCents)}/mês)
+          </p>
+          {acquirerSavings.recommendations.slice(0, 3).map((rec, i) => (
+            <p key={i}>• {rec}</p>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function StatusOkBanner({ message }: { message: string }) {
+  return (
+    <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+      <ShieldCheck size={14} className="shrink-0" />
+      <span>{message}</span>
+    </div>
+  );
+}

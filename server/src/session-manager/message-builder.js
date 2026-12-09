@@ -21,6 +21,41 @@
  * @param {boolean} [params.forceDocument=false] - Se a mídia deve ser forçada como documento (ex: arquivos > limite)
  * @returns {Object} Payload formatado para sock.sendMessage(jid, payload)
  */
+const VIDEO_EXTENSIONS_RE = /\.(mp4|3gp|mov|webm|avi|m4v|mkv)$/i;
+
+/**
+ * Normaliza MIME types de vídeos vindos de iPhone (.MOV / video/quicktime) ou sem MIME
+ * para garantir reprodução inline nativa no WhatsApp Android, iOS e Web.
+ */
+export function normalizeOutgoingVideoMime(mimetype, fileName = '') {
+    const raw = String(mimetype || '').trim().toLowerCase();
+    const lowerName = String(fileName || '').trim().toLowerCase();
+    if (!raw || raw === 'application/octet-stream' || raw === 'video/quicktime' || !raw.startsWith('video/')) {
+        if (raw === 'video/webm' || lowerName.endsWith('.webm')) return 'video/webm';
+        if (raw === 'video/3gpp' || lowerName.endsWith('.3gp')) return 'video/3gpp';
+        return 'video/mp4';
+    }
+    return raw;
+}
+
+/**
+ * Define o timeout de envio no QueueProcessor por tipo de mensagem.
+ * Vídeos móveis grandes (até 150MB) precisam de margem maior de upload ao CDN do WhatsApp.
+ */
+export function resolveOutboxSendTimeoutMs(msg = {}) {
+    const msgType = String(msg?.message_type || 'text').toLowerCase();
+    if (msgType === 'text') return 15000;
+    const explicitType = String(msg?.options?.messageType || '').toLowerCase();
+    const mime = String(msg?.options?.mimetype || '').toLowerCase();
+    const rawUrl = String(msg?.media_url || '');
+    const isVideo =
+        msgType === 'video' ||
+        explicitType === 'video' ||
+        mime.startsWith('video/') ||
+        /\.(mp4|3gp|mov|webm|avi|m4v|mkv)(\?|$)/i.test(rawUrl);
+    return isVideo ? 180000 : 60000;
+}
+
 export function buildWhatsAppMessage({
     messageType = 'text',
     text = '',
@@ -74,7 +109,7 @@ export function buildWhatsAppMessage({
     }
 
     const isImage = messageType === 'image' || Boolean(pathname.match(/\.(jpeg|jpg|gif|png|webp)$/i));
-    const isVideo = messageType === 'video' || Boolean(pathname.match(/\.(mp4|3gp|mov|webm|avi|m4v)$/i));
+    const isVideo = messageType === 'video' || Boolean(pathname.match(VIDEO_EXTENSIONS_RE));
     const isAudio = messageType === 'audio' || Boolean(pathname.match(/\.(mp3|ogg|wav|m4a|aac)$/i)) || mediaUrl.includes('audio');
 
     let cleanFileName = fileName || pathname.split('/').pop()?.split('?')[0] || '';
@@ -107,7 +142,14 @@ export function buildWhatsAppMessage({
             case 'mp3': return 'audio/mpeg';
             case 'ogg': return 'audio/ogg';
             case 'wav': return 'audio/wav';
-            case 'mp4': return 'video/mp4';
+            case 'mp4':
+            case 'mov':
+            case 'm4v':
+            case 'mkv':
+            case 'avi':
+                return 'video/mp4';
+            case 'webm': return 'video/webm';
+            case '3gp': return 'video/3gpp';
             default: return mimetype || 'application/octet-stream';
         }
     };
@@ -128,7 +170,7 @@ export function buildWhatsAppMessage({
         if (viewOnce) mediaPayload.viewOnce = true;
     } else if (isVideo) {
         mediaPayload.video = { url: mediaUrl };
-        mediaPayload.mimetype = mimetype || 'video/mp4';
+        mediaPayload.mimetype = normalizeOutgoingVideoMime(mimetype, cleanFileName);
         if (ptv) {
             mediaPayload.ptv = true;
         } else {

@@ -11,6 +11,7 @@ import { forwardInternalInstanceRequest, forwardInternalMultipartRequest } from 
 import AutomationWorker from '../automation-worker/agent.js';
 import { pauseAiImmediatelyForHumanOperator } from '../automation-worker/human-pause.js';
 import { EventProcessor } from '../event-processor/index.js';
+import { normalizeOutgoingVideoMime } from '../session-manager/message-builder.js';
 import {
     preRegisterOutboundMessage,
     registerPostSendResult
@@ -1815,40 +1816,61 @@ router.post('/instances/:instanceId/send-media-url', requireTenant, express.json
         }
 
         // FAST-PATH DIRETO EM MEMÓRIA PARA MÍDIA VIA URL (Encaminhamentos e Respostas Rápidas < 300ms)
+        // Para vídeos > 8MB ou de tamanho indeterminado, enfileira direto no QueueProcessor para streaming sem buffer duplo em RAM nem timeout HTTP.
         const activeUrlSock = isAllowedOnThisNode ? (sessionManager.getSocket(instanceId) || sessionManager.sessions.get(instanceId)?.sock) : null;
-        if (activeUrlSock && isSocketOpen(activeUrlSock) && /^https?:\/\//i.test(String(mediaUrl)) && finalResponseType === 'STANDARD') {
+        let skipFastPathForLargeVideo = false;
+        if (messageType === 'video' && /^https?:\/\//i.test(String(mediaUrl)) && finalResponseType === 'STANDARD') {
+            try {
+                const headRes = await fetch(mediaUrl, { method: 'HEAD', signal: AbortSignal.timeout(3500) });
+                const len = Number(headRes.ok ? headRes.headers.get('content-length') : 0);
+                if (!len || len > 8 * 1024 * 1024) {
+                    skipFastPathForLargeVideo = true;
+                }
+            } catch {
+                skipFastPathForLargeVideo = true;
+            }
+        }
+
+        if (!skipFastPathForLargeVideo && activeUrlSock && isSocketOpen(activeUrlSock) && /^https?:\/\//i.test(String(mediaUrl)) && finalResponseType === 'STANDARD') {
             try {
                 let targetJid = String(jid).trim();
                 if (!targetJid.includes('@')) {
                     targetJid = `${targetJid.replace(/\D/g, '')}@s.whatsapp.net`;
                 }
 
-                const fetchCtrl = new AbortController();
-                const fetchTimer = setTimeout(() => fetchCtrl.abort(), 12000);
-                const mediaFetchRes = await fetch(mediaUrl, { signal: fetchCtrl.signal }).finally(() => clearTimeout(fetchTimer));
-                if (!mediaFetchRes.ok) {
-                    throw new Error(`HTTP ${mediaFetchRes.status} ao baixar mediaUrl no Fast-Path`);
-                }
-                const mediaBuffer = Buffer.from(await mediaFetchRes.arrayBuffer());
-                const detectedMime = mimetype && mimetype !== 'application/octet-stream'
-                    ? mimetype
-                    : (mediaFetchRes.headers.get('content-type') || 'application/octet-stream');
-
                 let mediaPayload = {};
-                if (messageType === 'image') {
-                    mediaPayload = { image: mediaBuffer, caption: caption || '', mimetype: detectedMime, ...(viewOnce ? { viewOnce: true } : {}) };
-                } else if (messageType === 'video') {
-                    mediaPayload = { video: mediaBuffer, caption: ptv ? undefined : (caption || ''), mimetype: detectedMime, ...(ptv ? { ptv: true } : {}), ...(viewOnce ? { viewOnce: true } : {}) };
-                } else if (messageType === 'audio') {
-                    mediaPayload = { audio: mediaBuffer, mimetype: detectedMime.includes('ogg') ? 'audio/ogg; codecs=opus' : detectedMime, ptt: Boolean(ptt), ...(viewOnce ? { viewOnce: true } : {}) };
+                let detectedMime = mimetype && mimetype !== 'application/octet-stream' ? mimetype : 'application/octet-stream';
+
+                if (messageType === 'video') {
+                    // Baileys faz streaming direto da URL para vídeos <= 8MB sem alocar Buffer extra no Express
+                    detectedMime = normalizeOutgoingVideoMime(mimetype, fileName);
+                    mediaPayload = { video: { url: mediaUrl }, caption: ptv ? undefined : (caption || ''), mimetype: detectedMime, ...(ptv ? { ptv: true } : {}), ...(viewOnce ? { viewOnce: true } : {}) };
                 } else {
-                    mediaPayload = { document: mediaBuffer, mimetype: detectedMime, fileName: fileName || 'documento', caption: caption || '' };
+                    const fetchCtrl = new AbortController();
+                    const fetchTimer = setTimeout(() => fetchCtrl.abort(), 15000);
+                    const mediaFetchRes = await fetch(mediaUrl, { signal: fetchCtrl.signal }).finally(() => clearTimeout(fetchTimer));
+                    if (!mediaFetchRes.ok) {
+                        throw new Error(`HTTP ${mediaFetchRes.status} ao baixar mediaUrl no Fast-Path`);
+                    }
+                    const mediaBuffer = Buffer.from(await mediaFetchRes.arrayBuffer());
+                    detectedMime = mimetype && mimetype !== 'application/octet-stream'
+                        ? mimetype
+                        : (mediaFetchRes.headers.get('content-type') || 'application/octet-stream');
+
+                    if (messageType === 'image') {
+                        mediaPayload = { image: mediaBuffer, caption: caption || '', mimetype: detectedMime, ...(viewOnce ? { viewOnce: true } : {}) };
+                    } else if (messageType === 'audio') {
+                        mediaPayload = { audio: mediaBuffer, mimetype: detectedMime.includes('ogg') ? 'audio/ogg; codecs=opus' : detectedMime, ptt: Boolean(ptt), ...(viewOnce ? { viewOnce: true } : {}) };
+                    } else {
+                        mediaPayload = { document: mediaBuffer, mimetype: detectedMime, fileName: fileName || 'documento', caption: caption || '' };
+                    }
                 }
 
                 const sendFn = activeUrlSock.originalSendMessage || activeUrlSock.sendMessage.bind(activeUrlSock);
+                const fastUrlTimeoutMs = messageType === 'video' ? 45000 : 25000;
                 const directRes = await Promise.race([
                     sendFn(targetJid, mediaPayload),
-                    new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_MEDIA_URL')), 25000))
+                    new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_MEDIA_URL')), fastUrlTimeoutMs))
                 ]);
                 const realWaId = directRes?.key?.id || `FASTURL_${Date.now()}`;
 
@@ -1957,6 +1979,7 @@ router.post('/instances/:instanceId/send-media-url', requireTenant, express.json
 
         res.json({ 
             ok: true, 
+            queued: true,
             result: {
                 key: {
                     remoteJid: jid,
@@ -2128,7 +2151,8 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
                 if (messageType === 'image') {
                     mediaPayload = { image: file.buffer, caption: caption || '', mimetype: file.mimetype, ...(isViewOnce ? { viewOnce: true } : {}) };
                 } else if (messageType === 'video') {
-                    mediaPayload = { video: file.buffer, caption: isPtvVideo ? undefined : (caption || ''), mimetype: file.mimetype, ...(isPtvVideo ? { ptv: true } : {}), ...(isViewOnce ? { viewOnce: true } : {}) };
+                    const safeVideoMime = normalizeOutgoingVideoMime(file.mimetype, file.originalname);
+                    mediaPayload = { video: file.buffer, caption: isPtvVideo ? undefined : (caption || ''), mimetype: safeVideoMime, ...(isPtvVideo ? { ptv: true } : {}), ...(isViewOnce ? { viewOnce: true } : {}) };
                 } else if (messageType === 'audio') {
                     mediaPayload = { audio: file.buffer, mimetype: 'audio/ogg; codecs=opus', ptt: isPttAudio, ...(isViewOnce ? { viewOnce: true } : {}) };
                 } else {
@@ -2136,10 +2160,11 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
                 }
 
                 const sendFn = activeSock.originalSendMessage || activeSock.sendMessage.bind(activeSock);
+                const fastMediaTimeoutMs = messageType === 'video' ? 45000 : 25000;
                 const [directRes, mediaUrl] = await Promise.all([
                     Promise.race([
                         sendFn(targetJid, mediaPayload),
-                        new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_MEDIA_SEND')), 25000))
+                        new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_MEDIA_SEND')), fastMediaTimeoutMs))
                     ]),
                     storageUploadPromise
                 ]);
@@ -2261,6 +2286,7 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
 
         res.json({ 
             ok: true, 
+            queued: true,
             result: {
                 key: {
                     remoteJid: jid,

@@ -42,8 +42,10 @@ import { DATADIVAS_REPORT_SPECS, BANK_REPORT_SPECS } from '../../utils/cashRepor
 import { CashHealthHistoryCard, HistoricalStatsData } from './CashHealthDashboard';
 import { CashAddRoutineBankBar } from './CashAddRoutineBankBar';
 import { CashPendingAgendaBanner } from './CashPendingAgendaBanner';
+import { CashExecutiveBiDashboard } from './CashExecutiveBiDashboard';
 
 type DashboardFilterKey = 'all' | 'closed' | 'draft' | 'diff';
+type OverviewMainTabKey = 'caixas' | 'bi';
 
 interface RoutineSpecItem {
   fileType: string;
@@ -74,6 +76,10 @@ export interface CashDashboardOverviewProps {
   onAddRoutineBank?: (bank: { bankCode: string; bankLabel: string; acctLast4?: string }) => void;
   agendaItems?: CashPendingAgendaItem[];
   onOpenAgenda?: (focusItemId?: string, quickSettle?: boolean) => void;
+  biSessions?: CashSessionRow[];
+  isLoadingBiSessions?: boolean;
+  biSessionsError?: string | null;
+  onRequestBiSessions?: (forceRefresh?: boolean) => void;
 }
 
 function formatCreatedTimeHm(rawTimestamp?: string | null): string {
@@ -153,11 +159,23 @@ export function CashDashboardOverview({
   onToggleRoutineReport,
   onAddRoutineBank,
   agendaItems = [],
-  onOpenAgenda
+  onOpenAgenda,
+  biSessions,
+  isLoadingBiSessions = false,
+  biSessionsError = null,
+  onRequestBiSessions
 }: CashDashboardOverviewProps) {
+  const [mainTab, setMainTab] = useState<OverviewMainTabKey>('caixas');
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<DashboardFilterKey>('all');
   const [routineExpanded, setRoutineExpanded] = useState(false);
+
+  const handleSelectMainTab = (tab: OverviewMainTabKey) => {
+    setMainTab(tab);
+    if (tab === 'bi') {
+      onRequestBiSessions?.(false);
+    }
+  };
 
   const aggregates = useMemo(() => {
     let totalSystemCents = 0;
@@ -279,20 +297,58 @@ export function CashDashboardOverview({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onNewConference}
-          className="w-full sm:w-auto px-5 py-3 min-h-[44px] rounded-2xl bg-[#00a884] hover:bg-[#008f6f] text-white text-xs sm:text-sm font-black flex items-center justify-center gap-2 shadow-md shadow-[#00a884]/20 active:scale-95 transition-all shrink-0"
-        >
-          <Scale size={16} className="shrink-0" />
-          + Nova Conferência
-        </button>
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+          <div className="inline-flex rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-slate-100/90 dark:bg-[#111b21] p-1">
+            <button
+              type="button"
+              onClick={() => handleSelectMainTab('caixas')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all ${
+                mainTab === 'caixas'
+                  ? 'bg-white dark:bg-[#202c33] text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-[#8696a0] hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Caixas & Rotina
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectMainTab('bi')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition-all ${
+                mainTab === 'bi'
+                  ? 'bg-[#00a884] text-white shadow-sm'
+                  : 'text-slate-600 dark:text-[#8696a0] hover:text-[#00a884]'
+              }`}
+            >
+              <Sparkles size={13} />
+              BI Executivo & Antifraude
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={onNewConference}
+            className="w-full sm:w-auto px-5 py-3 min-h-[44px] rounded-2xl bg-[#00a884] hover:bg-[#008f6f] text-white text-xs sm:text-sm font-black flex items-center justify-center gap-2 shadow-md shadow-[#00a884]/20 active:scale-95 transition-all shrink-0"
+          >
+            <Scale size={16} className="shrink-0" />
+            + Nova Conferência
+          </button>
+        </div>
       </div>
 
       {/* Alertas Cross-Dias da Agenda de Pendências (Clientes p/ pagar & Cupons pendentes) */}
       {onOpenAgenda && (
         <CashPendingAgendaBanner items={agendaItems} onOpenAgenda={onOpenAgenda} />
       )}
+
+      {mainTab === 'bi' ? (
+        <CashExecutiveBiDashboard
+          sessions={biSessions && biSessions.length > 0 ? biSessions : sessions}
+          isLoading={isLoadingBiSessions}
+          errorMessage={biSessionsError}
+          onRefresh={() => onRequestBiSessions?.(true)}
+        />
+      ) : (
+      <>
 
       {/* Banner de Recuperação de Rascunho Ativo */}
       {hasActiveDraft && (
@@ -892,6 +948,8 @@ export function CashDashboardOverview({
             </div>
           )}
         </div>
+      )}
+      </>
       )}
     </div>
   );

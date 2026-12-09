@@ -1194,6 +1194,59 @@ export const MessageBubble = memo(({
                   )
                )}
 
+               {isMe && msg.status === 'pending' && typeof msg.uploadProgress === 'number' && msg.uploadProgress < 100 && (
+                 <div className="mt-1.5 mb-1 px-2.5 py-1.5 rounded-lg bg-black/10 dark:bg-black/30 border border-white/10 text-[11px] font-medium flex flex-col gap-1">
+                   <div className="flex items-center justify-between gap-2">
+                     <span className="flex items-center gap-1.5">
+                       <Loader2 size={12} className="animate-spin text-[#00a884]" />
+                       Enviando mídia ({msg.uploadProgress}%)...
+                     </span>
+                   </div>
+                   <div className="w-full h-1 rounded-full bg-black/20 overflow-hidden">
+                     <div
+                       className="h-full bg-[#00a884] transition-all duration-200"
+                       style={{ width: `${Math.max(4, Math.min(100, msg.uploadProgress))}%` }}
+                     />
+                   </div>
+                 </div>
+               )}
+
+               {isMe && (msg.status === 'failed' || msg.status === 'error') && msg.retryMediaKey && (
+                 <div className="mt-1.5 mb-1 px-2.5 py-2 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-700 dark:text-rose-200 text-[11px] flex items-center justify-between gap-2">
+                   <span className="truncate flex items-center gap-1.5">
+                     <AlertCircle size={13} className="shrink-0 text-rose-500" />
+                     Falha ao enviar mídia
+                   </span>
+                   <div className="flex items-center gap-1.5 shrink-0">
+                     <button
+                       type="button"
+                       onClick={(e) => {
+                         e.stopPropagation();
+                         if (activeChat?.id && msg.retryMediaKey) {
+                           useChatStore.getState().retryFailedMediaUpload(activeChat.id, msg.retryMediaKey);
+                         }
+                       }}
+                       className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer"
+                     >
+                       <RefreshCw size={11} /> Reenviar
+                     </button>
+                     <button
+                       type="button"
+                       onClick={(e) => {
+                         e.stopPropagation();
+                         if (activeChat?.id) {
+                           useChatStore.getState().removeMessageLocally(activeChat.id, msg.id);
+                         }
+                       }}
+                       className="p-1 rounded-md hover:bg-rose-500/20 text-rose-500 cursor-pointer"
+                       title="Descartar mídia com erro"
+                     >
+                       <Trash2 size={12} />
+                     </button>
+                   </div>
+                 </div>
+               )}
+
                {/* Card Rico de Carrinho / Pedido Recebido do Catálogo WhatsApp (Item 6: getOrderDetails) */}
                {(msg.raw_payload?.orderDetails || msg.payload?.orderDetails) && (() => {
                   const od = msg.raw_payload?.orderDetails || msg.payload?.orderDetails;
@@ -1496,6 +1549,10 @@ export const MessageBubble = memo(({
                <span 
                  onClick={(e) => {
                    e.stopPropagation();
+                   if (msg.retryMediaKey && activeChat?.id) {
+                     useChatStore.getState().retryFailedMediaUpload(activeChat.id, msg.retryMediaKey);
+                     return;
+                   }
                    if (textareaRef.current) {
                      textareaRef.current.value = msg.text || '';
                      textareaRef.current.style.height = 'auto';
@@ -1540,6 +1597,9 @@ export const MessageBubble = memo(({
     prevProps.msg.text === nextProps.msg.text &&
     prevProps.msg.transcription === nextProps.msg.transcription &&
     prevProps.msg.mediaUrl === nextProps.msg.mediaUrl &&
+    prevProps.msg.uploadProgress === nextProps.msg.uploadProgress &&
+    prevProps.msg.errorMessage === nextProps.msg.errorMessage &&
+    prevProps.msg.retryMediaKey === nextProps.msg.retryMediaKey &&
     prevPayload?.read_receipt?.read_at === nextPayload?.read_receipt?.read_at &&
     prevPayload?.response_source === nextPayload?.response_source &&
     JSON.stringify(prevPayload?.rag_sources || []) === JSON.stringify(nextPayload?.rag_sources || []) &&

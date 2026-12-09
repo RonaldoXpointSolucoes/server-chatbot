@@ -362,3 +362,71 @@ test('buildCashWhatsappSummaryMessage and buildCashPdfReportHtml highlight force
   assert.match(html, /Turno &lt;Noite&gt;/);
   assert.match(html, /\+R\$\s?9,03/);
 });
+
+test('buildCashWhatsappSummaryMessage and buildCashPdfReportHtml render Visão do Dono (Fiscal, Cascata Real, Cardápio ABC e XSS-safe)', () => {
+  const executiveResult = {
+    referenceDate: '2026-12-05',
+    storeName: 'Restaurante <Teste>',
+    operatorName: 'EDILZA',
+    status: 'balanced',
+    healthScore: 100,
+    systemTotalCents: 500000,
+    realTotalCents: 500000,
+    diffTotalCents: 0,
+    mirrorRows: [
+      { key: 'pix', label: 'Pix', systemCents: 250000, realCents: 250000, hasRealInput: true, diffCents: 0 },
+      { key: 'cartao', label: 'Cartão', systemCents: 150000, realCents: 150000, hasRealInput: true, diffCents: 0 }
+    ],
+    cashDrawerSummary: {
+      saidasPagamentosCents: 25000,
+      saidasDetalhadas: [{ label: 'Hortifruti <img src=x>', amountCents: 25000, isSangria: false }]
+    },
+    financialMetrics: {
+      totalMdrFeeCents: 10000,
+      totalNetDigitalCents: 390000,
+      cancelledCount: 2,
+      cancelledCents: 15000,
+      discountsCents: 5000,
+      internalConsumptionCents: 12000,
+      internalConsumptionCostCents: 6000,
+      fiscalCouponsCount: 45,
+      fiscalCouponsCents: 380000,
+      guestCount: 80,
+      averageTicketCents: 6250
+    },
+    auditInsights: {
+      totalSoldItemsCount: 60,
+      complementsCents: 35000,
+      internalConsumptionCostCents: 6000,
+      cancelledDetails: [],
+      discountDetails: [],
+      feeRemovals: [],
+      reopenedTables: [],
+      zeroPdvReceipts: [],
+      topProducts: [{ name: 'Picanha <script>1</script>', qty: 18, totalCents: 180000 }],
+      byWaiter: [{ name: 'MARIA', itemsCount: 30, totalCents: 220000, feeRemovalsCount: 0, serviceFeeCents: 22000, bonusCents: 1500 }],
+      byModule: [
+        { module: 'MESA', itemsCount: 40, totalCents: 320000 },
+        { module: 'DELIVERY', itemsCount: 20, totalCents: 180000 }
+      ],
+      bySubGroup: [{ name: 'CARNES <b/>', qty: 25, totalCents: 280000 }]
+    }
+  };
+
+  const whatsapp = buildCashWhatsappSummaryMessage({ result: executiveResult });
+  assert.match(whatsapp, /VISÃO DO DONO/i);
+  assert.match(whatsapp, /80 pessoas/);
+  assert.match(whatsapp, /45 cupons/);
+  assert.match(whatsapp, /76,0%/);
+  assert.match(whatsapp, /Caixa Líquido Operacional/i);
+  assert.match(whatsapp, /R\$ 4\.590,00/); // 500000 - 10000 - 6000 - 25000 = 459000
+  assert.match(whatsapp, /350,00 adicionais/);
+
+  const html = buildCashPdfReportHtml({ result: executiveResult });
+  assert.match(html, /Visão Executiva do Dono/);
+  assert.match(html, /45x/);
+  assert.match(html, /Caixa Líquido Operacional/);
+  assert.match(html, /4\.590,00/);
+  assert.doesNotMatch(html, /<script>/i);
+  assert.doesNotMatch(html, /NaN|undefined/);
+});

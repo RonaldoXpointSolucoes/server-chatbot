@@ -27,10 +27,11 @@ WORKDIR /app/baileys-core
 RUN --mount=type=cache,target=/root/.npm npm install --legacy-peer-deps
 RUN npm run build
 
-# 2. Install dependencies and setup server
+# 2. Install dependencies, shared pure utilities and setup server
+COPY src/utils/ /app/src/utils/
 COPY server/ /app/server/
 WORKDIR /app/server
-RUN --mount=type=cache,target=/root/.npm npm install --legacy-peer-deps
+RUN --mount=type=cache,target=/root/.npm npm install --legacy-peer-deps && ln -sfn /app/server/node_modules /app/node_modules
 
 # 3. Copy compiled Go binary from Stage 1 into the server directory
 COPY --from=go-builder /build/wacalls-server /app/server/wacalls-server

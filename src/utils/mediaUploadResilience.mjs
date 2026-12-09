@@ -87,7 +87,7 @@ export function resolveSupabaseRequestTimeoutMs({ url = '', method = 'GET' } = {
     return 6000;
   }
   if (typeof url === 'string' && url.includes('/storage/v1/object/') && normalizedMethod !== 'GET' && normalizedMethod !== 'HEAD') {
-    return 30000;
+    return 120000;
   }
   return 8000;
 }
@@ -421,4 +421,260 @@ export async function runFileUploadQueue(files, handler, { onError, onFinally } 
       onFinally();
     }
   }
+}
+
+const VIDEO_EXT_RE = /\.(mp4|mov|m4v|3gp|webm|avi|mkv)$/i;
+const IMAGE_EXT_RE = /\.(jpe?g|png|gif|webp|avif|heic|heif)$/i;
+const AUDIO_EXT_RE = /\.(mp3|ogg|opus|wav|m4a|aac)$/i;
+const RESUMABLE_SIZE_THRESHOLD_BYTES = 4 * 1024 * 1024;
+const DEFAULT_TUS_CHUNK_SIZE_BYTES = 6 * 1024 * 1024;
+
+/**
+ * Infere o tipo de mídia (image/video/audio/document) usando MIME e fallback por extensão
+ * para suportar seletores móveis Android/iOS que entregam file.type vazio ou genérico.
+ */
+export function resolveMediaTypeFromFile(file) {
+  const mime = String(file?.type || '').trim().toLowerCase();
+  if (mime.startsWith('video/')) return 'video';
+  if (mime.startsWith('image/')) return 'image';
+  if (mime.startsWith('audio/')) return 'audio';
+
+  const fileName = String(file?.name || '').trim();
+  if (VIDEO_EXT_RE.test(fileName)) return 'video';
+  if (IMAGE_EXT_RE.test(fileName)) return 'image';
+  if (AUDIO_EXT_RE.test(fileName)) return 'audio';
+  return 'document';
+}
+
+/**
+ * Garante um Content-Type válido quando o seletor móvel omite file.type.
+ */
+export function resolveSafeMediaMimeType(file, mediaType = resolveMediaTypeFromFile(file)) {
+  const mime = String(file?.type || '').trim();
+  if (mime && mime.toLowerCase() !== 'application/octet-stream') {
+    return mime;
+  }
+  if (mediaType === 'video') {
+    const lowerName = String(file?.name || '').toLowerCase();
+    if (lowerName.endsWith('.webm')) return 'video/webm';
+    if (lowerName.endsWith('.3gp')) return 'video/3gpp';
+    return 'video/mp4';
+  }
+  if (mediaType === 'image') return 'image/jpeg';
+  if (mediaType === 'audio') return 'audio/ogg';
+  return 'application/octet-stream';
+}
+
+/**
+ * Higieniza nome de arquivo e garante extensão .mp4 quando um vídeo móvel vier sem extensão.
+ */
+export function resolveSafeMediaFileName(file, mediaType = resolveMediaTypeFromFile(file)) {
+  const rawName = String(file?.name || '').trim() || `media_${mediaType || 'bin'}`;
+  const safeName = rawName.replace(/[^a-zA-Z0-9.\-]/g, '_');
+  if (mediaType === 'video' && !/\.[a-z0-9]{2,5}$/i.test(safeName)) {
+    return `${safeName}.mp4`;
+  }
+  return safeName;
+}
+
+/**
+ * Todo vídeo e qualquer arquivo acima de 4MB devem subir em chunks TUS resumáveis para o Storage
+ * antes de acionar /send-media-url, evitando aborts e timeouts em redes móveis e PWAs Android/iOS.
+ */
+export function shouldPreferResumableMediaUpload(file, mediaType = resolveMediaTypeFromFile(file)) {
+  if (mediaType === 'video') return true;
+  return Number(file?.size || 0) > RESUMABLE_SIZE_THRESHOLD_BYTES;
+}
+
+function encodeBase64Utf8(value) {
+  const str = String(value ?? '');
+  if (typeof TextEncoder !== 'undefined' && typeof btoa === 'function') {
+    const bytes = new TextEncoder().encode(str);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
+  }
+  return Buffer.from(str, 'utf8').toString('base64');
+}
+
+function buildTusUploadMetadata(entries) {
+  return Object.entries(entries)
+    .filter(([, val]) => val !== undefined && val !== null && String(val) !== '')
+    .map(([key, val]) => `${key} ${encodeBase64Utf8(val)}`)
+    .join(',');
+}
+
+/**
+ * Realiza upload resumável em chunks (padrão TUS 1.0.0 / Supabase 6MB) diretamente para o bucket Storage.
+ * Consome no máximo 1 chunk (6MB) em RAM por vez, protege contra quedas temporárias de 4G/Wi-Fi e retorna progresso.
+ */
+export async function uploadFileViaTusResumable({
+  file,
+  storagePath,
+  bucketName = 'chat_media',
+  supabaseUrl,
+  authToken,
+  anonKey,
+  contentType,
+  chunkSize = DEFAULT_TUS_CHUNK_SIZE_BYTES,
+  chunkTimeoutMs = 60000,
+  maxChunkRetries = 3,
+  fetchFn = fetch,
+  isOfflineFn = isOfflineBrowser,
+  waitFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  onProgress
+}) {
+  if (isOfflineFn()) {
+    const offlineErr = new Error('Sem conexão com a internet.');
+    offlineErr.name = 'NetworkOfflineError';
+    offlineErr.code = 'OFFLINE';
+    throw offlineErr;
+  }
+
+  const totalBytes = Number(file?.size || 0);
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+    throw new Error('O arquivo selecionado está vazio (0 bytes). Selecione um arquivo válido.');
+  }
+
+  const cleanUrl = String(supabaseUrl || '').replace(/\/+$/, '');
+  if (!cleanUrl) {
+    throw new Error('URL do Storage ausente para upload resumável.');
+  }
+
+  const resolvedMediaType = resolveMediaTypeFromFile(file);
+  const resolvedContentType = contentType || resolveSafeMediaMimeType(file, resolvedMediaType);
+  const cleanObjectPath = String(storagePath || '').replace(/^\/+/, '');
+  const token = authToken || anonKey || '';
+  const baseAuthHeaders = {
+    ...(anonKey ? { apikey: anonKey } : {}),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    'Tus-Resumable': '1.0.0'
+  };
+
+  const tusEndpoint = `${cleanUrl}/storage/v1/upload/resumable`;
+  const metadata = buildTusUploadMetadata({
+    bucketName,
+    objectName: cleanObjectPath,
+    contentType: resolvedContentType,
+    cacheControl: '3600'
+  });
+
+  onProgress?.({ uploadedBytes: 0, totalBytes, percent: 0 });
+
+  const createRes = await fetchWithTimeoutSignal(
+    tusEndpoint,
+    {
+      method: 'POST',
+      headers: {
+        ...baseAuthHeaders,
+        'Upload-Length': String(totalBytes),
+        'Upload-Metadata': metadata,
+        'x-upsert': 'true'
+      }
+    },
+    20000,
+    fetchFn
+  );
+
+  if (!createRes.ok) {
+    const errText = await createRes.text().catch(() => '');
+    throw new Error(`Falha ao iniciar upload TUS (HTTP ${createRes.status}${errText ? `: ${errText.slice(0, 140)}` : ''})`);
+  }
+
+  const locationHeader = createRes.headers?.get?.('location') || createRes.headers?.get?.('Location');
+  if (!locationHeader) {
+    throw new Error('Servidor Storage não retornou Location para upload TUS.');
+  }
+  const uploadUrl = new URL(locationHeader, cleanUrl).toString();
+
+  let offset = 0;
+  let consecutiveFailures = 0;
+
+  while (offset < totalBytes) {
+    const end = Math.min(offset + chunkSize, totalBytes);
+    let chunkBuffer;
+    try {
+      const slice = typeof file.slice === 'function' ? file.slice(offset, end) : file;
+      chunkBuffer = await slice.arrayBuffer();
+    } catch (readErr) {
+      const err = new Error('O arquivo não pôde ser lido pelo navegador durante o envio (ERR_UPLOAD_FILE_CHANGED).');
+      err.name = 'NotReadableError';
+      err.code = 'FILE_UNREADABLE';
+      err.cause = readErr;
+      throw err;
+    }
+
+    try {
+      const patchRes = await fetchWithTimeoutSignal(
+        uploadUrl,
+        {
+          method: 'PATCH',
+          headers: {
+            ...baseAuthHeaders,
+            'Upload-Offset': String(offset),
+            'Content-Type': 'application/offset+octet-stream'
+          },
+          body: chunkBuffer
+        },
+        chunkTimeoutMs,
+        fetchFn
+      );
+
+      if (!patchRes.ok) {
+        const patchErrTxt = await patchRes.text().catch(() => '');
+        const httpErr = new Error(`Falha no envio de parte do vídeo (HTTP ${patchRes.status}${patchErrTxt ? `: ${patchErrTxt.slice(0, 120)}` : ''})`);
+        httpErr.httpStatus = patchRes.status;
+        throw httpErr;
+      }
+
+      const rawNextOffset = patchRes.headers?.get?.('upload-offset') ?? patchRes.headers?.get?.('Upload-Offset');
+      const parsedNextOffset = rawNextOffset !== null && rawNextOffset !== undefined ? Number(rawNextOffset) : NaN;
+      offset = Number.isFinite(parsedNextOffset) && parsedNextOffset > offset
+        ? parsedNextOffset
+        : (offset + chunkBuffer.byteLength);
+
+      consecutiveFailures = 0;
+      const clampedUploaded = Math.min(offset, totalBytes);
+      onProgress?.({
+        uploadedBytes: clampedUploaded,
+        totalBytes,
+        percent: Math.min(100, Math.round((clampedUploaded / totalBytes) * 100))
+      });
+    } catch (err) {
+      const status = Number(err?.httpStatus || 0);
+      const isRetryableHttp = status === 409 || status === 423 || status === 429 || status >= 500;
+      const isRetryableErr = isRetryableHttp || isNetworkFetchError(err) || isAbortOrTimeoutError(err);
+
+      if (!isRetryableErr || isOfflineFn() || consecutiveFailures >= maxChunkRetries) {
+        throw err;
+      }
+
+      consecutiveFailures += 1;
+
+      // Consulta o offset real já salvo no Storage antes de reenviar o chunk
+      try {
+        const headRes = await fetchWithTimeoutSignal(
+          uploadUrl,
+          { method: 'HEAD', headers: baseAuthHeaders },
+          10000,
+          fetchFn
+        );
+        if (headRes.ok) {
+          const headOffset = Number(headRes.headers?.get?.('upload-offset') ?? headRes.headers?.get?.('Upload-Offset'));
+          if (Number.isFinite(headOffset) && headOffset >= 0 && headOffset <= totalBytes) {
+            offset = headOffset;
+          }
+        }
+      } catch {
+        // Mantém offset local para retry controlado
+      }
+
+      await waitFn(Math.min(1000 * Math.pow(2, consecutiveFailures - 1), 5000));
+    }
+  }
+
+  const publicUrl = encodeURI(`${cleanUrl}/storage/v1/object/public/${bucketName}/${cleanObjectPath}`);
+  return { publicUrl, storagePath: cleanObjectPath };
 }

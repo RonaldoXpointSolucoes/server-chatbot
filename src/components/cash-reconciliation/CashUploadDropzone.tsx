@@ -13,7 +13,9 @@ import {
   Loader2,
   ChevronDown,
   ChevronUp,
-  FolderOpen
+  FolderOpen,
+  PlugZap,
+  Download
 } from 'lucide-react';
 
 import {
@@ -159,6 +161,9 @@ interface CashUploadDropzoneProps {
   duplicateFiles?: CashDuplicateFileInfo[];
   openChecklistNonce?: number;
   compactSummary?: boolean;
+  companyCnpj?: string;
+  pdvApiEnabled?: boolean;
+  isPullingFromPdv?: boolean;
   onAddFiles: (fileList: FileList | File[]) => void;
   onUnlockPasswordFile: (fileId: string, password: string, saveFixed?: boolean) => Promise<boolean> | void;
   onOpenPasswordModal?: (fileId: string) => void;
@@ -166,6 +171,8 @@ interface CashUploadDropzoneProps {
   onToggleRoutineBank?: (bankKey: string, enabled: boolean) => void;
   onToggleRoutineReport?: (fileType: string, enabled: boolean) => void;
   onAddRoutineBank?: (bank: { bankCode: string; bankLabel: string; acctLast4?: string }) => void;
+  onOpenPdvApiModal?: () => void;
+  onPullPdvByCnpj?: () => void;
 }
 
 export function CashUploadDropzone({
@@ -180,13 +187,18 @@ export function CashUploadDropzone({
   duplicateFiles = [],
   openChecklistNonce = 0,
   compactSummary = false,
+  companyCnpj = '',
+  pdvApiEnabled = false,
+  isPullingFromPdv = false,
   onAddFiles,
   onUnlockPasswordFile,
   onOpenPasswordModal,
   onRemoveFile,
   onToggleRoutineBank,
   onToggleRoutineReport,
-  onAddRoutineBank
+  onAddRoutineBank,
+  onOpenPdvApiModal,
+  onPullPdvByCnpj
 }: CashUploadDropzoneProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -358,16 +370,47 @@ export function CashUploadDropzone({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                inputRef.current?.click();
-              }}
-              className="w-full sm:w-auto px-4 py-2.5 min-h-[44px] rounded-xl bg-[#00a884] hover:bg-[#008f6f] active:scale-95 text-white text-xs font-bold shadow-sm transition-all shrink-0"
-            >
-              Carregar Arquivos
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  inputRef.current?.click();
+                }}
+                className="flex-1 sm:flex-none px-4 py-2.5 min-h-[44px] rounded-xl bg-[#00a884] hover:bg-[#008f6f] active:scale-95 text-white text-xs font-bold shadow-sm transition-all shrink-0"
+              >
+                Carregar Arquivos
+              </button>
+              {onPullPdvByCnpj && (
+                <button
+                  type="button"
+                  disabled={isPullingFromPdv}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPullPdvByCnpj();
+                  }}
+                  title={companyCnpj ? `Buscar relatórios enviados para CNPJ ${companyCnpj}` : 'Buscar relatórios do PDV pelo CNPJ'}
+                  className="flex-1 sm:flex-none px-3.5 py-2.5 min-h-[44px] rounded-xl border border-cyan-500/40 bg-cyan-500/12 hover:bg-cyan-500/20 disabled:opacity-50 text-cyan-700 dark:text-cyan-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 active:scale-95 transition-all shrink-0"
+                >
+                  {isPullingFromPdv ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                  Buscar PDV (CNPJ)
+                </button>
+              )}
+              {onOpenPdvApiModal && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenPdvApiModal();
+                  }}
+                  title="Configurar integração automática da API PDV por CNPJ e baixar documentação para o desenvolvedor"
+                  className="px-3.5 py-2.5 min-h-[44px] rounded-xl border border-slate-300/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#111b21] hover:border-[#00a884] text-slate-700 dark:text-[#e9edef] text-xs font-bold inline-flex items-center justify-center gap-1.5 active:scale-95 transition-all shrink-0"
+                >
+                  <PlugZap size={14} className={pdvApiEnabled ? 'text-emerald-500' : 'text-slate-400'} />
+                  API PDV
+                </button>
+              )}
+            </div>
           </div>
         ) : compactSummary ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -386,7 +429,7 @@ export function CashUploadDropzone({
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
               <button
                 type="button"
                 onClick={(e) => {
@@ -398,6 +441,35 @@ export function CashUploadDropzone({
                 <Upload size={12} />
                 + Adicionar
               </button>
+              {onPullPdvByCnpj && (
+                <button
+                  type="button"
+                  disabled={isPullingFromPdv}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPullPdvByCnpj();
+                  }}
+                  title="Buscar envios recentes do PDV pelo CNPJ da loja"
+                  className="px-2.5 py-1 min-h-[30px] rounded-lg border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 disabled:opacity-50 text-[11px] font-bold text-cyan-700 dark:text-cyan-200 flex items-center gap-1 active:scale-95 transition-all"
+                >
+                  {isPullingFromPdv ? <Loader2 size={11} className="animate-spin" /> : <Download size={11} />}
+                  Buscar PDV
+                </button>
+              )}
+              {onOpenPdvApiModal && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenPdvApiModal();
+                  }}
+                  title="Credenciais e documentação da API PDV"
+                  className="px-2.5 py-1 min-h-[30px] rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white/90 dark:bg-[#111b21] hover:border-[#00a884] text-[11px] font-bold text-slate-700 dark:text-[#e9edef] flex items-center gap-1 active:scale-95 transition-all"
+                >
+                  <PlugZap size={11} className={pdvApiEnabled ? 'text-emerald-500' : 'text-slate-400'} />
+                  API PDV
+                </button>
+              )}
               <button
                 type="button"
                 onClick={(e) => {
@@ -465,6 +537,36 @@ export function CashUploadDropzone({
                 <Upload size={13} />
                 + Adicionar Arquivos
               </button>
+              {onPullPdvByCnpj && (
+                <button
+                  type="button"
+                  disabled={isPullingFromPdv}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPullPdvByCnpj();
+                  }}
+                  title={companyCnpj ? `Consultar envios do PDV para CNPJ ${companyCnpj}` : 'Consultar relatórios enviados pelo PDV por CNPJ'}
+                  className="px-3 py-2 min-h-[38px] rounded-xl border border-cyan-500/40 bg-cyan-500/12 hover:bg-cyan-500/22 disabled:opacity-50 text-cyan-700 dark:text-cyan-200 text-xs font-bold active:scale-95 transition-all flex items-center gap-1.5"
+                >
+                  {isPullingFromPdv ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                  Buscar PDV (CNPJ)
+                </button>
+              )}
+              {onOpenPdvApiModal && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenPdvApiModal();
+                  }}
+                  title="Configurar API PDV por CNPJ e acessar documentação completa do desenvolvedor"
+                  className="px-3 py-2 min-h-[38px] rounded-xl border border-slate-300/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#111b21] hover:border-[#00a884] text-slate-700 dark:text-[#e9edef] text-xs font-bold active:scale-95 transition-all flex items-center gap-1.5"
+                >
+                  <PlugZap size={13} className={pdvApiEnabled ? 'text-emerald-500' : 'text-slate-400'} />
+                  API PDV
+                  {pdvApiEnabled && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={(e) => {

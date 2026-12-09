@@ -20,14 +20,21 @@ import {
   Trash2,
   User,
   Calendar,
-  Zap
+  Zap,
+  ShieldAlert,
+  Layers,
+  Wallet
 } from 'lucide-react';
 
 import {
   CashMirrorRow,
   CashReconciliationResult,
+  CashSessionOwnerIntelligence,
+  ParsedCashFileResult,
   formatCents
 } from '../../types/cashReconciliation';
+import { buildSessionOwnerIntelligence } from '../../utils/cashExecutiveBiHelper.mjs';
+import { OwnerIntelSectionKey } from './CashOwnerIntelligencePanel';
 import {
   BankOfxLogoBadge,
   C6PayLogoBadge,
@@ -362,18 +369,142 @@ export function CashHealthHistoryCard({
           })}
         </div>
       )}
+
+      {/* Faixa Executiva "Visão do Dono" (Saúde Fiscal, Cascata Real, Cardápio ABC & Antifraude) */}
+      {!isSummaryMode && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.('resumo')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Abrir Termômetro Fiscal NFC-e/SAT e Cascata de Caixa Real"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-slate-500 dark:text-[#8696a0]">
+              <span className="flex items-center gap-1.5 truncate">
+                <Receipt size={12} className="text-[#00a884] shrink-0" />
+                Saúde Fiscal (NFC-e)
+              </span>
+              {ownerIntel.fiscalHealth.hasFiscalData && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black shrink-0 ${
+                    ownerIntel.fiscalHealth.status === 'ok'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : ownerIntel.fiscalHealth.status === 'attention'
+                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {ownerIntel.fiscalHealth.fiscalCoveragePct.toFixed(0)}%
+                </span>
+              )}
+            </div>
+            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 tabular-nums truncate">
+              {ownerIntel.fiscalHealth.hasFiscalData
+                ? `${ownerIntel.fiscalHealth.couponsCount} cupons • ${formatCents(ownerIntel.fiscalHealth.couponsCents)}`
+                : 'Aguardando Fita .txt'}
+            </p>
+            <p className="text-[10px] text-slate-500 dark:text-[#8696a0] truncate mt-0.5">
+              {ownerIntel.fiscalHealth.hasFiscalData && ownerIntel.fiscalHealth.digitalExposureCents > 0
+                ? `Déficit vs PIX+Cartão: ${formatCents(ownerIntel.fiscalHealth.digitalExposureCents)}`
+                : 'Clique para auditar cobertura fiscal'}
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.('resumo')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-emerald-500/25 bg-emerald-500/5 hover:border-emerald-500/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Ver quanto realmente sobrou após taxas MDR, CMV equipe e pagamentos da gaveta"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-emerald-700 dark:text-emerald-300">
+              <span className="flex items-center gap-1.5 truncate">
+                <Wallet size={12} className="shrink-0" />
+                Caixa Líquido Real
+              </span>
+              <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-[9.5px] font-black tabular-nums shrink-0">
+                {ownerIntel.cashWaterfall.netMarginPct.toFixed(1).replace('.', ',')}% livre
+              </span>
+            </div>
+            <p className="text-sm font-black text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums truncate">
+              {formatCents(ownerIntel.cashWaterfall.netOperationalCashCents)}
+            </p>
+            <p className="text-[10px] text-slate-600 dark:text-[#aebac1] truncate mt-0.5 tabular-nums">
+              Após MDR, consumo ({ownerIntel.cashWaterfall.hasRealCmvCost ? 'CMV' : 'PDV'}) e fornecedores
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.('cardapio')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-indigo-500/25 bg-indigo-500/5 hover:border-indigo-500/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Abrir Curva ABC por Subgrupo, Produtos e Poder de Adicionais"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-indigo-700 dark:text-indigo-300">
+              <span className="flex items-center gap-1.5 truncate">
+                <Layers size={12} className="shrink-0" />
+                Cardápio ABC & Upsell
+              </span>
+              <ChevronRight size={12} className="shrink-0 opacity-60 group-hover:opacity-100" />
+            </div>
+            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 truncate">
+              {ownerIntel.menuEngineering.subGroups[0]
+                ? `${ownerIntel.menuEngineering.subGroups[0].name} (${ownerIntel.menuEngineering.subGroups[0].sharePct.toFixed(0)}%)`
+                : 'Ver Curva ABC'}
+            </p>
+            <p className="text-[10px] text-indigo-600 dark:text-indigo-300 font-bold truncate mt-0.5 tabular-nums">
+              + Adicionais: {formatCents(ownerIntel.menuEngineering.complementsCents)} ({ownerIntel.menuEngineering.complementsSharePct.toFixed(1).replace('.', ',')}%)
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.(ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount > 0 ? 'risco' : 'horarios')}
+            className={`min-w-0 overflow-hidden text-left group rounded-2xl border px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99] ${
+              ownerIntel.fraudRadar.criticalCount > 0
+                ? 'border-rose-500/35 bg-rose-500/5 hover:border-rose-500'
+                : ownerIntel.fraudRadar.attentionCount > 0
+                  ? 'border-amber-500/35 bg-amber-500/5 hover:border-amber-500'
+                  : 'border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/60'
+            }`}
+            title="Abrir Radar Antifraude 360°, Comissões 10%+Bônus e Mapa de Calor Horário"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-slate-500 dark:text-[#8696a0]">
+              <span className="flex items-center gap-1.5 truncate">
+                <ShieldAlert
+                  size={12}
+                  className={ownerIntel.fraudRadar.criticalCount > 0 ? 'text-rose-500 shrink-0' : 'text-amber-500 shrink-0'}
+                />
+                Equipe 360° & Pico Horário
+              </span>
+              <ChevronRight size={12} className="shrink-0 opacity-60 group-hover:opacity-100" />
+            </div>
+            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 truncate">
+              {ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount > 0
+                ? `${ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount} alerta(s) de risco`
+                : 'Equipe dentro da média'}
+            </p>
+            <p className="text-[10px] text-slate-500 dark:text-[#8696a0] truncate mt-0.5 tabular-nums">
+              {ownerIntel.hourlyHeatmap.peakHour
+                ? `Pico: ${ownerIntel.hourlyHeatmap.peakHour.hourLabel} (${formatCents(ownerIntel.hourlyHeatmap.peakHour.salesCents)})`
+                : '10%, bônus e auditoria de terminal'}
+            </p>
+          </button>
+        </div>
+      )}
     </div>
   );
 }
 
 interface CashHealthDashboardProps {
   result: CashReconciliationResult;
+  parsedFiles?: ParsedCashFileResult[];
   displayMode?: 'summary' | 'detailed';
   crossDaySuggestionsCount?: number;
   onOpenMirrorCategory?: (mirrorKey: string) => void;
   onOpenGeneralDiff?: (tab?: GeneralDiffTabKey) => void;
   onOpenHealthRoadmap?: () => void;
   onOpenChecklist?: () => void;
+  onOpenOwnerSection?: (section: OwnerIntelSectionKey) => void;
 }
 
 const STATUS_BADGE: Record<string, { label: string; badgeClass: string; barClass: string; icon: React.ReactNode }> = {
@@ -405,12 +536,14 @@ const STATUS_BADGE: Record<string, { label: string; badgeClass: string; barClass
 
 export function CashHealthDashboard({
   result,
+  parsedFiles = [],
   displayMode = 'detailed',
   crossDaySuggestionsCount = 0,
   onOpenMirrorCategory,
   onOpenGeneralDiff,
   onOpenHealthRoadmap,
-  onOpenChecklist
+  onOpenChecklist,
+  onOpenOwnerSection
 }: CashHealthDashboardProps) {
   const isSummaryMode = displayMode === 'summary';
   const [activeMetricKey, setActiveMetricKey] = useState<HealthMetricKey | null>(null);
@@ -440,6 +573,14 @@ export function CashHealthDashboard({
         (result.activeRealItems || result.realItems || []).filter((it) => it.category === 'cartao')
       ),
     [result.activeRealItems, result.realItems]
+  );
+  const ownerIntel = useMemo(
+    () =>
+      buildSessionOwnerIntelligence({
+        result,
+        parsedFiles
+      }) as CashSessionOwnerIntelligence,
+    [result, parsedFiles]
   );
   const renderChannelBridgeNote = (bridge?: {
     extraCents: number;
@@ -596,6 +737,128 @@ export function CashHealthDashboard({
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Faixa Executiva "Visão do Dono" (Saúde Fiscal, Cascata Real, Cardápio ABC & Antifraude) */}
+      {!isSummaryMode && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.('resumo')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Abrir Termômetro Fiscal NFC-e/SAT e Cascata de Caixa Real"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-slate-500 dark:text-[#8696a0]">
+              <span className="flex items-center gap-1.5 truncate">
+                <Receipt size={12} className="text-[#00a884] shrink-0" />
+                Saúde Fiscal (NFC-e)
+              </span>
+              {ownerIntel.fiscalHealth.hasFiscalData && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black shrink-0 ${
+                    ownerIntel.fiscalHealth.status === 'ok'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : ownerIntel.fiscalHealth.status === 'attention'
+                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {ownerIntel.fiscalHealth.fiscalCoveragePct.toFixed(0)}%
+                </span>
+              )}
+            </div>
+            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 tabular-nums truncate">
+              {ownerIntel.fiscalHealth.hasFiscalData
+                ? `${ownerIntel.fiscalHealth.couponsCount} cupons • ${formatCents(ownerIntel.fiscalHealth.couponsCents)}`
+                : 'Aguardando Fita .txt'}
+            </p>
+            <p className="text-[10px] text-slate-500 dark:text-[#8696a0] truncate mt-0.5">
+              {ownerIntel.fiscalHealth.hasFiscalData && ownerIntel.fiscalHealth.digitalExposureCents > 0
+                ? `Déficit vs PIX+Cartão: ${formatCents(ownerIntel.fiscalHealth.digitalExposureCents)}`
+                : 'Clique para auditar cobertura fiscal'}
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.('resumo')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-emerald-500/25 bg-emerald-500/5 hover:border-emerald-500/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Ver quanto realmente sobrou após taxas MDR, CMV equipe e pagamentos da gaveta"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-emerald-700 dark:text-emerald-300">
+              <span className="flex items-center gap-1.5 truncate">
+                <Wallet size={12} className="shrink-0" />
+                Caixa Líquido Real
+              </span>
+              <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-[9.5px] font-black tabular-nums shrink-0">
+                {ownerIntel.cashWaterfall.netMarginPct.toFixed(1).replace('.', ',')}% livre
+              </span>
+            </div>
+            <p className="text-sm font-black text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums truncate">
+              {formatCents(ownerIntel.cashWaterfall.netOperationalCashCents)}
+            </p>
+            <p className="text-[10px] text-slate-600 dark:text-[#aebac1] truncate mt-0.5 tabular-nums">
+              Após MDR, consumo ({ownerIntel.cashWaterfall.hasRealCmvCost ? 'CMV' : 'PDV'}) e fornecedores
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.('cardapio')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-indigo-500/25 bg-indigo-500/5 hover:border-indigo-500/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Abrir Curva ABC por Subgrupo, Produtos e Poder de Adicionais"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-indigo-700 dark:text-indigo-300">
+              <span className="flex items-center gap-1.5 truncate">
+                <Layers size={12} className="shrink-0" />
+                Cardápio ABC & Upsell
+              </span>
+              <ChevronRight size={12} className="shrink-0 opacity-60 group-hover:opacity-100" />
+            </div>
+            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 truncate">
+              {ownerIntel.menuEngineering.subGroups[0]
+                ? `${ownerIntel.menuEngineering.subGroups[0].name} (${ownerIntel.menuEngineering.subGroups[0].sharePct.toFixed(0)}%)`
+                : 'Ver Curva ABC'}
+            </p>
+            <p className="text-[10px] text-indigo-600 dark:text-indigo-300 font-bold truncate mt-0.5 tabular-nums">
+              + Adicionais: {formatCents(ownerIntel.menuEngineering.complementsCents)} ({ownerIntel.menuEngineering.complementsSharePct.toFixed(1).replace('.', ',')}%)
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.(ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount > 0 ? 'risco' : 'horarios')}
+            className={`min-w-0 overflow-hidden text-left group rounded-2xl border px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99] ${
+              ownerIntel.fraudRadar.criticalCount > 0
+                ? 'border-rose-500/35 bg-rose-500/5 hover:border-rose-500'
+                : ownerIntel.fraudRadar.attentionCount > 0
+                  ? 'border-amber-500/35 bg-amber-500/5 hover:border-amber-500'
+                  : 'border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/60'
+            }`}
+            title="Abrir Radar Antifraude 360°, Comissões 10%+Bônus e Mapa de Calor Horário"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-slate-500 dark:text-[#8696a0]">
+              <span className="flex items-center gap-1.5 truncate">
+                <ShieldAlert
+                  size={12}
+                  className={ownerIntel.fraudRadar.criticalCount > 0 ? 'text-rose-500 shrink-0' : 'text-amber-500 shrink-0'}
+                />
+                Equipe 360° & Pico Horário
+              </span>
+              <ChevronRight size={12} className="shrink-0 opacity-60 group-hover:opacity-100" />
+            </div>
+            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 truncate">
+              {ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount > 0
+                ? `${ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount} alerta(s) de risco`
+                : 'Equipe dentro da média'}
+            </p>
+            <p className="text-[10px] text-slate-500 dark:text-[#8696a0] truncate mt-0.5 tabular-nums">
+              {ownerIntel.hourlyHeatmap.peakHour
+                ? `Pico: ${ownerIntel.hourlyHeatmap.peakHour.hourLabel} (${formatCents(ownerIntel.hourlyHeatmap.peakHour.salesCents)})`
+                : '10%, bônus e auditoria de terminal'}
+            </p>
+          </button>
         </div>
       )}
 
@@ -1112,6 +1375,128 @@ export function CashHealthDashboard({
           </button>
         ))}
       </div>
+      )}
+
+      {/* Faixa Executiva "Visão do Dono" (Saúde Fiscal, Cascata Real, Cardápio ABC & Antifraude) */}
+      {!isSummaryMode && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.('resumo')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Abrir Termômetro Fiscal NFC-e/SAT e Cascata de Caixa Real"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-slate-500 dark:text-[#8696a0]">
+              <span className="flex items-center gap-1.5 truncate">
+                <Receipt size={12} className="text-[#00a884] shrink-0" />
+                Saúde Fiscal (NFC-e)
+              </span>
+              {ownerIntel.fiscalHealth.hasFiscalData && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black shrink-0 ${
+                    ownerIntel.fiscalHealth.status === 'ok'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : ownerIntel.fiscalHealth.status === 'attention'
+                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {ownerIntel.fiscalHealth.fiscalCoveragePct.toFixed(0)}%
+                </span>
+              )}
+            </div>
+            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 tabular-nums truncate">
+              {ownerIntel.fiscalHealth.hasFiscalData
+                ? `${ownerIntel.fiscalHealth.couponsCount} cupons • ${formatCents(ownerIntel.fiscalHealth.couponsCents)}`
+                : 'Aguardando Fita .txt'}
+            </p>
+            <p className="text-[10px] text-slate-500 dark:text-[#8696a0] truncate mt-0.5">
+              {ownerIntel.fiscalHealth.hasFiscalData && ownerIntel.fiscalHealth.digitalExposureCents > 0
+                ? `Déficit vs PIX+Cartão: ${formatCents(ownerIntel.fiscalHealth.digitalExposureCents)}`
+                : 'Clique para auditar cobertura fiscal'}
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.('resumo')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-emerald-500/25 bg-emerald-500/5 hover:border-emerald-500/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Ver quanto realmente sobrou após taxas MDR, CMV equipe e pagamentos da gaveta"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-emerald-700 dark:text-emerald-300">
+              <span className="flex items-center gap-1.5 truncate">
+                <Wallet size={12} className="shrink-0" />
+                Caixa Líquido Real
+              </span>
+              <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-[9.5px] font-black tabular-nums shrink-0">
+                {ownerIntel.cashWaterfall.netMarginPct.toFixed(1).replace('.', ',')}% livre
+              </span>
+            </div>
+            <p className="text-sm font-black text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums truncate">
+              {formatCents(ownerIntel.cashWaterfall.netOperationalCashCents)}
+            </p>
+            <p className="text-[10px] text-slate-600 dark:text-[#aebac1] truncate mt-0.5 tabular-nums">
+              Após MDR, consumo ({ownerIntel.cashWaterfall.hasRealCmvCost ? 'CMV' : 'PDV'}) e fornecedores
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.('cardapio')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-indigo-500/25 bg-indigo-500/5 hover:border-indigo-500/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Abrir Curva ABC por Subgrupo, Produtos e Poder de Adicionais"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-indigo-700 dark:text-indigo-300">
+              <span className="flex items-center gap-1.5 truncate">
+                <Layers size={12} className="shrink-0" />
+                Cardápio ABC & Upsell
+              </span>
+              <ChevronRight size={12} className="shrink-0 opacity-60 group-hover:opacity-100" />
+            </div>
+            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 truncate">
+              {ownerIntel.menuEngineering.subGroups[0]
+                ? `${ownerIntel.menuEngineering.subGroups[0].name} (${ownerIntel.menuEngineering.subGroups[0].sharePct.toFixed(0)}%)`
+                : 'Ver Curva ABC'}
+            </p>
+            <p className="text-[10px] text-indigo-600 dark:text-indigo-300 font-bold truncate mt-0.5 tabular-nums">
+              + Adicionais: {formatCents(ownerIntel.menuEngineering.complementsCents)} ({ownerIntel.menuEngineering.complementsSharePct.toFixed(1).replace('.', ',')}%)
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenOwnerSection?.(ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount > 0 ? 'risco' : 'horarios')}
+            className={`min-w-0 overflow-hidden text-left group rounded-2xl border px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99] ${
+              ownerIntel.fraudRadar.criticalCount > 0
+                ? 'border-rose-500/35 bg-rose-500/5 hover:border-rose-500'
+                : ownerIntel.fraudRadar.attentionCount > 0
+                  ? 'border-amber-500/35 bg-amber-500/5 hover:border-amber-500'
+                  : 'border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/60'
+            }`}
+            title="Abrir Radar Antifraude 360°, Comissões 10%+Bônus e Mapa de Calor Horário"
+          >
+            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-slate-500 dark:text-[#8696a0]">
+              <span className="flex items-center gap-1.5 truncate">
+                <ShieldAlert
+                  size={12}
+                  className={ownerIntel.fraudRadar.criticalCount > 0 ? 'text-rose-500 shrink-0' : 'text-amber-500 shrink-0'}
+                />
+                Equipe 360° & Pico Horário
+              </span>
+              <ChevronRight size={12} className="shrink-0 opacity-60 group-hover:opacity-100" />
+            </div>
+            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 truncate">
+              {ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount > 0
+                ? `${ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount} alerta(s) de risco`
+                : 'Equipe dentro da média'}
+            </p>
+            <p className="text-[10px] text-slate-500 dark:text-[#8696a0] truncate mt-0.5 tabular-nums">
+              {ownerIntel.hourlyHeatmap.peakHour
+                ? `Pico: ${ownerIntel.hourlyHeatmap.peakHour.hourLabel} (${formatCents(ownerIntel.hourlyHeatmap.peakHour.salesCents)})`
+                : '10%, bônus e auditoria de terminal'}
+            </p>
+          </button>
+        </div>
       )}
 
       {activeMetricKey && (

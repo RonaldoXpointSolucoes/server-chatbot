@@ -258,6 +258,7 @@ export function buildSessionPersistencePayload({
   manualInputs = {},
   manualResolutions = [],
   aiAnalysis = null,
+  pdvApiSource = null,
   markClosed = false,
   preservedClosedAt = null
 }) {
@@ -311,7 +312,8 @@ export function buildSessionPersistencePayload({
       auditInsights: result.auditInsights || null,
       manualInputs,
       manualResolutions,
-      parsedFilesSnapshot
+      parsedFilesSnapshot,
+      ...((pdvApiSource || result?.pdvApiSource) ? { pdvApiSource: pdvApiSource || result.pdvApiSource } : {})
     },
     ai_last_analysis: aiAnalysis || null,
     created_by_email: userEmail || null,
@@ -723,6 +725,8 @@ export function buildPendingClosedPatchStorageKey(tenantId, sessionId) {
 
 export function serializeActiveCashDraft({
   activeSessionId = null,
+  baseCloudUpdatedAt = null,
+  updatedAt = null,
   files = [],
   manualInputs = {},
   manualResolutions = [],
@@ -739,16 +743,22 @@ export function serializeActiveCashDraft({
       parsed: f.parsed
     }));
 
+  const safeUpdatedAt =
+    typeof updatedAt === 'string' && updatedAt.trim() && Number.isFinite(Date.parse(updatedAt))
+      ? updatedAt
+      : new Date().toISOString();
+
   return {
     version: 1,
     activeSessionId: activeSessionId || null,
+    baseCloudUpdatedAt: baseCloudUpdatedAt || null,
     pendingCloudSync: Boolean(pendingCloudSync),
     compactedForQuota: Boolean(compactedForQuota),
     files: safeFiles,
     manualInputs: manualInputs || {},
     manualResolutions: Array.isArray(manualResolutions) ? manualResolutions : [],
     aiAnalysis: aiAnalysis || null,
-    updatedAt: new Date().toISOString()
+    updatedAt: safeUpdatedAt
   };
 }
 
@@ -1806,15 +1816,143 @@ export function buildCashDraftSyncSignature({
 }
 
 /**
- * Decide se o rascunho local deve sobrepor o snapshot remoto ao reabrir uma sessão (ex.: fechado offline antes da nuvem responder).
+ * Detecta se a sessão na nuvem foi modificada após a base conhecida por este navegador/PC.
+ */
+export function hasRemoteUpdatedAtConflict(expectedUpdatedAt, actualCloudUpdatedAt, toleranceMs = 1500) {
+  const expTs = Date.parse(expectedUpdatedAt || '');
+  const actTs = Date.parse(actualCloudUpdatedAt || '');
+  if (!Number.isFinite(expTs) || !Number.isFinite(actTs)) return false;
+  return actTs - expTs > toleranceMs;
+}
+
+/**
+ * Detecta se existe versão mais recente no Supabase comparada ao rascunho/base carregada localmente.
+ */
+export function hasCloudSessionNewerVersion(localDraftOrBaseIso, cloudSession) {
+  if (!localDraftOrBaseIso || !cloudSession) return false;
+  if (
+    typeof localDraftOrBaseIso === 'object' &&
+    localDraftOrBaseIso.activeSessionId &&
+    cloudSession.id &&
+    localDraftOrBaseIso.activeSessionId !== cloudSession.id
+  ) {
+    return false;
+  }
+  const baseIso =
+    typeof localDraftOrBaseIso === 'string'
+      ? localDraftOrBaseIso
+      : localDraftOrBaseIso.baseCloudUpdatedAt || localDraftOrBaseIso.updatedAt || '';
+  const baseTs = Date.parse(baseIso);
+  const cloudTs = Date.parse(cloudSession.updated_at || cloudSession.created_at || '');
+  return Number.isFinite(baseTs) && Number.isFinite(cloudTs) && cloudTs > baseTs + 1500;
+}
+
+/**
+ * Decide se o rascunho local deve sobrepor o snapshot remoto ao reabrir uma sessão (protegendo edições feitas em outro PC).
  */
 export function shouldPreferLocalDraftOverSession(localDraft, cloudSession) {
   if (!localDraft || !cloudSession) return false;
   if (!localDraft.activeSessionId || localDraft.activeSessionId !== cloudSession.id) return false;
-  if (localDraft.pendingCloudSync) return true;
   const localTs = Date.parse(localDraft.updatedAt || '');
   const cloudTs = Date.parse(cloudSession.updated_at || cloudSession.created_at || '');
-  return Number.isFinite(localTs) && (!Number.isFinite(cloudTs) || localTs > cloudTs);
+  const baseTs = Date.parse(localDraft.baseCloudUpdatedAt || '');
+
+  if (!localDraft.pendingCloudSync) {
+    return Number.isFinite(localTs) && (!Number.isFinite(cloudTs) || localTs > cloudTs);
+  }
+
+  if (!Number.isFinite(cloudTs)) return true;
+
+  // Se a nuvem não mudou desde que este PC carregou/salvou a sessão, edição offline local é legítima
+  if (Number.isFinite(baseTs) && cloudTs <= baseTs + 1500) {
+    return true;
+  }
+
+  // Se outro PC atualizou a nuvem depois ou não temos base registrada, rascunho local mais antigo nunca sobrescreve a nuvem
+  return Number.isFinite(localTs) && localTs > cloudTs;
+}
+
+/**
+ * Resolve abertura de sessão comparando rascunho local vs snapshot remoto, impedindo perda de arquivos enviados em outro PC.
+ */
+export function resolveSessionRecoveryCandidate(localDraft, cloudSession) {
+  const snap = cloudSession?.reconciled_summary || {};
+  const rawCloudFiles = Array.isArray(snap.parsedFilesSnapshot) ? snap.parsedFilesSnapshot : [];
+  const cloudFiles = rawCloudFiles.map((pf, idx) => ({
+    id: `saved_${cloudSession?.id || 'cloud'}_${idx}`,
+    fileName: pf.fileName,
+    fileSizeBytes: Number(pf.fileSizeBytes || 0),
+    parsed: pf
+  }));
+  const cloudInputs = snap.manualInputs || {
+    cashCountedCents: cloudSession?.cash_drawer_counted_cents ?? null,
+    notes: stripForcedCashMarkerTag(cloudSession?.cash_notes || '')
+  };
+  const cloudResolutions = Array.isArray(snap.manualResolutions) ? snap.manualResolutions : [];
+  const cloudAi = cloudSession?.ai_last_analysis || null;
+
+  const sameSession = Boolean(localDraft && cloudSession && localDraft.activeSessionId === cloudSession.id);
+  const preferLocal = shouldPreferLocalDraftOverSession(localDraft, cloudSession);
+
+  if (!preferLocal) {
+    return {
+      source: 'cloud',
+      recoveredPending: false,
+      multiPcMerged: false,
+      staleLocalDiscarded: Boolean(
+        sameSession && (localDraft.pendingCloudSync || hasCloudSessionNewerVersion(localDraft, cloudSession))
+      ),
+      files: cloudFiles,
+      manualInputs: cloudInputs,
+      manualResolutions: cloudResolutions,
+      aiAnalysis: cloudAi
+    };
+  }
+
+  const canUseLocalFiles =
+    Array.isArray(localDraft.files) && localDraft.files.length > 0 && !localDraft.compactedForQuota;
+  const localFiles = canUseLocalFiles ? localDraft.files : cloudFiles;
+  const mergedInputs = localDraft.manualInputs || cloudInputs;
+  const mergedResolutions = Array.isArray(localDraft.manualResolutions)
+    ? localDraft.manualResolutions
+    : cloudResolutions;
+  const mergedAi = localDraft.aiAnalysis !== undefined ? localDraft.aiAnalysis : cloudAi;
+
+  const cloudTs = Date.parse(cloudSession?.updated_at || cloudSession?.created_at || '');
+  const baseTs = Date.parse(localDraft.baseCloudUpdatedAt || '');
+  const cloudAdvancedSinceBase =
+    Number.isFinite(cloudTs) && Number.isFinite(baseTs) && cloudTs > baseTs + 1500;
+
+  if (cloudAdvancedSinceBase && canUseLocalFiles && cloudFiles.length > 0) {
+    const localKeyMap = new Map();
+    for (const lf of localFiles) {
+      localKeyMap.set(buildCashFileDedupKey(lf), lf);
+    }
+    const extraCloudFiles = cloudFiles.filter((cf) => !localKeyMap.has(buildCashFileDedupKey(cf)));
+    if (extraCloudFiles.length > 0) {
+      return {
+        source: 'merged_multi_pc',
+        recoveredPending: true,
+        multiPcMerged: true,
+        staleLocalDiscarded: false,
+        files: [...extraCloudFiles, ...localFiles],
+        manualInputs: mergedInputs,
+        manualResolutions: mergedResolutions,
+        aiAnalysis: mergedAi
+      };
+    }
+  }
+
+  return {
+    source: 'local_recovery',
+    recoveredPending: true,
+    multiPcMerged: false,
+    staleLocalDiscarded: false,
+    files: localFiles,
+    manualInputs: mergedInputs,
+    manualResolutions: mergedResolutions,
+    aiAnalysis: mergedAi
+  };
 }
 
 /**

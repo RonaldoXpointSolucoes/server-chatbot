@@ -86,8 +86,22 @@ import {
   CashItemSourceBadges,
   CashOriginStatusPill
 } from './CashSourceBadge';
+import {
+  CashOwnerIntelligencePanel,
+  OwnerIntelSectionKey
+} from './CashOwnerIntelligencePanel';
+import { buildSessionOwnerIntelligence } from '../../utils/cashExecutiveBiHelper.mjs';
 
-export type CashWorkbenchTabKey = 'espelho' | 'pedidos' | 'tabela' | 'sugestoes' | 'faltam' | 'sobram' | 'auditoria' | 'ia';
+export type CashWorkbenchTabKey =
+  | 'espelho'
+  | 'pedidos'
+  | 'tabela'
+  | 'sugestoes'
+  | 'faltam'
+  | 'sobram'
+  | 'inteligencia'
+  | 'auditoria'
+  | 'ia';
 type TabKey = CashWorkbenchTabKey;
 
 interface CashReconciliationWorkbenchProps {
@@ -95,6 +109,7 @@ interface CashReconciliationWorkbenchProps {
   manualInputs: CashManualInputs;
   parsedFiles?: ParsedCashFileResult[];
   initialTabRequest?: { tab: CashWorkbenchTabKey; nonce: number } | null;
+  initialOwnerSectionRequest?: { section: OwnerIntelSectionKey; nonce: number } | null;
   onOpenChecklist?: () => void;
   selectedMirrorKey?: string | null;
   onSelectMirrorKey?: (key: string | null) => void;
@@ -147,6 +162,7 @@ export function CashReconciliationWorkbench({
   manualInputs,
   parsedFiles = [],
   initialTabRequest = null,
+  initialOwnerSectionRequest = null,
   onOpenChecklist,
   selectedMirrorKey: controlledMirrorKey,
   onSelectMirrorKey,
@@ -281,6 +297,13 @@ export function CashReconciliationWorkbench({
     [result]
   );
 
+  const ownerAlertCount = useMemo(() => {
+    const intel = buildSessionOwnerIntelligence({ result, parsedFiles }) as {
+      fraudRadar?: { criticalCount?: number; attentionCount?: number };
+    };
+    return Number(intel?.fraudRadar?.criticalCount || 0) + Number(intel?.fraudRadar?.attentionCount || 0);
+  }, [result, parsedFiles]);
+
   const expressValidation = useMemo(
     () =>
       buildMirrorExpressValidation(result, parsedFiles, {
@@ -320,6 +343,12 @@ export function CashReconciliationWorkbench({
       label: 'Receb. s/ Venda (Banco)',
       count: result.extraInBank?.length || 0,
       highlight: (result.extraInBank?.length || 0) > 0 ? 'indigo' : undefined
+    },
+    {
+      key: 'inteligencia',
+      label: 'Visão do Dono & BI',
+      count: ownerAlertCount > 0 ? ownerAlertCount : undefined,
+      highlight: ownerAlertCount > 0 ? 'rose' : 'cyan'
     },
     { key: 'auditoria', label: 'Auditoria & Taxas' },
     { key: 'ia', label: 'Auditor IA & Fórmula 1' }
@@ -1568,6 +1597,15 @@ export function CashReconciliationWorkbench({
           </div>
         )}
 
+        {/* ABA NOVA: VISÃO DO DONO, FISCAL, CASCATA, CARDÁPIO ABC, HORÁRIOS & ANTIFRAUDE */}
+        {activeTab === 'inteligencia' && (
+          <CashOwnerIntelligencePanel
+            result={result}
+            parsedFiles={parsedFiles}
+            initialSectionRequest={initialOwnerSectionRequest}
+          />
+        )}
+
         {/* ABA 5: AUDITORIA DETALHADA */}
         {activeTab === 'auditoria' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
@@ -2105,9 +2143,31 @@ function CashAuditInsightsSection({ insights }: { insights: CashAuditInsights })
                 {insights.byWaiter.slice(0, 8).map((w, i) => (
                   <div key={i} className="py-1.5 flex items-center justify-between gap-2 text-xs">
                     <span className="truncate text-slate-700 dark:text-[#d1d7db]">
-                      {w.name} <span className="text-[10.5px] text-slate-400">({w.itemsCount} itens{w.feeRemovalsCount > 0 ? ` • ${w.feeRemovalsCount} sem taxa` : ''})</span>
+                      {w.name}{' '}
+                      <span className="text-[10.5px] text-slate-400">
+                        ({w.itemsCount} itens
+                        {Number(w.serviceFeeCents || 0) > 0 ? ` • 10%: ${formatCents(w.serviceFeeCents)}` : ''}
+                        {Number(w.bonusCents || 0) > 0 ? ` • Bônus: ${formatCents(w.bonusCents)}` : ''}
+                        {w.feeRemovalsCount > 0 ? ` • ${w.feeRemovalsCount} sem taxa` : ''})
+                      </span>
                     </span>
                     <strong className="tabular-nums text-slate-900 dark:text-white shrink-0">{formatCents(w.totalCents)}</strong>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {insights.bySubGroup && insights.bySubGroup.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] p-4 space-y-2 lg:col-span-2">
+              <h4 className="font-black uppercase text-[11px] text-slate-600 dark:text-[#aebac1]">
+                Mix por Subgrupo / Categoria do Cardápio ({insights.bySubGroup.length})
+              </h4>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {insights.bySubGroup.slice(0, 9).map((sg, i) => (
+                  <div key={i} className="rounded-xl bg-slate-50 dark:bg-[#111b21]/70 border border-slate-200/70 dark:border-[#2a3942] px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                    <span className="truncate font-semibold text-slate-700 dark:text-[#d1d7db]">{sg.qty}x {sg.name}</span>
+                    <strong className="tabular-nums text-emerald-600 dark:text-emerald-400 shrink-0">{formatCents(sg.totalCents)}</strong>
                   </div>
                 ))}
               </div>

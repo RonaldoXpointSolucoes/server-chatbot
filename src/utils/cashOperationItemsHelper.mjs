@@ -661,9 +661,20 @@ export function buildAuditInsights({
     byProduct.set(prodKey, curProd);
 
     const waiterKey = String(it.waiter || 'NÃO INFORMADO').trim() || 'NÃO INFORMADO';
-    const curWaiter = byWaiter.get(waiterKey) || { name: waiterKey, itemsCount: 0, totalCents: 0, feeRemovalsCount: 0 };
+    const curWaiter = byWaiter.get(waiterKey) || {
+      name: waiterKey,
+      itemsCount: 0,
+      totalCents: 0,
+      feeRemovalsCount: 0,
+      serviceFeeCents: 0,
+      bonusCents: 0,
+      itemDiscountsCents: 0
+    };
     curWaiter.itemsCount += qty;
     curWaiter.totalCents += total;
+    curWaiter.serviceFeeCents += Number(it.serviceFeeCents || 0);
+    curWaiter.bonusCents += Number(it.bonusCents || 0);
+    curWaiter.itemDiscountsCents += Number(it.discountCents || 0);
     if (it.feeRemovalReason) curWaiter.feeRemovalsCount += 1;
     byWaiter.set(waiterKey, curWaiter);
 
@@ -692,7 +703,7 @@ export function buildAuditInsights({
     topProducts: Array.from(byProduct.values()).sort((a, b) => b.totalCents - a.totalCents).slice(0, 15),
     byWaiter: Array.from(byWaiter.values()).sort((a, b) => b.totalCents - a.totalCents),
     byModule: Array.from(byModule.values()).sort((a, b) => b.totalCents - a.totalCents),
-    bySubGroup: Array.from(bySubGroup.values()).sort((a, b) => b.totalCents - a.totalCents).slice(0, 12)
+    bySubGroup: Array.from(bySubGroup.values()).sort((a, b) => b.totalCents - a.totalCents).slice(0, 20)
   };
 }
 

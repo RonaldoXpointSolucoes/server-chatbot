@@ -117,7 +117,12 @@ import {
   classifyUploadFailure,
   isOfflineBrowser,
   probeFileReadable,
-  sendMultipartWithRetry
+  resolveMediaTypeFromFile,
+  resolveSafeMediaFileName,
+  resolveSafeMediaMimeType,
+  sendMultipartWithRetry,
+  shouldPreferResumableMediaUpload,
+  uploadFileViaTusResumable
 } from '../utils/mediaUploadResilience.mjs';
 import {
   SearchScopeType,
@@ -256,6 +261,9 @@ export type MessageType = {
   taskCompleted?: boolean;
   created_by_name?: string;
   mediaMetadata?: any;
+  uploadProgress?: number;
+  errorMessage?: string;
+  retryMediaKey?: string;
 };
 
 export const normalizeMessageTextForComparison = (txt: any): string => {
@@ -1009,7 +1017,16 @@ interface ChatState {
   deleteHumanMessage: (contactId: string, messageId: string, instanceName: string) => Promise<void>;
   forwardMessage: (target: string | any | any[], message: MessageType, instanceName: string) => Promise<void>;
   sendMediaFromUrl: (contactId: string, mediaUrl: string, mediaType: 'image' | 'video' | 'audio' | 'document', instanceName: string, caption?: string, fileName?: string, responseType?: CannedResponseType) => Promise<void>;
-  uploadAndSendMedia: (contactId: string, file: File, mediaType: 'image' | 'video' | 'audio' | 'document', instanceName: string, isPtt?: boolean, caption?: string) => Promise<void>;
+  uploadAndSendMedia: (
+    contactId: string,
+    file: File,
+    mediaType: 'image' | 'video' | 'audio' | 'document',
+    instanceName: string,
+    isPtt?: boolean,
+    caption?: string,
+    options?: { ptv?: boolean; viewOnce?: boolean; retryPseudoId?: string }
+  ) => Promise<void>;
+  retryFailedMediaUpload: (contactId: string, retryKey: string) => Promise<void>;
   updateContactCRM: (contactId: string, payload: Partial<ContactRow>) => Promise<void>;
   deleteContact: (contactId: string) => Promise<void>;
   togglePinContact: (contactId: string, instanceId?: string) => Promise<void>;
@@ -3970,11 +3987,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  uploadAndSendMedia: async (contactId, file, mediaType, instanceName, isPtt, caption) => {
+  uploadAndSendMedia: async (contactId, file, mediaType, instanceName, isPtt, caption, options) => {
     const state = get();
     const preferredInst = getInstanceIdFromContact(contactId) || instanceName || state.activeChannelFilter;
     const contact = findContactByIdAndInstance(state.contacts, contactId, preferredInst);
     if (!contact || !state.tenantInfo) return;
+
+    const effectiveMediaType = mediaType === 'document' || !mediaType
+      ? resolveMediaTypeFromFile(file)
+      : mediaType;
 
     // RESOLUÇÃO DE FALHA GRAVE DE SEGURANÇA: Extrai com 100% de segurança a instância vinculada ao contato e à caixa ativa
     const { finalTargetInstance } = resolveStrictOutboundInstance(
@@ -4008,7 +4029,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
 
     // Injeção Mágica de Assinatura Síncrona na mídia para evitar atrasos na UI
-    let finalCaption = caption?.trim() ? caption.trim() : (mediaType === 'image' || mediaType === 'video' ? '' : (file.name || ''));
+    let finalCaption = caption?.trim() ? caption.trim() : (effectiveMediaType === 'image' || effectiveMediaType === 'video' ? '' : (file.name || ''));
 
     if (!isPtt) {
       try {
@@ -4054,21 +4075,55 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     }
 
-    // Atualiza otimista (Render Instantâneo Premium)
-    const pseudoId = 'optimistic-media-' + Date.now() + '-' + Math.random().toString(36).substring(2, 9);
-    const tempUrl = URL.createObjectURL(file);
-    state.addMessageLocally(contactId, {
-      id: pseudoId,
-      pseudoId: pseudoId,
-      text: finalCaption,
-      sender: 'human',
-      mediaType: mediaType,
-      mediaUrl: tempUrl,
-      status: 'pending',
-      timestamp: new Date()
+    // Atualiza otimista (Render Instantâneo Premium) ou reutiliza bolha ao tentar reenviar
+    const pseudoId = options?.retryPseudoId || ('optimistic-media-' + Date.now() + '-' + Math.random().toString(36).substring(2, 9));
+    const retryStore: Map<string, any> = ((globalThis as any).__chatbootPendingRetryMediaFiles ||= new Map());
+    retryStore.set(pseudoId, {
+      contactId,
+      file,
+      mediaType: effectiveMediaType,
+      instanceName,
+      isPtt,
+      caption,
+      ptv: Boolean(options?.ptv),
+      viewOnce: Boolean(options?.viewOnce)
     });
+    if (retryStore.size > 30) {
+      const oldestKey = retryStore.keys().next().value;
+      if (oldestKey && oldestKey !== pseudoId) retryStore.delete(oldestKey);
+    }
 
-    // Pausa a IA imediatamente sempre que o operador envia áudio/imagem/documento manual
+    const preferResumable = shouldPreferResumableMediaUpload(file, effectiveMediaType);
+
+    if (options?.retryPseudoId) {
+      set((s) => ({
+        contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId, resolvedInstanceId || preferredInst) ? {
+          ...c,
+          messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId || m.retryMediaKey === pseudoId) ? {
+            ...m,
+            status: 'pending',
+            errorMessage: undefined,
+            uploadProgress: preferResumable ? 0 : undefined
+          } : m)
+        } : c)
+      }));
+    } else {
+      const tempUrl = URL.createObjectURL(file);
+      state.addMessageLocally(contactId, {
+        id: pseudoId,
+        pseudoId: pseudoId,
+        text: options?.ptv ? '🎥 Vídeo Redondo (PTV)' : finalCaption,
+        sender: 'human',
+        mediaType: effectiveMediaType,
+        mediaUrl: tempUrl,
+        status: 'pending',
+        uploadProgress: preferResumable ? 0 : undefined,
+        timestamp: new Date(),
+        ...(options?.ptv ? { payload: { ptv: true } } : {})
+      });
+    }
+
+    // Pausa a IA imediatamente sempre que o operador envia áudio/imagem/vídeo/documento manual
     autoPauseAiOnOperatorSend(state, contact, contactId);
 
     // Auto-atribuição do agente quando envia mensagem
@@ -4088,20 +4143,185 @@ export const useChatStore = create<ChatState>((set, get) => ({
       console.warn('Erro ao auto-atribuir agente:', e);
     }
 
+    const jid = getContactJid(contact);
+    const safeMime = resolveSafeMediaMimeType(file, effectiveMediaType);
+    const safeFileName = resolveSafeMediaFileName(file, effectiveMediaType);
+    let lastReportedProgress = -1;
+
+    const patchOptimisticProgress = (percent: number) => {
+      if (percent !== 100 && lastReportedProgress >= 0 && (percent - lastReportedProgress) < 8) {
+        return;
+      }
+      lastReportedProgress = percent;
+      set((s) => ({
+        contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId, resolvedInstanceId || preferredInst) ? {
+          ...c,
+          messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
+            ...m,
+            uploadProgress: percent
+          } : m)
+        } : c)
+      }));
+    };
+
+    const promoteOptimisticSuccess = ({
+      mediaUrl,
+      officialMsgId,
+      isQueued
+    }: { mediaUrl?: string; officialMsgId?: string; isQueued?: boolean }) => {
+      retryStore.delete(pseudoId);
+      set((s) => ({
+        contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId, resolvedInstanceId || preferredInst) ? {
+          ...c,
+          messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
+            ...m,
+            id: officialMsgId || m.id,
+            pseudoId: pseudoId,
+            ...(mediaUrl && { mediaUrl }),
+            ...(officialMsgId && { whatsapp_id: officialMsgId }),
+            uploadProgress: undefined,
+            errorMessage: undefined,
+            retryMediaKey: undefined,
+            status: isQueued ? 'pending' : 'sent'
+          } : m)
+        } : c)
+      }));
+    };
+
+    const uploadViaTusAndDispatchUrl = async () => {
+      const supabaseUrl = import.meta.env.VITE_SUPABASE_URL?.trim() || '';
+      const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY?.trim() || '';
+      let authToken = anonKey;
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.access_token) {
+          authToken = sessionData.session.access_token;
+        }
+      } catch {}
+
+      const storagePath = `tenant_${state.tenantInfo!.id}/instance_${resolvedInstanceId}/${jid}/${Date.now()}_${safeFileName}`;
+      const { publicUrl } = await uploadFileViaTusResumable({
+        file,
+        storagePath,
+        bucketName: 'chat_media',
+        supabaseUrl,
+        authToken,
+        anonKey,
+        contentType: safeMime,
+        onProgress: ({ percent }) => patchOptimisticProgress(percent)
+      });
+
+      const { getInstanceApiUrl } = await import('../services/whatsappEngine');
+      const API_URL = getInstanceApiUrl(resolvedInstanceId);
+      const apiKey = await getOrFetchApiKey(resolvedInstanceId);
+
+      // Gateway Node via JSON pequeno (< 1KB): jamais sofre abort de upload multipart no celular!
+      let urlDispatchData: any = null;
+      let urlDispatchErr: any = null;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 30000);
+      try {
+        const res = await fetch(`${API_URL}/api/v1/instances/${resolvedInstanceId}/send-media-url`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-tenant-id': state.tenantInfo!.id,
+            'apikey': apiKey
+          },
+          body: JSON.stringify({
+            mediaUrl: publicUrl,
+            mimetype: safeMime,
+            fileName: safeFileName,
+            jid,
+            caption: finalCaption,
+            messageType: effectiveMediaType,
+            ptt: Boolean(isPtt || effectiveMediaType === 'audio'),
+            ptv: Boolean(options?.ptv),
+            viewOnce: Boolean(options?.viewOnce),
+            responseType: 'STANDARD'
+          }),
+          signal: controller.signal
+        });
+        urlDispatchData = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(urlDispatchData.error || `HTTP ${res.status}`);
+        }
+      } catch (err) {
+        urlDispatchErr = err;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (urlDispatchData && (urlDispatchData.media_url || urlDispatchData.result?.key?.id)) {
+        const mediaMsgId = urlDispatchData.result?.key?.id;
+        const isQueued = Boolean(urlDispatchData.queued || String(mediaMsgId || '').startsWith('EDGE_'));
+        promoteOptimisticSuccess({
+          mediaUrl: urlDispatchData.media_url || publicUrl,
+          officialMsgId: mediaMsgId,
+          isQueued
+        });
+        return;
+      }
+
+      // Contingência sem perda: arquivo já está no Storage; garante entrega via tabela wa_outgoing_messages
+      const { data: outboxRow, error: outboxErr } = await supabase
+        .from('wa_outgoing_messages')
+        .insert({
+          instance_id: resolvedInstanceId,
+          tenant_id: state.tenantInfo!.id,
+          chat_jid: jid,
+          message_type: 'media',
+          body: finalCaption || '',
+          media_url: publicUrl,
+          options: {
+            mimetype: safeMime,
+            fileName: safeFileName,
+            messageType: effectiveMediaType,
+            ptt: Boolean(isPtt || effectiveMediaType === 'audio'),
+            ptv: Boolean(options?.ptv),
+            viewOnce: Boolean(options?.viewOnce),
+            responseType: 'STANDARD'
+          },
+          status: 'pending',
+          priority: 1
+        })
+        .select()
+        .single();
+
+      if (outboxErr || !outboxRow) {
+        throw urlDispatchErr || outboxErr || new Error('Falha ao enfileirar mídia para envio.');
+      }
+
+      const mockId = `EDGE_${outboxRow.id.replace(/-/g, '')}`;
+      promoteOptimisticSuccess({
+        mediaUrl: publicUrl,
+        officialMsgId: mockId,
+        isQueued: true
+      });
+      window.dispatchEvent(new CustomEvent('toast', {
+        detail: { message: 'Mídia carregada e enfileirada para entrega prioritária!', type: 'info', duration: 4000 }
+      }));
+    };
+
     try {
-      const jid = getContactJid(contact);
+      // Todos os vídeos e arquivos > 4MB usam upload TUS em chunks de 6MB + /send-media-url
+      if (preferResumable) {
+        await uploadViaTusAndDispatchUrl();
+        return;
+      }
+
       const buildMediaFormData = () => {
         const formData = new FormData();
         formData.append('media', file);
-        // Pega o jid. Padrão: DDI + NUMERO + @s.whatsapp.net
         formData.append('jid', jid);
-        formData.append('messageType', mediaType);
+        formData.append('messageType', effectiveMediaType);
         if (finalCaption) formData.append('caption', finalCaption);
         if (isPtt) formData.append('ptt', 'true');
+        if (options?.ptv) formData.append('ptv', 'true');
+        if (options?.viewOnce) formData.append('viewOnce', 'true');
         return formData;
       };
 
-      // Chamada HTTP pro Node (único dono do upload Supabase e Baileys) com retentativa única de rede e FormData novo
       const { getInstanceApiUrl } = await import('../services/whatsappEngine');
       const API_URL = getInstanceApiUrl(resolvedInstanceId);
       const apiKey = await getOrFetchApiKey(resolvedInstanceId);
@@ -4113,7 +4333,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           'apikey': apiKey
         },
         buildFormData: buildMediaFormData,
-        timeoutMs: 45000,
+        timeoutMs: 60000,
         maxRetries: 1,
         retryDelayMs: 600
       });
@@ -4129,115 +4349,82 @@ export const useChatStore = create<ChatState>((set, get) => ({
       console.log('[uploadAndSendMedia] Resposta do server:', data);
 
       if (data.media_url || (data.result?.key?.id)) {
-        const mediaMsgId = data.result?.key?.id;
-        set((s) => ({
-          contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId, resolvedInstanceId || preferredInst) ? {
-            ...c,
-            // Procura o pseudoId, substitui a url temporaria e adiciona o whatsapp_id correspondente
-            messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
-              ...m,
-              id: mediaMsgId || m.id,
-              pseudoId: pseudoId,
-              ...(data.media_url && { mediaUrl: data.media_url }),
-              ...(mediaMsgId && { whatsapp_id: mediaMsgId }),
-              status: 'sent'
-            } : m)
-          } : c)
-        }));
+        promoteOptimisticSuccess({
+          mediaUrl: data.media_url,
+          officialMsgId: data.result?.key?.id,
+          isQueued: String(data.result?.key?.id || '').startsWith('EDGE_')
+        });
       }
-
     } catch (err: any) {
       let fallbackFailure: any = null;
       const errClassification = classifyUploadFailure(err, { isOffline: isOfflineBrowser() });
 
-      // Fallback Resiliente de Mídia: Se o gateway Node estiver reiniciando ou inacessível (mas o navegador estiver online),
-      // fazemos upload direto para o Supabase Storage pelo navegador e enfileiramos em wa_outgoing_messages!
-      try {
-        if (
-          state.tenantInfo?.id &&
-          resolvedInstanceId &&
-          err?.message !== 'whatsapp_offline' &&
-          errClassification.kind !== 'offline' &&
-          errClassification.kind !== 'file_unreadable'
-        ) {
-          const jid = getContactJid(contact);
-          const safeName = (file.name || 'media.bin').replace(/[^a-zA-Z0-9.\-]/g, '_');
-          const storagePath = `tenant_${state.tenantInfo.id}/instance_${resolvedInstanceId}/${jid}/${Date.now()}_${safeName}`;
-          const { error: directUpErr } = await supabase.storage
-            .from('chat_media')
-            .upload(storagePath, file, { contentType: file.type || 'application/octet-stream', upsert: false });
-
-          if (directUpErr) {
-            fallbackFailure = directUpErr;
-          }
-
-          if (!directUpErr) {
-            const { data: pubData } = supabase.storage.from('chat_media').getPublicUrl(storagePath);
-            const fallbackMediaUrl = pubData?.publicUrl || '';
-            if (fallbackMediaUrl) {
-              const { data: outboxRow, error: outboxErr } = await supabase
-                .from('wa_outgoing_messages')
-                .insert({
-                  instance_id: resolvedInstanceId,
-                  tenant_id: state.tenantInfo.id,
-                  chat_jid: jid,
-                  message_type: 'media',
-                  body: finalCaption || '',
-                  media_url: fallbackMediaUrl,
-                  options: {
-                    mimetype: file.type || 'application/octet-stream',
-                    fileName: file.name || safeName,
-                    messageType: mediaType,
-                    ptt: Boolean(isPtt || mediaType === 'audio'),
-                    responseType: 'STANDARD'
-                  },
-                  status: 'pending',
-                  priority: 1
-                })
-                .select()
-                .single();
-
-              if (!outboxErr && outboxRow) {
-                const mockId = `EDGE_${outboxRow.id.replace(/-/g, '')}`;
-                set((s) => ({
-                  contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId, resolvedInstanceId || preferredInst) ? {
-                    ...c,
-                    messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
-                      ...m,
-                      id: mockId,
-                      pseudoId: pseudoId,
-                      mediaUrl: fallbackMediaUrl,
-                      whatsapp_id: mockId,
-                      status: 'sent'
-                    } : m)
-                  } : c)
-                }));
-                window.dispatchEvent(new CustomEvent('toast', {
-                  detail: { message: 'Mídia enfileirada com sucesso para entrega prioritária!', type: 'info', duration: 4000 }
-                }));
-                return;
-              }
-            }
-          }
+      // Se falhou o multipart para arquivo pequeno (ex: <= 4MB) e estamos online, tenta upload resumável TUS + fila!
+      if (
+        !preferResumable &&
+        state.tenantInfo?.id &&
+        resolvedInstanceId &&
+        err?.message !== 'whatsapp_offline' &&
+        errClassification.kind !== 'offline' &&
+        errClassification.kind !== 'file_unreadable'
+      ) {
+        try {
+          await uploadViaTusAndDispatchUrl();
+          return;
+        } catch (fallbackMediaErr) {
+          fallbackFailure = fallbackMediaErr;
+          console.warn('[uploadAndSendMedia] Fallback TUS + Outbox também falhou:', fallbackMediaErr);
         }
-      } catch (fallbackMediaErr) {
-        fallbackFailure = fallbackMediaErr;
-        console.warn('[uploadAndSendMedia] Fallback direto via Supabase Storage também falhou:', fallbackMediaErr);
       }
 
-      const finalClassification = classifyUploadFailure(err, { isOffline: isOfflineBrowser() });
+      const finalErr = fallbackFailure || err;
+      const finalClassification = classifyUploadFailure(finalErr, { isOffline: isOfflineBrowser() });
       if (finalClassification.logLevel === 'warn') {
         console.warn(
           '[uploadAndSendMedia] Falha de transporte/rede ao enviar mídia:',
           err?.message || err,
-          fallbackFailure ? `(Fallback Storage: ${fallbackFailure?.message || fallbackFailure})` : ''
+          fallbackFailure ? `(Fallback TUS: ${fallbackFailure?.message || fallbackFailure})` : ''
         );
       } else {
-        console.error('[uploadAndSendMedia] Falha crítica:', err);
+        console.error('[uploadAndSendMedia] Falha crítica:', finalErr);
       }
-      state.removeMessageLocally(contactId, pseudoId);
-      window.dispatchEvent(new CustomEvent('toast', { detail: { message: finalClassification.userMessage, type: 'error', duration: 6000 } }));
+
+      // Não apaga a bolha de vídeo/mídia da tela: marca como failed com ação de reenvio em 1 toque
+      set((s) => ({
+        contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId, resolvedInstanceId || preferredInst) ? {
+          ...c,
+          messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
+            ...m,
+            status: 'failed',
+            uploadProgress: undefined,
+            errorMessage: finalClassification.userMessage,
+            retryMediaKey: pseudoId
+          } : m)
+        } : c)
+      }));
+
+      window.dispatchEvent(new CustomEvent('toast', { detail: { message: finalClassification.userMessage, type: 'error', duration: 7000 } }));
     }
+  },
+
+  retryFailedMediaUpload: async (contactId, retryKey) => {
+    const retryStore: Map<string, any> | undefined = (globalThis as any).__chatbootPendingRetryMediaFiles;
+    const entry = retryStore?.get(retryKey);
+    if (!entry) {
+      window.dispatchEvent(new CustomEvent('toast', {
+        detail: { message: 'Arquivo original não está mais na memória da sessão. Selecione o vídeo novamente.', type: 'warning', duration: 5000 }
+      }));
+      return;
+    }
+    await get().uploadAndSendMedia(
+      entry.contactId || contactId,
+      entry.file,
+      entry.mediaType,
+      entry.instanceName,
+      entry.isPtt,
+      entry.caption,
+      { ptv: entry.ptv, viewOnce: entry.viewOnce, retryPseudoId: retryKey }
+    );
   },
 
   forwardMessage: async (targetInput, message, instanceName) => {
@@ -7976,14 +8163,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
               const nowMs = Date.now();
               const pendingOptimistic = optimisticMsgs.filter(opt => {
                 const optTime = opt.timestamp instanceof Date ? opt.timestamp.getTime() : new Date(opt.timestamp || 0).getTime();
-                const isExpired = (nowMs - optTime) > 5 * 60 * 1000;
+                const isActiveUploadOrFailed = opt.status === 'failed' || typeof opt.uploadProgress === 'number';
+                const maxLifetimeMs = isActiveUploadOrFailed ? 15 * 60 * 1000 : 5 * 60 * 1000;
+                const isExpired = (nowMs - optTime) > maxLifetimeMs;
                 if (isExpired) return false;
 
                 const optNormText = normalizeTextForCompare(opt.text);
                 const alreadyInDb = uniqueMsgs.some(dbMsg => {
                   if (opt.whatsapp_id && dbMsg.whatsapp_id === opt.whatsapp_id) return true;
-                  if (opt.mediaType && dbMsg.mediaType && opt.mediaType === dbMsg.mediaType) {
+                  if (opt.pseudoId && dbMsg.pseudoId === opt.pseudoId) return true;
+                  if (opt.mediaType && dbMsg.mediaType && opt.mediaType !== dbMsg.mediaType) return false;
+                  if (opt.mediaType) {
                     if (opt.mediaUrl && dbMsg.mediaUrl && !opt.mediaUrl.startsWith('blob:') && opt.mediaUrl === dbMsg.mediaUrl) return true;
+                    return false;
                   }
                   const dbNormText = normalizeTextForCompare(dbMsg.text);
                   if (optNormText && dbNormText && optNormText === dbNormText) return true;

@@ -4,6 +4,7 @@ import {
   buildSessionPersistencePayload,
   clearActiveCashDraftFromStorage,
   extractCashErrorMessage,
+  hasRemoteUpdatedAtConflict,
   isMissingCashTableError,
   loadActiveCashDraftFromStorage,
   shouldRetryWithMasterClient,
@@ -41,6 +42,16 @@ import {
   extractCashWhatsappNumberFromRules,
   normalizeBrazilWhatsappNumber
 } from '../utils/cashReportExportHelper.mjs';
+import {
+  PDV_API_CONFIG_RULE_PATTERN,
+  PDV_API_FILE_TYPES,
+  formatCnpjMask,
+  isValidCnpj,
+  isValidCnpjFormat,
+  normalizePdvApiConfig,
+  parsePdvApiConfigFromRules,
+  sanitizeCnpjDigits
+} from '../utils/cashPdvApiHelper.mjs';
 import { logCashReconciliationEvent, logCashUnexpectedError } from '../utils/cashDevLogger';
 import {
   CashAiAnalysis,
@@ -195,6 +206,36 @@ export async function listCashReconciliationSessions(
   return { sessions: data || [], schemaMissing: false };
 }
 
+export async function listCashSessionsForBi(
+  tenantId: string,
+  limit = 60
+): Promise<{ sessions: CashSessionRow[]; schemaMissing: boolean }> {
+  if (!tenantId) return { sessions: [], schemaMissing: false };
+  const biColumns = `${SESSION_LIST_COLUMNS}, reconciled_summary`;
+  const { data, error } = await runWithTenantClient<CashSessionRow[]>(
+    (client) =>
+      client
+        .from('cash_reconciliation_sessions')
+        .select(biColumns)
+        .eq('tenant_id', tenantId)
+        .order('reference_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .limit(limit),
+    { fallbackOnEmptyArray: true }
+  );
+
+  if (error) {
+    if (isMissingCashTableError(error)) {
+      return {
+        sessions: readLocalJson<CashSessionRow[]>(localSessionsKey(tenantId), []),
+        schemaMissing: true
+      };
+    }
+    throw new Error(extractCashErrorMessage(error, 'Erro ao carregar histórico gerencial de caixas.'));
+  }
+  return { sessions: data || [], schemaMissing: false };
+}
+
 export async function loadCashReconciliationSession(
   tenantId: string,
   sessionId: string
@@ -234,14 +275,54 @@ export async function saveCashReconciliationSession(params: {
   manualInputs: CashManualInputs;
   manualResolutions: CashResolutionAction[];
   aiAnalysis?: CashAiAnalysis | null;
+  pdvApiSource?: Record<string, unknown> | null;
   markClosed?: boolean;
   preservedClosedAt?: string | null;
+  expectedUpdatedAt?: string | null;
+  isAutoSave?: boolean;
   skipFilesSync?: boolean;
   skipItemsSync?: boolean;
-}): Promise<{ sessionId: string; schemaMissing: boolean; savedAt: string; closedAt: string | null }> {
+}): Promise<{
+  sessionId: string;
+  schemaMissing: boolean;
+  savedAt: string;
+  closedAt: string | null;
+  conflictDetected?: boolean;
+}> {
   const { sessionPayload, filePayloads, itemPayloads } = buildSessionPersistencePayload(params);
   const nowIso = new Date().toISOString();
   const isRemoteUpdate = Boolean(params.sessionId && !params.sessionId.startsWith('local_'));
+
+  // Proteção otimista multi-PC durante auto-save em background: nunca sobrescreve sessão modificada recentemente por outro PC
+  if (isRemoteUpdate && params.isAutoSave && params.expectedUpdatedAt && params.sessionId && !params.markClosed) {
+    try {
+      const checkRes = await runWithTenantClient<{ id: string; updated_at?: string; closed_at?: string | null }>(
+        (client) =>
+          client
+            .from('cash_reconciliation_sessions')
+            .select('id, updated_at, closed_at')
+            .eq('id', params.sessionId!)
+            .eq('tenant_id', params.tenantId)
+            .maybeSingle(),
+        { expectRow: true }
+      );
+      if (
+        !checkRes.error &&
+        checkRes.data?.updated_at &&
+        hasRemoteUpdatedAtConflict(params.expectedUpdatedAt, checkRes.data.updated_at)
+      ) {
+        return {
+          sessionId: params.sessionId,
+          schemaMissing: false,
+          savedAt: checkRes.data.updated_at,
+          closedAt: checkRes.data.closed_at || null,
+          conflictDetected: true
+        };
+      }
+    } catch {
+      // Se checagem falhar por esquema/rede transitória, segue fluxo normal de salvamento
+    }
+  }
 
   const writeSession = (client: typeof supabase) => {
     if (isRemoteUpdate && params.sessionId) {
@@ -250,23 +331,23 @@ export async function saveCashReconciliationSession(params: {
         .update(sessionPayload)
         .eq('id', params.sessionId)
         .eq('tenant_id', params.tenantId)
-        .select('id')
+        .select('id, updated_at')
         .maybeSingle();
     }
     return client
       .from('cash_reconciliation_sessions')
       .insert(sessionPayload)
-      .select('id')
+      .select('id, updated_at')
       .maybeSingle();
   };
 
-  let res = await runWithTenantClient<{ id: string }>(writeSession, { expectRow: true });
+  let res = await runWithTenantClient<{ id: string; updated_at?: string }>(writeSession, { expectRow: true });
   let createdFreshRow = !isRemoteUpdate;
 
   // Se o sessionId remoto não existir mais no banco (ex.: excluído), re-insere como nova sessão em vez de falhar
   if (isRemoteUpdate && !res.error && !res.data) {
-    res = await runWithTenantClient<{ id: string }>(
-      (client) => client.from('cash_reconciliation_sessions').insert(sessionPayload).select('id').maybeSingle(),
+    res = await runWithTenantClient<{ id: string; updated_at?: string }>(
+      (client) => client.from('cash_reconciliation_sessions').insert(sessionPayload).select('id, updated_at').maybeSingle(),
       { expectRow: true }
     );
     createdFreshRow = true;
@@ -290,6 +371,7 @@ export async function saveCashReconciliationSession(params: {
   }
 
   const savedSessionId = res.data.id;
+  const authoritativeSavedAt = res.data.updated_at || nowIso;
   const activeClient = res.usedFallback ? masterSupabase : supabase;
   const updatingExistingRemote = isRemoteUpdate && !createdFreshRow && savedSessionId === params.sessionId;
   const shouldSyncFiles = !updatingExistingRemote || !params.skipFilesSync;
@@ -328,7 +410,7 @@ export async function saveCashReconciliationSession(params: {
     }
   }
 
-  return { sessionId: savedSessionId, schemaMissing: false, savedAt: nowIso, closedAt: sessionPayload.closed_at || null };
+  return { sessionId: savedSessionId, schemaMissing: false, savedAt: authoritativeSavedAt, closedAt: sessionPayload.closed_at || null };
 }
 
 export async function deleteCashReconciliationSession(
@@ -570,6 +652,7 @@ async function upsertEngineSettingRule(
     targetValue: string;
     notes?: string;
     label?: string;
+    throwOnError?: boolean;
   }
 ): Promise<{ rule: CashRuleRow | null; schemaMissing: boolean }> {
   const cleanTenantId = String(tenantId || '').trim();
@@ -654,6 +737,9 @@ async function upsertEngineSettingRule(
 
     return { rule: inserted, schemaMissing: false };
   } catch (err) {
+    if (params.throwOnError) {
+      throw err;
+    }
     console.warn(`[Conferência Caixa] ${actionLabel} salva localmente; falha ao sincronizar na nuvem:`, err);
     return { rule: null, schemaMissing: false };
   }
@@ -1089,4 +1175,323 @@ export async function sendCashSummaryViaFoodNext(params: {
     });
     throw new Error(extractCashErrorMessage(err, 'Falha ao enviar resumo pelo WhatsApp FoodNext.'));
   }
+}
+
+export interface CashPdvApiConfig {
+  enabled: boolean;
+  key: string;
+  createdAt: string;
+  lastUsedAt?: string | null;
+}
+
+export interface PdvApiIngestSessionRecord {
+  sessionId: string;
+  cnpj: string;
+  referenceDate: string;
+  shiftLabel: string;
+  status: string;
+  closedAt?: string | null;
+  healthScore: number;
+  systemTotalCents: number;
+  realTotalCents: number;
+  diffCents: number;
+  ingestedViaApi: boolean;
+  filesCountFromApi: number;
+  lastIngestedAt: string;
+  reportCompleteness?: CashReportCompleteness | null;
+  files: Array<{
+    fileName: string;
+    fileType: string;
+    rowCount: number;
+    parseStatus: string;
+    periodStart?: string;
+    periodEnd?: string;
+  }>;
+  parsedFilesSnapshot?: ParsedCashFileResult[];
+}
+
+const localPdvApiKey = (tenantId: string) => `cash_recon_pdv_api_${String(tenantId || '').trim()}`;
+const DEFAULT_BACKEND_SERVER_URL = 'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io';
+
+export async function getCashPdvApiConfig(
+  tenantId: string,
+  rules?: CashRuleRow[]
+): Promise<CashPdvApiConfig> {
+  const cleanTenantId = String(tenantId || '').trim();
+  if (!cleanTenantId) return normalizePdvApiConfig(null) as CashPdvApiConfig;
+
+  const sourceRules = Array.isArray(rules)
+    ? rules
+    : ((await listCashFormulaRules(cleanTenantId)).rules || []);
+  const tenantRules = sourceRules.filter((r: CashRuleRow) => !r?.tenant_id || r.tenant_id === cleanTenantId);
+  const remoteConfig = parsePdvApiConfigFromRules(tenantRules) as CashPdvApiConfig;
+  if (remoteConfig.key || remoteConfig.enabled) {
+    writeLocalJson(localPdvApiKey(cleanTenantId), remoteConfig);
+    return remoteConfig;
+  }
+
+  const localCached = readLocalJson<Partial<CashPdvApiConfig> | null>(localPdvApiKey(cleanTenantId), null);
+  return normalizePdvApiConfig(localCached) as CashPdvApiConfig;
+}
+
+export async function saveCashPdvApiConfig(
+  tenantId: string,
+  config: CashPdvApiConfig
+): Promise<{ config: CashPdvApiConfig; rule: CashRuleRow | null }> {
+  const cleanTenantId = String(tenantId || '').trim();
+  if (!cleanTenantId) {
+    throw new Error('Empresa obrigatória para salvar configuração da API PDV.');
+  }
+
+  const normalized = normalizePdvApiConfig({
+    ...config,
+    createdAt: config.createdAt || new Date().toISOString()
+  }) as CashPdvApiConfig;
+
+  const { rule, schemaMissing } = await upsertEngineSettingRule(cleanTenantId, {
+    pattern: PDV_API_CONFIG_RULE_PATTERN,
+    targetValue: JSON.stringify(normalized),
+    notes: 'Credenciais e status da API externa de ingestão do PDV por CNPJ',
+    label: 'API PDV',
+    throwOnError: true
+  });
+
+  if (schemaMissing || !rule) {
+    throw new Error('Não foi possível salvar a chave da API PDV no banco de dados (verifique sua sessão e a tabela cash_reconciliation_rules).');
+  }
+
+  writeLocalJson(localPdvApiKey(cleanTenantId), normalized);
+
+  return { config: normalized, rule };
+}
+
+export async function saveCompanyCnpjInSettings(
+  tenantId: string,
+  cnpj: string
+): Promise<{ cnpj: string; formattedCnpj: string }> {
+  const cleanTenantId = String(tenantId || '').trim();
+  const cleanDigits = sanitizeCnpjDigits(cnpj);
+  if (!cleanTenantId) {
+    throw new Error('Empresa inválida para gravar CNPJ.');
+  }
+  if (!isValidCnpj(cleanDigits)) {
+    throw new Error('CNPJ inválido. Informe os 14 dígitos numéricos válidos da loja (dígito verificador módulo 11).');
+  }
+
+  let updatedAny = false;
+  let lastError: unknown = null;
+
+  for (const tableName of ['companies', 'tenants'] as const) {
+    try {
+      const { data: existing, error: selErr } = await masterSupabase
+        .from(tableName)
+        .select('id, settings')
+        .eq('id', cleanTenantId)
+        .maybeSingle();
+
+      if (selErr) {
+        lastError = selErr;
+        continue;
+      }
+      if (!existing) continue;
+
+      const prevSettings =
+        existing.settings && typeof existing.settings === 'object'
+          ? (existing.settings as Record<string, unknown>)
+          : {};
+      const nextSettings = {
+        ...prevSettings,
+        cnpj: cleanDigits
+      };
+
+      const { error: updErr } = await masterSupabase
+        .from(tableName)
+        .update({ settings: nextSettings })
+        .eq('id', cleanTenantId);
+
+      if (updErr) {
+        lastError = updErr;
+      } else {
+        updatedAny = true;
+      }
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  if (!updatedAny) {
+    throw new Error(
+      lastError
+        ? extractCashErrorMessage(lastError, 'Não foi possível salvar o CNPJ no cadastro da empresa.')
+        : 'Cadastro da empresa não localizado no banco para salvar o CNPJ.'
+    );
+  }
+
+  return {
+    cnpj: cleanDigits,
+    formattedCnpj: formatCnpjMask(cleanDigits)
+  };
+}
+
+export async function fetchCashSessionsByCnpj(params: {
+  tenantId: string;
+  cnpj: string;
+  apiKey?: string;
+  date?: string;
+  limit?: number;
+  includeFiles?: boolean;
+}): Promise<{
+  source: 'backend_api' | 'supabase_fallback';
+  cnpj: string;
+  records: PdvApiIngestSessionRecord[];
+  warning?: string;
+}> {
+  const cleanCnpj = sanitizeCnpjDigits(params.cnpj);
+  if (!isValidCnpjFormat(cleanCnpj)) {
+    throw new Error('CNPJ inválido para consulta (informe os 14 dígitos numéricos).');
+  }
+
+  const rawBackend =
+    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_WHATSAPP_ENGINE_URL) ||
+    DEFAULT_BACKEND_SERVER_URL;
+  const cleanHost = String(rawBackend).trim().replace(/\/+$/, '').replace(/\/api$/i, '');
+  const limit = Math.min(50, Math.max(1, Number(params.limit || 15)));
+  const qs = new URLSearchParams({
+    limit: String(limit),
+    include_files: params.includeFiles === false ? 'false' : 'true'
+  });
+  if (params.date && /^\d{4}-\d{2}-\d{2}$/.test(params.date)) {
+    qs.set('date', params.date);
+  }
+
+  const resolvedApiKey = String(params.apiKey || '').trim();
+  const authRes = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+  const userJwt = String(authRes?.data?.session?.access_token || '').trim();
+
+  let httpResponse: Response | null = null;
+  let parsedJson: Record<string, unknown> | null = null;
+
+  try {
+    httpResponse = await fetch(`${cleanHost}/api/v1/cash-reconciliation/by-cnpj/${cleanCnpj}?${qs.toString()}`, {
+      method: 'GET',
+      headers: {
+        ...(resolvedApiKey ? { 'x-api-key': resolvedApiKey } : {}),
+        ...(userJwt ? { Authorization: `Bearer ${userJwt}` } : {}),
+        ...(params.tenantId ? { 'x-tenant-id': params.tenantId } : {})
+      }
+    });
+
+    const contentType = String(httpResponse.headers.get('content-type') || '').toLowerCase();
+    parsedJson = contentType.includes('application/json')
+      ? ((await httpResponse.json().catch(() => null)) as Record<string, unknown> | null)
+      : null;
+  } catch {
+    httpResponse = null;
+    parsedJson = null;
+  }
+
+  if (httpResponse) {
+    if (httpResponse.ok && parsedJson?.ok) {
+      return {
+        source: 'backend_api',
+        cnpj: cleanCnpj,
+        records: Array.isArray(parsedJson.records)
+          ? (parsedJson.records as PdvApiIngestSessionRecord[])
+          : []
+      };
+    }
+
+    const errCode = String(parsedJson?.error_code || '');
+    const errMsg = typeof parsedJson?.error === 'string' ? parsedJson.error : '';
+
+    if (httpResponse.status === 401 || httpResponse.status === 403 || httpResponse.status === 400) {
+      throw new Error(errMsg || 'Sem permissão ou credenciais inválidas para consultar este CNPJ.');
+    }
+
+    if (httpResponse.status === 404 && errCode === 'CNPJ_NOT_FOUND') {
+      throw new Error(errMsg || `Nenhuma empresa cadastrada com o CNPJ ${formatCnpjMask(cleanCnpj)}.`);
+    }
+
+    // 404 sem error_code estruturado indica servidor ainda sem a rota publicada -> fallback Supabase direto
+    if (httpResponse.status !== 404 && errMsg) {
+      throw new Error(errMsg);
+    }
+  }
+
+  // Fallback direto no Supabase usando tenant_id + filtro pdvApiSource.cnpj apenas quando a rota backend ainda estiver offline/em deploy
+  const cleanTenantId = String(params.tenantId || '').trim();
+  if (!cleanTenantId) {
+    return {
+      source: 'supabase_fallback',
+      cnpj: cleanCnpj,
+      records: [],
+      warning: 'Endpoint API ainda não publicado neste servidor; faça Deploy Server para ativar a ingestão remota.'
+    };
+  }
+
+  let query = masterSupabase
+    .from('cash_reconciliation_sessions')
+    .select('*')
+    .eq('tenant_id', cleanTenantId);
+  if (params.date && /^\d{4}-\d{2}-\d{2}$/.test(params.date)) {
+    query = query.eq('reference_date', params.date);
+  }
+  const { data: rows, error: dbErr } = await query
+    .order('reference_date', { ascending: false })
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (dbErr) {
+    throw new Error(extractCashErrorMessage(dbErr, 'Erro ao consultar fechamentos pelo CNPJ.'));
+  }
+
+  const list = Array.isArray(rows) ? (rows as CashSessionRow[]) : [];
+  const cnpjMatched = list.filter((s) => {
+    const sum = (s.reconciled_summary || {}) as ReconciledSummarySnapshot & {
+      pdvApiSource?: { cnpj?: string };
+    };
+    return !sum.pdvApiSource?.cnpj || sanitizeCnpjDigits(sum.pdvApiSource.cnpj) === cleanCnpj;
+  });
+
+  const records: PdvApiIngestSessionRecord[] = cnpjMatched.map((sess) => {
+    const sum = (sess.reconciled_summary || {}) as ReconciledSummarySnapshot & {
+      pdvApiSource?: { cnpj?: string; filesCountFromApi?: number; lastIngestedAt?: string };
+    };
+    const snap = Array.isArray(sum.parsedFilesSnapshot) ? sum.parsedFilesSnapshot : [];
+    const pdvMeta = sum.pdvApiSource;
+    return {
+      sessionId: sess.id,
+      cnpj: pdvMeta?.cnpj || cleanCnpj,
+      referenceDate: sess.reference_date,
+      shiftLabel: sess.shift_label || 'Diário',
+      status: sess.status,
+      closedAt: sess.closed_at || null,
+      healthScore: Number(sess.health_score ?? 0),
+      systemTotalCents: Number(sess.system_total_cents || 0),
+      realTotalCents: Number(sess.real_total_cents || 0),
+      diffCents: Number(sess.diff_cents || 0),
+      ingestedViaApi: Boolean(pdvMeta),
+      filesCountFromApi: Number(
+        pdvMeta?.filesCountFromApi ?? snap.filter((f) => PDV_API_FILE_TYPES.has(f.fileType)).length
+      ),
+      lastIngestedAt: pdvMeta?.lastIngestedAt || sess.updated_at || sess.created_at || '',
+      reportCompleteness: sum.reportCompleteness || null,
+      files: snap.map((f) => ({
+        fileName: f.fileName,
+        fileType: f.fileType,
+        rowCount: Array.isArray(f.rows) ? f.rows.length : 0,
+        parseStatus: f.status || 'ok',
+        periodStart: f.periodStart || '',
+        periodEnd: f.periodEnd || ''
+      })),
+      ...(params.includeFiles !== false ? { parsedFilesSnapshot: snap } : {})
+    };
+  });
+
+  return {
+    source: 'supabase_fallback',
+    cnpj: cleanCnpj,
+    records,
+    warning: 'Exibindo dados diretamente do Supabase para este CNPJ (endpoint API Node responde ao vivo após Deploy Server).'
+  };
 }

@@ -6,11 +6,17 @@ import {
   isAuthTokenRefreshUrl,
   probeFileReadable,
   resolveSupabaseRetryPolicy,
+  resolveSupabaseRequestTimeoutMs,
   resolveSupabaseCircuitPolicy,
   createSupabaseCircuitBreaker,
   fetchWithTimeoutSignal,
   runFileUploadQueue,
-  sendMultipartWithRetry
+  sendMultipartWithRetry,
+  resolveMediaTypeFromFile,
+  resolveSafeMediaMimeType,
+  resolveSafeMediaFileName,
+  shouldPreferResumableMediaUpload,
+  uploadFileViaTusResumable
 } from './mediaUploadResilience.mjs';
 
 test('resolveSupabaseRetryPolicy corta retentativas quando offline ou sinal abortado', () => {
@@ -284,4 +290,109 @@ test('fetchWithTimeoutSignal aborta conexões IPv4 presas dentro do timeout sem 
     (err) => err?.isInternalFetchTimeout === true && err?.name === 'TimeoutError'
   );
   assert.ok(seenSignal?.aborted);
+});
+
+test('resolveMediaTypeFromFile, resolveSafeMediaMimeType e shouldPreferResumableMediaUpload tratam vídeos mobile sem MIME e .MOV do iPhone', () => {
+  assert.equal(resolveMediaTypeFromFile({ name: 'IMG_4021.MOV', type: '' }), 'video');
+  assert.equal(resolveMediaTypeFromFile({ name: 'VID_20261209.mp4', type: 'application/octet-stream' }), 'video');
+  assert.equal(resolveMediaTypeFromFile({ name: 'clip.webm', type: '' }), 'video');
+  assert.equal(resolveMediaTypeFromFile({ name: 'foto.HEIC', type: '' }), 'image');
+  assert.equal(resolveMediaTypeFromFile({ name: 'nota.pdf', type: 'application/pdf' }), 'document');
+
+  assert.equal(resolveSafeMediaMimeType({ name: 'IMG_4021.MOV', type: '' }, 'video'), 'video/mp4');
+  assert.equal(resolveSafeMediaMimeType({ name: 'IMG_4021.MOV', type: 'video/quicktime' }, 'video'), 'video/quicktime');
+  assert.equal(resolveSafeMediaFileName({ name: 'camera_video', type: 'video/mp4' }, 'video'), 'camera_video.mp4');
+  assert.equal(resolveSafeMediaFileName({ name: 'IMG 10 (1).MOV', type: 'video/quicktime' }, 'video'), 'IMG_10__1_.MOV');
+
+  assert.equal(shouldPreferResumableMediaUpload({ size: 900 * 1024 }, 'video'), true);
+  assert.equal(shouldPreferResumableMediaUpload({ size: 6 * 1024 * 1024 }, 'image'), true);
+  assert.equal(shouldPreferResumableMediaUpload({ size: 900 * 1024 }, 'image'), false);
+  assert.equal(
+    resolveSupabaseRequestTimeoutMs({
+      url: 'https://yzbxsxabzncdzuxvlppt.supabase.co/storage/v1/object/chat_media/test.mp4',
+      method: 'POST'
+    }),
+    120000
+  );
+});
+
+test('uploadFileViaTusResumable envia em chunks de 6MB, reporta progresso e retoma do offset após falha de rede', async () => {
+  const totalBytes = 14 * 1024 * 1024; // 14 MB -> 6 + 6 + 2 MB
+  const fakePayload = new Uint8Array(totalBytes);
+  const mockFile = {
+    name: 'video_celular.mp4',
+    type: 'video/mp4',
+    size: totalBytes,
+    slice(start, end) {
+      const sub = fakePayload.subarray(start, end);
+      return {
+        size: sub.byteLength,
+        async arrayBuffer() {
+          return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength);
+        }
+      };
+    }
+  };
+
+  let serverOffset = 0;
+  let patchCount = 0;
+  let headCount = 0;
+  const progressEvents = [];
+
+  const mockFetch = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase();
+    if (method === 'POST') {
+      assert.ok(url.endsWith('/storage/v1/upload/resumable'));
+      assert.equal(init.headers['Tus-Resumable'], '1.0.0');
+      assert.equal(init.headers['Upload-Length'], String(totalBytes));
+      return new Response('', {
+        status: 201,
+        headers: { Location: '/storage/v1/upload/resumable/upload-session-1' }
+      });
+    }
+    if (method === 'HEAD') {
+      headCount += 1;
+      return new Response('', {
+        status: 200,
+        headers: { 'Upload-Offset': String(serverOffset) }
+      });
+    }
+    if (method === 'PATCH') {
+      patchCount += 1;
+      const offset = Number(init.headers['Upload-Offset']);
+      assert.equal(offset, serverOffset);
+      // Simula queda de 4G no 2º chunk antes de concluir
+      if (patchCount === 2) {
+        throw new TypeError('Failed to fetch');
+      }
+      const bytesLen = init.body?.byteLength || 0;
+      serverOffset += bytesLen;
+      return new Response(null, {
+        status: 204,
+        headers: { 'Upload-Offset': String(serverOffset) }
+      });
+    }
+    throw new Error('Unexpected method ' + method);
+  };
+
+  const result = await uploadFileViaTusResumable({
+    file: mockFile,
+    storagePath: 'tenant_1/inst_1/jid/video_celular.mp4',
+    supabaseUrl: 'https://proj.supabase.co',
+    authToken: 'user-jwt',
+    anonKey: 'anon-key',
+    fetchFn: mockFetch,
+    isOfflineFn: () => false,
+    waitFn: async () => {},
+    onProgress: (p) => progressEvents.push(p.percent)
+  });
+
+  assert.equal(serverOffset, totalBytes);
+  assert.equal(headCount, 1);
+  assert.equal(patchCount, 4); // 1º ok, 2º falhou, 3º retomou chunk 2, 4º chunk final
+  assert.equal(progressEvents[progressEvents.length - 1], 100);
+  assert.equal(
+    result.publicUrl,
+    'https://proj.supabase.co/storage/v1/object/public/chat_media/tenant_1/inst_1/jid/video_celular.mp4'
+  );
 });

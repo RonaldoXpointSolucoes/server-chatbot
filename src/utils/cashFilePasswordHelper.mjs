@@ -92,7 +92,8 @@ export function formatSavedPasswordLabel(patternOrKey, notes = '') {
 
 const INTERNAL_ENGINE_SETTING_PATTERNS = new Set([
   'company_routine:profile',
-  'whatsapp_notify:phone'
+  'whatsapp_notify:phone',
+  'pdv_api:config'
 ]);
 
 export function isFilePasswordRule(rule) {
@@ -103,7 +104,7 @@ export function isInternalCashSettingRule(rule) {
   if (!rule) return false;
   if (isFilePasswordRule(rule)) return true;
   const pattern = String(rule.pattern || '').trim();
-  return INTERNAL_ENGINE_SETTING_PATTERNS.has(pattern);
+  return INTERNAL_ENGINE_SETTING_PATTERNS.has(pattern) || pattern.startsWith('pdv_api:');
 }
 
 export function filterVisibleFormulaRules(rules = []) {

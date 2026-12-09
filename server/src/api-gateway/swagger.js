@@ -48,7 +48,10 @@ Esta documentação interativa (Swagger) permite que você teste as rotas de con
       }
     ],
   },
-  apis: [path.join(__dirname, './public-rest.js')], 
+  apis: [
+    path.join(__dirname, './public-rest.js'),
+    path.join(__dirname, './cash-reconciliation.js')
+  ], 
 };
 
 const specs = swaggerJsdoc(options);

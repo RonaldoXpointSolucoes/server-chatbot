@@ -25,7 +25,8 @@ import {
   Zap,
   Microscope,
   MoreHorizontal,
-  GraduationCap
+  GraduationCap,
+  PlugZap
 } from 'lucide-react';
 import { useChatStore } from '../store/chatStore';
 import { parseUploadedCashFile } from '../utils/cashFileParsers.mjs';
@@ -67,6 +68,8 @@ import {
   clearPendingClosedPatchFromStorage,
   buildCashDraftSyncSignature,
   shouldPreferLocalDraftOverSession,
+  resolveSessionRecoveryCandidate,
+  hasCloudSessionNewerVersion,
   reprocessParsedFilesForRecalculation,
   formatDateBr,
   formatDateHeaderBadge,
@@ -78,6 +81,7 @@ import {
   CashRuleRow,
   CashSessionRow,
   listCashReconciliationSessions,
+  listCashSessionsForBi,
   loadCashReconciliationSession,
   saveCashReconciliationSession,
   deleteCashReconciliationSession,
@@ -94,8 +98,17 @@ import {
   saveCompanyCashRoutine,
   getCompanyCashAgenda,
   saveCompanyCashAgenda,
-  sendCashSummaryViaFoodNext
+  sendCashSummaryViaFoodNext,
+  CashPdvApiConfig,
+  PdvApiIngestSessionRecord,
+  fetchCashSessionsByCnpj
 } from '../services/cashReconciliationService';
+import {
+  extractCompanyCnpj,
+  formatCnpjMask,
+  mergePdvApiParsedFiles,
+  parsePdvApiConfigFromRules
+} from '../utils/cashPdvApiHelper.mjs';
 import {
   buildAgendaSettlementManualResolution,
   buildSettlementAdjustmentFromReceipt,
@@ -117,6 +130,7 @@ import { CashHealthDashboard } from '../components/cash-reconciliation/CashHealt
 import { CashGeneralDiffModal, GeneralDiffTabKey } from '../components/cash-reconciliation/CashGeneralDiffModal';
 import { CashHealthRoadmapModal } from '../components/cash-reconciliation/CashHealthRoadmapModal';
 import { CashReconciliationWorkbench, CashWorkbenchTabKey } from '../components/cash-reconciliation/CashReconciliationWorkbench';
+import { OwnerIntelSectionKey } from '../components/cash-reconciliation/CashOwnerIntelligencePanel';
 import { CashSummaryUrgencyPanel } from '../components/cash-reconciliation/CashSummaryUrgencyPanel';
 import { CashTrainingModal } from '../components/cash-reconciliation/CashTrainingModal';
 import { CashTrainingLessonSpec } from '../components/cash-reconciliation/CashTrainingStage';
@@ -134,6 +148,7 @@ import {
 import { CashDashboardOverview } from '../components/cash-reconciliation/CashDashboardOverview';
 import { CashWhatsappSendModal } from '../components/cash-reconciliation/CashWhatsappSendModal';
 import { CashDeleteConfirmModal } from '../components/cash-reconciliation/CashDeleteConfirmModal';
+import { CashPdvApiModal } from '../components/cash-reconciliation/CashPdvApiModal';
 import { CashPendingAgendaBanner } from '../components/cash-reconciliation/CashPendingAgendaBanner';
 import { CashAgendaInitialDraft, CashPendingAgendaModal } from '../components/cash-reconciliation/CashPendingAgendaModal';
 import {
@@ -165,6 +180,7 @@ interface WhatsappModalState {
 interface ResolvedExportPayload {
   session: CashSessionRow | null;
   result: CashReconciliationResult | null;
+  parsedFiles?: ParsedCashFileResult[];
   storeName: string;
   manualInputs: CashManualInputs;
   referenceDate: string;
@@ -215,9 +231,23 @@ export default function CashReconciliationPage() {
     tab: CashWorkbenchTabKey;
     nonce: number;
   } | null>(null);
+  const [requestedOwnerSection, setRequestedOwnerSection] = useState<{
+    section: OwnerIntelSectionKey;
+    nonce: number;
+  } | null>(null);
+  const [biSessions, setBiSessions] = useState<CashSessionRow[]>([]);
+  const [isLoadingBiSessions, setIsLoadingBiSessions] = useState(false);
+  const [biSessionsError, setBiSessionsError] = useState<string | null>(null);
+  const biSessionsLoadedRef = useRef(false);
   const [moreActionsOpen, setMoreActionsOpen] = useState(false);
   const moreActionsRef = useRef<HTMLDivElement>(null);
   const [trainingOpen, setTrainingOpen] = useState(false);
+  const [pdvApiModalOpen, setPdvApiModalOpen] = useState(false);
+  const [isPullingFromPdv, setIsPullingFromPdv] = useState(false);
+  const [customCompanyCnpj, setCustomCompanyCnpj] = useState<string>('');
+  const [pdvApiSourceMeta, setPdvApiSourceMeta] = useState<Record<string, unknown> | null>(null);
+  const pdvApiSourceMetaRef = useRef<Record<string, unknown> | null>(null);
+  pdvApiSourceMetaRef.current = pdvApiSourceMeta;
   const [trainingProgressBadge, setTrainingProgressBadge] = useState<{ completed: number; total: number }>(() => {
     const overview = getTrainingCatalogOverview();
     const initial = loadCashTrainingProgress(
@@ -240,6 +270,17 @@ export default function CashReconciliationPage() {
   const [sessions, setSessions] = useState<CashSessionRow[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [rules, setRules] = useState<CashRuleRow[]>([]);
+  const pdvApiConfig = useMemo(
+    () => parsePdvApiConfigFromRules(rules) as CashPdvApiConfig,
+    [rules]
+  );
+  const companyCnpj = useMemo(
+    () => customCompanyCnpj || extractCompanyCnpj(storeTenantSettings) || '',
+    [customCompanyCnpj, storeTenantSettings]
+  );
+  useEffect(() => {
+    setCustomCompanyCnpj('');
+  }, [tenantId]);
   const [localSavedPasswords, setLocalSavedPasswords] = useState<SavedCashFilePassword[]>([]);
   const [localRoutineOverride, setLocalRoutineOverride] = useState<CompanyCashRoutineProfile | null>(null);
   const [openChecklistNonce, setOpenChecklistNonce] = useState<number>(0);
@@ -284,6 +325,10 @@ export default function CashReconciliationPage() {
 
   const activeTenantRef = useRef<string>('');
   activeTenantRef.current = tenantId;
+  const viewModeRef = useRef<CashViewMode>(viewMode);
+  viewModeRef.current = viewMode;
+  const isProcessingFilesRef = useRef<boolean>(false);
+  isProcessingFilesRef.current = isProcessingFiles;
   const filesRef = useRef<UploadedCashFileItem[]>([]);
   filesRef.current = files;
   const activeSessionIdRef = useRef<string | null>(null);
@@ -310,6 +355,10 @@ export default function CashReconciliationPage() {
   const autoSaveInFlightRef = useRef<boolean>(false);
   const autoSaveQueuedRef = useRef<boolean>(false);
   const autoSaveDirtyRef = useRef<boolean>(false);
+  const baseCloudUpdatedAtRef = useRef<string | null>(null);
+  const localDraftEditedAtRef = useRef<string | null>(null);
+  const lastCloudFreshnessCheckRef = useRef<number>(0);
+  const applyLoadedSessionRef = useRef<((session: CashSessionRow) => void) | null>(null);
 
   const rulesConfig = useMemo(() => mergeCompanyFormulaRules(rules), [rules]);
   const savedFilePasswords = useMemo(
@@ -570,14 +619,25 @@ export default function CashReconciliationPage() {
     }
     autoSaveQueuedRef.current = false;
     autoSaveDirtyRef.current = false;
+    baseCloudUpdatedAtRef.current = null;
+    localDraftEditedAtRef.current = null;
     lastSyncedCloudSigRef.current = { sessionId: null, filesSig: '', resolutionsSig: '', stateSig: '' };
   }, []);
 
   const persistLocalSafetySnapshot = useCallback((pendingCloudSync: boolean) => {
     const reqTenantId = activeTenantRef.current;
     if (!reqTenantId || typeof window === 'undefined') return;
+    if (pendingCloudSync) {
+      localDraftEditedAtRef.current = new Date().toISOString();
+    }
+    const resolvedUpdatedAt = pendingCloudSync
+      ? localDraftEditedAtRef.current || new Date().toISOString()
+      : localDraftEditedAtRef.current || baseCloudUpdatedAtRef.current || new Date().toISOString();
+
     const payload = {
       activeSessionId: activeSessionIdRef.current,
+      baseCloudUpdatedAt: baseCloudUpdatedAtRef.current,
+      updatedAt: resolvedUpdatedAt,
       files: filesRef.current,
       manualInputs: manualInputsRef.current,
       manualResolutions: manualResolutionsRef.current,
@@ -702,19 +762,44 @@ export default function CashReconciliationPage() {
           manualInputs: currentInputs,
           manualResolutions: currentResolutions,
           aiAnalysis: currentAi,
+          pdvApiSource: pdvApiSourceMetaRef.current,
           markClosed: wasClosed,
           preservedClosedAt,
+          expectedUpdatedAt: baseCloudUpdatedAtRef.current,
+          isAutoSave: true,
           skipFilesSync: canSkipFiles,
           skipItemsSync: canSkipItems
         });
 
         if (activeTenantRef.current !== reqTenantId) break;
 
+        if (res.conflictDetected && targetSessionId) {
+          autoSaveQueuedRef.current = false;
+          persistLocalSafetySnapshot(true);
+          try {
+            const freshSession = await loadCashReconciliationSession(reqTenantId, targetSessionId);
+            if (activeTenantRef.current !== reqTenantId) break;
+            if (freshSession && applyLoadedSessionRef.current) {
+              applyLoadedSessionRef.current(freshSession);
+              notifyToast(
+                'Outro computador atualizou esta conferência na nuvem; os arquivos foram sincronizados sem perda.',
+                'info'
+              );
+            }
+          } catch {
+            // Mantém rascunho local como segurança em caso de falha momentânea ao recarregar
+          }
+          break;
+        }
+
         if (wasClosed) {
           closedSessionIdsRef.current.add(res.sessionId);
         } else {
           closedSessionIdsRef.current.delete(res.sessionId);
         }
+
+        baseCloudUpdatedAtRef.current = res.savedAt || baseCloudUpdatedAtRef.current;
+        localDraftEditedAtRef.current = res.savedAt || localDraftEditedAtRef.current;
 
         const syncedSigForSavedState = buildCashDraftSyncSignature({
           activeSessionId: res.sessionId,
@@ -756,6 +841,7 @@ export default function CashReconciliationPage() {
             : summaryRow;
           return [merged, ...prev.filter((s) => s.id !== res.sessionId)];
         });
+        biSessionsLoadedRef.current = false;
 
         if (postSig.stateSignature === syncedSigForSavedState.stateSignature) {
           autoSaveDirtyRef.current = false;
@@ -806,6 +892,9 @@ export default function CashReconciliationPage() {
     setLocalAgendaOverride(null);
     setLocalSavedWhatsapp('');
     setSessions([]);
+    setBiSessions([]);
+    setBiSessionsError(null);
+    biSessionsLoadedRef.current = false;
     setRules([]);
     setSchemaMissing(false);
     setSelectedMirrorKey(null);
@@ -827,6 +916,8 @@ export default function CashReconciliationPage() {
 
     const draft = loadActiveCashDraftFromStorage(window.localStorage, tenantId);
     if (draft && Array.isArray(draft.files) && draft.files.length > 0) {
+      baseCloudUpdatedAtRef.current = draft.baseCloudUpdatedAt || null;
+      localDraftEditedAtRef.current = draft.updatedAt || null;
       setFiles(draft.files);
       setActiveSessionId(draft.activeSessionId || null);
       setManualInputs(draft.manualInputs || {});
@@ -846,13 +937,14 @@ export default function CashReconciliationPage() {
           resolutionsSig: synced.resolutionsSignature,
           stateSig: synced.stateSignature
         };
-        setAutoSaveState({ status: 'saved', lastSavedAt: draft.updatedAt || null });
+        setAutoSaveState({ status: 'saved', lastSavedAt: draft.baseCloudUpdatedAt || draft.updatedAt || null });
       } else {
-        setAutoSaveState({ status: 'pending', lastSavedAt: draft.updatedAt || null });
+        setAutoSaveState({ status: 'pending', lastSavedAt: draft.baseCloudUpdatedAt || draft.updatedAt || null });
       }
     } else {
       setFiles([]);
       setActiveSessionId(null);
+      setPdvApiSourceMeta(null);
       setManualInputs({});
       setManualResolutions([]);
       setAiAnalysis(null);
@@ -862,9 +954,10 @@ export default function CashReconciliationPage() {
     setHydratedTenantId(tenantId);
   }, [tenantId, resetAutoSaveTracking]);
 
-  // Preenche por padrão Só Sangria (R$ 0,00) na gaveta e Pendentes REAL = SISTEMA em conferências abertas
+  // Preenche por padrão Só Sangria (R$ 0,00) na gaveta e Pendentes REAL = SISTEMA apenas quando o workspace está aberto em edição
   useEffect(() => {
     if (!tenantId || hydratedTenantId !== tenantId) return;
+    if (viewMode !== 'workspace') return;
     if (!reconciliationResult || isActiveSessionClosed) return;
     const defaultPatch = buildDefaultManualInputsPatch(manualInputs, reconciliationResult, {
       isClosedSession: isActiveSessionClosed
@@ -876,7 +969,7 @@ export default function CashReconciliationPage() {
       });
       return nextPatch ? { ...prev, ...nextPatch } : prev;
     });
-  }, [tenantId, hydratedTenantId, isActiveSessionClosed, reconciliationResult, manualInputs]);
+  }, [tenantId, hydratedTenantId, viewMode, isActiveSessionClosed, reconciliationResult, manualInputs]);
 
   // Auto-save contínuo (local imediato com fallback + nuvem Supabase com debounce) sempre que qualquer dado muda
   useEffect(() => {
@@ -916,9 +1009,19 @@ export default function CashReconciliationPage() {
       return;
     }
 
+    // No Dashboard, não dispara re-sync nem sobrescreve updatedAt de sessão remota em cache até que a conferência seja aberta/validada com a nuvem
+    if (viewMode !== 'workspace' && activeSessionId && !activeSessionId.startsWith('local_')) {
+      return;
+    }
+
     autoSaveDirtyRef.current = true;
     persistLocalSafetySnapshot(true);
     setAutoSaveState((prev) => (prev.status === 'saving' ? prev : { ...prev, status: 'pending' }));
+
+    const filesChanged =
+      !activeSessionId ||
+      lastSyncedCloudSigRef.current.sessionId !== activeSessionId ||
+      lastSyncedCloudSigRef.current.filesSig !== sig.filesSignature;
 
     if (autoSaveTimerRef.current !== null) {
       window.clearTimeout(autoSaveTimerRef.current);
@@ -926,10 +1029,11 @@ export default function CashReconciliationPage() {
     autoSaveTimerRef.current = window.setTimeout(() => {
       autoSaveTimerRef.current = null;
       void runBackgroundCloudSync();
-    }, 1100);
+    }, filesChanged ? 350 : 1100);
   }, [
     tenantId,
     hydratedTenantId,
+    viewMode,
     isActiveSessionClosed,
     activeSessionId,
     files,
@@ -990,6 +1094,8 @@ export default function CashReconciliationPage() {
     }
     setActiveSessionId(session.id);
     const snap = session.reconciled_summary || {};
+    const rawMeta = (snap as { pdvApiSource?: Record<string, unknown> | null }).pdvApiSource;
+    setPdvApiSourceMeta(rawMeta && typeof rawMeta === 'object' ? rawMeta : null);
     const restoredFiles: UploadedCashFileItem[] = (snap.parsedFilesSnapshot || []).map((pf: ParsedCashFileResult, idx: number) => ({
       id: `saved_${session.id}_${idx}`,
       fileName: pf.fileName,
@@ -1009,32 +1115,48 @@ export default function CashReconciliationPage() {
     let effectiveResolutions = restoredResolutions;
     let effectiveAi = restoredAi;
     let recoveredPending = false;
+    let multiPcMerged = false;
+    let staleLocalDiscarded = false;
+
+    const cloudAuthoritativeTs = session.updated_at || session.closed_at || session.created_at || null;
+    baseCloudUpdatedAtRef.current = cloudAuthoritativeTs;
 
     if (typeof window !== 'undefined' && tenantId) {
       const localActive = loadActiveCashDraftFromStorage(window.localStorage, tenantId);
       const localClosedPatch = loadPendingClosedPatchFromStorage(window.localStorage, tenantId, session.id);
-      const recoveryCandidate = shouldPreferLocalDraftOverSession(localClosedPatch, session)
+      const preferredDraft = shouldPreferLocalDraftOverSession(localClosedPatch, session)
         ? localClosedPatch
-        : shouldPreferLocalDraftOverSession(localActive, session)
-          ? localActive
-          : null;
+        : localActive;
 
-      if (recoveryCandidate) {
-        recoveredPending = true;
-        if (Array.isArray(recoveryCandidate.files) && recoveryCandidate.files.length > 0 && !recoveryCandidate.compactedForQuota) {
-          effectiveFiles = recoveryCandidate.files;
-        }
-        if (recoveryCandidate.manualInputs) effectiveInputs = recoveryCandidate.manualInputs;
-        if (Array.isArray(recoveryCandidate.manualResolutions)) effectiveResolutions = recoveryCandidate.manualResolutions;
-        if (recoveryCandidate.aiAnalysis !== undefined) effectiveAi = recoveryCandidate.aiAnalysis;
+      const resolved = resolveSessionRecoveryCandidate(preferredDraft, session);
+      effectiveFiles = resolved.files as UploadedCashFileItem[];
+      effectiveInputs = resolved.manualInputs as CashManualInputs;
+      effectiveResolutions = resolved.manualResolutions as CashResolutionAction[];
+      effectiveAi = resolved.aiAnalysis as CashAiAnalysis | null;
+      recoveredPending = Boolean(resolved.recoveredPending);
+      multiPcMerged = Boolean(resolved.multiPcMerged);
+      staleLocalDiscarded = Boolean(resolved.staleLocalDiscarded);
+
+      if (staleLocalDiscarded && localActive?.activeSessionId === session.id) {
+        clearActiveCashDraftFromStorage(window.localStorage, tenantId);
+      }
+      if (!recoveredPending && localClosedPatch?.activeSessionId === session.id) {
+        clearPendingClosedPatchFromStorage(window.localStorage, tenantId, session.id);
       }
     }
 
     if (recoveredPending) {
+      localDraftEditedAtRef.current = new Date().toISOString();
       lastSyncedCloudSigRef.current = { sessionId: null, filesSig: '', resolutionsSig: '', stateSig: '' };
-      setAutoSaveState({ status: 'pending', lastSavedAt: session.updated_at || session.closed_at || session.created_at || null });
-      notifyToast('Alterações locais pendentes desta conferência foram recuperadas e estão sincronizando.', 'info');
+      setAutoSaveState({ status: 'pending', lastSavedAt: cloudAuthoritativeTs });
+      notifyToast(
+        multiPcMerged
+          ? 'Outro computador atualizou esta conferência na nuvem; os arquivos mais recentes foram preservados junto às suas alterações.'
+          : 'Alterações locais pendentes desta conferência foram recuperadas e estão sincronizando.',
+        'info'
+      );
     } else {
+      localDraftEditedAtRef.current = cloudAuthoritativeTs;
       const synced = buildCashDraftSyncSignature({
         activeSessionId: session.id,
         files: effectiveFiles,
@@ -1050,8 +1172,20 @@ export default function CashReconciliationPage() {
       };
       setAutoSaveState({
         status: 'saved',
-        lastSavedAt: session.updated_at || session.closed_at || session.created_at || null
+        lastSavedAt: cloudAuthoritativeTs
       });
+      if (typeof window !== 'undefined' && tenantId && !session.closed_at) {
+        saveActiveCashDraftToStorage(window.localStorage, tenantId, {
+          activeSessionId: session.id,
+          baseCloudUpdatedAt: cloudAuthoritativeTs,
+          updatedAt: cloudAuthoritativeTs,
+          files: effectiveFiles,
+          manualInputs: effectiveInputs,
+          manualResolutions: effectiveResolutions,
+          aiAnalysis: effectiveAi,
+          pendingCloudSync: false
+        });
+      }
     }
 
     setFiles(effectiveFiles);
@@ -1063,6 +1197,7 @@ export default function CashReconciliationPage() {
     setRejectedCrossDaySugIds([]);
     setWorkbenchResetKey((k) => k + 1);
   }, [tenantId]);
+  applyLoadedSessionRef.current = applyLoadedSession;
 
   const loadTenantData = useCallback(async () => {
     if (!tenantId) return;
@@ -1076,6 +1211,61 @@ export default function CashReconciliationPage() {
       setSessions(sessRes.sessions);
       setRules(rulesRes.rules);
       setSchemaMissing(sessRes.schemaMissing || rulesRes.schemaMissing);
+
+      // Sincronização multi-PC: invalida cache velho no Dashboard ou atualiza workspace se outro PC salvou versão mais nova na nuvem
+      if (typeof window !== 'undefined' && !sessRes.schemaMissing && sessRes.sessions.length > 0) {
+        const localDraft = loadActiveCashDraftFromStorage(window.localStorage, reqTenantId);
+        const targetSessionId = activeSessionIdRef.current || localDraft?.activeSessionId || null;
+        const matchedCloud = targetSessionId
+          ? sessRes.sessions.find((s) => s.id === targetSessionId) || null
+          : null;
+
+        if (matchedCloud) {
+          if (viewModeRef.current === 'dashboard' && localDraft && localDraft.activeSessionId === matchedCloud.id) {
+            if (hasCloudSessionNewerVersion(localDraft, matchedCloud) && !shouldPreferLocalDraftOverSession(localDraft, matchedCloud)) {
+              clearActiveCashDraftFromStorage(window.localStorage, reqTenantId);
+              if (activeSessionIdRef.current === matchedCloud.id) {
+                resetAutoSaveTracking();
+                setActiveSessionId(null);
+                setPdvApiSourceMeta(null);
+                setFiles([]);
+                setManualInputs({});
+                setManualResolutions([]);
+                setAiAnalysis(null);
+              }
+            }
+          } else if (
+            viewModeRef.current === 'workspace' &&
+            activeSessionIdRef.current === matchedCloud.id &&
+            !autoSaveDirtyRef.current &&
+            !autoSaveInFlightRef.current &&
+            !isProcessingFilesRef.current
+          ) {
+            const knownBase =
+              baseCloudUpdatedAtRef.current || localDraft?.baseCloudUpdatedAt || localDraft?.updatedAt || '';
+            if (knownBase && hasCloudSessionNewerVersion(knownBase, matchedCloud)) {
+              try {
+                const freshFull = await loadCashReconciliationSession(reqTenantId, matchedCloud.id);
+                if (
+                  activeTenantRef.current === reqTenantId &&
+                  freshFull &&
+                  viewModeRef.current === 'workspace' &&
+                  activeSessionIdRef.current === matchedCloud.id &&
+                  !autoSaveDirtyRef.current
+                ) {
+                  applyLoadedSession(freshFull);
+                  notifyToast(
+                    'Atualização detectada de outro computador — arquivos desta conferência sincronizados com a nuvem.',
+                    'info'
+                  );
+                }
+              } catch {
+                // Silencioso no refresh em background
+              }
+            }
+          }
+        }
+      }
 
       // Aprende rotina inicial a partir de até 4 sessões recentes quando a empresa ainda não possui bancos aprendidos
       const loadedProfile = getCompanyCashRoutine(reqTenantId, rulesRes.rules);
@@ -1133,11 +1323,29 @@ export default function CashReconciliationPage() {
         tenantId: reqTenantId
       });
     }
-  }, [tenantId]);
+  }, [tenantId, applyLoadedSession, resetAutoSaveTracking]);
 
   useEffect(() => {
     void loadTenantData();
   }, [loadTenantData]);
+
+  // Verifica atualizações da nuvem ao retornar para a aba/janela (evita cache obsoleto entre múltiplos PCs)
+  useEffect(() => {
+    if (!tenantId || typeof window === 'undefined' || typeof document === 'undefined') return;
+    const checkCloudFreshness = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastCloudFreshnessCheckRef.current < 8000) return;
+      lastCloudFreshnessCheckRef.current = now;
+      void loadTenantData();
+    };
+    window.addEventListener('focus', checkCloudFreshness);
+    document.addEventListener('visibilitychange', checkCloudFreshness);
+    return () => {
+      window.removeEventListener('focus', checkCloudFreshness);
+      document.removeEventListener('visibilitychange', checkCloudFreshness);
+    };
+  }, [tenantId, loadTenantData]);
 
   const applyRoutineLearning = useCallback(
     async (
@@ -1483,6 +1691,7 @@ export default function CashReconciliationPage() {
     }
     setPasswordModalFileId(null);
     setActiveSessionId(null);
+    setPdvApiSourceMeta(null);
     setFiles([]);
     setManualInputs({});
     setManualResolutions([]);
@@ -1525,6 +1734,119 @@ export default function CashReconciliationPage() {
     }
   };
 
+  const handleLoadSessionFromApi = async (
+    record: PdvApiIngestSessionRecord,
+    mode: 'open' | 'merge'
+  ) => {
+    if (mode === 'merge' && Array.isArray(record.parsedFilesSnapshot) && record.parsedFilesSnapshot.length > 0) {
+      if (isActiveSessionClosedRef.current) {
+        notifyToast(
+          'O caixa aberto na tela já está fechado e protegido contra alterações. Clique em "Abrir Caixa" para visualizar os dados da API sem alterar este fechamento.',
+          'error'
+        );
+        return;
+      }
+
+      const mergedRes = mergePdvApiParsedFiles(
+        filesRef.current.map((f) => f.parsed),
+        record.parsedFilesSnapshot
+      );
+      const nextItems: UploadedCashFileItem[] = (mergedRes.mergedFiles as ParsedCashFileResult[]).map((pf, idx) => {
+        const existing = filesRef.current.find(
+          (ex) => ex.fileName === pf.fileName && ex.parsed?.fileType === pf.fileType
+        );
+        return {
+          id: existing?.id || `api_${Date.now()}_${idx}`,
+          fileName: pf.fileName,
+          fileSizeBytes: Number(pf.fileSizeBytes || existing?.fileSizeBytes || 0),
+          parsed: pf
+        };
+      });
+      if (!activeSessionIdRef.current && record.status === 'draft' && !record.closedAt) {
+        setActiveSessionId(record.sessionId);
+      }
+      if (record.ingestedViaApi) {
+        setPdvApiSourceMeta({
+          cnpj: record.cnpj,
+          filesCountFromApi: record.filesCountFromApi,
+          lastIngestedAt: record.lastIngestedAt,
+          mergedIntoDraftAt: new Date().toISOString()
+        });
+      }
+      setFiles(nextItems);
+      setViewMode('workspace');
+      setPdvApiModalOpen(false);
+      notifyToast(
+        `Relatórios PDV do CNPJ ${formatCnpjMask(record.cnpj)} mesclados (+${mergedRes.addedCount} novo(s), ${mergedRes.replacedCount} atualizado(s), ${mergedRes.preservedBankCount} arquivo(s) bancário(s) preservado(s))!`,
+        'success'
+      );
+      return;
+    }
+
+    setPdvApiModalOpen(false);
+    await handleLoadSession(record.sessionId);
+  };
+
+  const handlePullPdvByCnpj = async () => {
+    const reqTenantId = tenantId;
+    if (!reqTenantId || isPullingFromPdv) return;
+
+    if (!companyCnpj) {
+      setPdvApiModalOpen(true);
+      notifyToast(
+        'Cadastre os 14 dígitos do CNPJ da loja na janela API PDV para consultar os arquivos automaticamente.',
+        'info'
+      );
+      return;
+    }
+
+    setIsPullingFromPdv(true);
+    try {
+      const result = await fetchCashSessionsByCnpj({
+        tenantId: reqTenantId,
+        cnpj: companyCnpj,
+        apiKey: pdvApiConfig.key,
+        includeFiles: true
+      });
+      if (activeTenantRef.current !== reqTenantId) return;
+
+      if (!result.records || result.records.length === 0) {
+        setPdvApiModalOpen(true);
+        notifyToast(
+          `Nenhum envio localizado ainda para o CNPJ ${formatCnpjMask(companyCnpj)}. Confira a chave e exemplos em API PDV.`,
+          'info'
+        );
+        return;
+      }
+
+      const activeDate = reconciliationResult?.referenceDate || '';
+      const activeIsClosed = isActiveSessionClosedRef.current;
+      const sameDayRecord =
+        activeDate && !activeIsClosed
+          ? result.records.find((r) => r.referenceDate === activeDate && Array.isArray(r.parsedFilesSnapshot) && r.parsedFilesSnapshot.length > 0)
+          : null;
+      const preferredDraft = result.records.find((r) => !r.closedAt && r.status === 'draft');
+      const targetRecord = sameDayRecord || preferredDraft || result.records[0];
+
+      if (!activeIsClosed && filesRef.current.length > 0 && sameDayRecord) {
+        await handleLoadSessionFromApi(targetRecord, 'merge');
+      } else {
+        await handleLoadSessionFromApi(targetRecord, 'open');
+        notifyToast(
+          `Fechamento ${formatDateBr(targetRecord.referenceDate)} carregado pelo CNPJ ${formatCnpjMask(companyCnpj)}!`,
+          'success'
+        );
+      }
+    } catch (err: unknown) {
+      if (activeTenantRef.current !== reqTenantId) return;
+      notifyToast(extractCashErrorMessage(err, 'Erro ao consultar relatórios do PDV pelo CNPJ.'), 'error');
+    } finally {
+      if (activeTenantRef.current === reqTenantId) {
+        setIsPullingFromPdv(false);
+      }
+    }
+  };
+
   const handleSaveSession = async (markClosed = false) => {
     const reqTenantId = tenantId;
     if (!reqTenantId || !reconciliationResult) return;
@@ -1544,6 +1866,7 @@ export default function CashReconciliationPage() {
         manualInputs,
         manualResolutions,
         aiAnalysis,
+        pdvApiSource: pdvApiSourceMetaRef.current,
         markClosed
       });
       if (activeTenantRef.current !== reqTenantId) return;
@@ -1559,6 +1882,7 @@ export default function CashReconciliationPage() {
           prev.map((s) => (s.id === res.sessionId ? { ...s, closed_at: null } : s))
         );
       }
+      biSessionsLoadedRef.current = false;
 
       const synced = buildCashDraftSyncSignature({
         activeSessionId: res.sessionId,
@@ -1574,6 +1898,8 @@ export default function CashReconciliationPage() {
         stateSig: synced.stateSignature
       };
       autoSaveDirtyRef.current = false;
+      baseCloudUpdatedAtRef.current = res.savedAt;
+      localDraftEditedAtRef.current = res.savedAt;
 
       setActiveSessionId(res.sessionId);
       setSchemaMissing(res.schemaMissing);
@@ -1588,6 +1914,8 @@ export default function CashReconciliationPage() {
         } else {
           saveActiveCashDraftToStorage(window.localStorage, reqTenantId, {
             activeSessionId: res.sessionId,
+            baseCloudUpdatedAt: res.savedAt,
+            updatedAt: res.savedAt,
             files,
             manualInputs,
             manualResolutions,
@@ -1805,6 +2133,8 @@ export default function CashReconciliationPage() {
         clearPendingClosedPatchFromStorage(window.localStorage, reqTenantId, sessionId);
       }
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      setBiSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      biSessionsLoadedRef.current = false;
       if (activeSessionId === sessionId) {
         handleResetNew();
         setViewMode('dashboard');
@@ -1877,6 +2207,7 @@ export default function CashReconciliationPage() {
       return {
         session: effectiveSession,
         result: reconciliationResult,
+        parsedFiles: validParsedFiles,
         storeName: effectiveStoreName,
         manualInputs,
         referenceDate: reconciliationResult.referenceDate || effectiveSession?.reference_date || '',
@@ -1924,6 +2255,7 @@ export default function CashReconciliationPage() {
       return {
         session: fullSession,
         result: reconstructedResult,
+        parsedFiles: validSnapshotFiles,
         storeName: effectiveStoreName,
         manualInputs: snapManualInputs,
         referenceDate: reconstructedResult?.referenceDate || fullSession.reference_date || '',
@@ -1957,6 +2289,30 @@ export default function CashReconciliationPage() {
     return saved;
   };
 
+  const handleRequestBiSessions = useCallback(
+    async (forceRefresh = false) => {
+      const reqTenantId = tenantId;
+      if (!reqTenantId) return;
+      if (biSessionsLoadedRef.current && !forceRefresh) return;
+      setIsLoadingBiSessions(true);
+      setBiSessionsError(null);
+      try {
+        const res = await listCashSessionsForBi(reqTenantId, 60);
+        if (activeTenantRef.current !== reqTenantId) return;
+        setBiSessions(res.sessions);
+        biSessionsLoadedRef.current = true;
+      } catch (err: unknown) {
+        if (activeTenantRef.current !== reqTenantId) return;
+        setBiSessionsError(extractCashErrorMessage(err, 'Erro ao carregar histórico BI de caixas.'));
+      } finally {
+        if (activeTenantRef.current === reqTenantId) {
+          setIsLoadingBiSessions(false);
+        }
+      }
+    },
+    [tenantId]
+  );
+
   const handleTriggerWhatsappSend = async (sessionRow?: CashSessionRow | null, forceEditNumber = false) => {
     const reqTenantId = tenantId;
     if (!reqTenantId || isActionLocked) return;
@@ -1966,6 +2322,7 @@ export default function CashReconciliationPage() {
     const summaryText = buildCashWhatsappSummaryMessage({
       result: payload.result,
       session: payload.session,
+      parsedFiles: payload.parsedFiles,
       storeName: payload.storeName,
       manualInputs: payload.manualInputs
     }) as string;
@@ -2081,6 +2438,7 @@ export default function CashReconciliationPage() {
       const html = buildCashPdfReportHtml({
         result: payload.result,
         session: payload.session,
+        parsedFiles: payload.parsedFiles,
         storeName: payload.storeName,
         manualInputs: payload.manualInputs
       }) as string;
@@ -2293,6 +2651,20 @@ export default function CashReconciliationPage() {
                   </button>
                 </div>
               )}
+
+              <button
+                type="button"
+                onClick={() => setPdvApiModalOpen(true)}
+                className={`px-3 py-2 min-h-[38px] rounded-xl border text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all ${
+                  pdvApiConfig.enabled
+                    ? 'border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                    : 'border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-slate-600 dark:text-[#aebac1] hover:border-[#00a884]'
+                }`}
+                title="Configurar API PDV por CNPJ, gerar chave e baixar documentação para o desenvolvedor"
+              >
+                <PlugZap size={14} className={pdvApiConfig.enabled ? 'text-emerald-500' : 'text-slate-400'} />
+                <span>API PDV</span>
+              </button>
 
               <button
                 type="button"
@@ -2778,7 +3150,25 @@ export default function CashReconciliationPage() {
                     handleResetNew();
                     setViewMode('workspace');
                   }}
-                  onContinueDraft={() => setViewMode('workspace')}
+                  onContinueDraft={() => {
+                    const cloudMatch = activeSessionId ? sessions.find((s) => s.id === activeSessionId) : null;
+                    if (
+                      activeSessionId &&
+                      cloudMatch &&
+                      hasCloudSessionNewerVersion(
+                        {
+                          activeSessionId,
+                          baseCloudUpdatedAt: baseCloudUpdatedAtRef.current,
+                          updatedAt: localDraftEditedAtRef.current
+                        },
+                        cloudMatch
+                      )
+                    ) {
+                      void handleLoadSession(activeSessionId);
+                      return;
+                    }
+                    setViewMode('workspace');
+                  }}
                   onDiscardDraft={() => {
                     handleResetNew();
                     setViewMode('dashboard');
@@ -2791,6 +3181,10 @@ export default function CashReconciliationPage() {
                   onToggleRoutineBank={(bankKey, enabled) => void handleToggleRoutineBank(bankKey, enabled)}
                   onToggleRoutineReport={(fileType, enabled) => void handleToggleRoutineReport(fileType, enabled)}
                   onAddRoutineBank={(bank) => void handleAddRoutineBank(bank)}
+                  biSessions={biSessions}
+                  isLoadingBiSessions={isLoadingBiSessions}
+                  biSessionsError={biSessionsError}
+                  onRequestBiSessions={handleRequestBiSessions}
                 />
               ) : (
                 <>
@@ -2821,6 +3215,9 @@ export default function CashReconciliationPage() {
                       duplicateFiles={reconciliationResult?.periodDiagnostics?.duplicateFiles}
                       openChecklistNonce={openChecklistNonce}
                       compactSummary={isCompactUploadBar}
+                      companyCnpj={companyCnpj}
+                      pdvApiEnabled={pdvApiConfig.enabled}
+                      isPullingFromPdv={isPullingFromPdv}
                       onAddFiles={handleAddFiles}
                       onUnlockPasswordFile={handleUnlockPasswordFile}
                       onOpenPasswordModal={(id) => setPasswordModalFileId(id)}
@@ -2831,6 +3228,8 @@ export default function CashReconciliationPage() {
                       onToggleRoutineBank={(bankKey, enabled) => void handleToggleRoutineBank(bankKey, enabled)}
                       onToggleRoutineReport={(fileType, enabled) => void handleToggleRoutineReport(fileType, enabled)}
                       onAddRoutineBank={(bank) => void handleAddRoutineBank(bank)}
+                      onOpenPdvApiModal={() => setPdvApiModalOpen(true)}
+                      onPullPdvByCnpj={() => void handlePullPdvByCnpj()}
                     />
                   </div>
 
@@ -3025,6 +3424,7 @@ export default function CashReconciliationPage() {
                           <>
                             <CashHealthDashboard
                               result={reconciliationResult}
+                              parsedFiles={validParsedFiles}
                               displayMode={workspaceDisplayMode}
                               crossDaySuggestionsCount={crossDayAgendaSuggestions.length}
                               onOpenMirrorCategory={(mirrorKey) => {
@@ -3039,6 +3439,10 @@ export default function CashReconciliationPage() {
                               onOpenChecklist={() => {
                                 setOpenChecklistNonce((n) => n + 1);
                                 dropzoneContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                              }}
+                              onOpenOwnerSection={(sec) => {
+                                setRequestedOwnerSection({ section: sec, nonce: Date.now() });
+                                openDetailedAt('inteligencia');
                               }}
                             />
 
@@ -3084,6 +3488,7 @@ export default function CashReconciliationPage() {
                                 manualInputs={manualInputs}
                                 parsedFiles={validParsedFiles}
                                 initialTabRequest={requestedWorkbenchTab}
+                                initialOwnerSectionRequest={requestedOwnerSection}
                                 onOpenChecklist={() => {
                                   setOpenChecklistNonce((n) => n + 1);
                                   dropzoneContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -3403,6 +3808,32 @@ export default function CashReconciliationPage() {
         onClose={() => setTrainingOpen(false)}
         onNavigateRealTarget={handleNavigateFromTraining}
         onProgressChange={handleTrainingProgressChange}
+      />
+
+      <CashPdvApiModal
+        isOpen={pdvApiModalOpen}
+        tenantId={tenantId}
+        tenantName={storeTenantName || 'Empresa Atual'}
+        companyCnpj={companyCnpj}
+        rules={rules}
+        hasCurrentOpenFiles={files.length > 0}
+        isCurrentSessionClosed={isActiveSessionClosed}
+        onClose={() => setPdvApiModalOpen(false)}
+        onConfigSaved={(_nextConfig, savedRule) => {
+          if (savedRule) {
+            setRules((prev) => {
+              const idx = prev.findIndex((r) => r.id === savedRule.id || r.pattern === savedRule.pattern);
+              if (idx >= 0) {
+                const clone = [...prev];
+                clone[idx] = savedRule;
+                return clone;
+              }
+              return [...prev, savedRule];
+            });
+          }
+        }}
+        onCnpjSaved={(cleanCnpj) => setCustomCompanyCnpj(cleanCnpj)}
+        onLoadSessionFromApi={handleLoadSessionFromApi}
       />
     </div>
   );

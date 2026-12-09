@@ -1,5 +1,5 @@
 import { supabase, NODE_ID, retryWithBackoff, resolveTargetJid, isTransientSupabaseError } from '../supabase.js';
-import { buildWhatsAppMessage } from './message-builder.js';
+import { buildWhatsAppMessage, resolveOutboxSendTimeoutMs } from './message-builder.js';
 import { classifyOutboxMessage, resolveOutboxMediaSpec } from './outbox-classifier.js';
 import { runOutgoingReconciliation } from './reconciler.js';
 import AutomationWorker from '../automation-worker/agent.js';
@@ -516,7 +516,7 @@ class QueueProcessor {
                     }).catch(() => {});
                 }
                 const mediaSpec = resolveOutboxMediaSpec(msg);
-                const sendTimeoutMs = msg.message_type === 'text' ? 15000 : 45000;
+                const sendTimeoutMs = resolveOutboxSendTimeoutMs(msg);
                 const sendWithTimeout = (jid, payload, opts) => {
                     let timer;
                     return Promise.race([
@@ -551,7 +551,7 @@ class QueueProcessor {
                         }
 
                         const isImage = pathname.match(/\.(jpeg|jpg|gif|png|webp)$/i);
-                        const isVideo = pathname.match(/\.(mp4|3gp|mov|webm|avi|m4v)$/i);
+                        const isVideo = pathname.match(/\.(mp4|3gp|mov|webm|avi|m4v|mkv)$/i);
                         const isAudio = pathname.match(/\.(mp3|ogg|wav|m4a|aac)$/i) || msg.media_url.includes('audio');
 
                         let forceDocument = false;

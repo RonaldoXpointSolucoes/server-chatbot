@@ -37,7 +37,7 @@ import { geminiService } from '../services/geminiService';
 import { useScheduleMonitor } from '../hooks/useScheduleMonitor';
 import { useXPointRemoteBridge, resolveContactRemoteContext } from '../hooks/useXPointRemoteBridge';
 import { convertClipboardToWhatsAppFormat, formatStructuredPlainText, hasWhatsAppRichFormatting } from '../utils/whatsappRichText';
-import { classifyUploadFailure, runFileUploadQueue, sendMultipartWithRetry } from '../utils/mediaUploadResilience.mjs';
+import { classifyUploadFailure, resolveMediaTypeFromFile, runFileUploadQueue } from '../utils/mediaUploadResilience.mjs';
 import { isPlaceholderContactName, sanitizeContactNameValue } from '../utils/contactName.mjs';
 import {
   SearchScopeType,
@@ -5241,10 +5241,7 @@ export default function ChatDashboard() {
     
     if (chatMode === 'internal_note') {
       const file = files[0];
-      let mediaType: 'image' | 'video' | 'audio' | 'document' = 'document';
-      if (file.type.startsWith('image/')) mediaType = 'image';
-      else if (file.type.startsWith('video/')) mediaType = 'video';
-      else if (file.type.startsWith('audio/')) mediaType = 'audio';
+      const mediaType = resolveMediaTypeFromFile(file);
 
       setNoteAttachedFile(file);
       setNoteAttachedType(mediaType);
@@ -5258,11 +5255,7 @@ export default function ChatDashboard() {
       await runFileUploadQueue(
         files,
         async (file) => {
-          let mediaType: 'image' | 'video' | 'audio' | 'document' = 'document';
-          if (file.type.startsWith('image/')) mediaType = 'image';
-          else if (file.type.startsWith('video/')) mediaType = 'video';
-          else if (file.type.startsWith('audio/')) mediaType = 'audio';
-
+          const mediaType = resolveMediaTypeFromFile(file);
           await useChatStore.getState().uploadAndSendMedia(activeChatId, file, mediaType, properTargetInstance as string);
           scrollToBottom('smooth');
         },
@@ -5279,10 +5272,15 @@ export default function ChatDashboard() {
   };
 
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const pickedFiles = event.target.files ? Array.from(event.target.files) : [];
-    if (fileInputRef.current) fileInputRef.current.value = '';
-    if (pickedFiles.length > 0) {
-      await processFiles(pickedFiles);
+    const inputEl = event.currentTarget;
+    const pickedFiles = inputEl.files ? Array.from(inputEl.files) : [];
+    try {
+      if (pickedFiles.length > 0) {
+        await processFiles(pickedFiles);
+      }
+    } finally {
+      if (inputEl) inputEl.value = '';
+      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
@@ -12921,51 +12919,35 @@ export default function ChatDashboard() {
                           style={{ display: 'none' }}
                           accept={specialMediaType === 'ptv' ? 'video/*' : 'image/*,video/*,audio/*'}
                           onChange={async (e) => {
-                            const file = e.target.files?.[0];
-                            e.target.value = '';
-                            if (!file || !activeChat) return;
+                            const inputEl = e.currentTarget;
+                            const file = inputEl.files?.[0];
+                            if (!file || !activeChat || !activeChatId) {
+                              if (inputEl) inputEl.value = '';
+                              setSpecialMediaType(null);
+                              return;
+                            }
                             const properTargetInstance = getStrictInstance(activeChat) || activeChannelFilter || connectedInstanceName;
-                            const resolvedId = await resolveInstanceUuid(tenantInfo?.id || '', properTargetInstance);
-                            if (!resolvedId || !tenantInfo?.id) return;
-                            const apiUrl = getInstanceApiUrl(resolvedId);
-                            const isVid = file.type.startsWith('video') || specialMediaType === 'ptv';
-                            const isAud = file.type.startsWith('audio');
+                            const detectedType = resolveMediaTypeFromFile(file);
+                            const mediaType = specialMediaType === 'ptv' ? 'video' : (detectedType === 'document' ? 'image' : detectedType);
                             const isPtv = specialMediaType === 'ptv';
                             const isViewOnce = specialMediaType === 'viewOnce';
-                            const targetJid = activeChat.whatsapp_jid || activeChat.phone;
-                            const buildSpecialFormData = () => {
-                              const formData = new FormData();
-                              formData.append('media', file);
-                              formData.append('jid', targetJid);
-                              formData.append('messageType', isVid ? 'video' : isAud ? 'audio' : 'image');
-                              if (isPtv) {
-                                formData.append('ptv', 'true');
-                              }
-                              if (isViewOnce) {
-                                formData.append('viewOnce', 'true');
-                              }
-                              return formData;
-                            };
                             try {
-                              const res = await sendMultipartWithRetry({
-                                url: `${apiUrl}/api/v1/instances/${resolvedId}/send-media`,
-                                headers: {
-                                  'x-tenant-id': tenantInfo.id,
-                                  'apikey': import.meta.env.VITE_EVOLUTION_GLOBAL_API_KEY || '356c087d9-4073-4ceb-986a-09083992518c'
-                                },
-                                buildFormData: buildSpecialFormData,
-                                timeoutMs: 45000,
-                                maxRetries: 1,
-                                retryDelayMs: 600
-                              });
-                              if (!res.ok) {
-                                throw new Error(`HTTP ${res.status}`);
-                              }
+                              await useChatStore.getState().uploadAndSendMedia(
+                                activeChatId,
+                                file,
+                                mediaType,
+                                properTargetInstance as string,
+                                false,
+                                '',
+                                { ptv: isPtv, viewOnce: isViewOnce }
+                              );
+                              scrollToBottom('smooth');
                             } catch (err: any) {
                               const info = classifyUploadFailure(err);
                               console.warn('[specialMedia] Falha controlada ao enviar mídia especial:', err?.message || err);
                               window.dispatchEvent(new CustomEvent('toast', { detail: { message: info.userMessage, type: 'error', duration: 6000 } }));
                             } finally {
+                              if (inputEl) inputEl.value = '';
                               setSpecialMediaType(null);
                             }
                           }}
@@ -15044,7 +15026,7 @@ export default function ChatDashboard() {
                         if (pub?.publicUrl) {
                           uploadedMedias.push({
                             url: pub.publicUrl,
-                            type: f.type.startsWith('video') ? 'video' : 'image'
+                            type: resolveMediaTypeFromFile(f) === 'video' ? 'video' : 'image'
                           });
                         }
                       }

@@ -6,6 +6,7 @@ import wacallsRoutes from './wacalls.js';
 import voucherRoutes from './vouchers.js';
 import diagnosticsRoutes from './diagnostics.js';
 import crmApiRoutes from './crm-api.js';
+import cashReconciliationRoutes from './cash-reconciliation.js';
 import systemLogger from '../system-logger.js';
 import { supabase } from '../supabase.js';
 import { getUrlInfo } from '@whiskeysockets/baileys';
@@ -34,6 +35,8 @@ router.use('/v1/vouchers', voucherRoutes);
 router.use('/v1', diagnosticsRoutes);
 router.use('/v1/crm', crmApiRoutes);
 router.use('/crm', crmApiRoutes);
+router.use('/v1/cash-reconciliation', cashReconciliationRoutes);
+router.use('/cash-reconciliation', cashReconciliationRoutes);
 
 // Rota de link preview para contornar CORS no frontend e expor o resolvedor do Baileys
 router.get('/v1/utils/link-preview', async (req, res) => {

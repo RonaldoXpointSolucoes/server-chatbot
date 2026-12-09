@@ -695,9 +695,18 @@ test('saveActiveCashDraftToStorage compacts oversized drafts cleanly on QuotaExc
   assert.notEqual(sig1.stateSignature, sig2.stateSignature);
   assert.equal(sig1.resolutionsSignature, sig2.resolutionsSignature);
 
+  // Cache local pendente MAIS ANTIGO (10:00) NÃO deve sobrescrever nuvem salva depois em outro PC (12:00)
   assert.equal(
     shouldPreferLocalDraftOverSession(
       { activeSessionId: 'sess-1', pendingCloudSync: true, updatedAt: '2026-11-23T10:00:00Z' },
+      { id: 'sess-1', updated_at: '2026-11-23T12:00:00Z' }
+    ),
+    false
+  );
+  // Rascunho pendente offline REAL (12:05 > nuvem 12:00, ou mesma base 12:00 com edição local pendente) vence
+  assert.equal(
+    shouldPreferLocalDraftOverSession(
+      { activeSessionId: 'sess-1', pendingCloudSync: true, baseCloudUpdatedAt: '2026-11-23T12:00:00Z', updatedAt: '2026-11-23T12:05:00Z' },
       { id: 'sess-1', updated_at: '2026-11-23T12:00:00Z' }
     ),
     true
@@ -1632,5 +1641,113 @@ test('reprocessParsedFilesForRecalculation reclassifica PDV e OFX já carregados
   assert.equal(reprocessed[1].rows[1].category, 'pix');
   // Original array não foi mutado in-place
   assert.equal(inputFiles[0].rows[0].category, 'cartao');
+});
+
+test('Sincronização multi-PC: cache local antigo nunca apaga Rede enviada em outro PC e conflito concorrente preserva união de arquivos', async () => {
+  const {
+    serializeActiveCashDraft,
+    shouldPreferLocalDraftOverSession,
+    resolveSessionRecoveryCandidate,
+    hasCloudSessionNewerVersion,
+    hasRemoteUpdatedAtConflict
+  } = await import('./cashReconciliationServiceHelper.mjs');
+
+  // 1. serializeActiveCashDraft preserva updatedAt original quando fornecido (sem falsificar para "agora" em hidratação idle)
+  const serializedIdle = serializeActiveCashDraft({
+    activeSessionId: 'sess-multi',
+    baseCloudUpdatedAt: '2026-12-09T09:50:00.000Z',
+    updatedAt: '2026-12-09T09:30:00.000Z',
+    pendingCloudSync: false,
+    files: [{ id: 'f1', fileName: 'RelConferencia.xlsx', fileSizeBytes: 100, parsed: { fileType: 'rel_conferencia', status: 'ok', rows: [] } }]
+  });
+  assert.equal(serializedIdle.baseCloudUpdatedAt, '2026-12-09T09:50:00.000Z');
+  assert.equal(serializedIdle.updatedAt, '2026-12-09T09:30:00.000Z');
+
+  const cloudFilePdv = { fileName: 'RelConferencia.xlsx', fileType: 'rel_conferencia', status: 'ok', rows: [{ amountCents: 1000 }] };
+  const cloudFileRede = {
+    fileName: 'Rel_Rede_08_12.csv',
+    fileType: 'adquirente_rede',
+    status: 'ok',
+    rows: [{ source: 'rede', amountCents: 21549, category: 'cartao' }],
+    summary: { bankKey: 'rede' }
+  };
+
+  // 2. Cenário exato do usuário: PC B tinha 9 arquivos às 09:30 (pendingCloudSync: true preso);
+  //    PC A salvou Rede (10º arquivo) às 09:50 na nuvem -> PC B abre sessão e NUVEM VENCE (Rede mantida!)
+  const stalePcBDraft = {
+    activeSessionId: 'sess-08-12',
+    pendingCloudSync: true,
+    baseCloudUpdatedAt: '2026-12-09T09:20:00.000Z',
+    updatedAt: '2026-12-09T09:30:00.000Z',
+    files: [{ id: 'f-pdv', fileName: 'RelConferencia.xlsx', fileSizeBytes: 100, parsed: cloudFilePdv }],
+    manualInputs: { notes: 'rascunho pc B' },
+    manualResolutions: []
+  };
+  const cloudSessionWithRede = {
+    id: 'sess-08-12',
+    updated_at: '2026-12-09T09:50:00.000Z',
+    reconciled_summary: {
+      parsedFilesSnapshot: [cloudFilePdv, cloudFileRede],
+      manualInputs: { notes: 'atualizado pc A com Rede' },
+      manualResolutions: []
+    }
+  };
+
+  assert.equal(shouldPreferLocalDraftOverSession(stalePcBDraft, cloudSessionWithRede), false);
+  const resStale = resolveSessionRecoveryCandidate(stalePcBDraft, cloudSessionWithRede);
+  assert.equal(resStale.source, 'cloud');
+  assert.equal(resStale.recoveredPending, false);
+  assert.equal(resStale.staleLocalDiscarded, true);
+  assert.equal(resStale.files.length, 2);
+  assert.ok(resStale.files.some((f) => f.parsed.fileType === 'adquirente_rede'));
+
+  // 3. Cenário de edição offline legítima no MESMO PC (nuvem continua às 09:50 === baseCloudUpdatedAt)
+  const samePcOfflineDraft = {
+    activeSessionId: 'sess-08-12',
+    pendingCloudSync: true,
+    baseCloudUpdatedAt: '2026-12-09T09:50:00.000Z',
+    updatedAt: '2026-12-09T09:58:00.000Z',
+    files: [{ id: 'f-pdv', fileName: 'RelConferencia.xlsx', fileSizeBytes: 100, parsed: cloudFilePdv }],
+    manualInputs: { cashCountedCents: 50000 },
+    manualResolutions: []
+  };
+  assert.equal(shouldPreferLocalDraftOverSession(samePcOfflineDraft, cloudSessionWithRede), true);
+  const resSamePc = resolveSessionRecoveryCandidate(samePcOfflineDraft, cloudSessionWithRede);
+  assert.equal(resSamePc.source, 'local_recovery');
+  assert.equal(resSamePc.recoveredPending, true);
+  assert.equal(resSamePc.files.length, 1);
+
+  // 4. Cenário de edição concorrente real em 2 PCs (base era 09:20; PC A subiu Rede às 09:50; PC B editou offline às 10:02)
+  //    Nunca descarta Rede da nuvem: mescla os arquivos preservando Rede + edições locais!
+  const concurrentLocalDraft = {
+    activeSessionId: 'sess-08-12',
+    pendingCloudSync: true,
+    baseCloudUpdatedAt: '2026-12-09T09:20:00.000Z',
+    updatedAt: '2026-12-09T10:02:00.000Z',
+    files: [
+      { id: 'f-pdv', fileName: 'RelConferencia.xlsx', fileSizeBytes: 100, parsed: cloudFilePdv },
+      {
+        id: 'f-ofx',
+        fileName: 'C6Bank.ofx',
+        fileSizeBytes: 200,
+        parsed: { fileType: 'extrato_ofx', status: 'ok', rows: [{ amountCents: 66100, memo: 'PIX' }], summary: { bankKey: 'c6_bank' } }
+      }
+    ],
+    manualInputs: { cashCountedCents: 12300 },
+    manualResolutions: []
+  };
+  const resConcurrent = resolveSessionRecoveryCandidate(concurrentLocalDraft, cloudSessionWithRede);
+  assert.equal(resConcurrent.source, 'merged_multi_pc');
+  assert.equal(resConcurrent.recoveredPending, true);
+  assert.equal(resConcurrent.multiPcMerged, true);
+  assert.equal(resConcurrent.files.length, 3);
+  assert.ok(resConcurrent.files.some((f) => f.parsed.fileType === 'adquirente_rede'), 'Rede enviada no PC A deve ser preservada na mesclagem');
+  assert.ok(resConcurrent.files.some((f) => f.parsed.fileType === 'extrato_ofx'), 'OFX local do PC B deve ser preservado');
+
+  // 5. Detecção de nuvem mais nova & conflito de atualização otimista
+  assert.equal(hasCloudSessionNewerVersion(stalePcBDraft, cloudSessionWithRede), true);
+  assert.equal(hasCloudSessionNewerVersion(samePcOfflineDraft, cloudSessionWithRede), false);
+  assert.equal(hasRemoteUpdatedAtConflict('2026-12-09T09:20:00.000Z', '2026-12-09T09:50:00.000Z'), true);
+  assert.equal(hasRemoteUpdatedAtConflict('2026-12-09T09:50:00.100Z', '2026-12-09T09:50:00.600Z'), false);
 });
 
