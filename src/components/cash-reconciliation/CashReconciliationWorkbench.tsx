@@ -87,12 +87,14 @@ import {
   CashOriginStatusPill
 } from './CashSourceBadge';
 
-type TabKey = 'espelho' | 'pedidos' | 'tabela' | 'sugestoes' | 'faltam' | 'sobram' | 'auditoria' | 'ia';
+export type CashWorkbenchTabKey = 'espelho' | 'pedidos' | 'tabela' | 'sugestoes' | 'faltam' | 'sobram' | 'auditoria' | 'ia';
+type TabKey = CashWorkbenchTabKey;
 
 interface CashReconciliationWorkbenchProps {
   result: CashReconciliationResult;
   manualInputs: CashManualInputs;
   parsedFiles?: ParsedCashFileResult[];
+  initialTabRequest?: { tab: CashWorkbenchTabKey; nonce: number } | null;
   onOpenChecklist?: () => void;
   selectedMirrorKey?: string | null;
   onSelectMirrorKey?: (key: string | null) => void;
@@ -144,6 +146,7 @@ export function CashReconciliationWorkbench({
   result,
   manualInputs,
   parsedFiles = [],
+  initialTabRequest = null,
   onOpenChecklist,
   selectedMirrorKey: controlledMirrorKey,
   onSelectMirrorKey,
@@ -178,7 +181,12 @@ export function CashReconciliationWorkbench({
   isAnalyzingAi,
   onRunAiAnalysis
 }: CashReconciliationWorkbenchProps) {
-  const [activeTab, setActiveTab] = useState<TabKey>('espelho');
+  const [activeTab, setActiveTab] = useState<TabKey>(() => initialTabRequest?.tab || 'espelho');
+  useEffect(() => {
+    if (initialTabRequest?.tab) {
+      setActiveTab(initialTabRequest.tab);
+    }
+  }, [initialTabRequest?.nonce, initialTabRequest?.tab]);
   const [internalMirrorKey, setInternalMirrorKey] = useState<string | null>(null);
   const expandedMirrorKey = controlledMirrorKey !== undefined ? controlledMirrorKey : internalMirrorKey;
   const setExpandedMirrorKey = (key: string | null) => {

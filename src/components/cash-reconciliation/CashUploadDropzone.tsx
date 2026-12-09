@@ -158,6 +158,7 @@ interface CashUploadDropzoneProps {
   quarantinedSystemFiles?: CashQuarantinedSystemFile[];
   duplicateFiles?: CashDuplicateFileInfo[];
   openChecklistNonce?: number;
+  compactSummary?: boolean;
   onAddFiles: (fileList: FileList | File[]) => void;
   onUnlockPasswordFile: (fileId: string, password: string, saveFixed?: boolean) => Promise<boolean> | void;
   onOpenPasswordModal?: (fileId: string) => void;
@@ -178,6 +179,7 @@ export function CashUploadDropzone({
   quarantinedSystemFiles = [],
   duplicateFiles = [],
   openChecklistNonce = 0,
+  compactSummary = false,
   onAddFiles,
   onUnlockPasswordFile,
   onOpenPasswordModal,
@@ -306,12 +308,18 @@ export function CashUploadDropzone({
         onDragLeave={() => setIsDragging(false)}
         onDrop={handleDrop}
         onClick={() => inputRef.current?.click()}
-        className={`relative group cursor-pointer rounded-2xl border border-dashed transition-all duration-200 backdrop-blur-md shadow-sm ${
-          files.length > 0 ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-5 sm:p-6 border-2'
+        className={`relative group cursor-pointer transition-all duration-200 backdrop-blur-md shadow-sm ${
+          files.length > 0
+            ? compactSummary
+              ? 'rounded-xl border px-3 py-1.5'
+              : 'rounded-2xl border border-dashed px-3.5 py-2.5 sm:px-4 sm:py-3'
+            : 'rounded-2xl border-2 border-dashed p-5 sm:p-6'
         } ${
           isDragging
             ? 'border-[#00a884] bg-[#00a884]/10 scale-[1.003]'
-            : 'border-slate-300/80 dark:border-[#2a3942] bg-white/85 dark:bg-[#202c33]/85 hover:border-[#00a884]/60 hover:bg-white dark:hover:bg-[#202c33]'
+            : compactSummary && files.length > 0
+              ? 'border-slate-200/80 dark:border-[#2a3942] bg-white/75 dark:bg-[#202c33]/75 hover:border-[#00a884]/60'
+              : 'border-slate-300/80 dark:border-[#2a3942] bg-white/85 dark:bg-[#202c33]/85 hover:border-[#00a884]/60 hover:bg-white dark:hover:bg-[#202c33]'
         }`}
       >
         <input
@@ -360,6 +368,49 @@ export function CashUploadDropzone({
             >
               Carregar Arquivos
             </button>
+          </div>
+        ) : compactSummary ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0 flex-wrap text-xs">
+              {isProcessing ? (
+                <Loader2 size={14} className="animate-spin text-[#00a884] shrink-0" />
+              ) : (
+                <CheckCircle2 size={14} className="text-emerald-500 shrink-0" />
+              )}
+              <span className="font-bold text-slate-700 dark:text-[#e9edef]">
+                {files.length} arquivo(s) carregado(s)
+              </span>
+              {reportCompleteness && (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-500/25 text-[10.5px] font-bold text-emerald-700 dark:text-emerald-300">
+                  Checklist {reportCompleteness.totalPresent}/{reportCompleteness.totalExpected} ({reportCompleteness.percent}%)
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  inputRef.current?.click();
+                }}
+                className="px-2.5 py-1 min-h-[30px] rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white/90 dark:bg-[#111b21] hover:border-[#00a884] text-[11px] font-bold text-slate-700 dark:text-[#e9edef] flex items-center gap-1 active:scale-95 transition-all"
+              >
+                <Upload size={12} />
+                + Adicionar
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setIsFilesMenuOpen((v) => !v);
+                }}
+                aria-expanded={isFilesMenuOpen}
+                className="px-2.5 py-1 min-h-[30px] rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white/90 dark:bg-[#111b21] hover:border-[#00a884] text-[11px] font-bold text-slate-600 dark:text-[#aebac1] flex items-center gap-1 active:scale-95 transition-all"
+              >
+                <span>{isFilesMenuOpen ? 'Ocultar Arquivos' : 'Gerenciar'}</span>
+                {isFilesMenuOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              </button>
+            </div>
           </div>
         ) : (
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">

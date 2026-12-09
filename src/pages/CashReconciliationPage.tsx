@@ -21,7 +21,11 @@ import {
   AlertCircle,
   RefreshCw,
   Calendar,
-  CalendarClock
+  CalendarClock,
+  ChevronDown,
+  Zap,
+  Microscope,
+  MoreHorizontal
 } from 'lucide-react';
 import { useChatStore } from '../store/chatStore';
 import { parseUploadedCashFile } from '../utils/cashFileParsers.mjs';
@@ -112,7 +116,13 @@ import { CashPasswordPromptModal } from '../components/cash-reconciliation/CashP
 import { CashHealthDashboard } from '../components/cash-reconciliation/CashHealthDashboard';
 import { CashGeneralDiffModal, GeneralDiffTabKey } from '../components/cash-reconciliation/CashGeneralDiffModal';
 import { CashHealthRoadmapModal } from '../components/cash-reconciliation/CashHealthRoadmapModal';
-import { CashReconciliationWorkbench } from '../components/cash-reconciliation/CashReconciliationWorkbench';
+import { CashReconciliationWorkbench, CashWorkbenchTabKey } from '../components/cash-reconciliation/CashReconciliationWorkbench';
+import { CashSummaryUrgencyPanel } from '../components/cash-reconciliation/CashSummaryUrgencyPanel';
+import {
+  loadCashWorkspaceDisplayMode,
+  saveCashWorkspaceDisplayMode,
+  shouldUseCompactUploadBar
+} from '../utils/cashWorkspaceModeHelper.mjs';
 import { CashDashboardOverview } from '../components/cash-reconciliation/CashDashboardOverview';
 import { CashWhatsappSendModal } from '../components/cash-reconciliation/CashWhatsappSendModal';
 import { CashDeleteConfirmModal } from '../components/cash-reconciliation/CashDeleteConfirmModal';
@@ -133,6 +143,7 @@ import {
 } from '../types/cashReconciliation';
 
 type CashViewMode = 'dashboard' | 'workspace';
+type CashWorkspaceDisplayMode = 'summary' | 'detailed';
 
 interface WhatsappModalState {
   targetLabel: string;
@@ -186,6 +197,15 @@ export default function CashReconciliationPage() {
   const tenantId = storeTenantId || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id') || '';
 
   const [viewMode, setViewMode] = useState<CashViewMode>('dashboard');
+  const [workspaceDisplayMode, setWorkspaceDisplayMode] = useState<CashWorkspaceDisplayMode>(() =>
+    loadCashWorkspaceDisplayMode(typeof window !== 'undefined' ? window.localStorage : undefined) as CashWorkspaceDisplayMode
+  );
+  const [requestedWorkbenchTab, setRequestedWorkbenchTab] = useState<{
+    tab: CashWorkbenchTabKey;
+    nonce: number;
+  } | null>(null);
+  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
+  const moreActionsRef = useRef<HTMLDivElement>(null);
   const [hydratedTenantId, setHydratedTenantId] = useState<string>('');
 
   const [files, setFiles] = useState<UploadedCashFileItem[]>([]);
@@ -383,6 +403,63 @@ export default function CashReconciliationPage() {
     }
     return null;
   }, [reconciliationResult?.reportCompleteness, files, routineProfile]);
+
+  const isCompactUploadBar = useMemo(() => {
+    const pendingActionCount = files.filter(
+      (f) => f.parsed?.status === 'password_required' || f.parsed?.status === 'error'
+    ).length;
+    const wrongDayWarningsCount = (reconciliationResult?.periodDiagnostics?.validationWarnings || []).filter(
+      (w) => w.code === 'wrong_day_real_file' || w.code === 'wrong_day_system_file'
+    ).length;
+    const quarantinedCount = reconciliationResult?.periodDiagnostics?.quarantinedSystemFiles?.length || 0;
+    const duplicateCount = reconciliationResult?.periodDiagnostics?.duplicateFiles?.length || 0;
+    return shouldUseCompactUploadBar({
+      displayMode: workspaceDisplayMode,
+      filesCount: files.length,
+      isChecklistComplete: Boolean(reportCompleteness?.isComplete),
+      pendingActionCount,
+      wrongDayAlertCount: Math.max(wrongDayWarningsCount, quarantinedCount),
+      duplicateAlertCount: duplicateCount
+    });
+  }, [workspaceDisplayMode, files, reportCompleteness?.isComplete, reconciliationResult]);
+
+  const handleChangeWorkspaceDisplayMode = useCallback((nextMode: CashWorkspaceDisplayMode) => {
+    const normalized = saveCashWorkspaceDisplayMode(
+      typeof window !== 'undefined' ? window.localStorage : undefined,
+      nextMode
+    ) as CashWorkspaceDisplayMode;
+    setWorkspaceDisplayMode(normalized);
+    setMoreActionsOpen(false);
+  }, []);
+
+  const openDetailedAt = useCallback(
+    (tab: CashWorkbenchTabKey = 'espelho', mirrorKey?: string | null) => {
+      if (mirrorKey !== undefined) {
+        setSelectedMirrorKey(mirrorKey);
+      }
+      setRequestedWorkbenchTab((prev) => ({ tab, nonce: (prev?.nonce || 0) + 1 }));
+      handleChangeWorkspaceDisplayMode('detailed');
+    },
+    [handleChangeWorkspaceDisplayMode]
+  );
+
+  useEffect(() => {
+    if (!moreActionsOpen || typeof document === 'undefined') return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
+        setMoreActionsOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreActionsOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [moreActionsOpen]);
 
   const routineProfileRef = useRef<CompanyCashRoutineProfile>(routineProfile);
   routineProfileRef.current = routineProfile;
@@ -2051,252 +2128,382 @@ export default function CashReconciliationPage() {
     <div className="flex-1 h-full overflow-y-auto overflow-x-hidden bg-[#f0f2f5] dark:bg-[#111b21] text-slate-900 dark:text-[#e9edef]">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-5">
         {/* Header */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            {outlet.setShowMainSidebar && (
-              <button
-                type="button"
-                onClick={() => outlet.setShowMainSidebar?.(!outlet.showMainSidebar)}
-                className={`px-2.5 py-2 min-h-[38px] rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 active:scale-95 transition-all shrink-0 ${
-                  outlet.showMainSidebar
-                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-white dark:bg-[#202c33] border-slate-200 dark:border-[#2a3942] text-slate-700 dark:text-[#e9edef] hover:border-[#00a884]'
-                }`}
-                title={outlet.showMainSidebar ? 'Fechar menu lateral' : 'Abrir menu lateral'}
-              >
-                {outlet.showMainSidebar ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
-                <span className="hidden sm:inline">{outlet.showMainSidebar ? 'Fechar Menu' : 'Abrir Menu'}</span>
-              </button>
-            )}
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#00a884] to-emerald-600 text-white flex items-center justify-center shadow-md shrink-0">
-              <Scale size={20} />
-            </div>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <h1 className="text-lg sm:text-xl font-black tracking-tight">Conferência Caixa</h1>
-                {(reconciliationResult?.referenceDate || activeDraftDate) && (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#00a884]/15 border border-[#00a884]/40 text-xs font-black text-[#008f6f] dark:text-[#00e5a8] whitespace-nowrap">
-                    <Calendar size={13} />
-                    Caixa: {formatDateHeaderBadge(reconciliationResult?.referenceDate || activeDraftDate, reconciliationResult?.periodEnd || reconciliationResult?.referenceDate || activeDraftDate)}
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-slate-500 dark:text-[#8696a0]">
-                Conciliação automática PDV × Bancos × Maquininhas com Fórmula 1 e Auditor IA
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {viewMode === 'workspace' && (
-              <button
-                type="button"
-                onClick={() => setViewMode('dashboard')}
-                className="px-3 py-2 min-h-[38px] rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
-                title="Voltar ao Painel Executivo"
-              >
-                <ArrowLeft size={14} /> Voltar ao Dashboard
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setAgendaModalState({ isOpen: true })}
-              className={`px-3 py-2 min-h-[38px] rounded-xl border text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all ${
-                agendaSummary.urgency === 'urgent'
-                  ? 'border-amber-500/70 bg-amber-500/15 text-amber-700 dark:text-amber-300 animate-pulse'
-                  : agendaSummary.openCount > 0
-                    ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
-                    : 'border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-slate-600 dark:text-[#aebac1] hover:border-[#00a884]'
-              }`}
-              title="Abrir Agenda Cross-Dias de Clientes em Espera e Notas Fiscais Pendentes"
-            >
-              <CalendarClock size={14} />
-              Agenda
-              {agendaSummary.openCount > 0 && (
-                <span
-                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-black tabular-nums ${
-                    agendaSummary.urgency === 'urgent'
-                      ? 'bg-rose-600 text-white'
-                      : 'bg-cyan-600 text-white'
+        <div className="space-y-2.5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              {outlet.setShowMainSidebar && (
+                <button
+                  type="button"
+                  onClick={() => outlet.setShowMainSidebar?.(!outlet.showMainSidebar)}
+                  className={`px-2.5 py-2 min-h-[38px] rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 active:scale-95 transition-all shrink-0 ${
+                    outlet.showMainSidebar
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-white dark:bg-[#202c33] border-slate-200 dark:border-[#2a3942] text-slate-700 dark:text-[#e9edef] hover:border-[#00a884]'
                   }`}
+                  title={outlet.showMainSidebar ? 'Fechar menu lateral' : 'Abrir menu lateral'}
                 >
-                  {agendaSummary.openCount}
-                </span>
+                  {outlet.showMainSidebar ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
+                  <span className="hidden sm:inline">{outlet.showMainSidebar ? 'Fechar Menu' : 'Abrir Menu'}</span>
+                </button>
               )}
-            </button>
-
-            {sessions.length > 0 && (
-              <div className="flex items-center gap-1.5 bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] rounded-xl px-2.5 py-1.5">
-                <History size={14} className="text-[#00a884] shrink-0" />
-                <select
-                  value={activeSessionId || ''}
-                  disabled={isActionLocked}
-                  aria-label="Histórico de fechamentos"
-                  onChange={(e) => {
-                    if (e.target.value) void handleLoadSession(e.target.value);
-                    else handleResetNew();
-                  }}
-                  className="bg-transparent text-xs font-semibold text-slate-700 dark:text-[#e9edef] focus:outline-none max-w-[230px] disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  <option value="" className="dark:bg-[#202c33]">Histórico ({sessions.length})...</option>
-                  {sessions.map((s) => {
-                    const isSameDayDuplicate = (sessionDateCounts.get(s.reference_date) || 0) > 1;
-                    const timeHm = isSameDayDuplicate ? formatCreatedTimeHm(s.created_at) : '';
-                    const operatorOrShift = isSameDayDuplicate
-                      ? [s.operator_name?.trim(), s.shift_label?.trim()].filter(Boolean).join(' / ')
-                      : '';
-                    const duplicateMeta = [timeHm, operatorOrShift].filter(Boolean).join(' • ');
-                    const isForced = parseForcedCashMetaFromSession(s).isForced;
-                    return (
-                      <option key={s.id} value={s.id} className="dark:bg-[#202c33]">
-                        {formatDateBr(s.reference_date)}
-                        {duplicateMeta ? ` (${duplicateMeta})` : ''} • {s.health_score}%{isForced ? ' ⚡FORÇADO' : ''} • {formatCents(s.diff_cents)}
-                        {!s.closed_at ? ' (Rascunho)' : ''}
-                      </option>
-                    );
-                  })}
-                </select>
+              <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#00a884] to-emerald-600 text-white flex items-center justify-center shadow-md shrink-0">
+                <Scale size={20} />
               </div>
-            )}
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-lg sm:text-xl font-black tracking-tight whitespace-nowrap">Conferência Caixa</h1>
+                  {!reconciliationResult && activeDraftDate && viewMode === 'workspace' && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#00a884]/15 border border-[#00a884]/40 text-xs font-black text-[#008f6f] dark:text-[#00e5a8] whitespace-nowrap">
+                      <Calendar size={12} />
+                      Rascunho: {formatDateHeaderBadge(activeDraftDate, activeDraftDate)}
+                    </span>
+                  )}
+                </div>
+                {(viewMode === 'dashboard' || !reconciliationResult) && (
+                  <p className="text-xs text-slate-500 dark:text-[#8696a0] truncate">
+                    Conciliação automática PDV × Bancos × Maquininhas com Fórmula 1 e Auditor IA
+                  </p>
+                )}
+              </div>
+            </div>
 
-            {viewMode === 'workspace' && (
+            <div className="flex flex-wrap items-center gap-2">
+              {viewMode === 'workspace' && (
+                <div
+                  role="group"
+                  aria-label="Modo de visualização da conferência"
+                  className="inline-flex items-center p-1 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 shadow-xs"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleChangeWorkspaceDisplayMode('summary')}
+                    className={`px-3 py-1.5 min-h-[32px] rounded-lg text-xs font-black inline-flex items-center gap-1.5 transition-all active:scale-95 ${
+                      workspaceDisplayMode === 'summary'
+                        ? 'bg-[#00a884] text-white shadow-sm'
+                        : 'text-slate-600 dark:text-[#aebac1] hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                    title="Tela limpa focada em ver se o caixa bateu e o que precisa resolver agora"
+                  >
+                    <Zap size={13} />
+                    Resumido
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleChangeWorkspaceDisplayMode('detailed')}
+                    className={`px-3 py-1.5 min-h-[32px] rounded-lg text-xs font-black inline-flex items-center gap-1.5 transition-all active:scale-95 ${
+                      workspaceDisplayMode === 'detailed'
+                        ? 'bg-[#00a884] text-white shadow-sm'
+                        : 'text-slate-600 dark:text-[#aebac1] hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                    title="Análise minuciosa completa com pedidos PDV, espelho, taxas e Fórmula 1"
+                  >
+                    <Microscope size={13} />
+                    Detalhado
+                  </button>
+                </div>
+              )}
+
               <button
                 type="button"
-                onClick={() => {
-                  handleResetNew();
-                  setViewMode('workspace');
-                }}
-                className="px-3 py-2 min-h-[38px] rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                onClick={() => setAgendaModalState({ isOpen: true })}
+                className={`px-3 py-2 min-h-[38px] rounded-xl border text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all ${
+                  agendaSummary.urgency === 'urgent'
+                    ? 'border-amber-500/70 bg-amber-500/15 text-amber-700 dark:text-amber-300 animate-pulse'
+                    : agendaSummary.openCount > 0
+                      ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                      : 'border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-slate-600 dark:text-[#aebac1] hover:border-[#00a884]'
+                }`}
+                title="Abrir Agenda Cross-Dias de Clientes em Espera e Notas Fiscais Pendentes"
               >
-                <PlusCircle size={14} /> Nova Conferência
+                <CalendarClock size={14} />
+                Agenda
+                {agendaSummary.openCount > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-black tabular-nums ${
+                      agendaSummary.urgency === 'urgent'
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-cyan-600 text-white'
+                    }`}
+                  >
+                    {agendaSummary.openCount}
+                  </span>
+                )}
               </button>
-            )}
 
-            {viewMode === 'workspace' && reconciliationResult && (
-              <>
-                <span
-                  className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold ${
-                    !activeSessionId
-                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                      : !isActiveSessionClosed
-                        ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
-                        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              {sessions.length > 0 && (
+                <div
+                  className={`relative inline-flex items-center gap-1.5 bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] rounded-xl px-3 py-2 min-h-[38px] text-xs font-bold text-slate-700 dark:text-[#e9edef] transition-all shrink-0 ${
+                    isActionLocked ? 'opacity-50 pointer-events-none' : ''
                   }`}
-                  title={
-                    !activeSessionId
-                      ? 'Este rascunho já está protegido localmente e será enviado automaticamente para a nuvem'
-                      : !isActiveSessionClosed
-                        ? 'Sessão em rascunho sincronizada automaticamente no banco de dados'
-                        : 'Conferência fechada no banco de dados (ajustes também são salvos automaticamente)'
-                  }
+                  title="Trocar para outro fechamento ou rascunho salvo"
                 >
-                  {!activeSessionId
-                    ? 'Rascunho Local'
-                    : !isActiveSessionClosed
-                      ? 'Rascunho na Nuvem'
-                      : 'Fechado'}
-                </span>
-                {autoSaveState.status === 'error' ? (
-                  <button
-                    type="button"
-                    onClick={() => void runBackgroundCloudSync()}
-                    title={autoSaveState.errorMessage || 'Falha ao enviar para a nuvem (dados protegidos localmente). Clique para tentar novamente.'}
-                    className="px-2.5 py-1 rounded-xl border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-[11px] font-bold flex items-center gap-1.5 transition-all"
-                  >
-                    <AlertCircle size={12} />
-                    <span>Salvo Local • Reenviar</span>
-                    <RefreshCw size={11} />
-                  </button>
-                ) : autoSaveState.status === 'saving' || autoSaveState.status === 'pending' ? (
-                  <span
-                    className="px-2.5 py-1 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold flex items-center gap-1.5"
-                    title="Suas alterações já estão gravadas localmente e sendo sincronizadas na nuvem automaticamente"
-                  >
-                    <Loader2 size={12} className="animate-spin" />
-                    Salvando automático...
-                  </span>
-                ) : autoSaveState.status === 'local_only' ? (
-                  <span
-                    className="px-2.5 py-1 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold flex items-center gap-1.5"
-                    title="Auto-save ativo no armazenamento local"
-                  >
-                    <Cloud size={12} />
-                    Salvo local
-                  </span>
-                ) : autoSaveState.status === 'saved' ? (
-                  <span
-                    className="px-2.5 py-1 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold flex items-center gap-1.5"
-                    title="Sincronização automática ativa no navegador e na nuvem"
-                  >
-                    <Cloud size={12} />
-                    Salvo automático{formatCreatedTimeHm(autoSaveState.lastSavedAt) ? ` às ${formatCreatedTimeHm(autoSaveState.lastSavedAt)}` : ''}
-                  </span>
-                ) : null}
-                <button
-                  type="button"
-                  disabled={isRecalculating || isSaving}
-                  onClick={() => void handleRecalculateCash()}
-                  title="Recalcular e reclassificar tudo com o motor e regras mais recentes usando os arquivos já carregados (sem precisar reenviar)"
-                  className="px-3 py-2 min-h-[38px] rounded-xl border border-cyan-500/40 bg-cyan-500/12 hover:bg-cyan-500/22 disabled:opacity-50 text-cyan-800 dark:text-cyan-200 text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all"
-                >
-                  <RefreshCw size={14} className={isRecalculating ? 'animate-spin' : ''} />
-                  {isRecalculating ? 'Recalculando...' : 'Recalcular'}
-                </button>
-                <button
-                  type="button"
-                  disabled={isSaving}
-                  onClick={() => void handleSaveSession(false)}
-                  title="Salvar rascunho no banco de dados (Supabase)"
-                  className="px-3 py-2 min-h-[38px] rounded-xl bg-slate-800 dark:bg-[#2a3942] hover:opacity-90 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
-                >
-                  <Save size={14} /> Salvar Rascunho
-                </button>
-                <button
-                  type="button"
-                  disabled={isSaving}
-                  onClick={() => void handleSaveSession(true)}
-                  className="px-3.5 py-2 min-h-[38px] rounded-xl bg-[#00a884] hover:bg-[#008f6f] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
-                >
-                  <CheckCheck size={14} /> Fechar Caixa
-                </button>
-                <button
-                  type="button"
-                  disabled={isActionLocked || isSaving}
-                  onClick={() => void handleTriggerWhatsappSend(activeSessionRow)}
-                  title={savedWhatsappPhone ? 'Enviar resumo em 1 clique via FoodNext' : 'Informar número e enviar resumo via FoodNext'}
-                  className="px-3 py-2 min-h-[38px] rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
-                >
-                  {isSendingWhatsapp ? <Loader2 size={14} className="animate-spin" /> : <MessageCircle size={14} />}
-                  WhatsApp
-                </button>
-                <button
-                  type="button"
-                  disabled={isActionLocked}
-                  onClick={() => void handleExportPdf(activeSessionRow)}
-                  title="Gerar e imprimir relatório executivo A4 em PDF"
-                  className="px-3 py-2 min-h-[38px] rounded-xl border border-indigo-500/30 bg-indigo-500/10 hover:bg-indigo-500/20 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
-                >
-                  {isExportingPdf ? <Loader2 size={14} className="animate-spin" /> : <FileText size={14} />}
-                  PDF
-                </button>
-                {activeSessionId && (
-                  <button
-                    type="button"
-                    disabled={isDeletingSession || isSaving || isActionLocked}
-                    onClick={() => {
-                      const target = buildWorkspaceSessionRow();
-                      if (target) setDeleteTargetSession(target);
+                  <History size={14} className="text-[#00a884] shrink-0" />
+                  <span className="whitespace-nowrap">Trocar Caixa ({sessions.length})</span>
+                  <ChevronDown size={13} className="text-slate-400 shrink-0" />
+                  <select
+                    value={activeSessionId || ''}
+                    disabled={isActionLocked}
+                    aria-label="Histórico de fechamentos"
+                    onChange={(e) => {
+                      if (e.target.value) void handleLoadSession(e.target.value);
+                      else handleResetNew();
                     }}
-                    title="Excluir este fechamento"
-                    className="px-3 py-2 min-h-[38px] rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-50 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer disabled:cursor-not-allowed bg-white dark:bg-[#202c33] text-slate-900 dark:text-[#e9edef]"
                   >
-                    <Trash2 size={14} /> Excluir
+                    <option value="" className="dark:bg-[#202c33]">Histórico ({sessions.length})...</option>
+                    {sessions.map((s) => {
+                      const isSameDayDuplicate = (sessionDateCounts.get(s.reference_date) || 0) > 1;
+                      const timeHm = isSameDayDuplicate ? formatCreatedTimeHm(s.created_at) : '';
+                      const operatorOrShift = isSameDayDuplicate
+                        ? [s.operator_name?.trim(), s.shift_label?.trim()].filter(Boolean).join(' / ')
+                        : '';
+                      const duplicateMeta = [timeHm, operatorOrShift].filter(Boolean).join(' • ');
+                      const isForced = parseForcedCashMetaFromSession(s).isForced;
+                      return (
+                        <option key={s.id} value={s.id} className="dark:bg-[#202c33]">
+                          {formatDateBr(s.reference_date)}
+                          {duplicateMeta ? ` (${duplicateMeta})` : ''} • {s.health_score}%{isForced ? ' ⚡FORÇADO' : ''} • {formatCents(s.diff_cents)}
+                          {!s.closed_at ? ' (Rascunho)' : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
+
+              {viewMode === 'workspace' && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode('dashboard')}
+                  className="px-3 py-2 min-h-[38px] rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                  title="Voltar ao Painel Executivo"
+                >
+                  <ArrowLeft size={14} />
+                  <span className="hidden sm:inline">Voltar ao Dashboard</span>
+                  <span className="sm:hidden">Dashboard</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {viewMode === 'workspace' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {reconciliationResult && (
+                  <>
+                    <span
+                      className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold ${
+                        !activeSessionId
+                          ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                          : !isActiveSessionClosed
+                            ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                            : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      }`}
+                      title={
+                        !activeSessionId
+                          ? 'Este rascunho já está protegido localmente e será enviado automaticamente para a nuvem'
+                          : !isActiveSessionClosed
+                            ? 'Sessão em rascunho sincronizada automaticamente no banco de dados'
+                            : 'Conferência fechada no banco de dados (ajustes também são salvos automaticamente)'
+                      }
+                    >
+                      {!activeSessionId
+                        ? 'Rascunho Local'
+                        : !isActiveSessionClosed
+                          ? 'Rascunho na Nuvem'
+                          : 'Fechado'}
+                    </span>
+                    {autoSaveState.status === 'error' ? (
+                      <button
+                        type="button"
+                        onClick={() => void runBackgroundCloudSync()}
+                        title={autoSaveState.errorMessage || 'Falha ao enviar para a nuvem (dados protegidos localmente). Clique para tentar novamente.'}
+                        className="px-2.5 py-1 rounded-xl border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-[11px] font-bold flex items-center gap-1.5 transition-all"
+                      >
+                        <AlertCircle size={12} />
+                        <span>Salvo Local • Reenviar</span>
+                        <RefreshCw size={11} />
+                      </button>
+                    ) : autoSaveState.status === 'saving' || autoSaveState.status === 'pending' ? (
+                      <span
+                        className="px-2.5 py-1 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold flex items-center gap-1.5"
+                        title="Suas alterações já estão gravadas localmente e sendo sincronizadas na nuvem automaticamente"
+                      >
+                        <Loader2 size={12} className="animate-spin" />
+                        Salvando automático...
+                      </span>
+                    ) : autoSaveState.status === 'local_only' ? (
+                      <span
+                        className="px-2.5 py-1 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold flex items-center gap-1.5"
+                        title="Auto-save ativo no armazenamento local"
+                      >
+                        <Cloud size={12} />
+                        Salvo local
+                      </span>
+                    ) : autoSaveState.status === 'saved' ? (
+                      <span
+                        className="px-2.5 py-1 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold flex items-center gap-1.5"
+                        title="Sincronização automática ativa no navegador e na nuvem"
+                      >
+                        <Cloud size={12} />
+                        Salvo automático{formatCreatedTimeHm(autoSaveState.lastSavedAt) ? ` às ${formatCreatedTimeHm(autoSaveState.lastSavedAt)}` : ''}
+                      </span>
+                    ) : null}
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {reconciliationResult ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isRecalculating || isSaving}
+                      onClick={() => void handleRecalculateCash()}
+                      title="Recalcular e reclassificar tudo com o motor e regras mais recentes usando os arquivos já carregados (sem precisar reenviar)"
+                      className="px-3 py-2 min-h-[38px] rounded-xl border border-cyan-500/40 bg-cyan-500/12 hover:bg-cyan-500/22 disabled:opacity-50 text-cyan-800 dark:text-cyan-200 text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all"
+                    >
+                      <RefreshCw size={14} className={isRecalculating ? 'animate-spin' : ''} />
+                      {isRecalculating ? 'Recalculando...' : 'Recalcular'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => void handleSaveSession(false)}
+                      title="Salvar rascunho no banco de dados (Supabase)"
+                      className="px-3 py-2 min-h-[38px] rounded-xl bg-slate-800 dark:bg-[#2a3942] hover:opacity-90 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                    >
+                      <Save size={14} /> Salvar Rascunho
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => void handleSaveSession(true)}
+                      className="px-3.5 py-2 min-h-[38px] rounded-xl bg-[#00a884] hover:bg-[#008f6f] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
+                    >
+                      <CheckCheck size={14} /> Fechar Caixa
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isActionLocked || isSaving}
+                      onClick={() => void handleTriggerWhatsappSend(activeSessionRow)}
+                      title={savedWhatsappPhone ? 'Enviar resumo em 1 clique via FoodNext' : 'Informar número e enviar resumo via FoodNext'}
+                      className="px-3 py-2 min-h-[38px] rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
+                    >
+                      {isSendingWhatsapp ? <Loader2 size={14} className="animate-spin" /> : <MessageCircle size={14} />}
+                      WhatsApp
+                    </button>
+
+                    {workspaceDisplayMode === 'detailed' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleResetNew();
+                            setViewMode('workspace');
+                          }}
+                          className="px-3 py-2 min-h-[38px] rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                        >
+                          <PlusCircle size={14} /> Nova Conferência
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isActionLocked}
+                          onClick={() => void handleExportPdf(activeSessionRow)}
+                          title="Gerar e imprimir relatório executivo A4 em PDF"
+                          className="px-3 py-2 min-h-[38px] rounded-xl border border-indigo-500/30 bg-indigo-500/10 hover:bg-indigo-500/20 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                        >
+                          {isExportingPdf ? <Loader2 size={14} className="animate-spin" /> : <FileText size={14} />}
+                          PDF
+                        </button>
+                        {activeSessionId && (
+                          <button
+                            type="button"
+                            disabled={isDeletingSession || isSaving || isActionLocked}
+                            onClick={() => {
+                              const target = buildWorkspaceSessionRow();
+                              if (target) setDeleteTargetSession(target);
+                            }}
+                            title="Excluir este fechamento"
+                            className="px-3 py-2 min-h-[38px] rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-50 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                          >
+                            <Trash2 size={14} /> Excluir
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <div ref={moreActionsRef} className="relative">
+                        <button
+                          type="button"
+                          aria-expanded={moreActionsOpen}
+                          onClick={() => setMoreActionsOpen((v) => !v)}
+                          className="px-2.5 py-2 min-h-[38px] rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] text-xs font-bold text-slate-700 dark:text-[#e9edef] flex items-center gap-1 active:scale-95 transition-all"
+                          title="Mais ações (Nova Conferência, PDF, Excluir)"
+                        >
+                          <MoreHorizontal size={15} />
+                          <span className="hidden sm:inline">Mais</span>
+                        </button>
+                        {moreActionsOpen && (
+                          <div className="absolute right-0 mt-1.5 w-52 rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-white/95 dark:bg-[#202c33]/95 backdrop-blur-xl shadow-xl p-1.5 space-y-1 z-30">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMoreActionsOpen(false);
+                                handleResetNew();
+                                setViewMode('workspace');
+                              }}
+                              className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-[#2a3942] text-xs font-bold text-slate-700 dark:text-[#e9edef] flex items-center gap-2 transition-colors"
+                            >
+                              <PlusCircle size={14} className="text-[#00a884]" />
+                              Nova Conferência
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isActionLocked}
+                              onClick={() => {
+                                setMoreActionsOpen(false);
+                                void handleExportPdf(activeSessionRow);
+                              }}
+                              className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-[#2a3942] disabled:opacity-50 text-xs font-bold text-indigo-700 dark:text-indigo-300 flex items-center gap-2 transition-colors"
+                            >
+                              {isExportingPdf ? <Loader2 size={14} className="animate-spin" /> : <FileText size={14} />}
+                              Exportar PDF Executivo
+                            </button>
+                            {activeSessionId && (
+                              <button
+                                type="button"
+                                disabled={isDeletingSession || isSaving || isActionLocked}
+                                onClick={() => {
+                                  setMoreActionsOpen(false);
+                                  const target = buildWorkspaceSessionRow();
+                                  if (target) setDeleteTargetSession(target);
+                                }}
+                                className="w-full text-left px-3 py-2 rounded-xl hover:bg-rose-500/10 disabled:opacity-50 text-xs font-bold text-rose-600 dark:text-rose-400 flex items-center gap-2 transition-colors"
+                              >
+                                <Trash2 size={14} />
+                                Excluir Fechamento
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleResetNew();
+                      setViewMode('workspace');
+                    }}
+                    className="px-3 py-2 min-h-[38px] rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                  >
+                    <PlusCircle size={14} /> Nova Conferência
                   </button>
                 )}
-              </>
-            )}
-          </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Banner caso o SQL ainda não tenha sido aplicado no Supabase */}
@@ -2509,6 +2716,7 @@ export default function CashReconciliationPage() {
                       quarantinedSystemFiles={reconciliationResult?.periodDiagnostics?.quarantinedSystemFiles}
                       duplicateFiles={reconciliationResult?.periodDiagnostics?.duplicateFiles}
                       openChecklistNonce={openChecklistNonce}
+                      compactSummary={isCompactUploadBar}
                       onAddFiles={handleAddFiles}
                       onUnlockPasswordFile={handleUnlockPasswordFile}
                       onOpenPasswordModal={(id) => setPasswordModalFileId(id)}
@@ -2713,8 +2921,15 @@ export default function CashReconciliationPage() {
                           <>
                             <CashHealthDashboard
                               result={reconciliationResult}
+                              displayMode={workspaceDisplayMode}
                               crossDaySuggestionsCount={crossDayAgendaSuggestions.length}
-                              onOpenMirrorCategory={(mirrorKey) => setSelectedMirrorKey(mirrorKey)}
+                              onOpenMirrorCategory={(mirrorKey) => {
+                                if (workspaceDisplayMode === 'summary') {
+                                  openDetailedAt('espelho', mirrorKey);
+                                } else {
+                                  setSelectedMirrorKey(mirrorKey);
+                                }
+                              }}
                               onOpenGeneralDiff={(tab) => setGeneralDiffTab(tab || 'tabela')}
                               onOpenHealthRoadmap={() => setHealthRoadmapOpen(true)}
                               onOpenChecklist={() => {
@@ -2723,105 +2938,143 @@ export default function CashReconciliationPage() {
                               }}
                             />
 
-                            <CashReconciliationWorkbench
-                              key={workbenchResetKey}
-                              result={reconciliationResult}
-                              manualInputs={manualInputs}
-                              parsedFiles={validParsedFiles}
-                              onOpenChecklist={() => {
-                                setOpenChecklistNonce((n) => n + 1);
-                                dropzoneContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                              }}
-                              selectedMirrorKey={selectedMirrorKey}
-                              onSelectMirrorKey={setSelectedMirrorKey}
-                              onUpdateManualInputs={(patch) => {
-                                setManualInputs((prev) => ({ ...prev, ...patch }));
-                              }}
-                              onConfirmSuggestion={onConfirmSuggestionAction}
-                              onRejectSuggestion={onRejectSuggestionAction}
-                              onManualLink={onManualLinkAction}
-                              onIgnoreItem={onIgnoreItemAction}
-                              onIgnoreRealItems={onIgnoreRealItemsAction}
-                              onUnignoreItem={onUnignoreItemAction}
-                              onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOriginAction}
-                              onReclassifySystemItem={onReclassifySystemItemAction}
-                              onReclassifySystemItems={onReclassifySystemItemsAction}
-                              agendaItems={agendaItems}
-                              crossDaySuggestions={crossDayAgendaSuggestions}
-                              onOpenScheduleAgenda={(draft) => {
-                                if (draft) {
-                                  const existing = findExistingWaitingAgendaItem(agendaItems, {
-                                    tenantId,
-                                    kind: draft.kind,
-                                    sourceItemId: draft.sourceItemId,
-                                    originDate: draft.originDate,
-                                    amountCents: draft.amountCents,
-                                    title: draft.title
-                                  }) as CashPendingAgendaItem | null;
-                                  if (existing) {
-                                    setAgendaModalState({
-                                      isOpen: true,
-                                      draft: null,
-                                      focusItemId: existing.id,
-                                      quickSettle: false
-                                    });
-                                    notifyToast('Já existe pendência ativa para este item na Agenda.', 'info');
-                                    return;
+                            {workspaceDisplayMode === 'summary' ? (
+                              <CashSummaryUrgencyPanel
+                                result={reconciliationResult}
+                                manualInputs={manualInputs}
+                                parsedFiles={validParsedFiles}
+                                agendaItems={agendaItems}
+                                crossDaySuggestions={crossDayAgendaSuggestions}
+                                isActiveSessionClosed={isActiveSessionClosed}
+                                isSaving={isSaving}
+                                isSendingWhatsapp={isSendingWhatsapp}
+                                onUpdateManualInputs={(patch) => {
+                                  setManualInputs((prev) => ({ ...prev, ...patch }));
+                                }}
+                                onConfirmSuggestion={onConfirmSuggestionAction}
+                                onRejectSuggestion={onRejectSuggestionAction}
+                                onIgnoreItem={onIgnoreItemAction}
+                                onIgnoreRealItems={onIgnoreRealItemsAction}
+                                onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOriginAction}
+                                onReclassifySystemItem={onReclassifySystemItemAction}
+                                onReclassifySystemItems={onReclassifySystemItemsAction}
+                                onConfirmCrossDaySuggestion={handleConfirmCrossDaySuggestion}
+                                onEditCrossDaySuggestion={handleEditCrossDaySuggestion}
+                                onRejectCrossDaySuggestion={handleRejectCrossDaySuggestion}
+                                onScheduleAgendaFromItem={handleScheduleAgendaFromItem}
+                                onOpenAgendaItem={(itemId, quickSettle, bankIds) => openAgendaAt(itemId, quickSettle, bankIds)}
+                                onOpenChecklist={() => {
+                                  setOpenChecklistNonce((n) => n + 1);
+                                  dropzoneContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                                }}
+                                onOpenGeneralDiff={(tab) => setGeneralDiffTab(tab || 'tabela')}
+                                onOpenHealthRoadmap={() => setHealthRoadmapOpen(true)}
+                                onOpenDetailedAt={openDetailedAt}
+                                onCloseCash={() => void handleSaveSession(true)}
+                                onSendWhatsapp={() => void handleTriggerWhatsappSend(activeSessionRow)}
+                              />
+                            ) : (
+                              <CashReconciliationWorkbench
+                                key={workbenchResetKey}
+                                result={reconciliationResult}
+                                manualInputs={manualInputs}
+                                parsedFiles={validParsedFiles}
+                                initialTabRequest={requestedWorkbenchTab}
+                                onOpenChecklist={() => {
+                                  setOpenChecklistNonce((n) => n + 1);
+                                  dropzoneContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                                }}
+                                selectedMirrorKey={selectedMirrorKey}
+                                onSelectMirrorKey={setSelectedMirrorKey}
+                                onUpdateManualInputs={(patch) => {
+                                  setManualInputs((prev) => ({ ...prev, ...patch }));
+                                }}
+                                onConfirmSuggestion={onConfirmSuggestionAction}
+                                onRejectSuggestion={onRejectSuggestionAction}
+                                onManualLink={onManualLinkAction}
+                                onIgnoreItem={onIgnoreItemAction}
+                                onIgnoreRealItems={onIgnoreRealItemsAction}
+                                onUnignoreItem={onUnignoreItemAction}
+                                onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOriginAction}
+                                onReclassifySystemItem={onReclassifySystemItemAction}
+                                onReclassifySystemItems={onReclassifySystemItemsAction}
+                                agendaItems={agendaItems}
+                                crossDaySuggestions={crossDayAgendaSuggestions}
+                                onOpenScheduleAgenda={(draft) => {
+                                  if (draft) {
+                                    const existing = findExistingWaitingAgendaItem(agendaItems, {
+                                      tenantId,
+                                      kind: draft.kind,
+                                      sourceItemId: draft.sourceItemId,
+                                      originDate: draft.originDate,
+                                      amountCents: draft.amountCents,
+                                      title: draft.title
+                                    }) as CashPendingAgendaItem | null;
+                                    if (existing) {
+                                      setAgendaModalState({
+                                        isOpen: true,
+                                        draft: null,
+                                        focusItemId: existing.id,
+                                        quickSettle: false
+                                      });
+                                      notifyToast('Já existe pendência ativa para este item na Agenda.', 'info');
+                                      return;
+                                    }
                                   }
-                                }
-                                setAgendaModalState({ isOpen: true, draft: draft || null, focusItemId: null, quickSettle: false });
-                              }}
-                              onScheduleAgendaFromItem={handleScheduleAgendaFromItem}
-                              onSettleCrossDayAgendaMatch={handleSettleCrossDayAgendaMatch}
-                              onConfirmCrossDaySuggestion={handleConfirmCrossDaySuggestion}
-                              onEditCrossDaySuggestion={handleEditCrossDaySuggestion}
-                              onRejectCrossDaySuggestion={handleRejectCrossDaySuggestion}
-                              onOpenAgendaItem={(itemId, quickSettle, bankIds) => openAgendaAt(itemId, quickSettle, bankIds)}
-                              manualResolutionsCount={manualResolutions.length}
-                              onUndoLastResolution={onUndoLastResolutionAction}
-                              rules={rules}
-                              savedPasswords={savedFilePasswords}
-                              onDeleteSavedPassword={async (patternKey, ruleId) => {
-                                const reqTenantId = tenantId;
-                                if (!reqTenantId) return;
-                                await deleteCashSavedFilePassword(reqTenantId, patternKey, ruleId);
-                                if (activeTenantRef.current !== reqTenantId) return;
-                                if (typeof window !== 'undefined') {
-                                  setLocalSavedPasswords(loadSavedFilePasswordsFromStorage(window.localStorage, reqTenantId) as SavedCashFilePassword[]);
-                                }
-                                if (ruleId) {
+                                  setAgendaModalState({ isOpen: true, draft: draft || null, focusItemId: null, quickSettle: false });
+                                }}
+                                onScheduleAgendaFromItem={handleScheduleAgendaFromItem}
+                                onSettleCrossDayAgendaMatch={handleSettleCrossDayAgendaMatch}
+                                onConfirmCrossDaySuggestion={handleConfirmCrossDaySuggestion}
+                                onEditCrossDaySuggestion={handleEditCrossDaySuggestion}
+                                onRejectCrossDaySuggestion={handleRejectCrossDaySuggestion}
+                                onOpenAgendaItem={(itemId, quickSettle, bankIds) => openAgendaAt(itemId, quickSettle, bankIds)}
+                                manualResolutionsCount={manualResolutions.length}
+                                onUndoLastResolution={onUndoLastResolutionAction}
+                                rules={rules}
+                                savedPasswords={savedFilePasswords}
+                                onDeleteSavedPassword={async (patternKey, ruleId) => {
+                                  const reqTenantId = tenantId;
+                                  if (!reqTenantId) return;
+                                  await deleteCashSavedFilePassword(reqTenantId, patternKey, ruleId);
+                                  if (activeTenantRef.current !== reqTenantId) return;
+                                  if (typeof window !== 'undefined') {
+                                    setLocalSavedPasswords(loadSavedFilePasswordsFromStorage(window.localStorage, reqTenantId) as SavedCashFilePassword[]);
+                                  }
+                                  if (ruleId) {
+                                    setRules(prev => prev.filter(r => r.id !== ruleId));
+                                  } else {
+                                    setRules(prev => prev.filter(r => r.pattern !== patternKey && r.pattern !== `file_password:${patternKey}`));
+                                  }
+                                  notifyToast('Senha fixa removida. Será solicitada no próximo envio protegido.', 'info');
+                                }}
+                                onCreateRule={async (rule) => {
+                                  const reqTenantId = tenantId;
+                                  if (!reqTenantId) return;
+                                  const saved = await saveCashFormulaRule(reqTenantId, rule);
+                                  if (activeTenantRef.current !== reqTenantId) return;
+                                  setRules(prev => [saved.rule, ...prev]);
+                                  notifyToast('Regra salva na Fórmula 1 e aplicada!', 'success');
+                                }}
+                                onToggleRule={async (ruleId, isActive) => {
+                                  const reqTenantId = tenantId;
+                                  if (!reqTenantId) return;
+                                  await toggleCashFormulaRule(reqTenantId, ruleId, isActive);
+                                  if (activeTenantRef.current !== reqTenantId) return;
+                                  setRules(prev => prev.map(r => (r.id === ruleId ? { ...r, is_active: isActive } : r)));
+                                }}
+                                onDeleteRule={async (ruleId) => {
+                                  const reqTenantId = tenantId;
+                                  if (!reqTenantId) return;
+                                  await deleteCashFormulaRule(reqTenantId, ruleId);
+                                  if (activeTenantRef.current !== reqTenantId) return;
                                   setRules(prev => prev.filter(r => r.id !== ruleId));
-                                } else {
-                                  setRules(prev => prev.filter(r => r.pattern !== patternKey && r.pattern !== `file_password:${patternKey}`));
-                                }
-                                notifyToast('Senha fixa removida. Será solicitada no próximo envio protegido.', 'info');
-                              }}
-                              onCreateRule={async (rule) => {
-                                const reqTenantId = tenantId;
-                                if (!reqTenantId) return;
-                                const saved = await saveCashFormulaRule(reqTenantId, rule);
-                                if (activeTenantRef.current !== reqTenantId) return;
-                                setRules(prev => [saved.rule, ...prev]);
-                                notifyToast('Regra salva na Fórmula 1 e aplicada!', 'success');
-                              }}
-                              onToggleRule={async (ruleId, isActive) => {
-                                const reqTenantId = tenantId;
-                                if (!reqTenantId) return;
-                                await toggleCashFormulaRule(reqTenantId, ruleId, isActive);
-                                if (activeTenantRef.current !== reqTenantId) return;
-                                setRules(prev => prev.map(r => (r.id === ruleId ? { ...r, is_active: isActive } : r)));
-                              }}
-                              onDeleteRule={async (ruleId) => {
-                                const reqTenantId = tenantId;
-                                if (!reqTenantId) return;
-                                await deleteCashFormulaRule(reqTenantId, ruleId);
-                                if (activeTenantRef.current !== reqTenantId) return;
-                                setRules(prev => prev.filter(r => r.id !== ruleId));
-                              }}
-                              aiAnalysis={aiAnalysis}
-                              isAnalyzingAi={isAnalyzingAi}
-                              onRunAiAnalysis={handleRunAiAnalysis}
-                            />
+                                }}
+                                aiAnalysis={aiAnalysis}
+                                isAnalyzingAi={isAnalyzingAi}
+                                onRunAiAnalysis={handleRunAiAnalysis}
+                              />
+                            )}
 
                             {generalDiffTab !== null && (
                               <CashGeneralDiffModal
@@ -2844,7 +3097,7 @@ export default function CashReconciliationPage() {
                                 onEditCrossDaySuggestion={handleEditCrossDaySuggestion}
                                 onRejectCrossDaySuggestion={handleRejectCrossDaySuggestion}
                                 onUndoLastResolution={onUndoLastResolutionAction}
-                                onOpenMirrorCategory={(mirrorKey) => setSelectedMirrorKey(mirrorKey)}
+                                onOpenMirrorCategory={(mirrorKey) => openDetailedAt('espelho', mirrorKey)}
                                 onClose={() => setGeneralDiffTab(null)}
                               />
                             )}
@@ -2887,7 +3140,7 @@ export default function CashReconciliationPage() {
                                   openAgendaAt(firstPayWait?.id, Boolean(firstPayWait));
                                 }}
                                 onUndoLastResolution={onUndoLastResolutionAction}
-                                onOpenMirrorCategory={(mirrorKey) => setSelectedMirrorKey(mirrorKey)}
+                                onOpenMirrorCategory={(mirrorKey) => openDetailedAt('espelho', mirrorKey)}
                                 onOpenChecklist={() => {
                                   setOpenChecklistNonce((n) => n + 1);
                                   dropzoneContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });

@@ -712,6 +712,55 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.6.9',
+    date: '2026-12-08',
+    summary: 'Modos Resumido & Detalhado na Conferência Caixa (com Memória do Último Salvo) + Cabeçalho Limpo Sem Redundância de Data (App v8.6.9)',
+    notes: [
+      {
+        id: 'feat-cash-summary-vs-detailed-mode-869',
+        category: 'features',
+        title: 'Alternador Resumido × Detalhado na Conferência Caixa (Abre Sempre no Último Modo Salvo)',
+        description: 'Agora você escolhe no topo da Conferência Caixa entre o Modo Resumido (tela clean focada apenas no veredito se o caixa bateu, quadro enxuto dos 4 canais e urgências acionáveis como gaveta, pendentes, transferências Não-PDV e sugestões) e o Modo Detalhado (auditoria minuciosa completa com pedidos PDV, espelho, taxas MDR e Fórmula 1). O último modo utilizado é salvo automaticamente.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Modo Resumido & Detalhado',
+          purpose: 'Permitir bater o caixa em segundos no dia a dia com foco absoluto no veredito e nas urgências reais, mantendo a auditoria minuciosa completa a 1 clique sempre que necessário.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Abra uma conferência ou rascunho existente (ou inicie uma nova conferência)',
+            '3. No canto superior direito do cabeçalho, alterne entre [⚡ Resumido] e [🔬 Detalhado]'
+          ],
+          howToTest: [
+            '1. No Modo Resumido, valide que aparecem apenas: barra discreta de arquivos (quando 100%), veredito se bateu, resumo enxuto dos 4 canais e o bloco de Urgências (gaveta, suspeitos Não-PDV, sugestões e itens sem vínculo).',
+            '2. Alterne para [🔬 Detalhado] e confira que as 6 métricas de taxas/público e todas as 8 abas minuciosas continuam intactas.',
+            '3. Recarregue a página para comprovar que o sistema reabre automaticamente no último modo salvo.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Cabeçalho Superior',
+            contextElements: ['☰ Abrir Menu', 'Agenda', '🕒 Trocar Caixa', '← Voltar ao Dashboard'],
+            targetButtonLabel: '⚡ Resumido | 🔬 Detalhado',
+            targetButtonPosition: 'Seletor segmentado no topo direito ao lado de Agenda e Trocar Caixa',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Abrir Conferência Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'imp-cash-dedup-date-header-compact-toolbar-869',
+        category: 'improvements',
+        title: 'Cabeçalho Unificado Sem Redundância de Data, "%" e Status + Barra Compacta',
+        description: 'Eliminada a repetição tripla da data do caixa no cabeçalho: agora a data oficial aparece em um único ponto no card principal com loja e operador, o histórico foi condensado no botão "Trocar Caixa (N)" e ações secundárias no Modo Resumido ficam organizadas no menu "Mais".',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      }
+    ]
+  },
+  {
     version: '8.6.8',
     date: '2026-12-08',
     summary: 'Identificador Inteligente de Transferências/Não-PDV no PIX, Selos Visuais (PDV × Rede × C6 × PIX), Botão Recalcular e Menu Lateral Retrátil (App v8.6.8)',

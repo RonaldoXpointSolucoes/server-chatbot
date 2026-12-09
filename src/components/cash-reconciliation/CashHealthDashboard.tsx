@@ -368,6 +368,7 @@ export function CashHealthHistoryCard({
 
 interface CashHealthDashboardProps {
   result: CashReconciliationResult;
+  displayMode?: 'summary' | 'detailed';
   crossDaySuggestionsCount?: number;
   onOpenMirrorCategory?: (mirrorKey: string) => void;
   onOpenGeneralDiff?: (tab?: GeneralDiffTabKey) => void;
@@ -404,12 +405,14 @@ const STATUS_BADGE: Record<string, { label: string; badgeClass: string; barClass
 
 export function CashHealthDashboard({
   result,
+  displayMode = 'detailed',
   crossDaySuggestionsCount = 0,
   onOpenMirrorCategory,
   onOpenGeneralDiff,
   onOpenHealthRoadmap,
   onOpenChecklist
 }: CashHealthDashboardProps) {
+  const isSummaryMode = displayMode === 'summary';
   const [activeMetricKey, setActiveMetricKey] = useState<HealthMetricKey | null>(null);
   const [validationExpandOverride, setValidationExpandOverride] = useState<boolean | null>(null);
   const prevCriticalSigRef = useRef<string>('');
@@ -464,7 +467,16 @@ export function CashHealthDashboard({
   const drawer = result.cashDrawerSummary || {};
   const metrics = result.financialMetrics || {};
   const periodDiag = result.periodDiagnostics;
-  const validationWarnings = periodDiag?.validationWarnings || [];
+  const allValidationWarnings = periodDiag?.validationWarnings || [];
+  const validationWarnings = isSummaryMode
+    ? allValidationWarnings.filter(
+        (w) =>
+          w.severity === 'error' ||
+          w.severity === 'warning' ||
+          w.code === 'wrong_day_real_file' ||
+          w.code === 'wrong_day_system_file'
+      )
+    : allValidationWarnings;
   const hasMissingCardAcquirers = validationWarnings.some((w) => w.code === 'missing_card_acquirers');
   const hasRoutineOrFileIssue = validationWarnings.some((w) =>
     w.code === 'missing_routine_report' ||
@@ -821,7 +833,7 @@ export function CashHealthDashboard({
             </div>
           </div>
           {renderChannelBridgeNote(pixBridge)}
-          {metrics.pixBreakdown && (metrics.pixBreakdown.ofxCents > 0 || metrics.pixBreakdown.redePixCents > 0 || metrics.pixBreakdown.c6PayPostCutoffCents > 0) && (
+          {!isSummaryMode && metrics.pixBreakdown && (metrics.pixBreakdown.ofxCents > 0 || metrics.pixBreakdown.redePixCents > 0 || metrics.pixBreakdown.c6PayPostCutoffCents > 0) && (
             <p className="text-[10px] text-slate-500 dark:text-[#8696a0] mt-1 truncate">
               {metrics.pixBreakdown.ofxByBank?.length
                 ? metrics.pixBreakdown.ofxByBank.map((b) => `${b.bankLabel} ${formatCents(b.amountCents)}`).join(' • ')
@@ -830,7 +842,7 @@ export function CashHealthDashboard({
               {metrics.pixBreakdown.c6PayPostCutoffCents > 0 ? ` • C6 Pós ${formatCents(metrics.pixBreakdown.c6PayPostCutoffCents)}` : ''}
             </p>
           )}
-          {(result.crossDayDeductedByCat?.pix || 0) > 0 && (
+          {!isSummaryMode && (result.crossDayDeductedByCat?.pix || 0) > 0 && (
             <p className="text-[10px] font-bold text-amber-600 dark:text-amber-300 mt-0.5 truncate">
               Abatido Agenda Cross-Dias: -{formatCents(result.crossDayDeductedByCat?.pix)}
             </p>
@@ -874,7 +886,7 @@ export function CashHealthDashboard({
           ) : (
             <>
               {renderChannelBridgeNote(cardBridge)}
-              {metrics.cardBreakdown && (metrics.cardBreakdown.redeCardCents > 0 || metrics.cardBreakdown.c6PayCardCents > 0) && (
+              {!isSummaryMode && metrics.cardBreakdown && (metrics.cardBreakdown.redeCardCents > 0 || metrics.cardBreakdown.c6PayCardCents > 0) && (
                 <p className="text-[10px] text-slate-500 dark:text-[#8696a0] mt-1 truncate">
                   {acquirerComparison.hasMultipleSources && acquirerComparison.sources.length >= 2
                     ? acquirerComparison.sources
@@ -885,13 +897,13 @@ export function CashHealthDashboard({
                     : `Rede ${formatCents(metrics.cardBreakdown.redeCardCents)} • C6 Pay ${formatCents(metrics.cardBreakdown.c6PayCardCents)}`}
                 </p>
               )}
-              {acquirerComparison.hasMultipleSources && acquirerComparison.headlineSavingsCents > 0 && (
+              {!isSummaryMode && acquirerComparison.hasMultipleSources && acquirerComparison.headlineSavingsCents > 0 && (
                 <p className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 mt-0.5 truncate">
                   Dif. {acquirerComparison.rateSpreadPctPoints.toFixed(2).replace('.', ',')} p.p. • Economia possível:{' '}
                   +{formatCents(acquirerComparison.headlineSavingsCents)}
                 </p>
               )}
-              {(result.crossDayDeductedByCat?.cartao || 0) > 0 && (
+              {!isSummaryMode && (result.crossDayDeductedByCat?.cartao || 0) > 0 && (
                 <p className="text-[10px] font-bold text-amber-600 dark:text-amber-300 mt-0.5 truncate">
                   Abatido Agenda Cross-Dias: -{formatCents(result.crossDayDeductedByCat?.cartao)}
                 </p>
@@ -911,10 +923,26 @@ export function CashHealthDashboard({
               <Banknote size={15} className="text-emerald-500 shrink-0" />
               <span className="truncate">Dinheiro em Gaveta</span>
             </span>
-            <span className="text-[10px] font-bold text-slate-500 dark:text-[#8696a0] shrink-0 whitespace-nowrap">
-              Sangria: {formatCents(drawer.sangriaCents)}
-              {(drawer.sangriaIntermediariaCents || 0) > 0 ? ` (+${formatCents(drawer.sangriaIntermediariaCents)} turno)` : ''}
-            </span>
+            {isSummaryMode ? (
+              <span
+                className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap ${
+                  drawer.countedCents === null || drawer.countedCents === undefined
+                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                    : Math.abs(cashDrawerDiffCents) <= 100
+                      ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                      : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {drawer.countedCents === null || drawer.countedCents === undefined
+                  ? 'A informar'
+                  : `${cashDrawerDiffCents > 0 ? '+' : cashDrawerDiffCents < 0 ? '-' : ''}${formatCents(Math.abs(cashDrawerDiffCents))}`}
+              </span>
+            ) : (
+              <span className="text-[10px] font-bold text-slate-500 dark:text-[#8696a0] shrink-0 whitespace-nowrap">
+                Sangria: {formatCents(drawer.sangriaCents)}
+                {(drawer.sangriaIntermediariaCents || 0) > 0 ? ` (+${formatCents(drawer.sangriaIntermediariaCents)} turno)` : ''}
+              </span>
+            )}
           </div>
           <div className="mt-2.5 flex items-baseline justify-between gap-2">
             <div className="min-w-0">
@@ -928,7 +956,7 @@ export function CashHealthDashboard({
               </p>
             </div>
           </div>
-          {(drawer.outrasSaidasCents || 0) > 0 && (
+          {!isSummaryMode && (drawer.outrasSaidasCents || 0) > 0 && (
             <p className="text-[10px] text-rose-500 dark:text-rose-400 mt-1 truncate">
               Outras saídas descontadas: -{formatCents(drawer.outrasSaidasCents)}
             </p>
@@ -950,26 +978,51 @@ export function CashHealthDashboard({
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold text-slate-600 dark:text-[#aebac1] flex items-center gap-1.5 min-w-0 truncate">
               <Clock size={15} className="text-amber-500 shrink-0" />
-              <span className="truncate">Pendentes & Consumo</span>
+              <span className="truncate">{isSummaryMode ? 'Pendentes (Fiado)' : 'Pendentes & Consumo'}</span>
             </span>
-            <span className="text-[10px] font-bold text-slate-500 dark:text-[#8696a0] shrink-0 whitespace-nowrap">
-              {metrics.pendingDebtors?.length || 0} devedor(es)
-            </span>
+            {isSummaryMode ? (
+              <span
+                className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap ${
+                  !pendRow.hasRealInput && pendRow.systemCents > 0
+                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                    : pendRow.diffCents === 0
+                      ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                      : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {!pendRow.hasRealInput && pendRow.systemCents > 0
+                  ? 'Confirmar'
+                  : `${pendRow.diffCents > 0 ? '+' : pendRow.diffCents < 0 ? '-' : ''}${formatCents(Math.abs(pendRow.diffCents))}`}
+              </span>
+            ) : (
+              <span className="text-[10px] font-bold text-slate-500 dark:text-[#8696a0] shrink-0 whitespace-nowrap">
+                {metrics.pendingDebtors?.length || 0} devedor(es)
+              </span>
+            )}
           </div>
           <div className="mt-2.5 flex items-baseline justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-[10px] uppercase font-bold text-slate-400 truncate">Notas Pendentes</p>
-              <p className="text-base sm:text-lg font-black text-slate-900 dark:text-white tabular-nums whitespace-nowrap">{formatCents(pendRow.systemCents)}</p>
+              <p className="text-[10px] uppercase font-bold text-slate-400 truncate">
+                {isSummaryMode ? 'Real Confirmado' : 'Notas Pendentes'}
+              </p>
+              <p className="text-base sm:text-lg font-black text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                {isSummaryMode ? formatCents(pendRow.realCents) : formatCents(pendRow.systemCents)}
+              </p>
             </div>
             <div className="text-right min-w-0">
-              <p className="text-[10px] uppercase font-bold text-slate-400 truncate">Consumo Interno</p>
-              <p className="text-xs sm:text-sm font-bold text-slate-600 dark:text-[#aebac1] tabular-nums whitespace-nowrap">{formatCents(metrics.internalConsumptionCents)}</p>
+              <p className="text-[10px] uppercase font-bold text-slate-400 truncate">
+                {isSummaryMode ? 'PDV (Sistema)' : 'Consumo Interno'}
+              </p>
+              <p className="text-xs sm:text-sm font-bold text-slate-600 dark:text-[#aebac1] tabular-nums whitespace-nowrap">
+                {isSummaryMode ? formatCents(pendRow.systemCents) : formatCents(metrics.internalConsumptionCents)}
+              </p>
             </div>
           </div>
         </button>
       </div>
 
-      {/* Faixa de Custos, Taxas e Risco Operacional (todos clicáveis) */}
+      {/* Faixa de Custos, Taxas e Risco Operacional (apenas Modo Detalhado) */}
+      {!isSummaryMode && (
       <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2.5">
         {(
           [
@@ -1059,6 +1112,7 @@ export function CashHealthDashboard({
           </button>
         ))}
       </div>
+      )}
 
       {activeMetricKey && (
         <CashMetricDetailModal
