@@ -10,7 +10,7 @@ export const SUPORTE_XPOINT_NUMBER = '551141351987';
 export const DEFAULT_ALPHA_API_URL = 'https://wh1ss8sy848ufj6zh8t492y7.69.62.92.212.sslip.io';
 const SLOW_CLIENT_TRANSFER_MS = 8000;
 const DEFAULT_ALERT_COOLDOWN_MS = 10 * 60 * 1000;
-const DEFAULT_FAULT_LOG_COOLDOWN_MS = 10 * 60 * 1000;
+const DEFAULT_FAULT_LOG_COOLDOWN_MS = 60 * 60 * 1000;
 export const DEFAULT_ALERT_TIMEZONE = 'America/Sao_Paulo';
 export const DEFAULT_ALERT_START_HOUR_BRT = 8;
 export const DEFAULT_ALERT_END_HOUR_BRT = 20;
@@ -643,7 +643,8 @@ export function createExternalApiAudit({
 
         const logNowMs = Date.now();
         const isPollingFault = POLLING_FAULT_LOG_CODES.has(diagnosis.code);
-        const faultLogKey = `${diagnosis.code}:${inst?.id || inst?.display_name || 'N/A'}:${clientIp}`;
+        const faultTarget = inst?.id || inst?.display_name || extractCandidateInstanceIdentifier(req) || clientIp || 'N/A';
+        const faultLogKey = `${diagnosis.code}:${String(faultTarget).trim().toLowerCase()}`;
         const prevLoggedAt = faultLogCooldowns.get(faultLogKey) || 0;
         if (!bypassCooldown && isPollingFault && prevLoggedAt > 0 && (logNowMs - prevLoggedAt) < logCooldownMs) {
             console.info(`${sanitizedMessage} [polling repetido em cooldown]`);

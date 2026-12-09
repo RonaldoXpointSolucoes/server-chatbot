@@ -8,8 +8,10 @@ import {
   searchCatalogAndSubitems,
   formatStepsForAITool,
   computeStepOptionsPricingAndBuildCustomItems,
-  resolveAndNormalizeGastrofoodOrder
+  resolveAndNormalizeGastrofoodOrder,
+  toSafeGastrofoodNumber
 } from '../src/automation-worker/gastrofood-menu-helper.js';
+import { normalizeGastrofoodPayloadWithValidation } from '../src/automation-worker/agent.js';
 
 const OMELETE_ID = '2D2A08A5-6CB1-4609-A63F-06B28BCD9253';
 const PASSO_ACOMP_ID = '62ADA351-C2C3-4A2F-9F14-A6AC19EB4899';
@@ -521,4 +523,88 @@ test('searchCatalogAndSubitems e resolveAndNormalizeGastrofoodOrder priorizam be
   assert.equal(resolved.payload.jsOrder.items[0].name, 'Refrigerante 350 ml');
   assert.equal(resolved.payload.jsOrder.items[0].itemsCuston[0].name, 'Coca Cola');
   assert.equal(resolved.payload.jsOrder.subTotal, 7);
+});
+
+test('normalizeGastrofoodPayloadWithValidation e toSafeGastrofoodNumber eliminam TJSONNull (NaN/BR strings) e resolvem Monte seu Lanche (Mucarela/Mussarela)', () => {
+  assert.equal(toSafeGastrofoodNumber('R$ 63,00', 0), 63);
+  assert.equal(toSafeGastrofoodNumber('5,50', 0), 5.5);
+  assert.equal(toSafeGastrofoodNumber('invalido', 12), 12);
+  assert.equal(toSafeGastrofoodNumber(null, 0), 0);
+
+  const MONTE_ID = '4D551A14-8743-45CB-AD8D-3098F7DA800F';
+  const P_PAO = '467358AC-83A7-410F-9B90-C22251DE695D';
+  const P_PONTO = 'A896F0AC-5756-4DD6-A185-BFDD21E1A58F';
+  const P_CARNE = 'BCB7D2A7-ABEC-4FEA-BD0F-933889607172';
+  const P_ING = '5A4FBFA5-6DD0-4E69-B1D6-1E6E4DC95E0F';
+
+  const produtos = [
+    { id: MONTE_ID, codigo: '290', codigo_pdv: '300', name: 'Monte seu Lanche', price: 0, ativo: true }
+  ];
+  const passosByProduto = new Map([[MONTE_ID, [
+    {
+      id: `${P_PAO}_${MONTE_ID}`, raw_passo_id: P_PAO, produto_id: MONTE_ID,
+      pergunta: 'Escolha seu Pao', qtd_min: 1, qtd_max: 1, qtd_free: 0, obrigatorio: true, numero_passo: 1, ativo: true,
+      opcoes: [{ id: `o1_${MONTE_ID}`, codigo: '1113', codigo_pdv: '', descricao: 'Pao Brioche', preco: 3, ativo: true }]
+    },
+    {
+      id: `${P_PONTO}_${MONTE_ID}`, raw_passo_id: P_PONTO, produto_id: MONTE_ID,
+      pergunta: 'Escolha seu ponto da carne', qtd_min: 1, qtd_max: 1, qtd_free: 0, obrigatorio: true, numero_passo: 2, ativo: true,
+      opcoes: [{ id: `o2_${MONTE_ID}`, codigo: '1065', codigo_pdv: 'C31', descricao: 'Ao ponto', preco: 0, ativo: true }]
+    },
+    {
+      id: `${P_CARNE}_${MONTE_ID}`, raw_passo_id: P_CARNE, produto_id: MONTE_ID,
+      pergunta: 'Escolha a Carne', qtd_min: 1, qtd_max: 1, qtd_free: 0, obrigatorio: true, numero_passo: 3, ativo: true,
+      opcoes: [{ id: `o3_${MONTE_ID}`, codigo: '1757', codigo_pdv: 'C', descricao: 'Carne 150g', preco: 15, ativo: true }]
+    },
+    {
+      id: `${P_ING}_${MONTE_ID}`, raw_passo_id: P_ING, produto_id: MONTE_ID,
+      pergunta: 'Escolha os ingredientes', qtd_min: 2, qtd_max: 8, qtd_free: 0, obrigatorio: false, numero_passo: 4, ativo: true,
+      opcoes: [
+        { id: `o4_${MONTE_ID}`, codigo: '1053', codigo_pdv: 'C63', descricao: 'Mussarela', preco: 6, ativo: true },
+        { id: `o5_${MONTE_ID}`, codigo: '1058', codigo_pdv: 'C', descricao: 'Alface e Tomate', preco: 5, ativo: true }
+      ]
+    }
+  ]]]);
+
+  // Simula payload sujo do Gemini: "R$ 5,00" em txDelivery, "Pix" em received, null em discount/troco,
+  // e escolhas em alias `passos_escolhidos` com grafia "Queijo Muçarela"
+  const dirtyPayload = {
+    jsOrder: {
+      txDelivery: 'R$ 5,00',
+      received: 'R$ 63,00',
+      discount: null,
+      troco: null,
+      pagto: 'Pix',
+      items: [
+        {
+          name: 'Monte seu Lanche',
+          amount: 2,
+          price: '0,00',
+          passos_escolhidos: [
+            { name: 'Pao Brioche', amount: 1 },
+            { name: 'Ao ponto', amount: 1 },
+            { name: 'Carne 150g', amount: 1 },
+            { name: 'Queijo Muçarela', amount: 1 },
+            { name: 'Alface e Tomate', amount: 1 }
+          ]
+        }
+      ]
+    }
+  };
+
+  const { payload, missingMandatoryWarnings } = normalizeGastrofoodPayloadWithValidation(
+    dirtyPayload,
+    'STORE-BP',
+    { produtos, passosByProduto }
+  );
+
+  assert.equal(missingMandatoryWarnings.length, 0);
+  const serialized = JSON.stringify(payload);
+  assert.equal(serialized.includes(':null'), false, `Nenhum campo numerico deve serializar como null (TJSONNull): ${serialized}`);
+  assert.equal(payload.jsOrder.txDelivery, 5);
+  assert.equal(payload.jsOrder.subTotal, 58);
+  assert.equal(payload.jsOrder.total, 63);
+  assert.equal(payload.jsOrder.received, 63);
+  assert.equal(payload.jsOrder.troco, 0);
+  assert.deepEqual(payload.jsOrder.items[0].itemsCuston.map(c => c.code), ['1113', '1065', '1757', '1053', '1058']);
 });

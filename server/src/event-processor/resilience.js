@@ -225,3 +225,64 @@ export function createOrderDetailsFetcher({
         }
     };
 }
+
+/**
+ * Cria guarda de lock com token geracional para evitar que um flush antigo liberado pelo
+ * watchdog sobrescreva o lock de um novo flush concorrente ao finalizar.
+ */
+export function createFlushLockGuard({
+    watchdogLabel = 'FlushWatchdog',
+    staleAfterMs = 35_000,
+    nowFn = () => Date.now(),
+    logger = console
+} = {}) {
+    let locked = false;
+    let startedAt = 0;
+    let activeToken = null;
+    let sequence = 0;
+    let currentPhase = 'idle';
+    let currentBatchSize = 0;
+
+    return {
+        acquire({ batchSize = 0 } = {}) {
+            const now = nowFn();
+            if (locked && startedAt > 0 && (now - startedAt > staleAfterMs)) {
+                const elapsedSec = Math.round((now - startedAt) / 1000);
+                logger.warn(
+                    `[${watchdogLabel}] Liberando lock estagnado (>${Math.round(staleAfterMs / 1000)}s; decorrido=${elapsedSec}s, fase=${currentPhase}, lote=${currentBatchSize}) para garantir continuidade.`
+                );
+                locked = false;
+                activeToken = null;
+                startedAt = 0;
+            }
+            if (locked) return null;
+
+            sequence += 1;
+            activeToken = sequence;
+            locked = true;
+            startedAt = now;
+            currentPhase = 'start';
+            currentBatchSize = Number(batchSize) || 0;
+            return activeToken;
+        },
+        setPhase(token, phase) {
+            if (token && token === activeToken) {
+                currentPhase = String(phase || 'unknown');
+            }
+        },
+        release(token) {
+            if (token && token === activeToken) {
+                locked = false;
+                activeToken = null;
+                startedAt = 0;
+                currentPhase = 'idle';
+                currentBatchSize = 0;
+                return true;
+            }
+            return false;
+        },
+        getState() {
+            return { locked, startedAt, activeToken, currentPhase, currentBatchSize };
+        }
+    };
+}

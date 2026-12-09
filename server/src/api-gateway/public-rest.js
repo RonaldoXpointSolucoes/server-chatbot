@@ -228,7 +228,7 @@ const requireApiKey = async (req, res, next) => {
     const originIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || req.ip || 'N/A';
 
     if (!apiKey) {
-        console.warn(`[API Gateway] [Auth] ❌ Falha 401: Header 'apikey' ausente | Rota: ${req.method} ${req.originalUrl} | IP: ${originIp}`);
+        console.info(`[API Gateway] [Auth] Falha 401: Header 'apikey' ausente | Rota: ${req.method} ${req.originalUrl} | IP: ${originIp}`);
         return res.status(401).json({
             error: 'ApiKey header is missing.',
             code: 'APIKEY_HEADER_MISSING',
@@ -254,7 +254,7 @@ const requireApiKey = async (req, res, next) => {
         const globalKey = comp ? comp.global_api_key : process.env.GLOBAL_API_KEY;
 
         if (globalKey && apiKey !== globalKey) {
-            console.warn(`[API Gateway] [Auth] ❌ Falha 401: Global ApiKey inválida para tenant ${tenantId} | IP: ${originIp}`);
+            console.info(`[API Gateway] [Auth] Falha 401: Global ApiKey inválida para tenant ${tenantId} | IP: ${originIp}`);
             return res.status(401).json({ error: 'Unauthorized Global ApiKey.' });
         }
         return next();
@@ -311,7 +311,7 @@ const requireApiKey = async (req, res, next) => {
     // Se a ApiKey única já identificou exatamente uma instância e o integrador enviou um apelido/slug legado
     // (ex: instância renomeada de "hbipizza" para "hbipizza2") que não colide com nenhuma outra caixa, mantém o envio ativo.
     if (!data && keyedInstance && instanceName && !isUuidString(instanceName)) {
-        console.warn(`[API Gateway] [Auth] ⚠️ Identificador "${instanceName}" divergiu do nome atual "${keyedInstance.display_name}", mas a ApiKey pertence à instância ${keyedInstance.id}. Mantendo roteamento pela chave autenticada.`);
+        console.info(`[API Gateway] [Auth] Identificador "${instanceName}" divergiu do nome atual "${keyedInstance.display_name}", mas a ApiKey pertence à instância ${keyedInstance.id}. Mantendo roteamento pela chave autenticada.`);
         data = keyedInstance;
     }
 
@@ -336,7 +336,7 @@ const requireApiKey = async (req, res, next) => {
     }
 
     if (req.authenticatedGlobalTenant && data.tenant_id !== req.authenticatedGlobalTenant) {
-        console.warn(`[API Gateway] [Auth] ❌ Falha 401: Global ApiKey de outro tenant para instância ${data.id} ("${instanceName}") | IP: ${originIp}`);
+        console.info(`[API Gateway] [Auth] Falha 401: Global ApiKey de outro tenant para instância ${data.id} ("${instanceName}") | IP: ${originIp}`);
         return res.status(401).json({
             error: 'Unauthorized ApiKey.',
             code: 'UNAUTHORIZED_APIKEY',
@@ -360,7 +360,7 @@ const requireApiKey = async (req, res, next) => {
 
     // Autoriza se for a ApiKey da Instância OU a Global Api Key da Empresa
     if (data.api_key !== apiKey && globalKey !== apiKey) {
-        console.warn(`[API Gateway] [Auth] ❌ Falha 401: ApiKey inválida para instância ${data.id} ("${instanceName}") | IP: ${originIp}`);
+        console.info(`[API Gateway] [Auth] Falha 401: ApiKey inválida para instância ${data.id} ("${instanceName}") | IP: ${originIp}`);
         return res.status(401).json({
             error: 'Unauthorized ApiKey.',
             code: 'UNAUTHORIZED_APIKEY',

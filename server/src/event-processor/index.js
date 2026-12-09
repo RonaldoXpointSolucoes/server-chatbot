@@ -56,7 +56,7 @@ import {
     isRecentHumanOperatorMessage,
     resolveBatchConversationTransition
 } from './helpers.js';
-import { createInstanceConfigLoader, createOrderDetailsFetcher } from './resilience.js';
+import { createFlushLockGuard, createInstanceConfigLoader, createOrderDetailsFetcher } from './resilience.js';
 import {
     classifyNonHumanOutboundPacket,
     resolveAutomatedSenderFromDb
@@ -74,6 +74,10 @@ class EventProcessor {
         this.messageQueue = [];
         this.isFlushing = false;
         this.flushPending = false;
+        this.batchFlushLock = createFlushLockGuard({
+            watchdogLabel: 'BatchProcessor/Watchdog',
+            staleAfterMs: 35000
+        });
         this.tenantInstancesCache = new Map();
         
         // Loop de processamento em lote de segurança a cada 500ms
@@ -109,6 +113,10 @@ class EventProcessor {
         this.statusUpdateQueue = new Map(); // Fila assíncrona para status atrasados
         this.aiSendRateLimiter = new Map(); // Rastreio de taxa de disparos automáticos por conversa para anti-spam
         this.isFlushingStatus = false;
+        this.statusFlushLock = createFlushLockGuard({
+            watchdogLabel: 'EventProcessor/Watchdog',
+            staleAfterMs: 30000
+        });
         
         // Loop de reconciliation assíncrono para status (a cada 1s)
         if (startBackgroundLoops) {
@@ -274,21 +282,21 @@ class EventProcessor {
     }
 
     async flushStatusQueue() {
-        if (this.isFlushingStatus && this.flushingStatusStartedAt && (Date.now() - this.flushingStatusStartedAt > 30000)) {
-            console.warn('[EventProcessor/Watchdog] Liberando lock isFlushingStatus estagnado (>30s).');
-            this.isFlushingStatus = false;
-        }
-        if (this.isFlushingStatus || this.statusUpdateQueue.size === 0 || nodeSupabaseCircuitBreaker.isCircuitOpen()) return;
+        if (this.statusUpdateQueue.size === 0 || nodeSupabaseCircuitBreaker.isCircuitOpen()) return;
+        const statusToken = this.statusFlushLock.acquire({ batchSize: this.statusUpdateQueue.size });
+        if (!statusToken) return;
+        const statusStartedAt = Date.now();
         this.isFlushingStatus = true;
-        this.flushingStatusStartedAt = Date.now();
+        this.flushingStatusStartedAt = statusStartedAt;
 
         try {
             const now = Date.now();
             const toProcess = [];
+            const MAX_STATUS_PER_TICK = 350;
             
             for (const [msgId, data] of this.statusUpdateQueue.entries()) {
                  // Espera pelo menos 400ms antes de bater no banco para dar tempo da flushQueue salvar a msg
-                 if (now - data.timestamp > 400) { 
+                 if (now - data.timestamp > 400 && toProcess.length < MAX_STATUS_PER_TICK) { 
                      toProcess.push({ msgId, ...data });
                  }
                  // Expira após 45 segundos (Não gera logs de aviso, apenas descarta pacificamente)
@@ -312,10 +320,14 @@ class EventProcessor {
                 }
             }
 
+            this.statusFlushLock.setPhase(statusToken, 'bulk_status_update');
             for (const [status, ids] of Object.entries(statusGroups)) {
                 if (ids.length > 0) {
                      // Quebra em lotes de 200 IDs para evitar queries gigantes
                      for (let i = 0; i < ids.length; i += 200) {
+                         if (nodeSupabaseCircuitBreaker.isCircuitOpen() || (Date.now() - statusStartedAt > 20000)) {
+                             break;
+                         }
                          const chunk = ids.slice(i, i + 200);
                          
                          const { data: existing } = await supabase.from('messages')
@@ -351,7 +363,10 @@ class EventProcessor {
         } catch (e) {
             console.error('[EventProcessor] Erro no flushStatusQueue:', e);
         } finally {
-            this.isFlushingStatus = false;
+            if (this.statusFlushLock.release(statusToken)) {
+                this.isFlushingStatus = false;
+                this.flushingStatusStartedAt = 0;
+            }
         }
     }
     
@@ -1045,13 +1060,12 @@ class EventProcessor {
     }
 
     async flushQueue() {
-        if (this.isFlushing && this.flushingStartedAt && (Date.now() - this.flushingStartedAt > 35000)) {
-            console.warn('[BatchProcessor/Watchdog] Liberando lock isFlushing estagnado (>35s) para garantir continuidade de ingestão.');
-            this.isFlushing = false;
-        }
-        if (this.isFlushing || this.messageQueue.length === 0 || nodeSupabaseCircuitBreaker.isCircuitOpen()) return;
+        if (this.messageQueue.length === 0 || nodeSupabaseCircuitBreaker.isCircuitOpen()) return;
+        const batchToken = this.batchFlushLock.acquire({ batchSize: this.messageQueue.length });
+        if (!batchToken) return;
         this.isFlushing = true;
         this.flushingStartedAt = Date.now();
+        try {
         let hadTransientRetry = false;
         
         // Puxa até 1000 mensagens do buffer (Batch limit)
@@ -1217,6 +1231,7 @@ class EventProcessor {
         }
         
         try {
+             this.batchFlushLock.setPhase(batchToken, 'contacts');
              // 1. Processa e Dedulplica Contatos
              const contactsMap = new Map();
              for(const b of batch) {
@@ -1481,6 +1496,7 @@ class EventProcessor {
                  }
              }
              
+              this.batchFlushLock.setPhase(batchToken, 'messages_dedup');
               // 1.5 Resolve Duplicatas de Mensagens ANTES de mutar conversas ou processar mídias
               const allMessageIds = batch.map(b => b.rawMsg.key.id).filter(Boolean);
               const existingIdsSet = new Set();
@@ -1725,6 +1741,7 @@ class EventProcessor {
               for(const e of existingConvs) finalConvIdMap.set(`${e.tenant_id}_${e.instance_id || 'null_instance'}_${e.contact_id}`, e.id);
               for(const e of insertedConvs) finalConvIdMap.set(`${e.tenant_id}_${e.instance_id || 'null_instance'}_${e.contact_id}`, e.id);
 
+             this.batchFlushLock.setPhase(batchToken, 'media_upload');
              // 3. Processa Mídias em Paralelo Segura (evitando Memory leaks)
              const humanOutboundConvIds = new Set();
              await Promise.all(activeBatch.map(async b => {
@@ -2128,51 +2145,58 @@ class EventProcessor {
                       }
                   }
 
+                  this.batchFlushLock.setPhase(batchToken, 'outbound_reconcile');
                   // 4.2.1 Reconciliação atômica de placeholders outbound temporários (OUT_, EDGE_, optimistic-)
                   const outboundMessages = messagesToInsert.filter(m => m.direction === 'outbound' && m.whatsapp_message_id && m.text_content);
                   const placeholdersReconciled = new Set();
                   const usedPlaceholderIds = new Set();
 
                   if (outboundMessages.length > 0) {
-                      for (const m of outboundMessages) {
-                          try {
-                              const mTime = new Date(m.timestamp).getTime();
-                              const { data: placeholders } = await supabase
-                                  .from('messages')
-                                  .select('id, whatsapp_message_id')
-                                  .eq('conversation_id', m.conversation_id)
-                                  .eq('direction', 'outbound')
-                                  .eq('text_content', m.text_content)
-                                  .or('whatsapp_message_id.like.OUT_%,whatsapp_message_id.like.EDGE_%,whatsapp_message_id.like.optimistic-%')
-                                  .gte('timestamp', new Date(mTime - 90000).toISOString())
-                                  .lte('timestamp', new Date(mTime + 90000).toISOString())
-                                  .limit(5);
-
-                              const placeholder = (placeholders || []).find(p => 
-                                  !usedPlaceholderIds.has(p.id) && (
-                                      p.whatsapp_message_id?.startsWith('OUT_') || 
-                                      p.whatsapp_message_id?.startsWith('EDGE_') || 
-                                      p.whatsapp_message_id?.startsWith('optimistic-')
-                                  )
-                              );
-
-                              if (placeholder) {
-                                  usedPlaceholderIds.add(placeholder.id);
-                                  await supabase
+                      for (let oi = 0; oi < outboundMessages.length; oi += 5) {
+                          if (nodeSupabaseCircuitBreaker.isCircuitOpen()) break;
+                          const outboundChunk = outboundMessages.slice(oi, oi + 5);
+                          await Promise.allSettled(outboundChunk.map(async (m) => {
+                              try {
+                                  const mTime = new Date(m.timestamp).getTime();
+                                  const { data: placeholders } = await supabase
                                       .from('messages')
-                                      .update({
-                                          whatsapp_message_id: m.whatsapp_message_id,
-                                          raw_payload: m.raw_payload,
-                                          status: m.status || 'SERVER_ACK'
-                                      })
-                                      .eq('id', placeholder.id);
-                                  placeholdersReconciled.add(m.whatsapp_message_id);
-                                  reconciledMessagesForMedia.push({ ...m, id: placeholder.id });
-                                  console.log(`[BatchProcessor] 🔄 Mensagem temporária ${placeholder.whatsapp_message_id} reconciliada para ID oficial do WhatsApp ${m.whatsapp_message_id}`);
-                              }
-                          } catch (phErr) {}
+                                      .select('id, whatsapp_message_id')
+                                      .eq('conversation_id', m.conversation_id)
+                                      .eq('direction', 'outbound')
+                                      .eq('text_content', m.text_content)
+                                      .or('whatsapp_message_id.like.OUT_%,whatsapp_message_id.like.EDGE_%,whatsapp_message_id.like.optimistic-%')
+                                      .gte('timestamp', new Date(mTime - 90000).toISOString())
+                                      .lte('timestamp', new Date(mTime + 90000).toISOString())
+                                      .limit(5);
+
+                                  const placeholder = (placeholders || []).find(p => 
+                                      !usedPlaceholderIds.has(p.id) && (
+                                          p.whatsapp_message_id?.startsWith('OUT_') || 
+                                          p.whatsapp_message_id?.startsWith('EDGE_') || 
+                                          p.whatsapp_message_id?.startsWith('optimistic-')
+                                      )
+                                  );
+
+                                  if (placeholder) {
+                                      usedPlaceholderIds.add(placeholder.id);
+                                      await supabase
+                                          .from('messages')
+                                          .update({
+                                              whatsapp_message_id: m.whatsapp_message_id,
+                                              raw_payload: m.raw_payload,
+                                              status: m.status || 'SERVER_ACK'
+                                          })
+                                          .eq('id', placeholder.id);
+                                      placeholdersReconciled.add(m.whatsapp_message_id);
+                                      reconciledMessagesForMedia.push({ ...m, id: placeholder.id });
+                                      console.log(`[BatchProcessor] 🔄 Mensagem temporária ${placeholder.whatsapp_message_id} reconciliada para ID oficial do WhatsApp ${m.whatsapp_message_id}`);
+                                  }
+                              } catch (phErr) {}
+                          }));
                       }
                   }
+
+                  this.batchFlushLock.setPhase(batchToken, 'messages_insert');
 
                   // 4.3 Filtra somente as mensagens genuinamente inéditas
                   const trulyNewMessages = messagesToInsert.filter(m => {
@@ -2226,6 +2250,7 @@ class EventProcessor {
                   }
              };
              
+             this.batchFlushLock.setPhase(batchToken, 'realtime_and_ai');
              // 5. Fire socket events para realtime no painel (FrontEnd)
              const fetchedPictures = new Set();
              const aiTriggerMap = new Map();
@@ -2235,7 +2260,7 @@ class EventProcessor {
                  if (!b) continue;
 
                  if (!b.isHistory || b.isLiveHumanOutbound) {
-                     await realtime.publishInboxEvent(b.tenantId, 'message.new', {
+                     realtime.publishInboxEvent(b.tenantId, 'message.new', {
                          message: msg,
                          contact_phone: b.phone,
                          conversation_id: b.conversationId
@@ -2649,9 +2674,9 @@ class EventProcessor {
              // Emitir trigger de recarregamento se houver mensagens de history no lote (pra interface atualizar em massa)
              if (realInserted.length > 0 && batch.some(b => b.isHistory)) {
                  const firstTenant = batch[0].tenantId;
-                 await realtime.publishInboxEvent(firstTenant, 'history.sync.completed', {
+                 realtime.publishInboxEvent(firstTenant, 'history.sync.completed', {
                      count: realInserted.length
-                 });
+                 }).catch(() => {});
              }
              
         } catch (e) {
@@ -2683,11 +2708,20 @@ class EventProcessor {
                  }
              }
         } finally {
-             this.isFlushing = false;
+             if (this.batchFlushLock.release(batchToken)) {
+                 this.isFlushing = false;
+                 this.flushingStartedAt = 0;
+             }
              if (!hadTransientRetry && !nodeSupabaseCircuitBreaker.isCircuitOpen() && (this.flushPending || this.messageQueue.length > 0)) {
                  this.flushPending = false;
                  setImmediate(() => this.flushQueue());
              }
+        }
+        } finally {
+            if (this.batchFlushLock.release(batchToken)) {
+                this.isFlushing = false;
+                this.flushingStartedAt = 0;
+            }
         }
     }
 

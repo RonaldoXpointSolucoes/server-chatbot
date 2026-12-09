@@ -28,7 +28,8 @@ import {
   computeProductMinDisplayPrice,
   searchCatalogAndSubitems,
   formatStepsForAITool,
-  resolveAndNormalizeGastrofoodOrder
+  resolveAndNormalizeGastrofoodOrder,
+  toSafeGastrofoodNumber
 } from './gastrofood-menu-helper.js';
 import {
   buildOrderReviewPrinterMessage,
@@ -402,33 +403,41 @@ function normalizeGastrofoodPayloadWithValidation(payload, defaultStoreId, catal
     const storeId = String(rawStoreId).trim().toUpperCase();
     
     let calculatedSubTotal = 0;
-    const rawItems = jsOrder.items || [];
+    const rawItems = Array.isArray(jsOrder.items) ? jsOrder.items : [];
     const normalizedItems = rawItems.map(item => {
-        const price = Number(item.price || item.unitaryPrice || item.unitary || 0);
-        const amount = Number(item.amount || item.quantity || item.qtd || 1);
+        const price = toSafeGastrofoodNumber(item.price ?? item.unitaryPrice ?? item.unitary, 0);
+        const amount = Math.max(1, toSafeGastrofoodNumber(item.amount ?? item.quantity ?? item.qtd, 1));
 
-        const rawCustom = item.itemsCuston || item.customItems || item.adicionais || [];
-        const normalizedCustom = rawCustom.map(c => {
-            const rawCode = c.code || c.id || "";
-            const rawFkPasso = c.fkPasso || c.stepId || "";
+        const rawCustom =
+            item.itemsCuston ||
+            item.customItems ||
+            item.adicionais ||
+            item.opcoes ||
+            item.passos_escolhidos ||
+            item.passos ||
+            item.subitems ||
+            [];
+        const normalizedCustom = (Array.isArray(rawCustom) ? rawCustom : []).map(c => {
+            const rawCode = String(c.code || c.id || "");
+            const rawFkPasso = String(c.fkPasso || c.stepId || "");
             
             // Strip any product_id/passo_id suffix from the step and option IDs to send original values to Gastrofood API
             const cleanCode = rawCode.includes('_') ? rawCode.split('_')[0] : rawCode;
             const cleanFkPasso = rawFkPasso.includes('_') ? rawFkPasso.split('_')[0] : rawFkPasso;
 
             return {
-                code: String(cleanCode).slice(0, 40),
+                code: String(cleanCode || "0").slice(0, 40),
                 codePdv: String(c.codePdv || cleanCode || "C").slice(0, 40),
                 name: String(c.name || "").slice(0, 60),
-                amount: Number(c.amount || c.quantity || 1),
-                price: Number(c.price || 0),
-                typeCalc: c.typeCalc !== undefined ? Number(c.typeCalc) : 0,
+                amount: Math.max(1, toSafeGastrofoodNumber(c.amount ?? c.quantity ?? c.qtd, 1)),
+                price: toSafeGastrofoodNumber(c.price, 0),
+                typeCalc: toSafeGastrofoodNumber(c.typeCalc, 0),
                 fkPasso: String(cleanFkPasso).slice(0, 40),
-                numberPasso: c.numberPasso !== undefined ? Number(c.numberPasso) : 1
+                numberPasso: toSafeGastrofoodNumber(c.numberPasso, 1)
             };
         });
 
-        const customExtrasSum = normalizedCustom.reduce((sum, c) => sum + (Number(c.price || 0) * Number(c.amount || 1)), 0);
+        const customExtrasSum = normalizedCustom.reduce((sum, c) => sum + (c.price * c.amount), 0);
         calculatedSubTotal += (price + customExtrasSum) * amount;
 
         return {
@@ -443,11 +452,17 @@ function normalizeGastrofoodPayloadWithValidation(payload, defaultStoreId, catal
         };
     });
 
-    const txDelivery = Number(jsOrder.txDelivery !== undefined ? jsOrder.txDelivery : (jsOrder.deliveryTax !== undefined ? jsOrder.deliveryTax : 0));
-    const subTotal = catalog ? calculatedSubTotal : Number(jsOrder.subTotal || calculatedSubTotal || 0);
-    const discount = Number(jsOrder.discount || 0);
-    const total = catalog ? Number(Math.max(0, subTotal + txDelivery - discount).toFixed(2)) : Number(jsOrder.total || (subTotal + txDelivery - discount));
-    const received = Number(jsOrder.received || total || 0);
+    const txDelivery = toSafeGastrofoodNumber(jsOrder.txDelivery !== undefined ? jsOrder.txDelivery : jsOrder.deliveryTax, 0);
+    const subTotal = catalog
+        ? toSafeGastrofoodNumber(calculatedSubTotal, 0)
+        : toSafeGastrofoodNumber(jsOrder.subTotal ?? calculatedSubTotal, calculatedSubTotal);
+    const discount = toSafeGastrofoodNumber(jsOrder.discount, 0);
+    const fallbackTotal = Math.max(0, subTotal + txDelivery - discount);
+    const total = catalog
+        ? Number(fallbackTotal.toFixed(2))
+        : toSafeGastrofoodNumber(jsOrder.total ?? fallbackTotal, fallbackTotal);
+    const parsedReceived = toSafeGastrofoodNumber(jsOrder.received, total);
+    const received = parsedReceived > 0 ? parsedReceived : total;
 
     const client = jsOrder.client || {};
     const address = jsOrder.address || {
@@ -516,22 +531,23 @@ function normalizeGastrofoodPayloadWithValidation(payload, defaultStoreId, catal
             AGuidEstab: storeId,
             AIdEstab: storeId,
             jsOrder: {
-                module: Number(jsOrder.module !== undefined ? jsOrder.module : 1),
+                module: toSafeGastrofoodNumber(jsOrder.module, 1),
                 fkCustomer: normalizedCustomer.IdUsuario,
                 fkStore: storeId,
-                subTotal: Number(Number(subTotal).toFixed(2)),
-                received: Number(Number(received).toFixed(2)),
-                txDelivery: Number(Number(txDelivery).toFixed(2)),
-                discount: Number(Number(discount).toFixed(2)),
+                subTotal: Number(subTotal.toFixed(2)),
+                received: Number(received.toFixed(2)),
+                txDelivery: Number(txDelivery.toFixed(2)),
+                discount: Number(discount.toFixed(2)),
+                troco: Number(toSafeGastrofoodNumber(jsOrder.troco, 0).toFixed(2)),
                 cpf: String(jsOrder.cpf || "").replace(/\D/g, '').slice(0, 14),
                 pagto: rawPagto,
                 address: normalizedAddress,
                 items: normalizedItems,
                 customer: normalizedCustomer,
                 custumer: normalizedCustomer,
-                origin: Number(jsOrder.origin !== undefined ? jsOrder.origin : 2),
+                origin: toSafeGastrofoodNumber(jsOrder.origin, 2),
                 estimatedDeliveryInMinutes: String(jsOrder.estimatedDeliveryInMinutes || "30 mins").slice(0, 20),
-                total: Number(Number(total).toFixed(2))
+                total: Number(total.toFixed(2))
             }
         }
     };
@@ -4824,7 +4840,7 @@ class AutomationWorker {
                                                 const aRetorno = resData?.ARetorno || '';
                                                 let mensagemErro = "O sistema Gastrofood rejeitou a criação do pedido.";
                                                 
-                                                if (aRetorno.includes('value too long') || aRetorno.includes('FireDAC') || aRetorno.includes('ERROR:') || aRetorno.includes('Cadeia de caracteres de classe')) {
+                                                if (aRetorno.includes('value too long') || aRetorno.includes('FireDAC') || aRetorno.includes('ERROR:') || aRetorno.includes('Cadeia de caracteres de classe') || aRetorno.includes('TJSON') || aRetorno.includes('Conversion from') || aRetorno.includes('not supported')) {
                                                     mensagemErro = `Falha técnica no sistema do restaurante (Gastrofood: ${aRetorno}). NÃO TENTE ENVIAR NOVAMENTE. O pedido não pode ser processado de forma automática devido a essa incompatibilidade de campos. Peça desculpas ao cliente de forma muito atenciosa informando que o pedido já foi anotado e transferido com prioridade para a nossa equipe humana finalizar.`;
                                                 } else if (aRetorno) {
                                                     mensagemErro = `Erro retornado pelo Gastrofood: ${aRetorno}. Não tente re-enviar sem corrigir o problema reportado.`;
@@ -6585,5 +6601,5 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 }
 
 export const AutomationAgent = AutomationWorker;
-export { AutomationWorker, GeminiCircuitBreakerManager };
+export { AutomationWorker, GeminiCircuitBreakerManager, normalizeGastrofoodPayloadWithValidation };
 export default new AutomationWorker();

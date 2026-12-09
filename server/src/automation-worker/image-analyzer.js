@@ -24,6 +24,28 @@ const DEFAULT_FALLBACK_VISION_MODEL = 'gemini-2.5-flash';
 const MAX_VISION_IMAGE_BYTES = 12 * 1024 * 1024;
 const IMAGE_FETCH_TIMEOUT_MS = 15000;
 const GEMINI_VISION_TIMEOUT_MS = 25000;
+const PERMANENT_MEDIA_HTTP_STATUSES = new Set([400, 404, 410]);
+const MAX_UNAVAILABLE_IMAGE_URL_CACHE = 2000;
+const permanentlyUnavailableImageUrls = new Map();
+const pendingPermanentImageStatusByUrl = new Map();
+
+function markImageUrlUnavailable(url, status) {
+    if (!url) return;
+    if (permanentlyUnavailableImageUrls.size >= MAX_UNAVAILABLE_IMAGE_URL_CACHE) {
+        const oldestKey = permanentlyUnavailableImageUrls.keys().next().value;
+        if (oldestKey) permanentlyUnavailableImageUrls.delete(oldestKey);
+    }
+    permanentlyUnavailableImageUrls.set(url, { status, at: Date.now() });
+}
+
+function recordPendingPermanentImageStatus(url, status) {
+    if (!url) return;
+    if (pendingPermanentImageStatusByUrl.size >= 500) {
+        const oldestKey = pendingPermanentImageStatusByUrl.keys().next().value;
+        if (oldestKey) pendingPermanentImageStatusByUrl.delete(oldestKey);
+    }
+    pendingPermanentImageStatusByUrl.set(url, status);
+}
 
 const DEFAULT_IMAGE_ANALYSIS_PROMPT =
     'Você é um especialista sênior em análise visual e OCR para atendimento comercial e técnico no WhatsApp.\n' +
@@ -107,12 +129,28 @@ export async function loadImageBase64({ imageBuffer = null, mediaUrl = '', fetch
 
     if (!mediaUrl) return null;
 
+    if (fetchFn === fetch && permanentlyUnavailableImageUrls.has(mediaUrl)) {
+        const cached = permanentlyUnavailableImageUrls.get(mediaUrl);
+        const cachedErr = new Error(`HTTP ${cached?.status || 400} imagem indisponível permanentemente (cache)`);
+        cachedErr.isPermanentMediaUnavailable = true;
+        cachedErr.httpStatus = cached?.status || 400;
+        throw cachedErr;
+    }
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), IMAGE_FETCH_TIMEOUT_MS);
     try {
         const response = await fetchFn(mediaUrl, { signal: controller.signal });
         if (!response.ok) {
-            throw new Error(`HTTP ${response.status} ao baixar imagem para análise visual`);
+            const err = new Error(`HTTP ${response.status} ao baixar imagem para análise visual`);
+            if (PERMANENT_MEDIA_HTTP_STATUSES.has(response.status)) {
+                err.isPermanentMediaUnavailable = true;
+                err.httpStatus = response.status;
+                if (fetchFn === fetch && mediaUrl) {
+                    markImageUrlUnavailable(mediaUrl, response.status);
+                }
+            }
+            throw err;
         }
         const arrayBuf = await response.arrayBuffer();
         if (arrayBuf.byteLength > MAX_VISION_IMAGE_BYTES) {
@@ -204,6 +242,13 @@ export async function analyzeImageWithGemini({
         if (!text) return null;
         return { analysis: text, modelUsed, base64Image, mimeType: resolvedMime };
     } catch (err) {
+        if (err?.isPermanentMediaUnavailable) {
+            if (mediaUrl) {
+                recordPendingPermanentImageStatus(mediaUrl, err.httpStatus || 400);
+            }
+            logger?.info?.(`[ImageAnalyzer] Imagem indisponível (${err.httpStatus || 400}) ignorada para evitar retentativas em mídia expirada (${mediaUrl || 'mediaUrl'}).`);
+            return null;
+        }
         logger?.warn?.(`[ImageAnalyzer] Falha ao analisar imagem (${mediaUrl ? 'mediaUrl' : 'buffer'}): ${err?.message || err}`);
         return null;
     }
@@ -582,6 +627,19 @@ export async function analyzeAndPersistImageMessage({
         }
     }
 
+    if (
+        !imageBuffer &&
+        resolvedMediaUrl &&
+        existingMetaObj?.image_unavailable_url === resolvedMediaUrl
+    ) {
+        return {
+            analysis: null,
+            aiText: formatImageAnalysisForAi('', { caption: effectiveCaption, speakerRole }),
+            reusedExisting: false,
+            skippedUnavailable: true
+        };
+    }
+
     const geminiKey = await resolveKeyFn(supabase, tenantId);
     if (!geminiKey && !generateContentFn) {
         logger?.info?.(`[ImageAnalyzer] Nenhuma chave Gemini disponível para analisar imagem do tenant ${tenantId}.`);
@@ -600,10 +658,31 @@ export async function analyzeAndPersistImageMessage({
     });
 
     if (!result?.analysis) {
+        const permStatus = resolvedMediaUrl ? pendingPermanentImageStatusByUrl.get(resolvedMediaUrl) : null;
+        if (resolvedMediaUrl) pendingPermanentImageStatusByUrl.delete(resolvedMediaUrl);
+        if (permStatus && supabase && (messageId || whatsappMessageId)) {
+            await persistImageAnalysisMetadata({
+                supabase,
+                realtime,
+                tenantId,
+                conversationId,
+                messageId,
+                whatsappMessageId,
+                instanceId,
+                mergedMetadata: {
+                    ...existingMetaObj,
+                    ...(resolvedMime && !existingMetaObj.mime_type ? { mime_type: resolvedMime } : {}),
+                    image_unavailable_url: resolvedMediaUrl,
+                    image_error_status: permStatus,
+                    image_unavailable_at: new Date().toISOString()
+                }
+            });
+        }
         return {
             analysis: null,
             aiText: formatImageAnalysisForAi('', { caption: effectiveCaption, speakerRole }),
-            reusedExisting: false
+            reusedExisting: false,
+            ...(permStatus ? { skippedUnavailable: true, permanentHttpStatus: permStatus } : {})
         };
     }
 

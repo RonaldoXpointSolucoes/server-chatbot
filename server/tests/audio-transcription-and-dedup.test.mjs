@@ -18,6 +18,7 @@ import {
 } from '../src/automation-worker/turn-coordinator.js';
 
 import { AutomationWorker } from '../src/automation-worker/agent.js';
+import { analyzeAndPersistImageMessage } from '../src/automation-worker/image-analyzer.js';
 
 test('buildAssistantIdentityPrompt preserva o nome Luna para tenants B2B/software e proibe recusar audios', () => {
     const prompt = buildAssistantIdentityPrompt({
@@ -371,4 +372,130 @@ test('AutomationWorker serializa resposta apos dispatched=true para que o turno 
         textMessage: 'Qual o valor do gabinete?'
     });
     assert.equal(worker.pendingJobs.size, 0, 'Duplicate whatsappMessageId must be ignored');
+});
+
+test('transcribeAndPersistAudioMessage e analyzeAndPersistImageMessage ignoram HTTP 400 permanente sem flood de warn e evitam retentativa no banco', async () => {
+    const dbState = {
+        id: 'msg-dead-audio-400',
+        whatsapp_message_id: 'WA-DEAD-400',
+        instance_id: 'inst-1',
+        conversation_id: 'conv-1',
+        media_url: 'https://cdn.example.com/chat_media/missing_400.ogg',
+        transcription: null,
+        media_metadata: { mime_type: 'audio/ogg; codecs=opus' }
+    };
+
+    const createMsgSupabaseMock = () => ({
+        from() {
+            const chain = {
+                select() { return chain; },
+                eq() { return chain; },
+                limit() { return chain; },
+                async maybeSingle() {
+                    return { data: { ...dbState, media_metadata: { ...dbState.media_metadata } }, error: null };
+                },
+                update(patch) {
+                    if (patch?.media_metadata) {
+                        dbState.media_metadata = { ...patch.media_metadata };
+                    }
+                    return chain;
+                },
+                then(resolve, reject) {
+                    return Promise.resolve({ data: { ...dbState }, error: null }).then(resolve, reject);
+                }
+            };
+            return chain;
+        }
+    });
+
+    let fetchCalls = 0;
+    const warns = [];
+    const infos = [];
+    const logger = {
+        warn: (...a) => warns.push(a.join(' ')),
+        info: (...a) => infos.push(a.join(' '))
+    };
+    const deadFetchFn = async () => {
+        fetchCalls++;
+        return new Response('{"statusCode":"404","error":"not_found"}', { status: 400 });
+    };
+
+    const res1 = await transcribeAndPersistAudioMessage({
+        supabase: createMsgSupabaseMock(),
+        tenantId: 'tenant-1',
+        instanceId: 'inst-1',
+        conversationId: 'conv-1',
+        messageId: dbState.id,
+        mediaUrl: dbState.media_url,
+        fetchFn: deadFetchFn,
+        resolveKeyFn: async () => 'fake-key',
+        logger
+    });
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(res1.transcription, null);
+    assert.equal(res1.skippedUnavailable, true);
+    assert.equal(warns.length, 0, 'HTTP 400 permanente de storage ausente nao deve gerar warn em DevLogger');
+    assert.equal(infos.length, 1);
+    assert.equal(dbState.media_metadata.transcription_unavailable_url, dbState.media_url);
+    assert.equal(dbState.media_metadata.transcription_error_status, 400);
+
+    // Segunda chamada com mesma mensagem ja marcada no banco NAO deve refazer fetch HTTP
+    const res2 = await transcribeAndPersistAudioMessage({
+        supabase: createMsgSupabaseMock(),
+        tenantId: 'tenant-1',
+        instanceId: 'inst-1',
+        conversationId: 'conv-1',
+        messageId: dbState.id,
+        mediaUrl: dbState.media_url,
+        fetchFn: deadFetchFn,
+        resolveKeyFn: async () => 'fake-key',
+        logger
+    });
+    assert.equal(fetchCalls, 1, 'Segunda tentativa nao deve refazer download de URL marcada como indisponivel');
+    assert.equal(res2.skippedUnavailable, true);
+
+    // Simula tambem imagem com HTTP 404 permanente
+    let imgFetchCalls = 0;
+    const imgDb = {
+        id: 'msg-dead-img-404',
+        media_url: 'https://cdn.example.com/chat_media/missing_404.jpg',
+        media_metadata: { mime_type: 'image/jpeg' }
+    };
+    const imgSb = {
+        from() {
+            const chain = {
+                select() { return chain; },
+                eq() { return chain; },
+                async maybeSingle() {
+                    return { data: { ...imgDb, media_metadata: { ...imgDb.media_metadata } }, error: null };
+                },
+                update(patch) {
+                    if (patch?.media_metadata) imgDb.media_metadata = { ...patch.media_metadata };
+                    return chain;
+                }
+            };
+            return chain;
+        }
+    };
+    const imgWarns = [];
+    const imgRes1 = await analyzeAndPersistImageMessage({
+        supabase: imgSb,
+        tenantId: 'tenant-1',
+        instanceId: 'inst-1',
+        conversationId: 'conv-1',
+        messageId: imgDb.id,
+        mediaUrl: imgDb.media_url,
+        manualOverride: true,
+        fetchFn: async () => {
+            imgFetchCalls++;
+            return new Response('Not Found', { status: 404 });
+        },
+        resolveKeyFn: async () => 'fake-key',
+        logger: { warn: (...a) => imgWarns.push(a.join(' ')), info: () => {} }
+    });
+    assert.equal(imgFetchCalls, 1);
+    assert.equal(imgRes1.skippedUnavailable, true);
+    assert.equal(imgWarns.length, 0);
+    assert.equal(imgDb.media_metadata.image_unavailable_url, imgDb.media_url);
 });

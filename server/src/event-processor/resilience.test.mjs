@@ -109,3 +109,43 @@ test('fetchOrderDetailsSafe silencia feature-not-implemented e aplica cooldown d
   assert.equal(okRes.products[0].name, 'X-Burger');
   assert.equal(okRes.totalAmount, 50);
 });
+
+test('createFlushLockGuard evita sobreposicao de geracoes quando watchdog libera lock estagnado (>35s)', () => {
+  assert.equal(typeof resilience.createFlushLockGuard, 'function');
+
+  let now = 1_000_000;
+  const warns = [];
+  const guard = resilience.createFlushLockGuard({
+    watchdogLabel: 'BatchProcessor/Watchdog',
+    staleAfterMs: 35_000,
+    nowFn: () => now,
+    logger: { warn: (...a) => warns.push(a.join(' ')) }
+  });
+
+  const token1 = guard.acquire({ batchSize: 120 });
+  assert.ok(token1);
+  guard.setPhase(token1, 'outbound_reconcile');
+
+  // Dentro de 35s, nao permite acquire concorrente
+  now += 20_000;
+  assert.equal(guard.acquire({ batchSize: 10 }), null);
+
+  // Apos >35s, Watchdog libera com diagnostico da fase e emite novo token2
+  now += 16_000;
+  const token2 = guard.acquire({ batchSize: 10 });
+  assert.ok(token2 && token2 !== token1);
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /BatchProcessor\/Watchdog/);
+  assert.match(warns[0], /fase=outbound_reconcile/);
+  assert.match(warns[0], /lote=120/);
+
+  // Flush antigo (token1) concluindo atrasado NAO pode liberar o lock de token2!
+  assert.equal(guard.release(token1), false);
+  assert.equal(guard.getState().locked, true);
+  assert.equal(guard.getState().activeToken, token2);
+  assert.equal(guard.acquire({ batchSize: 5 }), null);
+
+  // Somente token2 libera normalmente
+  assert.equal(guard.release(token2), true);
+  assert.equal(guard.getState().locked, false);
+});

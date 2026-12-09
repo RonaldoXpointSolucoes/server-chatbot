@@ -458,3 +458,62 @@ test('notifySupport caps alerts at 2 per client per BRT day across IPs/errors, i
     assert.equal(restartedMocks.whatsappDispatches.length, 0);
     assert.ok(supabase);
 });
+
+test('API Gateway 401 INVALID_APIKEY nao duplica console.warn no Auth middleware e deduplica polling por instancia mesmo com rotacao de IP CGNAT', async (t) => {
+    const { logs, supabase, persistSystemLog, whatsappNotifier } = createDiagnosticMocks();
+    const audit = createExternalApiAudit({
+        supabase,
+        persistSystemLog,
+        whatsappNotifier,
+        logCooldownMs: 60 * 60 * 1000
+    });
+
+    const app = express();
+    app.set('trust proxy', true);
+    app.use(audit.auditMiddleware);
+    app.use(express.json());
+    app.use('/', createPublicRestRouter({ supabase, externalAudit: audit }));
+    app.use(audit.handleExternalApiError);
+
+    const { baseUrl } = await listen(t, app);
+    const originalWarn = console.warn;
+    const capturedWarns = [];
+    console.warn = (...a) => capturedWarns.push(a.join(' '));
+    try {
+        // Dispara duas chamadas 401 para hbipizza2 simulando rotacao de IP CGNAT do cliente
+        const res1 = await fetch(`${baseUrl}/message/sendText/${INST_CLIENT}`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                apikey: 'sk_chave_errada_1',
+                'x-forwarded-for': '189.37.64.51'
+            },
+            body: JSON.stringify({ number: '5511975960999', text: 'oi' })
+        });
+        assert.equal(res1.status, 401);
+        await new Promise((r) => setTimeout(r, 40));
+
+        const res2 = await fetch(`${baseUrl}/message/sendText/${INST_CLIENT}`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                apikey: 'sk_chave_errada_1',
+                'x-forwarded-for': '189.38.44.99'
+            },
+            body: JSON.stringify({ number: '5511975960999', text: 'oi 2' })
+        });
+        assert.equal(res2.status, 401);
+        await new Promise((r) => setTimeout(r, 40));
+
+        const authWarnSpam = capturedWarns.filter((w) => w.includes('[API Gateway] [Auth]'));
+        assert.equal(authWarnSpam.length, 0, 'Middleware Auth nao deve emitir console.warn duplicado por requisicao 401');
+
+        const clientFaultWarns = capturedWarns.filter((w) => w.includes('[ClientFault] [INVALID_APIKEY]'));
+        assert.equal(clientFaultWarns.length, 1, 'Polling 401 repetido na mesma instancia deve emitir apenas 1 console.warn na janela mesmo mudando IP');
+
+        const diagLogs = logs.filter((l) => l.table === 'system_logs' && l.payload?.diagnosis_code === 'INVALID_APIKEY');
+        assert.equal(diagLogs.length, 1);
+    } finally {
+        console.warn = originalWarn;
+    }
+});

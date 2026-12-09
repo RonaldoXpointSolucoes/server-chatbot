@@ -18,6 +18,28 @@ const DEFAULT_TRANSCRIPTION_PROMPT =
 const MAX_TRANSCRIPTION_AUDIO_BYTES = 12 * 1024 * 1024;
 const AUDIO_FETCH_TIMEOUT_MS = 15000;
 const GEMINI_TRANSCRIPTION_TIMEOUT_MS = 25000;
+const PERMANENT_MEDIA_HTTP_STATUSES = new Set([400, 404, 410]);
+const MAX_UNAVAILABLE_URL_CACHE = 2000;
+const permanentlyUnavailableMediaUrls = new Map();
+const pendingPermanentStatusByUrl = new Map();
+
+function markMediaUrlPermanentlyUnavailable(url, status) {
+    if (!url) return;
+    if (permanentlyUnavailableMediaUrls.size >= MAX_UNAVAILABLE_URL_CACHE) {
+        const oldestKey = permanentlyUnavailableMediaUrls.keys().next().value;
+        if (oldestKey) permanentlyUnavailableMediaUrls.delete(oldestKey);
+    }
+    permanentlyUnavailableMediaUrls.set(url, { status, at: Date.now() });
+}
+
+function recordPendingPermanentStatus(url, status) {
+    if (!url) return;
+    if (pendingPermanentStatusByUrl.size >= 500) {
+        const oldestKey = pendingPermanentStatusByUrl.keys().next().value;
+        if (oldestKey) pendingPermanentStatusByUrl.delete(oldestKey);
+    }
+    pendingPermanentStatusByUrl.set(url, status);
+}
 
 /**
  * Normaliza o MIME type de um áudio para um formato aceito pela Gemini InlineData API.
@@ -132,10 +154,25 @@ async function loadAudioBase64({ audioBuffer = null, mediaUrl = '', fetchFn = fe
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), AUDIO_FETCH_TIMEOUT_MS);
+    if (fetchFn === fetch && mediaUrl && permanentlyUnavailableMediaUrls.has(mediaUrl)) {
+        const cached = permanentlyUnavailableMediaUrls.get(mediaUrl);
+        const cachedErr = new Error(`HTTP ${cached?.status || 400} mídia de áudio indisponível permanentemente (cache)`);
+        cachedErr.isPermanentMediaUnavailable = true;
+        cachedErr.httpStatus = cached?.status || 400;
+        throw cachedErr;
+    }
     try {
         const response = await fetchFn(mediaUrl, { signal: controller.signal });
         if (!response.ok) {
-            throw new Error(`HTTP ${response.status} ao baixar áudio para transcrição`);
+            const err = new Error(`HTTP ${response.status} ao baixar áudio para transcrição`);
+            if (PERMANENT_MEDIA_HTTP_STATUSES.has(response.status)) {
+                err.isPermanentMediaUnavailable = true;
+                err.httpStatus = response.status;
+                if (fetchFn === fetch && mediaUrl) {
+                    markMediaUrlPermanentlyUnavailable(mediaUrl, response.status);
+                }
+            }
+            throw err;
         }
         const arrayBuf = await response.arrayBuffer();
         if (arrayBuf.byteLength > MAX_TRANSCRIPTION_AUDIO_BYTES) {
@@ -209,6 +246,13 @@ export async function transcribeAudioWithGemini({
         const clean = String(rawText || '').trim();
         return clean || null;
     } catch (err) {
+        if (err?.isPermanentMediaUnavailable) {
+            if (mediaUrl) {
+                recordPendingPermanentStatus(mediaUrl, err.httpStatus || 400);
+            }
+            logger?.info?.(`[AudioTranscriber] Áudio indisponível (${err.httpStatus || 400}) ignorado para evitar retentativas em mídia expirada (${mediaUrl || 'mediaUrl'}).`);
+            return null;
+        }
         logger?.warn?.(`[AudioTranscriber] Falha ao transcrever áudio (${mediaUrl ? 'mediaUrl' : 'buffer'}): ${err?.message || err}`);
         return null;
     }
@@ -297,6 +341,7 @@ export async function transcribeAndPersistAudioMessage({
 
     let resolvedMediaUrl = mediaUrl;
     let resolvedMime = mimeType;
+    let existingMediaMetadata = null;
 
     if (supabase && (messageId || whatsappMessageId)) {
         const existingRow = await fetchExistingTranscription({ supabase, messageId, whatsappMessageId, instanceId });
@@ -308,11 +353,26 @@ export async function transcribeAndPersistAudioMessage({
                 reusedExisting: true
             };
         }
+        if (existingRow?.media_metadata && typeof existingRow.media_metadata === 'object') {
+            existingMediaMetadata = existingRow.media_metadata;
+        }
         if (!resolvedMediaUrl && existingRow?.media_url) {
             resolvedMediaUrl = existingRow.media_url;
         }
         if (!resolvedMime && existingRow?.media_metadata?.mime_type) {
             resolvedMime = existingRow.media_metadata.mime_type;
+        }
+        if (
+            !audioBuffer &&
+            resolvedMediaUrl &&
+            existingMediaMetadata?.transcription_unavailable_url === resolvedMediaUrl
+        ) {
+            return {
+                transcription: null,
+                aiText: String(textMessage || '🎵 Áudio'),
+                reusedExisting: false,
+                skippedUnavailable: true
+            };
         }
     }
 
@@ -333,7 +393,32 @@ export async function transcribeAndPersistAudioMessage({
     });
 
     if (!generatedTranscript) {
-        return { transcription: null, aiText: String(textMessage || '🎵 Áudio'), reusedExisting: false };
+        const permStatus = resolvedMediaUrl ? pendingPermanentStatusByUrl.get(resolvedMediaUrl) : null;
+        if (resolvedMediaUrl) pendingPermanentStatusByUrl.delete(resolvedMediaUrl);
+        if (permStatus && supabase && (messageId || whatsappMessageId)) {
+            try {
+                const nextMeta = {
+                    ...(existingMediaMetadata || {}),
+                    ...(resolvedMime && !existingMediaMetadata?.mime_type ? { mime_type: resolvedMime } : {}),
+                    transcription_unavailable_url: resolvedMediaUrl,
+                    transcription_error_status: permStatus,
+                    transcription_unavailable_at: new Date().toISOString()
+                };
+                let updQuery = supabase.from('messages').update({ media_metadata: nextMeta });
+                if (messageId) updQuery = updQuery.eq('id', messageId);
+                else {
+                    updQuery = updQuery.eq('whatsapp_message_id', whatsappMessageId);
+                    if (instanceId) updQuery = updQuery.eq('instance_id', instanceId);
+                }
+                await updQuery;
+            } catch (_) {}
+        }
+        return {
+            transcription: null,
+            aiText: String(textMessage || '🎵 Áudio'),
+            reusedExisting: false,
+            ...(permStatus ? { skippedUnavailable: true, permanentHttpStatus: permStatus } : {})
+        };
     }
 
     await persistAudioTranscription({

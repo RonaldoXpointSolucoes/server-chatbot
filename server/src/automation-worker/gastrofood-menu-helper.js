@@ -33,6 +33,38 @@ export function normalizeSearchText(value) {
 }
 
 /**
+ * Normaliza grafias culinárias equivalentes em PT-BR (ex.: muçarela/mussarela, caramelisada/caramelizada)
+ * sem alterar o contrato de `normalizeSearchText`.
+ */
+function applyCulinarySpellingAliases(normText = '') {
+  return String(normText || '')
+    .replace(/\bmucarela\b/g, 'mussarela')
+    .replace(/\bcalabreza\b/g, 'calabresa')
+    .replace(/\bcaramelisad([ao]s?)\b/g, 'caramelizad$1')
+    .replace(/\bchedar\b/g, 'cheddar');
+}
+
+/**
+ * Converte números vindos de LLMs/APIs (incluindo "R$ 63,00", "5,50", null, NaN)
+ * em Double finito seguro, evitando serialização `null` (TJSONNull no GastroFood).
+ */
+export function toSafeGastrofoodNumber(value, fallback = 0) {
+  const safeFallback = (typeof fallback === 'number' && Number.isFinite(fallback)) ? fallback : 0;
+  if (value === null || value === undefined || value === '') return safeFallback;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : safeFallback;
+  let str = String(value).trim();
+  if (!str) return safeFallback;
+  str = str.replace(/R\$/gi, '').replace(/\s+/g, '');
+  if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(str)) {
+    str = str.replace(/\./g, '').replace(',', '.');
+  } else if (/^-?\d+(,\d+)$/.test(str)) {
+    str = str.replace(',', '.');
+  }
+  const num = Number(str);
+  return Number.isFinite(num) ? num : safeFallback;
+}
+
+/**
  * Splits normalized text into search tokens (drops stop-words when requested).
  */
 export function tokenizeSearchTerms(value, { keepStopwords = false } = {}) {
@@ -229,8 +261,8 @@ export function computeProductMinDisplayPrice(product, productSteps = []) {
 }
 
 function scoreTextMatch(queryRaw, candidateRaw) {
-  const qNorm = normalizeSearchText(queryRaw);
-  const cNorm = normalizeSearchText(candidateRaw);
+  const qNorm = applyCulinarySpellingAliases(normalizeSearchText(queryRaw));
+  const cNorm = applyCulinarySpellingAliases(normalizeSearchText(candidateRaw));
   if (!qNorm || !cNorm) return 0;
   if (qNorm === cNorm) return 1000;
 
@@ -766,11 +798,18 @@ export function resolveAndNormalizeGastrofoodOrder(payload, catalog = { produtos
   const rawItems = Array.isArray(jsOrder.items) ? jsOrder.items : [];
 
   jsOrder.items = rawItems.map(item => {
-    const amount = Math.max(1, Number(item.amount || item.quantity || item.qtd || 1) || 1);
+    const amount = Math.max(1, toSafeGastrofoodNumber(item.amount ?? item.quantity ?? item.qtd, 1) || 1);
     const { product, promotedOption } = findProductForOrderItem(item, produtos, passosByProduto);
-    const rawCustom = Array.isArray(item.itemsCuston)
-      ? [...item.itemsCuston]
-      : (Array.isArray(item.customItems) ? [...item.customItems] : (Array.isArray(item.adicionais) ? [...item.adicionais] : []));
+    const rawCustomList =
+      (Array.isArray(item.itemsCuston) && item.itemsCuston) ||
+      (Array.isArray(item.customItems) && item.customItems) ||
+      (Array.isArray(item.adicionais) && item.adicionais) ||
+      (Array.isArray(item.opcoes) && item.opcoes) ||
+      (Array.isArray(item.passos_escolhidos) && item.passos_escolhidos) ||
+      (Array.isArray(item.passos) && item.passos) ||
+      (Array.isArray(item.subitems) && item.subitems) ||
+      [];
+    const rawCustom = [...rawCustomList];
 
     if (promotedOption && rawCustom.length === 0) {
       rawCustom.push(promotedOption);
@@ -797,14 +836,14 @@ export function resolveAndNormalizeGastrofoodOrder(payload, catalog = { produtos
           const cleanCode = extractRawGastrofoodId(u.code || u.id || '');
           const cleanPasso = extractRawGastrofoodId(u.fkPasso || u.stepId || '');
           return {
-            code: String(cleanCode).slice(0, 40),
+            code: String(cleanCode || '0').slice(0, 40),
             codePdv: String(u.codePdv || cleanCode || 'C').slice(0, 40),
             name: String(u.name || '').slice(0, 60),
-            amount: Number(u.amount || u.quantity || 1),
-            price: Number(u.price || 0),
-            typeCalc: u.typeCalc !== undefined ? Number(u.typeCalc) : 0,
+            amount: Math.max(1, toSafeGastrofoodNumber(u.amount ?? u.quantity ?? u.qtd, 1)),
+            price: toSafeGastrofoodNumber(u.price, 0),
+            typeCalc: toSafeGastrofoodNumber(u.typeCalc, 0),
             fkPasso: String(cleanPasso).slice(0, 40),
-            numberPasso: u.numberPasso !== undefined ? Number(u.numberPasso) : 1
+            numberPasso: toSafeGastrofoodNumber(u.numberPasso, 1)
           };
         });
 
@@ -847,19 +886,19 @@ export function resolveAndNormalizeGastrofoodOrder(payload, catalog = { produtos
     }
 
     // Fallback if item wasn't in catalog at all: sanitize without slicing UUIDs in half!
-    const price = Number(item.price || item.unitaryPrice || item.unitary || 0);
+    const price = toSafeGastrofoodNumber(item.price ?? item.unitaryPrice ?? item.unitary, 0);
     const normalizedCustom = rawCustom.map(c => {
       const cleanCode = extractRawGastrofoodId(c.code || c.id || '');
       const cleanFkPasso = extractRawGastrofoodId(c.fkPasso || c.stepId || '');
       return {
-        code: String(cleanCode).slice(0, 40),
+        code: String(cleanCode || '0').slice(0, 40),
         codePdv: String(c.codePdv || cleanCode || 'C').slice(0, 40),
         name: String(c.name || '').slice(0, 60),
-        amount: Number(c.amount || c.quantity || 1),
-        price: Number(c.price || 0),
-        typeCalc: c.typeCalc !== undefined ? Number(c.typeCalc) : 0,
+        amount: Math.max(1, toSafeGastrofoodNumber(c.amount ?? c.quantity ?? c.qtd, 1)),
+        price: toSafeGastrofoodNumber(c.price, 0),
+        typeCalc: toSafeGastrofoodNumber(c.typeCalc, 0),
         fkPasso: String(cleanFkPasso).slice(0, 40),
-        numberPasso: c.numberPasso !== undefined ? Number(c.numberPasso) : 1
+        numberPasso: toSafeGastrofoodNumber(c.numberPasso, 1)
       };
     });
     const customExtras = normalizedCustom.reduce((sum, c) => sum + (c.price * c.amount), 0);
@@ -877,17 +916,17 @@ export function resolveAndNormalizeGastrofoodOrder(payload, catalog = { produtos
     };
   });
 
-  const txDelivery = Number(jsOrder.txDelivery !== undefined ? jsOrder.txDelivery : (jsOrder.deliveryTax !== undefined ? jsOrder.deliveryTax : 0)) || 0;
-  const subTotal = Number((calculatedSubTotal > 0 ? calculatedSubTotal : (jsOrder.subTotal || 0)).toFixed(2));
-  const discount = Number(jsOrder.discount || 0) || 0;
+  const txDelivery = toSafeGastrofoodNumber(jsOrder.txDelivery !== undefined ? jsOrder.txDelivery : jsOrder.deliveryTax, 0);
+  const subTotal = Number(toSafeGastrofoodNumber(calculatedSubTotal > 0 ? calculatedSubTotal : jsOrder.subTotal, 0).toFixed(2));
+  const discount = toSafeGastrofoodNumber(jsOrder.discount, 0);
   const total = Number(Math.max(0, subTotal + txDelivery - discount).toFixed(2));
 
   jsOrder.txDelivery = txDelivery;
   jsOrder.subTotal = subTotal;
   jsOrder.discount = discount;
   jsOrder.total = total;
-  if (!jsOrder.total_original) jsOrder.total_original = total;
-  if (!jsOrder.troco) jsOrder.troco = 0;
+  jsOrder.troco = toSafeGastrofoodNumber(jsOrder.troco, 0);
+  if (!jsOrder.total_original || !Number.isFinite(Number(jsOrder.total_original))) jsOrder.total_original = total;
   if (jsOrder.origin === undefined) jsOrder.origin = 1;
   if (jsOrder.idMethodOrder === undefined) jsOrder.idMethodOrder = 1;
   if (!jsOrder.dateOrder) jsOrder.dateOrder = new Date().toISOString();
