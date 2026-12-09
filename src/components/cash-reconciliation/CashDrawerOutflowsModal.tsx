@@ -18,7 +18,8 @@ import {
   CashMirrorRow,
   CashReconciliationResult,
   ParsedCashFileResult,
-  formatCents
+  formatCents,
+  normalizeDrawerDiagnosisReason
 } from '../../types/cashReconciliation';
 import type { CashSessionRow } from '../../services/cashReconciliationService';
 import { CashOutflowOriginModal } from './CashOutflowOriginModal';
@@ -618,9 +619,17 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
                     )}
                   </div>
                   <div className="space-y-1 text-slate-700 dark:text-[#d1d7db]">
-                    {drawer.drawerDiagnosis.reasons.map((r, i) => (
-                      <p key={`dd_${i}`}>• {r}</p>
-                    ))}
+                    {(drawer.drawerDiagnosis.reasons || []).map((r, i) => {
+                      const item = normalizeDrawerDiagnosisReason(r);
+                      if (!item.title && !item.detail) return null;
+                      return (
+                        <p key={item.code || `dd_${i}`} className="leading-snug">
+                          • {item.title ? <strong className="font-bold">{item.title}</strong> : null}
+                          {item.title && item.detail ? ': ' : ''}
+                          {item.detail}
+                        </p>
+                      );
+                    })}
                   </div>
                   {onUpdateManualInputs && (
                     <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-200/70 dark:border-[#2a3942]">

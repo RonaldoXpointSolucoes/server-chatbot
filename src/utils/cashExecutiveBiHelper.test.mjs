@@ -322,3 +322,233 @@ test('aggregateMultiSessionCashBi aggregates period KPIs, weekday heatmap, recur
   );
   assert.equal(onlyFirst.filtered.length, 1);
 });
+
+test('Frente 1B: BI contabiliza sessões reutilizadas de mesma mesa (>20m), preserva splits (<20m) e separa GastroFood/Delivery/Taxa', () => {
+  const pdvFile = {
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    rows: [
+      // Mesa 001 turno almoço no TOTEM
+      { rowIndex: 1, numero: '001', modulo: 'MESA', origem: 'MESA', amountCents: 4600, formaPagto: 'CARTÃO', administradora: 'CREDITO', category: 'cartao', subType: 'credito', dateStr: '2026-11-28', timeStr: '11:50:19', secondsOfDay: 11 * 3600 + 50 * 60 + 19, operador: 'TOTEM AUTOATENDIMENTO', nomeMaquina: 'DESKTOP-S7VUVBE', turno: '1' },
+      // Mesa 001 novo grupo no almoço com split de 2s no SERVIDOR
+      { rowIndex: 2, numero: '001', modulo: 'MESA', origem: 'MESA', amountCents: 6700, formaPagto: 'CARTÃO', administradora: 'PIX', category: 'pix', subType: 'pix', dateStr: '2026-11-28', timeStr: '12:46:37', secondsOfDay: 12 * 3600 + 46 * 60 + 37, operador: 'Julinha Gerente', nomeMaquina: 'SERVIDOR', turno: '1' },
+      { rowIndex: 3, numero: '001', modulo: 'MESA', origem: 'MESA', amountCents: 6700, formaPagto: 'CARTÃO', administradora: 'PIX', category: 'pix', subType: 'pix', dateStr: '2026-11-28', timeStr: '12:46:39', secondsOfDay: 12 * 3600 + 46 * 60 + 39, operador: 'Julinha Gerente', nomeMaquina: 'SERVIDOR', turno: '1' },
+      // Mesa 001 turno noite na POS-REDE (operador vazio!)
+      { rowIndex: 4, numero: '001', modulo: 'MESA', origem: 'MESA', amountCents: 15180, formaPagto: 'CARTÃO', administradora: 'PIX', category: 'pix', subType: 'pix', dateStr: '2026-11-28', timeStr: '22:52:16', secondsOfDay: 22 * 3600 + 52 * 60 + 16, operador: '', nomeMaquina: 'POS-REDE - qti - N960K/N960K', turno: '1' },
+      // Mesa 002 almoço na POS-REDE e noite na POS-REDE
+      { rowIndex: 5, numero: '002', modulo: 'MESA', origem: 'MESA', amountCents: 10800, formaPagto: 'CARTÃO', administradora: 'DEBITO', category: 'cartao', subType: 'debito', dateStr: '2026-11-28', timeStr: '13:17:17', secondsOfDay: 13 * 3600 + 17 * 60 + 17, operador: '', nomeMaquina: 'POS-REDE - qti - N960K/N960K', turno: '1' },
+      { rowIndex: 6, numero: '002', modulo: 'MESA', origem: 'MESA', amountCents: 15510, formaPagto: 'CARTÃO', administradora: 'DEBITO', category: 'cartao', subType: 'debito', dateStr: '2026-11-28', timeStr: '22:51:12', secondsOfDay: 22 * 3600 + 51 * 60 + 12, operador: '', nomeMaquina: 'POS-REDE - qti - N960K/N960K', turno: '1' }
+    ]
+  };
+  const soldItemsFile = {
+    fileType: 'pdv_itens_vendidos',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    rows: [
+      { code: '1', product: 'FEIJOADA', qty: 1, totalCents: 7800, serviceFeeCents: 1380, bonusCents: 0, orderNumber: '001', module: 'MESA', origin: 'MESA', timeStr: '12:40:00', secondsOfDay: 12 * 3600 + 2400, waiter: 'KARINA JESSICA', subGroup: 'ALMOCO', isAggregateRow: false },
+      { code: '2', product: 'COCA', qty: 1, totalCents: 1500, serviceFeeCents: 1380, bonusCents: 0, orderNumber: '001', module: 'MESA', origin: 'MESA', timeStr: '12:41:00', secondsOfDay: 12 * 3600 + 2460, waiter: 'KARINA JESSICA', subGroup: 'REFRIGERANTES', isAggregateRow: false },
+      { code: '3', product: 'BURGER', qty: 1, totalCents: 5000, serviceFeeCents: 700, bonusCents: 0, orderNumber: '10', module: 'DELIVERY', origin: 'GastroFood', timeStr: '20:10:00', secondsOfDay: 20 * 3600 + 600, waiter: 'PEDIDO DELIVERY', subGroup: 'LANCHES', isAggregateRow: false },
+      { code: '4', product: 'FRITA', qty: 1, totalCents: 1700, serviceFeeCents: 700, bonusCents: 0, orderNumber: '10', module: 'DELIVERY', origin: 'GastroFood', timeStr: '20:10:00', secondsOfDay: 20 * 3600 + 600, waiter: 'PEDIDO DELIVERY', subGroup: 'PORCOES', isAggregateRow: false }
+    ]
+  };
+
+  const result = runCashReconciliation({ parsedFiles: [pdvFile, soldItemsFile], formulaConfig: DEFAULT_FORMULA_CONFIG });
+  const intel = buildSessionOwnerIntelligence({ result, parsedFiles: [pdvFile, soldItemsFile] });
+
+  const posRede = intel.fraudRadar.terminals.find((t) => t.name.includes('POS-REDE'));
+  assert.ok(posRede);
+  assert.equal(posRede.ordersCount, 3, 'POS-REDE deve contar os 3 atendimentos distintos mesmo repetindo Mesas 001/002');
+  const mesaChannel = intel.menuEngineering.channels.find((c) => c.module === 'MESA');
+  assert.equal(mesaChannel.ordersCount, 5, 'Mesa 001 (3 rodadas distintas, sendo 1 split em 2s) + Mesa 002 (2 rodadas) = 5 sessões');
+  const delWaiter = intel.fraudRadar.employees.find((e) => e.name === 'PEDIDO DELIVERY');
+  assert.equal(delWaiter.serviceFeeCents, 0, 'Delivery não deve atribuir Taxa de Entrega como 10% do garçom');
+  const karina = intel.fraudRadar.employees.find((e) => e.key === 'KARINA JESSICA');
+  assert.equal(karina.serviceFeeCents, 1380, 'Mesa 001 deve contar R$ 13,80 apenas 1 vez, sem multiplicar por item');
+});
+
+test('Frente 2: BI não penaliza equipe por isenção 10% de consumo interno/pendente nem por AVISO R$ 0,00, e não duplica desconto 10% na Cascata', () => {
+  const pdvFile = {
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    rows: [
+      { rowIndex: 1, numero: '090', modulo: 'MESA', origem: 'MESA', amountCents: 6000, receivedCents: 6000, changeCents: 0, formaPagto: 'CONSUMO INTERNO', category: 'consumo_interno', subType: 'consumo_interno', dateStr: '2026-11-28', timeStr: '12:15:00', secondsOfDay: 12 * 3600 + 900, operador: 'JULINHA', nomeMaquina: 'SERVIDOR', turno: '1' },
+      { rowIndex: 2, numero: '2', modulo: 'DELIVERY', origem: 'DataDivas', amountCents: 0, receivedCents: 0, changeCents: 0, formaPagto: 'DINHEIRO', category: 'dinheiro', subType: 'dinheiro', dateStr: '2026-11-28', timeStr: '19:01:00', secondsOfDay: 19 * 3600 + 60, operador: 'JULINHA', nomeMaquina: 'SERVIDOR', turno: '1' },
+      { rowIndex: 3, numero: '005', modulo: 'MESA', origem: 'MESA', amountCents: 50000, receivedCents: 50000, changeCents: 0, formaPagto: 'PIX', category: 'pix', subType: 'pix', dateStr: '2026-11-28', timeStr: '20:00:00', secondsOfDay: 20 * 3600, operador: 'JULINHA', nomeMaquina: 'SERVIDOR', turno: '1' }
+    ]
+  };
+  const soldItemsFile = {
+    fileType: 'pdv_itens_vendidos',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    rows: [
+      { code: '1', product: 'OMELETE - FUNCIONARIO', qty: 4, totalCents: 6000, serviceFeeCents: 0, discountCents: 0, bonusCents: 0, orderNumber: '090', module: 'MESA', origin: 'MESA', timeStr: '12:00:00', secondsOfDay: 12 * 3600, waiter: 'KARINA JESSICA', operator: 'JULINHA', feeRemovalReason: 'ATRASO NOS PRATOS', feeRemovalOperator: 'JULINHA', subGroup: 'ALMOCO', isAggregateRow: false },
+      { code: '2', product: 'AVISO', qty: 2, totalCents: 0, serviceFeeCents: 0, discountCents: 0, bonusCents: 0, orderNumber: '2', module: 'DELIVERY', origin: 'DataDivas', timeStr: '19:00:00', secondsOfDay: 19 * 3600, waiter: 'PEDIDO DELIVERY', operator: 'JULINHA', subGroup: 'DIVERSOS', isAggregateRow: false },
+      { code: '3', product: 'PARMEGIANA', qty: 5, totalCents: 45450, serviceFeeCents: 4550, discountCents: 0, bonusCents: 0, orderNumber: '005', module: 'MESA', origin: 'MESA', timeStr: '19:45:00', secondsOfDay: 19 * 3600 + 2700, waiter: 'KARINA JESSICA', operator: 'JULINHA', subGroup: 'ALMOCO', isAggregateRow: false }
+    ]
+  };
+  const discountsFile = { fileType: 'pdv_descontos', status: 'ok', rows: [] };
+  const txtFile = {
+    fileType: 'fechamento_txt',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    summary: { descontoCents: 600, consumoInternoCents: 6000, guestCount: 5, taxaCasaCents: 4550 }
+  };
+  const summaryTxtFile = {
+    fileType: 'fechamento_resumo_txt',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    summary: {
+      desconto10Cents: 600,
+      consumoInternoCents: 6000,
+      consumoInternoCustoCents: 3000,
+      caixaDescontos: [{ pedido: '278260', mod: 'M090', hora: '12:15:00', discountCents: 600 }]
+    }
+  };
+
+  const result = runCashReconciliation({
+    parsedFiles: [pdvFile, soldItemsFile, discountsFile, txtFile, summaryTxtFile],
+    formulaConfig: DEFAULT_FORMULA_CONFIG
+  });
+  const intel = buildSessionOwnerIntelligence({
+    result,
+    parsedFiles: [pdvFile, soldItemsFile, discountsFile, txtFile, summaryTxtFile]
+  });
+
+  assert.equal(intel.cashWaterfall.discountsRepresentFeeRemovalsOnly, true);
+  assert.equal(intel.cashWaterfall.phantomDiscountCents, 600);
+  assert.equal(intel.cashWaterfall.discountsCents, 0);
+
+  const karina = intel.fraudRadar.employees.find((e) => e.key === 'KARINA JESSICA');
+  const julinha = intel.fraudRadar.employees.find((e) => e.key === 'JULINHA');
+  assert.equal(karina.feeRemovalsInternalCount, 1);
+  assert.equal(karina.feeRemovalsCustomerCount, 0);
+  assert.equal(karina.riskLevel, 'normal');
+  assert.equal(julinha.zeroReceiptsCount, 0, 'AVISO R$ 0,00 não deve punir operadora no radar');
+  assert.equal(julinha.feeRemovalsInternalCount, 1);
+  assert.equal(julinha.riskScore, 0);
+});
+
+test('Frente 3A: gera comboIntelligence, realChannels (GastroFood/Delivery/Totem/PagtoNP), terminais ricos com paymentMix e staffAccountLedger na sessão e no período', () => {
+  const pdvFile = {
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    rows: [
+      { rowIndex: 1, numero: '001', modulo: 'MESA', origem: 'MESA', amountCents: 12000, formaPagto: 'CARTÃO', administradora: 'CREDITO', category: 'cartao', subType: 'credito', dateStr: '2026-11-28', timeStr: '12:10:00', secondsOfDay: 12 * 3600 + 600, operador: 'TOTEM AUTOATENDIMENTO', nomeMaquina: 'DESKTOP-S7VUVBE', turno: '1' },
+      { rowIndex: 2, numero: '002', modulo: 'MESA', origem: 'MESA', amountCents: 10800, formaPagto: 'CARTÃO', administradora: 'DEBITO', category: 'cartao', subType: 'debito', dateStr: '2026-11-28', timeStr: '13:17:00', secondsOfDay: 13 * 3600 + 1020, operador: '', nomeMaquina: 'POS-REDE - qti - N960K/N960K', turno: '1' },
+      { rowIndex: 3, numero: '10', modulo: 'DELIVERY', origem: 'GastroFood', amountCents: 8000, formaPagto: 'PAGO ONLINE', administradora: 'PIX', category: 'pix', subType: 'pix', dateStr: '2026-11-28', timeStr: '20:00:00', secondsOfDay: 20 * 3600, operador: 'JULINHA', nomeMaquina: 'SERVIDOR', turno: '1' },
+      { rowIndex: 4, numero: '11', modulo: 'DELIVERY', origem: 'DataDivas', amountCents: 5000, formaPagto: 'PIX', administradora: 'PIX', category: 'pix', subType: 'pix', dateStr: '2026-11-28', timeStr: '20:30:00', secondsOfDay: 20 * 3600 + 1800, operador: 'JULINHA', nomeMaquina: 'SERVIDOR', turno: '1' },
+      { rowIndex: 5, numero: '90', modulo: 'PAGTO NP', origem: 'PAGTO NP', amountCents: 1300, formaPagto: 'PIX', administradora: 'PIX', category: 'pix', subType: 'pix', dateStr: '2026-11-28', timeStr: '21:00:00', secondsOfDay: 21 * 3600, operador: 'JULINHA', nomeMaquina: 'SERVIDOR', turno: '1' }
+    ]
+  };
+  const soldItemsFile = {
+    fileType: 'pdv_itens_vendidos',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    rows: [
+      { code: '1', product: 'COMBO|(1,000)PLUS CHURRASCO|(1,000)BATATA FRITA FINA|(1,000)FANTA UVA|(1,000)MAIONESE VERDE|(1,000)AO PONTO', qty: 2, totalCents: 12000, group: 'DIVERSOS', subGroup: 'LANCHES', orderNumber: '001', module: 'MESA', origin: 'MESA', timeStr: '12:00:00', secondsOfDay: 12 * 3600, waiter: 'KARINA', isAggregateRow: false },
+      { code: '2', product: 'COMBO|(1,000)PLUS BACON|(1,000)BATATA FRITA FINA|(1,000)COCA LATA 350|(1,000)MOLHO BARBECUE|(1,000)BEM PASSADO', qty: 1, totalCents: 6000, group: 'DIVERSOS', subGroup: 'LANCHES', orderNumber: '10', module: 'DELIVERY', origin: 'GastroFood', timeStr: '19:50:00', secondsOfDay: 19 * 3600 + 3000, waiter: 'PEDIDO DELIVERY', isAggregateRow: false },
+      { code: '3', product: 'FEIJOADA', qty: 1, totalCents: 4800, group: 'DIVERSOS', subGroup: 'ALMOCO', orderNumber: '002', module: 'MESA', origin: 'MESA', timeStr: '13:00:00', secondsOfDay: 13 * 3600, waiter: 'KARINA', isAggregateRow: false },
+      { code: '4', product: 'COCA COLA', qty: 1, totalCents: 900, group: 'DIVERSOS', subGroup: 'REFRIGERANTES', orderNumber: '11', module: 'DELIVERY', origin: 'DataDivas', timeStr: '20:20:00', secondsOfDay: 20 * 3600 + 1200, waiter: 'PEDIDO DELIVERY', isAggregateRow: false }
+    ]
+  };
+  const txtFile = {
+    fileType: 'fechamento_txt',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    summary: {
+      consumoInternoCents: 7500,
+      saidasPagamentosCents: 2000,
+      saidasDetalhadas: [{ label: '** VALE FUNC. - ISAAC', amountCents: 2000, isSangria: false }],
+      pendingDebtors: [
+        { debtor: 'DAVID BURGUERPLUS', amountCents: 15300 },
+        { debtor: 'CLIENTE EXTERNO', amountCents: 5000 }
+      ],
+      receivedPendingPayments: [
+        { debtor: 'LEONARDO BURGUER', method: 'CARTÃO', amountCents: 1300 }
+      ],
+      receivedPendingTotalCents: 1300
+    }
+  };
+  const summaryTxtFile = {
+    fileType: 'fechamento_resumo_txt',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    summary: { consumoInternoCents: 7500, consumoInternoCustoCents: 3750 }
+  };
+
+  const result = runCashReconciliation({
+    parsedFiles: [pdvFile, soldItemsFile, txtFile, summaryTxtFile],
+    formulaConfig: DEFAULT_FORMULA_CONFIG
+  });
+  const intel = buildSessionOwnerIntelligence({
+    result,
+    parsedFiles: [pdvFile, soldItemsFile, txtFile, summaryTxtFile]
+  });
+
+  // 1. Combo Intelligence
+  assert.ok(intel.menuEngineering.comboIntelligence);
+  assert.equal(intel.menuEngineering.comboIntelligence.totalCombosQty, 3);
+  assert.equal(intel.menuEngineering.comboIntelligence.hasGenericGroupWarning, true);
+  assert.equal(intel.menuEngineering.comboIntelligence.burgers[0].name, 'PLUS CHURRASCO');
+  assert.equal(intel.menuEngineering.comboIntelligence.sides[0].qty, 3);
+  assert.equal(intel.menuEngineering.comboIntelligence.drinks.length, 2);
+  assert.equal(intel.menuEngineering.comboIntelligence.sauces.length, 2);
+  assert.equal(intel.menuEngineering.comboIntelligence.doneness.length, 2);
+
+  // 2. Real Channels & Rich Terminals
+  const realChannels = intel.menuEngineering.realChannels;
+  assert.ok(Array.isArray(realChannels));
+  assert.ok(realChannels.find((c) => c.channel === 'GASTROFOOD' && c.totalCents === 8000));
+  assert.ok(realChannels.find((c) => c.channel === 'DELIVERY_PROPRIO' && c.totalCents === 5000));
+  assert.ok(realChannels.find((c) => c.channel === 'TOTEM' && c.totalCents === 12000));
+  assert.ok(realChannels.find((c) => c.channel === 'PAGTO_NP' && c.totalCents === 1300));
+  assert.ok(intel.menuEngineering.selfServiceSharePct > 30);
+
+  const posRede = intel.fraudRadar.terminals.find((t) => t.name.includes('POS-REDE'));
+  assert.equal(posRede.deviceRole, 'POS Mobile / Rede');
+  assert.equal(posRede.blankOperatorCount, 1);
+  assert.equal(posRede.blankOperatorCents, 10800);
+  assert.equal(posRede.paymentMix.debitoCents, 10800);
+
+  // 3. Staff Account Ledger
+  assert.ok(intel.staffAccountLedger);
+  assert.equal(intel.staffAccountLedger.totalPendingCents, 20300);
+  assert.equal(intel.staffAccountLedger.staffPendingCents, 15300);
+  assert.equal(intel.staffAccountLedger.receivedPendingTotalCents, 1300);
+  assert.equal(intel.staffAccountLedger.staffValesCents, 2000);
+  assert.equal(intel.staffAccountLedger.internalConsumptionCostCents, 3750);
+
+  // 4. Multi-session Aggregation
+  const bi = aggregateMultiSessionCashBi({
+    sessions: [
+      {
+        id: 's1',
+        reference_date: '2026-11-28',
+        shift_label: 'Dia',
+        status: 'balanced',
+        system_total_cents: 37100,
+        real_total_cents: 37100,
+        diff_cents: 0,
+        reconciled_summary: { ...result, parsedFilesSnapshot: [pdvFile, soldItemsFile, txtFile, summaryTxtFile] }
+      }
+    ],
+    periodKey: '30d'
+  });
+  assert.equal(bi.menuEngineering.comboIntelligence.totalCombosQty, 3);
+  assert.ok(bi.menuEngineering.realChannels.find((c) => c.channel === 'GASTROFOOD'));
+  assert.equal(bi.staffAccountLedger.totalPendingCents, 20300);
+  assert.equal(bi.fraudRadar.terminals.find((t) => t.name.includes('POS-REDE')).blankOperatorCount, 1);
+});

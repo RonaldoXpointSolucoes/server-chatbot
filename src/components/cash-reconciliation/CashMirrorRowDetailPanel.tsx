@@ -24,7 +24,8 @@ import {
   CashReconciliationResult,
   ParsedCashFileResult,
   CashSuggestion,
-  formatCents
+  formatCents,
+  normalizeDrawerDiagnosisReason
 } from '../../types/cashReconciliation';
 import {
   RECONCILIATION_GLOSSARY,
@@ -1273,6 +1274,22 @@ export function CashMirrorRowDetailPanel({
                             )}
                           </div>
                         )}
+                        {(result.financialMetrics?.receivedPendingPayments?.length || 0) > 0 && (
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] bg-emerald-500/10 border border-emerald-500/25 rounded-xl px-3 py-2">
+                            <span className="font-black uppercase text-emerald-700 dark:text-emerald-300">
+                              Quitações de Notas Pendentes Hoje (PAGTO NP):
+                            </span>
+                            {(result.financialMetrics?.receivedPendingPayments || []).map((rp, rpIdx) => (
+                              <span
+                                key={`rp_pend_${rpIdx}`}
+                                className="px-2 py-0.5 rounded-md bg-white dark:bg-[#202c33] border border-emerald-500/30 font-bold text-slate-800 dark:text-white tabular-nums"
+                              >
+                                {rp.debtor} {rp.method ? `• ${rp.method}` : ''}:{' '}
+                                <strong className="text-emerald-600 dark:text-emerald-400">{formatCents(rp.amountCents)}</strong>
+                              </span>
+                            ))}
+                          </div>
+                        )}
                         {(result.periodDiagnostics?.quarantinedSystemFiles || [])
                           .filter((qf) => qf.pendingCents > 0 || qf.fileType === 'fechamento_txt')
                           .map((qf, qIdx) => (
@@ -1448,7 +1465,48 @@ export function CashMirrorRowDetailPanel({
               </div>
             )}
 
-            {/* Específicos das abas Dinheiro / Pendentes */}
+            {/* Específicos das abas Pix / Dinheiro / Pendentes */}
+            {row.key === 'pix' && result.financialMetrics?.pixComposition && (() => {
+              const comp = result.financialMetrics.pixComposition!;
+              const recPend = result.financialMetrics.receivedPendingPayments || [];
+              return (
+                <div className="rounded-2xl border border-cyan-500/30 bg-cyan-500/5 p-4 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-black uppercase tracking-wider text-cyan-700 dark:text-cyan-300">
+                      Composição Detalhada do PIX no PDV
+                    </p>
+                    {comp.pagoOnlineEmbeddedInPix && (
+                      <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-700 dark:text-indigo-200 text-[10.5px] font-black">
+                        Pago Online ({formatCents(comp.pagoOnlinePixCents)}) embutido no PIX da RelConferencia
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    <div className="rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] px-3 py-2">
+                      <span className="text-[10px] font-black uppercase text-slate-500 dark:text-[#8696a0] block">PIX Balcão / Salão</span>
+                      <strong className="text-sm font-black text-slate-900 dark:text-white tabular-nums">{formatCents(comp.regularPixCents)}</strong>
+                    </div>
+                    <div className="rounded-xl bg-white dark:bg-[#202c33] border border-indigo-500/25 px-3 py-2">
+                      <span className="text-[10px] font-black uppercase text-indigo-600 dark:text-indigo-300 block">Pago Online (PIX)</span>
+                      <strong className="text-sm font-black text-indigo-700 dark:text-indigo-200 tabular-nums">{formatCents(comp.pagoOnlinePixCents)}</strong>
+                    </div>
+                    <div className="rounded-xl bg-white dark:bg-[#202c33] border border-emerald-500/25 px-3 py-2">
+                      <span className="text-[10px] font-black uppercase text-emerald-600 dark:text-emerald-300 block">Quitação Fiado (PAGTO NP)</span>
+                      <strong className="text-sm font-black text-emerald-700 dark:text-emerald-200 tabular-nums">{formatCents(comp.pagtoNpPixCents)}</strong>
+                      {comp.pagtoNpPixCents > 0 && recPend.length > 0 && (
+                        <span className="block text-[10px] text-slate-500 dark:text-[#8696a0] truncate">
+                          {recPend.map((r) => r.debtor).join(', ')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="rounded-xl bg-cyan-500/10 border border-cyan-500/30 px-3 py-2">
+                      <span className="text-[10px] font-black uppercase text-cyan-700 dark:text-cyan-300 block">Total PIX PDV</span>
+                      <strong className="text-sm font-black text-cyan-700 dark:text-cyan-200 tabular-nums">{formatCents(comp.totalPdvPixCents)}</strong>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
             {row.key === 'saldo_dinheiro' && result.cashDrawerSummary?.drawerDiagnosis?.isSystemNegative && (() => {
               const diag = result.cashDrawerSummary!.drawerDiagnosis!;
               return (
@@ -1468,9 +1526,17 @@ export function CashMirrorRowDetailPanel({
                     )}
                   </div>
                   <div className="space-y-1 text-slate-700 dark:text-[#d1d7db]">
-                    {diag.reasons.map((r, idx) => (
-                      <p key={`diag_r_${idx}`}>• {r}</p>
-                    ))}
+                    {(diag.reasons || []).map((r, idx) => {
+                      const item = normalizeDrawerDiagnosisReason(r);
+                      if (!item.title && !item.detail) return null;
+                      return (
+                        <p key={item.code || `diag_r_${idx}`} className="leading-snug">
+                          • {item.title ? <strong className="font-bold">{item.title}</strong> : null}
+                          {item.title && item.detail ? ': ' : ''}
+                          {item.detail}
+                        </p>
+                      );
+                    })}
                   </div>
                 </div>
               );

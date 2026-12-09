@@ -1848,3 +1848,57 @@ test('buildBlindCloseReportSummary e buildOutflowOriginReport consolidam fita do
   assert.match(expr.rowValidations.saldo_dinheiro.badgeLabel, /Negativo|Sem Fundo/i);
 });
 
+test('normalizeDrawerDiagnosisReason e formatDrawerDiagnosisReason convertem objetos {code, title, detail} e strings legadas com segurança para JSX (prevenção React Error #31)', async () => {
+  const helperMod = await import('./cashReconciliationServiceHelper.mjs');
+  assert.equal(typeof helperMod.normalizeDrawerDiagnosisReason, 'function');
+  assert.equal(typeof helperMod.formatDrawerDiagnosisReason, 'function');
+  assert.equal(typeof helperMod.getPrimaryDrawerDiagnosisText, 'function');
+
+  const objReason = {
+    code: 'negative_system_balance',
+    title: 'Saldo em Dinheiro no PDV ficou negativo (-R$ 159,23)',
+    detail: 'Entradas (R$ 262,90) não cobriram as saídas/sangria do turno (R$ 422,13).'
+  };
+
+  const normObj = helperMod.normalizeDrawerDiagnosisReason(objReason);
+  assert.deepEqual(normObj, {
+    code: 'negative_system_balance',
+    title: 'Saldo em Dinheiro no PDV ficou negativo (-R$ 159,23)',
+    detail: 'Entradas (R$ 262,90) não cobriram as saídas/sangria do turno (R$ 422,13).'
+  });
+
+  const formattedObj = helperMod.formatDrawerDiagnosisReason(objReason);
+  assert.equal(typeof formattedObj, 'string');
+  assert.equal(
+    formattedObj,
+    'Saldo em Dinheiro no PDV ficou negativo (-R$ 159,23) — Entradas (R$ 262,90) não cobriram as saídas/sangria do turno (R$ 422,13).'
+  );
+
+  // Compatibilidade retroativa com sessões salvas onde reasons era string[]
+  const normLegacy = helperMod.normalizeDrawerDiagnosisReason('Suprimento inicial zerado no turno.');
+  assert.deepEqual(normLegacy, {
+    code: '',
+    title: 'Suprimento inicial zerado no turno.',
+    detail: ''
+  });
+  assert.equal(
+    helperMod.formatDrawerDiagnosisReason('Suprimento inicial zerado no turno.'),
+    'Suprimento inicial zerado no turno.'
+  );
+
+  // Fallback seguro quando vazio ou nulo
+  assert.equal(
+    helperMod.formatDrawerDiagnosisReason(null, 'Saídas superam dinheiro em caixa.'),
+    'Saídas superam dinheiro em caixa.'
+  );
+  assert.equal(
+    helperMod.getPrimaryDrawerDiagnosisText([objReason], 'Fallback'),
+    formattedObj
+  );
+  assert.equal(
+    helperMod.getPrimaryDrawerDiagnosisText([], 'Fallback padrão'),
+    'Fallback padrão'
+  );
+});
+
+

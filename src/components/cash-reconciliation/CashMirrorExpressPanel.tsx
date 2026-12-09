@@ -16,7 +16,8 @@ import {
   CashManualInputs,
   CashMirrorRow,
   CashReconciliationResult,
-  formatCents
+  formatCents,
+  getPrimaryDrawerDiagnosisText
 } from '../../types/cashReconciliation';
 import { formatDateBr } from '../../utils/cashReconciliationServiceHelper.mjs';
 import { BrlCurrencyInput } from '../ui/BrlCurrencyInput';
@@ -483,7 +484,10 @@ export function CashMirrorExpressPanel({
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-700 dark:text-[#d1d7db] leading-snug">
-                    {diag.reasons[0] || 'Saídas do turno superam o dinheiro em caixa sem suprimento inicial.'}
+                    {getPrimaryDrawerDiagnosisText(
+                      diag.reasons,
+                      'Saídas do turno superam o dinheiro em caixa sem suprimento inicial.'
+                    )}
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">

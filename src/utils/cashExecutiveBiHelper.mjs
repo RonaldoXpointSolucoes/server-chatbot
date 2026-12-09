@@ -5,7 +5,12 @@
  */
 
 import { buildAcquirerFeeComparison } from './cashReconciliationServiceHelper.mjs';
-import { formatSoldProductName, normalizeOrderModule } from './cashOperationItemsHelper.mjs';
+import {
+  computeOrderServiceAndDeliveryFees,
+  formatSoldProductName,
+  normalizeOrderModule,
+  normalizeOrderNumber
+} from './cashOperationItemsHelper.mjs';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -267,6 +272,8 @@ export function computeFiscalHealthSummary({
 export function computeCashWaterfallSummary({
   receiptsTotalCents = 0,
   discountsCents = 0,
+  discountsRepresentFeeRemovalsOnly = false,
+  phantomDiscountCents = 0,
   cancelledCents = 0,
   mdrFeeCents = 0,
   internalConsumptionCents = 0,
@@ -295,6 +302,8 @@ export function computeCashWaterfallSummary({
     potentialGrossCents,
     receiptsTotalCents: receipts,
     discountsCents: discounts,
+    discountsRepresentFeeRemovalsOnly: Boolean(discountsRepresentFeeRemovalsOnly),
+    phantomDiscountCents: Math.max(0, Math.round(Number(phantomDiscountCents || 0))),
     cancelledCents: cancelled,
     mdrFeeCents: mdr,
     internalConsumptionCents: internalRetail,
@@ -416,7 +425,17 @@ export function finalizeEmployeeRiskMetrics(emp) {
   const cancelsCount = Math.max(0, Number(emp.cancelsCount || 0));
   const feeRemovalsCount = Math.max(0, Number(emp.feeRemovalsCount || 0));
   const feeRemovalBaseCents = Math.max(0, Number(emp.feeRemovalBaseCents || 0));
-  const estimatedLostFeeCents = Math.round(feeRemovalBaseCents * 0.1);
+  const feeRemovalsInternalCount = Math.max(0, Number(emp.feeRemovalsInternalCount || 0));
+  const feeRemovalsInternalBaseCents = Math.max(0, Number(emp.feeRemovalsInternalBaseCents || 0));
+  const hasSeparatedRemovals =
+    emp.feeRemovalsCustomerCount !== undefined || emp.feeRemovalsInternalCount !== undefined;
+  const feeRemovalsCustomerCount = hasSeparatedRemovals
+    ? Math.max(0, Number(emp.feeRemovalsCustomerCount || 0))
+    : feeRemovalsCount;
+  const feeRemovalCustomerBaseCents = hasSeparatedRemovals
+    ? Math.max(0, Number(emp.feeRemovalCustomerBaseCents || 0))
+    : feeRemovalBaseCents;
+  const estimatedLostFeeCents = Math.round(feeRemovalCustomerBaseCents * 0.1);
   const discountsCents = Math.max(0, Number(emp.discountsCents || 0));
   const discountsCount = Math.max(0, Number(emp.discountsCount || 0));
   const zeroReceiptsCount = Math.max(0, Number(emp.zeroReceiptsCount || 0));
@@ -426,7 +445,7 @@ export function finalizeEmployeeRiskMetrics(emp) {
   const cancelRatePct = salesBaseCents > 0 ? Number(((cancelsCents / salesBaseCents) * 100).toFixed(1)) : 0;
   const feeRemovalDenominator = waiterSales > 0 ? waiterSales : salesBaseCents;
   const feeRemovalRatePct =
-    feeRemovalDenominator > 0 ? Number(((feeRemovalBaseCents / feeRemovalDenominator) * 100).toFixed(1)) : 0;
+    feeRemovalDenominator > 0 ? Number(((feeRemovalCustomerBaseCents / feeRemovalDenominator) * 100).toFixed(1)) : 0;
   const discountRatePct = salesBaseCents > 0 ? Number(((discountsCents / salesBaseCents) * 100).toFixed(1)) : 0;
 
   let riskScore = 0;
@@ -446,16 +465,16 @@ export function finalizeEmployeeRiskMetrics(emp) {
       );
     }
 
-    if (feeRemovalRatePct >= 8 || feeRemovalsCount >= 3) {
+    if (feeRemovalRatePct >= 8 || feeRemovalsCustomerCount >= 3) {
       const pts =
         feeRemovalDenominator > 0
-          ? Math.min(30, Math.round(feeRemovalRatePct * 1.4) + (feeRemovalsCount >= 3 ? 6 : 0))
-          : Math.min(24, feeRemovalsCount * 7);
+          ? Math.min(30, Math.round(feeRemovalRatePct * 1.4) + (feeRemovalsCustomerCount >= 3 ? 6 : 0))
+          : Math.min(24, feeRemovalsCustomerCount * 7);
       riskScore += pts;
       riskFlags.push(
         feeRemovalDenominator > 0
-          ? `Removeu 10% em ${feeRemovalRatePct.toFixed(1).replace('.', ',')}% do consumo (${feeRemovalsCount}x)`
-          : `Isentou taxa 10% (${feeRemovalsCount}x)`
+          ? `Removeu 10% em ${feeRemovalRatePct.toFixed(1).replace('.', ',')}% do consumo (${feeRemovalsCustomerCount}x)`
+          : `Isentou taxa 10% (${feeRemovalsCustomerCount}x)`
       );
     }
 
@@ -499,6 +518,10 @@ export function finalizeEmployeeRiskMetrics(emp) {
 
   const serviceFeeCents = Math.round(Number(emp.serviceFeeCents || 0));
   const bonusCents = Math.round(Number(emp.bonusCents || 0));
+  const officialCommissionCents =
+    emp.officialCommissionCents !== null && emp.officialCommissionCents !== undefined
+      ? Math.round(Number(emp.officialCommissionCents))
+      : null;
 
   return {
     key: emp.key,
@@ -511,6 +534,7 @@ export function finalizeEmployeeRiskMetrics(emp) {
     operatorSalesCents: opSales,
     salesBaseCents,
     serviceFeeCents,
+    officialCommissionCents,
     bonusCents,
     totalCommissionAndBonusCents: serviceFeeCents + bonusCents,
     cancelsCount,
@@ -518,6 +542,10 @@ export function finalizeEmployeeRiskMetrics(emp) {
     cancelRatePct,
     feeRemovalsCount,
     feeRemovalBaseCents,
+    feeRemovalsInternalCount,
+    feeRemovalsInternalBaseCents,
+    feeRemovalsCustomerCount,
+    feeRemovalCustomerBaseCents,
     estimatedLostFeeCents,
     feeRemovalRatePct,
     discountsCount,
@@ -551,6 +579,10 @@ function getOrCreateEmployeeBucket(map, rawName) {
       cancelsCents: 0,
       feeRemovalsCount: 0,
       feeRemovalBaseCents: 0,
+      feeRemovalsInternalCount: 0,
+      feeRemovalsInternalBaseCents: 0,
+      feeRemovalsCustomerCount: 0,
+      feeRemovalCustomerBaseCents: 0,
       discountsCount: 0,
       discountsCents: 0,
       zeroReceiptsCount: 0,
@@ -562,6 +594,224 @@ function getOrCreateEmployeeBucket(map, rawName) {
   return bucket;
 }
 
+export function resolveTerminalDeviceRole(rawName) {
+  const upper = normalizeTokenUpper(rawName);
+  if (!upper || upper === 'TERMINAL_NAO_IDENTIFICADO') return 'Não identificado';
+  if (/POS[-\s]?REDE|\bREDE\b|\bTEF\b|MAQUININHA|N960|L300|SMART\s*POS|GETNET|CIELO|STONE|C6\s*PAY/.test(upper)) {
+    return 'POS Mobile / Rede';
+  }
+  if (/TOTEM|AUTOATEND|S7VUVBE/.test(upper)) {
+    return 'Totem Autoatendimento';
+  }
+  if (/SERVIDOR|CAIXA\s*0?1|PDV\s*PRINCIPAL/.test(upper)) {
+    return 'Caixa Principal / Servidor';
+  }
+  if (/NOTEBOOK|NOT\b|GARCOM|TABLET|DESKTOP/.test(upper)) {
+    return 'Terminal Auxiliar';
+  }
+  return 'PDV / Terminal';
+}
+
+const REAL_CHANNEL_META = Object.freeze({
+  MESA: { label: 'Mesas / Salão', isSelfService: false, isDigital: false },
+  TOTEM: { label: 'Totem Autoatendimento', isSelfService: true, isDigital: true },
+  GASTROFOOD: { label: 'GastroFood Online', isSelfService: true, isDigital: true },
+  DELIVERY_PROPRIO: { label: 'Delivery Próprio', isSelfService: false, isDigital: true },
+  BALCAO: { label: 'Balcão', isSelfService: false, isDigital: false },
+  IFOOD: { label: 'iFood Marketplace', isSelfService: true, isDigital: true },
+  PAGTO_NP: { label: 'Quitação Fiado (Pagto NP)', isSelfService: false, isDigital: false }
+});
+
+export function resolveCanonicalRealChannel(record = {}) {
+  const modUp = normalizeTokenUpper(record?.modulo || record?.module || '');
+  const origUp = normalizeTokenUpper(record?.origem || record?.origin || '');
+  const opUp = normalizeTokenUpper(record?.operador || record?.operatorName || '');
+  const combo = `${modUp} ${origUp}`;
+
+  if (modUp.includes('PAGTO NP')) return 'PAGTO_NP';
+  if (/GASTRO\s*FOOD/.test(combo)) return 'GASTROFOOD';
+  if (/IFOOD/.test(combo)) return 'IFOOD';
+  if (/TOTEM|AUTOATEND/.test(`${combo} ${opUp}`)) return 'TOTEM';
+  const baseMod = normalizeOrderModule(record?.modulo || record?.module, record?.origem || record?.origin, record?.nomeMaquina || record?.machineName);
+  if (baseMod === 'DELIVERY') return 'DELIVERY_PROPRIO';
+  if (baseMod === 'BALCAO') return 'BALCAO';
+  if (baseMod === 'TOTEM') return 'TOTEM';
+  return 'MESA';
+}
+
+function classifyComboIngredientPart(rawPart, partIndex = 0) {
+  const up = normalizeTokenUpper(rawPart);
+  if (!up) return 'extras';
+  if (/AO\s*PONTO|BEM\s*PASSAD|MAL\s*PASSAD|AO\s*TEMPO|AOTEMP|\bPONTO\b|\bSELAD/i.test(up)) return 'doneness';
+  if (/MAIONESE|MOLHO|KETCHUP|MOSTARDA|BARBECUE|BACONESE|CHIPOTLE|CHEDDAR\s*CREM|CATUPIRY|GELEIA|\bALHO\b/i.test(up)) return 'sauces';
+  if (/COCA|GUARANA|FANTA|SPRITE|PEPSI|SCHWEPPES|SCHWPPES|H2O|SUCO|\bAGUA\b|REFRI|CHOPP|CERVEJA|DEL\s*VALLE|TUBAINA|KUAT|LATA/i.test(up)) return 'drinks';
+  if (/BATATA|FRITA|ONION|ANEIS|NUGGET|MANDIOCA|POLENTA|ARROZ|SALADA|FAROFA|PAO\s*DE\s*ALHO/i.test(up)) return 'sides';
+  if (partIndex === 0) return 'burgers';
+  return 'extras';
+}
+
+function finalizeComboBucket(map) {
+  const arr = Array.from(map.values()).sort((a, b) => b.qty - a.qty);
+  const totalQty = arr.reduce((s, x) => s + x.qty, 0);
+  return arr.map((x) => ({
+    name: x.name,
+    qty: x.qty,
+    sharePct: totalQty > 0 ? Number(((x.qty / totalQty) * 100).toFixed(1)) : 0
+  }));
+}
+
+function createComboAccumulator() {
+  return {
+    totalCombosQty: 0,
+    totalCombosCents: 0,
+    hasGenericGroupWarning: false,
+    burgers: new Map(),
+    sides: new Map(),
+    drinks: new Map(),
+    sauces: new Map(),
+    doneness: new Map(),
+    extras: new Map()
+  };
+}
+
+function pushComboBucketEntry(map, rawName, qty) {
+  const cleaned = String(rawName || '').trim();
+  const key = normalizeTokenUpper(cleaned);
+  if (!key) return;
+  const cur = map.get(key) || { name: cleaned, qty: 0 };
+  cur.qty += qty;
+  map.set(key, cur);
+}
+
+function finalizeComboAccumulator(acc) {
+  return {
+    totalCombosQty: acc.totalCombosQty,
+    totalCombosCents: acc.totalCombosCents,
+    hasGenericGroupWarning: Boolean(acc.hasGenericGroupWarning),
+    burgers: finalizeComboBucket(acc.burgers),
+    sides: finalizeComboBucket(acc.sides),
+    drinks: finalizeComboBucket(acc.drinks),
+    sauces: finalizeComboBucket(acc.sauces),
+    doneness: finalizeComboBucket(acc.doneness),
+    extras: finalizeComboBucket(acc.extras)
+  };
+}
+
+function isLikelyStaffName(rawName, employeeFirstNamesSet) {
+  const up = normalizeTokenUpper(rawName);
+  if (!up) return false;
+  if (/FUNCIONARI|BURGUER\s*PLUS|BURGUERPLUS|\bBURGUER\b|GERENTE|COZINHA|CHAPEIRO|MOTOBOY|GARCOM|\bCAIXA\b|EQUIPE/.test(up)) {
+    return true;
+  }
+  const firstWord = up.split(' ')[0];
+  return Boolean(firstWord && firstWord.length >= 4 && employeeFirstNamesSet.has(firstWord));
+}
+
+function buildStaffAccountLedger({
+  pendingDebtors = [],
+  receivedPendingPayments = [],
+  internalConsumptionCents = 0,
+  internalConsumptionCostCents = 0,
+  valesItems = [],
+  employees = []
+} = {}) {
+  const employeeFirstNames = new Set();
+  for (const e of employees || []) {
+    if (!e || e.isUnknown) continue;
+    const w = normalizeTokenUpper(e.name).split(' ')[0];
+    if (w && w.length >= 4) employeeFirstNames.add(w);
+  }
+
+  const debtorAcc = new Map();
+  let totalPendingCents = 0;
+  let staffPendingCents = 0;
+
+  for (const p of pendingDebtors || []) {
+    const id = normalizeDebtorIdentity(p?.debtor || p?.name || '');
+    if (!id.key) continue;
+    const amt = Math.max(0, Math.round(Number(p?.amountCents || 0)));
+    if (amt <= 0) continue;
+    const occ = Math.max(1, Math.round(Number(p?.occurrencesCount || 1)));
+    const staffFlag = p?.isLikelyStaff !== undefined ? Boolean(p.isLikelyStaff) : isLikelyStaffName(id.display, employeeFirstNames);
+    const cur = debtorAcc.get(id.key) || {
+      key: id.key,
+      name: id.display,
+      amountCents: 0,
+      occurrencesCount: 0,
+      isLikelyStaff: staffFlag
+    };
+    cur.amountCents += amt;
+    cur.occurrencesCount += occ;
+    if (staffFlag) cur.isLikelyStaff = true;
+    debtorAcc.set(id.key, cur);
+    totalPendingCents += amt;
+    if (cur.isLikelyStaff) staffPendingCents += amt;
+  }
+
+  const recAcc = new Map();
+  let receivedPendingTotalCents = 0;
+  for (const r of receivedPendingPayments || []) {
+    const id = normalizeDebtorIdentity(r?.debtor || r?.name || '');
+    if (!id.key) continue;
+    const amt = Math.max(0, Math.round(Number(r?.amountCents || 0)));
+    if (amt <= 0) continue;
+    const method = String(r?.method || '').trim();
+    const cur = recAcc.get(id.key) || {
+      key: id.key,
+      name: id.display,
+      method,
+      amountCents: 0,
+      occurrencesCount: 0
+    };
+    cur.amountCents += amt;
+    cur.occurrencesCount += Math.max(1, Math.round(Number(r?.occurrencesCount || 1)));
+    if (!cur.method && method) cur.method = method;
+    recAcc.set(id.key, cur);
+    receivedPendingTotalCents += amt;
+  }
+
+  const valeAcc = new Map();
+  let staffValesCents = 0;
+  for (const v of valesItems || []) {
+    const label = String(v?.name || v?.label || '').trim();
+    const key = normalizeTokenUpper(label);
+    const amt = Math.max(0, Math.round(Number(v?.totalCents ?? v?.amountCents ?? 0)));
+    if (!key || amt <= 0) continue;
+    const cur = valeAcc.get(key) || {
+      key,
+      name: label,
+      amountCents: 0,
+      count: 0
+    };
+    cur.amountCents += amt;
+    cur.count += Math.max(1, Math.round(Number(v?.count || 1)));
+    valeAcc.set(key, cur);
+    staffValesCents += amt;
+  }
+
+  const customerPendingCents = Math.max(0, totalPendingCents - staffPendingCents);
+  const internalPendingSharePct =
+    totalPendingCents > 0 ? Number(((staffPendingCents / totalPendingCents) * 100).toFixed(1)) : 0;
+  const effectiveInternalCost =
+    internalConsumptionCostCents > 0 ? internalConsumptionCostCents : internalConsumptionCents;
+
+  return {
+    pendingDebtors: Array.from(debtorAcc.values()).sort((a, b) => b.amountCents - a.amountCents),
+    receivedPendingPayments: Array.from(recAcc.values()).sort((a, b) => b.amountCents - a.amountCents),
+    vales: Array.from(valeAcc.values()).sort((a, b) => b.amountCents - a.amountCents),
+    totalPendingCents,
+    staffPendingCents,
+    customerPendingCents,
+    internalPendingSharePct,
+    receivedPendingTotalCents,
+    netPendingVariationCents: totalPendingCents - receivedPendingTotalCents,
+    internalConsumptionCents: Math.max(0, Math.round(Number(internalConsumptionCents || 0))),
+    internalConsumptionCostCents: Math.max(0, Math.round(Number(internalConsumptionCostCents || 0))),
+    staffValesCents,
+    totalStaffBenefitAndAdvanceCents: staffPendingCents + effectiveInternalCost + staffValesCents
+  };
+}
+
 function getOrCreateTerminalBucket(map, rawTerminal) {
   const id = normalizeTerminalIdentity(rawTerminal);
   let bucket = map.get(id.key);
@@ -570,14 +820,25 @@ function getOrCreateTerminalBucket(map, rawTerminal) {
       key: id.key,
       name: id.display,
       isUnknown: id.isUnknown,
+      deviceRole: resolveTerminalDeviceRole(id.display),
       ordersCount: 0,
       salesCents: 0,
       cancelsCount: 0,
       cancelsCents: 0,
       blankReceiptsCount: 0,
+      blankOperatorCount: 0,
+      blankOperatorCents: 0,
       zeroReceiptsCount: 0,
       atypicalChangeCount: 0,
-      changeTotalCents: 0
+      changeTotalCents: 0,
+      paymentMix: {
+        pixCents: 0,
+        creditoCents: 0,
+        debitoCents: 0,
+        dinheiroCents: 0,
+        pendenteCents: 0,
+        outrosCents: 0
+      }
     };
     map.set(id.key, bucket);
   }
@@ -684,9 +945,19 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
       summaryTxtFile?.summary?.consumoInternoCustoCents ??
       0
   );
+  const discountsRepresentFeeRemovalsOnly = Boolean(
+    metrics.discountsRepresentFeeRemovalsOnly ?? audit.discountsRepresentFeeRemovalsOnly
+  );
+  const phantomDiscountCents = Number(metrics.phantomDiscountCents ?? audit.phantomDiscountCents ?? 0);
+  const waterfallDiscountsCents = discountsRepresentFeeRemovalsOnly
+    ? 0
+    : Number(metrics.effectiveProductDiscountsCents ?? audit.effectiveProductDiscountsCents ?? metrics.discountsCents ?? 0);
+
   const cashWaterfall = computeCashWaterfallSummary({
     receiptsTotalCents,
-    discountsCents: metrics.discountsCents || 0,
+    discountsCents: waterfallDiscountsCents,
+    discountsRepresentFeeRemovalsOnly,
+    phantomDiscountCents,
     cancelledCents: metrics.cancelledCents || 0,
     mdrFeeCents: metrics.totalMdrFeeCents || 0,
     internalConsumptionCents: metrics.internalConsumptionCents || 0,
@@ -703,6 +974,10 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
   const subGroupMap = new Map();
   const productMap = new Map();
   const moduleStatsMap = new Map();
+  const realChannelMap = new Map();
+  const comboAcc = createComboAccumulator();
+  const distinctGroupsSet = new Set();
+  const distinctSubGroupsSet = new Set();
   const upsellByModuleMap = new Map();
   const upsellByWaiterMap = new Map();
   const employeeMap = new Map();
@@ -744,21 +1019,37 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
 
   let explicitUpsellCents = 0;
 
+  const feeStats = soldRows.length > 0
+    ? computeOrderServiceAndDeliveryFees(soldRows, txtFile?.summary || null)
+    : null;
+
   if (soldRows.length > 0) {
     for (const it of soldRows) {
       const qty = Number(it.qty || 1);
       const total = Math.max(0, Number(it.totalCents || 0));
-      const serviceFee = Math.max(0, Number(it.serviceFeeCents || 0));
       const bonus = Math.max(0, Number(it.bonusCents || 0));
       const itemDisc = Math.max(0, Number(it.discountCents || 0));
 
       const subKey = String(it.subGroup || it.group || 'OUTROS').trim() || 'OUTROS';
+      const rawGroupTok = normalizeTokenUpper(it.group || '');
+      if (rawGroupTok) distinctGroupsSet.add(rawGroupTok);
+      const rawSubTok = normalizeTokenUpper(it.subGroup || '');
+      if (rawSubTok) distinctSubGroupsSet.add(rawSubTok);
+
       const subCur = subGroupMap.get(subKey) || { name: subKey, qty: 0, totalCents: 0 };
       subCur.qty += qty;
       subCur.totalCents += total;
       subGroupMap.set(subKey, subCur);
 
       const formatted = formatSoldProductName(it.product);
+      if (formatted.comboParts && formatted.comboParts.length > 0) {
+        comboAcc.totalCombosQty += qty;
+        comboAcc.totalCombosCents += total;
+        formatted.comboParts.forEach((part, partIdx) => {
+          const bucketName = classifyComboIngredientPart(part, partIdx);
+          pushComboBucketEntry(comboAcc[bucketName], part, qty);
+        });
+      }
       const prodKey = formatted.displayName || String(it.product || 'Produto').trim();
       const prodCur = productMap.get(prodKey) || { name: prodKey, qty: 0, totalCents: 0, category: subKey };
       prodCur.qty += qty;
@@ -793,7 +1084,6 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
         wBucket.roles.add('Garçom');
         wBucket.itemsCount += qty;
         wBucket.waiterSalesCents += total;
-        wBucket.serviceFeeCents += serviceFee;
         wBucket.bonusCents += bonus;
       }
 
@@ -803,6 +1093,16 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
       }
       if (it.turn) {
         ensureTurn(it.turn).itemsCount += qty;
+      }
+    }
+    if (feeStats) {
+      for (const [rawWaiterName, dedupFeeCents] of feeStats.serviceFeeByWaiter.entries()) {
+        const wb = getOrCreateEmployeeBucket(employeeMap, rawWaiterName);
+        wb.serviceFeeCents = dedupFeeCents;
+      }
+      for (const emp of employeeMap.values()) {
+        const comm = feeStats.officialCommissionByWaiter.get(emp.name);
+        if (comm !== undefined) emp.officialCommissionCents = comm;
       }
     }
   } else {
@@ -826,12 +1126,19 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
   }
 
   // Recebimentos PDV (pdv_vendas ou fallback systemItems): alimenta horários, operadores, terminais, trocos e canais
-  const seenOrdersByMod = new Set();
-  const pdvSourceRows = Array.isArray(pdvFile?.rows) && pdvFile.rows.length > 0
+  const seenSittingByModNum = new Map();
+  const seenOrdersByTerm = new Set();
+  const seenOrdersByOp = new Set();
+  const TABLE_NEW_SITTING_GAP_SEC = 20 * 60;
+  const rawPdvSourceRows = Array.isArray(pdvFile?.rows) && pdvFile.rows.length > 0
     ? pdvFile.rows.map((r) => ({
         numero: r.numero || '',
         modulo: r.modulo || '',
         origem: r.origem || '',
+        category: r.category || '',
+        subType: r.subType || '',
+        administradora: r.administradora || '',
+        formaPagto: r.formaPagto || '',
         amountCents: Number(r.amountCents || 0),
         receivedCents: r.receivedCents,
         recebidoEmBranco: Boolean(r.recebidoEmBranco),
@@ -847,6 +1154,10 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
         numero: s.referenceCode || '',
         modulo: s.metadata?.modulo || '',
         origem: s.metadata?.origem || '',
+        category: s.category || '',
+        subType: s.subCategory || '',
+        administradora: s.metadata?.administradora || '',
+        formaPagto: s.metadata?.formaPagto || '',
         amountCents: Number(s.amountCents || 0),
         receivedCents: null,
         recebidoEmBranco: Boolean(s.metadata?.recebidoEmBranco),
@@ -859,15 +1170,58 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
         turno: s.metadata?.turno || ''
       }));
 
+  const pdvSourceRows = [...rawPdvSourceRows].sort(
+    (a, b) => Number(a.secondsOfDay || 0) - Number(b.secondsOfDay || 0)
+  );
+
+  const benignZeroReceiptKeys = new Set(
+    (audit.zeroPdvReceipts || [])
+      .filter((z) => z && z.isOperationalNoteOnly)
+      .map((z) => `${normalizeOrderModule(z.module || 'MESA')}#${normalizeOrderNumber(z.table)}#${z.timeStr || ''}`)
+  );
+
   let hasHourlySalesFromPdv = false;
-  for (const r of pdvSourceRows) {
+  for (let rowIdx = 0; rowIdx < pdvSourceRows.length; rowIdx++) {
+    const r = pdvSourceRows[rowIdx];
     const amt = Math.max(0, Number(r.amountCents || 0));
-    const modKey = normalizeOrderModule(r.modulo, r.origem, r.nomeMaquina);
+    const modUpper = normalizeTokenUpper(r.modulo || '');
+    const isPendingSettlement = modUpper.includes('PAGTO NP');
+    const modKey = isPendingSettlement ? 'PAGTO_NP' : normalizeOrderModule(r.modulo, r.origem, r.nomeMaquina);
     const modCur = moduleStatsMap.get(modKey) || { module: modKey, itemsCount: 0, totalCents: 0, ordersCount: 0 };
-    const orderToken = `${modKey}#${r.numero || `row_${seenOrdersByMod.size}`}`;
-    const isNewOrder = !seenOrdersByMod.has(orderToken);
+
+    const sec = Number.isFinite(Number(r.secondsOfDay)) ? Number(r.secondsOfDay) : 0;
+    const baseNum = String(r.numero || '').trim();
+    const baseModNumKey = baseNum && baseNum !== '0'
+      ? `${modKey}#${modKey === 'DELIVERY' ? `${normalizeTokenUpper(r.origem || '')}:` : ''}${baseNum}`
+      : `anon#${rowIdx}`;
+
+    const prevSitting = seenSittingByModNum.get(baseModNumKey);
+    const isMesaReusedAfterGap =
+      prevSitting &&
+      modKey === 'MESA' &&
+      (r.hasTime || sec > 0) &&
+      (prevSitting.hasTime || prevSitting.lastSec > 0) &&
+      Math.abs(sec - prevSitting.lastSec) > TABLE_NEW_SITTING_GAP_SEC;
+
+    let sittingIdx = 1;
+    let isNewSitting = false;
+    if (!prevSitting) {
+      isNewSitting = true;
+      sittingIdx = 1;
+      seenSittingByModNum.set(baseModNumKey, { count: 1, lastSec: sec, hasTime: Boolean(r.hasTime || sec > 0) });
+    } else if (isMesaReusedAfterGap) {
+      isNewSitting = true;
+      prevSitting.count += 1;
+      prevSitting.lastSec = sec;
+      sittingIdx = prevSitting.count;
+    } else {
+      sittingIdx = prevSitting.count;
+      if (sec > 0) prevSitting.lastSec = sec;
+    }
+
+    const sittingToken = `${baseModNumKey}#S${sittingIdx}`;
+    const isNewOrder = isNewSitting;
     if (isNewOrder) {
-      seenOrdersByMod.add(orderToken);
       modCur.ordersCount += 1;
     }
     // Se não houve arquivo Itens Vendidos, usamos o recebido PDV por módulo como receita do canal
@@ -878,15 +1232,63 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
 
     const opBucket = getOrCreateEmployeeBucket(employeeMap, r.operador);
     if (!opBucket.isUnknown) opBucket.roles.add('Operador PDV');
-    if (isNewOrder) opBucket.ordersCount += 1;
+    const opOrderToken = `${opBucket.key}|${sittingToken}`;
+    if (!seenOrdersByOp.has(opOrderToken)) {
+      seenOrdersByOp.add(opOrderToken);
+      opBucket.ordersCount += 1;
+    }
     opBucket.operatorSalesCents += amt;
-    if (amt === 0 && r.numero) opBucket.zeroReceiptsCount += 1;
+    const normZeroNum = normalizeOrderNumber(r.numero || r.orderNumber || '');
+    const pdvZeroKey = `${modKey}#${normZeroNum}#${r.timeStr || ''}`;
+    const isBenignZeroReceipt = benignZeroReceiptKeys.has(pdvZeroKey);
+    if (amt === 0 && r.numero && !isBenignZeroReceipt) opBucket.zeroReceiptsCount += 1;
     if (r.recebidoEmBranco && amt > 0) opBucket.blankReceiptsCount += 1;
 
     const termBucket = getOrCreateTerminalBucket(terminalMap, r.nomeMaquina);
-    if (isNewOrder) termBucket.ordersCount += 1;
+    const termOrderToken = `${termBucket.key}|${sittingToken}`;
+    if (!seenOrdersByTerm.has(termOrderToken)) {
+      seenOrdersByTerm.add(termOrderToken);
+      termBucket.ordersCount += 1;
+    }
     termBucket.salesCents += amt;
-    if (amt === 0 && r.numero) termBucket.zeroReceiptsCount += 1;
+    if (!String(r.operador || '').trim() && amt > 0) {
+      termBucket.blankOperatorCount += 1;
+      termBucket.blankOperatorCents += amt;
+    }
+    if (amt > 0) {
+      const payCat = normalizeTokenUpper(r.category || '');
+      const paySub = normalizeTokenUpper(`${r.subType || ''} ${r.administradora || ''} ${r.formaPagto || ''}`);
+      if (payCat === 'PIX' || /PIX/.test(paySub)) {
+        termBucket.paymentMix.pixCents += amt;
+      } else if (payCat === 'CARTAO') {
+        if (/DEB|ELECTRON|MAESTRO/.test(paySub)) {
+          termBucket.paymentMix.debitoCents += amt;
+        } else {
+          termBucket.paymentMix.creditoCents += amt;
+        }
+      } else if (payCat === 'DINHEIRO') {
+        termBucket.paymentMix.dinheiroCents += amt;
+      } else if (payCat === 'PENDENTE') {
+        termBucket.paymentMix.pendenteCents += amt;
+      } else {
+        termBucket.paymentMix.outrosCents += amt;
+      }
+
+      const realChKey = resolveCanonicalRealChannel(r);
+      const rcMeta = REAL_CHANNEL_META[realChKey] || { label: realChKey, isSelfService: false, isDigital: false };
+      const rcCur = realChannelMap.get(realChKey) || {
+        channel: realChKey,
+        label: rcMeta.label,
+        isSelfService: rcMeta.isSelfService,
+        isDigital: rcMeta.isDigital,
+        totalCents: 0,
+        ordersCount: 0
+      };
+      rcCur.totalCents += amt;
+      if (isNewOrder) rcCur.ordersCount += 1;
+      realChannelMap.set(realChKey, rcCur);
+    }
+    if (amt === 0 && r.numero && !isBenignZeroReceipt) termBucket.zeroReceiptsCount += 1;
     if (r.recebidoEmBranco && amt > 0) termBucket.blankReceiptsCount += 1;
     if (r.changeCents > 0) {
       termBucket.changeTotalCents += r.changeCents;
@@ -958,22 +1360,27 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
     }
   }
 
-  // Descontos -> Horas, Turno e Equipe
+  // Descontos -> Horas, Turno e Equipe (ignora entradas sintéticas de Fita quando TXT apenas espelha remoção de 10%)
   const discountList = Array.isArray(discountsFile?.rows) && discountsFile.rows.length > 0
     ? discountsFile.rows.map((r) => ({
         amountCents: Number(r.discountCents || 0),
         employee: r.employee || '',
         timeStr: r.timeStr || '',
-        turn: r.turn || ''
+        turn: r.turn || '',
+        isPhantomFeeRemoval: false
       }))
-    : (audit.discountDetails || []).map((d) => ({
-        amountCents: Number(d.amountCents || 0),
-        employee: d.employee || '',
-        timeStr: d.timeStr || '',
-        turn: ''
-      }));
+    : (audit.discountDetails || [])
+        .filter((d) => !d.isPhantomFeeRemoval)
+        .map((d) => ({
+          amountCents: Number(d.amountCents || 0),
+          employee: d.employee || '',
+          timeStr: d.timeStr || '',
+          turn: '',
+          isPhantomFeeRemoval: false
+        }));
 
   for (const d of discountList) {
+    if (d.isPhantomFeeRemoval) continue;
     const amt = Math.max(0, Number(d.amountCents || 0));
     const h = parseHourFromRecord(d);
     const isLate = h !== null && (h >= 22 || h <= 5);
@@ -988,12 +1395,13 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
     if (d.turn) ensureTurn(d.turn).discountsCents += amt;
   }
 
-  // Remoções de Taxa 10% -> Horas e Equipe (tanto garçom quanto operador)
+  // Remoções de Taxa 10% -> Horas e Equipe (separa Interno/Equipe vs Atraso Real Cliente)
   for (const fr of audit.feeRemovals || []) {
     const baseAmt = Math.max(0, Number(fr.totalCents || 0));
     const h = parseHourFromRecord(fr);
     const isLate = h !== null && (h >= 22 || h <= 5);
-    if (h !== null) {
+    const isInternalOrOp = Boolean(fr.isOperationalOrInternal);
+    if (h !== null && !isInternalOrOp) {
       hours[h].feeRemovalsCount += 1;
     }
     const wId = normalizePersonIdentity(fr.waiter);
@@ -1002,14 +1410,28 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
     const pb = getOrCreateEmployeeBucket(employeeMap, primaryKey);
     pb.feeRemovalsCount += 1;
     pb.feeRemovalBaseCents += baseAmt;
-    if (isLate) pb.lateNightEventsCount += 1;
+    if (isInternalOrOp) {
+      pb.feeRemovalsInternalCount += 1;
+      pb.feeRemovalsInternalBaseCents += baseAmt;
+    } else {
+      pb.feeRemovalsCustomerCount += 1;
+      pb.feeRemovalCustomerBaseCents += baseAmt;
+      if (isLate) pb.lateNightEventsCount += 1;
+    }
 
     if (!wId.isUnknown && !oId.isUnknown && wId.key !== oId.key) {
       const ob = getOrCreateEmployeeBucket(employeeMap, fr.operator);
       ob.roles.add('Operador PDV');
       ob.feeRemovalsCount += 1;
       ob.feeRemovalBaseCents += baseAmt;
-      if (isLate) ob.lateNightEventsCount += 1;
+      if (isInternalOrOp) {
+        ob.feeRemovalsInternalCount += 1;
+        ob.feeRemovalsInternalBaseCents += baseAmt;
+      } else {
+        ob.feeRemovalsCustomerCount += 1;
+        ob.feeRemovalCustomerBaseCents += baseAmt;
+        if (isLate) ob.lateNightEventsCount += 1;
+      }
     }
   }
 
@@ -1048,6 +1470,50 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
       avgTicketCents: m.ordersCount > 0 ? Math.round(m.totalCents / m.ordersCount) : 0
     }));
 
+  comboAcc.hasGenericGroupWarning =
+    soldRows.length > 0 && distinctGroupsSet.size <= 1 && distinctGroupsSet.has('DIVERSOS') && distinctSubGroupsSet.size >= 2;
+  const comboIntelligence = finalizeComboAccumulator(comboAcc);
+
+  if (realChannelMap.size === 0 && soldRows.length > 0) {
+    for (const it of soldRows) {
+      const chKey = resolveCanonicalRealChannel({
+        modulo: it.module,
+        origem: it.origin,
+        operador: it.operator,
+        nomeMaquina: it.machineName
+      });
+      const rcMeta = REAL_CHANNEL_META[chKey] || { label: chKey, isSelfService: false, isDigital: false };
+      const cur = realChannelMap.get(chKey) || {
+        channel: chKey,
+        label: rcMeta.label,
+        isSelfService: rcMeta.isSelfService,
+        isDigital: rcMeta.isDigital,
+        totalCents: 0,
+        ordersCount: 0
+      };
+      cur.totalCents += Math.max(0, Number(it.totalCents || 0));
+      realChannelMap.set(chKey, cur);
+    }
+  }
+
+  const realChannelsTotalCents = Array.from(realChannelMap.values()).reduce((s, c) => s + c.totalCents, 0);
+  const realChannels = Array.from(realChannelMap.values())
+    .sort((a, b) => b.totalCents - a.totalCents)
+    .map((c) => ({
+      ...c,
+      sharePct: realChannelsTotalCents > 0 ? Number(((c.totalCents / realChannelsTotalCents) * 100).toFixed(1)) : 0,
+      avgTicketCents: c.ordersCount > 0 ? Math.round(c.totalCents / c.ordersCount) : 0
+    }));
+  const operationalRealChannelsCents = realChannels
+    .filter((c) => c.channel !== 'PAGTO_NP')
+    .reduce((s, c) => s + c.totalCents, 0);
+  const selfServiceCents = realChannels.filter((c) => c.isSelfService).reduce((s, c) => s + c.totalCents, 0);
+  const digitalChannelsCents = realChannels.filter((c) => c.isDigital).reduce((s, c) => s + c.totalCents, 0);
+  const selfServiceSharePct =
+    operationalRealChannelsCents > 0 ? Number(((selfServiceCents / operationalRealChannelsCents) * 100).toFixed(1)) : 0;
+  const digitalChannelSharePct =
+    operationalRealChannelsCents > 0 ? Number(((digitalChannelsCents / operationalRealChannelsCents) * 100).toFixed(1)) : 0;
+
   const itemsTotalRevenueCents = subGroupsRanked.reduce((s, g) => s + g.totalCents, 0) || receiptsTotalCents;
   const complementsSharePct =
     itemsTotalRevenueCents > 0 ? Number(((totalComplementsCents / itemsTotalRevenueCents) * 100).toFixed(1)) : 0;
@@ -1068,10 +1534,23 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
   const criticalRiskEmployees = employees.filter((e) => !e.isUnknown && e.riskLevel === 'critico');
   const attentionRiskEmployees = employees.filter((e) => !e.isUnknown && e.riskLevel === 'atencao');
 
+  const valesOutflows = outflowsInsights.topOutflows.filter(
+    (o) => o.categoryKey === 'vales_equipe' || /\bVALE\b|ADIANTAMENTO|FUNC\.?/i.test(o.name)
+  );
+  const staffAccountLedger = buildStaffAccountLedger({
+    pendingDebtors: metrics.pendingDebtors || txtFile?.summary?.pendingDebtors || [],
+    receivedPendingPayments: metrics.receivedPendingPayments || txtFile?.summary?.receivedPendingPayments || [],
+    internalConsumptionCents: metrics.internalConsumptionCents || 0,
+    internalConsumptionCostCents,
+    valesItems: valesOutflows,
+    employees
+  });
+
   return {
     fiscalHealth,
     cashWaterfall,
     outflowsInsights,
+    staffAccountLedger,
     menuEngineering: {
       totalItemsSoldCount: soldRows.length > 0 ? soldRows.length : Number(audit.totalSoldItemsCount || 0),
       itemsTotalRevenueCents,
@@ -1081,7 +1560,12 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
       complementsByWaiter: Array.from(upsellByWaiterMap.values()).sort((a, b) => b.totalCents - a.totalCents),
       subGroups: subGroupsRanked,
       topProducts: topProductsRanked,
-      channels
+      channels,
+      realChannels,
+      selfServiceSharePct,
+      digitalChannelSharePct,
+      hasGenericGroupWarning: comboIntelligence.hasGenericGroupWarning,
+      comboIntelligence
     },
     hourlyHeatmap: {
       hours: enrichedHours,
@@ -1098,7 +1582,11 @@ export function buildSessionOwnerIntelligence({ result = null, parsedFiles = nul
       attentionCount: attentionRiskEmployees.length,
       totalEstimatedLostFeeCents: employees.reduce((s, e) => s + e.estimatedLostFeeCents, 0),
       reopenedTablesCount: Array.isArray(audit.reopenedTables) ? audit.reopenedTables.length : 0,
-      zeroPdvReceiptsCount: Array.isArray(audit.zeroPdvReceipts) ? audit.zeroPdvReceipts.length : 0
+      zeroPdvReceiptsCount: Number(
+        audit.suspiciousZeroReceiptsCount ??
+          (Array.isArray(audit.zeroPdvReceipts) ? audit.zeroPdvReceipts.filter((z) => !z.isOperationalNoteOnly).length : 0)
+      ),
+      criticalAlerts: audit.criticalAlerts || null
     }
   };
 }
@@ -1161,6 +1649,8 @@ export function aggregateMultiSessionCashBi({
   let totalCancelledCents = 0;
   let totalCancelledCount = 0;
   let totalDiscountsCents = 0;
+  let totalEffectiveDiscountsCents = 0;
+  let totalPhantomDiscountsCents = 0;
   let totalInternalConsumptionCents = 0;
   let totalInternalConsumptionCostCents = 0;
   let totalDeliveryFeeCents = 0;
@@ -1180,10 +1670,15 @@ export function aggregateMultiSessionCashBi({
   const subGroupMap = new Map();
   const productMap = new Map();
   const moduleMap = new Map();
+  const realChannelMap = new Map();
+  const periodComboAcc = createComboAccumulator();
   const upsellByModuleMap = new Map();
   const upsellByWaiterMap = new Map();
   const employeeMap = new Map();
   const terminalMap = new Map();
+  const periodReceivedPendingList = [];
+  const periodValesList = [];
+  const periodPendingList = [];
   const outflowCategoryMap = new Map();
   const outflowItemMap = new Map();
   const debtorMap = new Map();
@@ -1239,6 +1734,8 @@ export function aggregateMultiSessionCashBi({
     totalCancelledCents += Number(metrics.cancelledCents || 0);
     totalCancelledCount += Number(metrics.cancelledCount || 0);
     totalDiscountsCents += Number(metrics.discountsCents || 0);
+    totalEffectiveDiscountsCents += Number(intel.cashWaterfall.discountsCents || 0);
+    totalPhantomDiscountsCents += Number(intel.cashWaterfall.phantomDiscountCents || 0);
     totalInternalConsumptionCents += Number(metrics.internalConsumptionCents || 0);
     totalInternalConsumptionCostCents += Number(intel.cashWaterfall.internalConsumptionCostCents || 0);
     totalDeliveryFeeCents += Number(metrics.deliveryFeeCents || 0);
@@ -1280,6 +1777,35 @@ export function aggregateMultiSessionCashBi({
       cur.ordersCount += ch.ordersCount;
       moduleMap.set(ch.module, cur);
     }
+    for (const rc of intel.menuEngineering.realChannels || []) {
+      const cur = realChannelMap.get(rc.channel) || {
+        channel: rc.channel,
+        label: rc.label,
+        isSelfService: rc.isSelfService,
+        isDigital: rc.isDigital,
+        totalCents: 0,
+        ordersCount: 0
+      };
+      cur.totalCents += rc.totalCents;
+      cur.ordersCount += rc.ordersCount;
+      realChannelMap.set(rc.channel, cur);
+    }
+    if (intel.menuEngineering.comboIntelligence) {
+      const ci = intel.menuEngineering.comboIntelligence;
+      periodComboAcc.totalCombosQty += Number(ci.totalCombosQty || 0);
+      periodComboAcc.totalCombosCents += Number(ci.totalCombosCents || 0);
+      if (ci.hasGenericGroupWarning) periodComboAcc.hasGenericGroupWarning = true;
+      for (const bucketKey of ['burgers', 'sides', 'drinks', 'sauces', 'doneness', 'extras']) {
+        for (const item of ci[bucketKey] || []) {
+          pushComboBucketEntry(periodComboAcc[bucketKey], item.name, Number(item.qty || 0));
+        }
+      }
+    }
+    if (intel.staffAccountLedger) {
+      for (const d of intel.staffAccountLedger.pendingDebtors || []) periodPendingList.push(d);
+      for (const r of intel.staffAccountLedger.receivedPendingPayments || []) periodReceivedPendingList.push(r);
+      for (const v of intel.staffAccountLedger.vales || []) periodValesList.push(v);
+    }
     for (const cm of intel.menuEngineering.complementsByModule) {
       const cur = upsellByModuleMap.get(cm.module) || { module: cm.module, totalCents: 0, count: 0 };
       cur.totalCents += cm.totalCents;
@@ -1307,6 +1833,10 @@ export function aggregateMultiSessionCashBi({
       eb.cancelsCents += emp.cancelsCents;
       eb.feeRemovalsCount += emp.feeRemovalsCount;
       eb.feeRemovalBaseCents += emp.feeRemovalBaseCents;
+      eb.feeRemovalsInternalCount += Number(emp.feeRemovalsInternalCount || 0);
+      eb.feeRemovalsInternalBaseCents += Number(emp.feeRemovalsInternalBaseCents || 0);
+      eb.feeRemovalsCustomerCount += Number(emp.feeRemovalsCustomerCount ?? emp.feeRemovalsCount ?? 0);
+      eb.feeRemovalCustomerBaseCents += Number(emp.feeRemovalCustomerBaseCents ?? emp.feeRemovalBaseCents ?? 0);
       eb.discountsCount += emp.discountsCount;
       eb.discountsCents += emp.discountsCents;
       eb.zeroReceiptsCount += emp.zeroReceiptsCount;
@@ -1321,9 +1851,19 @@ export function aggregateMultiSessionCashBi({
       tb.cancelsCount += t.cancelsCount;
       tb.cancelsCents += t.cancelsCents;
       tb.blankReceiptsCount += t.blankReceiptsCount;
+      tb.blankOperatorCount += Number(t.blankOperatorCount || 0);
+      tb.blankOperatorCents += Number(t.blankOperatorCents || 0);
       tb.zeroReceiptsCount += t.zeroReceiptsCount;
       tb.atypicalChangeCount += t.atypicalChangeCount;
       tb.changeTotalCents += t.changeTotalCents;
+      if (t.paymentMix) {
+        tb.paymentMix.pixCents += Number(t.paymentMix.pixCents || 0);
+        tb.paymentMix.creditoCents += Number(t.paymentMix.creditoCents || 0);
+        tb.paymentMix.debitoCents += Number(t.paymentMix.debitoCents || 0);
+        tb.paymentMix.dinheiroCents += Number(t.paymentMix.dinheiroCents || 0);
+        tb.paymentMix.pendenteCents += Number(t.paymentMix.pendenteCents || 0);
+        tb.paymentMix.outrosCents += Number(t.paymentMix.outrosCents || 0);
+      }
     }
 
     // Saídas da gaveta
@@ -1455,7 +1995,9 @@ export function aggregateMultiSessionCashBi({
 
   const cashWaterfall = computeCashWaterfallSummary({
     receiptsTotalCents: totalSystemCents,
-    discountsCents: totalDiscountsCents,
+    discountsCents: totalEffectiveDiscountsCents,
+    discountsRepresentFeeRemovalsOnly: totalEffectiveDiscountsCents === 0 && totalPhantomDiscountsCents > 0,
+    phantomDiscountCents: totalPhantomDiscountsCents,
     cancelledCents: totalCancelledCents,
     mdrFeeCents: totalMdrFeeCents,
     internalConsumptionCents: totalInternalConsumptionCents,
@@ -1529,6 +2071,34 @@ export function aggregateMultiSessionCashBi({
     }))
     .sort((a, b) => b.totalCents - a.totalCents || b.occurrencesCount - a.occurrencesCount);
 
+  const comboIntelligence = finalizeComboAccumulator(periodComboAcc);
+  const realChannelsTotalCents = Array.from(realChannelMap.values()).reduce((s, c) => s + c.totalCents, 0);
+  const realChannels = Array.from(realChannelMap.values())
+    .sort((a, b) => b.totalCents - a.totalCents)
+    .map((c) => ({
+      ...c,
+      sharePct: realChannelsTotalCents > 0 ? Number(((c.totalCents / realChannelsTotalCents) * 100).toFixed(1)) : 0,
+      avgTicketCents: c.ordersCount > 0 ? Math.round(c.totalCents / c.ordersCount) : 0
+    }));
+  const operationalRealChannelsCents = realChannels
+    .filter((c) => c.channel !== 'PAGTO_NP')
+    .reduce((s, c) => s + c.totalCents, 0);
+  const selfServiceCents = realChannels.filter((c) => c.isSelfService).reduce((s, c) => s + c.totalCents, 0);
+  const digitalChannelsCents = realChannels.filter((c) => c.isDigital).reduce((s, c) => s + c.totalCents, 0);
+  const selfServiceSharePct =
+    operationalRealChannelsCents > 0 ? Number(((selfServiceCents / operationalRealChannelsCents) * 100).toFixed(1)) : 0;
+  const digitalChannelSharePct =
+    operationalRealChannelsCents > 0 ? Number(((digitalChannelsCents / operationalRealChannelsCents) * 100).toFixed(1)) : 0;
+
+  const staffAccountLedger = buildStaffAccountLedger({
+    pendingDebtors: periodPendingList,
+    receivedPendingPayments: periodReceivedPendingList,
+    internalConsumptionCents: totalInternalConsumptionCents,
+    internalConsumptionCostCents: totalInternalConsumptionCostCents,
+    valesItems: periodValesList,
+    employees
+  });
+
   return {
     periodKey,
     minDate,
@@ -1564,6 +2134,7 @@ export function aggregateMultiSessionCashBi({
     fiscalHealth,
     cashWaterfall,
     acquirerSavings,
+    staffAccountLedger,
     menuEngineering: {
       itemsTotalRevenueCents,
       complementsCents: totalComplementsCents,
@@ -1572,7 +2143,12 @@ export function aggregateMultiSessionCashBi({
       complementsByWaiter: Array.from(upsellByWaiterMap.values()).sort((a, b) => b.totalCents - a.totalCents),
       subGroups: subGroupsRanked,
       topProducts: topProductsRanked,
-      channels
+      channels,
+      realChannels,
+      selfServiceSharePct,
+      digitalChannelSharePct,
+      hasGenericGroupWarning: comboIntelligence.hasGenericGroupWarning,
+      comboIntelligence
     },
     fraudRadar: {
       employees,

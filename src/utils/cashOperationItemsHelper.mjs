@@ -322,6 +322,149 @@ function getUniqueSorted(values) {
 }
 
 /**
+ * Resolve o nome curto/truncado do garçom no TXT Mov.Caixa (ex: "KARINA JES")
+ * com o nome completo na planilha de Itens Vendidos (ex: "KARINA JESSICA").
+ */
+function matchTxtWaiterCommissionCents(waiterName, waiterSummary = []) {
+  const norm = normalizeAsciiToken(waiterName);
+  if (!norm || !Array.isArray(waiterSummary) || waiterSummary.length === 0) return null;
+  for (const row of waiterSummary) {
+    const wTok = normalizeAsciiToken(row?.waiter || '');
+    if (!wTok) continue;
+    if (norm === wTok || norm.startsWith(wTok) || wTok.startsWith(norm)) {
+      return Math.max(0, Math.round(Number(row?.commissionCents || 0)));
+    }
+  }
+  return null;
+}
+
+/**
+ * Deduplica `Taxa Serviço` do DataDivas por rodada/comanda:
+ * - Em DELIVERY, `Taxa Serviço` representa Taxa de Entrega (nunca 10% de garçom).
+ * - Em MESA/SALÃO/BALCÃO, a mesma taxa total da mesa repete em todas as linhas e é rateada
+ *   uma única vez por rodada/valor entre os garçons participantes.
+ */
+export function computeOrderServiceAndDeliveryFees(soldRows = [], txtSummary = null) {
+  const rows = (Array.isArray(soldRows) ? soldRows : []).filter((it) => it && !it.isAggregateRow);
+  const serviceFeeByWaiter = new Map();
+  const deliveryGroups = new Map();
+  const tableGroups = new Map();
+
+  for (const it of rows) {
+    const fee = Math.max(0, Math.round(Number(it.serviceFeeCents || 0)));
+    if (fee <= 0) continue;
+    const modKey = normalizeOrderModule(it.module, it.origin, it.machineName);
+    const numKey = normalizeOrderNumber(it.orderNumber) || `row_${deliveryGroups.size + tableGroups.size}`;
+
+    if (modKey === 'DELIVERY') {
+      const origKey = normalizeAsciiToken(it.origin || 'DELIVERY');
+      const dKey = `${origKey}#${numKey}`;
+      if (!deliveryGroups.has(dKey)) deliveryGroups.set(dKey, []);
+      deliveryGroups.get(dKey).push(it);
+    } else {
+      const tKey = `${modKey}#${numKey}`;
+      if (!tableGroups.has(tKey)) tableGroups.set(tKey, []);
+      tableGroups.get(tKey).push(it);
+    }
+  }
+
+  let deliveryFeeTotalCents = 0;
+  let deliveryOrdersWithFeeCount = 0;
+  const deliveryFeeByOrigin = new Map();
+  for (const groupItems of deliveryGroups.values()) {
+    const seenFeeRounds = [];
+    for (const it of groupItems) {
+      const fee = Math.max(0, Math.round(Number(it.serviceFeeCents || 0)));
+      const sec = Number(it.secondsOfDay || 0);
+      const existing = seenFeeRounds.find(
+        (r) => r.fee === fee && (sec === 0 || r.lastSec === 0 || Math.abs(sec - r.lastSec) <= 45 * 60)
+      );
+      if (!existing) {
+        seenFeeRounds.push({ fee, lastSec: sec, origin: String(it.origin || 'Delivery').trim() || 'Delivery' });
+      } else if (sec > 0) {
+        existing.lastSec = sec;
+      }
+    }
+    for (const r of seenFeeRounds) {
+      deliveryFeeTotalCents += r.fee;
+      deliveryOrdersWithFeeCount += 1;
+      deliveryFeeByOrigin.set(r.origin, (deliveryFeeByOrigin.get(r.origin) || 0) + r.fee);
+    }
+  }
+
+  let mesaServiceFeeTotalCents = 0;
+  const ROUND_WINDOW_SEC = 45 * 60;
+  for (const groupItems of tableGroups.values()) {
+    const sorted = [...groupItems].sort((a, b) => Number(a.secondsOfDay || 0) - Number(b.secondsOfDay || 0));
+    const rounds = [];
+    for (const it of sorted) {
+      const fee = Math.max(0, Math.round(Number(it.serviceFeeCents || 0)));
+      const sec = Number(it.secondsOfDay || 0);
+      const matchRound = rounds.find((r) => {
+        const closeTime = sec === 0 || r.lastSec === 0 || Math.abs(sec - r.lastSec) <= ROUND_WINDOW_SEC;
+        return r.fee === fee && closeTime;
+      });
+      if (matchRound) {
+        matchRound.items.push(it);
+        if (sec > 0) matchRound.lastSec = sec;
+      } else {
+        rounds.push({ fee, lastSec: sec, items: [it] });
+      }
+    }
+
+    for (const r of rounds) {
+      mesaServiceFeeTotalCents += r.fee;
+      const waiterTotals = new Map();
+      let roundItemsTotalCents = 0;
+      for (const it of r.items) {
+        const wKey = String(it.waiter || 'NÃO INFORMADO').trim() || 'NÃO INFORMADO';
+        const val = Math.max(0, Math.round(Number(it.totalCents || 0)));
+        roundItemsTotalCents += val;
+        waiterTotals.set(wKey, (waiterTotals.get(wKey) || 0) + val);
+      }
+
+      const waiterEntries = Array.from(waiterTotals.entries());
+      if (waiterEntries.length === 1) {
+        const [onlyWaiter] = waiterEntries[0];
+        serviceFeeByWaiter.set(onlyWaiter, (serviceFeeByWaiter.get(onlyWaiter) || 0) + r.fee);
+      } else if (waiterEntries.length > 1) {
+        let allocated = 0;
+        const denom = roundItemsTotalCents > 0 ? roundItemsTotalCents : waiterEntries.length;
+        waiterEntries.forEach(([wKey, wVal], idx) => {
+          const share =
+            idx === waiterEntries.length - 1
+              ? Math.max(0, r.fee - allocated)
+              : Math.round((r.fee * (roundItemsTotalCents > 0 ? wVal : 1)) / denom);
+          allocated += share;
+          serviceFeeByWaiter.set(wKey, (serviceFeeByWaiter.get(wKey) || 0) + share);
+        });
+      }
+    }
+  }
+
+  const officialCommissionByWaiter = new Map();
+  const txtWaiters = Array.isArray(txtSummary?.waiterSummary) ? txtSummary.waiterSummary : [];
+  if (txtWaiters.length > 0) {
+    for (const it of rows) {
+      const wName = String(it.waiter || '').trim();
+      if (!wName || officialCommissionByWaiter.has(wName)) continue;
+      const comm = matchTxtWaiterCommissionCents(wName, txtWaiters);
+      if (comm !== null) officialCommissionByWaiter.set(wName, comm);
+    }
+  }
+
+  return {
+    mesaServiceFeeTotalCents,
+    deliveryFeeTotalCents,
+    deliveryOrdersWithFeeCount,
+    deliveryFeeByOrigin,
+    serviceFeeByWaiter,
+    officialCommissionByWaiter,
+    houseServiceFeeCents: Number(txtSummary?.taxaCasaCents || 0)
+  };
+}
+
+/**
  * Vincula os itens detalhados (`pdv_itens_vendidos`) a cada pagamento (`systemItems`)
  * respeitando (Módulo, Número do Pedido/Mesa) e a ordem cronológica das rodadas de fechamento no turno.
  */
@@ -538,6 +681,302 @@ export function linkPendingDebtorsToSystemItems({ systemItems = [], pendingDebto
 }
 
 /**
+ * Classifica isenções da taxa de 10% (Consumo Interno, Nota Pendente Equipe, Ajuste/Totem vs. Atraso real)
+ * e detecta "Desconto Fantasma 10%" (quando o TXT chama remoção de 10% de "DESCONTO.10%" sem desconto real em produtos).
+ */
+export function classifyFeeRemovalsAndPhantomDiscounts({
+  rawFeeRemovals = [],
+  soldRows = [],
+  discountsFile = null,
+  summaryTxtFile = null,
+  txtFile = null,
+  pdvFile = null
+} = {}) {
+  const pdvByScope = new Map();
+  const pdvByOrder = new Map();
+  for (const r of pdvFile?.rows || []) {
+    if (!r) continue;
+    const mod = normalizeOrderModule(r.modulo || r.module || '', r.origem || r.origin || '', r.nomeMaquina || '');
+    const num = normalizeOrderNumber(r.numero || r.orderNumber || '');
+    if (!num) continue;
+    const scopeKey = `${mod}#${num}`;
+    if (!pdvByScope.has(scopeKey)) pdvByScope.set(scopeKey, []);
+    pdvByScope.get(scopeKey).push(r);
+    if (!pdvByOrder.has(num)) pdvByOrder.set(num, []);
+    pdvByOrder.get(num).push(r);
+  }
+
+  const soldByScope = new Map();
+  for (const it of soldRows || []) {
+    if (!it) continue;
+    const sk = buildOrderScopeKey(it.orderNumber, it.module, it.origin, it.machineName);
+    if (!soldByScope.has(sk)) soldByScope.set(sk, []);
+    soldByScope.get(sk).push(it);
+  }
+
+  const CATEGORY_LABELS = {
+    internal_staff: 'Consumo Interno / Equipe',
+    pending_staff: 'Nota Pendente / Equipe',
+    operational_adjustment: 'Ajuste Operacional / Totem',
+    customer_delay: 'Isenção Real (Atraso / Cliente)'
+  };
+
+  let feeRemovalItemsBaseCents = 0;
+  let internalFeeRemovalBaseCents = 0;
+  let customerFeeRemovalBaseCents = 0;
+
+  const classifiedFeeRemovals = (rawFeeRemovals || []).map((it) => {
+    const scopeKey = buildOrderScopeKey(it.orderNumber, it.module, it.origin, it.machineName);
+    const num = normalizeOrderNumber(it.orderNumber || '');
+    const orderPdvRows = pdvByScope.get(scopeKey) || pdvByOrder.get(num) || [];
+    const orderSoldRows = soldByScope.get(scopeKey) || [];
+    const prodToken = normalizeAsciiToken(it.product || '');
+    const reasonToken = normalizeAsciiToken(`${it.reason || ''} ${it.details || ''}`);
+
+    const hasInternalPayment = orderPdvRows.some(
+      (p) => p.category === 'consumo_interno' || /CONSUMO\s*INTERNO/.test(normalizeAsciiToken(p.formaPagto || ''))
+    );
+    const hasPendingPayment = orderPdvRows.some(
+      (p) => p.category === 'pendente' || /PENDENTE/.test(normalizeAsciiToken(p.formaPagto || ''))
+    );
+    const hasStaffProduct =
+      /FUNCIONARI|CONSUMO\s*INTERNO/.test(prodToken) ||
+      (orderSoldRows.length > 0 &&
+        orderSoldRows.every((s) => /FUNCIONARI|CONSUMO\s*INTERNO/.test(normalizeAsciiToken(s.product || ''))));
+    const isOperationalAdj =
+      /ACERTAR|AJUSTE|VALOR\s+DO\s+PEDIDO|TOTEM|TOTEN|CORINGA/.test(prodToken) ||
+      /ACERTAR|AJUSTE\s+TOTEM|TOTEN/.test(reasonToken);
+
+    let removalCategory = 'customer_delay';
+    if (hasInternalPayment || hasStaffProduct) {
+      removalCategory = 'internal_staff';
+    } else if (hasPendingPayment) {
+      removalCategory = 'pending_staff';
+    } else if (isOperationalAdj) {
+      removalCategory = 'operational_adjustment';
+    }
+
+    const itemTotal = Math.max(0, Number(it.totalCents || 0));
+    feeRemovalItemsBaseCents += itemTotal;
+    if (removalCategory === 'customer_delay') {
+      customerFeeRemovalBaseCents += itemTotal;
+    } else {
+      internalFeeRemovalBaseCents += itemTotal;
+    }
+
+    return {
+      ...it,
+      removalCategory,
+      removalCategoryLabel: CATEGORY_LABELS[removalCategory],
+      isOperationalOrInternal: removalCategory !== 'customer_delay'
+    };
+  });
+
+  const explicitDiscountRowsCount = Array.isArray(discountsFile?.rows) ? discountsFile.rows.length : 0;
+  const itemLevelDiscountsCents = (soldRows || []).reduce((s, r) => s + Math.max(0, Number(r?.discountCents || 0)), 0);
+  const descCasaCents = (pdvFile?.rows || []).reduce((s, r) => s + Math.max(0, Number(r?.descontoCasaCents || 0)), 0);
+  const caixaDescontosSum = (summaryTxtFile?.summary?.caixaDescontos || []).reduce(
+    (s, d) => s + Math.max(0, Number(d?.discountCents || 0)),
+    0
+  );
+  const txtDiscountCents = Math.max(
+    Number(txtFile?.summary?.descontosCents || txtFile?.summary?.descontoCents || 0),
+    Number(summaryTxtFile?.summary?.descontosCents || summaryTxtFile?.summary?.desconto10Cents || 0),
+    caixaDescontosSum
+  );
+
+  const expectedTenPctFromItems = Math.round(feeRemovalItemsBaseCents * 0.1);
+  const feeOrderNums = new Set(classifiedFeeRemovals.map((f) => normalizeOrderNumber(f.orderNumber)).filter(Boolean));
+  const caixaDescontosOrders = (summaryTxtFile?.summary?.caixaDescontos || [])
+    .map((d) => normalizeOrderNumber(String(d?.mod || '').replace(/^[A-Z]+/i, '') || d?.pedido || ''))
+    .filter(Boolean);
+  const caixaDescontosMatchFeeOrders =
+    caixaDescontosOrders.length > 0 && caixaDescontosOrders.every((n) => feeOrderNums.has(n));
+
+  const tenPctMatchesTxt =
+    txtDiscountCents > 0 &&
+    classifiedFeeRemovals.length > 0 &&
+    (Math.abs(txtDiscountCents - expectedTenPctFromItems) <= Math.max(200, Math.round(txtDiscountCents * 0.12)) ||
+      caixaDescontosMatchFeeOrders);
+
+  const discountsRepresentFeeRemovalsOnly =
+    explicitDiscountRowsCount === 0 &&
+    itemLevelDiscountsCents === 0 &&
+    descCasaCents === 0 &&
+    tenPctMatchesTxt;
+
+  const phantomDiscountCents = discountsRepresentFeeRemovalsOnly ? txtDiscountCents : 0;
+  const effectiveProductDiscountsCents = discountsRepresentFeeRemovalsOnly
+    ? 0
+    : explicitDiscountRowsCount > 0 || itemLevelDiscountsCents > 0 || descCasaCents > 0
+      ? Math.max(
+          Number(discountsFile?.summary?.totalDiscountCents || 0),
+          itemLevelDiscountsCents + descCasaCents,
+          txtDiscountCents
+        )
+      : txtDiscountCents;
+
+  return {
+    classifiedFeeRemovals,
+    discountsRepresentFeeRemovalsOnly,
+    phantomDiscountCents,
+    effectiveProductDiscountsCents,
+    feeRemovalItemsBaseCents,
+    internalFeeRemovalBaseCents,
+    customerFeeRemovalBaseCents
+  };
+}
+
+/**
+ * Gera radar consolidado de anomalias operacionais críticas nos 7 relatórios do DataDivas.
+ */
+export function buildCriticalOperationalAlerts({
+  pdvFile = null,
+  soldRows = [],
+  reopenedTables = [],
+  feeRemovals = [],
+  zeroPdvReceipts = []
+} = {}) {
+  const pdvRows = Array.isArray(pdvFile?.rows) ? pdvFile.rows : [];
+  const blankMap = new Map();
+  const changeAnomalies = [];
+  const rowsByScopeAmt = new Map();
+
+  for (const r of pdvRows) {
+    if (!r) continue;
+    const amt = Math.max(0, Math.round(Number(r.amountCents || 0)));
+    const op = String(r.operador || r.operatorName || '').trim();
+    const term = String(r.nomeMaquina || r.terminalName || 'Não identificado').trim() || 'Não identificado';
+    const mod = normalizeOrderModule(r.modulo || r.module || '', r.origem || r.origin || '', term);
+    const num = normalizeOrderNumber(r.numero || r.orderNumber || '');
+
+    if (!op && amt > 0) {
+      const cur = blankMap.get(term) || {
+        terminal: term,
+        count: 0,
+        totalCents: 0,
+        severity: 'media',
+        examples: []
+      };
+      cur.count += 1;
+      cur.totalCents += amt;
+      if (cur.totalCents >= 50000 || cur.count >= 5) cur.severity = 'alta';
+      if (cur.examples.length < 5) {
+        cur.examples.push({
+          orderNumber: r.numero || num,
+          module: mod,
+          amountCents: amt,
+          timeStr: r.timeStr || '',
+          payment: r.formaPagto || ''
+        });
+      }
+      blankMap.set(term, cur);
+    }
+
+    if (amt > 0 && num) {
+      const key = `${mod}#${num}#${amt}`;
+      if (!rowsByScopeAmt.has(key)) rowsByScopeAmt.set(key, []);
+      rowsByScopeAmt.get(key).push({ ...r, _mod: mod, _num: num, _amt: amt });
+    }
+
+    const rec = r.receivedCents !== null && r.receivedCents !== undefined ? Math.round(Number(r.receivedCents)) : null;
+    const chg = Math.max(0, Math.round(Number(r.changeCents || 0)));
+    const changeRatio = amt > 0 ? chg / amt : 0;
+    const isShortReceived = rec !== null && rec > 0 && rec < amt;
+    const isHighChange = chg >= 10000 || (chg >= 2000 && changeRatio >= 0.25);
+    if (isShortReceived || isHighChange) {
+      changeAnomalies.push({
+        orderNumber: r.numero || num,
+        module: mod,
+        amountCents: amt,
+        receivedCents: rec,
+        changeCents: chg,
+        timeStr: r.timeStr || '',
+        operator: op || 'Não informado',
+        terminal: term,
+        severity: isShortReceived || chg >= 10000 ? 'alta' : 'atencao',
+        reason: isShortReceived
+          ? 'Valor recebido menor que o total do pedido'
+          : chg >= 10000
+            ? 'Troco atípico (>= R$ 100,00)'
+            : `Troco alto (${Math.round(changeRatio * 100)}% do pedido)`
+      });
+    }
+  }
+
+  const rapidPdvDuplicates = [];
+  for (const [key, list] of rowsByScopeAmt.entries()) {
+    if (list.length < 2) continue;
+    const sorted = [...list].sort((a, b) => Number(a.secondsOfDay || 0) - Number(b.secondsOfDay || 0));
+    for (let i = 1; i < sorted.length; i++) {
+      const a = sorted[i - 1];
+      const b = sorted[i];
+      const secA = Number(a.secondsOfDay || 0);
+      const secB = Number(b.secondsOfDay || 0);
+      if (secA <= 0 || secB <= 0) continue;
+      const gapSeconds = secB - secA;
+      if (gapSeconds >= 0 && gapSeconds <= 15) {
+        rapidPdvDuplicates.push({
+          scopeKey: `${a._mod}#${a._num}`,
+          duplicateKey: key,
+          orderNumber: a.numero || a._num,
+          module: a._mod,
+          amountCents: a._amt,
+          gapSeconds,
+          timeA: a.timeStr || '',
+          timeB: b.timeStr || '',
+          operatorA: a.operador || 'Não informado',
+          operatorB: b.operador || 'Não informado',
+          terminalA: a.nomeMaquina || '',
+          paymentA: a.formaPagto || ''
+        });
+      }
+    }
+  }
+
+  const manualAdjustmentItems = [];
+  for (const it of soldRows || []) {
+    if (!it) continue;
+    const prodUpper = normalizeAsciiToken(it.product || '');
+    if (/ACERTAR|VALOR\s+DO\s+PEDIDO|AJUSTE\s+DE\s+VALOR|CORINGA/.test(prodUpper)) {
+      manualAdjustmentItems.push({
+        orderNumber: it.orderNumber || '',
+        module: normalizeOrderModule(it.module || '', it.origin || '', it.machineName || ''),
+        product: it.product || '',
+        totalCents: Math.max(0, Number(it.totalCents || 0)),
+        operator: it.operator || it.feeRemovalOperator || '',
+        waiter: it.waiter || '',
+        machineName: it.machineName || '',
+        timeStr: it.timeStr || ''
+      });
+    }
+  }
+
+  const blankOperatorBatches = Array.from(blankMap.values()).sort((a, b) => b.totalCents - a.totalCents);
+  const feeRemovalsCustomerCount = (feeRemovals || []).filter((f) => !f.isOperationalOrInternal).length;
+  const feeRemovalsInternalCount = (feeRemovals || []).filter((f) => f.isOperationalOrInternal).length;
+  const suspiciousZeroReceiptsCount = (zeroPdvReceipts || []).filter((z) => !z.isOperationalNoteOnly).length;
+
+  return {
+    blankOperatorBatches,
+    rapidPdvDuplicates,
+    manualAdjustmentItems,
+    changeAnomalies,
+    reopenedTablesCount: (reopenedTables || []).length,
+    feeRemovalsCustomerCount,
+    feeRemovalsInternalCount,
+    suspiciousZeroReceiptsCount,
+    totalCount:
+      blankOperatorBatches.length +
+      rapidPdvDuplicates.length +
+      manualAdjustmentItems.length +
+      changeAnomalies.length +
+      (reopenedTables || []).length +
+      suspiciousZeroReceiptsCount
+  };
+}
+
+/**
  * Consolida todos os insights operacionais e alertas de auditoria dos 7 relatórios do DataDivas.
  */
 export function buildAuditInsights({
@@ -641,22 +1080,40 @@ export function buildAuditInsights({
   }
   const discountRows = deduplicateDiscountEvents(rawDiscountRows);
 
-  // 3. Remoções de Taxa de Serviço (alerta operacional por comanda/item)
-  const feeRemovals = soldRows
+  // 3. Remoções de Taxa de Serviço (classificadas em Interno/Pendente/Ajuste vs Atraso real) e Detecção de Desconto Fantasma 10%
+  const rawFeeRemovals = soldRows
     .filter((it) => Boolean(it.feeRemovalReason || it.feeRemovalDetails || it.feeRemovalOperator))
     .map((it) => ({
       orderNumber: it.orderNumber || '',
       module: it.module || '',
+      origin: it.origin || '',
+      machineName: it.machineName || '',
       product: it.product || '',
       totalCents: Number(it.totalCents || 0),
       timeStr: it.timeStr || '',
+      secondsOfDay: Number(it.secondsOfDay || 0),
       waiter: it.waiter || '',
       reason: it.feeRemovalReason || '',
       details: it.feeRemovalDetails || '',
-      operator: it.feeRemovalOperator || ''
+      operator: it.feeRemovalOperator || it.operator || ''
     }));
 
-  // 4. Mesas transferidas, reabertas e recebimentos excluídos
+  const feeClassification = classifyFeeRemovalsAndPhantomDiscounts({
+    rawFeeRemovals,
+    soldRows,
+    discountsFile,
+    summaryTxtFile,
+    txtFile,
+    pdvFile
+  });
+  const feeRemovals = feeClassification.classifiedFeeRemovals;
+  const markedDiscountRows = feeClassification.discountsRepresentFeeRemovalsOnly
+    ? discountRows.map((d) =>
+        d.source === 'Fita Fechamento' ? { ...d, isPhantomFeeRemoval: true } : d
+      )
+    : discountRows;
+
+  // 4. Mesas transferidas, reabertas, recebimentos excluídos e lançamentos R$ 0,00 (filtrando AVISO operacional)
   const reopenedTables = (summaryTxtFile?.summary?.mesasTransferidas || []).map((entry) => {
     const parsedEntry = parseMesasTransferidasEntry(entry);
     return {
@@ -664,25 +1121,67 @@ export function buildAuditInsights({
       ...formatReopenedTableAudit(parsedEntry)
     };
   });
+
+  const zeroSoldByScope = new Map();
+  const zeroSoldByOrder = new Map();
+  for (const it of soldRows) {
+    if (!it || !it.orderNumber) continue;
+    const sk = buildOrderScopeKey(it.orderNumber, it.module, it.origin, it.machineName);
+    const num = normalizeOrderNumber(it.orderNumber);
+    if (!zeroSoldByScope.has(sk)) zeroSoldByScope.set(sk, []);
+    zeroSoldByScope.get(sk).push(it);
+    if (num) {
+      if (!zeroSoldByOrder.has(num)) zeroSoldByOrder.set(num, []);
+      zeroSoldByOrder.get(num).push(it);
+    }
+  }
+
   const zeroPdvReceipts = (pdvFile?.rows || [])
     .filter((r) => Number(r.amountCents || 0) === 0 && (r.orderNumber || r.numero))
     .map((r) => {
       const tableCode = r.orderNumber || r.numero || '';
       const modName = r.module || r.modulo || 'MESA';
       const opName = r.operatorName || r.operador || '-';
+      const sk = buildOrderScopeKey(tableCode, modName, r.origem || r.origin || '', r.nomeMaquina || '');
+      const num = normalizeOrderNumber(tableCode);
+      const matchedSold = zeroSoldByScope.get(sk) || zeroSoldByOrder.get(num) || [];
+      const isOperationalNoteOnly =
+        matchedSold.length > 0 &&
+        matchedSold.every((s) => {
+          const tok = normalizeAsciiToken(s.product || '');
+          return (
+            Number(s.totalCents || 0) === 0 &&
+            /^(AVISO|OBS\b|OBSERVACAO|RECADO|BRINDE|CAIPIRINHA\s*FEIJOA)/.test(tok)
+          );
+        });
       return {
-        rawText: `Lançamento R$ 0,00 em ${modName} ${tableCode} (${r.timeStr || '-'}) • Op: ${opName}`,
+        rawText: isOperationalNoteOnly
+          ? `Nota operacional R$ 0,00 em ${modName} ${tableCode} (${matchedSold.map((s) => s.product).join(', ')})`
+          : `Lançamento R$ 0,00 em ${modName} ${tableCode} (${r.timeStr || '-'}) • Op: ${opName}`,
         table: tableCode,
+        module: normalizeOrderModule(modName, r.origem || r.origin || '', r.nomeMaquina || ''),
         timeStr: r.timeStr || '',
-        operatorName: opName
+        operatorName: opName,
+        terminal: r.nomeMaquina || '',
+        isOperationalNoteOnly,
+        matchedProducts: matchedSold.map((s) => s.product).filter(Boolean)
       };
     });
+
+  const criticalAlerts = buildCriticalOperationalAlerts({
+    pdvFile,
+    soldRows,
+    reopenedTables,
+    feeRemovals,
+    zeroPdvReceipts
+  });
 
   // 5. Ranking de Produtos, Garçons e Canais (a partir de pdv_itens_vendidos)
   const byProduct = new Map();
   const byWaiter = new Map();
   const byModule = new Map();
   const bySubGroup = new Map();
+  const feeStats = computeOrderServiceAndDeliveryFees(soldRows, txtFile?.summary || null);
 
   for (const it of soldRows) {
     const qty = Number(it.qty || 1);
@@ -700,12 +1199,12 @@ export function buildAuditInsights({
       totalCents: 0,
       feeRemovalsCount: 0,
       serviceFeeCents: 0,
+      officialCommissionCents: feeStats.officialCommissionByWaiter.get(waiterKey) ?? null,
       bonusCents: 0,
       itemDiscountsCents: 0
     };
     curWaiter.itemsCount += qty;
     curWaiter.totalCents += total;
-    curWaiter.serviceFeeCents += Number(it.serviceFeeCents || 0);
     curWaiter.bonusCents += Number(it.bonusCents || 0);
     curWaiter.itemDiscountsCents += Number(it.discountCents || 0);
     if (it.feeRemovalReason) curWaiter.feeRemovalsCount += 1;
@@ -724,15 +1223,28 @@ export function buildAuditInsights({
     bySubGroup.set(subKey, curSub);
   }
 
+  for (const [wName, wRow] of byWaiter.entries()) {
+    wRow.serviceFeeCents = feeStats.serviceFeeByWaiter.get(wName) || 0;
+  }
+
   return {
     totalSoldItemsCount: soldRows.length,
     complementsCents,
+    serviceFeeTotalCents: feeStats.mesaServiceFeeTotalCents,
+    deliveryFeeTotalCents: feeStats.deliveryFeeTotalCents,
+    houseServiceFeeCents: feeStats.houseServiceFeeCents,
+    deliveryFeeByOrigin: Object.fromEntries(feeStats.deliveryFeeByOrigin.entries()),
     internalConsumptionCostCents: Number(summaryTxtFile?.summary?.consumoInternoCustoCents || 0),
     cancelledDetails: cancelledRows,
-    discountDetails: discountRows,
+    discountDetails: markedDiscountRows,
+    discountsRepresentFeeRemovalsOnly: feeClassification.discountsRepresentFeeRemovalsOnly,
+    phantomDiscountCents: feeClassification.phantomDiscountCents,
+    effectiveProductDiscountsCents: feeClassification.effectiveProductDiscountsCents,
     feeRemovals,
     reopenedTables,
     zeroPdvReceipts,
+    suspiciousZeroReceiptsCount: criticalAlerts.suspiciousZeroReceiptsCount,
+    criticalAlerts,
     topProducts: Array.from(byProduct.values()).sort((a, b) => b.totalCents - a.totalCents).slice(0, 15),
     byWaiter: Array.from(byWaiter.values()).sort((a, b) => b.totalCents - a.totalCents),
     byModule: Array.from(byModule.values()).sort((a, b) => b.totalCents - a.totalCents),

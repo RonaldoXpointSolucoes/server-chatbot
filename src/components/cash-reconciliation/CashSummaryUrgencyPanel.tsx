@@ -27,7 +27,8 @@ import {
   CashSuggestion,
   CashValidationWarning,
   ParsedCashFileResult,
-  formatCents
+  formatCents,
+  getPrimaryDrawerDiagnosisText
 } from '../../types/cashReconciliation';
 import {
   buildMirrorExpressValidation,
@@ -426,7 +427,10 @@ export function CashSummaryUrgencyPanel({
                         )}
                       </div>
                       <p className="text-slate-700 dark:text-[#d1d7db] leading-snug">
-                        {drawer.drawerDiagnosis.reasons[0] || 'Saídas e sangria do turno superam o dinheiro em caixa sem fundo inicial.'}
+                        {getPrimaryDrawerDiagnosisText(
+                          drawer.drawerDiagnosis.reasons,
+                          'Saídas e sangria do turno superam o dinheiro em caixa sem fundo inicial.'
+                        )}
                       </p>
                     </div>
                   )}

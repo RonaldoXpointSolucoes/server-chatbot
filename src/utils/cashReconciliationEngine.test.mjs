@@ -2334,3 +2334,82 @@ test('Cenário 08/12: preserva Saldo em Dinheiro negativo (-R$ 159,23), diagnost
   assert.equal(withFund.cashDrawerSummary.drawerDiagnosis.isSystemNegative, false);
 });
 
+test('Frente 1C: separa PAGTO NP, PAGO ONLINE PIX embutido na RelConferencia, ticket salão MESAS PESSOAS e divergência CONTROLE', () => {
+  const pdvFile = {
+    fileName: 'vendas_28_11.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    rows: [
+      { rowIndex: 1, numero: '1', modulo: 'DELIVERY', origem: 'GastroFood', amountCents: 32500, receivedCents: 32500, formaPagto: 'CARTÃO', administradora: 'PAGO ONLINE PIX', category: 'pix', subType: 'pago_online_pix', dateStr: '2026-11-28', timeStr: '11:30:00', secondsOfDay: 41400 },
+      { rowIndex: 2, numero: '0', modulo: 'PAGTO NP', origem: 'BALCÃO', amountCents: 1300, receivedCents: 1300, formaPagto: 'CARTÃO', administradora: 'PIX', category: 'pix', subType: 'pix_pdv', dateStr: '2026-11-28', timeStr: '11:40:21', secondsOfDay: 42021 },
+      { rowIndex: 3, numero: '001', modulo: 'MESA', origem: 'MESA', amountCents: 64125, receivedCents: 64125, formaPagto: 'CARTÃO', administradora: 'PIX', category: 'pix', subType: 'pix_pdv', dateStr: '2026-11-28', timeStr: '14:00:00', secondsOfDay: 50400 },
+      { rowIndex: 4, numero: '002', modulo: 'MESA', origem: 'MESA', amountCents: 279608, receivedCents: 279608, formaPagto: 'CARTÃO', administradora: 'CREDITO', category: 'cartao', subType: 'credito', dateStr: '2026-11-28', timeStr: '18:00:00', secondsOfDay: 64800 }
+    ]
+  };
+  const relConf = {
+    fileName: 'planilha_conferencia.xlsx',
+    fileType: 'rel_conferencia',
+    status: 'ok',
+    summary: {
+      systemRows: { saldo_dinheiro: 53227, cartao: 279608, pendentes: 41900, pix: 97925, pago_online: 0 }
+    }
+  };
+  const movTxt = {
+    fileName: 'mov.txt',
+    fileType: 'fechamento_txt',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    summary: {
+      guestCount: 27,
+      mesaAvgTicketPerGuestCents: 9698,
+      receivedPendingPayments: [{ debtor: 'LEONARDO BURGUER', method: 'CARTÃO', amountCents: 1300 }],
+      receivedPendingTotalCents: 1300
+    }
+  };
+  const summaryTxt = {
+    fileName: 'fechamento_cego.txt',
+    fileType: 'fechamento_resumo_txt',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    summary: {
+      controleRows: [
+        { method: 'DINHEIRO', sistemaCents: 53227, informadoCents: 53230, diffCents: 3 },
+        { method: 'CARTAO', sistemaCents: 279608, informadoCents: 244305, diffCents: -35303 }
+      ]
+    }
+  };
+  // OFX recebeu apenas os 641,25 + 13,00 = 654,25 (sem os 325,00 do PAGO ONLINE PIX GastroFood!)
+  const ofxFile = {
+    fileName: 'extrato.ofx',
+    fileType: 'extrato_ofx',
+    status: 'ok',
+    periodStart: '2026-11-28',
+    periodEnd: '2026-11-28',
+    rows: [
+      { source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 1300, dateStr: '2026-11-28', timeStr: '11:40:25', secondsOfDay: 42025, memo: 'LEONARDO BURGUER' },
+      { source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 64125, dateStr: '2026-11-28', timeStr: '14:00:05', secondsOfDay: 50405, memo: 'CLIENTE PIX' }
+    ]
+  };
+
+  const res = runCashReconciliation({
+    parsedFiles: [pdvFile, relConf, movTxt, summaryTxt, ofxFile]
+  });
+
+  const pagtoNpItem = res.systemItems.find((s) => s.metadata?.isPendingSettlement);
+  assert.ok(pagtoNpItem, 'PAGTO NP deve ser sinalizado com isPendingSettlement');
+  assert.equal(pagtoNpItem.metadata.debtorName, 'LEONARDO BURGUER');
+  assert.equal(res.financialMetrics.pixComposition.regularPixCents, 64125);
+  assert.equal(res.financialMetrics.pixComposition.pagoOnlinePixCents, 32500);
+  assert.equal(res.financialMetrics.pixComposition.pagtoNpPixCents, 1300);
+  assert.equal(res.financialMetrics.pixComposition.pagoOnlineEmbeddedInPix, true);
+  assert.equal(res.financialMetrics.averageTicketCents, 9698, 'Deve priorizar MESAS PESSOAS real do TXT em vez de ratear Delivery/Totem nas 27 pessoas');
+  assert.equal(res.financialMetrics.blindControlDiffs.length, 1);
+  assert.equal(res.financialMetrics.blindControlDiffs[0].method, 'CARTAO');
+  assert.ok(res.periodDiagnostics.validationWarnings.some((w) => w.code === 'blind_close_control_diff'));
+  assert.ok(res.periodDiagnostics.validationWarnings.some((w) => w.code === 'pago_online_embedded_in_pix'));
+});
+

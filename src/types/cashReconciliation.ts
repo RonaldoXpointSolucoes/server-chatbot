@@ -150,17 +150,27 @@ export interface CashAuditInsights {
     reason?: string;
     details?: string;
     employee?: string;
+    isPhantomFeeRemoval?: boolean;
   }>;
+  discountsRepresentFeeRemovalsOnly?: boolean;
+  phantomDiscountCents?: number;
+  effectiveProductDiscountsCents?: number;
   feeRemovals: Array<{
     orderNumber: string;
     module?: string;
+    origin?: string;
+    machineName?: string;
     product: string;
     totalCents: number;
     timeStr?: string;
+    secondsOfDay?: number;
     waiter?: string;
     reason?: string;
     details?: string;
     operator?: string;
+    removalCategory?: 'internal_staff' | 'pending_staff' | 'operational_adjustment' | 'customer_delay';
+    removalCategoryLabel?: string;
+    isOperationalOrInternal?: boolean;
   }>;
   reopenedTables: Array<{
     rawText: string;
@@ -176,9 +186,64 @@ export interface CashAuditInsights {
   zeroPdvReceipts: Array<{
     rawText: string;
     table?: string;
+    module?: string;
     timeStr?: string;
     operatorName?: string;
+    terminal?: string;
+    isOperationalNoteOnly?: boolean;
+    matchedProducts?: string[];
   }>;
+  suspiciousZeroReceiptsCount?: number;
+  criticalAlerts?: {
+    blankOperatorBatches: Array<{
+      terminal: string;
+      count: number;
+      totalCents: number;
+      severity: 'alta' | 'media';
+      examples: Array<{ orderNumber: string; module: string; amountCents: number; timeStr: string; payment: string }>;
+    }>;
+    rapidPdvDuplicates: Array<{
+      scopeKey: string;
+      duplicateKey: string;
+      orderNumber: string;
+      module: string;
+      amountCents: number;
+      gapSeconds: number;
+      timeA: string;
+      timeB: string;
+      operatorA: string;
+      operatorB: string;
+      terminalA: string;
+      paymentA: string;
+    }>;
+    manualAdjustmentItems: Array<{
+      orderNumber: string;
+      module: string;
+      product: string;
+      totalCents: number;
+      operator: string;
+      waiter: string;
+      machineName: string;
+      timeStr: string;
+    }>;
+    changeAnomalies: Array<{
+      orderNumber: string;
+      module: string;
+      amountCents: number;
+      receivedCents: number | null;
+      changeCents: number;
+      timeStr: string;
+      operator: string;
+      terminal: string;
+      severity: 'alta' | 'atencao';
+      reason: string;
+    }>;
+    reopenedTablesCount: number;
+    feeRemovalsCustomerCount: number;
+    feeRemovalsInternalCount: number;
+    suspiciousZeroReceiptsCount: number;
+    totalCount: number;
+  };
   topProducts: Array<{ name: string; qty: number; totalCents: number; category?: string }>;
   byWaiter: Array<{
     name: string;
@@ -275,6 +340,18 @@ export interface CashManualCashAdjustment {
   createdAt?: string;
 }
 
+export interface CashDrawerDiagnosisReason {
+  code?: string;
+  title?: string;
+  detail?: string;
+}
+
+export interface NormalizedCashDrawerDiagnosisReason {
+  code: string;
+  title: string;
+  detail: string;
+}
+
 export interface CashDrawerDiagnosis {
   isSystemNegative: boolean;
   isExpectedAfterSangriaNegative: boolean;
@@ -295,12 +372,13 @@ export interface CashDrawerDiagnosis {
     referenceDate: string;
     operatorName?: string;
     cashSangriaCents: number;
-    fundoNoiteCents: number;
-    simulatedFundoCents: number;
-    simulatedSystemSaldoCents: number;
+    fundoNoiteCents?: number;
+    simulatedFundoCents?: number;
+    simulatedSystemSaldoCents?: number;
+    simulatedSystemCents?: number;
     simulatedDiffCents: number | null;
   } | null;
-  reasons: string[];
+  reasons: Array<string | CashDrawerDiagnosisReason>;
 }
 
 export interface CashDrawerSummary {
@@ -361,6 +439,9 @@ export interface CashFinancialMetrics {
   internalConsumptionCents?: number;
   internalConsumptionCostCents?: number;
   discountsCents?: number;
+  effectiveProductDiscountsCents?: number;
+  discountsRepresentFeeRemovalsOnly?: boolean;
+  phantomDiscountCents?: number;
   deliveryFeeCents?: number;
   serviceFeeCents?: number;
   fiscalCouponsCount?: number;
@@ -373,6 +454,19 @@ export interface CashFinancialMetrics {
   pendingDebtors?: Array<{ debtor: string; amountCents: number }>;
   guestCount?: number;
   averageTicketCents?: number;
+  mesaAverageTicketPerGuestCents?: number;
+  overallAverageTicketPerGuestCents?: number;
+  receivedPendingPayments?: Array<{ debtor: string; method?: string; amountCents: number }>;
+  receivedPendingTotalCents?: number;
+  blindControlDiffs?: Array<{ method: string; sistemaCents: number; informadoCents: number; diffCents: number }>;
+  pixComposition?: {
+    regularPixCents: number;
+    pagoOnlinePixCents: number;
+    pagtoNpPixCents: number;
+    totalPdvPixCents: number;
+    relConfPagoOnlineCents: number | null;
+    pagoOnlineEmbeddedInPix: boolean;
+  };
   pixBreakdown?: {
     ofxCents: number;
     ofxByBank: Array<{ bankKey: string; bankLabel: string; amountCents: number; count: number }>;
@@ -407,7 +501,9 @@ export interface CashValidationWarning {
     | 'duplicate_file_ignored'
     | 'overlapping_transactions_ignored'
     | 'bank_system_surplus_anomaly'
-    | 'cash_drawer_negative_balance';
+    | 'cash_drawer_negative_balance'
+    | 'blind_close_control_diff'
+    | 'pago_online_embedded_in_pix';
   severity: 'info' | 'warning' | 'error';
   title: string;
   message: string;
@@ -712,6 +808,8 @@ export interface CashWaterfallSummary {
   potentialGrossCents: number;
   receiptsTotalCents: number;
   discountsCents: number;
+  discountsRepresentFeeRemovalsOnly?: boolean;
+  phantomDiscountCents?: number;
   cancelledCents: number;
   mdrFeeCents: number;
   internalConsumptionCents: number;
@@ -756,7 +854,12 @@ export interface CashEmployeeRiskMetric {
   cancelRatePct: number;
   feeRemovalsCount: number;
   feeRemovalBaseCents: number;
+  feeRemovalsInternalCount?: number;
+  feeRemovalsInternalBaseCents?: number;
+  feeRemovalsCustomerCount?: number;
+  feeRemovalCustomerBaseCents?: number;
   estimatedLostFeeCents: number;
+  officialCommissionCents?: number | null;
   feeRemovalRatePct: number;
   discountsCount: number;
   discountsCents: number;
@@ -773,14 +876,70 @@ export interface CashTerminalAuditMetric {
   key: string;
   name: string;
   isUnknown: boolean;
+  deviceRole?: string;
   ordersCount: number;
   salesCents: number;
   cancelsCount: number;
   cancelsCents: number;
   blankReceiptsCount: number;
+  blankOperatorCount?: number;
+  blankOperatorCents?: number;
   zeroReceiptsCount: number;
   atypicalChangeCount: number;
   changeTotalCents: number;
+  paymentMix?: {
+    pixCents: number;
+    creditoCents: number;
+    debitoCents: number;
+    dinheiroCents: number;
+    pendenteCents: number;
+    outrosCents: number;
+  };
+}
+
+export interface CashComboBucketItem {
+  name: string;
+  qty: number;
+  sharePct: number;
+}
+
+export interface CashComboIntelligenceSummary {
+  totalCombosQty: number;
+  totalCombosCents: number;
+  hasGenericGroupWarning: boolean;
+  burgers: CashComboBucketItem[];
+  sides: CashComboBucketItem[];
+  drinks: CashComboBucketItem[];
+  sauces: CashComboBucketItem[];
+  doneness: CashComboBucketItem[];
+  extras: CashComboBucketItem[];
+}
+
+export interface CashRealChannelStat {
+  channel: string;
+  label: string;
+  isSelfService: boolean;
+  isDigital: boolean;
+  totalCents: number;
+  ordersCount: number;
+  sharePct: number;
+  avgTicketCents: number;
+}
+
+export interface CashStaffAccountLedger {
+  pendingDebtors: Array<{ key: string; name: string; amountCents: number; occurrencesCount: number; isLikelyStaff: boolean }>;
+  receivedPendingPayments: Array<{ key: string; name: string; method?: string; amountCents: number; occurrencesCount: number }>;
+  vales: Array<{ key: string; name: string; amountCents: number; count: number }>;
+  totalPendingCents: number;
+  staffPendingCents: number;
+  customerPendingCents: number;
+  internalPendingSharePct: number;
+  receivedPendingTotalCents: number;
+  netPendingVariationCents: number;
+  internalConsumptionCents: number;
+  internalConsumptionCostCents: number;
+  staffValesCents: number;
+  totalStaffBenefitAndAdvanceCents: number;
 }
 
 export interface CashHourBucket {
@@ -809,6 +968,7 @@ export interface CashOutflowCategoryStat {
 export interface CashSessionOwnerIntelligence {
   fiscalHealth: CashFiscalHealthSummary;
   cashWaterfall: CashWaterfallSummary;
+  staffAccountLedger?: CashStaffAccountLedger;
   outflowsInsights: {
     totalOperationalOutflowsCents: number;
     totalSangriaOutflowsCents: number;
@@ -838,6 +998,11 @@ export interface CashSessionOwnerIntelligence {
       sharePct: number;
       avgTicketCents: number;
     }>;
+    realChannels?: CashRealChannelStat[];
+    selfServiceSharePct?: number;
+    digitalChannelSharePct?: number;
+    hasGenericGroupWarning?: boolean;
+    comboIntelligence?: CashComboIntelligenceSummary;
   };
   hourlyHeatmap: {
     hours: CashHourBucket[];
@@ -863,6 +1028,7 @@ export interface CashSessionOwnerIntelligence {
     totalEstimatedLostFeeCents: number;
     reopenedTablesCount: number;
     zeroPdvReceiptsCount: number;
+    criticalAlerts?: CashAuditInsights['criticalAlerts'] | null;
   };
 }
 
@@ -900,6 +1066,7 @@ export interface CashMultiSessionBiData {
   };
   fiscalHealth: CashFiscalHealthSummary;
   cashWaterfall: CashWaterfallSummary;
+  staffAccountLedger?: CashStaffAccountLedger;
   acquirerSavings: {
     hasMultipleSources: boolean;
     sources: Array<{
@@ -937,6 +1104,11 @@ export interface CashMultiSessionBiData {
       sharePct: number;
       avgTicketCents: number;
     }>;
+    realChannels?: CashRealChannelStat[];
+    selfServiceSharePct?: number;
+    digitalChannelSharePct?: number;
+    hasGenericGroupWarning?: boolean;
+    comboIntelligence?: CashComboIntelligenceSummary;
   };
   fraudRadar: {
     employees: CashEmployeeRiskMetric[];
@@ -946,6 +1118,7 @@ export interface CashMultiSessionBiData {
     totalEstimatedLostFeeCents: number;
     reopenedTablesCount: number;
     zeroPdvReceiptsCount: number;
+    criticalAlerts?: CashAuditInsights['criticalAlerts'] | null;
   };
   heatmap: {
     hours: CashHourBucket[];
@@ -1000,4 +1173,49 @@ export interface CashMultiSessionBiData {
 export function formatCents(cents: number | null | undefined): string {
   const value = Number(cents || 0) / 100;
   return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+}
+
+export function normalizeDrawerDiagnosisReason(
+  reason: string | CashDrawerDiagnosisReason | null | undefined
+): NormalizedCashDrawerDiagnosisReason {
+  if (typeof reason === 'string') {
+    return {
+      code: '',
+      title: reason.trim(),
+      detail: ''
+    };
+  }
+  if (reason && typeof reason === 'object') {
+    const rec = reason as Record<string, unknown>;
+    return {
+      code: String(rec.code ?? '').trim(),
+      title: String(rec.title ?? rec.label ?? rec.message ?? '').trim(),
+      detail: String(rec.detail ?? rec.description ?? '').trim()
+    };
+  }
+  return { code: '', title: '', detail: '' };
+}
+
+export function formatDrawerDiagnosisReason(
+  reason: string | CashDrawerDiagnosisReason | null | undefined,
+  fallback = ''
+): string {
+  const { title, detail } = normalizeDrawerDiagnosisReason(reason);
+  if (title && detail) return `${title} — ${detail}`;
+  if (title) return title;
+  if (detail) return detail;
+  return String(fallback || '');
+}
+
+export function getPrimaryDrawerDiagnosisText(
+  reasons: ReadonlyArray<string | CashDrawerDiagnosisReason | null | undefined> | null | undefined,
+  fallback = ''
+): string {
+  if (Array.isArray(reasons)) {
+    for (const r of reasons) {
+      const text = formatDrawerDiagnosisReason(r, '');
+      if (text) return text;
+    }
+  }
+  return String(fallback || '');
 }

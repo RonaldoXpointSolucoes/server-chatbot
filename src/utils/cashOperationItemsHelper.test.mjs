@@ -14,7 +14,9 @@ import {
   filterPdvOrdersCatalog,
   resolvePdvOrderModuleMeta,
   deduplicateDiscountEvents,
-  isAuditEventMatchingOrderScope
+  isAuditEventMatchingOrderScope,
+  computeOrderServiceAndDeliveryFees,
+  classifyFeeRemovalsAndPhantomDiscounts
 } from './cashOperationItemsHelper.mjs';
 
 test('formatSoldProductName parses pipe-delimited DataDivas combos into readable names', () => {
@@ -660,4 +662,128 @@ test('resolvePdvOrderModuleMeta não atribui módulo de PDV a lançamentos do ba
     }),
     { key: 'OUTROS', label: 'PDV' }
   );
+});
+
+test('Frente 1B: computeOrderServiceAndDeliveryFees deduplica Taxa 10% multi-itens/garçons e separa Taxa de Entrega Delivery', () => {
+  const soldRows = [
+    // Mesa 004: 3 itens Karina + 1 item Marcella compartilhando a MESMA Taxa Serviço R$ 13,95 (total consumo R$ 139,50)
+    { code: '1', product: 'PRATO A', qty: 1, totalCents: 4000, serviceFeeCents: 1395, orderNumber: '004', module: 'MESA', origin: 'MESA', timeStr: '13:10:00', secondsOfDay: 13 * 3600 + 600, waiter: 'KARINA JESSICA' },
+    { code: '2', product: 'PRATO B', qty: 1, totalCents: 3000, serviceFeeCents: 1395, orderNumber: '004', module: 'MESA', origin: 'MESA', timeStr: '13:10:00', secondsOfDay: 13 * 3600 + 600, waiter: 'KARINA JESSICA' },
+    { code: '3', product: 'BEBIDA', qty: 1, totalCents: 2950, serviceFeeCents: 1395, orderNumber: '004', module: 'MESA', origin: 'MESA', timeStr: '13:12:00', secondsOfDay: 13 * 3600 + 720, waiter: 'KARINA JESSICA' },
+    { code: '4', product: 'SOBREMESA', qty: 1, totalCents: 4000, serviceFeeCents: 1395, orderNumber: '004', module: 'MESA', origin: 'MESA', timeStr: '13:15:00', secondsOfDay: 13 * 3600 + 900, waiter: 'MARCELLA BURGUER' },
+    // Delivery #7 GastroFood: 3 itens repetindo Taxa Serviço = R$ 8,00 (Taxa de Entrega, NUNCA 10% do garçom!)
+    { code: '5', product: 'BURGER 1', qty: 1, totalCents: 5000, serviceFeeCents: 800, orderNumber: '7', module: 'DELIVERY', origin: 'GastroFood', timeStr: '20:00:00', secondsOfDay: 20 * 3600, waiter: 'PEDIDO DELIVERY' },
+    { code: '6', product: 'BATATA', qty: 1, totalCents: 2000, serviceFeeCents: 800, orderNumber: '7', module: 'DELIVERY', origin: 'GastroFood', timeStr: '20:00:00', secondsOfDay: 20 * 3600, waiter: 'PEDIDO DELIVERY' },
+    { code: '7', product: 'REFRI', qty: 1, totalCents: 1000, serviceFeeCents: 800, orderNumber: '7', module: 'DELIVERY', origin: 'GastroFood', timeStr: '20:00:00', secondsOfDay: 20 * 3600, waiter: 'PEDIDO DELIVERY' }
+  ];
+
+  const fees = computeOrderServiceAndDeliveryFees(soldRows);
+  assert.equal(fees.mesaServiceFeeTotalCents, 1395);
+  assert.equal(fees.deliveryFeeTotalCents, 800);
+  const delWaiterCents = fees.serviceFeeByWaiter.get('PEDIDO DELIVERY') || 0;
+  assert.equal(delWaiterCents, 0);
+  const karinaCents = fees.serviceFeeByWaiter.get('KARINA JESSICA') || 0;
+  const marcellaCents = fees.serviceFeeByWaiter.get('MARCELLA BURGUER') || 0;
+  assert.equal(karinaCents + marcellaCents, 1395);
+  assert.ok(karinaCents > marcellaCents);
+
+  const insights = buildAuditInsights({
+    soldItemsFile: { rows: soldRows },
+    txtFile: {
+      summary: {
+        taxaCasaCents: 1395,
+        taxaEntregaCents: 800,
+        waiterSummary: [
+          { waiter: 'KARINA JES', salesCents: 9950, discountCents: 0, commissionCents: 0 },
+          { waiter: 'MARCELLA B', salesCents: 4000, discountCents: 0, commissionCents: 0 }
+        ]
+      }
+    }
+  });
+  const delWaiterRow = insights.byWaiter.find((w) => w.name === 'PEDIDO DELIVERY');
+  assert.equal(delWaiterRow.serviceFeeCents, 0);
+  const mesaWaitersSum = insights.byWaiter
+    .filter((w) => w.name !== 'PEDIDO DELIVERY')
+    .reduce((s, w) => s + w.serviceFeeCents, 0);
+  assert.equal(mesaWaitersSum, 1395);
+  assert.equal(insights.serviceFeeTotalCents, 1395);
+  assert.equal(insights.deliveryFeeTotalCents, 800);
+});
+
+test('Frente 2: classifica isenções de 10% (interno/equipe/ajuste/atraso real), detecta desconto fantasma, filtra AVISO R$ 0,00 e gera alertas críticos', () => {
+  const soldRows = [
+    { code: '1', product: 'OMELETE - FUNCIONARIO', qty: 4, totalCents: 6000, serviceFeeCents: 0, discountCents: 0, orderNumber: '090', module: 'MESA', origin: 'MESA', timeStr: '12:00:00', secondsOfDay: 12 * 3600, waiter: 'KARINA', operator: 'JULINHA', feeRemovalReason: 'ATRASO NOS PRATOS', feeRemovalOperator: 'JULINHA' },
+    { code: '2', product: 'SUCO FUNC', qty: 1, totalCents: 1500, serviceFeeCents: 0, discountCents: 0, orderNumber: '090', module: 'MESA', origin: 'MESA', timeStr: '12:00:00', secondsOfDay: 12 * 3600, waiter: 'KARINA', operator: 'JULINHA', feeRemovalReason: 'ATRASO NOS PRATOS', feeRemovalOperator: 'JULINHA' },
+    { code: '3', product: 'PARMEGIANA', qty: 1, totalCents: 3700, serviceFeeCents: 0, discountCents: 0, orderNumber: '075', module: 'MESA', origin: 'MESA', timeStr: '13:00:00', secondsOfDay: 13 * 3600, waiter: 'KARINA', operator: 'JULINHA', feeRemovalReason: 'ATRASO NOS PRATOS', feeRemovalOperator: 'JULINHA' },
+    { code: '4', product: 'ACERTAR O VALOR DO PEDIDO NO TOTEN', qty: 1, totalCents: 400, serviceFeeCents: 0, discountCents: 0, orderNumber: '050', module: 'MESA', origin: 'MESA', timeStr: '14:00:00', secondsOfDay: 14 * 3600, waiter: 'RONALDO', operator: 'TOTEM', feeRemovalReason: 'ATRASO NOS PRATOS', feeRemovalOperator: 'TOTEM' },
+    { code: '5', product: 'PICANHA', qty: 1, totalCents: 10000, serviceFeeCents: 0, discountCents: 0, orderNumber: '010', module: 'MESA', origin: 'MESA', timeStr: '20:00:00', secondsOfDay: 20 * 3600, waiter: 'MARCELLA', operator: 'JULINHA', feeRemovalReason: 'ATRASO NOS PRATOS', feeRemovalOperator: 'JULINHA' },
+    { code: '6', product: 'AVISO', qty: 2, totalCents: 0, serviceFeeCents: 0, discountCents: 0, orderNumber: '2', module: 'DELIVERY', origin: 'DataDivas', timeStr: '19:00:00', secondsOfDay: 19 * 3600, waiter: 'PEDIDO DELIVERY', operator: 'JULINHA' }
+  ];
+  const pdvRows = [
+    { rowIndex: 1, numero: '090', modulo: 'MESA', origem: 'MESA', amountCents: 7500, receivedCents: 7500, changeCents: 0, formaPagto: 'CONSUMO INTERNO', category: 'consumo_interno', timeStr: '12:15:00', secondsOfDay: 12 * 3600 + 900, operador: 'JULINHA', nomeMaquina: 'SERVIDOR' },
+    { rowIndex: 2, numero: '075', modulo: 'MESA', origem: 'MESA', amountCents: 3700, receivedCents: 3700, changeCents: 0, formaPagto: 'NOTA PENDENTE', category: 'pendente', timeStr: '13:15:00', secondsOfDay: 13 * 3600 + 900, operador: 'JULINHA', nomeMaquina: 'SERVIDOR' },
+    { rowIndex: 3, numero: '050', modulo: 'MESA', origem: 'MESA', amountCents: 400, receivedCents: 400, changeCents: 0, formaPagto: 'PIX', category: 'pix', timeStr: '14:15:00', secondsOfDay: 14 * 3600 + 900, operador: 'TOTEM', nomeMaquina: 'TOTEM-01' },
+    { rowIndex: 4, numero: '010', modulo: 'MESA', origem: 'MESA', amountCents: 10000, receivedCents: 10000, changeCents: 0, formaPagto: 'PIX', category: 'pix', timeStr: '20:30:00', secondsOfDay: 20 * 3600 + 1800, operador: 'JULINHA', nomeMaquina: 'SERVIDOR' },
+    { rowIndex: 5, numero: '2', modulo: 'DELIVERY', origem: 'DataDivas', amountCents: 0, receivedCents: 0, changeCents: 0, formaPagto: 'DINHEIRO', category: 'dinheiro', timeStr: '19:01:00', secondsOfDay: 19 * 3600 + 60, operador: 'JULINHA', nomeMaquina: 'SERVIDOR' },
+    { rowIndex: 6, numero: '9', modulo: 'DELIVERY', origem: 'DataDivas', amountCents: 0, receivedCents: 0, changeCents: 0, formaPagto: 'DINHEIRO', category: 'dinheiro', timeStr: '21:00:00', secondsOfDay: 21 * 3600, operador: 'JULINHA', nomeMaquina: 'SERVIDOR' },
+    { rowIndex: 7, numero: '001', modulo: 'MESA', origem: 'MESA', amountCents: 6700, receivedCents: 6700, changeCents: 0, formaPagto: 'PIX', category: 'pix', timeStr: '12:46:37', secondsOfDay: 12 * 3600 + 46 * 60 + 37, operador: 'JULINHA', nomeMaquina: 'SERVIDOR' },
+    { rowIndex: 8, numero: '001', modulo: 'MESA', origem: 'MESA', amountCents: 6700, receivedCents: 6700, changeCents: 0, formaPagto: 'PIX', category: 'pix', timeStr: '12:46:39', secondsOfDay: 12 * 3600 + 46 * 60 + 39, operador: 'JULINHA', nomeMaquina: 'SERVIDOR' },
+    { rowIndex: 9, numero: '002', modulo: 'MESA', origem: 'MESA', amountCents: 10800, receivedCents: 10800, changeCents: 0, formaPagto: 'DEBITO', category: 'cartao', timeStr: '13:17:17', secondsOfDay: 13 * 3600 + 17 * 60 + 17, operador: '', nomeMaquina: 'POS-REDE - qti - N960K/N960K' },
+    { rowIndex: 10, numero: '030', modulo: 'MESA', origem: 'MESA', amountCents: 7800, receivedCents: 10000, changeCents: 2200, formaPagto: 'DINHEIRO', category: 'dinheiro', timeStr: '20:15:02', secondsOfDay: 20 * 3600 + 902, operador: 'JULINHA', nomeMaquina: 'SERVIDOR' }
+  ];
+
+  const txtFile = { summary: { descontoCents: 2160 } };
+  const summaryTxtFile = {
+    summary: {
+      desconto10Cents: 2160,
+      caixaDescontos: [
+        { pedido: '278260', mod: 'M090', hora: '12:15:00', discountCents: 750 },
+        { pedido: '278288', mod: 'M075', hora: '13:15:00', discountCents: 370 },
+        { pedido: '278315', mod: 'M050', hora: '14:15:00', discountCents: 40 },
+        { pedido: '278399', mod: 'M010', hora: '20:30:00', discountCents: 1000 }
+      ]
+    }
+  };
+
+  assert.equal(typeof classifyFeeRemovalsAndPhantomDiscounts, 'function');
+
+  const insights = buildAuditInsights({
+    soldItemsFile: { rows: soldRows },
+    discountsFile: { rows: [] },
+    txtFile,
+    summaryTxtFile,
+    pdvFile: { rows: pdvRows }
+  });
+
+  const rem90 = insights.feeRemovals.find((f) => f.orderNumber === '090');
+  const rem75 = insights.feeRemovals.find((f) => f.orderNumber === '075');
+  const rem50 = insights.feeRemovals.find((f) => f.orderNumber === '050');
+  const rem10 = insights.feeRemovals.find((f) => f.orderNumber === '010');
+
+  assert.equal(rem90.removalCategory, 'internal_staff');
+  assert.equal(rem90.isOperationalOrInternal, true);
+  assert.equal(rem75.removalCategory, 'pending_staff');
+  assert.equal(rem75.isOperationalOrInternal, true);
+  assert.equal(rem50.removalCategory, 'operational_adjustment');
+  assert.equal(rem50.isOperationalOrInternal, true);
+  assert.equal(rem10.removalCategory, 'customer_delay');
+  assert.equal(rem10.isOperationalOrInternal, false);
+
+  assert.equal(insights.discountsRepresentFeeRemovalsOnly, true);
+  assert.equal(insights.phantomDiscountCents, 2160);
+  assert.equal(insights.effectiveProductDiscountsCents, 0);
+
+  const zeroAviso = insights.zeroPdvReceipts.find((z) => z.table === '2');
+  const zeroSuspect = insights.zeroPdvReceipts.find((z) => z.table === '9');
+  assert.equal(zeroAviso.isOperationalNoteOnly, true);
+  assert.equal(zeroSuspect.isOperationalNoteOnly, false);
+  assert.equal(insights.suspiciousZeroReceiptsCount, 1);
+
+  assert.equal(insights.criticalAlerts.blankOperatorBatches.length, 1);
+  assert.equal(insights.criticalAlerts.blankOperatorBatches[0].totalCents, 10800);
+  assert.equal(insights.criticalAlerts.rapidPdvDuplicates.length, 1);
+  assert.equal(insights.criticalAlerts.rapidPdvDuplicates[0].gapSeconds, 2);
+  assert.equal(insights.criticalAlerts.manualAdjustmentItems.length, 1);
+  assert.equal(insights.criticalAlerts.changeAnomalies.length, 1);
+  assert.equal(insights.criticalAlerts.changeAnomalies[0].changeCents, 2200);
 });

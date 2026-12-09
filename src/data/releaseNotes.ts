@@ -712,6 +712,62 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.7.5',
+    date: '2026-12-09',
+    summary: 'Hotfix Crítico React Error #31 no Diagnóstico da Gaveta e BI Executivo (Combos, Canais Reais, Terminais & Conta Equipe) (App v8.7.5)',
+    notes: [
+      {
+        id: 'fix-cash-drawer-diagnosis-react31-875',
+        category: 'fixes',
+        title: 'Hotfix Crítico: Fim do Erro de Renderização React #31 em Diagnóstico de Gaveta Negativa',
+        description: 'Corrigida a falha de renderização (Minified React error #31 para objetos {code, title, detail}) nos 5 painéis da Conferência de Caixa quando o saldo do sistema fica negativo ou sem Fundo Inicial, com compatibilidade retroativa para sessões antigas e guardrail semântico TypeScript permanente.',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30'
+      },
+      {
+        id: 'feat-cash-bi-combos-channels-staff-875',
+        category: 'features',
+        title: 'BI Executivo Avançado: Inteligência de Combos, Canais Reais, Mix por Terminal e Conta Equipe',
+        description: 'Novos blocos visuais no BI Executivo do Dono e Multi-Sessão detalhando participação de Combos vs Avulsos, canais reais do PDV (Salão, GastroFood, Delivery, Totem e Pagto NP), mix de pagamentos por terminal/operador e razão consolidado de Consumo Interno & Fiado da Equipe.',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • BI Executivo & Inteligência do Dono',
+          purpose: 'Permitir ao gestor enxergar margem e adesão de combos, participação real de cada canal (incluindo GastroFood, Totem e Pagto NP), produtividade por terminal/caixa e histórico de consumo interno e vales/fiado por colaborador.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Abra a visão [BI Executivo] do período ou o painel [Inteligência do Dono] dentro da sessão conciliada',
+            '3. Role até os cards de [Inteligência de Combos], [Canais Reais de Venda], [Terminais & Mix de Pagamento] e [Conta Consumo & Fiado Equipe]'
+          ],
+          howToTest: [
+            '1. Acesse Conferência Caixa (/conferencia-caixa) e abra uma sessão com relatório PDV Vendas + Itens Vendidos.',
+            '2. Navegue até o painel de BI Executivo / Inteligência do Dono e confira os indicadores de Combos, Canais Reais e Conta Equipe sem qualquer erro de renderização.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ BI Executivo / Inteligência do Dono',
+            contextElements: ['Modo Resumido', 'Modo Detalhado', 'BI Executivo'],
+            targetButtonLabel: 'BI Executivo',
+            targetButtonPosition: 'Barra superior de modos da Conferência de Caixa (/conferencia-caixa)',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Conferência Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'imp-cash-precision-online-pix-cascata-875',
+        category: 'improvements',
+        title: 'Precisão Contábil: PAGO ONLINE PIX, PAGTO NP, Reuso de Mesa (>20m) e Cascata sem Duplicar 10%',
+        description: 'Refinamento contábil separando PAGO ONLINE PIX embutido na RelConferencia, classificando PAGTO NP, distinguindo reuso real de mesa (>20 min) de divisão de conta (<20 min) e evitando dupla dedução de isenção de 10% no consumo interno.',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+      }
+    ]
+  },
+  {
     version: '8.7.4',
     date: '2026-12-09',
     summary: 'Relatório Completo do Caixa Cego, Rastreador de Origem de Saídas/Sangrias, Diagnóstico de Gaveta Negativa (Fundo D-1) e Fix CORS WhatsApp (App v8.7.4)',

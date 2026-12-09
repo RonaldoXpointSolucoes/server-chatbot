@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import * as XLSX from 'xlsx';
+const XLSXLib = XLSX?.utils ? XLSX : (Reflect.get(XLSX, 'default') || XLSX);
 import {
   parseMoneyToCents,
   parseCashDateTime,
@@ -679,4 +681,140 @@ SALDO DINHEIRO... R$ 1.594,36-`;
   assert.equal(mov.summary.saldoDinheiroCents, -159436);
   assert.match(mov.summary.saidasDetalhadas[0].label, /HORTIFRUTI BOM PRECO NF 891/i);
   assert.equal(mov.summary.saidasDetalhadas[0].amountCents, 15213);
+});
+
+test('Frente 1A: parsers extraem seções ricas de Mov.Caixa, CANCELAMENTO no Caixa Cego e Bônus (%) em Itens Vendidos', async () => {
+  const fullMovTxt = `=======================================
+INICIO.: 28/11/2026 07:35:13
+FIM ...: 28/11/2026 23:03:28
+OPERADOR: JULINHA GERENTE
+=======================================
+Mov.Caixa - 28/11/2026 a 28/11/2026
+========================================
+DINHEIRO..............: 178,00
+CREDITO...............: 799,50
+DEBITO................: 1.391,30
+PAGO ONLINE PIX.......: 325,00
+PIX...................: 641,25
+========================================
+VENDAS NO GERAL.......: 3.940,33
+
+OUTROS TOTAIS
+========================================
+CONSUMO INTERNO.........: 75,00
+TAXA ENTREGA DELIVERY...: 94,00
+NOTA PENDENTE...........: 419,00
+DESCONTO.10%............: 19,30
+TAXA S. CASA............: 69,65
+QUANTIDADE PESSOAS MESA.: 27
+MESAS PESSOAS...........: 96,98
+========================================
+
+TOTAIS POR MODULO.
+----------------------------------------
+MODULO                QTD       VALOR R$
+----------------------------------------
+MESAS                  35       2.826,30
+BALCÃO                  2          73,00
+DELIVERY                6         319,00
+GASTROFOOD             13       1.050,50
+----------------------------------------
+
+----------------------------------------
+GARÇON        ATEND.     DESC.  COMI. R$
+----------------------------------------
+KARINA JES  1.696,50      8,30      0,00
+MARCELLA B    984,50      7,40      0,00
+RONALDO       145,30      3,60      1,88
+----------------------------------------
+            2.826,30     19,30      1,88
+
+IMPRESSÃO INDIVIDUAL GRUPOS
+----------------------------------------
+DESCRICAO            QTD.         VALOR.
+----------------------------------------
+ALMOCO                 40       1.956,00
+ACAI                    8         196,00
+----------------------------------------
+
+ITENS COMBO
+----------------------------------------
+DESCRICAO                           QTD.
+----------------------------------------
+(Monte seu Acai ou Cupuacu) - KIN      5
+----------------------------------------
+                        TOTAL QUANT... 5
+
+RECEBIMENTO DE PENDENCIAS
+========================================
+LEONARDO BURGUER    CARTÃO         13,00
+========================================
+                                   13,00
+
+ENTRADAS NO TOTAL
+----------------------------------------
+PIX...................: 654,25
+PAGO ONLINE PIX.......: 325,00
+FUNDO DE CAIXA AUTO DIA ANTERIOR TURNO 1: 500,90
+----------------------------------------
+TOTAL GERAL...........: 4.454,23
+
+SAIDAS NO TOTAL                 VALOR R$
+----------------------------------------
+** VALE FUNC. - ISAAC              20,00
+SANGRIA CX. RET                   532,30
+----------------------------------------
+TOTAL GERAL.........: 552,30
+
+RESUMO: GERAL.... R$  3.775,30
+SALDO DINHEIRO... R$   -678,96`;
+
+  const movParsed = await parseUploadedCashFile({
+    fileName: 'mov_completo.txt',
+    textContent: fullMovTxt
+  });
+  assert.equal(movParsed.status, 'ok');
+  assert.equal(movParsed.summary.mesaAvgTicketPerGuestCents, 9698);
+  assert.equal(movParsed.summary.movPaymentBreakdown.find((x) => x.label === 'PIX')?.amountCents, 64125);
+  assert.equal(movParsed.summary.movPaymentBreakdown.find((x) => x.label === 'PAGO ONLINE PIX')?.amountCents, 32500);
+  assert.equal(movParsed.summary.moduleTotals.find((m) => m.module === 'GASTROFOOD')?.amountCents, 105050);
+  assert.equal(movParsed.summary.moduleTotals.find((m) => m.module === 'DELIVERY')?.amountCents, 31900);
+  assert.equal(movParsed.summary.waiterSummary.find((w) => w.waiter === 'RONALDO')?.commissionCents, 188);
+  assert.equal(movParsed.summary.groupTotals.find((g) => g.name === 'ALMOCO')?.qty, 40);
+  assert.equal(movParsed.summary.comboItemsSummary[0]?.qty, 5);
+  assert.equal(movParsed.summary.receivedPendingPayments.length, 1);
+  assert.equal(movParsed.summary.receivedPendingPayments[0].debtor, 'LEONARDO BURGUER');
+  assert.equal(movParsed.summary.receivedPendingPayments[0].amountCents, 1300);
+  assert.equal(movParsed.summary.receivedPendingTotalCents, 1300);
+  assert.equal(movParsed.summary.entradasBreakdown.find((x) => x.label === 'PIX')?.amountCents, 65425);
+  assert.equal(movParsed.summary.entradasTotalCents, 445423);
+  assert.equal(movParsed.summary.resumoGeralCents, 377530);
+
+  const resumoWithCancel = `FECHAMENTO DE CAIXA - 28.11.2026
+OPERADOR: JULINHA GERENTE
+2. FATURAMENTO BRUTO..:        4.466,63
+CANCELAMENTO
+---------------------------------------
+278201    M012      14:10:00  28,00
+---------------------------------------
+CONTROLE
+DINHEIRO. 532,27    532,30    0,03+`;
+  const resumoParsed = await parseUploadedCashFile({
+    fileName: 'fechamento_cancel.txt',
+    textContent: resumoWithCancel
+  });
+  assert.equal(resumoParsed.summary.cancelledRows.length, 1);
+  assert.equal(resumoParsed.summary.cancelledRows[0].orderNumber, '278201');
+  assert.equal(resumoParsed.summary.cancelledRows[0].amountCents, 2800);
+
+  const wb = XLSXLib.utils.book_new();
+  const ws = XLSXLib.utils.aoa_to_sheet([
+    ['Código', 'Produto', 'UN', 'QTD', 'Unitário', 'Total', 'Bônus (R$)', 'Bônus (%)', 'Taxa Serviço', 'Desconto', 'Grupo', 'Sub-Grupo', 'Número', 'Módulo', 'Origem', 'Data', 'Hora', 'Garçon', 'Operador'],
+    ['001', 'PIZZA PROMO', 'UN', 1, 50, 50, 5, 10, 5, 0, 'DIVERSOS', 'PIZZAS', '010', 'MESA', 'MESA', '28/11/2026', '20:00:00', 'KARINA', 'CAIXA']
+  ]);
+  XLSXLib.utils.book_append_sheet(wb, ws, 'Plan1');
+  const ab = XLSXLib.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  const soldParsed = await parseUploadedCashFile({ fileName: 'itens_bonus.xlsx', arrayBuffer: ab });
+  assert.equal(soldParsed.rows[0].bonusCents, 500);
+  assert.equal(soldParsed.rows[0].bonusPct, 10);
 });

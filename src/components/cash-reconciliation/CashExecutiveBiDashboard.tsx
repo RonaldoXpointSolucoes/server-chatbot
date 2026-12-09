@@ -322,6 +322,11 @@ export function CashExecutiveBiDashboard({
               subGroups={biData.menuEngineering.subGroups}
               topProducts={biData.menuEngineering.topProducts}
               channels={biData.menuEngineering.channels}
+              realChannels={biData.menuEngineering.realChannels}
+              selfServiceSharePct={biData.menuEngineering.selfServiceSharePct}
+              digitalChannelSharePct={biData.menuEngineering.digitalChannelSharePct}
+              hasGenericGroupWarning={biData.menuEngineering.hasGenericGroupWarning}
+              comboIntelligence={biData.menuEngineering.comboIntelligence}
               complementsCents={biData.menuEngineering.complementsCents}
               complementsSharePct={biData.menuEngineering.complementsSharePct}
               complementsByWaiter={biData.menuEngineering.complementsByWaiter}
@@ -334,6 +339,7 @@ export function CashExecutiveBiDashboard({
               terminals={biData.fraudRadar.terminals}
               reopenedTablesCount={biData.fraudRadar.reopenedTablesCount}
               zeroPdvReceiptsCount={biData.fraudRadar.zeroPdvReceiptsCount}
+              criticalAlerts={biData.fraudRadar.criticalAlerts}
             />
           )}
 
@@ -361,6 +367,7 @@ export function CashExecutiveBiDashboard({
               byCategory={biData.outflows.byCategory}
               topOutflows={biData.outflows.topOutflows}
               recurringDebtors={biData.recurringDebtors}
+              staffAccountLedger={biData.staffAccountLedger}
               onInspectOutflowItem={(o) =>
                 setSelectedOutflowOrigin({
                   label: o.label,

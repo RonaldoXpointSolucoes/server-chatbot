@@ -1223,7 +1223,11 @@ export function CashMetricDetailModal({ metricKey, result, onClose }: CashMetric
               reason?: string;
               details?: string;
               operator?: string;
+              removalCategory?: string;
+              removalCategoryLabel?: string;
+              isOperationalOrInternal?: boolean;
             }>) || [];
+            const deliveryFeeByOrigin = (detail.deliveryFeeByOrigin as Record<string, number>) || {};
             const deliveryOrders = (detail.deliveryOrders as Array<{
               id: string;
               orderNumber: string;
@@ -1277,6 +1281,15 @@ export function CashMetricDetailModal({ metricKey, result, onClose }: CashMetric
                         ? `${deliveryCount} entrega(s) • Média ${formatCents(avgDeliveryFeeCents)}/ped`
                         : 'Total apurado no fechamento'}
                     </p>
+                    {Object.keys(deliveryFeeByOrigin).length > 0 && (
+                      <div className="flex flex-wrap gap-1 mt-1.5">
+                        {Object.entries(deliveryFeeByOrigin).map(([org, cents]) => (
+                          <span key={org} className="px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-[#111b21] text-[9.5px] font-bold text-slate-700 dark:text-[#d1d7db]">
+                            {org}: {formatCents(cents)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <div className="rounded-2xl bg-slate-50 dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] p-3.5">
                     <p className="text-[10px] font-black uppercase text-slate-500">Taxa Serviço Casa (10%)</p>
@@ -1368,6 +1381,11 @@ export function CashMetricDetailModal({ metricKey, result, onClose }: CashMetric
                                 <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-800 dark:text-amber-200 font-black">
                                   {fr.module || 'MESA'} #{fr.orderNumber}
                                 </span>
+                                {fr.removalCategoryLabel && (
+                                  <span className={`px-2 py-0.5 rounded-full text-[9.5px] font-black ${fr.isOperationalOrInternal ? 'bg-slate-500/15 text-slate-600 dark:text-slate-300' : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'}`}>
+                                    {fr.removalCategoryLabel}
+                                  </span>
+                                )}
                                 <span className="font-bold text-slate-900 dark:text-white">{fr.product}</span>
                               </div>
                               <p className="text-amber-800 dark:text-amber-200">
@@ -1491,10 +1509,19 @@ export function CashMetricDetailModal({ metricKey, result, onClose }: CashMetric
                     </p>
                   </div>
                   <div className="rounded-2xl bg-cyan-500/10 border border-cyan-500/25 p-4">
-                    <p className="text-[10px] font-black uppercase text-cyan-600 dark:text-cyan-400">Ticket Médio / Pessoa</p>
-                    <p className="text-xl font-black text-cyan-600 dark:text-cyan-400 tabular-nums mt-0.5">
-                      {formatCents(Number(detail.averageTicketCents || 0))}/p
+                    <p className="text-[10px] font-black uppercase text-cyan-600 dark:text-cyan-400">
+                      {Number(detail.mesaAverageTicketPerGuestCents || 0) > 0 ? 'Ticket Salão (Mesa/Pessoa)' : 'Ticket Médio / Pessoa'}
                     </p>
+                    <p className="text-xl font-black text-cyan-600 dark:text-cyan-400 tabular-nums mt-0.5">
+                      {formatCents(Number(detail.mesaAverageTicketPerGuestCents || detail.averageTicketCents || 0))}/p
+                    </p>
+                    {Number(detail.overallAverageTicketPerGuestCents || 0) > 0 &&
+                      Number(detail.mesaAverageTicketPerGuestCents || 0) > 0 &&
+                      Number(detail.overallAverageTicketPerGuestCents) !== Number(detail.mesaAverageTicketPerGuestCents) && (
+                        <p className="text-[10px] text-slate-500 dark:text-[#8696a0] tabular-nums mt-0.5">
+                          Geral (c/ Delivery): {formatCents(Number(detail.overallAverageTicketPerGuestCents))}/p
+                        </p>
+                      )}
                   </div>
                   <div className="rounded-2xl bg-slate-50 dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] p-4">
                     <p className="text-[10px] font-black uppercase text-slate-500">Faturamento Base</p>

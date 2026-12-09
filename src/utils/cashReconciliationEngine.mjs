@@ -1,4 +1,4 @@
-import { classifyOfxCredit, DEFAULT_FORMULA_CONFIG } from './cashFormulaRules.mjs';
+import { classifyOfxCredit, DEFAULT_FORMULA_CONFIG, normalizeAsciiUpper } from './cashFormulaRules.mjs';
 import { addDaysIso } from './cashFileParsers.mjs';
 import { assessCashReportCompleteness } from './cashReportCompleteness.mjs';
 import {
@@ -1787,6 +1787,7 @@ function buildPeriodDiagnostics({
   sysPix = 0,
   realCartaoCents = 0,
   realPixCents = 0,
+  pixComposition = null,
   cardSysCount,
   sysPendentes,
   basePendentesCents = null,
@@ -2157,6 +2158,33 @@ function buildPeriodDiagnostics({
     }
   }
 
+  for (const ctrl of cegoCtrlRows) {
+    const meth = String(ctrl?.method || '').trim().toUpperCase();
+    if (!meth || meth.includes('DINHEIRO')) continue;
+    const ctrlDiff = Number(ctrl?.diffCents || 0);
+    if (Math.abs(ctrlDiff) >= 100) {
+      validationWarnings.push({
+        code: 'blind_close_control_diff',
+        severity: 'warning',
+        title: `Caixa Cego CONTROLE divergiu em ${meth} (${ctrlDiff < 0 ? '-' : '+'}${formatBrlDiagnostic(Math.abs(ctrlDiff))})`,
+        message: `Na conferência cega (.txt), o operador informou ${formatBrlDiagnostic(ctrl.informadoCents)} contra ${formatBrlDiagnostic(ctrl.sistemaCents)} do sistema em ${meth}.`
+      });
+    }
+  }
+
+  if (
+    pixComposition?.pagoOnlineEmbeddedInPix &&
+    ofxFiles.length > 0 &&
+    Number(sysPix || 0) - Number(realPixCents || 0) >= Number(pixComposition.pagoOnlinePixCents || 0) - 500
+  ) {
+    validationWarnings.push({
+      code: 'pago_online_embedded_in_pix',
+      severity: 'warning',
+      title: `PAGO ONLINE PIX (${formatBrlDiagnostic(pixComposition.pagoOnlinePixCents)}) embutido na linha PIX`,
+      message: `A RelConferencia zerou "Pago Online" (R$ 0,00) e somou os ${formatBrlDiagnostic(pixComposition.pagoOnlinePixCents)} de GastroFood Pago Online dentro do total de PIX. Se esses pedidos caem por repasse consolidado/carteira e não PIX unitário no OFX, explicam a diferença em PIX.`
+    });
+  }
+
   return {
     targetStartDate: periodSpec.targetStartDate,
     targetEndDate: periodSpec.targetEndDate,
@@ -2320,18 +2348,32 @@ export function runCashReconciliation({
     outros: 0
   };
   let cardSysCount = 0;
+  let pagtoNpPixCents = 0;
+  let pagoOnlinePixCents = 0;
+  let regularPixCents = 0;
+  let mesaPdvSalesCents = 0;
 
   for (const [idx, row] of (pdvFile?.rows || []).entries()) {
     const cat = row.category || 'outros';
+    const isPendingSettlement = normalizeAsciiUpper(row.modulo || '').includes('PAGTO NP');
+    const modUpperPdv = normalizeAsciiUpper(row.modulo || '');
     if (cat === 'dinheiro') pdvTotals.dinheiro += row.amountCents;
-    else if (cat === 'pix') pdvTotals.pix += row.amountCents;
-    else if (cat === 'cartao') pdvTotals.cartao += row.amountCents;
+    else if (cat === 'pix') {
+      pdvTotals.pix += row.amountCents;
+      if (isPendingSettlement) pagtoNpPixCents += row.amountCents;
+      else if (row.subType === 'pago_online_pix') pagoOnlinePixCents += row.amountCents;
+      else regularPixCents += row.amountCents;
+    } else if (cat === 'cartao') pdvTotals.cartao += row.amountCents;
     else if (cat === 'pendente') pdvTotals.pendente += row.amountCents;
     else if (cat === 'ifood') pdvTotals.ifood += row.amountCents;
     else if (cat === 'ticket') pdvTotals.ticket += row.amountCents;
     else if (row.subType === 'consumo_interno') pdvTotals.consumoInterno += row.amountCents;
     else if (row.subType === 'sem_bandeira') pdvTotals.semBandeira += row.amountCents;
     else pdvTotals.outros += row.amountCents;
+
+    if (modUpperPdv.includes('MESA')) {
+      mesaPdvSalesCents += Number(row.amountCents || 0);
+    }
 
     if (row.amountCents > 0) {
       if (cat === 'cartao') cardSysCount += 1;
@@ -2340,7 +2382,7 @@ export function runCashReconciliation({
         side: 'system',
         source: 'pdv',
         category: cat,
-        subCategory: row.subType || cat,
+        subCategory: isPendingSettlement ? 'pagto_np' : (row.subType || cat),
         amountCents: row.amountCents,
         netAmountCents: row.amountCents,
         feeCents: 0,
@@ -2359,7 +2401,8 @@ export function runCashReconciliation({
           administradora: row.administradora,
           recebidoEmBranco: Boolean(row.recebidoEmBranco),
           changeCents: row.changeCents || 0,
-          descontoCasaCents: row.descontoCasaCents || 0
+          descontoCasaCents: row.descontoCasaCents || 0,
+          isPendingSettlement
         }
       });
     }
@@ -2378,7 +2421,7 @@ export function runCashReconciliation({
     }
   }
 
-  // Vincular clientes devedores do fechamento TXT aos lançamentos "Pendentes" do PDV pelo valor exato
+  // Vincular clientes devedores do fechamento TXT aos lançamentos "Pendentes" e quitações "PAGTO NP" do PDV pelo valor exato
   const pendingDebtorsList = txtFile?.summary?.pendingDebtors || [];
   if (pendingDebtorsList.length > 0) {
     const debtorsBySystemId = linkPendingDebtorsToSystemItems({
@@ -2388,6 +2431,26 @@ export function runCashReconciliation({
     for (const sys of systemItems) {
       if (debtorsBySystemId[sys.id]) {
         sys.metadata = { ...(sys.metadata || {}), ...debtorsBySystemId[sys.id] };
+      }
+    }
+  }
+  const receivedPendingList = txtFile?.summary?.receivedPendingPayments || [];
+  if (receivedPendingList.length > 0) {
+    for (const sys of systemItems) {
+      if (!sys.metadata?.isPendingSettlement) continue;
+      const matches = receivedPendingList.filter((rp) => Number(rp?.amountCents || 0) === sys.amountCents);
+      if (matches.length === 1) {
+        sys.metadata = {
+          ...(sys.metadata || {}),
+          debtorName: matches[0].debtor,
+          debtorMatchType: 'pending_settlement'
+        };
+      } else if (matches.length > 1) {
+        sys.metadata = {
+          ...(sys.metadata || {}),
+          debtorCandidates: matches.map((m) => m.debtor),
+          debtorMatchType: 'ambiguous_settlement'
+        };
       }
     }
   }
@@ -3611,6 +3674,21 @@ export function runCashReconciliation({
   // Correlação e Auditoria Completa (7 DataDivas + 3 Banco)
   const reportCompleteness = assessCashReportCompleteness(parsedFiles, companyRoutineProfile);
 
+  const relConfPagoOnlineCents = relSys.pago_online !== undefined ? Number(relSys.pago_online) : null;
+  const pixComposition = {
+    regularPixCents,
+    pagoOnlinePixCents,
+    pagtoNpPixCents,
+    totalPdvPixCents: regularPixCents + pagoOnlinePixCents + pagtoNpPixCents,
+    relConfPagoOnlineCents,
+    pagoOnlineEmbeddedInPix:
+      pagoOnlinePixCents > 0 &&
+      (relConfPagoOnlineCents === null || relConfPagoOnlineCents === 0) &&
+      Number(relSys.pix ?? sysPix) >= pagoOnlinePixCents
+  };
+  const blindControlDiffs = (Array.isArray(summaryTxtFile?.summary?.controleRows) ? summaryTxtFile.summary.controleRows : [])
+    .filter((r) => !String(r?.method || '').toUpperCase().includes('DINHEIRO') && Math.abs(Number(r?.diffCents || 0)) >= 5);
+
   const referenceDate = periodSpec.targetStartDate;
   const periodDiagnostics = buildPeriodDiagnostics({
     periodSpec,
@@ -3643,6 +3721,7 @@ export function runCashReconciliation({
     sysPix,
     realCartaoCents,
     realPixCents,
+    pixComposition,
     cardSysCount,
     sysPendentes,
     basePendentesCents,
@@ -3656,9 +3735,16 @@ export function runCashReconciliation({
     cancelledFile?.summary?.totalCancelledCents || txtSum.canceladosCents || 0;
   const effectiveDiscountsCents =
     txtSum.descontosCents ||
+    txtSum.descontoCents ||
     summaryTxtFile?.summary?.descontosCents ||
+    summaryTxtFile?.summary?.desconto10Cents ||
     discountsFile?.summary?.totalDiscountCents ||
     0;
+  const discountsRepresentFeeRemovalsOnly = Boolean(auditInsights.discountsRepresentFeeRemovalsOnly);
+  const phantomDiscountCents = Number(auditInsights.phantomDiscountCents || 0);
+  const effectiveProductDiscountsCents = discountsRepresentFeeRemovalsOnly
+    ? 0
+    : Number(auditInsights.effectiveProductDiscountsCents ?? effectiveDiscountsCents);
 
   return {
     referenceDate,
@@ -3730,6 +3816,9 @@ export function runCashReconciliation({
       internalConsumptionCents: txtSum.consumoInternoCents || summaryTxtFile?.summary?.consumoInternoCents || pdvTotals.consumoInterno,
       internalConsumptionCostCents: Number(summaryTxtFile?.summary?.consumoInternoCustoCents || auditInsights.internalConsumptionCostCents || 0),
       discountsCents: effectiveDiscountsCents,
+      effectiveProductDiscountsCents,
+      discountsRepresentFeeRemovalsOnly,
+      phantomDiscountCents,
       deliveryFeeCents: txtSum.taxaEntregaCents || 0,
       serviceFeeCents: txtSum.taxaCasaCents || 0,
       fiscalCouponsCount: Number(txtSum.cuponsQtd || 0),
@@ -3740,9 +3829,22 @@ export function runCashReconciliation({
       shiftStartTime: String(txtSum.startTime || ''),
       shiftEndTime: String(txtSum.endTime || ''),
       pendingDebtors: txtSum.pendingDebtors || [],
+      receivedPendingPayments: receivedPendingList,
+      receivedPendingTotalCents: txtSum.receivedPendingTotalCents || pagtoNpPixCents,
       guestCount: txtSum.guestCount || 0,
-      averageTicketCents: txtSum.guestCount > 0 ? Math.round((pdvTotals.pix + pdvTotals.cartao + pdvTotals.dinheiro) / txtSum.guestCount) : 0,
+      mesaAverageTicketPerGuestCents:
+        Number(txtSum.mesaAvgTicketPerGuestCents || 0) > 0
+          ? Number(txtSum.mesaAvgTicketPerGuestCents)
+          : (txtSum.guestCount > 0 && mesaPdvSalesCents > 0 ? Math.round(mesaPdvSalesCents / txtSum.guestCount) : 0),
+      overallAverageTicketPerGuestCents:
+        txtSum.guestCount > 0 ? Math.round((pdvTotals.pix + pdvTotals.cartao + pdvTotals.dinheiro) / txtSum.guestCount) : 0,
+      averageTicketCents:
+        Number(txtSum.mesaAvgTicketPerGuestCents || 0) > 0
+          ? Number(txtSum.mesaAvgTicketPerGuestCents)
+          : (txtSum.guestCount > 0 ? Math.round((pdvTotals.pix + pdvTotals.cartao + pdvTotals.dinheiro) / txtSum.guestCount) : 0),
       pixBreakdown,
+      pixComposition,
+      blindControlDiffs,
       cardBreakdown
     }
   };

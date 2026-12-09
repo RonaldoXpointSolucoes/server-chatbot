@@ -35,7 +35,8 @@ import {
   CashSuggestion,
   ParsedCashFileResult,
   SavedCashFilePassword,
-  formatCents
+  formatCents,
+  getPrimaryDrawerDiagnosisText
 } from '../../types/cashReconciliation';
 import { CashRuleRow, type CashSessionRow } from '../../services/cashReconciliationService';
 import { filterVisibleFormulaRules } from '../../utils/cashFilePasswordHelper.mjs';
@@ -589,7 +590,10 @@ export function CashReconciliationWorkbench({
                           : 'Fundo de Caixa Inicial R$ 0,00'}
                       </div>
                       <p className="text-slate-700 dark:text-[#d1d7db] leading-snug">
-                        {drawer.drawerDiagnosis.reasons[0] || 'Saídas do turno superam o dinheiro em caixa sem fundo inicial.'}
+                        {getPrimaryDrawerDiagnosisText(
+                          drawer.drawerDiagnosis.reasons,
+                          'Saídas do turno superam o dinheiro em caixa sem fundo inicial.'
+                        )}
                       </p>
                       {drawer.drawerDiagnosis.previousSession && drawer.drawerDiagnosis.previousSession.cashSangriaCents > 0 && !drawer.drawerDiagnosis.fundoAppliedViaOverride && (
                         <button
@@ -2195,13 +2199,98 @@ function SavedFilePasswordsCard({
 }
 
 function CashAuditInsightsSection({ insights }: { insights: CashAuditInsights }) {
+  const criticalAlerts = insights.criticalAlerts;
+  const hasCriticalAlerts = Boolean(criticalAlerts && criticalAlerts.totalCount > 0);
+  const feeCategoryBadgeClass = (cat?: string) => {
+    if (cat === 'internal_staff') return 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-400/30';
+    if (cat === 'pending_staff') return 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-400/30';
+    if (cat === 'operational_adjustment') return 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-400/30';
+    return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30';
+  };
+
   return (
     <div className="space-y-4">
-      {(insights.reopenedTables.length > 0 || insights.feeRemovals.length > 0 || insights.zeroPdvReceipts.length > 0) && (
+      {(insights.reopenedTables.length > 0 || insights.feeRemovals.length > 0 || insights.zeroPdvReceipts.length > 0 || hasCriticalAlerts) && (
         <div className="rounded-2xl border border-rose-500/25 bg-rose-500/5 p-4 space-y-3">
-          <h4 className="font-black uppercase text-[11px] text-rose-600 dark:text-rose-400">
-            Superpoderes de Auditoria — Alertas de Caixa & Risco Operacional
-          </h4>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="font-black uppercase text-[11px] text-rose-600 dark:text-rose-400">
+              Superpoderes de Auditoria — Alertas de Caixa & Risco Operacional
+            </h4>
+            {insights.discountsRepresentFeeRemovalsOnly && (
+              <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-[10px] font-bold text-cyan-700 dark:text-cyan-200">
+                Descontos 10% do TXT ({formatCents(insights.phantomDiscountCents || 0)}) são isenções de taxa de serviço (não deduzem produto)
+              </span>
+            )}
+          </div>
+
+          {hasCriticalAlerts && criticalAlerts && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              {criticalAlerts.blankOperatorBatches.length > 0 && (
+                <div className="rounded-xl bg-white dark:bg-[#111b21] border border-amber-500/30 p-3 space-y-1.5">
+                  <p className="font-black text-amber-600 dark:text-amber-400 text-[11px] uppercase">
+                    Terminais sem Operador Vinculado ({criticalAlerts.blankOperatorBatches.length})
+                  </p>
+                  {criticalAlerts.blankOperatorBatches.map((b, i) => (
+                    <div key={i} className="rounded-lg bg-amber-500/10 border border-amber-500/20 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-bold text-slate-800 dark:text-white truncate">
+                        {b.terminal} ({b.count} lançamentos s/ operador)
+                      </span>
+                      <strong className="tabular-nums text-amber-700 dark:text-amber-300 shrink-0">{formatCents(b.totalCents)}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {criticalAlerts.rapidPdvDuplicates.length > 0 && (
+                <div className="rounded-xl bg-white dark:bg-[#111b21] border border-rose-500/30 p-3 space-y-1.5">
+                  <p className="font-black text-rose-600 dark:text-rose-400 text-[11px] uppercase">
+                    Possíveis Duplicidades Rápidas no PDV ≤ 15s ({criticalAlerts.rapidPdvDuplicates.length})
+                  </p>
+                  {criticalAlerts.rapidPdvDuplicates.map((d, i) => (
+                    <div key={i} className="rounded-lg bg-rose-500/10 border border-rose-500/20 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="truncate text-slate-800 dark:text-white">
+                        <strong>{d.module} #{d.orderNumber}</strong> • {d.timeA} vs {d.timeB} ({d.gapSeconds}s • {d.paymentA || '-'})
+                      </span>
+                      <strong className="tabular-nums text-rose-600 dark:text-rose-300 shrink-0">{formatCents(d.amountCents)}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {criticalAlerts.manualAdjustmentItems.length > 0 && (
+                <div className="rounded-xl bg-white dark:bg-[#111b21] border border-cyan-500/30 p-3 space-y-1.5">
+                  <p className="font-black text-cyan-600 dark:text-cyan-400 text-[11px] uppercase">
+                    Itens Coringa / Ajuste Manual de Valor ({criticalAlerts.manualAdjustmentItems.length})
+                  </p>
+                  {criticalAlerts.manualAdjustmentItems.map((m, i) => (
+                    <div key={i} className="rounded-lg bg-cyan-500/10 border border-cyan-500/20 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="truncate text-slate-800 dark:text-white">
+                        <strong>{m.module} #{m.orderNumber}</strong> • {m.product}
+                      </span>
+                      <strong className="tabular-nums text-cyan-700 dark:text-cyan-300 shrink-0">{formatCents(m.totalCents)}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {criticalAlerts.changeAnomalies.length > 0 && (
+                <div className="rounded-xl bg-white dark:bg-[#111b21] border border-indigo-500/30 p-3 space-y-1.5">
+                  <p className="font-black text-indigo-600 dark:text-indigo-400 text-[11px] uppercase">
+                    Anomalias de Troco / Recebido ({criticalAlerts.changeAnomalies.length})
+                  </p>
+                  {criticalAlerts.changeAnomalies.slice(0, 6).map((c, i) => (
+                    <div key={i} className="rounded-lg bg-indigo-500/10 border border-indigo-500/20 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="truncate text-slate-800 dark:text-white">
+                        <strong>{c.module} #{c.orderNumber}</strong> • {c.reason} (Ped: {formatCents(c.amountCents)})
+                      </span>
+                      <strong className="tabular-nums text-indigo-600 dark:text-indigo-300 shrink-0">Troco {formatCents(c.changeCents)}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
             {insights.reopenedTables.length > 0 && (
               <div className="rounded-xl bg-white dark:bg-[#111b21] border border-rose-500/20 p-3 space-y-2">
@@ -2245,25 +2334,49 @@ function CashAuditInsightsSection({ insights }: { insights: CashAuditInsights })
             {insights.zeroPdvReceipts.length > 0 && (
               <div className="rounded-xl bg-white dark:bg-[#111b21] border border-amber-500/20 p-3 space-y-1.5">
                 <p className="font-black text-amber-600 dark:text-amber-400 text-[11px] uppercase">
-                  Recebimentos Zerados R$ 0,00 ({insights.zeroPdvReceipts.length})
+                  Recebimentos Zerados R$ 0,00 ({insights.zeroPdvReceipts.length}
+                  {criticalAlerts ? ` • ${criticalAlerts.suspiciousZeroReceiptsCount} suspeito(s)` : ''})
                 </p>
                 {insights.zeroPdvReceipts.map((z, i) => (
-                  <p key={i} className="text-slate-700 dark:text-[#d1d7db] text-[11px]">• {z.rawText}</p>
+                  <div key={i} className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-slate-700 dark:text-[#d1d7db] truncate">• {z.rawText}</span>
+                    {z.isOperationalNoteOnly ? (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[9.5px] font-black shrink-0">
+                        Nota Operacional
+                      </span>
+                    ) : (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[9.5px] font-black shrink-0">
+                        Verificar
+                      </span>
+                    )}
+                  </div>
                 ))}
               </div>
             )}
           </div>
           {insights.feeRemovals.length > 0 && (
             <div className="rounded-xl bg-white dark:bg-[#111b21] border border-amber-500/20 p-3 space-y-1.5">
-              <p className="font-black text-amber-600 dark:text-amber-400 text-[11px] uppercase">
-                Remoções de Taxa de Serviço 10% ({insights.feeRemovals.length} item(ns))
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-black text-amber-600 dark:text-amber-400 text-[11px] uppercase">
+                  Remoções de Taxa de Serviço 10% ({insights.feeRemovals.length} item(ns))
+                </p>
+                {criticalAlerts && (
+                  <span className="text-[10.5px] font-bold text-slate-500 dark:text-[#8696a0]">
+                    {criticalAlerts.feeRemovalsCustomerCount} atraso(s) real(is) • {criticalAlerts.feeRemovalsInternalCount} interno/equipe
+                  </span>
+                )}
+              </div>
               <div className="divide-y divide-slate-100 dark:divide-[#2a3942] max-h-48 overflow-y-auto">
                 {insights.feeRemovals.slice(0, 12).map((fr, i) => (
-                  <div key={i} className="py-1 flex items-center justify-between gap-2 text-[11px]">
-                    <span className="truncate">
-                      <strong>{fr.module || 'MESA'} {fr.orderNumber}</strong> • {fr.product} ({fr.reason || '-'})
-                    </span>
+                  <div key={i} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className={`px-1.5 py-0.5 rounded border text-[9.5px] font-black shrink-0 ${feeCategoryBadgeClass(fr.removalCategory)}`}>
+                        {fr.removalCategoryLabel || 'Isenção 10%'}
+                      </span>
+                      <span className="truncate">
+                        <strong>{fr.module || 'MESA'} {fr.orderNumber}</strong> • {fr.product} ({fr.reason || '-'})
+                      </span>
+                    </div>
                     <span className="text-slate-500 shrink-0">Op: {fr.operator || '-'}</span>
                   </div>
                 ))}

@@ -209,6 +209,11 @@ export function CashOwnerIntelligencePanel({
           subGroups={intel.menuEngineering.subGroups}
           topProducts={intel.menuEngineering.topProducts}
           channels={intel.menuEngineering.channels}
+          realChannels={intel.menuEngineering.realChannels}
+          selfServiceSharePct={intel.menuEngineering.selfServiceSharePct}
+          digitalChannelSharePct={intel.menuEngineering.digitalChannelSharePct}
+          hasGenericGroupWarning={intel.menuEngineering.hasGenericGroupWarning}
+          comboIntelligence={intel.menuEngineering.comboIntelligence}
           complementsCents={intel.menuEngineering.complementsCents}
           complementsSharePct={intel.menuEngineering.complementsSharePct}
           complementsByWaiter={intel.menuEngineering.complementsByWaiter}
@@ -221,6 +226,7 @@ export function CashOwnerIntelligencePanel({
           terminals={intel.fraudRadar.terminals}
           reopenedTablesCount={intel.fraudRadar.reopenedTablesCount}
           zeroPdvReceiptsCount={intel.fraudRadar.zeroPdvReceiptsCount}
+          criticalAlerts={intel.fraudRadar.criticalAlerts}
         />
       )}
 
@@ -237,6 +243,7 @@ export function CashOwnerIntelligencePanel({
             totalOutflowsCents={intel.outflowsInsights.totalOperationalOutflowsCents}
             byCategory={intel.outflowsInsights.byCategory}
             topOutflows={intel.outflowsInsights.topOutflows}
+            staffAccountLedger={intel.staffAccountLedger}
             onInspectOutflowItem={(o) =>
               setSelectedOutflowOrigin({
                 label: o.label,

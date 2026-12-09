@@ -920,10 +920,21 @@ function parseFechamentoTxt(text) {
     descontosCents: 0,
     taxaCasaCents: 0,
     guestCount: 0,
+    mesaAvgTicketPerGuestCents: 0,
     canceladosQty: 0,
     canceladosCents: 0,
     cancelledItems: [],
     pendingDebtors: [],
+    receivedPendingPayments: [],
+    receivedPendingTotalCents: 0,
+    movPaymentBreakdown: [],
+    moduleTotals: [],
+    waiterSummary: [],
+    groupTotals: [],
+    comboItemsSummary: [],
+    entradasBreakdown: [],
+    entradasTotalCents: 0,
+    resumoGeralCents: 0,
     cuponsQtd: 0,
     cuponsCents: 0,
     fundoCaixaCents: 0,
@@ -959,12 +970,19 @@ function parseFechamentoTxt(text) {
       operatorName = line.split(':').slice(1).join(':').trim();
     }
 
-    if (upper === 'OUTROS TOTAIS') section = 'OUTROS';
-    else if (upper.startsWith('PRODUTOS CANCELADOS')) section = 'CANCELADOS';
-    else if (upper.startsWith('VENDAS PENDENTES')) section = 'PENDENTES';
-    else if (upper.startsWith('CUPONS FISCAIS')) section = 'CUPONS';
-    else if (upper.startsWith('ENTRADAS NO TOTAL')) section = 'ENTRADAS';
-    else if (upper.startsWith('SAIDAS NO TOTAL')) section = 'SAIDAS';
+    if (/^MOV\.?\s*CAIXA\b/.test(upper)) { section = 'MOV_CAIXA'; continue; }
+    else if (upper === 'OUTROS TOTAIS') { section = 'OUTROS'; continue; }
+    else if (upper.startsWith('TOTAIS POR MODULO')) { section = 'MODULOS'; continue; }
+    else if (upper.startsWith('GARCON') && upper.includes('ATEND')) { section = 'GARCONS'; continue; }
+    else if (upper.startsWith('IMPRESSAO INDIVIDUAL GRUPOS')) { section = 'GRUPOS'; continue; }
+    else if (upper.startsWith('PRODUTOS VENDIDOS')) { section = 'PRODUTOS_VENDIDOS'; continue; }
+    else if (upper.startsWith('ITENS COMBO')) { section = 'ITENS_COMBO'; continue; }
+    else if (upper.startsWith('RECEBIMENTO DE PENDENCIAS')) { section = 'RECEB_PENDENCIAS'; continue; }
+    else if (upper.startsWith('PRODUTOS CANCELADOS')) { section = 'CANCELADOS'; continue; }
+    else if (upper.startsWith('VENDAS PENDENTES')) { section = 'PENDENTES'; continue; }
+    else if (upper.startsWith('CUPONS FISCAIS')) { section = 'CUPONS'; continue; }
+    else if (upper.startsWith('ENTRADAS NO TOTAL')) { section = 'ENTRADAS'; continue; }
+    else if (upper.startsWith('SAIDAS NO TOTAL')) { section = 'SAIDAS'; continue; }
     else if (upper.startsWith('RESUMO:') || upper.startsWith('SALDO DINHEIRO')) section = 'RESUMO';
 
     const extractTrailingMoney = (ln) => {
@@ -975,17 +993,119 @@ function parseFechamentoTxt(text) {
       return parseMoneyToCents(tok);
     };
 
-    if (upper.includes('VENDAS NO GERAL')) summary.vendasNoGeralCents = extractTrailingMoney(line);
-    else if (upper.includes('CONSUMO INTERNO')) summary.consumoInternoCents = extractTrailingMoney(line);
-    else if (upper.includes('TAXA ENTREGA DELIVERY')) summary.taxaEntregaCents = extractTrailingMoney(line);
-    else if (upper.includes('NOTA PENDENTE')) summary.notaPendenteCents = extractTrailingMoney(line);
-    else if (upper.includes('DESCONTO')) summary.descontosCents = extractTrailingMoney(line);
-    else if (upper.includes('TAXA S. CASA')) summary.taxaCasaCents = extractTrailingMoney(line);
-    else if (upper.includes('QUANTIDADE PESSOAS MESA')) {
-      const m = line.match(/(\d+)\s*$/);
-      if (m) summary.guestCount = Number(m[1]);
-    } else if (upper.includes('FUNDO DE CAIXA')) summary.fundoCaixaCents = extractTrailingMoney(line);
-    else if (upper.includes('SALDO DINHEIRO')) summary.saldoDinheiroCents = extractTrailingMoney(line);
+    const isGlobalOrOutros = section === '' || section === 'MOV_CAIXA' || section === 'OUTROS' || section === 'RESUMO' || section === 'ENTRADAS';
+    if (isGlobalOrOutros) {
+      if (upper.includes('VENDAS NO GERAL')) {
+        summary.vendasNoGeralCents = extractTrailingMoney(line);
+        if (section === 'MOV_CAIXA') section = '';
+      } else if (upper.includes('CONSUMO INTERNO')) summary.consumoInternoCents = extractTrailingMoney(line);
+      else if (upper.includes('TAXA ENTREGA DELIVERY')) summary.taxaEntregaCents = extractTrailingMoney(line);
+      else if (upper.includes('NOTA PENDENTE')) summary.notaPendenteCents = extractTrailingMoney(line);
+      else if (upper.includes('DESCONTO')) summary.descontosCents = extractTrailingMoney(line);
+      else if (upper.includes('TAXA S. CASA')) summary.taxaCasaCents = extractTrailingMoney(line);
+      else if (upper.includes('QUANTIDADE PESSOAS MESA')) {
+        const m = line.match(/(\d+)\s*$/);
+        if (m) summary.guestCount = Number(m[1]);
+      } else if (upper.includes('MESAS PESSOAS')) {
+        summary.mesaAvgTicketPerGuestCents = extractTrailingMoney(line);
+      } else if (upper.includes('FUNDO DE CAIXA')) {
+        summary.fundoCaixaCents = extractTrailingMoney(line);
+      } else if (upper.startsWith('RESUMO:') || upper.includes('RESUMO: GERAL')) {
+        summary.resumoGeralCents = extractTrailingMoney(line);
+      } else if (upper.includes('SALDO DINHEIRO')) {
+        summary.saldoDinheiroCents = extractTrailingMoney(line);
+      }
+    }
+
+    if (section === 'MOV_CAIXA') {
+      const pm = line.match(/^([A-Z0-9\s./()-]+?)\.{2,}:\s*(-?[\d.,-]+)\s*$/i);
+      if (pm && !upper.includes('VENDAS NO GERAL')) {
+        const label = pm[1].replace(/\.+$/, '').trim();
+        const amountCents = extractTrailingMoney(line);
+        const norm = normalizePdvPayment(label, label);
+        summary.movPaymentBreakdown.push({
+          label,
+          amountCents,
+          category: norm.category,
+          subType: norm.subType
+        });
+      }
+    } else if (section === 'MODULOS') {
+      if (!line.startsWith('-') && !line.startsWith('=') && !upper.startsWith('MODULO')) {
+        const mm = line.match(/^([A-ZÀ-Ú0-9\s._/-]+?)\s+(\d+)\s+([\d.,]+)\s*$/i);
+        if (mm) {
+          summary.moduleTotals.push({
+            module: mm[1].trim(),
+            qty: Number(mm[2]),
+            amountCents: parseMoneyToCents(mm[3])
+          });
+        }
+      }
+    } else if (section === 'GARCONS') {
+      if (!line.startsWith('-') && !line.startsWith('=') && !upper.includes('ATEND')) {
+        if (/^[\d.,\s]+$/.test(line)) {
+          section = '';
+        } else {
+          const gm = line.match(/^(.+?)\s+([\d.,]+)\s+([\d.,]+)\s+([\d.,]+)\s*$/);
+          if (gm && !/TOTAL/i.test(gm[1])) {
+            summary.waiterSummary.push({
+              waiter: gm[1].trim(),
+              salesCents: parseMoneyToCents(gm[2]),
+              discountCents: parseMoneyToCents(gm[3]),
+              commissionCents: parseMoneyToCents(gm[4])
+            });
+          }
+        }
+      }
+    } else if (section === 'GRUPOS') {
+      if (!line.startsWith('-') && !line.startsWith('=') && !upper.startsWith('DESCRICAO')) {
+        const grm = line.match(/^([A-ZÀ-Ú0-9\s._/-]+?)\s+(\d+)\s+([\d.,]+)\s*$/i);
+        if (grm) {
+          summary.groupTotals.push({
+            name: grm[1].trim(),
+            qty: Number(grm[2]),
+            amountCents: parseMoneyToCents(grm[3])
+          });
+        }
+      }
+    } else if (section === 'ITENS_COMBO') {
+      if (!line.startsWith('-') && !line.startsWith('=') && !upper.startsWith('DESCRICAO') && !upper.startsWith('TOTAL QUANT')) {
+        const cm = line.match(/^(.+?)\s+(\d+)\s*$/);
+        if (cm) {
+          summary.comboItemsSummary.push({
+            name: cm[1].trim(),
+            qty: Number(cm[2])
+          });
+        }
+      }
+    } else if (section === 'RECEB_PENDENCIAS') {
+      if (!line.startsWith('-') && !line.startsWith('=')) {
+        const rpm = line.match(/^(.+?)\s+(CART[AÃ]O|DINHEIRO|PIX|CR[EÉ]DITO|D[EÉ]BITO|TRANSFER[EÊ]NCIA|PENDENTE)\s+([\d.,]+\*?)$/i);
+        if (rpm) {
+          const amt = parseMoneyToCents(rpm[3]);
+          summary.receivedPendingPayments.push({
+            debtor: rpm[1].trim(),
+            method: rpm[2].trim(),
+            amountCents: amt
+          });
+        } else if (/^[\d.,]+\*?$/.test(line)) {
+          summary.receivedPendingTotalCents = parseMoneyToCents(line);
+        }
+      }
+    } else if (section === 'ENTRADAS') {
+      if (upper.startsWith('TOTAL GERAL')) {
+        summary.entradasTotalCents = extractTrailingMoney(line);
+        section = '';
+      } else if (!line.startsWith('-') && !line.startsWith('=')) {
+        const em = line.match(/^([A-Z0-9\s./()-]+?)(?:\.{2,})?:\s*(-?[\d.,-]+)\s*$/i);
+        if (em) {
+          summary.entradasBreakdown.push({
+            label: em[1].replace(/\.+$/, '').trim(),
+            amountCents: extractTrailingMoney(line)
+          });
+        }
+      }
+    }
 
     if (section === 'CANCELADOS') {
       if (upper.startsWith('TOTAL QUANT')) {
@@ -1058,6 +1178,9 @@ function parseFechamentoTxt(text) {
     }
   }
 
+  if (summary.receivedPendingTotalCents === 0 && summary.receivedPendingPayments.length > 0) {
+    summary.receivedPendingTotalCents = summary.receivedPendingPayments.reduce((s, r) => s + r.amountCents, 0);
+  }
   summary.storeName = storeName;
   summary.operatorName = operatorName;
   summary.startDate = periodDate;
@@ -1153,6 +1276,7 @@ function parseFechamentoResumoTxt(text) {
     pagamentoFornecedoresCents: 0,
     saldoFinalCents: 0,
     caixaDescontos: [],
+    cancelledRows: [],
     controleRows: [],
     controleTotalRow: null,
     mesasTransferidas: []
@@ -1200,6 +1324,43 @@ function parseFechamentoResumoTxt(text) {
     if (upper.includes('CONSUMO INTERNO CUSTO')) {
       const m = line.match(/(-?[\d.]+,\d{2})/);
       if (m) summary.consumoInternoCustoCents = Math.abs(parseMoneyToCents(m[1]));
+      continue;
+    }
+
+    if (section === 'CANCELAMENTO') {
+      if (upper.startsWith('TOTAL')) {
+        section = '';
+        continue;
+      }
+      if (!line.startsWith('-') && !line.startsWith('=') && !upper.startsWith('PEDIDO') && !upper.startsWith('CODIGO')) {
+        const cm = line.match(/^(\d+)\s+([A-Z0-9_-]+)\s+(\d{2}:\d{2}:\d{2})\s+([\d.,]+)$/i);
+        if (cm) {
+          summary.cancelledRows.push({
+            orderNumber: cm[1],
+            mod: cm[2],
+            timeStr: cm[3],
+            amountCents: parseMoneyToCents(cm[4]),
+            rawText: line
+          });
+        } else if (/\d,\d{2}/.test(line)) {
+          const fallbackAmt = line.match(/(-?[\d.]+,\d{2})\s*$/);
+          summary.cancelledRows.push({
+            orderNumber: '',
+            mod: '',
+            timeStr: (line.match(/(\d{2}:\d{2}:\d{2})/) || [])[1] || '',
+            amountCents: fallbackAmt ? Math.abs(parseMoneyToCents(fallbackAmt[1])) : 0,
+            rawText: line
+          });
+        }
+      }
+      continue;
+    }
+
+    if (section === 'OUTROS_DETALHES') {
+      if (upper.includes('PENDENTE') && summary.pendentesCents === 0) {
+        const pm = line.match(/(-?[\d.]+,\d{2}-?)\s*$/);
+        if (pm) summary.pendentesCents = Math.abs(parseMoneyToCents(pm[1]));
+      }
       continue;
     }
 
@@ -1269,6 +1430,9 @@ function parseFechamentoResumoTxt(text) {
     else if (upper.includes('SALDO FINAL')) summary.saldoFinalCents = cents;
   }
 
+  if (summary.receivedPendingTotalCents === 0 && summary.receivedPendingPayments.length > 0) {
+    summary.receivedPendingTotalCents = summary.receivedPendingPayments.reduce((s, r) => s + r.amountCents, 0);
+  }
   summary.storeName = storeName;
   summary.operatorName = operatorName;
   summary.turnLabel = turnLabel;
@@ -1296,6 +1460,7 @@ function parsePdvItensVendidosMatrix(rawMatrix, fmtMatrix) {
     unitCents: 'UNITARIO',
     totalCents: 'TOTAL',
     bonusCents: 'BONUS (R$)',
+    bonusPct: 'BONUS (%)',
     serviceFeeCents: 'TAXA SERVICO',
     discountCents: 'DESCONTO',
     orderNumber: 'NUMERO',
@@ -1334,6 +1499,8 @@ function parsePdvItensVendidosMatrix(rawMatrix, fmtMatrix) {
     const unitCents = parseMoneyToCents(col.unitCents !== -1 ? raw[col.unitCents] : undefined);
     const totalCents = parseMoneyToCents(col.totalCents !== -1 ? raw[col.totalCents] : undefined);
     const bonusCents = parseMoneyToCents(col.bonusCents !== -1 ? raw[col.bonusCents] : undefined);
+    const bonusPctRaw = Number(String((col.bonusPct !== -1 ? raw[col.bonusPct] : undefined) ?? 0).replace(',', '.'));
+    const bonusPct = Number.isFinite(bonusPctRaw) ? bonusPctRaw : 0;
     const serviceFeeCents = parseMoneyToCents(col.serviceFeeCents !== -1 ? raw[col.serviceFeeCents] : undefined);
     const discountCents = parseMoneyToCents(col.discountCents !== -1 ? raw[col.discountCents] : undefined);
     const orderNumber = col.orderNumber !== -1 ? String(fmt[col.orderNumber] ?? '').trim() : '';
@@ -1358,6 +1525,7 @@ function parsePdvItensVendidosMatrix(rawMatrix, fmtMatrix) {
       unitCents,
       totalCents,
       bonusCents,
+      bonusPct,
       serviceFeeCents,
       discountCents,
       group: col.group !== -1 ? String(fmt[col.group] ?? '').trim() : '',
@@ -1890,11 +2058,11 @@ export async function parseUploadedCashFile({
       return withAutoUnlockMeta(parseOfxText(trimmed, rulesConfig, fileName), baseDiag);
     }
 
-    if (/FECHAMENTO DE CAIXA/i.test(trimmed) && (/FATURAMENTO LIQUIDO/i.test(trimmed) || /CAIXA \/ DESCONTOS/i.test(trimmed))) {
+    if (/FECHAMENTO DE CAIXA/i.test(trimmed) && (/FATURAMENTO LIQUIDO/i.test(trimmed) || /CAIXA \/ DESCONTOS/i.test(trimmed) || /\bCONTROLE\b/i.test(trimmed))) {
       return withAutoUnlockMeta(parseFechamentoResumoTxt(trimmed), baseDiag);
     }
 
-    if (/MOVIMENTO FECHADO:/i.test(trimmed) || (/ENTRADAS NO TOTAL/i.test(trimmed) && /SAIDAS NO TOTAL/i.test(trimmed))) {
+    if (/MOVIMENTO FECHADO:/i.test(trimmed) || /\bMOV\.?\s*CAIXA\b/i.test(trimmed) || (/ENTRADAS NO TOTAL/i.test(trimmed) && /SAIDAS NO TOTAL/i.test(trimmed))) {
       return withAutoUnlockMeta(parseFechamentoTxt(trimmed), baseDiag);
     }
 

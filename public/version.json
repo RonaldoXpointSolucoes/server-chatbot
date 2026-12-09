@@ -1,5 +1,5 @@
 {
-  "version": "8.7.4",
-  "buildDate": "2026-12-09T20:26:44.582Z",
-  "summary": "Relatório Completo do Caixa Cego, Rastreador de Origem de Saídas/Sangrias, Diagnóstico de Gaveta Negativa (Fundo D-1) e Fix CORS WhatsApp (App v8.7.4)"
+  "version": "8.7.5",
+  "buildDate": "2026-12-09T23:37:11.271Z",
+  "summary": "Hotfix Crítico React Error #31 no Diagnóstico da Gaveta e BI Executivo (Combos, Canais Reais, Terminais & Conta Equipe) (App v8.7.5)"
 }

@@ -1457,6 +1457,8 @@ export function buildHealthMetricDetail(result = {}, metricKey = '') {
     metricKey: 'guests',
     guestCount: Number(metrics.guestCount || 0),
     averageTicketCents: Number(metrics.averageTicketCents || 0),
+    mesaAverageTicketPerGuestCents: Number(metrics.mesaAverageTicketPerGuestCents || metrics.averageTicketCents || 0),
+    overallAverageTicketPerGuestCents: Number(metrics.overallAverageTicketPerGuestCents || metrics.averageTicketCents || 0),
     revenueConsideredCents: pixSys + cardSys + cashSys,
     pendingCount: Array.isArray(metrics.pendingDebtors) ? metrics.pendingDebtors.length : 0,
     pendingCents: pendSys,
@@ -3301,4 +3303,41 @@ export function buildOutflowOriginReport(
     guidance
   };
 }
+
+export function normalizeDrawerDiagnosisReason(reason) {
+  if (typeof reason === 'string') {
+    return {
+      code: '',
+      title: reason.trim(),
+      detail: ''
+    };
+  }
+  if (reason && typeof reason === 'object') {
+    return {
+      code: String(reason.code ?? '').trim(),
+      title: String(reason.title ?? reason.label ?? reason.message ?? '').trim(),
+      detail: String(reason.detail ?? reason.description ?? '').trim()
+    };
+  }
+  return { code: '', title: '', detail: '' };
+}
+
+export function formatDrawerDiagnosisReason(reason, fallback = '') {
+  const { title, detail } = normalizeDrawerDiagnosisReason(reason);
+  if (title && detail) return `${title} — ${detail}`;
+  if (title) return title;
+  if (detail) return detail;
+  return String(fallback || '');
+}
+
+export function getPrimaryDrawerDiagnosisText(reasons, fallback = '') {
+  if (Array.isArray(reasons)) {
+    for (const r of reasons) {
+      const text = formatDrawerDiagnosisReason(r, '');
+      if (text) return text;
+    }
+  }
+  return String(fallback || '');
+}
+
 
