@@ -1,5 +1,5 @@
 {
-  "version": "8.7.7",
-  "buildDate": "2026-12-10T02:04:54.305Z",
-  "summary": "Resolução e Estorno de Vales/Saídas por Erro Operacional na Gaveta e Detecção Automática de Sobra Compatível (App v8.7.7)"
+  "version": "8.7.8",
+  "buildDate": "2026-12-10T21:40:25.217Z",
+  "summary": "Adequação Oficial API GastroFood (5 Etapas + Integração PDV DataDivas), Prevenção de Duplicidade Pós-Timeout, Retomada em Massa da IA Luna e Redirecionamento de Conexões no FlowBuilder (App v8.7.8 / Server v8.5.3)"
 }

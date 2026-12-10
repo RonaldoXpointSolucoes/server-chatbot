@@ -223,3 +223,112 @@ test('checkDatabaseOutboundDuplicate reproduz cenario real Arthur->Fabio (4 linh
     });
     assert.equal(distinctSend.duplicate, false);
 });
+
+test('Caso Samuel 13:06->13:07: bloqueia retry 57s depois tanto por mesmo clientMessageId quanto por flag isRetry=true mesmo com UUID novo, e calcula budget seguro do Fast-Path', async () => {
+    const mod = await import('../src/session-manager/outbound-dedup-guard.js');
+    assert.equal(typeof mod.resolveFastPathSendBudgetMs, 'function');
+
+    // Budget de Fast-Path deve garantir folga ampla abaixo do timeout HTTP do cliente (25s), limitando o total <= 14s
+    assert.equal(mod.resolveFastPathSendBudgetMs({ elapsedPreFlightMs: 1000 }), 9500);
+    assert.equal(mod.resolveFastPathSendBudgetMs({ elapsedPreFlightMs: 9000 }), 5000);
+    assert.equal(mod.resolveFastPathSendBudgetMs({ elapsedPreFlightMs: 13000 }), 3500);
+
+    const SAMUEL_JID = '554198058070@s.whatsapp.net';
+    const SAMUEL_BODY = '*Arthur de Sousa Santana:*\n\nCombinado então Samuel obrigado.';
+    const FIRST_UUID = '77d30f79-9642-472b-b869-95f7286efd77';
+    const RETRY_NEW_UUID = 'ab6d1935-6582-4c91-ba9e-3d3ca1be9337';
+
+    let now = new Date('2026-12-10T16:06:05.467Z').getTime();
+    const guard = createOutboundDedupGuard({ nowFn: () => now });
+
+    guard.markSent({
+        instanceId: INST_ID,
+        chatJid: SAMUEL_JID,
+        messageType: 'text',
+        body: SAMUEL_BODY,
+        clientMessageId: FIRST_UUID,
+        whatsappMessageId: '3EB0C86DBA3F996966D1E0'
+    });
+
+    // Avança 56.035s (16:07:01.502Z)
+    now = new Date('2026-12-10T16:07:01.502Z').getTime();
+
+    // 1. Com o mesmo clientMessageId preservado -> BLOQUEADO na RAM
+    const sameUuidRetry = guard.checkDuplicate({
+        instanceId: INST_ID,
+        chatJid: SAMUEL_JID,
+        messageType: 'text',
+        body: SAMUEL_BODY,
+        clientMessageId: FIRST_UUID
+    });
+    assert.equal(sameUuidRetry.duplicate, true);
+    assert.equal(sameUuidRetry.whatsappMessageId, '3EB0C86DBA3F996966D1E0');
+
+    // 2. Com isRetry=true mesmo se o cliente tivesse gerado UUID diferente 56s depois -> BLOQUEADO na RAM (janela de retry de 180s)
+    const explicitRetryDifferentUuid = guard.checkDuplicate({
+        instanceId: INST_ID,
+        chatJid: SAMUEL_JID,
+        messageType: 'text',
+        body: SAMUEL_BODY,
+        clientMessageId: RETRY_NEW_UUID,
+        isRetry: true
+    });
+    assert.equal(explicitRetryDifferentUuid.duplicate, true);
+    assert.equal(explicitRetryDifferentUuid.whatsappMessageId, '3EB0C86DBA3F996966D1E0');
+
+    // 3. Mesmo cenário no banco (wa_outgoing_messages) com isRetry=true 56s depois -> BLOQUEADO no DB
+    const sentRows = [
+        {
+            id: FIRST_UUID,
+            instance_id: INST_ID,
+            chat_jid: SAMUEL_JID,
+            message_type: 'text',
+            body: SAMUEL_BODY,
+            media_url: null,
+            status: 'sent',
+            sent_at: '2026-12-10T16:06:05.467+00:00',
+            created_at: '2026-12-10T16:06:05.493+00:00',
+            options: {
+                messageId: '3EB0C86DBA3F996966D1E0',
+                clientMessageId: FIRST_UUID
+            }
+        }
+    ];
+    const mockSupabase = {
+        from() {
+            const filters = [];
+            const chain = {
+                select() { return chain; },
+                eq(col, val) { filters.push(['eq', col, val]); return chain; },
+                gte(col, val) { filters.push(['gte', col, val]); return chain; },
+                order() { return chain; },
+                limit() { return chain; },
+                then(resolve, reject) {
+                    const matched = sentRows.filter((row) =>
+                        filters.every(([op, col, val]) => {
+                            if (op === 'eq') return row[col] === val;
+                            if (op === 'gte') return new Date(row[col]) >= new Date(val);
+                            return true;
+                        })
+                    );
+                    return Promise.resolve({ data: matched, error: null }).then(resolve, reject);
+                }
+            };
+            return chain;
+        }
+    };
+
+    const dbRetryDup = await checkDatabaseOutboundDuplicate({
+        supabase: mockSupabase,
+        instanceId: INST_ID,
+        chatJid: SAMUEL_JID,
+        messageType: 'text',
+        body: SAMUEL_BODY,
+        mediaUrl: null,
+        clientMessageId: RETRY_NEW_UUID,
+        isRetry: true,
+        nowMs: now
+    });
+    assert.equal(dbRetryDup.duplicate, true);
+    assert.equal(dbRetryDup.whatsappMessageId, '3EB0C86DBA3F996966D1E0');
+});

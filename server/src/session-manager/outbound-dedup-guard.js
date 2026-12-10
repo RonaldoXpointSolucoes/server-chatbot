@@ -3,6 +3,23 @@ import { BoundedMap } from '../utils/boundedCache.js';
 const UUID_V4_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const DEFAULT_CLIENT_ID_TTL_MS = 10 * 60 * 1000;
 export const DEFAULT_UNKEYED_DEDUP_WINDOW_MS = 60 * 1000;
+export const DEFAULT_RETRY_DEDUP_WINDOW_MS = 3 * 60 * 1000;
+
+/**
+ * Calcula o orçamento máximo de espera do Fast-Path Baileys dentro do `/invoke`,
+ * descontando o tempo já gasto em pre-flight (auth, JID resolution, dedup DB) para que o
+ * servidor SEMPRE responda antes do timeout HTTP do navegador (25s).
+ */
+export function resolveFastPathSendBudgetMs({
+    elapsedPreFlightMs = 0,
+    totalCeilingMs = 14000,
+    minBudgetMs = 3500,
+    maxBudgetMs = 9500
+} = {}) {
+    const elapsed = Math.max(0, Number(elapsedPreFlightMs) || 0);
+    const remaining = totalCeilingMs - elapsed;
+    return Math.max(minBudgetMs, Math.min(maxBudgetMs, remaining));
+}
 
 /**
  * Normaliza e valida um identificador determinístico de mensagem do cliente (UUID).
@@ -86,7 +103,8 @@ export function createOutboundDedupGuard({
         messageType = 'text',
         body = '',
         mediaUrl = null,
-        clientMessageId = null
+        clientMessageId = null,
+        isRetry = false
     } = {}) {
         const now = nowFn();
         const normClientId = normalizeClientMessageId(clientMessageId);
@@ -109,9 +127,12 @@ export function createOutboundDedupGuard({
             return { duplicate: false, reason: null, whatsappMessageId: null, result: null };
         }
 
+        const effectiveWindowMs = isRetry
+            ? Math.max(unkeyedWindowMs, DEFAULT_RETRY_DEDUP_WINDOW_MS)
+            : unkeyedWindowMs;
         const fpKey = buildContentFingerprint({ instanceId, chatJid, messageType, body: normBody, mediaUrl: normMedia });
         const prev = recentFingerprints.get(fpKey);
-        if (!prev || (now - prev.sentAt) > unkeyedWindowMs) {
+        if (!prev || (now - prev.sentAt) > effectiveWindowMs) {
             return { duplicate: false, reason: null, whatsappMessageId: null, result: null };
         }
 
@@ -122,14 +143,14 @@ export function createOutboundDedupGuard({
             return { duplicate: false, reason: null, whatsappMessageId: null, result: null };
         }
 
-        // Se AMBOS possuem clientMessageId explícitos e DIFERENTES, são 2 cliques humanos distintos -> permitido
-        if (normClientId && prev.clientMessageId && normClientId !== prev.clientMessageId) {
+        // Se AMBOS possuem clientMessageId explícitos e DIFERENTES (e NÃO é retry pós-erro/timeout), são 2 cliques humanos distintos -> permitido
+        if (!isRetry && normClientId && prev.clientMessageId && normClientId !== prev.clientMessageId) {
             return { duplicate: false, reason: null, whatsappMessageId: null, result: null };
         }
 
         return {
             duplicate: true,
-            reason: 'duplicate_fingerprint_window_ram',
+            reason: isRetry ? 'duplicate_explicit_retry_ram' : 'duplicate_fingerprint_window_ram',
             whatsappMessageId: prev.whatsappMessageId || null,
             result: prev.result || null
         };
@@ -226,6 +247,7 @@ export async function checkDatabaseOutboundDuplicate({
     mediaUrl = null,
     clientMessageId = null,
     currentOutboxId = null,
+    isRetry = false,
     windowMs = DEFAULT_UNKEYED_DEDUP_WINDOW_MS,
     nowMs = Date.now()
 } = {}) {
@@ -255,13 +277,17 @@ export async function checkDatabaseOutboundDuplicate({
         } catch {}
     }
 
-    // 2. Janela recente de 60s na tabela wa_outgoing_messages para suprimir linhas duplicadas de fallback
+    // 2. Janela recente na tabela wa_outgoing_messages para suprimir linhas duplicadas de fallback / retry pós-timeout
     const normBody = String(body ?? '');
     const normMedia = mediaUrl || null;
     if (!chatJid || (!normBody.trim() && !normMedia)) return noDup;
 
+    const effectiveWindowMs = isRetry
+        ? Math.max(windowMs, DEFAULT_RETRY_DEDUP_WINDOW_MS)
+        : windowMs;
+
     try {
-        const sinceIso = new Date(nowMs - windowMs).toISOString();
+        const sinceIso = new Date(nowMs - effectiveWindowMs).toISOString();
         const { data: recentSent } = await supabase
             .from('wa_outgoing_messages')
             .select('id, chat_jid, message_type, body, media_url, status, sent_at, options')
@@ -292,15 +318,15 @@ export async function checkDatabaseOutboundDuplicate({
                 };
             }
 
-            // Se ambos possuem clientMessageId explícitos e diferentes, são 2 envios intencionais distintos
-            if (normClientId && rowClientId && normClientId !== rowClientId) {
+            // Se ambos possuem clientMessageId explícitos e diferentes (e NÃO é retry pós-timeout), são 2 envios intencionais distintos
+            if (!isRetry && normClientId && rowClientId && normClientId !== rowClientId) {
                 continue;
             }
 
-            // Ao menos um dos dois não tem clientMessageId (ex: fallback de timeout / aba legada / retry de POST)
+            // Retry explícito pós-timeout ou ao menos um dos dois sem clientMessageId
             return {
                 duplicate: true,
-                reason: 'duplicate_recent_sent_db',
+                reason: isRetry ? 'duplicate_explicit_retry_db' : 'duplicate_recent_sent_db',
                 whatsappMessageId: row.options?.messageId || null
             };
         }

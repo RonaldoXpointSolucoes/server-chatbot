@@ -499,3 +499,122 @@ test('transcribeAndPersistAudioMessage e analyzeAndPersistImageMessage ignoram H
     assert.equal(imgWarns.length, 0);
     assert.equal(imgDb.media_metadata.image_unavailable_url, imgDb.media_url);
 });
+
+test('transcribeAudioWithGemini faz fallback automatico para flash-lite em 503/timeout, aborta signal HTTP, aplica cooldown de modelo degradado e deduplica chamadas concorrentes', async () => {
+    const audioMod = await import('../src/automation-worker/audio-transcriber.js');
+    assert.equal(typeof audioMod.resetAudioTranscriberModelState, 'function');
+    audioMod.resetAudioTranscriberModelState();
+
+    const fakeBuffer = Buffer.from('ogg-voice-payload');
+    const attemptedModels = [];
+    const abortedModels = [];
+
+    // Simula:
+    // - gemini-3.8-flash -> 404 Not Found (endpoint v1beta legado)
+    // - gemini-3.5-flash-lite -> 404 Not Found
+    // - gemini-2.5-flash -> pendura além do timeout (deve receber signal.aborted = true!)
+    // - gemini-2.5-flash-lite -> 503 Service Unavailable na 1a tentativa e sucesso no fallback/próximo modelo
+    // - gemini-2.0-flash -> responde imediatamente com a transcrição limpa
+    const fakeGenAiFactory = () => ({
+        getGenerativeModel({ model }) {
+            return {
+                async generateContent(_contents, requestOptions = {}) {
+                    attemptedModels.push(model);
+                    if (model === 'gemini-3.8-flash' || model === 'gemini-3.5-flash-lite') {
+                        throw new Error(`[404 Not Found] models/${model} is not found for API version v1beta`);
+                    }
+                    if (model === 'gemini-2.5-flash') {
+                        return await new Promise((_resolve, reject) => {
+                            if (requestOptions?.signal) {
+                                requestOptions.signal.addEventListener('abort', () => {
+                                    abortedModels.push(model);
+                                    const abortErr = new Error('The operation was aborted');
+                                    abortErr.name = 'AbortError';
+                                    reject(abortErr);
+                                }, { once: true });
+                            }
+                        });
+                    }
+                    if (model === 'gemini-2.5-flash-lite') {
+                        throw new Error('[503 Service Unavailable] This model is currently experiencing high demand.');
+                    }
+                    return {
+                        response: {
+                            text: () => 'Quero pedir dois combos duplos para entrega.'
+                        }
+                    };
+                }
+            };
+        }
+    });
+
+    const text1 = await transcribeAudioWithGemini({
+        geminiKey: 'AIzaFakeKeyForFallbackTest1234567890',
+        audioBuffer: fakeBuffer,
+        mimeType: 'audio/ogg',
+        timeoutMs: 60,
+        retryDelayMs: 5,
+        genAiFactory: fakeGenAiFactory
+    });
+
+    assert.equal(text1, 'Quero pedir dois combos duplos para entrega.');
+    assert.ok(abortedModels.includes('gemini-2.5-flash'), 'Timeout deve abortar explicitamente o AbortSignal do generateContent');
+
+    // Na chamada imediatamente seguinte, modelos 404 (cooldown longo) devem ser pulados direto,
+    // e o modelo saudável (gemini-2.0-flash) deve ser priorizado ANTES dos modelos em cooldown de 503/timeout!
+    attemptedModels.length = 0;
+    const text2 = await transcribeAudioWithGemini({
+        geminiKey: 'AIzaFakeKeyForFallbackTest1234567890',
+        audioBuffer: fakeBuffer,
+        mimeType: 'audio/ogg',
+        timeoutMs: 60,
+        retryDelayMs: 5,
+        genAiFactory: fakeGenAiFactory
+    });
+
+    assert.equal(text2, 'Quero pedir dois combos duplos para entrega.');
+    assert.equal(attemptedModels[0], 'gemini-2.0-flash', 'Modelo saudavel deve ser priorizado imediatamente enquanto os outros estao em cooldown de 404/503/timeout');
+    assert.ok(!attemptedModels.includes('gemini-3.8-flash'), 'Modelo com 404 recente nao deve desperdiçar round-trip HTTP');
+
+    // Testa deduplicação in-flight para o mesmo messageId em transcribeAndPersistAudioMessage
+    let underlyingCalls = 0;
+    const slowGenerateFn = async () => {
+        underlyingCalls++;
+        await new Promise(r => setTimeout(r, 50));
+        return 'Áudio deduplicado com sucesso';
+    };
+
+    const [dupA, dupB, dupC] = await Promise.all([
+        transcribeAndPersistAudioMessage({
+            tenantId: 'tenant-dedup',
+            messageId: 'msg-same-audio-99',
+            mediaUrl: 'https://cdn.example.com/same-99.ogg',
+            audioBuffer: fakeBuffer,
+            mimeType: 'audio/ogg',
+            generateContentFn: slowGenerateFn
+        }),
+        transcribeAndPersistAudioMessage({
+            tenantId: 'tenant-dedup',
+            messageId: 'msg-same-audio-99',
+            mediaUrl: 'https://cdn.example.com/same-99.ogg',
+            audioBuffer: fakeBuffer,
+            mimeType: 'audio/ogg',
+            generateContentFn: slowGenerateFn
+        }),
+        transcribeAndPersistAudioMessage({
+            tenantId: 'tenant-dedup',
+            messageId: 'msg-same-audio-99',
+            mediaUrl: 'https://cdn.example.com/same-99.ogg',
+            audioBuffer: fakeBuffer,
+            mimeType: 'audio/ogg',
+            generateContentFn: slowGenerateFn
+        })
+    ]);
+
+    assert.equal(underlyingCalls, 1, 'Chamadas concorrentes para a mesma mensagem de áudio devem compartilhar uma única requisição Gemini');
+    assert.equal(dupA.transcription, 'Áudio deduplicado com sucesso');
+    assert.equal(dupB.transcription, 'Áudio deduplicado com sucesso');
+    assert.equal(dupC.transcription, 'Áudio deduplicado com sucesso');
+
+    audioMod.resetAudioTranscriberModelState();
+});

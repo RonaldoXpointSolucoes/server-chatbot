@@ -1,0 +1,2205 @@
+import crypto from 'node:crypto';
+
+const DEFAULT_GASTROFOOD_TOKEN = 'Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpYXQiOjE1OTgyNzA4NTksImV4cCI6MTg5MzQxMzI1OX0.mhHkRKeJgvfHmKDe4cZFKLAJKUBVplIlB5GJVBMkjQw';
+const BASE_USUARIO_URL = 'https://service.xpointsolucoes.com.br:8443/v6/usuario_2.0';
+const BASE_NUVEM_URL = 'https://service.xpointsolucoes.com.br:8443/v6/server/nuvem';
+const GENERIC_TX_DELIVERY_URL = 'https://www.gastrofood.com.br/api/txDelivery';
+const ZERO_GUID = '00000000-0000-0000-0000-000000000000';
+const GUEST_DUMMY_GUID = '9EA3F679-5565-4DA0-930F-0971A8B8A3CD';
+const HARDCODED_FAKE_LAT = '-23.604002';
+const HARDCODED_FAKE_LON = '-46.763923';
+const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+const SESSION_TTL_MS = 30 * 60 * 1000;      // 30 min para dados verificados na sessão
+const ORDER_DEDUP_TTL_MS = 15 * 60 * 1000;  // 15 min de idempotência estrita contra pedidos duplicados
+const PROCESSING_TTL_MS = 3 * 60 * 1000;    // 3 min de proteção máxima para estado EM_PROCESSAMENTO órfão
+const PIX_PENDING_TTL_MS = 30 * 60 * 1000;  // 30 min para bloqueio de re-envio enquanto PIX Status=1 aguarda pagamento
+const STORE_META_TTL_MS = 5 * 60 * 1000;    // 5 min de cache de ListaTaxaKm / endereço da loja
+
+const sessionCustomerStore = new Map();
+const sessionQuoteStore = new Map();
+const submittedOrdersStore = new Map();
+const cartStateStore = new Map();
+const pendingPixOrdersStore = new Map();
+const inFlightOrderLocks = new Map();
+const storeMetaCache = new Map();
+const storeOpenCache = new Map();
+
+function buildSessionKey(tenantId, conversationId) {
+    return `${String(tenantId || 'default').trim()}:${String(conversationId || 'default').trim()}`;
+}
+
+export function cleanGastrofoodUuid(raw) {
+    const cleaned = String(raw || '').replace(/[{}]/g, '').trim();
+    if (!cleaned || !UUID_REGEX.test(cleaned)) return '';
+    return cleaned.toUpperCase();
+}
+
+function pruneExpiredMap(map, ttlMs) {
+    const now = Date.now();
+    for (const [k, v] of map.entries()) {
+        if (!v) {
+            map.delete(k);
+            continue;
+        }
+        const effectiveTtl = v.state === 'EM_PROCESSAMENTO' ? PROCESSING_TTL_MS : ttlMs;
+        if ((now - (v.timestamp || 0)) > effectiveTtl) {
+            map.delete(k);
+        }
+    }
+}
+
+export function resetGastrofoodFirewallStateForTests() {
+    sessionCustomerStore.clear();
+    sessionQuoteStore.clear();
+    submittedOrdersStore.clear();
+    cartStateStore.clear();
+    pendingPixOrdersStore.clear();
+    inFlightOrderLocks.clear();
+    storeMetaCache.clear();
+    storeOpenCache.clear();
+}
+
+/**
+ * Normaliza telefones brasileiros para o padrão da tabela BnuUsuarioTelefone do GastroFood:
+ * apenas dígitos SEM o DDI 55 (10 ou 11 dígitos: DDD + número).
+ */
+export function normalizeGastrofoodPhone(rawPhone) {
+    const digits = String(rawPhone || '').replace(/\D/g, '');
+    if (!digits) return '';
+    if ((digits.length === 12 || digits.length === 13) && digits.startsWith('55')) {
+        return digits.slice(2);
+    }
+    return digits;
+}
+
+export function parseGastrofoodDistanceKm(rawDist) {
+    if (rawDist === null || rawDist === undefined) return null;
+    const str = String(rawDist).trim();
+    if (!str) return null;
+    const normalized = str.replace(/\s*km\s*/gi, '').replace(',', '.').trim();
+    const num = Number(normalized);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+/**
+ * Formata distância em km no padrão Delphi com vírgula, garantindo que NUNCA retorne "0", "0 km" ou string vazia
+ * para distâncias válidas >= 0 (ex.: vizinho de porta 0.00 km -> "0,05"; 0.08 km -> "0,08").
+ */
+export function formatGastrofoodDistanceKm(km) {
+    const num = Number(km);
+    if (!Number.isFinite(num) || num < 0) return '';
+    if (num <= 0.001) return '0,05';
+    const formatted = num.toFixed(3).replace(/0+$/, '').replace(/\.$/, '').replace('.', ',');
+    if (!formatted || formatted === '0' || formatted === '0,0' || formatted === '0,00') {
+        return '0,05';
+    }
+    return formatted;
+}
+
+export function calculateHaversineKm(lat1, lon1, lat2, lon2) {
+    const aLat = Number(lat1);
+    const aLon = Number(lon1);
+    const bLat = Number(lat2);
+    const bLon = Number(lon2);
+    if (![aLat, aLon, bLat, bLon].every((n) => Number.isFinite(n) && Math.abs(n) > 0.0001)) {
+        return null;
+    }
+    const R = 6371;
+    const toRad = (deg) => (deg * Math.PI) / 180;
+    const dLat = toRad(bLat - aLat);
+    const dLon = toRad(bLon - aLon);
+    const s =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(aLat)) * Math.cos(toRad(bLat)) * Math.sin(dLon / 2) ** 2;
+    return R * 2 * Math.atan2(Math.sqrt(s), Math.sqrt(1 - s));
+}
+
+function isInvalidOrFakeCoordinate(lat, lon) {
+    const sLat = String(lat ?? '').trim();
+    const sLon = String(lon ?? '').trim();
+    if (!sLat || !sLon || sLat === '0' || sLon === '0') return true;
+    if (sLat === HARDCODED_FAKE_LAT && sLon === HARDCODED_FAKE_LON) return true;
+    const nLat = Number(sLat);
+    const nLon = Number(sLon);
+    return !Number.isFinite(nLat) || !Number.isFinite(nLon) || Math.abs(nLat) < 0.01 || Math.abs(nLon) < 0.01;
+}
+
+function normalizeCoreStreetName(rawStreet = '') {
+    return String(rawStreet || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[.,\-_/]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/^(?:rua|r|avenida|av|praca|pc|pca|alameda|al|travessa|tv|estrada|est|rodovia|rod|viela)\s+/i, '')
+        .trim();
+}
+
+function normalizeStreetNumber(rawNum = '') {
+    return String(rawNum || '')
+        .trim()
+        .toLowerCase()
+        .replace(/^(?:n[º°o]?\.?\s*)/i, '')
+        .trim();
+}
+
+function normalizeAddressLookupKey(address = {}) {
+    const cep = String(address.Cep || address.cep || '').replace(/\D/g, '').slice(0, 8);
+    const numero = normalizeStreetNumber(address.Numero || address.numero || '');
+    const rua = normalizeCoreStreetName(address.Logradouro || address.logradouro || address.rua || address.street || '');
+    const cidade = String(address.Cidade || address.cidade || address.city || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim()
+        .toLowerCase();
+    return `${cep}|${rua}|${numero}|${cidade}`;
+}
+
+/**
+ * Localiza um endereço salvo correspondente na ListaEndereco do cliente no GastroFood
+ * garantindo match estrito de número + logradouro (ou IdEndereco / CEP+número) sem jamais
+ * sobrescrever o endereço atual por um endereço antigo diferente.
+ */
+export function matchSavedGastrofoodAddress(targetAddress = {}, listaEndereco = []) {
+    if (!Array.isArray(listaEndereco) || listaEndereco.length === 0 || !targetAddress) {
+        return null;
+    }
+
+    const targetId = cleanGastrofoodUuid(targetAddress.IdEndereco || targetAddress.idEndereco);
+    if (targetId && targetId !== ZERO_GUID) {
+        const byId = listaEndereco.find((item) => cleanGastrofoodUuid(item?.IdEndereco || item?.idEndereco) === targetId);
+        if (byId) return byId;
+    }
+
+    const targetNum = normalizeStreetNumber(targetAddress.Numero || targetAddress.numero || targetAddress.number || '');
+    const targetStreet = normalizeCoreStreetName(
+        targetAddress.Logradouro || targetAddress.logradouro || targetAddress.rua || targetAddress.street || ''
+    );
+    const targetCep = String(targetAddress.Cep || targetAddress.cep || '').replace(/\D/g, '').slice(0, 8);
+
+    if (!targetNum) return null;
+
+    for (const candidate of listaEndereco) {
+        if (!candidate || typeof candidate !== 'object') continue;
+        const candNum = normalizeStreetNumber(candidate.Numero || candidate.numero || '');
+        if (!candNum || candNum !== targetNum) continue;
+
+        const candCep = String(candidate.Cep || candidate.cep || '').replace(/\D/g, '').slice(0, 8);
+        if (targetCep.length === 8 && candCep.length === 8 && targetCep === candCep) {
+            return candidate;
+        }
+
+        const candStreet = normalizeCoreStreetName(candidate.Logradouro || candidate.logradouro || '');
+        if (targetStreet && candStreet) {
+            if (
+                targetStreet === candStreet ||
+                (targetStreet.length >= 5 && candStreet.includes(targetStreet)) ||
+                (candStreet.length >= 5 && targetStreet.includes(candStreet))
+            ) {
+                return candidate;
+            }
+        }
+    }
+
+    return null;
+}
+
+function buildAuthHeader(token) {
+    const t = String(token || DEFAULT_GASTROFOOD_TOKEN).trim();
+    return t.startsWith('Bearer ') ? t : `Bearer ${t}`;
+}
+
+function extractSlugFromCompanySettings(companySettings = {}, explicitSlug = '') {
+    const direct = String(
+        explicitSlug ||
+        companySettings.gfood_slug ||
+        companySettings.aviso_impressao_estabelecimento ||
+        ''
+    ).trim();
+    if (direct) return direct;
+
+    const link = String(companySettings.link_cardapio || '').trim();
+    if (link.startsWith('http')) {
+        try {
+            const parsed = new URL(link);
+            const eParam = parsed.searchParams.get('e');
+            if (eParam) return eParam.trim();
+        } catch {}
+    }
+    return '';
+}
+
+/**
+ * Spec #1 — Verifica em tempo real se a loja está aberta no GastroFood:
+ * Primário: POST /v6/usuario_2.0/UsuarioService/GetHorarioAtendimento ({ GuidEstab: storeId })
+ * Fallback: GET /v6/usuario_2.0/UsuarioService/LojaAberta?e=<slug>
+ * Regra oficial: (data.value ?? data.result) === true.
+ */
+export async function checkGastrofoodStoreOpen({
+    storeId,
+    slug = '',
+    companySettings = {},
+    token = '',
+    cacheTtlMs = 0,
+    forceRefresh = false,
+    fetchImpl = fetch
+} = {}) {
+    const cleanStoreId = cleanGastrofoodUuid(storeId || companySettings?.gfood_store_id);
+    const effectiveSlug = extractSlugFromCompanySettings(companySettings, slug);
+    const cacheKey = cleanStoreId || effectiveSlug;
+
+    if (!cacheKey) {
+        return {
+            ok: false,
+            open: null,
+            degraded: true,
+            message: '',
+            nextOpening: ''
+        };
+    }
+
+    if (!forceRefresh && cacheTtlMs > 0) {
+        const cached = storeOpenCache.get(cacheKey);
+        if (cached && (Date.now() - cached.timestamp) < cacheTtlMs) {
+            return cached.result;
+        }
+    }
+
+    const effectiveToken =
+        token ||
+        companySettings?.horario_json_token ||
+        companySettings?.pedido_json_token ||
+        companySettings?.cardapio_json_token ||
+        DEFAULT_GASTROFOOD_TOKEN;
+
+    const headers = {
+        Authorization: buildAuthHeader(effectiveToken),
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+    };
+
+    if (cleanStoreId) {
+        try {
+            const horarioUrl = companySettings?.horario_json_url || `${BASE_USUARIO_URL}/UsuarioService/GetHorarioAtendimento`;
+            const res = await fetchImpl(horarioUrl, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ GuidEstab: cleanStoreId }),
+                signal: AbortSignal.timeout(8000)
+            });
+            if (res.ok) {
+                const data = await res.json();
+                const openFlag = data?.value ?? data?.result;
+                if (typeof openFlag === 'boolean') {
+                    const isOpen = openFlag === true;
+                    const result = {
+                        ok: true,
+                        open: isOpen,
+                        message: isOpen
+                            ? String(data?.AMsg || '').trim()
+                            : (String(data?.AMsg || '').trim() || 'Fora do horário de atendimento!'),
+                        nextOpening: String(data?.ANextOpening || '').trim(),
+                        source: 'GetHorarioAtendimento'
+                    };
+                    storeOpenCache.set(cacheKey, { timestamp: Date.now(), result });
+                    return result;
+                }
+            }
+        } catch {
+            // Tenta fallback LojaAberta se configurado
+        }
+    }
+
+    let resolvedSlug = effectiveSlug;
+    if (!resolvedSlug && cleanStoreId) {
+        const cachedMeta = storeMetaCache.get(cleanStoreId)?.data;
+        if (cachedMeta?.nomeAcesso) {
+            resolvedSlug = cachedMeta.nomeAcesso;
+        }
+    }
+
+    if (resolvedSlug) {
+        try {
+            const lojaAbertaUrl = `${BASE_USUARIO_URL}/UsuarioService/LojaAberta?e=${encodeURIComponent(resolvedSlug)}`;
+            const fbRes = await fetchImpl(lojaAbertaUrl, {
+                method: 'GET',
+                headers: { Authorization: headers.Authorization, Accept: 'application/json' },
+                signal: AbortSignal.timeout(8000)
+            });
+            if (fbRes.ok) {
+                const fbData = await fbRes.json();
+                const fbFlag = fbData?.value ?? fbData?.result;
+                if (typeof fbFlag === 'boolean') {
+                    const isOpen = fbFlag === true;
+                    const result = {
+                        ok: true,
+                        open: isOpen,
+                        message: isOpen
+                            ? String(fbData?.AMsg || '').trim()
+                            : (String(fbData?.AMsg || '').trim() || 'Fora do horário de atendimento!'),
+                        nextOpening: String(fbData?.ANextOpening || '').trim(),
+                        source: 'LojaAberta'
+                    };
+                    storeOpenCache.set(cacheKey, { timestamp: Date.now(), result });
+                    return result;
+                }
+            }
+        } catch {}
+    }
+
+    return {
+        ok: false,
+        open: null,
+        degraded: true,
+        message: '',
+        nextOpening: ''
+    };
+}
+
+/**
+ * Avalia o retorno do endpoint de taxa/raio do GastroFood (UsuarioService/GetTaxaEntrega ou /api/txDelivery)
+ * tratando os comportamentos do backend Delphi:
+ * 1) Suporte unificado a `(apiData.value ?? apiData.result)`.
+ * 2) Bloqueio estrito quando `(value ?? result) === false` ou `Number(ATaxa) < 0`.
+ * 3) Falso-positivo crítico: `result=true + ATaxa=0 + ADistancia="0" + AMsg="Fora da area de atendimento!"`
+ *    (quando falha a geocodificação/distância e 0 km cai indevidamente na 1ª faixa).
+ * 4) Mensagem residual na faixa gratuita real (`0..0.4 km`): `result=true + ATaxa=0 + ADistancia="0,222" (> 0) + AMsg="Fora da area de atendimento!"`.
+ * 5) `ATempo: "0 min"` com `timeInMinutes: 1` em endereços muito próximos (< 300m).
+ */
+export function evaluateGastrofoodDeliveryQuoteResponse({
+    apiData,
+    storeTaxaKm = [],
+    maxRadiusOverrideKm = null
+}) {
+    if (!apiData || typeof apiData !== 'object') {
+        return {
+            validApiQuote: false,
+            dentroDoRaio: false,
+            motivoBloqueio: 'Resposta inválida do serviço de taxa de entrega.'
+        };
+    }
+
+    const statusFlag = apiData.value ?? apiData.result;
+    const taxaNum = Number(apiData.ATaxa);
+    const msg = String(apiData.AMsg || '').trim();
+    const distKm = parseGastrofoodDistanceKm(apiData.ADistancia);
+    const isOutMsg = /fora da [aá]rea|regi[aã]o n[aã]o atendida|endere[cç]o inv[aá]lido|loja fechada/i.test(msg);
+
+    // Rejeição explícita da API: (value ?? result) === false ou ATaxa < 0
+    if (statusFlag === false || !Number.isFinite(taxaNum) || taxaNum < 0) {
+        return {
+            validApiQuote: true,
+            dentroDoRaio: false,
+            taxaEntrega: null,
+            distanciaKm: distKm,
+            distanciaFormatted: distKm && distKm > 0 ? formatGastrofoodDistanceKm(distKm) : '',
+            motivoBloqueio: msg || 'Endereço fora da área de entrega do restaurante.'
+        };
+    }
+
+    // Falso-positivo do Delphi: result=true com ADistancia="0" (ou vazio) e AMsg de erro/fora da área!
+    if ((distKm === null || distKm <= 0) && isOutMsg) {
+        return {
+            validApiQuote: false,
+            dentroDoRaio: false,
+            taxaEntrega: null,
+            distanciaKm: null,
+            distanciaFormatted: '',
+            motivoBloqueio: msg || 'Não foi possível validar a distância de entrega para este endereço.'
+        };
+    }
+
+    if (distKm === null) {
+        return {
+            validApiQuote: false,
+            dentroDoRaio: false,
+            taxaEntrega: null,
+            distanciaKm: null,
+            distanciaFormatted: '',
+            motivoBloqueio: 'A API não retornou uma distância válida para o endereço informado.'
+        };
+    }
+
+    // Se há mensagem de fora da área mesmo com distKm > 0:
+    // No Delphi GetTaxaEntrega, a faixa gratuita (ATaxa === 0, ex: 0..0.4 km) mantém AMsg residual "Fora da area de atendimento!".
+    if (isOutMsg && distKm > 0) {
+        const sortedTiers = [...(storeTaxaKm || [])]
+            .map((t) => ({ km: Number(t.Km ?? t.km), valor: Number(t.Valor ?? t.valor) }))
+            .filter((t) => Number.isFinite(t.km) && t.km > 0 && Number.isFinite(t.valor))
+            .sort((a, b) => a.km - b.km);
+
+        const maxConfiguredTierKm = sortedTiers.length > 0 ? sortedTiers[sortedTiers.length - 1].km : null;
+        const exceedsStoreTiers = maxConfiguredTierKm !== null && distKm > maxConfiguredTierKm;
+        const isFreeTierResidualBug = statusFlag === true && taxaNum === 0 && !exceedsStoreTiers;
+
+        if (!isFreeTierResidualBug) {
+            return {
+                validApiQuote: true,
+                dentroDoRaio: false,
+                taxaEntrega: null,
+                distanciaKm: distKm,
+                distanciaFormatted: formatGastrofoodDistanceKm(distKm),
+                motivoBloqueio: msg || 'Endereço fora do raio de atendimento.'
+            };
+        }
+    }
+
+    // Garante distância estritamente > 0 mesmo se o cliente for literalmente vizinho de porta (0,000 km -> 0,05 km)
+    const effectiveDistKm = distKm > 0 ? distKm : 0.05;
+
+    const overrideLimit = Number(maxRadiusOverrideKm);
+    if (Number.isFinite(overrideLimit) && overrideLimit > 0 && effectiveDistKm > overrideLimit) {
+        return {
+            validApiQuote: true,
+            dentroDoRaio: false,
+            taxaEntrega: null,
+            distanciaKm: effectiveDistKm,
+            distanciaFormatted: formatGastrofoodDistanceKm(effectiveDistKm),
+            motivoBloqueio: `Endereço localizado a ${formatGastrofoodDistanceKm(effectiveDistKm)} km excede o raio máximo permitido de ${overrideLimit} km.`
+        };
+    }
+
+    const finalTaxa = Number.isFinite(taxaNum) && taxaNum >= 0 ? Number(taxaNum.toFixed(2)) : 0;
+
+    const rawTempo = String(apiData.ATempo || '').trim();
+    const isZeroTempo = !rawTempo || /^0\s*min/i.test(rawTempo) || rawTempo === '0';
+    const timeInMins = Number(apiData.timeInMinutes || 0);
+    const tempoViagem = !isZeroTempo
+        ? rawTempo
+        : (timeInMins > 0
+            ? `${timeInMins} min${timeInMins > 1 ? 's' : ''}`
+            : `${Math.max(1, Math.round(effectiveDistKm * 4))} mins`);
+
+    const rawPrepEntrega = String(apiData.ATempoPreparoEEntrega || '').trim();
+    const prepAndDeliverMins = Number(apiData.timePrepareAndDeliverInMinutes || 0);
+    const tempoPreparoEEntrega = (rawPrepEntrega && !/^0\s*min/i.test(rawPrepEntrega))
+        ? rawPrepEntrega
+        : (prepAndDeliverMins > 0
+            ? `${prepAndDeliverMins} mins`
+            : `${15 + Math.max(1, Math.round(effectiveDistKm * 4))} mins`);
+
+    return {
+        validApiQuote: true,
+        dentroDoRaio: true,
+        taxaEntrega: finalTaxa,
+        distanciaKm: effectiveDistKm,
+        distanciaFormatted: formatGastrofoodDistanceKm(effectiveDistKm),
+        tempoViagem,
+        tempoPreparoEEntrega,
+        motivoBloqueio: ''
+    };
+}
+
+export async function fetchStoreGastrofoodMetadata({ storeId, token, fetchImpl = fetch }) {
+    const cleanId = cleanGastrofoodUuid(storeId);
+    if (!cleanId) return null;
+
+    const cached = storeMetaCache.get(cleanId);
+    if (cached && (Date.now() - cached.timestamp) < STORE_META_TTL_MS) {
+        return cached.data;
+    }
+
+    const headers = {
+        Authorization: buildAuthHeader(token),
+        'Content-Type': 'application/json'
+    };
+
+    const safeJson = async (path) => {
+        try {
+            const res = await fetchImpl(`${BASE_USUARIO_URL}/${path}`, {
+                method: 'GET',
+                headers,
+                signal: AbortSignal.timeout(8000)
+            });
+            if (!res.ok) return null;
+            return await res.json();
+        } catch {
+            return null;
+        }
+    };
+
+    const [taxaKmRes, paramsRes, endRes, grupoRes] = await Promise.all([
+        safeJson(`BnuUsuario(${cleanId})/ListaTaxaKm`),
+        safeJson(`BnuUsuario(${cleanId})/FkUsuarioParametros`),
+        safeJson(`BnuUsuario(${cleanId})/ListaEndereco`),
+        safeJson(`BnuUsuario(${cleanId})/FkGrupoEstabelecimento`)
+    ]);
+
+    const storeTaxaKm = Array.isArray(taxaKmRes?.value)
+        ? taxaKmRes.value
+        : (Array.isArray(taxaKmRes) ? taxaKmRes : []);
+    const storeAddresses = Array.isArray(endRes?.value)
+        ? endRes.value
+        : (Array.isArray(endRes) ? endRes : []);
+    const mainAddr = storeAddresses[0] || null;
+
+    const data = {
+        storeId: cleanId,
+        guidGrupo: grupoRes?.IdGrupoEstabelecimento || grupoRes?.IdGrupo || '',
+        nomeAcesso: String(paramsRes?.NomeAcesso || '').trim(),
+        storeTaxaKm,
+        valorMinimoPedido: Number(paramsRes?.ValorMinimoPedido || 0),
+        tempoPreparoEmMinutos: Number(paramsRes?.TempoPreparoEmMinutos || 15),
+        taxaPorBairro: Boolean(paramsRes?.TaxaPorBairro),
+        taxaGratis: Boolean(paramsRes?.TaxaGratis),
+        valorMinimoTaxaGratis: Number(paramsRes?.ValorMinimoTaxaGratis || 0),
+        kmMaxPagtoOnline: Number(paramsRes?.KmMaxPagtoOnline || 0),
+        storeAddress: mainAddr,
+        storeLat: mainAddr?.Latitude ? Number(mainAddr.Latitude) : null,
+        storeLon: mainAddr?.Longitude ? Number(mainAddr.Longitude) : null
+    };
+
+    storeMetaCache.set(cleanId, { timestamp: Date.now(), data });
+    return data;
+}
+
+export function recordVerifiedGastrofoodCustomer({ tenantId, conversationId, customer }) {
+    if (!tenantId || !conversationId || !customer) return;
+    pruneExpiredMap(sessionCustomerStore, SESSION_TTL_MS);
+    const idUsuario = cleanGastrofoodUuid(customer.IdUsuario || customer.idUsuario || customer.userId || customer.id || '');
+    if (!idUsuario || idUsuario === GUEST_DUMMY_GUID) return;
+
+    const key = buildSessionKey(tenantId, conversationId);
+    const prev = sessionCustomerStore.get(key)?.customer || {};
+    sessionCustomerStore.set(key, {
+        timestamp: Date.now(),
+        customer: {
+            IdUsuario: idUsuario,
+            NomeRazao: String(customer.NomeRazao || customer.nomeRazao || customer.name || prev.NomeRazao || '').trim(),
+            Fantasia: String(customer.Fantasia || customer.fantasia || prev.Fantasia || '').trim(),
+            Telefone: normalizeGastrofoodPhone(customer.Telefone || customer.telefone || customer.phone || prev.Telefone || ''),
+            CpfCnpj: String(customer.CpfCnpj || customer.cpfCnpj || customer.cpf || prev.CpfCnpj || '').replace(/\D/g, ''),
+            ListaEndereco: Array.isArray(customer.ListaEndereco) ? customer.ListaEndereco : (prev.ListaEndereco || [])
+        }
+    });
+}
+
+export function getVerifiedGastrofoodCustomer({ tenantId, conversationId }) {
+    pruneExpiredMap(sessionCustomerStore, SESSION_TTL_MS);
+    return sessionCustomerStore.get(buildSessionKey(tenantId, conversationId))?.customer || null;
+}
+
+export async function fetchGastrofoodCustomerWithAddresses({
+    rawPhone,
+    clienteUrl,
+    token,
+    fetchImpl = fetch
+}) {
+    const normalizedPhone = normalizeGastrofoodPhone(rawPhone);
+    if (!normalizedPhone) {
+        return { cadastrado: false, normalizedPhone: '' };
+    }
+
+    const url = clienteUrl || `${BASE_USUARIO_URL}/LoginService/ValidaTelefone`;
+    const headers = {
+        Authorization: buildAuthHeader(token),
+        'Content-Type': 'application/json'
+    };
+
+    const res = await fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ATelefone: normalizedPhone }),
+        signal: AbortSignal.timeout(10000)
+    });
+
+    if (res.status === 404) {
+        return { cadastrado: false, status: 404, normalizedPhone };
+    }
+    if (!res.ok) {
+        const errText = await res.text();
+        return { cadastrado: false, status: res.status, erroHttp: errText, normalizedPhone };
+    }
+
+    const resData = await res.json();
+    const data = resData?.data || resData || {};
+    const idUsuario = cleanGastrofoodUuid(data.IdUsuario || data.idUsuario || data.id || '');
+    const cadastrado = Boolean(idUsuario && data.cadastrado !== false && !data.erro);
+
+    let enderecosSalvos = Array.isArray(data.ListaEndereco) ? data.ListaEndereco : [];
+    if (cadastrado && enderecosSalvos.length === 0) {
+        try {
+            const endRes = await fetchImpl(`${BASE_USUARIO_URL}/BnuUsuario(${idUsuario})/ListaEndereco`, {
+                method: 'GET',
+                headers,
+                signal: AbortSignal.timeout(8000)
+            });
+            if (endRes.ok) {
+                const endJson = await endRes.json();
+                enderecosSalvos = Array.isArray(endJson?.value) ? endJson.value : (Array.isArray(endJson) ? endJson : []);
+            }
+        } catch {
+            // Mantém endereços vazios sem falhar a validação do cliente
+        }
+    }
+
+    return {
+        cadastrado,
+        status: res.status,
+        normalizedPhone,
+        idUsuario,
+        dados_cadastro: {
+            ...data,
+            IdUsuario: idUsuario || data.IdUsuario,
+            TelefoneNormalizado: normalizedPhone,
+            ListaEndereco: enderecosSalvos
+        }
+    };
+}
+
+export function recordVerifiedDeliveryQuote({ tenantId, conversationId, quote }) {
+    if (!tenantId || !conversationId || !quote?.enderecoNormalizado) return;
+    pruneExpiredMap(sessionQuoteStore, SESSION_TTL_MS);
+    const key = buildSessionKey(tenantId, conversationId);
+    const bucket = sessionQuoteStore.get(key)?.quotes || new Map();
+    bucket.set(normalizeAddressLookupKey(quote.enderecoNormalizado), {
+        ...quote,
+        timestamp: Date.now()
+    });
+    sessionQuoteStore.set(key, { timestamp: Date.now(), quotes: bucket });
+}
+
+export function findVerifiedDeliveryQuote({ tenantId, conversationId, address }) {
+    pruneExpiredMap(sessionQuoteStore, SESSION_TTL_MS);
+    const bucket = sessionQuoteStore.get(buildSessionKey(tenantId, conversationId))?.quotes;
+    if (!bucket) return null;
+    const addrKey = normalizeAddressLookupKey(address);
+    const exact = bucket.get(addrKey);
+    if (exact && (Date.now() - exact.timestamp) < SESSION_TTL_MS) return exact;
+
+    const cep = String(address?.Cep || address?.cep || '').replace(/\D/g, '').slice(0, 8);
+    const num = normalizeStreetNumber(address?.Numero || address?.numero || '');
+    const street = normalizeCoreStreetName(address?.Logradouro || address?.logradouro || '');
+
+    for (const q of bucket.values()) {
+        if ((Date.now() - q.timestamp) >= SESSION_TTL_MS) continue;
+        const qCep = String(q.enderecoNormalizado?.Cep || '').replace(/\D/g, '').slice(0, 8);
+        const qNum = normalizeStreetNumber(q.enderecoNormalizado?.Numero || '');
+        const qStreet = normalizeCoreStreetName(q.enderecoNormalizado?.Logradouro || '');
+
+        if (cep.length === 8 && num && qCep === cep && qNum === num) {
+            return q;
+        }
+        if (street && num && qStreet === street && qNum === num) {
+            return q;
+        }
+    }
+    return null;
+}
+
+/**
+ * Spec #2 — Calcula raio, distância, coordenadas e taxa de entrega oficial via
+ * POST /v6/usuario_2.0/UsuarioService/GetTaxaEntrega (passando SEMPRE o endereço completo do CLIENTE em AOrigem)
+ * + geocodificação oficial via POST /v6/usuario_2.0/UsuarioService/GetLatLonEndereco.
+ */
+export async function calculateGastrofoodDeliveryQuote({
+    tenantId = null,
+    conversationId = null,
+    storeId,
+    companySettings = {},
+    address = {},
+    savedAddresses = null,
+    fetchImpl = fetch
+}) {
+    const cleanStoreId = cleanGastrofoodUuid(storeId || companySettings.gfood_store_id || '');
+    if (!cleanStoreId) {
+        return {
+            ok: false,
+            dentroDoRaio: false,
+            motivoBloqueio: 'ID da loja GastroFood (gfood_store_id) não configurado.'
+        };
+    }
+
+    const token = companySettings.taxa_entrega_json_token || companySettings.pedido_json_token || DEFAULT_GASTROFOOD_TOKEN;
+    const headers = {
+        Authorization: buildAuthHeader(token),
+        'Content-Type': 'application/json'
+    };
+
+    const verifiedCustomer = (tenantId && conversationId)
+        ? getVerifiedGastrofoodCustomer({ tenantId, conversationId })
+        : null;
+    const candidateSavedList = Array.isArray(savedAddresses)
+        ? savedAddresses
+        : (verifiedCustomer?.ListaEndereco || []);
+    const matchedSaved = matchSavedGastrofoodAddress(address, candidateSavedList);
+
+    let idEndereco =
+        cleanGastrofoodUuid(address.IdEndereco || address.idEndereco || matchedSaved?.IdEndereco) ||
+        ZERO_GUID;
+    let cep = String(address.Cep || address.cep || matchedSaved?.Cep || '').replace(/\D/g, '').slice(0, 8);
+    let logradouro = String(
+        address.Logradouro || address.logradouro || address.rua || address.street || matchedSaved?.Logradouro || ''
+    ).trim();
+    let numero = String(
+        address.Numero || address.numero || address.number || matchedSaved?.Numero || ''
+    ).trim();
+    let bairro = String(
+        address.Bairro || address.bairro || address.neighborhood || matchedSaved?.Bairro || ''
+    ).trim();
+    let cidade = String(
+        address.Cidade || address.cidade || address.city || matchedSaved?.Cidade || ''
+    ).trim();
+    let uf = String(
+        address.Uf || address.uf || address.estado || address.state || matchedSaved?.Uf || 'SP'
+    ).trim().slice(0, 2).toUpperCase() || 'SP';
+    const complemento = String(address.Complemento || address.complemento || matchedSaved?.Complemento || '').trim();
+    const referencia = String(address.Referencia || address.referencia || matchedSaved?.Referencia || '').trim();
+    const bloco = String(address.Bloco || address.bloco || matchedSaved?.Bloco || '').trim();
+    const ap = String(address.Ap || address.ap || matchedSaved?.Ap || '').trim();
+
+    // 1. Enriquecimento via ConsultaCepService/Execute + fallback ViaCEP quando há CEP mas faltam rua/bairro/cidade
+    if (cep.length === 8 && (!logradouro || !bairro || !cidade)) {
+        try {
+            const cepUrl = companySettings.cep_json_url || `${BASE_USUARIO_URL}/ConsultaCepService/Execute`;
+            const cepRes = await fetchImpl(cepUrl, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ ACep: cep }),
+                signal: AbortSignal.timeout(8000)
+            });
+            if (cepRes.ok) {
+                const cJson = await cepRes.json();
+                const d = cJson?.data || cJson || {};
+                logradouro = logradouro || String(d.Logradouro || d.logradouro || '').trim();
+                bairro = bairro || String(d.Bairro || d.bairro || '').trim();
+                cidade = cidade || String(d.Cidade || d.cidade || '').trim();
+                uf = String(d.CodigoEstado || d.Uf || d.uf || uf || 'SP').trim().slice(0, 2).toUpperCase();
+            }
+        } catch {}
+
+        if (!logradouro || !bairro || !cidade) {
+            try {
+                const viaRes = await fetchImpl(`https://viacep.com.br/ws/${cep}/json/`, {
+                    signal: AbortSignal.timeout(6000)
+                });
+                if (viaRes.ok) {
+                    const vJson = await viaRes.json();
+                    if (vJson && !vJson.erro) {
+                        logradouro = logradouro || String(vJson.logradouro || '').trim();
+                        bairro = bairro || String(vJson.bairro || '').trim();
+                        cidade = cidade || String(vJson.localidade || '').trim();
+                        uf = String(vJson.uf || uf || 'SP').trim().slice(0, 2).toUpperCase();
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    // 1b. Recuperação reversa opcional de CEP via ViaCEP quando o contato salvo possui rua+cidade+UF mas não possui CEP
+    if (cep.length !== 8 && logradouro.length >= 3 && cidade.length >= 3 && uf.length === 2) {
+        const coreStreet = normalizeCoreStreetName(logradouro);
+        if (coreStreet.length >= 3) {
+            try {
+                const revUrl = `https://viacep.com.br/ws/${encodeURIComponent(uf)}/${encodeURIComponent(cidade)}/${encodeURIComponent(coreStreet)}/json/`;
+                const revRes = await fetchImpl(revUrl, { signal: AbortSignal.timeout(4000) });
+                if (revRes.ok) {
+                    const revList = await revRes.json();
+                    if (Array.isArray(revList) && revList.length > 0) {
+                        const normTargetBairro = bairro
+                            .normalize('NFD')
+                            .replace(/[\u0300-\u036f]/g, '')
+                            .toLowerCase()
+                            .trim();
+                        const bestVia = (normTargetBairro
+                            ? revList.find((r) =>
+                                String(r?.bairro || '')
+                                    .normalize('NFD')
+                                    .replace(/[\u0300-\u036f]/g, '')
+                                    .toLowerCase()
+                                    .trim() === normTargetBairro
+                            )
+                            : null) || (revList.length === 1 ? revList[0] : null);
+                        if (bestVia?.cep) {
+                            const recoveredCep = String(bestVia.cep).replace(/\D/g, '').slice(0, 8);
+                            if (recoveredCep.length === 8) cep = recoveredCep;
+                            if (!bairro && bestVia.bairro) bairro = String(bestVia.bairro).trim();
+                        }
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    if (!logradouro || !numero || !bairro || !cidade) {
+        return {
+            ok: false,
+            dentroDoRaio: false,
+            enderecoIncompleto: true,
+            motivoBloqueio: 'Endereço incompleto para cálculo de entrega (informe CEP ou rua, número, bairro e cidade).'
+        };
+    }
+
+    // Endereço completo do CLIENTE para AOrigem e GetLatLonEndereco (NUNCA o endereço da loja!)
+    const customerOriginAddress = `${logradouro}, ${numero}, ${bairro}, ${cidade} - ${uf}`;
+
+    // 2. Geocodificação real via UsuarioService/GetLatLonEndereco -> EstabelecimentoService/GetLatLon -> Nominatim
+    let lat = String(address.Latitude || address.latitude || address.lat || '').trim();
+    let lon = String(address.Longitude || address.longitude || address.lng || address.lon || '').trim();
+
+    if (isInvalidOrFakeCoordinate(lat, lon) && matchedSaved && !isInvalidOrFakeCoordinate(matchedSaved.Latitude, matchedSaved.Longitude)) {
+        lat = String(matchedSaved.Latitude).trim();
+        lon = String(matchedSaved.Longitude).trim();
+    }
+
+    if (isInvalidOrFakeCoordinate(lat, lon)) {
+        lat = '';
+        lon = '';
+        const formattedAddrWithCep = [
+            `${logradouro}, ${numero}`,
+            bairro,
+            `${cidade} - ${uf}`,
+            cep.length === 8 ? `${cep.slice(0, 5)}-${cep.slice(5)}` : ''
+        ].filter(Boolean).join(', ');
+
+        const geoEndpoints = [
+            `${BASE_USUARIO_URL}/UsuarioService/GetLatLonEndereco`,
+            companySettings.geoloc_json_url || `${BASE_USUARIO_URL}/EstabelecimentoService/GetLatLon`
+        ];
+
+        for (const geoUrl of geoEndpoints) {
+            try {
+                const geoRes = await fetchImpl(geoUrl, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({
+                        AEnderecoCompleto: geoUrl.includes('GetLatLonEndereco') ? customerOriginAddress : formattedAddrWithCep
+                    }),
+                    signal: AbortSignal.timeout(8000)
+                });
+                if (geoRes.ok) {
+                    const gJson = await geoRes.json();
+                    const gLat = gJson?.Latitude ?? gJson?.lat ?? gJson?.ALatitude;
+                    const gLon = gJson?.Longitude ?? gJson?.lng ?? gJson?.lon ?? gJson?.ALongitude;
+                    if (!isInvalidOrFakeCoordinate(gLat, gLon)) {
+                        lat = String(gLat);
+                        lon = String(gLon);
+                        break;
+                    }
+                }
+            } catch {}
+        }
+
+        if (isInvalidOrFakeCoordinate(lat, lon)) {
+            try {
+                const q = encodeURIComponent(`${logradouro}, ${numero}, ${cidade}, ${uf}, Brasil`);
+                const nomRes = await fetchImpl(`https://nominatim.openstreetmap.org/search?format=json&q=${q}&limit=1`, {
+                    headers: { 'User-Agent': 'ChatBoot-GastroFood-Firewall/2.0' },
+                    signal: AbortSignal.timeout(6000)
+                });
+                if (nomRes.ok) {
+                    const nJson = await nomRes.json();
+                    if (Array.isArray(nJson) && nJson[0] && !isInvalidOrFakeCoordinate(nJson[0].lat, nJson[0].lon)) {
+                        lat = String(nJson[0].lat);
+                        lon = String(nJson[0].lon);
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    // 3. Busca metadados reais da loja (ListaTaxaKm, ValorMinimoPedido, coordenadas da loja)
+    const storeMeta = await fetchStoreGastrofoodMetadata({
+        storeId: cleanStoreId,
+        token,
+        fetchImpl
+    });
+
+    const maxRadiusOverrideKm = Number(companySettings.gfood_max_delivery_km || companySettings.max_delivery_km || 0) || null;
+
+    // 4. Consulta OFICIAL Spec #2: POST /v6/usuario_2.0/UsuarioService/GetTaxaEntrega
+    // CRÍTICO: AOrigem DEVE ser o endereço completo do CLIENTE ("Logradouro, Numero, Bairro, Cidade - UF")!
+    let evaluated = null;
+    try {
+        const getTaxaUrl = companySettings.taxa_entrega_xdata_url || `${BASE_USUARIO_URL}/UsuarioService/GetTaxaEntrega`;
+        const getTaxaPayload = {
+            GuidGrupo: ZERO_GUID,
+            GuidEstab: cleanStoreId,
+            AEndereco: {
+                IdEndereco: idEndereco || ZERO_GUID,
+                Cep: cep || '',
+                Logradouro: logradouro,
+                Numero: numero,
+                Bairro: bairro,
+                Cidade: cidade,
+                Uf: uf
+            },
+            AOrigem: customerOriginAddress
+        };
+        const xdataTaxaRes = await fetchImpl(getTaxaUrl, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(getTaxaPayload),
+            signal: AbortSignal.timeout(10000)
+        });
+        if (xdataTaxaRes.ok) {
+            const xdataTaxaJson = await xdataTaxaRes.json();
+            const ev = evaluateGastrofoodDeliveryQuoteResponse({
+                apiData: xdataTaxaJson,
+                storeTaxaKm: storeMeta?.storeTaxaKm || [],
+                maxRadiusOverrideKm
+            });
+            if (ev.validApiQuote) {
+                evaluated = ev;
+            }
+        }
+    } catch {}
+
+    // 5. Fallback secundário no /api/txDelivery do Cardápio Digital somente se GetTaxaEntrega falhar na rede
+    if (!evaluated) {
+        const formattedCep = cep.length === 8 ? `${cep.slice(0, 5)}-${cep.slice(5)}` : cep;
+        const addressForCardapioWeb = {
+            Cep: formattedCep,
+            Logradouro: logradouro,
+            Numero: numero,
+            Bairro: bairro,
+            Cidade: cidade,
+            Uf: uf,
+            Complemento: complemento,
+            Referencia: referencia,
+            Latitude: lat || '0',
+            Longitude: lon || '0'
+        };
+
+        const candidateTxOrigins = [];
+        const linkCardapio = String(companySettings.link_cardapio || '').trim();
+        if (linkCardapio.startsWith('http')) {
+            try {
+                const origin = new URL(linkCardapio).origin;
+                candidateTxOrigins.push(`${origin}/api/txDelivery`);
+            } catch {}
+        }
+        if (!candidateTxOrigins.includes(GENERIC_TX_DELIVERY_URL)) {
+            candidateTxOrigins.push(GENERIC_TX_DELIVERY_URL);
+        }
+
+        for (const txBaseUrl of candidateTxOrigins) {
+            try {
+                const txUrl = `${txBaseUrl}?store_id=${encodeURIComponent(cleanStoreId)}&address=${encodeURIComponent(JSON.stringify(addressForCardapioWeb))}`;
+                const txRes = await fetchImpl(txUrl, {
+                    method: 'GET',
+                    headers: { Accept: 'application/json' },
+                    signal: AbortSignal.timeout(10000)
+                });
+                if (txRes.ok) {
+                    const txJson = await txRes.json();
+                    const ev = evaluateGastrofoodDeliveryQuoteResponse({
+                        apiData: txJson,
+                        storeTaxaKm: storeMeta?.storeTaxaKm || [],
+                        maxRadiusOverrideKm
+                    });
+                    if (ev.validApiQuote) {
+                        evaluated = ev;
+                        break;
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    // 6. Contingência determinística por ListaTaxaKm + Haversine SOMENTE se ambos endpoints de taxa estiverem indisponíveis
+    if (!evaluated && storeMeta?.storeTaxaKm?.length > 0 && !isInvalidOrFakeCoordinate(lat, lon) && storeMeta.storeLat && storeMeta.storeLon) {
+        const straightKm = calculateHaversineKm(storeMeta.storeLat, storeMeta.storeLon, lat, lon);
+        if (straightKm !== null) {
+            const estimatedRoadKm = Math.max(0.05, Number((straightKm * 1.28).toFixed(3)));
+            const sortedTiers = [...storeMeta.storeTaxaKm]
+                .map((t) => ({ km: Number(t.Km ?? t.km), valor: Number(t.Valor ?? t.valor) }))
+                .filter((t) => Number.isFinite(t.km) && t.km > 0 && Number.isFinite(t.valor))
+                .sort((a, b) => a.km - b.km);
+            const maxAllowedKm = maxRadiusOverrideKm
+                ? Math.min(maxRadiusOverrideKm, sortedTiers[sortedTiers.length - 1]?.km || maxRadiusOverrideKm)
+                : (sortedTiers[sortedTiers.length - 1]?.km || 0);
+            const matchedTier = sortedTiers.find((t) => estimatedRoadKm <= t.km);
+
+            if (matchedTier && estimatedRoadKm <= maxAllowedKm) {
+                const mins = Math.max(1, Math.round(estimatedRoadKm * 4));
+                evaluated = {
+                    validApiQuote: true,
+                    dentroDoRaio: true,
+                    taxaEntrega: Number(matchedTier.valor.toFixed(2)),
+                    distanciaKm: estimatedRoadKm,
+                    distanciaFormatted: formatGastrofoodDistanceKm(estimatedRoadKm),
+                    tempoViagem: `${mins} min${mins > 1 ? 's' : ''}`,
+                    tempoPreparoEEntrega: `${(storeMeta.tempoPreparoEmMinutos || 15) + mins} mins`,
+                    motivoBloqueio: ''
+                };
+            } else {
+                evaluated = {
+                    validApiQuote: true,
+                    dentroDoRaio: false,
+                    taxaEntrega: null,
+                    distanciaKm: estimatedRoadKm,
+                    distanciaFormatted: formatGastrofoodDistanceKm(estimatedRoadKm),
+                    motivoBloqueio: `Endereço fora do raio de atendimento (${formatGastrofoodDistanceKm(estimatedRoadKm)} km > limite de ${maxAllowedKm} km).`
+                };
+            }
+        }
+    }
+
+    if (!evaluated) {
+        return {
+            ok: false,
+            dentroDoRaio: false,
+            motivoBloqueio: 'Não foi possível validar o raio e a taxa de entrega para este endereço no momento.'
+        };
+    }
+
+    const safeFormattedDistance = evaluated.dentroDoRaio
+        ? (formatGastrofoodDistanceKm(evaluated.distanciaKm ?? 0.05) || '0,05')
+        : (evaluated.distanciaFormatted || '');
+
+    const quote = {
+        ok: true,
+        dentroDoRaio: evaluated.dentroDoRaio,
+        taxaEntrega: evaluated.taxaEntrega,
+        distanciaKm: evaluated.distanciaKm,
+        distanciaFormatted: safeFormattedDistance,
+        tempoViagem: evaluated.tempoViagem || '',
+        tempoPreparoEEntrega: evaluated.tempoPreparoEEntrega || '',
+        latitude: lat,
+        longitude: lon,
+        idEndereco: idEndereco || ZERO_GUID,
+        valorMinimoPedido: storeMeta?.valorMinimoPedido || 0,
+        taxaGratis: storeMeta?.taxaGratis || false,
+        valorMinimoTaxaGratis: storeMeta?.valorMinimoTaxaGratis || 0,
+        motivoBloqueio: evaluated.motivoBloqueio || '',
+        enderecoNormalizado: {
+            IdEndereco: idEndereco || ZERO_GUID,
+            Cep: cep,
+            Logradouro: logradouro,
+            Numero: numero,
+            Bairro: bairro,
+            Cidade: cidade,
+            Uf: uf,
+            Complemento: complemento,
+            Referencia: referencia,
+            Bloco: bloco,
+            Ap: ap,
+            Latitude: lat,
+            Longitude: lon
+        }
+    };
+
+    if (tenantId && conversationId && quote.dentroDoRaio) {
+        recordVerifiedDeliveryQuote({ tenantId, conversationId, quote });
+    }
+
+    return quote;
+}
+
+/**
+ * Spec #3 — Validação em tempo real da disponibilidade de grupos, itens principais e complementos
+ * imediatamente antes de FinalizeOrder:
+ * - POST /v6/server/nuvem/PedidoCardapioService/ValidateGroupsByDisponibility
+ * - POST /v6/server/nuvem/PedidoCardapioService/ValidateProductsByDisponibility
+ * Contrato XData verificado em produção: corpo JSON DEVE ser Array na raiz contendo GUIDs entre chaves ["{UUID}"],
+ * pulando a requisição HTTP quando a lista for vazia.
+ */
+export async function validateGastrofoodCartAvailability({
+    jsOrder = {},
+    catalog = null,
+    availabilityTargets = null,
+    companySettings = {},
+    token = '',
+    fetchImpl = fetch
+} = {}) {
+    const groupMap = new Map();
+    const productMap = new Map();
+
+    const registerGroup = (rawId, name = '') => {
+        const clean = cleanGastrofoodUuid(rawId);
+        if (!clean || clean === ZERO_GUID) return;
+        const lower = clean.toLowerCase();
+        if (!groupMap.has(lower)) {
+            groupMap.set(lower, { id: clean, name: String(name || '').trim() });
+        } else if (name && !groupMap.get(lower).name) {
+            groupMap.get(lower).name = String(name).trim();
+        }
+    };
+
+    const registerProduct = (rawId, name = '', isComplement = false, parentName = '') => {
+        const clean = cleanGastrofoodUuid(rawId);
+        if (!clean || clean === ZERO_GUID) return;
+        const lower = clean.toLowerCase();
+        if (!productMap.has(lower)) {
+            productMap.set(lower, {
+                id: clean,
+                name: String(name || '').trim(),
+                isComplement: Boolean(isComplement),
+                parentName: String(parentName || '').trim()
+            });
+        } else if (name && !productMap.get(lower).name) {
+            productMap.get(lower).name = String(name).trim();
+        }
+    };
+
+    const targetGroups = availabilityTargets?.groupUuids || availabilityTargets?.groups || [];
+    for (const g of (Array.isArray(targetGroups) ? targetGroups : [])) {
+        if (typeof g === 'string') registerGroup(g);
+        else if (g && typeof g === 'object') registerGroup(g.id || g.groupId || g.IdGrupo, g.name || g.descricao || g.Descricao);
+    }
+
+    const targetProducts = availabilityTargets?.productUuids || availabilityTargets?.products || [];
+    for (const p of (Array.isArray(targetProducts) ? targetProducts : [])) {
+        if (typeof p === 'string') registerProduct(p);
+        else if (p && typeof p === 'object') {
+            registerProduct(p.id || p.productId || p.IdProduto, p.name || p.descricao, p.isComplement, p.parentName);
+        }
+    }
+
+    const catalogProducts = Array.isArray(catalog?.produtos) ? catalog.produtos : [];
+    const catalogGroups = Array.isArray(catalog?.grupos) ? catalog.grupos : [];
+    const groupNameById = new Map();
+    for (const cg of catalogGroups) {
+        const gid = cleanGastrofoodUuid(cg?.id || cg?.IdGrupo);
+        if (gid) groupNameById.set(gid.toLowerCase(), String(cg?.descricao || cg?.description || cg?.name || '').trim());
+    }
+
+    const items = Array.isArray(jsOrder?.items) ? jsOrder.items : [];
+    for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const itemName = String(item.name || '').trim();
+        let prodUuid = cleanGastrofoodUuid(
+            String(item.id || item.productId || item.fkProduto || '').split('_')[0]
+        );
+        let matchedCatalogProd = null;
+
+        if (catalogProducts.length > 0) {
+            matchedCatalogProd = catalogProducts.find((cp) => {
+                const cpUuid = cleanGastrofoodUuid(cp?.id);
+                if (prodUuid && cpUuid === prodUuid) return true;
+                if (item.code && cp?.codigo && String(cp.codigo) === String(item.code)) return true;
+                return false;
+            }) || null;
+
+            if (!prodUuid && matchedCatalogProd) {
+                prodUuid = cleanGastrofoodUuid(matchedCatalogProd.id);
+            }
+        }
+
+        if (prodUuid) {
+            registerProduct(prodUuid, itemName || matchedCatalogProd?.name || prodUuid, false, '');
+        }
+
+        const grpUuid = cleanGastrofoodUuid(
+            item.groupId || item.fkGrupo || matchedCatalogProd?.grupo_id || matchedCatalogProd?.groupId || ''
+        );
+        if (grpUuid) {
+            registerGroup(grpUuid, groupNameById.get(grpUuid.toLowerCase()) || '');
+        }
+
+        const prodSteps = prodUuid && catalog?.passosByProduto
+            ? (catalog.passosByProduto instanceof Map
+                ? (catalog.passosByProduto.get(prodUuid) || catalog.passosByProduto.get(prodUuid.toLowerCase()) || [])
+                : (catalog.passosByProduto[prodUuid] || catalog.passosByProduto[prodUuid.toLowerCase()] || []))
+            : [];
+
+        const customList = Array.isArray(item.itemsCuston) ? item.itemsCuston : [];
+        for (const cust of customList) {
+            if (!cust || typeof cust !== 'object') continue;
+            let custUuid = cleanGastrofoodUuid(
+                String(cust.id || cust.productId || cust.produto_opcao_id || '').split('_')[0]
+            );
+            if (!custUuid && Array.isArray(prodSteps) && prodSteps.length > 0) {
+                const custCode = String(cust.code || cust.codigo || '').trim();
+                const custNameNorm = String(cust.name || cust.descricao || '').trim().toLowerCase();
+                for (const st of prodSteps) {
+                    for (const opt of (st?.opcoes || [])) {
+                        const codeMatches = custCode && opt?.codigo && String(opt.codigo).trim() === custCode;
+                        const nameMatches = !codeMatches && custNameNorm && String(opt?.descricao || '').trim().toLowerCase() === custNameNorm;
+                        if (codeMatches || nameMatches) {
+                            custUuid = cleanGastrofoodUuid(
+                                opt.produto_opcao_id || opt.raw_opcao_id || String(opt.id || '').split('_')[0]
+                            );
+                            if (custUuid) break;
+                        }
+                    }
+                    if (custUuid) break;
+                }
+            }
+            if (custUuid) {
+                registerProduct(custUuid, cust.name || custUuid, true, itemName);
+            }
+        }
+    }
+
+    if (groupMap.size === 0 && productMap.size === 0) {
+        return {
+            ok: true,
+            available: true,
+            skippedNoUuids: true,
+            unavailableGroups: [],
+            unavailableProducts: [],
+            unavailableNames: []
+        };
+    }
+
+    const effectiveToken =
+        token ||
+        companySettings?.pedido_json_token ||
+        companySettings?.cardapio_json_token ||
+        DEFAULT_GASTROFOOD_TOKEN;
+
+    const headers = {
+        Authorization: buildAuthHeader(effectiveToken),
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+    };
+
+    const unavailableGroups = [];
+    const unavailableProducts = [];
+    const unavailableNames = [];
+
+    if (groupMap.size > 0) {
+        const groupPayload = [...groupMap.values()].map((g) => `{${g.id}}`);
+        try {
+            const res = await fetchImpl(`${BASE_NUVEM_URL}/PedidoCardapioService/ValidateGroupsByDisponibility`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(groupPayload),
+                signal: AbortSignal.timeout(10000)
+            });
+            if (res.ok) {
+                const json = await res.json();
+                const list = Array.isArray(json?.value) ? json.value : (Array.isArray(json) ? json : []);
+                const availableSet = new Set(
+                    list.map((id) => String(id || '').replace(/[{}]/g, '').trim().toLowerCase()).filter(Boolean)
+                );
+                for (const [lowerUuid, info] of groupMap.entries()) {
+                    if (!availableSet.has(lowerUuid)) {
+                        unavailableGroups.push(info);
+                        unavailableNames.push(info.name ? `Categoria "${info.name}"` : `Categoria (${info.id})`);
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    if (productMap.size > 0) {
+        const prodPayload = [...productMap.values()].map((p) => `{${p.id}}`);
+        try {
+            const res = await fetchImpl(`${BASE_NUVEM_URL}/PedidoCardapioService/ValidateProductsByDisponibility`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(prodPayload),
+                signal: AbortSignal.timeout(10000)
+            });
+            if (res.ok) {
+                const json = await res.json();
+                const list = Array.isArray(json?.value) ? json.value : (Array.isArray(json) ? json : []);
+                const availableSet = new Set(
+                    list.map((id) => String(id || '').replace(/[{}]/g, '').trim().toLowerCase()).filter(Boolean)
+                );
+                for (const [lowerUuid, info] of productMap.entries()) {
+                    if (!availableSet.has(lowerUuid)) {
+                        unavailableProducts.push(info);
+                        const label = info.isComplement && info.parentName
+                            ? `${info.name || info.id} (complemento de ${info.parentName})`
+                            : (info.name || info.id);
+                        unavailableNames.push(label);
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    return {
+        ok: true,
+        available: unavailableGroups.length === 0 && unavailableProducts.length === 0,
+        unavailableGroups,
+        unavailableProducts,
+        unavailableNames
+    };
+}
+
+export function buildGastrofoodOrderFingerprint(jsOrder = {}) {
+    const mod = Number(jsOrder.module ?? 1);
+    const store = cleanGastrofoodUuid(jsOrder.fkStore || '') || String(jsOrder.fkStore || '').trim().toUpperCase();
+    const itemsSig = (Array.isArray(jsOrder.items) ? jsOrder.items : [])
+        .map((it) => {
+            const custSig = (Array.isArray(it.itemsCuston) ? it.itemsCuston : [])
+                .map((c) => `${c.code || c.name}:${c.amount || 1}`)
+                .sort()
+                .join(',');
+            return `${it.code || it.codePdv || it.name}:${it.amount || 1}:[${custSig}]`;
+        })
+        .sort()
+        .join('|');
+    const addrSig = mod === 1 ? normalizeAddressLookupKey(jsOrder.address || {}) : 'pickup';
+    const raw = `${store}#${mod}#${itemsSig}#${addrSig}`;
+    return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24);
+}
+
+function buildCartStateKeys({ tenantId, conversationId, storeId, phone, fingerprint }) {
+    const cleanStore = cleanGastrofoodUuid(storeId) || String(tenantId || 'default').trim();
+    const normPhone = normalizeGastrofoodPhone(phone);
+    const keys = [];
+    if (normPhone && fingerprint) {
+        keys.push(`cart:${cleanStore}:${normPhone}:${fingerprint}`);
+    }
+    if ((tenantId || conversationId) && fingerprint) {
+        keys.push(`cart_sess:${buildSessionKey(tenantId, conversationId)}:${fingerprint}`);
+    }
+    return keys;
+}
+
+function buildPixPendingKeys({ tenantId, conversationId, storeId, phone }) {
+    const cleanStore = cleanGastrofoodUuid(storeId) || String(tenantId || 'default').trim();
+    const normPhone = normalizeGastrofoodPhone(phone);
+    const keys = [];
+    if (normPhone) {
+        keys.push(`pix:${cleanStore}:${normPhone}`);
+    }
+    if (tenantId || conversationId) {
+        keys.push(`pix_sess:${buildSessionKey(tenantId, conversationId)}`);
+    }
+    return keys;
+}
+
+function extractResponseOrderIds(response = {}) {
+    if (!response || typeof response !== 'object') {
+        return { cdPedido: '', pedidoId: '' };
+    }
+    const rawCd = response.ACdPedido ?? response.CdPedido ?? response.cdPedido ?? response.numeroPedido ?? '';
+    const cdPedido = String(rawCd || '').replace(/[{}#\s]/g, '').trim();
+    const pedidoId = cleanGastrofoodUuid(response.AIdPedido || response.PedidoId || response.idPedido || response.id || '');
+    return { cdPedido, pedidoId };
+}
+
+export function markGastrofoodCartProcessing({
+    tenantId,
+    conversationId,
+    storeId = '',
+    phone = '',
+    fingerprint,
+    pagto = ''
+}) {
+    if (!fingerprint) return;
+    pruneExpiredMap(cartStateStore, ORDER_DEDUP_TTL_MS);
+    const cleanStore = cleanGastrofoodUuid(storeId);
+    const normPhone = normalizeGastrofoodPhone(phone);
+    const entry = {
+        state: 'EM_PROCESSAMENTO',
+        timestamp: Date.now(),
+        tenantId,
+        conversationId,
+        storeId: cleanStore,
+        phone: normPhone,
+        fingerprint,
+        pagto: String(pagto || '').trim()
+    };
+    for (const k of buildCartStateKeys({ tenantId, conversationId, storeId: cleanStore, phone: normPhone, fingerprint })) {
+        cartStateStore.set(k, entry);
+    }
+}
+
+export function clearGastrofoodCartProcessing({
+    tenantId,
+    conversationId,
+    storeId = '',
+    phone = '',
+    fingerprint
+}) {
+    if (!fingerprint) return;
+    const existing = getGastrofoodCartState({ tenantId, conversationId, storeId, phone, fingerprint });
+    if (existing && existing.state === 'FINALIZADO') return;
+
+    const resolvedStore = storeId || existing?.storeId || '';
+    const resolvedPhone = phone || existing?.phone || '';
+    for (const k of buildCartStateKeys({
+        tenantId,
+        conversationId,
+        storeId: resolvedStore,
+        phone: resolvedPhone,
+        fingerprint
+    })) {
+        const cur = cartStateStore.get(k);
+        if (!cur || cur.state === 'EM_PROCESSAMENTO') {
+            cartStateStore.delete(k);
+        }
+    }
+}
+
+export function getGastrofoodCartState({
+    tenantId,
+    conversationId,
+    storeId = '',
+    phone = '',
+    fingerprint
+}) {
+    if (!fingerprint) return null;
+    pruneExpiredMap(cartStateStore, ORDER_DEDUP_TTL_MS);
+    for (const k of buildCartStateKeys({ tenantId, conversationId, storeId, phone, fingerprint })) {
+        const entry = cartStateStore.get(k);
+        if (entry) return entry;
+    }
+    return null;
+}
+
+export function recordPendingGastrofoodPixOrder({
+    tenantId,
+    conversationId,
+    storeId = '',
+    phone = '',
+    pagto = 'Pix Online',
+    cdPedido = '',
+    pedidoId = '',
+    fingerprint = '',
+    status = 1,
+    response = null
+}) {
+    pruneExpiredMap(pendingPixOrdersStore, PIX_PENDING_TTL_MS);
+    if (Number(status) !== 1) return;
+    const pixEntry = {
+        timestamp: Date.now(),
+        status: 1,
+        pagto: String(pagto || 'Pix Online').trim(),
+        cdPedido: String(cdPedido || '').replace(/[{}#\s]/g, '').trim(),
+        pedidoId: cleanGastrofoodUuid(pedidoId),
+        fingerprint: String(fingerprint || ''),
+        response
+    };
+    for (const pk of buildPixPendingKeys({ tenantId, conversationId, storeId, phone })) {
+        pendingPixOrdersStore.set(pk, pixEntry);
+    }
+}
+
+export function getPendingGastrofoodPixOrder({
+    tenantId,
+    conversationId,
+    storeId = '',
+    phone = ''
+}) {
+    return findPendingGastrofoodPixOrder({ tenantId, conversationId, storeId, phone });
+}
+
+export function clearPendingGastrofoodPixOrder({
+    tenantId,
+    conversationId,
+    storeId = '',
+    phone = ''
+}) {
+    for (const k of buildPixPendingKeys({ tenantId, conversationId, storeId, phone })) {
+        pendingPixOrdersStore.delete(k);
+    }
+}
+
+function findPendingGastrofoodPixOrder({ tenantId, conversationId, storeId = '', phone = '' }) {
+    pruneExpiredMap(pendingPixOrdersStore, PIX_PENDING_TTL_MS);
+    for (const k of buildPixPendingKeys({ tenantId, conversationId, storeId, phone })) {
+        const entry = pendingPixOrdersStore.get(k);
+        if (entry && entry.status === 1) return entry;
+    }
+    return null;
+}
+
+export function recordSubmittedGastrofoodOrder({
+    tenantId,
+    conversationId,
+    storeId = '',
+    phone = '',
+    fingerprint,
+    pagto = '',
+    status = 1,
+    response
+}) {
+    if (!fingerprint) return;
+    pruneExpiredMap(submittedOrdersStore, ORDER_DEDUP_TTL_MS);
+    pruneExpiredMap(cartStateStore, ORDER_DEDUP_TTL_MS);
+    pruneExpiredMap(pendingPixOrdersStore, PIX_PENDING_TTL_MS);
+
+    const priorState = getGastrofoodCartState({ tenantId, conversationId, storeId, phone, fingerprint });
+    const verifiedCust = (tenantId && conversationId)
+        ? getVerifiedGastrofoodCustomer({ tenantId, conversationId })
+        : null;
+
+    const resolvedStore = cleanGastrofoodUuid(storeId || priorState?.storeId || '');
+    const resolvedPhone = normalizeGastrofoodPhone(phone || priorState?.phone || verifiedCust?.Telefone || '');
+    const resolvedPagto = String(pagto || priorState?.pagto || '').trim();
+    const { cdPedido, pedidoId } = extractResponseOrderIds(response);
+
+    if (tenantId && conversationId) {
+        const legacyKey = `${buildSessionKey(tenantId, conversationId)}:${fingerprint}`;
+        submittedOrdersStore.set(legacyKey, {
+            timestamp: Date.now(),
+            response
+        });
+    }
+
+    const finalizedEntry = {
+        state: 'FINALIZADO',
+        timestamp: Date.now(),
+        tenantId,
+        conversationId,
+        storeId: resolvedStore,
+        phone: resolvedPhone,
+        fingerprint,
+        pagto: resolvedPagto,
+        cdPedido,
+        pedidoId,
+        status,
+        response
+    };
+
+    for (const k of buildCartStateKeys({
+        tenantId,
+        conversationId,
+        storeId: resolvedStore,
+        phone: resolvedPhone,
+        fingerprint
+    })) {
+        cartStateStore.set(k, finalizedEntry);
+    }
+
+    if (/pix/i.test(resolvedPagto) && Number(status) === 1) {
+        const pixEntry = {
+            timestamp: Date.now(),
+            status: 1,
+            pagto: resolvedPagto,
+            cdPedido,
+            pedidoId,
+            fingerprint,
+            response
+        };
+        for (const pk of buildPixPendingKeys({
+            tenantId,
+            conversationId,
+            storeId: resolvedStore,
+            phone: resolvedPhone
+        })) {
+            pendingPixOrdersStore.set(pk, pixEntry);
+        }
+    }
+}
+
+export function findRecentSubmittedGastrofoodOrder({
+    tenantId,
+    conversationId,
+    storeId = '',
+    phone = '',
+    fingerprint
+}) {
+    const stateEntry = getGastrofoodCartState({ tenantId, conversationId, storeId, phone, fingerprint });
+    if (stateEntry && stateEntry.state === 'FINALIZADO') {
+        return stateEntry.response;
+    }
+    pruneExpiredMap(submittedOrdersStore, ORDER_DEDUP_TTL_MS);
+    const key = `${buildSessionKey(tenantId, conversationId)}:${fingerprint}`;
+    const entry = submittedOrdersStore.get(key);
+    if (!entry || (Date.now() - entry.timestamp) > ORDER_DEDUP_TTL_MS) return null;
+    return entry.response;
+}
+
+/**
+ * Spec #5 — Atomic Mutex Lock por `(fkStore + telefone normalizado)`
+ * (com fallback seguro para `tenantId:conversationId` quando o telefone não for informado).
+ */
+export async function withGastrofoodOrderLock(lockContext = {}, fn) {
+    const { tenantId, conversationId, storeId, fkStore, phone } = lockContext || {};
+    const cleanStore = cleanGastrofoodUuid(storeId || fkStore || '');
+    const normPhone = normalizeGastrofoodPhone(phone || '');
+    const key = normPhone
+        ? `gf_lock:${cleanStore || String(tenantId || 'default').trim()}:${normPhone}`
+        : `gf_lock_sess:${buildSessionKey(tenantId, conversationId)}`;
+
+    const previous = inFlightOrderLocks.get(key) || Promise.resolve();
+    let release;
+    const current = new Promise((resolve) => {
+        release = resolve;
+    });
+    const chained = previous.then(() => current);
+    inFlightOrderLocks.set(key, chained);
+
+    await previous;
+    try {
+        return await fn();
+    } finally {
+        release();
+        if (inFlightOrderLocks.get(key) === chained) {
+            inFlightOrderLocks.delete(key);
+        }
+    }
+}
+
+/**
+ * Converte DataHora retornada pelo XData/GastroFood (que vem em horário local BRT -03:00 sem sufixo de fuso,
+ * ex: "2026-12-10T16:08:43.592") em epoch UTC exato, funcionando identicamente em containers UTC (Coolify) e BRT.
+ */
+export function parseGastrofoodBrtDateMs(rawDateStr) {
+    const trimmed = String(rawDateStr || '').trim();
+    if (!trimmed) return null;
+    const normalizedIso = trimmed.includes('T') ? trimmed : trimmed.replace(' ', 'T');
+    const hasExplicitTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalizedIso);
+    const withTz = hasExplicitTz ? normalizedIso : `${normalizedIso}-03:00`;
+    const ms = Date.parse(withTz);
+    return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Spec #5 — Recuperação Pós-Timeout (>= 40s) sem Retry Automático:
+ * Consulta `GET /v6/server/nuvem/BnPedido?$filter=FkUsuarioEstab eq <UUIDLOJA> and FkUsuarioCliente eq <UUIDCLIENTE>&$orderby=DataHora desc&$top=1`
+ * verificando se o pedido acabou de ser gravado nos últimos 2 minutos (120s).
+ */
+export async function checkRecentGastrofoodOrderAfterTimeout({
+    storeId,
+    customerId,
+    subTotal = null,
+    windowSeconds = 120,
+    nowMs = Date.now(),
+    token = '',
+    companySettings = {},
+    fetchImpl = fetch
+} = {}) {
+    const cleanStoreId = cleanGastrofoodUuid(storeId || companySettings?.gfood_store_id);
+    const cleanCustomerId = cleanGastrofoodUuid(customerId);
+
+    if (!cleanStoreId || !cleanCustomerId || cleanCustomerId === GUEST_DUMMY_GUID) {
+        return {
+            recovered: false,
+            reason: 'missing_valid_store_or_customer_uuid'
+        };
+    }
+
+    const effectiveToken =
+        token ||
+        companySettings?.status_pedido_json_token ||
+        companySettings?.pedido_json_token ||
+        DEFAULT_GASTROFOOD_TOKEN;
+
+    const filterExpr = `FkUsuarioEstab eq ${cleanStoreId} and FkUsuarioCliente eq ${cleanCustomerId}`;
+    const url = `${BASE_NUVEM_URL}/BnPedido?$filter=${encodeURIComponent(filterExpr)}&$orderby=${encodeURIComponent('DataHora desc')}&$top=1`;
+
+    try {
+        const res = await fetchImpl(url, {
+            method: 'GET',
+            headers: {
+                Authorization: buildAuthHeader(effectiveToken),
+                Accept: 'application/json'
+            },
+            signal: AbortSignal.timeout(10000)
+        });
+
+        if (!res.ok) {
+            return { recovered: false, status: res.status, reason: 'http_error' };
+        }
+
+        const json = await res.json();
+        const rows = Array.isArray(json?.value) ? json.value : (Array.isArray(json) ? json : []);
+        const latest = rows[0];
+        if (!latest || typeof latest !== 'object') {
+            return { recovered: false, reason: 'no_order_found' };
+        }
+
+        const createdMs = parseGastrofoodBrtDateMs(latest.DataHora || latest.dataHora);
+        if (createdMs === null) {
+            return { recovered: false, reason: 'invalid_order_timestamp' };
+        }
+
+        const ageMs = nowMs - createdMs;
+        if (ageMs < -30_000 || ageMs > windowSeconds * 1000) {
+            return {
+                recovered: false,
+                reason: 'outside_time_window',
+                ageSeconds: Math.round(ageMs / 1000)
+            };
+        }
+
+        const expectedSub = Number(subTotal);
+        if (subTotal !== null && subTotal !== undefined && Number.isFinite(expectedSub) && expectedSub > 0 && latest.SubTotal !== undefined) {
+            if (Math.abs(Number(latest.SubTotal) - expectedSub) > 0.05) {
+                return {
+                    recovered: false,
+                    reason: 'subtotal_mismatch',
+                    foundSubTotal: Number(latest.SubTotal),
+                    expectedSubTotal: expectedSub
+                };
+            }
+        }
+
+        const pedidoId = cleanGastrofoodUuid(latest.PedidoId || latest.IdPedido || latest.id || '');
+        const cdPedido = latest.CdPedido ?? latest.cdPedido ?? null;
+
+        return {
+            recovered: true,
+            pedidoId,
+            cdPedido,
+            ageSeconds: Math.max(0, Math.round(ageMs / 1000)),
+            order: latest,
+            syntheticFinalizeResponse: {
+                result: true,
+                AIdPedido: pedidoId ? `{${pedidoId}}` : '',
+                ACdPedido: cdPedido !== null && cdPedido !== undefined ? `{${cdPedido}}` : '',
+                CdPedido: cdPedido,
+                PedidoId: pedidoId,
+                ARetorno: 'OK',
+                recoveredAfterTimeout: true
+            }
+        };
+    } catch (err) {
+        return {
+            recovered: false,
+            reason: 'network_error',
+            error: err?.message || String(err)
+        };
+    }
+}
+
+function evaluatePreOrderCartGuard({
+    tenantId,
+    conversationId,
+    storeId,
+    phone,
+    fingerprint
+}) {
+    const cartState = getGastrofoodCartState({ tenantId, conversationId, storeId, phone, fingerprint });
+    if (cartState?.state === 'EM_PROCESSAMENTO') {
+        return {
+            action: 'block',
+            reason: 'order_in_progress',
+            fingerprint,
+            toolResult: {
+                sucesso: false,
+                bloqueado_pedido_em_processamento: true,
+                orientacao: 'BLOQUEIO ANTI-DUPLICIDADE: Este pedido JÁ ESTÁ EM PROCESSAMENTO de envio ao GastroFood neste exato momento. NÃO chame Enviar_pedido_gastrofood novamente; aguarde o retorno da operação atual.'
+            }
+        };
+    }
+
+    if (cartState?.state === 'FINALIZADO') {
+        const isPix = /pix/i.test(cartState.pagto || '');
+        return {
+            action: 'deduplicated',
+            fingerprint,
+            toolResult: {
+                sucesso: true,
+                pedido_ja_enviado_idempotente: true,
+                ...(isPix ? { bloqueado_pix_aguardando_pagamento: true } : {}),
+                dados_resposta: cartState.response,
+                orientacao: 'ATENÇÃO: Este exato pedido JÁ FOI ENVIADO COM SUCESSO instantes atrás nesta conversa. NÃO chame Enviar_pedido_gastrofood novamente para não duplicar na cozinha; apenas confirme o número do pedido já gerado ao cliente.'
+            }
+        };
+    }
+
+    const legacySubmitted = findRecentSubmittedGastrofoodOrder({
+        tenantId,
+        conversationId,
+        storeId,
+        phone,
+        fingerprint
+    });
+    if (legacySubmitted) {
+        return {
+            action: 'deduplicated',
+            fingerprint,
+            toolResult: {
+                sucesso: true,
+                pedido_ja_enviado_idempotente: true,
+                dados_resposta: legacySubmitted,
+                orientacao: 'ATENÇÃO: Este exato pedido JÁ FOI ENVIADO COM SUCESSO instantes atrás nesta conversa. NÃO chame Enviar_pedido_gastrofood novamente; apenas confirme o número do pedido já gerado ao cliente.'
+            }
+        };
+    }
+
+    const pendingPix = findPendingGastrofoodPixOrder({ tenantId, conversationId, storeId, phone });
+    if (pendingPix) {
+        const numLabel = pendingPix.cdPedido ? ` #${pendingPix.cdPedido}` : '';
+        return {
+            action: 'block',
+            reason: 'pix_awaiting_payment',
+            fingerprint,
+            toolResult: {
+                sucesso: false,
+                bloqueado_pix_aguardando_pagamento: true,
+                id_pedido_pendente: pendingPix.pedidoId || pendingPix.cdPedido || '',
+                dados_pedido_pendente: pendingPix.response,
+                orientacao: `BLOQUEIO ANTI-DUPLICIDADE PIX: Já existe o pedido${numLabel} com pagamento "${pendingPix.pagto}" aguardando pagamento (Status = 1) para este cliente. NÃO chame Enviar_pedido_gastrofood uma segunda vez! Caso precise gerar o código PIX Copia e Cola, utilize apenas a ferramenta Iniciar_transacao_pix com o ID do pedido já criado.`
+            }
+        };
+    }
+
+    return null;
+}
+
+/**
+ * Firewall Pré-Lançamento Soberano para Enviar_pedido_gastrofood (Specs #1, #2, #3, #4 clean root/keys, #5):
+ * 1) Máquina de estados do carrinho (EM_PROCESSAMENTO / FINALIZADO) e proteção contra re-envio de pedido Pix Online (Status = 1).
+ * 2) Revalidação em tempo real de Loja Aberta (GetHorarioAtendimento / LojaAberta -> bloqueado_loja_fechada).
+ * 3) Validação em tempo real de disponibilidade de grupos, produtos e complementos (ValidateGroupsByDisponibility / ValidateProductsByDisponibility).
+ * 4) Reconciliação soberana da identidade do cliente (ValidaTelefone + ListaEndereco) e sanitização estrita do contrato `{ jsOrder }` (`origin: 13`, `custumer` com `Ddi: "55"`, sem chaves raiz extras nem `customer`/`total`/`troco`).
+ * 5) Para Delivery (module === 1): recupera IdEndereco/CEP da ListaEndereco quando aplicável, exige endereço válido, consulta `UsuarioService/GetTaxaEntrega` com `AOrigem` = endereço do CLIENTE, bloqueia fora do raio ou abaixo do pedido mínimo e garante `Distancia` real nunca igual a `"0"`.
+ */
+export async function enforceGastrofoodPreOrderFirewall({
+    tenantId,
+    conversationId,
+    finalPayload,
+    companySettings = {},
+    contactInfo = null,
+    catalog = null,
+    availabilityTargets = null,
+    skipStoreOpenCheck = false,
+    skipAvailabilityCheck = false,
+    autoMarkProcessing = true,
+    fetchImpl = fetch
+}) {
+    const clonedInput = structuredClone(finalPayload || {});
+    const jsOrder = (clonedInput.jsOrder && typeof clonedInput.jsOrder === 'object')
+        ? clonedInput.jsOrder
+        : clonedInput;
+    const moduleNum = Number(jsOrder.module ?? 1);
+    const cleanStoreId = cleanGastrofoodUuid(jsOrder.fkStore || companySettings.gfood_store_id || '');
+    if (cleanStoreId) {
+        jsOrder.fkStore = cleanStoreId;
+    }
+
+    const rawContactPhone = contactInfo?.phone || jsOrder?.custumer?.Telefone || jsOrder?.customer?.Telefone || '';
+    const normalizedContactPhone = normalizeGastrofoodPhone(rawContactPhone);
+
+    // 1. Checa Máquina de Estados / Idempotência / PIX pendente ANTES de chamadas externas
+    const initialFingerprint = buildGastrofoodOrderFingerprint(jsOrder);
+    const earlyGuard = evaluatePreOrderCartGuard({
+        tenantId,
+        conversationId,
+        storeId: cleanStoreId,
+        phone: normalizedContactPhone,
+        fingerprint: initialFingerprint
+    });
+    if (earlyGuard) return earlyGuard;
+
+    // 2. Spec #1 — Revalida em tempo real se a loja está aberta antes de finalizar o pedido
+    if (!skipStoreOpenCheck && cleanStoreId) {
+        const storeOpenRes = await checkGastrofoodStoreOpen({
+            storeId: cleanStoreId,
+            companySettings,
+            forceRefresh: true,
+            fetchImpl
+        });
+        if (storeOpenRes.ok && storeOpenRes.open === false) {
+            return {
+                action: 'block',
+                reason: 'store_closed',
+                toolResult: {
+                    sucesso: false,
+                    bloqueado_loja_fechada: true,
+                    mensagem_loja: storeOpenRes.message || 'Fora do horário de atendimento!',
+                    proxima_abertura: storeOpenRes.nextOpening || '',
+                    orientacao: `BLOQUEIO DE LOJA FECHADA: A loja encontra-se fechada no GastroFood neste momento (${storeOpenRes.message || 'Fora do horário de atendimento!'}${storeOpenRes.nextOpening ? ` — ${storeOpenRes.nextOpening}` : ''}). NÃO finalize nem envie o pedido. Informe cordialmente o cliente sobre o horário de atendimento.`
+                }
+            };
+        }
+    }
+
+    // 3. Spec #3 — Validação em tempo real da disponibilidade dos grupos, itens e complementos selecionados
+    if (!skipAvailabilityCheck) {
+        const availability = await validateGastrofoodCartAvailability({
+            jsOrder,
+            catalog,
+            availabilityTargets,
+            companySettings,
+            fetchImpl
+        });
+        if (availability.ok && !availability.available) {
+            return {
+                action: 'block',
+                reason: 'item_unavailable',
+                toolResult: {
+                    sucesso: false,
+                    bloqueado_item_indisponivel: true,
+                    itens_indisponiveis: availability.unavailableNames,
+                    grupos_indisponiveis: availability.unavailableGroups,
+                    produtos_indisponiveis: availability.unavailableProducts,
+                    orientacao: `BLOQUEIO DE ITEM INDISPONÍVEL EM TEMPO REAL: Os seguintes itens ou complementos estão pausados/indisponíveis no GastroFood neste momento: ${availability.unavailableNames.join(', ')}. NÃO finalize o pedido. Avise o cliente com cordialidade e pergunte por qual outra opção disponível do cardápio ele deseja substituir ou se prefere remover o item.`
+                }
+            };
+        }
+    }
+
+    // 4. Reconciliação soberana da identidade do cliente no GastroFood
+    let verifiedCustomer = getVerifiedGastrofoodCustomer({ tenantId, conversationId });
+    if (!verifiedCustomer && normalizedContactPhone) {
+        try {
+            const lookup = await fetchGastrofoodCustomerWithAddresses({
+                rawPhone: normalizedContactPhone,
+                clienteUrl: companySettings.cliente_json_url,
+                token: companySettings.cliente_json_token || companySettings.pedido_json_token,
+                fetchImpl
+            });
+            if (lookup.cadastrado && lookup.idUsuario) {
+                recordVerifiedGastrofoodCustomer({
+                    tenantId,
+                    conversationId,
+                    customer: {
+                        IdUsuario: lookup.idUsuario,
+                        NomeRazao: lookup.dados_cadastro?.NomeRazao || contactInfo?.name || '',
+                        Fantasia: lookup.dados_cadastro?.Fantasia || '',
+                        Telefone: normalizedContactPhone,
+                        CpfCnpj: lookup.dados_cadastro?.CpfCnpj || '',
+                        ListaEndereco: lookup.dados_cadastro?.ListaEndereco || []
+                    }
+                });
+                verifiedCustomer = getVerifiedGastrofoodCustomer({ tenantId, conversationId });
+            }
+        } catch {}
+    }
+
+    const existingCust = jsOrder.custumer || jsOrder.customer || {};
+    if (verifiedCustomer?.IdUsuario) {
+        const cleanCustomerName = String(
+            verifiedCustomer.NomeRazao ||
+            ((existingCust.NomeRazao && existingCust.NomeRazao !== 'Cliente') ? existingCust.NomeRazao : '') ||
+            contactInfo?.name ||
+            'Cliente'
+        ).trim().slice(0, 60);
+        const cleanPhone = verifiedCustomer.Telefone || normalizedContactPhone;
+        const resolvedCpf = String(jsOrder.cpf || verifiedCustomer.CpfCnpj || existingCust.CpfCnpj || '').replace(/\D/g, '').slice(0, 14);
+
+        jsOrder.fkCustomer = verifiedCustomer.IdUsuario;
+        jsOrder.custumer = {
+            IdUsuario: verifiedCustomer.IdUsuario,
+            NomeRazao: cleanCustomerName,
+            Fantasia: String(verifiedCustomer.Fantasia || existingCust.Fantasia || '').trim().slice(0, 60),
+            CpfCnpj: resolvedCpf,
+            Ddi: '55',
+            Telefone: cleanPhone
+        };
+        if (!jsOrder.cpf && resolvedCpf) {
+            jsOrder.cpf = resolvedCpf;
+        }
+    } else {
+        const fallbackId = cleanGastrofoodUuid(existingCust.IdUsuario || jsOrder.fkCustomer) || GUEST_DUMMY_GUID;
+        const fallbackName = String(
+            ((existingCust.NomeRazao && existingCust.NomeRazao !== 'Cliente') ? existingCust.NomeRazao : '') ||
+            contactInfo?.name ||
+            'Cliente'
+        ).trim().slice(0, 60);
+        const fallbackCpf = String(jsOrder.cpf || existingCust.CpfCnpj || '').replace(/\D/g, '').slice(0, 14);
+        const fallbackPhone = normalizedContactPhone || normalizeGastrofoodPhone(existingCust.Telefone || '');
+
+        jsOrder.fkCustomer = fallbackId;
+        jsOrder.custumer = {
+            IdUsuario: fallbackId,
+            NomeRazao: fallbackName,
+            Fantasia: String(existingCust.Fantasia || '').trim().slice(0, 60),
+            CpfCnpj: fallbackCpf,
+            Ddi: '55',
+            Telefone: fallbackPhone
+        };
+    }
+
+    // 5. Regras estritas de Delivery (module === 1) vs Retirada (module === 2)
+    let recomputedTotal = 0;
+
+    if (moduleNum === 1) {
+        const rawAddr = jsOrder.address || {};
+        const mergedInputAddr = {
+            ...rawAddr,
+            Cep: rawAddr.Cep || rawAddr.cep || contactInfo?.cep || '',
+            Logradouro: rawAddr.Logradouro || rawAddr.logradouro || contactInfo?.address_street || '',
+            Numero: rawAddr.Numero || rawAddr.numero || contactInfo?.address_number || '',
+            Bairro: rawAddr.Bairro || rawAddr.bairro || contactInfo?.address_neighborhood || '',
+            Cidade: rawAddr.Cidade || rawAddr.cidade || contactInfo?.address_city || '',
+            Uf: rawAddr.Uf || rawAddr.uf || contactInfo?.address_state || 'SP',
+            Complemento: rawAddr.Complemento || rawAddr.complemento || contactInfo?.ap || '',
+            Referencia: rawAddr.Referencia || rawAddr.referencia || contactInfo?.reference || '',
+            Bloco: rawAddr.Bloco || rawAddr.bloco || contactInfo?.block || '',
+            Ap: rawAddr.Ap || rawAddr.ap || ''
+        };
+
+        const matchedSaved = matchSavedGastrofoodAddress(mergedInputAddr, verifiedCustomer?.ListaEndereco || []);
+        const candidateAddr = {
+            ...mergedInputAddr,
+            IdEndereco: cleanGastrofoodUuid(mergedInputAddr.IdEndereco || matchedSaved?.IdEndereco) || ZERO_GUID,
+            Cep: String(mergedInputAddr.Cep || matchedSaved?.Cep || '').replace(/\D/g, '').slice(0, 8),
+            Logradouro: String(mergedInputAddr.Logradouro || matchedSaved?.Logradouro || '').trim(),
+            Numero: String(mergedInputAddr.Numero || matchedSaved?.Numero || '').trim(),
+            Bairro: String(mergedInputAddr.Bairro || matchedSaved?.Bairro || '').trim(),
+            Cidade: String(mergedInputAddr.Cidade || matchedSaved?.Cidade || '').trim(),
+            Uf: String(mergedInputAddr.Uf || matchedSaved?.Uf || 'SP').trim().slice(0, 2).toUpperCase() || 'SP',
+            Latitude: mergedInputAddr.Latitude || matchedSaved?.Latitude || '',
+            Longitude: mergedInputAddr.Longitude || matchedSaved?.Longitude || ''
+        };
+
+        // Pré-validação rápida antes de chamar GetTaxaEntrega:
+        // Precisamos obrigatoriamente do Número, E (CEP de 8 dígitos OU Rua + Bairro + Cidade completos).
+        const hasEightDigitCep = candidateAddr.Cep.length === 8;
+        const hasFullStreetAddress = Boolean(candidateAddr.Logradouro && candidateAddr.Bairro && candidateAddr.Cidade);
+
+        if (!candidateAddr.Numero || (!hasEightDigitCep && !hasFullStreetAddress)) {
+            const missingFields = [];
+            if (!hasEightDigitCep && !hasFullStreetAddress) {
+                if (!candidateAddr.Cep) missingFields.push('CEP (8 dígitos)');
+                if (!candidateAddr.Logradouro) missingFields.push('Logradouro/Rua');
+                if (!candidateAddr.Bairro) missingFields.push('Bairro');
+                if (!candidateAddr.Cidade) missingFields.push('Cidade');
+            }
+            if (!candidateAddr.Numero) missingFields.push('Número da residência');
+
+            return {
+                action: 'block',
+                reason: 'incomplete_address',
+                toolResult: {
+                    sucesso: false,
+                    bloqueado_endereco_incompleto: true,
+                    campos_faltantes: missingFields,
+                    orientacao: `BLOQUEIO PREVENTIVO DE ENTREGA: Não é permitido lançar pedido Delivery sem endereço completo (${missingFields.join(', ')}). Solicite educadamente ao cliente os dados faltantes e chame Calcular_taxa_entrega_gastrofood antes de reenviar.`
+                }
+            };
+        }
+
+        let quote = findVerifiedDeliveryQuote({
+            tenantId,
+            conversationId,
+            address: candidateAddr
+        });
+
+        if (!quote) {
+            quote = await calculateGastrofoodDeliveryQuote({
+                tenantId,
+                conversationId,
+                storeId: cleanStoreId,
+                companySettings,
+                address: candidateAddr,
+                savedAddresses: verifiedCustomer?.ListaEndereco || [],
+                fetchImpl
+            });
+        }
+
+        if (quote.enderecoIncompleto) {
+            return {
+                action: 'block',
+                reason: 'incomplete_address',
+                toolResult: {
+                    sucesso: false,
+                    bloqueado_endereco_incompleto: true,
+                    motivo: quote.motivoBloqueio,
+                    orientacao: `BLOQUEIO PREVENTIVO DE ENTREGA: ${quote.motivoBloqueio} Confirme o endereço completo com o cliente e chame Calcular_taxa_entrega_gastrofood.`
+                }
+            };
+        }
+
+        if (!quote.ok || !quote.dentroDoRaio) {
+            return {
+                action: 'block',
+                reason: 'out_of_delivery_radius',
+                toolResult: {
+                    sucesso: false,
+                    bloqueado_fora_do_raio: true,
+                    distancia_km: quote.distanciaKm ?? null,
+                    distancia_formatada: quote.distanciaFormatted || '',
+                    motivo: quote.motivoBloqueio || 'Endereço fora da área de entrega do restaurante.',
+                    orientacao: `BLOQUEIO SOBERANO DE RAIO DE ENTREGA: O endereço informado está FORA da área de entrega configurada no GastroFood (${quote.motivoBloqueio || 'fora do raio atendido'}). NÃO TENTE ENVIAR O PEDIDO COMO DELIVERY. Informe com muita educação ao cliente que infelizmente o endereço fica fora do raio de entrega da loja e ofereça a opção de Retirada no balcão (sem taxa de entrega).`
+                }
+            };
+        }
+
+        const subTotal = Number(jsOrder.subTotal || 0);
+        if (quote.valorMinimoPedido > 0 && subTotal > 0 && subTotal < quote.valorMinimoPedido) {
+            return {
+                action: 'block',
+                reason: 'below_minimum_order',
+                toolResult: {
+                    sucesso: false,
+                    bloqueado_valor_minimo: true,
+                    valor_minimo_pedido: quote.valorMinimoPedido,
+                    subtotal_atual: subTotal,
+                    orientacao: `O valor mínimo do subtotal para entrega nesta loja é R$ ${quote.valorMinimoPedido.toFixed(2).replace('.', ',')} (subtotal atual: R$ ${subTotal.toFixed(2).replace('.', ',')}). Avise o cliente com simpatia caso ele queira acrescentar mais algum item ou bebida.`
+                }
+            };
+        }
+
+        let verifiedFee = Number(quote.taxaEntrega ?? 0);
+        if (quote.taxaGratis && quote.valorMinimoTaxaGratis > 0 && subTotal >= quote.valorMinimoTaxaGratis) {
+            verifiedFee = 0;
+        }
+
+        const discount = Number(jsOrder.discount || 0);
+        recomputedTotal = Number(Math.max(0, subTotal + verifiedFee - discount).toFixed(2));
+        const previousTotal = Number(jsOrder.total ?? jsOrder.received ?? 0);
+        const currentReceived = Number(jsOrder.received || 0);
+        const isCashWithChange =
+            String(jsOrder.pagto || '').toLowerCase().includes('dinheiro') &&
+            currentReceived > Math.max(previousTotal, recomputedTotal);
+
+        jsOrder.txDelivery = Number(verifiedFee.toFixed(2));
+        jsOrder.received = isCashWithChange ? Number(currentReceived.toFixed(2)) : recomputedTotal;
+
+        const normAddr = quote.enderecoNormalizado || candidateAddr;
+        const safeDistStr =
+            (quote.distanciaFormatted && quote.distanciaFormatted !== '0' && quote.distanciaFormatted !== '0 km')
+                ? quote.distanciaFormatted
+                : formatGastrofoodDistanceKm(quote.distanciaKm ?? 0.05);
+
+        jsOrder.address = {
+            IdEndereco: cleanGastrofoodUuid(normAddr.IdEndereco || candidateAddr.IdEndereco) || ZERO_GUID,
+            Cep: String(normAddr.Cep || candidateAddr.Cep || '').replace(/\D/g, '').slice(0, 8),
+            Logradouro: String(normAddr.Logradouro || candidateAddr.Logradouro || '').slice(0, 100),
+            Numero: String(normAddr.Numero || candidateAddr.Numero || '').slice(0, 20),
+            Bairro: String(normAddr.Bairro || candidateAddr.Bairro || '').slice(0, 60),
+            Cidade: String(normAddr.Cidade || candidateAddr.Cidade || '').slice(0, 60),
+            Uf: String(normAddr.Uf || candidateAddr.Uf || 'SP').trim().slice(0, 2).toUpperCase(),
+            Complemento: String(normAddr.Complemento ?? candidateAddr.Complemento ?? '').slice(0, 60),
+            Referencia: String(normAddr.Referencia ?? candidateAddr.Referencia ?? '').slice(0, 60),
+            Bloco: String(normAddr.Bloco ?? candidateAddr.Bloco ?? '').slice(0, 20),
+            Ap: String(normAddr.Ap ?? candidateAddr.Ap ?? '').slice(0, 20),
+            Distancia: String(safeDistStr).slice(0, 20),
+            Tempo: String(quote.tempoViagem || '5 mins').slice(0, 20),
+            Latitude: String(quote.latitude || (!isInvalidOrFakeCoordinate(candidateAddr.Latitude, candidateAddr.Longitude) ? candidateAddr.Latitude : '')).slice(0, 20),
+            Longitude: String(quote.longitude || (!isInvalidOrFakeCoordinate(candidateAddr.Latitude, candidateAddr.Longitude) ? candidateAddr.Longitude : '')).slice(0, 20)
+        };
+        if (quote.tempoPreparoEEntrega) {
+            jsOrder.estimatedDeliveryInMinutes = String(quote.tempoPreparoEEntrega).slice(0, 20);
+        }
+    } else if (moduleNum === 2) {
+        // Retirada no balcão: taxa de entrega sempre R$ 0,00 e address omitido conforme Spec #4
+        const subTotal = Number(jsOrder.subTotal || 0);
+        const discount = Number(jsOrder.discount || 0);
+        recomputedTotal = Number(Math.max(0, subTotal - discount).toFixed(2));
+        jsOrder.txDelivery = 0;
+        if (Number(jsOrder.received || 0) < recomputedTotal || !String(jsOrder.pagto || '').toLowerCase().includes('dinheiro')) {
+            jsOrder.received = recomputedTotal;
+        }
+        delete jsOrder.address;
+    } else {
+        const subTotal = Number(jsOrder.subTotal || 0);
+        const txDelivery = Number(jsOrder.txDelivery || 0);
+        const discount = Number(jsOrder.discount || 0);
+        recomputedTotal = Number(Math.max(0, subTotal + txDelivery - discount).toFixed(2));
+    }
+
+    // 6. Sanitização final do contrato Spec #4: origin = 13 (oriChatBootCrm), apenas { jsOrder }, sem chaves duplicadas/extras
+    jsOrder.origin = 13;
+    delete jsOrder.customer;
+    delete jsOrder.total;
+    delete jsOrder.troco;
+    delete jsOrder.storeId;
+
+    // 7. Re-checa fingerprint final normalizado e marca estado EM_PROCESSAMENTO
+    const finalFingerprint = buildGastrofoodOrderFingerprint(jsOrder);
+    const finalGuard = evaluatePreOrderCartGuard({
+        tenantId,
+        conversationId,
+        storeId: cleanStoreId,
+        phone: jsOrder.custumer?.Telefone || normalizedContactPhone,
+        fingerprint: finalFingerprint
+    });
+    if (finalGuard) return finalGuard;
+
+    if (autoMarkProcessing) {
+        markGastrofoodCartProcessing({
+            tenantId,
+            conversationId,
+            storeId: cleanStoreId,
+            phone: jsOrder.custumer?.Telefone || normalizedContactPhone,
+            fingerprint: finalFingerprint,
+            pagto: jsOrder.pagto
+        });
+    }
+
+    return {
+        action: 'allow',
+        fingerprint: finalFingerprint,
+        computedTotal: recomputedTotal,
+        payload: { jsOrder }
+    };
+}

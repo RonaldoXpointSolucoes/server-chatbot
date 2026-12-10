@@ -239,7 +239,15 @@ function interceptConsole() {
     }
 
     const lowerText = text.toLowerCase();
-    const isTimeout = lowerText.includes('timeout') || lowerText.includes('3 minutos') || lowerText.includes('migalha erro timeout');
+    const isExternalAiMediaWarn =
+      level === 'warn' &&
+      (lowerText.includes('[audiotranscriber]') ||
+        lowerText.includes('[imageanalyzer]') ||
+        lowerText.includes('[documentanalyzer]') ||
+        lowerText.includes('gemini_transcription_timeout'));
+    const isTimeout =
+      !isExternalAiMediaWarn &&
+      (lowerText.includes('timeout') || lowerText.includes('3 minutos') || lowerText.includes('migalha erro timeout'));
     const isActionRequired = isTimeout ||
       lowerText.includes('watchdog') ||
       lowerText.includes('presa em status \'connecting\'') ||

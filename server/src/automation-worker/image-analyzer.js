@@ -163,18 +163,26 @@ export async function loadImageBase64({ imageBuffer = null, mediaUrl = '', fetch
 }
 
 async function generateVisionTextWithFallback({ geminiKey, modelCandidates, contents, mimeType, base64Image, generateContentFn }) {
-    const genAI = typeof generateContentFn === 'function' ? null : new GoogleGenerativeAI(geminiKey);
+    const isMockFn = typeof generateContentFn === 'function';
+    const genAI = isMockFn ? null : new GoogleGenerativeAI(geminiKey);
+    const effectiveCandidates = isMockFn
+        ? modelCandidates
+        : Array.from(new Set([...modelCandidates, 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']));
     let lastErr = null;
 
-    for (const modelName of modelCandidates) {
+    for (const modelName of effectiveCandidates) {
+        const abortController = new AbortController();
         let timeoutHandle;
         try {
             const rawResult = await Promise.race([
-                typeof generateContentFn === 'function'
+                isMockFn
                     ? generateContentFn({ contents, mimeType, base64Image, model: modelName, modelName })
-                    : genAI.getGenerativeModel({ model: modelName }).generateContent(contents),
+                    : genAI.getGenerativeModel({ model: modelName }).generateContent(contents, { signal: abortController.signal }),
                 new Promise((_, reject) => {
-                    timeoutHandle = setTimeout(() => reject(new Error('GEMINI_VISION_TIMEOUT')), GEMINI_VISION_TIMEOUT_MS);
+                    timeoutHandle = setTimeout(() => {
+                        try { abortController.abort(); } catch (_) {}
+                        reject(new Error('GEMINI_VISION_TIMEOUT'));
+                    }, GEMINI_VISION_TIMEOUT_MS);
                 })
             ]);
             const rawText = String(

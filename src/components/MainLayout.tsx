@@ -7,6 +7,7 @@ import { useChatStore } from '../store/chatStore';
 import { useWaCallsStore } from '../store/useWaCallsStore';
 import WaCallsWidget from './WaCallsWidget';
 import XPointRemoteSidePanel from './XPointRemoteSidePanel';
+import { BulkResumeAiModal } from './modals/BulkResumeAiModal';
 import { useXPointRemoteBridge } from '../hooks/useXPointRemoteBridge';
 import { shouldFetchTenantOnAuthEvent } from '../utils/realtimeEditStability.mjs';
 
@@ -118,6 +119,9 @@ export function MainLayout() {
 
       {/* Widget Flutuante do WaCalls */}
       <WaCallsWidget />
+
+      {/* Modal Global e Toast Undo de Despausar I.A em Lote */}
+      <BulkResumeAiModal />
     </div>
   );
 }

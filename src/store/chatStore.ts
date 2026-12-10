@@ -22,7 +22,10 @@ import {
   haveInstanceVisualFieldsChanged,
   haveInstanceListsChanged
 } from '../utils/realtimeEditStability.mjs';
-import { generateClientMessageId } from '../utils/mediaUploadResilience.mjs';
+import {
+  generateClientMessageId,
+  hasOutboundMessageArrivedAfterAttempt
+} from '../utils/mediaUploadResilience.mjs';
 
 let isGlobalAiToggleInFlight = false;
 
@@ -158,6 +161,20 @@ import {
   shouldIsolateRealtimeContactBotFields,
   resolveInitialDataMergeFields
 } from '../utils/conversationFieldUpdate.mjs';
+import {
+  BulkAiResumeFilterOptions,
+  BulkAiResumeScope,
+  BulkAiResumeUndoItem,
+  ClassifiedPausedConversation,
+  PausedConversationsSummary,
+  classifyPausedConversationRow,
+  summarizePausedConversations,
+  filterPausedConversationsForBulkResume,
+  buildBulkAiResumePlan,
+  buildConversationsBulkUndoGroups,
+  applyBulkResumeToLocalContacts,
+  applyBulkUndoToLocalContacts
+} from '../utils/bulkAiResume.mjs';
 
 const triggerBackendCancelAiImmediately = (
   tenantId: string | undefined,
@@ -1012,7 +1029,12 @@ interface ChatState {
   scheduleStatusReconciliation: (contactId: string, waId: string, text: string) => void;
   upsertContactLocally: (contact: ContactRow) => void;
   sendPresenceUpdate: (contactId: string, presence: 'composing' | 'recording' | 'paused' | 'available' | 'unavailable', instanceName?: string) => Promise<void>;
-  sendHumanMessage: (contactId: string, text: string, instanceName: string) => Promise<void>;
+  sendHumanMessage: (
+    contactId: string,
+    text: string,
+    instanceName: string,
+    options?: { clientMessageId?: string; isRetry?: boolean; attemptStartedAtMs?: number }
+  ) => Promise<any>;
   shareContactMessage: (contactId: string, selectedContact: Partial<ContactRow>, instanceName: string) => Promise<void>;
   editHumanMessage: (contactId: string, messageId: string, newText: string, instanceName: string) => Promise<void>;
   deleteHumanMessage: (contactId: string, messageId: string, instanceName: string) => Promise<void>;
@@ -1107,6 +1129,23 @@ interface ChatState {
   lastBatchResolvedConversations: { conversationId: string, contactId: string, previousStatus: string, assignedTo: string | null, instanceId?: string | null }[] | null;
   resolveAllConversations: (onlyMine?: boolean) => Promise<{ success: boolean, count: number }>;
   undoLastBatchResolve: () => Promise<boolean>;
+
+  // Despausar I.A em Lote (Bulk AI Resume)
+  bulkResumeModalConfig: { open: boolean; instanceIds?: string[] | null; initialScope?: BulkAiResumeScope } | null;
+  openBulkResumeAiModal: (config?: { instanceIds?: string[] | null; initialScope?: BulkAiResumeScope }) => void;
+  closeBulkResumeAiModal: () => void;
+  lastBulkResumeUndoItems: BulkAiResumeUndoItem[] | null;
+  bulkResumeUndoToast: { count: number; timestamp: number } | null;
+  dismissBulkResumeUndoToast: () => void;
+  previewPausedAiConversations: (options?: BulkAiResumeFilterOptions) => Promise<{
+    summary: PausedConversationsSummary;
+    items: ClassifiedPausedConversation[];
+    allPausedRows: ClassifiedPausedConversation[];
+  }>;
+  bulkResumeAiConversations: (
+    options?: BulkAiResumeFilterOptions & { clearAssignedTo?: boolean }
+  ) => Promise<{ success: boolean; count: number; error?: string }>;
+  undoLastBulkResumeAi: () => Promise<boolean>;
   clearStore: () => void;
   reopenedTicketToast: { contactName: string; reason?: string } | null;
   setReopenedTicketToast: (toast: { contactName: string; reason?: string } | null) => void;
@@ -1496,6 +1535,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
   theme: (typeof window !== 'undefined' ? localStorage.getItem('theme') as 'light' | 'dark' : 'light') || 'light',
   ticketMode: typeof window !== 'undefined' ? localStorage.getItem('chatboot_ticket_mode') === 'true' : false,
   lastBatchResolvedConversations: null,
+  bulkResumeModalConfig: null,
+  openBulkResumeAiModal: (config) => set({
+    bulkResumeModalConfig: {
+      open: true,
+      instanceIds: config?.instanceIds ?? null,
+      initialScope: config?.initialScope ?? 'all'
+    }
+  }),
+  closeBulkResumeAiModal: () => set({ bulkResumeModalConfig: null }),
+  lastBulkResumeUndoItems: null,
+  bulkResumeUndoToast: null,
+  dismissBulkResumeUndoToast: () => set({ bulkResumeUndoToast: null }),
   activeTicket: null,
   contactTickets: [],
   reopenedTicketToast: null,
@@ -2001,7 +2052,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       quickReplies: [],
       appVersion: null,
       userSettings: {},
-      filterType: 'all'
+      filterType: 'all',
+      bulkResumeModalConfig: null,
+      lastBulkResumeUndoItems: null,
+      bulkResumeUndoToast: null
     });
   },
 
@@ -2318,6 +2372,366 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return true;
     } catch (e) {
       console.error('Erro ao desfazer encerramento em lote:', e);
+      return false;
+    }
+  },
+
+  previewPausedAiConversations: async (options = {}) => {
+    const emptyResult = {
+      summary: summarizePausedConversations([], options),
+      items: [] as ClassifiedPausedConversation[],
+      allPausedRows: [] as ClassifiedPausedConversation[]
+    };
+
+    try {
+      const state = get();
+      const tenantId = options.tenantId || state.tenantInfo?.id || getActiveTenantIdFromStorage();
+      if (!tenantId) return emptyResult;
+
+      const resolvedInstanceIds: string[] = [];
+      if (Array.isArray(options.instanceIds) && options.instanceIds.length > 0) {
+        for (const rawInst of options.instanceIds) {
+          const resolved = (await resolveInstanceUuid(tenantId, rawInst)) || rawInst;
+          if (resolved && isValidUuid(resolved)) resolvedInstanceIds.push(resolved);
+        }
+      }
+
+      const rawRowsByConvId = new Map<string, any>();
+      const pageSize = 1000;
+
+      // 1. Pagina todas as conversas pausadas ou em status 'open' da empresa
+      for (let page = 0; page < 20; page++) {
+        const from = page * pageSize;
+        const to = from + pageSize - 1;
+        const { data, error } = await supabase
+          .from('conversations')
+          .select(
+            'id, tenant_id, instance_id, contact_id, status, ai_paused, ai_paused_manually, assigned_to, last_message_at, updated_at, contacts(id, name, custom_name, phone, whatsapp_jid, bot_status, bot_paused_until, is_blocked)'
+          )
+          .eq('tenant_id', tenantId)
+          .or('ai_paused.eq.true,status.eq.open')
+          .range(from, to);
+
+        if (error) {
+          console.error('[BulkResumeAI] Erro ao consultar conversas pausadas:', error.message);
+          break;
+        }
+        for (const row of data || []) {
+          if (row?.id) rawRowsByConvId.set(row.id, row);
+        }
+        if (!data || data.length < pageSize) break;
+      }
+
+      // 2. Complementa com contatos cujo bloqueio esteja apenas na tabela `contacts` (bot_status='paused' ou bot_paused_until)
+      const { data: lockedContacts } = await supabase
+        .from('contacts')
+        .select('id')
+        .eq('tenant_id', tenantId)
+        .or('bot_status.eq.paused,bot_paused_until.not.is.null')
+        .limit(1000);
+
+      const missingContactIds = (lockedContacts || [])
+        .map((c: any) => c.id)
+        .filter((cid: string) => {
+          for (const existing of rawRowsByConvId.values()) {
+            if (existing.contact_id === cid) return false;
+          }
+          return true;
+        });
+
+      const chunkSize = 100;
+      for (let i = 0; i < missingContactIds.length; i += chunkSize) {
+        const chunk = missingContactIds.slice(i, i + chunkSize);
+        const { data: extraConvs } = await supabase
+          .from('conversations')
+          .select(
+            'id, tenant_id, instance_id, contact_id, status, ai_paused, ai_paused_manually, assigned_to, last_message_at, updated_at, contacts(id, name, custom_name, phone, whatsapp_jid, bot_status, bot_paused_until, is_blocked)'
+          )
+          .eq('tenant_id', tenantId)
+          .in('contact_id', chunk);
+
+        for (const row of extraConvs || []) {
+          if (row?.id && !rawRowsByConvId.has(row.id)) {
+            rawRowsByConvId.set(row.id, row);
+          }
+        }
+      }
+
+      const nowMs = Date.now();
+      const allPausedRows = Array.from(rawRowsByConvId.values())
+        .map((row) => classifyPausedConversationRow(row, nowMs))
+        .filter((item): item is ClassifiedPausedConversation => Boolean(item));
+
+      const normalizedOpts: BulkAiResumeFilterOptions = {
+        ...options,
+        instanceIds: resolvedInstanceIds.length > 0 ? resolvedInstanceIds : null
+      };
+
+      const summary = summarizePausedConversations(allPausedRows, normalizedOpts);
+      const items = filterPausedConversationsForBulkResume(allPausedRows, normalizedOpts);
+
+      return { summary, items, allPausedRows };
+    } catch (err) {
+      console.error('[BulkResumeAI] Erro no preview de conversas pausadas:', err);
+      return emptyResult;
+    }
+  },
+
+  bulkResumeAiConversations: async (options = {}) => {
+    try {
+      const state = get();
+      const tenantId = options.tenantId || state.tenantInfo?.id || getActiveTenantIdFromStorage();
+      const isSameStoreTenant = Boolean(tenantId && (!options.tenantId || options.tenantId === state.tenantInfo?.id));
+      if (!tenantId) {
+        return { success: false, count: 0, error: 'Empresa ativa não identificada.' };
+      }
+
+      const preview = await get().previewPausedAiConversations({
+        tenantId,
+        scope: options.scope ?? 'all',
+        instanceIds: options.instanceIds ?? null,
+        includeOpenHuman: options.includeOpenHuman ?? false,
+        includeAssignedConversations: options.includeAssignedConversations ?? true
+      });
+
+      if (!preview.items || preview.items.length === 0) {
+        return { success: true, count: 0 };
+      }
+
+      const currentUserEmail =
+        typeof window !== 'undefined'
+          ? sessionStorage.getItem('current_user_email') || localStorage.getItem('current_user_email')
+          : null;
+      const currentUserName =
+        typeof window !== 'undefined'
+          ? sessionStorage.getItem('current_user_name') || localStorage.getItem('current_user_name')
+          : null;
+      const me = state.agents.find((a) => a.email && currentUserEmail && a.email.toLowerCase() === currentUserEmail.toLowerCase());
+      const operatorName = currentUserName || me?.full_name || me?.email || 'Atendente';
+      const fallbackInstanceId = state.rawInstances?.[0]?.id || null;
+
+      const plan = buildBulkAiResumePlan({
+        targetItems: preview.items,
+        allPausedRowsInTenant: preview.allPausedRows,
+        tenantId,
+        operatorName,
+        fallbackInstanceId: fallbackInstanceId && isValidUuid(fallbackInstanceId) ? fallbackInstanceId : null,
+        clearAssignedTo: Boolean(options.clearAssignedTo),
+        nowMs: Date.now()
+      });
+
+      const chunkSize = 100;
+
+      // 1. Atualiza conversas que voltam para status 'bot'
+      for (let i = 0; i < plan.conversationIdsToBot.length; i += chunkSize) {
+        const chunk = plan.conversationIdsToBot.slice(i, i + chunkSize);
+        const convPayload: Record<string, any> = {
+          status: 'bot',
+          ai_paused: false,
+          ai_paused_manually: false,
+          updated_at: plan.nowIso
+        };
+        if (plan.clearAssignedTo) convPayload.assigned_to = null;
+        const { error } = await supabase.from('conversations').update(convPayload).in('id', chunk);
+        if (error) throw error;
+      }
+
+      // 2. Atualiza conversas arquivadas/adiadas preservando status ('resolved', 'closed', 'snoozed')
+      for (const convIds of Object.values(plan.keepStatusBuckets)) {
+        for (let i = 0; i < convIds.length; i += chunkSize) {
+          const chunk = convIds.slice(i, i + chunkSize);
+          const convPayload: Record<string, any> = {
+            ai_paused: false,
+            ai_paused_manually: false,
+            updated_at: plan.nowIso
+          };
+          if (plan.clearAssignedTo) convPayload.assigned_to = null;
+          const { error } = await supabase.from('conversations').update(convPayload).in('id', chunk);
+          if (error) throw error;
+        }
+      }
+
+      // 3. Limpa travas globais na tabela `contacts` apenas para contatos sem pausa pendente em outra caixa
+      for (let i = 0; i < plan.contactIdsToResetBotStatus.length; i += chunkSize) {
+        const chunk = plan.contactIdsToResetBotStatus.slice(i, i + chunkSize);
+        await supabase
+          .from('contacts')
+          .update({ bot_status: 'active', bot_paused_until: null })
+          .in('id', chunk);
+      }
+
+      // 4. Encerra sessões FlowEngine HANDOFF_HUMAN / PAUSED_BY_HUMAN em lote
+      const flowJidsSet = new Set<string>();
+      for (const target of plan.ramTargets) {
+        if (target.jid && !target.jid.includes('@lid')) {
+          flowJidsSet.add(target.jid);
+        }
+        const digits = String(target.phone || target.jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (digits) {
+          for (const v of getBrPhoneVariations(digits)) {
+            flowJidsSet.add(`${v}@s.whatsapp.net`);
+          }
+        }
+      }
+      const flowJids = Array.from(flowJidsSet);
+      for (let i = 0; i < flowJids.length; i += 150) {
+        const jidChunk = flowJids.slice(i, i + 150);
+        await supabase
+          .from('conversation_states')
+          .update({ status: 'FINISHED', updated_at: plan.nowIso })
+          .eq('tenant_id', tenantId)
+          .in('status', ['HANDOFF_HUMAN', 'PAUSED_BY_HUMAN'])
+          .in('remote_jid', jidChunk);
+      }
+
+      // 5. Insere mensagens de sistema `IA Luna Retomada em Lote` (anula guarda de 30m no DB)
+      for (let i = 0; i < plan.systemMessages.length; i += chunkSize) {
+        const msgChunk = plan.systemMessages.slice(i, i + chunkSize);
+        const { error: msgErr } = await supabase.from('messages').insert(msgChunk);
+        if (msgErr) {
+          console.warn('[BulkResumeAI] Aviso ao gravar mensagens de sistema em lote:', msgErr.message);
+        }
+      }
+
+      // 6. Limpa cache em RAM no servidor Node.js (endpoint único /resume-ai-bulk com fallback seguro)
+      const API_URL = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || 'http://localhost:9000';
+      const targetInstIds = Array.from(
+        new Set(plan.ramTargets.map((t) => t.instanceId).filter(Boolean) as string[])
+      );
+
+      let bulkRamCleared = false;
+      try {
+        const bulkResp = await fetch(`${API_URL}/api/v1/messages/resume-ai-bulk`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-tenant-id': tenantId
+          },
+          body: JSON.stringify({
+            targets: plan.ramTargets,
+            instanceIds: targetInstIds
+          })
+        });
+        bulkRamCleared = bulkResp.ok;
+      } catch (_) {}
+
+      if (!bulkRamCleared && plan.recentRamConversationIds.length > 0) {
+        for (let i = 0; i < plan.recentRamConversationIds.length; i += 5) {
+          const convSlice = plan.recentRamConversationIds.slice(i, i + 5);
+          await Promise.all(
+            convSlice.map((convId) =>
+              fetch(`${API_URL}/api/v1/messages/resume-ai`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'x-tenant-id': tenantId
+                },
+                body: JSON.stringify({ conversationId: convId, clearOnly: true })
+              }).catch(() => {})
+            )
+          );
+        }
+      }
+
+      // 7. Atualiza estado otimista no Zustand apenas se for a empresa ativa e grava auditoria
+      if (isSameStoreTenant) {
+        set((s) => ({
+          contacts: applyBulkResumeToLocalContacts(s.contacts, plan, Date.now()),
+          lastBulkResumeUndoItems: plan.undoItems,
+          bulkResumeUndoToast: { count: plan.undoItems.length, timestamp: Date.now() }
+        }));
+      }
+
+      const auditLogs = plan.undoItems.map((u) => ({
+        tenant_id: tenantId,
+        user_name: currentUserEmail || operatorName,
+        action: 'UPDATE',
+        table_name: 'conversations',
+        record_id: u.conversationId,
+        before_state: {
+          status: u.previousStatus,
+          ai_paused: u.previousAiPaused,
+          ai_paused_manually: u.previousAiPausedManually,
+          bot_status: u.previousBotStatus,
+          bot_paused_until: u.previousBotPausedUntil
+        },
+        after_state: {
+          status:
+            u.previousStatus === 'resolved' || u.previousStatus === 'closed' || u.previousStatus === 'snoozed'
+              ? u.previousStatus
+              : 'bot',
+          ai_paused: false,
+          ai_paused_manually: false,
+          bot_status: 'active',
+          bot_paused_until: null
+        }
+      }));
+      for (let i = 0; i < auditLogs.length; i += chunkSize) {
+        await supabase.from('operation_logs').insert(auditLogs.slice(i, i + chunkSize));
+      }
+
+      return { success: true, count: plan.undoItems.length };
+    } catch (err: any) {
+      console.error('[BulkResumeAI] Falha crítica ao despausar conversas em lote:', err);
+      return { success: false, count: 0, error: err?.message || String(err) };
+    }
+  },
+
+  undoLastBulkResumeAi: async () => {
+    const state = get();
+    const undoItems = state.lastBulkResumeUndoItems;
+    const tenantId = state.tenantInfo?.id || getActiveTenantIdFromStorage();
+    if (!undoItems || undoItems.length === 0 || !tenantId) return false;
+
+    try {
+      const chunkSize = 100;
+      const convGroups = buildConversationsBulkUndoGroups(undoItems);
+
+      for (const group of convGroups) {
+        for (let i = 0; i < group.ids.length; i += chunkSize) {
+          const chunk = group.ids.slice(i, i + chunkSize);
+          await supabase.from('conversations').update(group.payload).in('id', chunk);
+        }
+      }
+
+      // Restaura estado anterior de bot_status / bot_paused_until nos contatos afetados
+      const contactBuckets = new Map<string, { payload: { bot_status: string; bot_paused_until: string | null }; ids: string[] }>();
+      for (const item of undoItems) {
+        if (!item.contactId) continue;
+        const botStatus = item.previousBotStatus || 'active';
+        const botPausedUntil = item.previousBotPausedUntil || null;
+        const key = `${botStatus}|${botPausedUntil ?? 'null'}`;
+        let entry = contactBuckets.get(key);
+        if (!entry) {
+          entry = {
+            payload: { bot_status: botStatus, bot_paused_until: botPausedUntil },
+            ids: []
+          };
+          contactBuckets.set(key, entry);
+        }
+        if (!entry.ids.includes(item.contactId)) {
+          entry.ids.push(item.contactId);
+        }
+      }
+
+      for (const bucket of contactBuckets.values()) {
+        for (let i = 0; i < bucket.ids.length; i += chunkSize) {
+          await supabase
+            .from('contacts')
+            .update(bucket.payload)
+            .in('id', bucket.ids.slice(i, i + chunkSize));
+        }
+      }
+
+      set((s) => ({
+        contacts: applyBulkUndoToLocalContacts(s.contacts, undoItems, Date.now()),
+        lastBulkResumeUndoItems: null,
+        bulkResumeUndoToast: null
+      }));
+
+      return true;
+    } catch (err) {
+      console.error('[BulkResumeAI] Erro ao desfazer retomada em lote da IA:', err);
       return false;
     }
   },
@@ -3323,7 +3737,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  sendHumanMessage: async (contactId, text, instanceName) => {
+  sendHumanMessage: async (contactId, text, instanceName, options) => {
     const cleanText = (text || '').trim();
     if (!cleanText) return;
 
@@ -3482,7 +3896,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       let res: any = null;
       let sendError: any = null;
-      const clientMessageId = generateClientMessageId();
+      const clientMessageId = options?.clientMessageId || generateClientMessageId();
+      const isRetry = Boolean(options?.isRetry);
+      const attemptStartedAtMs = options?.attemptStartedAtMs || Date.now();
 
       try {
         res = await sendTextMessage(
@@ -3491,9 +3907,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
           targetJid,
           finalMessageText,
           apiKey,
-          20000,
+          25000,
           {
             clientMessageId,
+            isRetry,
             ...(resolvedOperatorName ? { operatorName: resolvedOperatorName, operatorId: resolvedOperatorId || undefined } : {})
           }
         );
@@ -3546,6 +3963,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
       );
 
       if (isRecoverableViaOutbox) {
+        // 1. Verificação instantânea de chegada Realtime antes mesmo do fallback Outbox:
+        // Se o servidor concluiu o Fast-Path logo após o corte de timeout HTTP do cliente, a bolha já chegou na store via Realtime!
+        const latestContactNow = findContactByIdAndInstance(get().contacts, contactId, resolvedInstanceId);
+        const realtimeArrival = hasOutboundMessageArrivedAfterAttempt({
+          messages: latestContactNow?.messages || [],
+          targetText: finalMessageText,
+          attemptStartedAtMs,
+          clientMessageId
+        });
+        if (realtimeArrival.arrived && realtimeArrival.messageId) {
+          console.log('[sendHumanMessage] Entrega confirmada via Realtime após timeout HTTP. Cancelando falso erro!', {
+            clientMessageId,
+            whatsappMessageId: realtimeArrival.messageId
+          });
+          state.removeMessageLocally(contactId, pseudoId);
+          return { success: true, messageId: realtimeArrival.messageId, confirmedViaRealtime: true };
+        }
+
         console.log('[sendHumanMessage] Gateway HTTP ocupado/lento. Ativando envio resiliente idempotente via Outbox do Supabase...', { clientMessageId });
         try {
           // Upsert idempotente com ignoreDuplicates=true (`ON CONFLICT (id) DO NOTHING`):
@@ -3642,8 +4077,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       }
 
-      // Se não foi possível recuperar via Outbox, lança o erro final
-      const finalError = sendError || new Error(res?.error || res?.message || 'Servidor não confirmou o envio da mensagem.');
+      // Se não foi possível recuperar via Outbox, preserva clientMessageId e attemptStartedAtMs no diagnóstico antes de lançar
+      const finalError: any = sendError || new Error(res?.error || res?.message || 'Servidor não confirmou o envio da mensagem.');
+      finalError.diagnostic = {
+        ...(finalError.diagnostic || {}),
+        clientMessageId,
+        attemptStartedAtMs
+      };
       throw finalError;
 
     } catch (err: any) {

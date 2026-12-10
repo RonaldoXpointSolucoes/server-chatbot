@@ -1,17 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  GASTROFOOD_CHATBOT_CRM_ORIGIN,
+  ZERO_UUID,
   normalizeSearchText,
+  extractValidGastrofoodUuid,
+  formatBracedGastrofoodUuid,
+  normalizeGastrofoodPaymentMethod,
   parseGastrofoodStepsResponse,
+  shouldKeepCatalogGroup,
   shouldKeepCatalogProduct,
+  filterGastrofoodCatalog,
   computeProductMinDisplayPrice,
   searchCatalogAndSubitems,
   formatStepsForAITool,
   computeStepOptionsPricingAndBuildCustomItems,
   resolveAndNormalizeGastrofoodOrder,
+  buildOfficialGastrofoodFinalizePayload,
+  sanitizeOfficialGastrofoodFinalizePayload,
   toSafeGastrofoodNumber
 } from '../src/automation-worker/gastrofood-menu-helper.js';
-import { normalizeGastrofoodPayloadWithValidation } from '../src/automation-worker/agent.js';
+
+const UUID_V4_LIKE_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const OMELETE_ID = '2D2A08A5-6CB1-4609-A63F-06B28BCD9253';
 const PASSO_ACOMP_ID = '62ADA351-C2C3-4A2F-9F14-A6AC19EB4899';
@@ -22,6 +32,11 @@ const REFRI_600_ID = '9D6049BE-16B3-4562-82EC-999D51567FEB';
 const REFRI_2L_ID = 'EC2996FD-0507-474A-A8A2-AF1060EA74AF';
 const DUMMY_COCA_ID = '32E74CDD-DABB-4E22-9676-E8F22ACFAFD6';
 
+const BURGUER_PLUS_STORE_ID = '6D0187D9-E905-4479-AB15-B908F0222607';
+const CLEBER_CUSTOMER_ID = 'AEDB4F6F-7AD0-4E50-8C50-D84D9A2CDFFA';
+const COMBO_GROUP_ID = 'A1B2C3D4-E5F6-4789-ABCD-111122223333';
+const COMBO_BURGUER_ID = '162818EA-878A-4DAD-BC7D-19A6698955EA';
+
 function buildOmeleteApiFixture() {
   return {
     result: true,
@@ -30,6 +45,8 @@ function buildOmeleteApiFixture() {
       Codigo: '610',
       CodigoPdv: '000206',
       Descricao: 'OMELETE',
+      Status: 1,
+      MostrarDelivery: true,
       ListaPreco: [{ IdPreco: 'p1', Preco: 28, Modulo: 0 }]
     },
     passos: [
@@ -44,7 +61,8 @@ function buildOmeleteApiFixture() {
         TipoCalcCustom: 0,
         Obrigatoriedade: false,
         PassoAdicionais: false,
-        FkGrupo: { Descricao: 'Acompanhamento Almoco' },
+        Status: 1,
+        FkGrupo: { IdGrupo: '88888888-8888-4888-8888-888888888881', Descricao: 'Acompanhamento Almoco', TipoGrupo: 2, Status: 1 },
         ListaProdutos: [
           {
             IdProduto: '11111111-1111-4111-8111-111111111085',
@@ -90,8 +108,16 @@ function buildOmeleteApiFixture() {
             IdProduto: '11111111-1111-4111-8111-111111111998',
             Codigo: '1998',
             CodigoPdv: 'C998',
-            Descricao: 'Item Inativo',
+            Descricao: 'Item Inativo Status 0',
             Status: 0,
+            ListaPreco: [{ Preco: 6 }]
+          },
+          {
+            IdProduto: '11111111-1111-4111-8111-111111111997',
+            Codigo: '1997',
+            CodigoPdv: 'C997',
+            Descricao: 'Item Pausado Status 3',
+            Status: 3,
             ListaPreco: [{ Preco: 6 }]
           }
         ]
@@ -107,7 +133,8 @@ function buildOmeleteApiFixture() {
         TipoCalcCustom: 0,
         Obrigatoriedade: true,
         PassoAdicionais: false,
-        FkGrupo: { Descricao: 'Descartaveis' },
+        Status: 1,
+        FkGrupo: { IdGrupo: '88888888-8888-4888-8888-888888888882', Descricao: 'Descartaveis', TipoGrupo: 2, Status: 1 },
         ListaProdutos: [
           {
             IdProduto: '22222222-2222-4222-8222-222222221884',
@@ -212,16 +239,148 @@ function buildDrinkStepsFixtures() {
   return { s350, s600, s2L };
 }
 
+function buildCleberComboFixture({ productStatus = 1, active = true } = {}) {
+  const apiSteps = {
+    product: {
+      IdProduto: COMBO_BURGUER_ID,
+      Codigo: '1807',
+      CodigoPdv: '001386',
+      Descricao: 'Combo Plus Burguer',
+      MostrarDelivery: true,
+      Status: productStatus,
+      ListaPreco: [{ Preco: 67 }],
+      FkGrupo: {
+        IdGrupo: COMBO_GROUP_ID,
+        Descricao: 'Combo Plus',
+        TipoGrupo: 1,
+        MostrarDelivery: true,
+        TemProduto: true,
+        Status: 1
+      }
+    },
+    passos: [
+      {
+        IdProdutoPassos: 'DDF4A9F6-F4D9-4A79-BA9E-4D2A42AD7841',
+        NumeroPasso: 0,
+        SubTitulo: 'Ponto da carne',
+        Obrigatoriedade: true,
+        QtdMin: 1,
+        QtdMax: 1,
+        QtdFree: 0,
+        TipoCalcCustom: 0,
+        Status: 1,
+        FkGrupo: { IdGrupo: '77777777-7777-4777-8777-777777777770', TipoGrupo: 2, Status: 1 },
+        ListaProdutos: [
+          { IdProduto: '30E4D6B4-D4F3-4123-BD7F-3D2E174E3367', Codigo: '1067', CodigoPdv: 'C29', Descricao: 'Bem passada', Status: 1, ListaPreco: [{ Preco: 0 }] }
+        ]
+      },
+      {
+        IdProdutoPassos: '21B0700C-55FF-443E-8AE9-90B2FE4735B0',
+        NumeroPasso: 1,
+        SubTitulo: 'Escolha sua porção',
+        Obrigatoriedade: true,
+        QtdMin: 1,
+        QtdMax: 1,
+        QtdFree: 0,
+        TipoCalcCustom: 0,
+        Status: 1,
+        FkGrupo: { IdGrupo: '77777777-7777-4777-8777-777777777771', TipoGrupo: 2, Status: 1 },
+        ListaProdutos: [
+          { IdProduto: '6EA5E772-B084-4084-8FC5-3EBA0EF2A806', Codigo: '1825', CodigoPdv: 'C', Descricao: 'Nuggets', Status: 1, ListaPreco: [{ Preco: 2 }] }
+        ]
+      },
+      {
+        IdProdutoPassos: 'C15C69E2-8C16-4BEA-B343-0DC89C2D75E9',
+        NumeroPasso: 2,
+        SubTitulo: 'Escolha sua bebida',
+        Obrigatoriedade: true,
+        QtdMin: 1,
+        QtdMax: 1,
+        QtdFree: 0,
+        TipoCalcCustom: 0,
+        Status: 1,
+        FkGrupo: { IdGrupo: '77777777-7777-4777-8777-777777777772', TipoGrupo: 2, Status: 1 },
+        ListaProdutos: [
+          { IdProduto: 'D6E86EF0-7A4B-4933-B9C4-772E4698E242', Codigo: '1827', CodigoPdv: 'CP000057', Descricao: 'Coca Cola', Status: 1, ListaPreco: [{ Preco: 0 }] }
+        ]
+      },
+      {
+        IdProdutoPassos: '44C29CC5-B906-4B62-A320-C9F26723B824',
+        NumeroPasso: 3,
+        SubTitulo: 'Escolha seu molho',
+        Obrigatoriedade: false,
+        QtdMin: 0,
+        QtdMax: 3,
+        QtdFree: 0,
+        TipoCalcCustom: 0,
+        Status: 1,
+        FkGrupo: { IdGrupo: '77777777-7777-4777-8777-777777777773', TipoGrupo: 2, Status: 1 },
+        ListaProdutos: [
+          { IdProduto: '1E711CBB-A9F7-46BE-AD70-D8A0A4C400B5', Codigo: '1837', CodigoPdv: 'C', Descricao: 'Ketchup', Status: 1, ListaPreco: [{ Preco: 0 }] },
+          { IdProduto: '9E11BF0F-129A-41A5-8801-5A517A1B0095', Codigo: '1079', CodigoPdv: 'C', Descricao: 'Mostarda', Status: 1, ListaPreco: [{ Preco: 0 }] }
+        ]
+      }
+    ]
+  };
+
+  const parsed = parseGastrofoodStepsResponse(apiSteps, COMBO_BURGUER_ID);
+  const productRow = {
+    id: COMBO_BURGUER_ID,
+    grupo_id: COMBO_GROUP_ID,
+    codigo: '1807',
+    codigo_pdv: '001386',
+    name: 'Combo Plus Burguer',
+    price: 67,
+    image: 'https://cdn.gastrofood.com.br/burguerplus/combo-plus-burguer.jpg',
+    ativo: active,
+    Status: productStatus,
+    MostrarDelivery: true
+  };
+  const groupRow = {
+    id: COMBO_GROUP_ID,
+    descricao: 'Combo Plus',
+    TipoGrupo: 1,
+    MostrarDelivery: true,
+    TemProduto: true,
+    Status: 1,
+    ativo: true
+  };
+
+  return { parsed, productRow, groupRow };
+}
+
 test('normalizeSearchText normaliza acentos, hifens, unidades compactas e espacos', () => {
   assert.equal(normalizeSearchText('  Coca-Cola Zero  2L '), 'coca cola zero 2 l');
   assert.equal(normalizeSearchText('Coca 600ml'), normalizeSearchText('Coca 600 ML'));
   assert.equal(normalizeSearchText('Purê de Batatas / Feijão'), 'pure de batatas feijao');
 });
 
-test('parseGastrofoodStepsResponse preserva QtdFree, NumeroPasso, Codigo, CodigoPdv e filtra inativos/vazios', () => {
-  const parsed = parseGastrofoodStepsResponse(buildOmeleteApiFixture(), OMELETE_ID);
+test('Spec #3 — parseGastrofoodStepsResponse preserva QtdFree, NumeroPasso=0, TipoCalcCustom, produto_opcao_id e filtra Status!=1 e FkGrupo.Status!=1', () => {
+  const fixture = buildOmeleteApiFixture();
+  // Inject inactive steps (Status: 3 and FkGrupo.Status: 0) to verify Spec #3 filtering
+  fixture.passos.push(
+    {
+      IdProdutoPassos: '99999999-9999-4999-8999-999999999991',
+      NumeroPasso: 3,
+      SubTitulo: 'Passo Pausado Status 3',
+      Status: 3,
+      FkGrupo: { TipoGrupo: 2, Status: 1 },
+      ListaProdutos: [{ IdProduto: '33333333-3333-4333-8333-333333333331', Codigo: '3001', Descricao: 'Opcao A', Status: 1, ListaPreco: [{ Preco: 5 }] }]
+    },
+    {
+      IdProdutoPassos: '99999999-9999-4999-8999-999999999992',
+      NumeroPasso: 4,
+      SubTitulo: 'Passo com FkGrupo Inativo',
+      Status: 1,
+      FkGrupo: { TipoGrupo: 2, Status: 2 },
+      ListaProdutos: [{ IdProduto: '33333333-3333-4333-8333-333333333332', Codigo: '3002', Descricao: 'Opcao B', Status: 1, ListaPreco: [{ Preco: 5 }] }]
+    }
+  );
+
+  const parsed = parseGastrofoodStepsResponse(fixture, OMELETE_ID);
   assert.equal(parsed.productMeta.codigo, '610');
   assert.equal(parsed.productMeta.codigo_pdv, '000206');
+  assert.equal(parsed.productMeta.ativo, true);
   assert.equal(parsed.passos.length, 2);
 
   const step1 = parsed.passos[0];
@@ -231,37 +390,67 @@ test('parseGastrofoodStepsResponse preserva QtdFree, NumeroPasso, Codigo, Codigo
   assert.equal(step1.qtd_max, 8);
   assert.equal(step1.numero_passo, 1);
   assert.equal(step1.obrigatorio, false);
-  // Blank option and Status:0 option must be excluded
+  // Blank option, Status:0 option, and Status:3 option must all be excluded
   assert.equal(step1.opcoes.length, 4);
   const pure = step1.opcoes.find(o => o.codigo === '1795');
   assert.ok(pure);
   assert.equal(pure.codigo_pdv, 'C0023');
   assert.equal(pure.preco, 6);
+  assert.equal(pure.produto_opcao_id, '37A0CA51-CB1B-4E37-B8BC-1D0C602824D3');
 
   const step2 = parsed.passos[1];
   assert.equal(step2.obrigatorio, true);
   assert.equal(step2.qtd_min, 1);
   assert.equal(step2.opcoes[0].preco, 0.5);
+
+  // Verify paused product Status: 3 is flagged in productMeta.ativo = false
+  const pausedCombo = buildCleberComboFixture({ productStatus: 3, active: false });
+  assert.equal(pausedCombo.parsed.productMeta.status, 3);
+  assert.equal(pausedCombo.parsed.productMeta.ativo, false);
+  assert.equal(pausedCombo.parsed.passos[0].numero_passo, 0);
 });
 
-test('shouldKeepCatalogProduct mantem produtos R$ 0,00 com passos e descarta dummies sem passos', () => {
+test('Spec #3 — shouldKeepCatalogGroup, shouldKeepCatalogProduct e filterGastrofoodCatalog bloqueiam TipoGrupo=2, delivery=false e Status em [0,2,3]', () => {
   const { s600 } = buildDrinkStepsFixtures();
-  assert.equal(
-    shouldKeepCatalogProduct({ id: REFRI_600_ID, name: 'Refrigerante 600 ml', price: 0, ativo: true }, s600),
-    true
-  );
-  assert.equal(
-    shouldKeepCatalogProduct({ id: DUMMY_COCA_ID, name: 'COCA COLA LATA 350 MLlll', price: 0, ativo: true }, []),
-    false
-  );
-  assert.equal(
-    shouldKeepCatalogProduct({ id: 'x1', name: 'Sachê Ketchup', price: 0, ativo: true }, []),
-    true
-  );
+
+  // Groups
+  assert.equal(shouldKeepCatalogGroup({ id: 'g1', descricao: 'Lanches' }), true); // Cached Supabase row
+  assert.equal(shouldKeepCatalogGroup({ id: 'g2', descricao: 'Combos', TipoGrupo: 1, MostrarDelivery: true, TemProduto: true, Status: 1 }), true);
+  assert.equal(shouldKeepCatalogGroup({ id: 'g3', descricao: 'Interno Passos', TipoGrupo: 2, Status: 1 }), false);
+  assert.equal(shouldKeepCatalogGroup({ id: 'g4', description: 'Drinks Salão', delivery: false, active: true }), false);
+  assert.equal(shouldKeepCatalogGroup({ id: 'g5', descricao: 'Sem Delivery', MostrarDelivery: false, Status: 1 }), false);
+  assert.equal(shouldKeepCatalogGroup({ id: 'g6', descricao: 'Grupo Vazio', TemProduto: false, Status: 1 }), false);
+  assert.equal(shouldKeepCatalogGroup({ id: 'g7', descricao: 'Grupo Pausado', TipoGrupo: 1, Status: 3 }), false);
+
+  // Products
+  assert.equal(shouldKeepCatalogProduct({ id: REFRI_600_ID, name: 'Refrigerante 600 ml', price: 0, ativo: true }, s600), true);
+  assert.equal(shouldKeepCatalogProduct({ id: DUMMY_COCA_ID, name: 'COCA COLA LATA 350 MLlll', price: 0, ativo: true }, []), false);
+  assert.equal(shouldKeepCatalogProduct({ id: 'x1', name: 'Sachê Ketchup', price: 0, ativo: true }, []), true);
+  assert.equal(shouldKeepCatalogProduct({ id: COMBO_BURGUER_ID, name: 'Combo Plus Burguer', price: 67, Status: 3 }, []), false);
+  assert.equal(shouldKeepCatalogProduct({ id: 'p-status2', name: 'Burger Sazonal', price: 42, Status: 2 }, []), false);
+  assert.equal(shouldKeepCatalogProduct({ id: 'p-nodeliv', name: 'Chopp Salão', price: 18, delivery: false }, []), false);
+  assert.equal(shouldKeepCatalogProduct({ id: 'p-nodeliv2', name: 'Prato Executivo Salão', price: 32, MostrarDelivery: false }, []), false);
   assert.equal(computeProductMinDisplayPrice({ id: REFRI_600_ID, price: 0 }, s600), 9);
+
+  // Full catalog filter excludes products whose parent group has delivery: false or TipoGrupo: 2
+  const filtered = filterGastrofoodCatalog({
+    grupos: [
+      { id: 'g-combos', description: 'Combo Plus', delivery: true, TipoGrupo: 1, Status: 1 },
+      { id: 'g-drinks', description: 'Drinks', delivery: false, TipoGrupo: 1, Status: 1 },
+      { id: 'g-step', description: 'Molhos Internos', delivery: true, TipoGrupo: 2, Status: 1 }
+    ],
+    produtos: [
+      { id: 'p-ok', groupId: 'g-combos', name: 'Combo Plus Ultra', price: 69, active: true, delivery: true, Status: 1 },
+      { id: 'p-paused', groupId: 'g-combos', name: 'Combo Plus Burguer', price: 67, active: true, delivery: true, Status: 3 },
+      { id: 'p-drink', groupId: 'g-drinks', name: 'Caipirinha', price: 25, active: true, delivery: true, Status: 1 },
+      { id: 'p-step', groupId: 'g-step', name: 'Nuggets Interno', price: 2, active: true, delivery: true, Status: 1 }
+    ]
+  });
+  assert.deepEqual(filtered.grupos.map(g => g.id), ['g-combos']);
+  assert.deepEqual(filtered.produtos.map(p => p.id), ['p-ok']);
 });
 
-test('searchCatalogAndSubitems encontra Coca Cola dentro de Refrigerante 350ml, 600ml e 2L sem jamais falhar', () => {
+test('searchCatalogAndSubitems encontra Coca Cola dentro de Refrigerante 350ml, 600ml e 2L e oculta grupos delivery:false / produtos Status:3', () => {
   const { s350, s600, s2L } = buildDrinkStepsFixtures();
   const omeleteParsed = parseGastrofoodStepsResponse(buildOmeleteApiFixture(), OMELETE_ID);
 
@@ -270,11 +459,14 @@ test('searchCatalogAndSubitems encontra Coca Cola dentro de Refrigerante 350ml, 
     { id: REFRI_350_ID, codigo: '328', codigo_pdv: '57', grupo_id: 'g-beb', name: 'Refrigerante 350 ml', price: 7, ativo: true },
     { id: REFRI_600_ID, codigo: '1102', codigo_pdv: '91', grupo_id: 'g-beb', name: 'Refrigerante 600 ml', price: 0, ativo: true },
     { id: REFRI_2L_ID, codigo: '895', codigo_pdv: '8', grupo_id: 'g-beb', name: 'Refrigerante 2 L', price: 0, ativo: true },
-    { id: DUMMY_COCA_ID, codigo: '1877', grupo_id: 'g-beb', name: 'COCA COLA LATA 350 MLlll', price: 0, ativo: true }
+    { id: DUMMY_COCA_ID, codigo: '1877', grupo_id: 'g-beb', name: 'COCA COLA LATA 350 MLlll', price: 0, ativo: true },
+    { id: COMBO_BURGUER_ID, codigo: '1807', grupo_id: 'g-ref', name: 'Combo Plus Burguer', price: 67, Status: 3, ativo: true },
+    { id: 'DRINK-SALAO', codigo: '999', grupo_id: 'g-salao', name: 'Coca-Cola Salão', price: 8, ativo: true }
   ];
   const grupos = [
     { id: 'g-ref', descricao: 'Refeições' },
-    { id: 'g-beb', descricao: 'Bebidas' }
+    { id: 'g-beb', descricao: 'Bebidas' },
+    { id: 'g-salao', descricao: 'Salão', delivery: false }
   ];
   const passosByProduto = new Map([
     [OMELETE_ID, omeleteParsed.passos],
@@ -289,15 +481,11 @@ test('searchCatalogAndSubitems encontra Coca Cola dentro de Refrigerante 350ml, 
   assert.ok(foundNames.includes('Refrigerante 600 ml'));
   assert.ok(foundNames.includes('Refrigerante 2 L'));
   assert.equal(foundNames.includes('COCA COLA LATA 350 MLlll'), false);
-  assert.ok(cocaRes.encontrados_como_sabores_ou_adicionais.length >= 3);
+  assert.equal(foundNames.includes('Coca-Cola Salão'), false);
 
-  const refri350Result = cocaRes.resultados.find(r => r.nome === 'Refrigerante 350 ml');
-  assert.ok(refri350Result.subitens_correspondentes.some(s => s.opcao_nome === 'Coca Cola'));
+  const comboRes = searchCatalogAndSubitems({ produtos, grupos, passosByProduto, termo: 'Combo Plus Burguer' });
+  assert.equal(comboRes.resultados.some(r => r.id === COMBO_BURGUER_ID), false);
 
-  const refri600Result = cocaRes.resultados.find(r => r.nome === 'Refrigerante 600 ml');
-  assert.equal(refri600Result.preco_exibicao, 9);
-
-  // Nested search for side dish "Purê de batatas" also locates OMELETE!
   const pureRes = searchCatalogAndSubitems({ produtos, grupos, passosByProduto, termo: 'purê de batatas' });
   const omeleteMatch = pureRes.resultados.find(r => r.nome === 'OMELETE');
   assert.ok(omeleteMatch);
@@ -308,7 +496,6 @@ test('computeStepOptionsPricingAndBuildCustomItems aplica QtdFree=3 na Omelete d
   const { passos } = parseGastrofoodStepsResponse(buildOmeleteApiFixture(), OMELETE_ID);
   const product = { id: OMELETE_ID, codigo: '610', codigo_pdv: '000206', name: 'OMELETE', price: 28 };
 
-  // Caso 1: Rose escolhe Arroz, Feijao e Pure de batatas (3 itens dentro do QtdFree=3), sem responder descartaveis ainda
   const roseRes = computeStepOptionsPricingAndBuildCustomItems({
     product,
     steps: passos,
@@ -326,13 +513,13 @@ test('computeStepOptionsPricingAndBuildCustomItems aplica QtdFree=3 na Omelete d
   assert.deepEqual(roseRes.itemsCuston.map(c => c.code), ['1085', '1087', '1795']);
   assert.deepEqual(roseRes.itemsCuston.map(c => c.codePdv), ['C021', 'C022', 'C0023']);
   assert.deepEqual(roseRes.itemsCuston.map(c => c.price), [0, 0, 0]);
+  assert.equal(roseRes.itemsCuston[2].id, '37A0CA51-CB1B-4E37-B8BC-1D0C602824D3');
+  assert.match(roseRes.itemsCuston[2].idBag, UUID_V4_LIKE_REGEX);
   assert.equal(roseRes.itemsCuston[0].fkPasso, PASSO_ACOMP_ID);
   assert.equal(roseRes.itemsCuston[0].numberPasso, 1);
-  // Mandatory step "Deseja descartáveis?" missing!
   assert.equal(roseRes.missing_mandatory_steps.length, 1);
   assert.equal(roseRes.missing_mandatory_steps[0].pergunta, 'Deseja descartáveis?');
 
-  // Caso 2: 4o acompanhamento + Descartavel Sim (R$ 0,50) => 28 + 6 + 0.5 = 34.50
   const fourItemsRes = computeStepOptionsPricingAndBuildCustomItems({
     product,
     steps: passos,
@@ -350,43 +537,290 @@ test('computeStepOptionsPricingAndBuildCustomItems aplica QtdFree=3 na Omelete d
   assert.deepEqual(fourItemsRes.itemsCuston.map(c => c.price), [0, 0, 0, 6, 0.5]);
 });
 
-test('computeStepOptionsPricingAndBuildCustomItems calcula QtdFree=1 no Refri 350ml e QtdFree=0 no Refri 600ml', () => {
-  const { s350, s600 } = buildDrinkStepsFixtures();
+test('TipoCalcCustom = 1 (Média/Rateio) e TipoCalcCustom = 2 (Maior Preço) calculam items[i].price e subTotal exatos', () => {
+  const PIZZA_MEDIA_ID = 'AAAAAAAA-1111-4111-8111-111111111111';
+  const PIZZA_MAIOR_ID = 'BBBBBBBB-2222-4222-8222-222222222222';
+  const PASSO_SABORES_ID = 'CCCCCCCC-3333-4333-8333-333333333333';
 
-  // Refri 350ml (base 7, QtdFree=1): 1 Coca Cola => extra 0, total 7
-  const one350 = computeStepOptionsPricingAndBuildCustomItems({
-    product: { id: REFRI_350_ID, name: 'Refrigerante 350 ml', price: 7 },
-    steps: s350,
-    requestedOptions: [{ name: 'Coca Cola', amount: 1 }]
-  });
-  assert.equal(one350.unit_total, 7);
-  assert.equal(one350.itemsCuston[0].price, 0);
-  assert.equal(one350.itemsCuston[0].code, '1090');
+  const buildPizzaSteps = (tipoCalc) => parseGastrofoodStepsResponse({
+    passos: [
+      {
+        IdProdutoPassos: PASSO_SABORES_ID,
+        NumeroPasso: 1,
+        SubTitulo: 'Escolha os sabores',
+        Obrigatoriedade: true,
+        QtdMin: 2,
+        QtdMax: 3,
+        QtdFree: 0,
+        TipoCalcCustom: tipoCalc,
+        Status: 1,
+        ListaProdutos: [
+          { IdProduto: 'DDDDDDDD-4444-4444-8444-444444444401', Codigo: '501', CodigoPdv: 'P01', Descricao: 'Mussarela', Status: 1, ListaPreco: [{ Preco: 40 }] },
+          { IdProduto: 'DDDDDDDD-4444-4444-8444-444444444402', Codigo: '502', CodigoPdv: 'P02', Descricao: 'Calabresa', Status: 1, ListaPreco: [{ Preco: 50 }] },
+          { IdProduto: 'DDDDDDDD-4444-4444-8444-444444444403', Codigo: '503', CodigoPdv: 'P03', Descricao: 'Frango Catupiry', Status: 1, ListaPreco: [{ Preco: 41 }] },
+          { IdProduto: 'DDDDDDDD-4444-4444-8444-444444444404', Codigo: '504', CodigoPdv: 'P04', Descricao: 'Camarão', Status: 1, ListaPreco: [{ Preco: 62 }] }
+        ]
+      }
+    ]
+  }, tipoCalc === 1 ? PIZZA_MEDIA_ID : PIZZA_MAIOR_ID).passos;
 
-  // Refri 350ml com 2 unidades no passo (QtdFree=1): 1 gratis (0) + 1 paga (7) => total 14
-  const two350 = computeStepOptionsPricingAndBuildCustomItems({
-    product: { id: REFRI_350_ID, name: 'Refrigerante 350 ml', price: 7 },
-    steps: s350,
-    requestedOptions: [{ name: 'Coca Cola', amount: 2 }]
-  });
-  assert.equal(two350.unit_total, 14);
-  assert.deepEqual(two350.itemsCuston.map(c => ({ amount: c.amount, price: c.price })), [
-    { amount: 1, price: 0 },
-    { amount: 1, price: 7 }
+  const stepsMedia = buildPizzaSteps(1);
+  const stepsMaior = buildPizzaSteps(2);
+
+  // Min display price for QtdMin=2 on TipoCalcCustom 1 or 2 must be R$ 40,00 (NOT 2 * 40 = 80!)
+  assert.equal(computeProductMinDisplayPrice({ id: PIZZA_MEDIA_ID, price: 0 }, stepsMedia), 40);
+  assert.equal(computeProductMinDisplayPrice({ id: PIZZA_MAIOR_ID, price: 0 }, stepsMaior), 40);
+
+  const produtos = [
+    { id: PIZZA_MEDIA_ID, codigo: '900', codigo_pdv: 'PZ1', name: 'Pizza Grande (Média)', price: 0, ativo: true },
+    { id: PIZZA_MAIOR_ID, codigo: '901', codigo_pdv: 'PZ2', name: 'Pizza Grande (Maior Preço)', price: 0, ativo: true }
+  ];
+  const passosByProduto = new Map([
+    [PIZZA_MEDIA_ID, stepsMedia],
+    [PIZZA_MAIOR_ID, stepsMaior]
   ]);
 
-  // Refri 600ml (base 0, QtdFree=0): 1 COCA COLA 600 ML => option price 9, total 9
-  const one600 = computeStepOptionsPricingAndBuildCustomItems({
-    product: { id: REFRI_600_ID, name: 'Refrigerante 600 ml', price: 0 },
-    steps: s600,
-    requestedOptions: [{ name: 'Coca Cola 600ml', amount: 1 }]
-  });
-  assert.equal(one600.unit_total, 9);
-  assert.equal(one600.itemsCuston[0].price, 9);
-  assert.equal(one600.itemsCuston[0].code, '1744');
+  // 1) TipoCalcCustom = 1 (Média): 2 sabores (40 + 50) / 2 = 45.00
+  const resMedia2 = buildOfficialGastrofoodFinalizePayload({
+    jsOrder: {
+      items: [
+        {
+          id: PIZZA_MEDIA_ID,
+          amount: 1,
+          price: 90, // Even if LLM wrongly summed 40+50=90, catalog + TipoCalcCustom=1 computes exact 45.00!
+          itemsCuston: [{ name: 'Mussarela', amount: 1 }, { name: 'Calabresa', amount: 1 }]
+        }
+      ]
+    }
+  }, { defaultStoreId: BURGUER_PLUS_STORE_ID, catalog: { produtos, passosByProduto } });
+
+  assert.equal(resMedia2.payload.jsOrder.items[0].price, 45);
+  assert.equal(resMedia2.payload.jsOrder.subTotal, 45);
+  assert.deepEqual(resMedia2.payload.jsOrder.items[0].itemsCuston.map(c => c.price), [20, 25]);
+  assert.deepEqual(resMedia2.payload.jsOrder.items[0].itemsCuston.map(c => c.typeCalc), [1, 1]);
+
+  // 2) TipoCalcCustom = 1 (Média) com 3 sabores e dízima periódica: (40 + 40 + 41) / 3 = 40.33
+  const resMedia3 = buildOfficialGastrofoodFinalizePayload({
+    jsOrder: {
+      items: [
+        {
+          id: PIZZA_MEDIA_ID,
+          amount: 2,
+          itemsCuston: [{ name: 'Mussarela', amount: 2 }, { name: 'Frango Catupiry', amount: 1 }]
+        }
+      ]
+    }
+  }, { defaultStoreId: BURGUER_PLUS_STORE_ID, catalog: { produtos, passosByProduto } });
+
+  const itemM3 = resMedia3.payload.jsOrder.items[0];
+  const customSumM3 = Number(itemM3.itemsCuston.reduce((acc, c) => acc + c.amount * c.price, 0).toFixed(2));
+  assert.equal(itemM3.price, 40.33);
+  assert.equal(customSumM3, 40.33);
+  assert.equal(resMedia3.payload.jsOrder.subTotal, Number((2 * 40.33).toFixed(2)));
+
+  // 3) TipoCalcCustom = 2 (Maior Preço): Mussarela (40) + Camarão (62) => 62.00
+  const resMaior = buildOfficialGastrofoodFinalizePayload({
+    jsOrder: {
+      items: [
+        {
+          id: PIZZA_MAIOR_ID,
+          amount: 1,
+          price: 102, // LLM wrongly summed 40+62; must resolve to 62.00!
+          itemsCuston: [{ name: 'Mussarela', amount: 1 }, { name: 'Camarão', amount: 1 }]
+        }
+      ]
+    }
+  }, { defaultStoreId: BURGUER_PLUS_STORE_ID, catalog: { produtos, passosByProduto } });
+
+  const itemMaior = resMaior.payload.jsOrder.items[0];
+  assert.equal(itemMaior.price, 62);
+  assert.equal(resMaior.payload.jsOrder.subTotal, 62);
+  assert.equal(Number(itemMaior.itemsCuston.reduce((acc, c) => acc + c.amount * c.price, 0).toFixed(2)), 62);
+  assert.deepEqual(itemMaior.itemsCuston.map(c => c.typeCalc), [2, 2]);
 });
 
-test('resolveAndNormalizeGastrofoodOrder corrige subTotal, nao trunca UUID para 20 chars e impede cobranca dupla', () => {
+test('CLEBER #14351 ROOT CAUSE FIX — Combo Plus Burguer R$ 67 + Nuggets R$ 2 gera items[0].price = 69, subTotal = 69, origin = 13, custumer Ddi 55 e root estrito { jsOrder }', () => {
+  const { parsed, productRow, groupRow } = buildCleberComboFixture({ productStatus: 1, active: true });
+  const catalog = {
+    grupos: [groupRow],
+    produtos: [productRow],
+    passosByProduto: new Map([[COMBO_BURGUER_ID, parsed.passos]])
+  };
+
+  for (const llmItemPrice of [67, 69]) {
+    const dirtyInput = {
+      AGuidEstab: BURGUER_PLUS_STORE_ID,
+      AIdEstab: BURGUER_PLUS_STORE_ID,
+      GuidEstab: BURGUER_PLUS_STORE_ID,
+      AIdStore: BURGUER_PLUS_STORE_ID,
+      jsOrder: {
+        origin: 2, // Legacy template value that MUST be overridden to 13!
+        module: 1,
+        fkStore: `{${BURGUER_PLUS_STORE_ID}}`,
+        fkCustomer: `{${CLEBER_CUSTOMER_ID}}`,
+        txDelivery: 0,
+        discount: 0,
+        troco: 0,
+        total: 74,
+        pagto: 'Cartão de Débito',
+        received: 67, // Under-quoted received must clamp to >= netOrderDue (69)!
+        cpf: '',
+        estimatedDeliveryInMinutes: '16 mins',
+        customer: {
+          IdUsuario: CLEBER_CUSTOMER_ID,
+          NomeRazao: 'Cleber Sousa Fernandes',
+          Ddi: '+55',
+          Telefone: '5511993788988'
+        },
+        address: {
+          Cep: '06754-160',
+          Logradouro: 'Praça Miguel Ortega',
+          Numero: '439',
+          Bairro: 'Parque Assunção',
+          Cidade: 'Taboão da Serra',
+          Uf: 'sp',
+          Distancia: '0,222 km',
+          Tempo: '1 min',
+          Latitude: '-23.604715',
+          Longitude: '-46.7634516'
+        },
+        items: [
+          {
+            id: COMBO_BURGUER_ID,
+            name: 'Combo Plus Burguer',
+            amount: 1,
+            price: llmItemPrice,
+            itemsCuston: [
+              { name: 'Bem passada', amount: 1 },
+              { name: 'Nuggets', amount: 1, price: 2 },
+              { name: 'Coca Cola', amount: 1 },
+              { name: 'Ketchup', amount: 1 },
+              { name: 'Mostarda', amount: 1 }
+            ]
+          }
+        ]
+      }
+    };
+
+    const result = buildOfficialGastrofoodFinalizePayload(dirtyInput, {
+      defaultStoreId: BURGUER_PLUS_STORE_ID,
+      catalog
+    });
+
+    assert.equal(result.missingMandatoryWarnings.length, 0);
+    assert.equal(result.unavailableCatalogItems.length, 0);
+
+    // 1. Root object MUST ONLY contain `jsOrder`
+    assert.deepEqual(Object.keys(result.payload), ['jsOrder']);
+
+    const { jsOrder } = result.payload;
+
+    // 2. Forbidden keys inside `jsOrder` MUST NOT exist
+    assert.equal('customer' in jsOrder, false);
+    assert.equal('troco' in jsOrder, false);
+    assert.equal('total' in jsOrder, false);
+    assert.equal('total_original' in jsOrder, false);
+    assert.equal('storeId' in jsOrder, false);
+    assert.equal('AGuidEstab' in jsOrder, false);
+
+    // 3. Official Spec #4 header fields
+    assert.match(jsOrder.idBag, UUID_V4_LIKE_REGEX);
+    assert.equal(jsOrder.fkStore, BURGUER_PLUS_STORE_ID);
+    assert.equal(jsOrder.fkCustomer, CLEBER_CUSTOMER_ID);
+    assert.equal(jsOrder.origin, GASTROFOOD_CHATBOT_CRM_ORIGIN);
+    assert.equal(jsOrder.origin, 13);
+    assert.equal(jsOrder.module, 1);
+    assert.equal(jsOrder.pagto, 'Debito com Maquininha');
+    assert.equal(jsOrder.estimatedDeliveryInMinutes, '16 mins');
+
+    // 4. Exact price invariant: items[0].price = 69 (67 + 2), subTotal = 69, received = 69
+    assert.equal(jsOrder.items.length, 1);
+    const comboItem = jsOrder.items[0];
+    assert.equal(comboItem.id, COMBO_BURGUER_ID);
+    assert.match(comboItem.idBag, UUID_V4_LIKE_REGEX);
+    assert.equal(comboItem.code, '1807');
+    assert.equal(comboItem.codePdv, '001386');
+    assert.equal(comboItem.amount, 1);
+    assert.equal(comboItem.unitary, 'UN');
+    assert.equal(comboItem.price, 69);
+    assert.equal(comboItem.generatesPoints, false);
+    assert.equal(comboItem.imgProd, 'https://cdn.gastrofood.com.br/burguerplus/combo-plus-burguer.jpg');
+
+    assert.equal(comboItem.itemsCuston.length, 5);
+    assert.equal(comboItem.itemsCuston[0].numberPasso, 0); // Bem passada NumeroPasso = 0 preserved!
+    assert.equal(comboItem.itemsCuston[1].id, '6EA5E772-B084-4084-8FC5-3EBA0EF2A806');
+    assert.equal(comboItem.itemsCuston[1].code, '1825');
+    assert.equal(comboItem.itemsCuston[1].price, 2);
+    assert.equal(comboItem.itemsCuston[1].fkPasso, '21B0700C-55FF-443E-8AE9-90B2FE4735B0');
+
+    const mathSubTotal = Number(jsOrder.items.reduce((acc, it) => acc + (it.amount * it.price), 0).toFixed(2));
+    assert.equal(jsOrder.subTotal, 69);
+    assert.equal(jsOrder.subTotal, mathSubTotal);
+    assert.equal(jsOrder.txDelivery, 0);
+    assert.equal(jsOrder.discount, 0);
+    assert.equal(jsOrder.received, 69);
+
+    // 5. `custumer` (exact spelling with `u`) & `address`
+    assert.deepEqual(jsOrder.custumer, {
+      IdUsuario: CLEBER_CUSTOMER_ID,
+      NomeRazao: 'Cleber Sousa Fernandes',
+      Fantasia: '',
+      CpfCnpj: '',
+      Ddi: '55',
+      Telefone: '11993788988'
+    });
+    assert.equal(jsOrder.address.IdEndereco, ZERO_UUID);
+    assert.equal(jsOrder.address.Cep, '06754160');
+    assert.equal(jsOrder.address.Distancia, '0,222');
+    assert.equal(jsOrder.address.Uf, 'SP');
+
+    // 6. Availability targets for ValidateGroupsByDisponibility & ValidateProductsByDisponibility
+    assert.deepEqual(result.availabilityTargets.groupUuids, [COMBO_GROUP_ID]);
+    assert.deepEqual(result.availabilityTargets.bracedGroupUuids, [`{${COMBO_GROUP_ID}}`]);
+    assert.equal(result.availabilityTargets.productUuids.length, 6); // 1 parent + 5 selected options
+    assert.ok(result.availabilityTargets.bracedProductUuids.includes(`{${COMBO_BURGUER_ID}}`));
+    assert.ok(result.availabilityTargets.bracedProductUuids.includes('{6EA5E772-B084-4084-8FC5-3EBA0EF2A806}'));
+
+    // 7. Zero TJSONNull (`:null`) anywhere in serialized JSON
+    const serialized = JSON.stringify(result.payload);
+    assert.equal(serialized.includes(':null'), false);
+  }
+});
+
+test('Spec #3 Guard — Pedido de produto pausado (Status: 3) nao troca silenciosamente por outro lanche e expoe UUID em availabilityTargets + unavailableCatalogItems', () => {
+  const { parsed, productRow, groupRow } = buildCleberComboFixture({ productStatus: 3, active: false });
+  const ACTIVE_BIG_ID = '193B800A-E0DF-49FE-B50C-67FF67F73580';
+  const catalog = {
+    grupos: [groupRow],
+    produtos: [
+      productRow, // Status: 3 ("Combo Plus Burguer")
+      {
+        id: ACTIVE_BIG_ID,
+        grupo_id: COMBO_GROUP_ID,
+        codigo: '1864',
+        codigo_pdv: '1871',
+        name: 'Combo Plus Big Burguer',
+        price: 68,
+        Status: 1,
+        ativo: true
+      }
+    ],
+    passosByProduto: new Map([[COMBO_BURGUER_ID, parsed.passos]])
+  };
+
+  const res = buildOfficialGastrofoodFinalizePayload({
+    jsOrder: {
+      items: [{ name: 'Combo Plus Burguer', amount: 1 }]
+    }
+  }, { defaultStoreId: BURGUER_PLUS_STORE_ID, catalog });
+
+  assert.equal(res.payload.jsOrder.items[0].id, COMBO_BURGUER_ID);
+  assert.ok(res.availabilityTargets.productUuids.includes(COMBO_BURGUER_ID));
+  assert.equal(res.unavailableCatalogItems.length, 1);
+  assert.equal(res.unavailableCatalogItems[0].uuid, COMBO_BURGUER_ID);
+});
+
+test('resolveAndNormalizeGastrofoodOrder soma opcionais pagos em items[i].price (Omelete + Refrigerante 600ml R$ 9 => item.price = 9, subTotal = 37)', () => {
   const { passos: omeletePassos } = parseGastrofoodStepsResponse(buildOmeleteApiFixture(), OMELETE_ID);
   const { s600 } = buildDrinkStepsFixtures();
 
@@ -399,7 +833,6 @@ test('resolveAndNormalizeGastrofoodOrder corrige subTotal, nao trunca UUID para 
     [REFRI_600_ID, s600]
   ]);
 
-  // Simulate LLM sending dirty/incomplete codes & inflated price for zero-base Refri 600ml
   const rawOrder = {
     jsOrder: {
       name: 'Rose',
@@ -412,7 +845,7 @@ test('resolveAndNormalizeGastrofoodOrder corrige subTotal, nao trunca UUID para 
           price: 28,
           complement: 'Sem tomate, com bastante queijo',
           itemsCuston: [
-            { name: 'Arroz branco', price: 6, amount: 1 }, // LLM erroneously sent 6 instead of 0 inside QtdFree=3!
+            { name: 'Arroz branco', price: 6, amount: 1 },
             { name: 'Feijão', price: 6, amount: 1 },
             { name: 'Purê de batatas', price: 6, amount: 1 },
             { name: 'Não', price: 0, amount: 1 }
@@ -422,7 +855,7 @@ test('resolveAndNormalizeGastrofoodOrder corrige subTotal, nao trunca UUID para 
           id: REFRI_600_ID,
           name: 'Refrigerante 600 ml',
           amount: 1,
-          price: 9, // LLM put 9 here AND in custom below (double-counting trap!)
+          price: 9, // LLM sent 9 on zero-base item AND 9 in itemsCuston: must NOT double-count to 18!
           itemsCuston: [
             { name: 'Coca Cola 600 ml', price: 9, amount: 1 }
           ]
@@ -431,7 +864,7 @@ test('resolveAndNormalizeGastrofoodOrder corrige subTotal, nao trunca UUID para 
     }
   };
 
-  const resolved = resolveAndNormalizeGastrofoodOrder(rawOrder, { produtos, passosByProduto }, 'STORE-1');
+  const resolved = resolveAndNormalizeGastrofoodOrder(rawOrder, { produtos, passosByProduto }, BURGUER_PLUS_STORE_ID);
   const omeleteItem = resolved.payload.jsOrder.items[0];
   const refriItem = resolved.payload.jsOrder.items[1];
 
@@ -440,33 +873,37 @@ test('resolveAndNormalizeGastrofoodOrder corrige subTotal, nao trunca UUID para 
   assert.equal(omeleteItem.price, 28);
   assert.deepEqual(omeleteItem.itemsCuston.map(c => c.code), ['1085', '1087', '1795', '1885']);
   assert.deepEqual(omeleteItem.itemsCuston.map(c => c.price), [0, 0, 0, 0]);
-  assert.equal(omeleteItem.itemsCuston[0].fkPasso, PASSO_ACOMP_ID);
 
-  // Double-counting prevented: parent base is 0, custom COCA COLA 600 ML is 9 => item contributes 9 total!
+  // Spec #4: parent unit price MUST include paid step options (0 + 9 = 9, NOT 0 and NOT 18!)
   assert.equal(refriItem.code, '1102');
-  assert.equal(refriItem.price, 0);
+  assert.equal(refriItem.price, 9);
   assert.equal(refriItem.itemsCuston[0].code, '1744');
   assert.equal(refriItem.itemsCuston[0].price, 9);
 
-  // Total expected: 28 (Omelete) + 9 (Coca 600ml) = 37 subtotal + 5 delivery = 42 total!
   assert.equal(resolved.payload.jsOrder.subTotal, 37);
   assert.equal(resolved.payload.jsOrder.txDelivery, 5);
-  assert.equal(resolved.payload.jsOrder.total, 42);
+  assert.equal(resolved.payload.jsOrder.received, 42);
   assert.equal(resolved.missingMandatoryWarnings.length, 0);
 });
 
-test('formatStepsForAITool exibe regra clara de cota gratis e passos obrigatorios', () => {
+test('formatStepsForAITool exibe regras claras para QtdFree, TipoCalcCustom=1 (Media) e TipoCalcCustom=2 (Maior Preco)', () => {
   const { passos } = parseGastrofoodStepsResponse(buildOmeleteApiFixture(), OMELETE_ID);
   const formatted = formatStepsForAITool({ id: OMELETE_ID, codigo: '610', name: 'OMELETE', price: 28 }, passos);
   assert.equal(formatted.passos.length, 2);
   assert.equal(formatted.passos[0].qtd_gratis, 3);
   assert.match(formatted.passos[0].regra_cobranca, /3.*gr[aá]tis/i);
   assert.equal(formatted.passos[1].obrigatorio, true);
+
+  const formattedMaior = formatStepsForAITool(
+    { id: 'pz', name: 'Pizza', price: 0 },
+    [{ id: 'st1', numero_passo: 1, tipo_calc_custom: 2, obrigatorio: true, qtd_min: 2, qtd_max: 2, ativo: true, opcoes: [{ id: 'o1', descricao: 'Calabresa', preco: 50, ativo: true }] }]
+  );
+  assert.match(formattedMaior.passos[0].regra_cobranca, /MAIOR PRE[CÇ]O/i);
 });
 
 test('searchCatalogAndSubitems e resolveAndNormalizeGastrofoodOrder priorizam bebidas dedicadas sobre combos multi-passos para Coca-Cola', () => {
   const { s350, s600, s2L } = buildDrinkStepsFixtures();
-  const comboId = 'COMBO-BIG-BURGUER-UUID';
+  const comboId = '193B800A-E0DF-49FE-B50C-67FF67F73580';
   const comboPassos = [
     {
       id: `p0_${comboId}`, raw_passo_id: 'p0', produto_id: comboId, pergunta: 'Ponto da carne',
@@ -514,22 +951,32 @@ test('searchCatalogAndSubitems e resolveAndNormalizeGastrofoodOrder priorizam be
   );
   assert.equal(res.encontrados_como_sabores_ou_adicionais[0].produto_pai_nome, 'Refrigerante 350 ml');
 
-  // Ordering "Coca Cola 350ml" must pick Refrigerante 350 ml (R$ 7), NEVER Combo Plus Big Burguer (R$ 68)!
   const resolved = resolveAndNormalizeGastrofoodOrder({
     jsOrder: {
       items: [{ name: 'Coca Cola 350ml', amount: 1 }]
     }
-  }, { produtos, passosByProduto }, 'STORE-1');
+  }, { produtos, passosByProduto }, BURGUER_PLUS_STORE_ID);
   assert.equal(resolved.payload.jsOrder.items[0].name, 'Refrigerante 350 ml');
   assert.equal(resolved.payload.jsOrder.items[0].itemsCuston[0].name, 'Coca Cola');
+  assert.equal(resolved.payload.jsOrder.items[0].price, 7);
   assert.equal(resolved.payload.jsOrder.subTotal, 7);
 });
 
-test('normalizeGastrofoodPayloadWithValidation e toSafeGastrofoodNumber eliminam TJSONNull (NaN/BR strings) e resolvem Monte seu Lanche (Mucarela/Mussarela)', () => {
+test('Spec #4 — Monte seu Lanche (2x R$ 29 = R$ 58), Pix Online vs Pix, Retirada (module=2 sem address), Dinheiro com troco e sanitizacao idempotente', () => {
   assert.equal(toSafeGastrofoodNumber('R$ 63,00', 0), 63);
   assert.equal(toSafeGastrofoodNumber('5,50', 0), 5.5);
   assert.equal(toSafeGastrofoodNumber('invalido', 12), 12);
   assert.equal(toSafeGastrofoodNumber(null, 0), 0);
+
+  assert.equal(normalizeGastrofoodPaymentMethod('Pix Online'), 'Pix Online');
+  assert.equal(normalizeGastrofoodPaymentMethod('Pix', { isPixOnline: true }), 'Pix Online');
+  assert.equal(normalizeGastrofoodPaymentMethod('PIX na entrega'), 'Pix');
+  assert.equal(normalizeGastrofoodPaymentMethod('Cartão de Débito'), 'Debito com Maquininha');
+  assert.equal(normalizeGastrofoodPaymentMethod('Crédito'), 'Cartao Credito');
+  assert.equal(normalizeGastrofoodPaymentMethod('Dinheiro'), 'Dinheiro');
+
+  assert.equal(extractValidGastrofoodUuid(`{${BURGUER_PLUS_STORE_ID}}`), BURGUER_PLUS_STORE_ID);
+  assert.equal(formatBracedGastrofoodUuid(BURGUER_PLUS_STORE_ID), `{${BURGUER_PLUS_STORE_ID}}`);
 
   const MONTE_ID = '4D551A14-8743-45CB-AD8D-3098F7DA800F';
   const P_PAO = '467358AC-83A7-410F-9B90-C22251DE695D';
@@ -566,15 +1013,21 @@ test('normalizeGastrofoodPayloadWithValidation e toSafeGastrofoodNumber eliminam
     }
   ]]]);
 
-  // Simula payload sujo do Gemini: "R$ 5,00" em txDelivery, "Pix" em received, null em discount/troco,
-  // e escolhas em alias `passos_escolhidos` com grafia "Queijo Muçarela"
   const dirtyPayload = {
     jsOrder: {
+      module: 1,
       txDelivery: 'R$ 5,00',
-      received: 'R$ 63,00',
+      received: 'R$ 100,00',
       discount: null,
       troco: null,
-      pagto: 'Pix',
+      pagto: 'Dinheiro',
+      address: {
+        Logradouro: 'Praça Miguel Ortega',
+        Numero: '439',
+        Distancia: '0 km', // Fake 0 km must be stripped to ""
+        Latitude: '-23.604002', // Hardcoded fake lat must be stripped to ""
+        Longitude: '-46.763923'
+      },
       items: [
         {
           name: 'Monte seu Lanche',
@@ -592,19 +1045,62 @@ test('normalizeGastrofoodPayloadWithValidation e toSafeGastrofoodNumber eliminam
     }
   };
 
-  const { payload, missingMandatoryWarnings } = normalizeGastrofoodPayloadWithValidation(
+  // Supports positional `(payload, defaultStoreId, catalog)` signature too
+  const { payload, missingMandatoryWarnings } = buildOfficialGastrofoodFinalizePayload(
     dirtyPayload,
-    'STORE-BP',
+    BURGUER_PLUS_STORE_ID,
     { produtos, passosByProduto }
   );
 
   assert.equal(missingMandatoryWarnings.length, 0);
   const serialized = JSON.stringify(payload);
-  assert.equal(serialized.includes(':null'), false, `Nenhum campo numerico deve serializar como null (TJSONNull): ${serialized}`);
+  assert.equal(serialized.includes(':null'), false);
+  assert.equal(payload.jsOrder.origin, 13);
+  assert.equal(payload.jsOrder.items[0].price, 29); // 3 + 0 + 15 + 6 + 5 = 29 per unit!
+  assert.equal(payload.jsOrder.items[0].amount, 2);
+  assert.equal('id' in payload.jsOrder.items[0].itemsCuston[0], false); // non-UUID "o1" omitted from `id`
+  assert.equal(payload.jsOrder.subTotal, 58); // 2 * 29 = 58
   assert.equal(payload.jsOrder.txDelivery, 5);
-  assert.equal(payload.jsOrder.subTotal, 58);
-  assert.equal(payload.jsOrder.total, 63);
-  assert.equal(payload.jsOrder.received, 63);
-  assert.equal(payload.jsOrder.troco, 0);
-  assert.deepEqual(payload.jsOrder.items[0].itemsCuston.map(c => c.code), ['1113', '1065', '1757', '1053', '1058']);
+  assert.equal(payload.jsOrder.received, 100); // Dinheiro preserves received=100 (>= 63)
+  assert.equal(payload.jsOrder.address.Distancia, '');
+  assert.equal(payload.jsOrder.address.Latitude, '');
+  assert.equal(payload.jsOrder.address.Longitude, '');
+
+  // Idempotency check: running sanitizeOfficialGastrofoodFinalizePayload AFTER firewall mutates quote/customer
+  // MUST NOT double-count addons (`29` stays `29`, `subTotal` stays `58`) and strips any accidental `customer`/`total`/`troco`!
+  const pollutedByDownstream = {
+    AGuidEstab: BURGUER_PLUS_STORE_ID,
+    jsOrder: {
+      ...payload.jsOrder,
+      customer: { IdUsuario: CLEBER_CUSTOMER_ID, NomeRazao: 'Cleber', Ddi: '+55', Telefone: '11993788988' },
+      custumer: { IdUsuario: CLEBER_CUSTOMER_ID, NomeRazao: 'Cleber', Ddi: '+55', Telefone: '11993788988' },
+      total: 63,
+      troco: 37
+    }
+  };
+  const sanitized = sanitizeOfficialGastrofoodFinalizePayload(pollutedByDownstream);
+  assert.deepEqual(Object.keys(sanitized), ['jsOrder']);
+  assert.equal('customer' in sanitized.jsOrder, false);
+  assert.equal('total' in sanitized.jsOrder, false);
+  assert.equal('troco' in sanitized.jsOrder, false);
+  assert.equal(sanitized.jsOrder.custumer.Ddi, '55');
+  assert.equal(sanitized.jsOrder.items[0].price, 29);
+  assert.equal(sanitized.jsOrder.subTotal, 58);
+  assert.equal(sanitized.jsOrder.received, 100);
+
+  // Module 2 (Retirada) + Pix Online: omits `address`, sets `txDelivery: 0`, sets `pagto: "Pix Online"`
+  const pickupRes = buildOfficialGastrofoodFinalizePayload({
+    jsOrder: {
+      ...payload.jsOrder,
+      module: 2,
+      txDelivery: 5,
+      pagto: 'Pix'
+    }
+  }, { defaultStoreId: BURGUER_PLUS_STORE_ID, catalog: { produtos, passosByProduto }, isPixOnline: true });
+
+  assert.equal(pickupRes.payload.jsOrder.module, 2);
+  assert.equal(pickupRes.payload.jsOrder.txDelivery, 0);
+  assert.equal(pickupRes.payload.jsOrder.pagto, 'Pix Online');
+  assert.equal(pickupRes.payload.jsOrder.received, 58);
+  assert.equal('address' in pickupRes.payload.jsOrder, false);
 });

@@ -6,9 +6,11 @@ import AutomationWorker from '../automation-worker/agent.js';
 import { pauseAiImmediatelyForHumanOperator } from '../automation-worker/human-pause.js';
 import { formatAudioTranscriptForAi } from '../automation-worker/audio-transcriber.js';
 import { syncContactNameIfMissing } from '../automation-worker/contact-name-memory.js';
-import { forwardInternalInstanceRequest } from './external-message-routing.js';
+import { forwardInternalInstanceRequest, ALPHA_INSTANCES, DEFAULT_ALPHA_URL } from './external-message-routing.js';
 
-const router = express.Router();
+export function createMessagesRouter(deps = {}) {
+    const worker = deps.automationWorker || AutomationWorker;
+    const router = express.Router();
 
 const requireTenant = async (req, res, next) => {
     const tenantId = req.headers['x-tenant-id'];
@@ -657,4 +659,78 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
     }
 });
 
-export default router;
+    router.post(['/resume-ai-bulk', '/messages/resume-ai-bulk'], requireTenant, async (req, res) => {
+        try {
+            const tenantId = req.tenantId;
+            const body = req.body || {};
+            const rawTargets = Array.isArray(body.targets) ? body.targets : [];
+            const rawConvIds = Array.isArray(body.conversationIds) ? body.conversationIds : [];
+            const rawInstIds = Array.isArray(body.instanceIds) ? body.instanceIds : [];
+
+            const normalizedTargets = rawTargets.length > 0
+                ? rawTargets
+                : rawConvIds.map((id) => ({ conversationId: id }));
+
+            const result = worker.clearHumanPauseOverrideBulk?.({ targets: normalizedTargets }) || { clearedKeys: 0 };
+
+            // Repasse seguro entre Production Worker <-> Alpha Worker apenas 1 hop caso o lote toque instâncias remotas
+            let remoteCleared = 0;
+            if (!req.headers['x-api-owner-hop'] && normalizedTargets.length > 0) {
+                const appEnv = String(process.env.APP_ENV || '').toLowerCase();
+                const currentNodeId = String(process.env.NODE_ID || process.env.WORKER_NODE_ID || process.env.COOLIFY_CONTAINER_NAME || 'production-worker').toLowerCase();
+                const isAlphaNode = appEnv === 'alpha' || appEnv === 'staging' || appEnv === 'homolog' || currentNodeId.includes('alpha') || currentNodeId.includes('homolog') || currentNodeId.includes('staging');
+                const allInstIds = Array.from(new Set([
+                    ...rawInstIds.filter(Boolean).map(String),
+                    ...normalizedTargets.map((t) => t?.instanceId).filter(Boolean).map(String)
+                ]));
+
+                const needsAlphaHop = !isAlphaNode && (allInstIds.length === 0 || allInstIds.some((id) => ALPHA_INSTANCES.has(id)));
+                const needsProdHop = isAlphaNode && (allInstIds.length === 0 || allInstIds.some((id) => !ALPHA_INSTANCES.has(id)));
+
+                const targetOrigin = needsAlphaHop
+                    ? new URL(process.env.ALPHA_API_URL || DEFAULT_ALPHA_URL).origin
+                    : needsProdHop
+                        ? new URL(process.env.PROD_API_URL || 'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io').origin
+                        : null;
+
+                if (targetOrigin) {
+                    const controller = new AbortController();
+                    const timeout = setTimeout(() => controller.abort(), 3500);
+                    try {
+                        const hopRes = await fetch(`${targetOrigin}${req.originalUrl || '/api/v1/messages/resume-ai-bulk'}`, {
+                            method: 'POST',
+                            headers: {
+                                'content-type': 'application/json',
+                                'x-tenant-id': tenantId,
+                                'x-api-owner-hop': '1'
+                            },
+                            body: JSON.stringify({ targets: normalizedTargets, instanceIds: allInstIds }),
+                            signal: controller.signal
+                        });
+                        if (hopRes.ok) {
+                            const hopData = await hopRes.json().catch(() => null);
+                            remoteCleared = Number(hopData?.clearedKeys || 0);
+                        }
+                    } catch (_) {}
+                    finally {
+                        clearTimeout(timeout);
+                    }
+                }
+            }
+
+            return res.json({
+                ok: true,
+                cleared: true,
+                clearedCount: normalizedTargets.length,
+                clearedKeys: Number(result.clearedKeys || 0) + remoteCleared
+            });
+        } catch (e) {
+            console.error('[Messages API] Erro ao limpar travas em lote da IA:', e);
+            return res.status(500).json({ ok: false, error: e.message });
+        }
+    });
+
+    return router;
+}
+
+export default createMessagesRouter();

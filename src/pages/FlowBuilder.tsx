@@ -57,7 +57,9 @@ import {
     AlertTriangle,
     FlaskConical,
     ChevronRight,
-    Terminal
+    Terminal,
+    ArrowRightLeft,
+    X
 } from 'lucide-react';
 import {
     ReactFlow,
@@ -66,7 +68,6 @@ import {
     Background,
     useNodesState,
     useEdgesState,
-    addEdge,
     Connection,
     Edge,
     Node,
@@ -78,6 +79,7 @@ import '@xyflow/react/dist/style.css';
 import { v4 as uuidv4 } from 'uuid';
 import CustomNode from '../components/Flow/CustomNode';
 import GroupNode from '../components/Flow/GroupNode';
+import ReconnectableSmoothEdge from '../components/Flow/ReconnectableSmoothEdge';
 import TestSimulator from '../components/Flow/TestSimulator';
 import FlowHelpModal from '../components/Flow/FlowHelpModal';
 import BlockHelpDrawer from '../components/Flow/BlockHelpDrawer';
@@ -92,6 +94,14 @@ import {
     analyzeFlowHealth,
     type FlowHealthIssue
 } from '../utils/flowBlocksCatalog.mjs';
+import {
+    connectOrReplaceFlowEdge,
+    reconnectFlowEdge,
+    redirectFlowEdgeTarget,
+    listEligibleTargetNodes,
+    describeFlowEdgeEndpoints,
+    sanitizeFlowEdgesForNodes
+} from '../utils/flowEdgeRedirect.mjs';
 
 const initialNodes: Node[] = [];
 const initialEdges: Edge[] = [];
@@ -174,9 +184,12 @@ function FlowBuilderContent() {
     const [telemetryByBlock, setTelemetryByBlock] = useState<Record<string, NodeLiveTelemetry>>({});
     const [builderNotice, setBuilderNotice] = useState<{ title: string; detail: string; focusGroupId?: string } | null>(null);
     const [inspectorTestResult, setInspectorTestResult] = useState<Record<string, string>>({});
+    const [edgeRedirectMenu, setEdgeRedirectMenu] = useState<{ edgeId: string; x: number; y: number } | null>(null);
+    const [edgeTargetSearch, setEdgeTargetSearch] = useState('');
 
     const fileInputRef = useRef<HTMLInputElement>(null);
     const paletteSidebarRef = useRef<HTMLDivElement>(null);
+    const edgeReconnectSuccessful = useRef(true);
 
     const flowHealthIssues: FlowHealthIssue[] = useMemo(
         () => analyzeFlowHealth(nodes, edges, { currentFlowId: id, triggerRules: configTriggers }),
@@ -266,26 +279,36 @@ function FlowBuilderContent() {
     }, [setNodes]);
 
     const handleDeleteBlock = useCallback((groupId: string, blockIndex: number) => {
-        setNodes((nds) => nds.map(n => {
-            if (n.id === groupId) {
-                const currentBlocks = [...(n.data?.blocks || [])];
-                currentBlocks.splice(blockIndex, 1);
-                return {
-                    ...n,
-                    data: {
-                        ...n.data,
-                        blocks: currentBlocks
-                    }
-                };
-            }
-            return n;
-        }));
-    }, [setNodes]);
+        setNodes((nds) => {
+            let deletedBlockId: string | null = null;
+            const nextNodes = nds.map(n => {
+                if (n.id === groupId) {
+                    const currentBlocks = [...(n.data?.blocks || [])];
+                    const [removed] = currentBlocks.splice(blockIndex, 1);
+                    if (removed?.id) deletedBlockId = String(removed.id);
+                    return {
+                        ...n,
+                        data: {
+                            ...n.data,
+                            blocks: currentBlocks
+                        }
+                    };
+                }
+                return n;
+            });
+            setEdges((eds) =>
+                sanitizeFlowEdgesForNodes(nextNodes, eds, {
+                    deletedBlockIds: deletedBlockId ? [deletedBlockId] : []
+                })
+            );
+            return nextNodes;
+        });
+    }, [setNodes, setEdges]);
 
     const handleMoveBlockBetweenGroups = useCallback((sourceGroupId: string, blockIndex: number, targetGroupId: string, targetIndex?: number) => {
         setNodes((nds) => {
             if (sourceGroupId === targetGroupId) {
-                return nds.map(n => {
+                const nextNodes = nds.map(n => {
                     if (n.id === sourceGroupId) {
                         const currentBlocks = [...(n.data?.blocks || [])];
                         const [removed] = currentBlocks.splice(blockIndex, 1);
@@ -301,6 +324,8 @@ function FlowBuilderContent() {
                     }
                     return n;
                 });
+                setEdges((eds) => sanitizeFlowEdgesForNodes(nextNodes, eds));
+                return nextNodes;
             }
 
             let blockToMove: any = null;
@@ -322,7 +347,7 @@ function FlowBuilderContent() {
 
             if (!blockToMove) return nds;
 
-            return intermediate.map(n => {
+            const nextNodes = intermediate.map(n => {
                 if (n.id === targetGroupId) {
                     const currentBlocks = [...(n.data?.blocks || [])];
                     const insertAt = targetIndex !== undefined ? Math.min(targetIndex, currentBlocks.length) : currentBlocks.length;
@@ -337,26 +362,32 @@ function FlowBuilderContent() {
                 }
                 return n;
             });
+            setEdges((eds) => sanitizeFlowEdgesForNodes(nextNodes, eds));
+            return nextNodes;
         });
-    }, [setNodes]);
+    }, [setNodes, setEdges]);
 
     const handleAddBlockToGroup = useCallback((groupId: string, blockData: any, targetIndex?: number) => {
-        setNodes((nds) => nds.map(n => {
-            if (n.id === groupId) {
-                const currentBlocks = [...(n.data?.blocks || [])];
-                const insertAt = targetIndex !== undefined ? Math.min(targetIndex, currentBlocks.length) : currentBlocks.length;
-                currentBlocks.splice(insertAt, 0, blockData);
-                return {
-                    ...n,
-                    data: {
-                        ...n.data,
-                        blocks: currentBlocks
-                    }
-                };
-            }
-            return n;
-        }));
-    }, [setNodes]);
+        setNodes((nds) => {
+            const nextNodes = nds.map(n => {
+                if (n.id === groupId) {
+                    const currentBlocks = [...(n.data?.blocks || [])];
+                    const insertAt = targetIndex !== undefined ? Math.min(targetIndex, currentBlocks.length) : currentBlocks.length;
+                    currentBlocks.splice(insertAt, 0, blockData);
+                    return {
+                        ...n,
+                        data: {
+                            ...n.data,
+                            blocks: currentBlocks
+                        }
+                    };
+                }
+                return n;
+            });
+            setEdges((eds) => sanitizeFlowEdgesForNodes(nextNodes, eds));
+            return nextNodes;
+        });
+    }, [setNodes, setEdges]);
 
     const handleLoadTemplate = (newNodes: Node[], newEdges: Edge[], templateName: string) => {
         setNodes(newNodes);
@@ -441,6 +472,11 @@ function FlowBuilderContent() {
         group: GroupNode,
         start: CustomNode,
         default: CustomNode
+    }), []);
+
+    const edgeTypes = useMemo(() => ({
+        smoothstep: ReconnectableSmoothEdge,
+        default: ReconnectableSmoothEdge
     }), []);
 
     useEffect(() => {
@@ -616,33 +652,78 @@ function FlowBuilderContent() {
         setLoading(false);
     };
 
+    useEffect(() => {
+        if (!edgeRedirectMenu) return;
+        const closeOnEsc = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') setEdgeRedirectMenu(null);
+        };
+        window.addEventListener('keydown', closeOnEsc);
+        return () => window.removeEventListener('keydown', closeOnEsc);
+    }, [edgeRedirectMenu]);
+
     const onConnect = useCallback(
-        (params: Connection | Edge) => setEdges((eds) => {
-            let autoLabel: string | undefined = (params as Edge).label as string | undefined;
-            if (!autoLabel && params.source && params.sourceHandle && params.sourceHandle.includes('-opt-')) {
-                const [blkId, optIdxStr] = params.sourceHandle.split('-opt-');
-                const optIdx = parseInt(optIdxStr, 10);
-                const sNode = nodes.find(n => n.id === params.source);
-                const blk = (sNode?.data?.blocks as any[])?.find((b: any) => b.id === blkId);
-                if (blk && Array.isArray(blk.options) && blk.options[optIdx]) {
-                    const optText = String(blk.options[optIdx]);
-                    autoLabel = /^\d+\s*[-.]/.test(optText) ? optText : `${optIdx + 1} - ${optText}`;
-                }
+        (params: Connection | Edge) => {
+            setEdges((eds) => connectOrReplaceFlowEdge(eds, params, nodes));
+            setEdgeRedirectMenu(null);
+        },
+        [setEdges, nodes],
+    );
+
+    const onReconnectStart = useCallback(() => {
+        edgeReconnectSuccessful.current = false;
+    }, []);
+
+    const onReconnect = useCallback(
+        (oldEdge: Edge, newConnection: Connection) => {
+            edgeReconnectSuccessful.current = true;
+            setEdges((eds) => reconnectFlowEdge(eds, oldEdge, newConnection, nodes));
+            setEdgeRedirectMenu(null);
+        },
+        [setEdges, nodes],
+    );
+
+    const onReconnectEnd = useCallback(
+        (_: MouseEvent | TouchEvent, edge: Edge) => {
+            if (!edgeReconnectSuccessful.current) {
+                setEdges((eds) => eds.filter((e) => e.id !== edge.id));
+                setEdgeRedirectMenu((prev) => (prev?.edgeId === edge.id ? null : prev));
             }
-            return addEdge({
-                ...params,
-                ...(autoLabel ? { label: autoLabel } : {}),
-                type: 'smoothstep',
-                animated: true,
-                style: { stroke: '#818cf8', strokeWidth: 3 },
-                markerEnd: {
-                    type: MarkerType.ArrowClosed,
-                    width: 15,
-                    height: 15,
-                    color: '#818cf8',
-                },
-            }, eds);
-        }),
+            edgeReconnectSuccessful.current = true;
+        },
+        [setEdges],
+    );
+
+    const handleOpenEdgeRedirectMenu = useCallback(
+        (edgeId: string, anchorPos?: { x: number; y: number }) => {
+            const x = anchorPos?.x ?? Math.round(window.innerWidth / 2 - 150);
+            const y = anchorPos?.y ?? Math.round(window.innerHeight / 2 - 140);
+            setEdgeTargetSearch('');
+            setEdgeRedirectMenu({ edgeId, x, y });
+        },
+        [],
+    );
+
+    const handleDeleteEdge = useCallback(
+        (edgeId: string) => {
+            setEdges((eds) => eds.filter((e) => e.id !== edgeId));
+            setEdgeRedirectMenu((prev) => (prev?.edgeId === edgeId ? null : prev));
+        },
+        [setEdges],
+    );
+
+    const handleEdgeClick = useCallback(
+        (event: React.MouseEvent, edge: Edge) => {
+            event.stopPropagation();
+            handleOpenEdgeRedirectMenu(edge.id, { x: event.clientX, y: event.clientY });
+        },
+        [handleOpenEdgeRedirectMenu],
+    );
+
+    const handleSelectNewEdgeTarget = useCallback(
+        (edgeId: string, newTargetNodeId: string) => {
+            setEdges((eds) => redirectFlowEdgeTarget(eds, edgeId, newTargetNodeId, nodes));
+            setEdgeRedirectMenu(null);
+        },
         [setEdges, nodes],
     );
 
@@ -686,7 +767,7 @@ function FlowBuilderContent() {
 
                         // Move from sourceGroup to targetGroup
                         setNodes((nds) => {
-                            return nds.map((node) => {
+                            const nextNodes = nds.map((node) => {
                                 if (node.id === sourceGroupId) {
                                     // Remove from source
                                     const newBlocks = [...(node.data.blocks || [])];
@@ -699,6 +780,8 @@ function FlowBuilderContent() {
                                 }
                                 return node;
                             });
+                            setEdges((eds) => sanitizeFlowEdgesForNodes(nextNodes, eds));
+                            return nextNodes;
                         });
                     } else {
                         // Dropped onto empty canvas -> Create new group and detach
@@ -726,7 +809,9 @@ function FlowBuilderContent() {
                                 },
                             };
 
-                            return [...modifiedNodes, newGroupNode];
+                            const nextNodes = [...modifiedNodes, newGroupNode];
+                            setEdges((eds) => sanitizeFlowEdgesForNodes(nextNodes, eds));
+                            return nextNodes;
                         });
                     }
                 } catch (e) {
@@ -745,18 +830,22 @@ function FlowBuilderContent() {
 
             if (targetGroupId) {
                 // Append to target group
-                setNodes((nds) => nds.map(node => {
-                    if (node.id === targetGroupId) {
-                        return {
-                            ...node,
-                            data: {
-                                ...node.data,
-                                blocks: [...(node.data.blocks || []), newBlock]
-                            }
-                        };
-                    }
-                    return node;
-                }));
+                setNodes((nds) => {
+                    const nextNodes = nds.map(node => {
+                        if (node.id === targetGroupId) {
+                            return {
+                                ...node,
+                                data: {
+                                    ...node.data,
+                                    blocks: [...(node.data.blocks || []), newBlock]
+                                }
+                            };
+                        }
+                        return node;
+                    });
+                    setEdges((eds) => sanitizeFlowEdgesForNodes(nextNodes, eds));
+                    return nextNodes;
+                });
             } else {
                 // Create new group
                 const groupId = `group-${uuidv4().substring(0, 6)}`;
@@ -858,8 +947,9 @@ function FlowBuilderContent() {
             return node;
         });
 
-        // Garante que arestas de botões tenham label compatível com o FlowEngine do backend
-        const normalizedEdges = edges.map((e) => {
+        // Garante que arestas salvas no Supabase estejam 100% reconciliadas com os blocos atuais e rótulos do FlowEngine
+        const sanitizedEdges = sanitizeFlowEdgesForNodes(normalizedNodes, edges);
+        const normalizedEdges = sanitizedEdges.map((e) => {
             if (!e.label && e.source && e.sourceHandle && e.sourceHandle.includes('-opt-')) {
                 const [blkId, optIdxStr] = e.sourceHandle.split('-opt-');
                 const optIdx = parseInt(optIdxStr, 10);
@@ -1175,6 +1265,9 @@ function FlowBuilderContent() {
                 setSelectedBlockId,
                 onOpenBlockInstructions: (fType: string) => setHelpBlockType(fType),
                 onGenerateBlockExample: (fType: string) => handleGenerateBlockExample(fType, false),
+                onOpenEdgeRedirectMenu: handleOpenEdgeRedirectMenu,
+                onDeleteEdge: handleDeleteEdge,
+                activeRedirectEdgeId: edgeRedirectMenu?.edgeId || null,
                 telemetryByGroup,
                 telemetryByBlock,
             }}
@@ -1978,11 +2071,24 @@ function FlowBuilderContent() {
                         nodes={nodes}
                         edges={edges}
                         nodeTypes={nodeTypes}
+                        edgeTypes={edgeTypes}
+                        edgesReconnectable
+                        reconnectRadius={26}
                         onNodesChange={onNodesChange}
                         onEdgesChange={onEdgesChange}
                         onConnect={onConnect}
-                        onNodeClick={handleNodeClick}
-                        onPaneClick={() => setSelectedNode(null)}
+                        onReconnectStart={onReconnectStart}
+                        onReconnect={onReconnect}
+                        onReconnectEnd={onReconnectEnd}
+                        onEdgeClick={handleEdgeClick}
+                        onNodeClick={(evt, node) => {
+                            setEdgeRedirectMenu(null);
+                            handleNodeClick(evt, node);
+                        }}
+                        onPaneClick={() => {
+                            setSelectedNode(null);
+                            setEdgeRedirectMenu(null);
+                        }}
                         onDragOver={onDragOver}
                         onDrop={onDrop}
                         fitView
@@ -2003,6 +2109,163 @@ function FlowBuilderContent() {
                             className="rounded-xl shadow-2xl !bottom-4 !right-4"
                         />
                     </ReactFlow>
+
+                    {/* Popover Flutuante de Alteração de Destino da Seta */}
+                    {edgeRedirectMenu && (() => {
+                        const activeEdge = edges.find((e) => e.id === edgeRedirectMenu.edgeId);
+                        if (!activeEdge) return null;
+                        const endpointInfo = describeFlowEdgeEndpoints(activeEdge, nodes);
+                        const allTargets = listEligibleTargetNodes(nodes, activeEdge);
+                        const normQuery = edgeTargetSearch.trim().toLowerCase();
+                        const filteredTargets = normQuery
+                            ? allTargets.filter(
+                                  (t) =>
+                                      t.label.toLowerCase().includes(normQuery) ||
+                                      t.shortHash.toLowerCase().includes(normQuery) ||
+                                      t.preview.toLowerCase().includes(normQuery)
+                              )
+                            : allTargets;
+
+                        const safeLeft = typeof window !== 'undefined'
+                            ? Math.max(12, Math.min(edgeRedirectMenu.x - 155, window.innerWidth - 335))
+                            : edgeRedirectMenu.x;
+                        const safeTop = typeof window !== 'undefined'
+                            ? Math.max(64, Math.min(edgeRedirectMenu.y + 12, window.innerHeight - 390))
+                            : edgeRedirectMenu.y;
+
+                        return (
+                            <div
+                                style={{ left: safeLeft, top: safeTop }}
+                                onClick={(e) => e.stopPropagation()}
+                                className="fixed z-50 w-[315px] bg-[#16171d]/95 backdrop-blur-xl border border-sky-500/40 rounded-2xl shadow-[0_18px_50px_rgba(0,0,0,0.75)] overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+                            >
+                                <div className="px-3.5 py-2.5 bg-sky-950/35 border-b border-white/10 flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                        <div className="p-1.5 rounded-lg bg-sky-500/20 text-sky-300 border border-sky-400/30 shrink-0">
+                                            <ArrowRightLeft className="w-3.5 h-3.5" />
+                                        </div>
+                                        <div className="min-w-0">
+                                            <div className="text-xs font-bold text-white truncate">
+                                                Alterar Destino da Seta
+                                            </div>
+                                            <div className="text-[10px] text-zinc-400 truncate">
+                                                {endpointInfo.sourceLabel}
+                                                {endpointInfo.sourceDetail ? ` (${endpointInfo.sourceDetail})` : ''} ➔{' '}
+                                                <span className="text-sky-300 font-semibold">{endpointInfo.targetLabel}</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => setEdgeRedirectMenu(null)}
+                                        className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
+                                        title="Fechar"
+                                    >
+                                        <X className="w-3.5 h-3.5" />
+                                    </button>
+                                </div>
+
+                                <div className="p-2.5 space-y-2">
+                                    {allTargets.length > 4 && (
+                                        <div className="relative">
+                                            <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                            <input
+                                                type="text"
+                                                autoFocus
+                                                value={edgeTargetSearch}
+                                                onChange={(e) => setEdgeTargetSearch(e.target.value)}
+                                                placeholder="Buscar bloco de destino..."
+                                                className="w-full bg-[#0f1014] border border-zinc-700/80 focus:border-sky-400 rounded-xl pl-8 pr-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 outline-none"
+                                            />
+                                        </div>
+                                    )}
+
+                                    <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 px-1">
+                                        Selecione o novo bloco de destino:
+                                    </div>
+
+                                    <div className="max-h-52 overflow-y-auto space-y-1 pr-0.5 styled-scrollbar">
+                                        {filteredTargets.length === 0 ? (
+                                            <div className="py-4 text-center text-xs text-zinc-500">
+                                                Nenhum bloco encontrado.
+                                            </div>
+                                        ) : (
+                                            filteredTargets.map((target) => (
+                                                <button
+                                                    key={target.id}
+                                                    type="button"
+                                                    onClick={() => handleSelectNewEdgeTarget(activeEdge.id, target.id)}
+                                                    className={`w-full text-left px-2.5 py-2 rounded-xl border transition-all flex items-center justify-between gap-2 cursor-pointer ${
+                                                        target.isCurrentTarget
+                                                            ? 'bg-sky-500/15 border-sky-400/50 text-sky-200'
+                                                            : 'bg-[#1d1e26]/80 hover:bg-sky-500/10 border-zinc-800 hover:border-sky-500/40 text-zinc-200'
+                                                    }`}
+                                                >
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="flex items-center gap-1.5">
+                                                            <span className="text-xs font-bold truncate">
+                                                                {target.label}
+                                                            </span>
+                                                            <span className="text-[10px] font-mono text-zinc-500 shrink-0">
+                                                                {target.shortHash}
+                                                            </span>
+                                                        </div>
+                                                        {target.preview && (
+                                                            <div className="text-[10px] text-zinc-400 truncate mt-0.5">
+                                                                {target.preview}
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                    {target.isCurrentTarget ? (
+                                                        <span className="text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-sky-500/25 text-sky-300 border border-sky-400/30 shrink-0">
+                                                            Atual
+                                                        </span>
+                                                    ) : (
+                                                        <ChevronRight className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                                                    )}
+                                                </button>
+                                            ))
+                                        )}
+                                    </div>
+
+                                    <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-2">
+                                        <span className="text-[10px] text-zinc-500 leading-tight">
+                                            Dica: você também pode arrastar a ponta da seta.
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleDeleteEdge(activeEdge.id)}
+                                            className="px-2.5 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-[11px] font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                                            title="Remover apenas esta seta sem excluir nenhum bloco"
+                                        >
+                                            <Trash2 className="w-3 h-3" />
+                                            <span>Desconectar</span>
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        );
+                    })()}
+
+                    <style>{`
+                        .react-flow__edgeupdater {
+                            cursor: grab;
+                            fill: transparent;
+                            stroke: transparent;
+                            transition: fill 150ms ease, stroke 150ms ease;
+                        }
+                        .react-flow__edge:hover .react-flow__edgeupdater,
+                        .react-flow__edge.selected .react-flow__edgeupdater {
+                            fill: rgba(56, 189, 248, 0.28);
+                            stroke: #38bdf8;
+                            stroke-width: 2px;
+                        }
+                        .react-flow__edgeupdater:active {
+                            cursor: grabbing;
+                            fill: rgba(224, 108, 58, 0.45);
+                            stroke: #e06c3a;
+                        }
+                    `}</style>
                 </div>
 
                 {/* Properties Inspector Drawer (Direita - com botão Fechar para liberar 100% do Canvas) */}

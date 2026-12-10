@@ -176,10 +176,20 @@ export default function TestSimulator({ nodes, edges, onClose, startNodeId }: Te
       return null;
     };
 
+    const nextSequentialBlockInGroup = () => {
+      if (parentGroup && parentGroup.data?.blocks) {
+        const blocks = parentGroup.data.blocks;
+        const idx = blocks.findIndex((b: any) => b.id === currBlockId);
+        if (idx !== -1 && idx < blocks.length - 1) {
+          return blocks[idx + 1];
+        }
+      }
+      return null;
+    };
+
     if (overrideHandleIds && overrideHandleIds.length > 0) {
       const matched = edges.find(e => e.source === parentGroup?.id && overrideHandleIds.includes(e.sourceHandle || ''));
-      const targetBlk = toTargetFirstBlock(matched);
-      if (targetBlk) return targetBlk;
+      return toTargetFirstBlock(matched) || nextSequentialBlockInGroup();
     }
 
     // Se o bloco atual for um Jump
@@ -259,8 +269,7 @@ export default function TestSimulator({ nodes, edges, onClose, startNodeId }: Te
           (e.sourceHandle === currBlockId && !(currBlockObj.items || []).some((i: any) => i.id === e.sourceHandle))
         )
       );
-      const elseBlk = toTargetFirstBlock(elseEdge);
-      if (elseBlk) return elseBlk;
+      return toTargetFirstBlock(elseEdge) || nextSequentialBlockInGroup();
     }
 
     // Se estiver em um menu / buttons / enquete / seleção e o usuário escolheu algo
@@ -287,6 +296,7 @@ export default function TestSimulator({ nodes, edges, onClose, startNodeId }: Te
           matchingEdge = edges.find(e => {
             if (!e.label) return false;
             if (parentGroup && e.source !== parentGroup.id) return false;
+            if (e.sourceHandle && String(e.sourceHandle).includes('-opt-')) return false;
             const l = e.label.toLowerCase();
             return l.includes(`numeromenu - ${optNum}`) ||
                    l.startsWith(`${optNum} -`) ||
@@ -297,30 +307,32 @@ export default function TestSimulator({ nodes, edges, onClose, startNodeId }: Te
         }
 
         if (!matchingEdge) {
-          const genericEdges = edges.filter(e => parentGroup && e.source === parentGroup.id && (!e.sourceHandle || !String(e.sourceHandle).includes('-opt-')));
-          if (genericEdges.length === 1) matchingEdge = genericEdges[0];
+          const hasExplicitOptEdges = edges.some(
+            e => parentGroup && e.source === parentGroup.id && String(e.sourceHandle || '').startsWith(`${currBlockId}-opt-`)
+          );
+          if (!hasExplicitOptEdges) {
+            const genericEdges = edges.filter(
+              e => parentGroup && e.source === parentGroup.id && (!e.sourceHandle || e.sourceHandle === currBlockId || e.sourceHandle === parentGroup.id)
+            );
+            if (genericEdges.length === 1) matchingEdge = genericEdges[0];
+          }
         }
 
-        const targetBlk = toTargetFirstBlock(matchingEdge);
-        if (targetBlk) return targetBlk;
+        return toTargetFirstBlock(matchingEdge) || nextSequentialBlockInGroup();
       }
+      return null;
     }
 
     // Navegação sequencial dentro do mesmo grupo
-    if (parentGroup && parentGroup.data?.blocks) {
-      const blocks = parentGroup.data.blocks;
-      const idx = blocks.findIndex((b: any) => b.id === currBlockId);
-      if (idx !== -1 && idx < blocks.length - 1) {
-        return blocks[idx + 1];
-      }
-    }
+    const seqBlock = nextSequentialBlockInGroup();
+    if (seqBlock) return seqBlock;
 
-    // Aresta saindo do bloco atual ou do grupo pai (sem pegar handle de outra opção/condição)
+    // Aresta saindo do bloco atual ou saída legada sem sourceHandle específico
     let outgoingEdge = edges.find(e => e.sourceHandle === currBlockId);
     if (!outgoingEdge && parentGroup) {
       outgoingEdge = edges.find(e =>
         e.source === parentGroup.id &&
-        (!e.sourceHandle || (!String(e.sourceHandle).includes('-opt-') && !String(e.sourceHandle).includes('-cond-') && !String(e.sourceHandle).endsWith('-else')))
+        (!e.sourceHandle || e.sourceHandle === parentGroup.id)
       );
     }
 

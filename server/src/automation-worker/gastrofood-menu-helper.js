@@ -1,7 +1,17 @@
+import crypto from 'node:crypto';
+
 /**
- * Pure domain helpers for GastroFood menu indexing, nested subitem search,
- * step free-quota pricing (`QtdFree`), and deterministic `FinalizeOrder` normalization.
+ * Pure domain helpers for GastroFood menu indexing, Spec #3 strict availability filtering,
+ * nested subitem search, `TipoCalcCustom` (`0` = soma com `QtdFree`, `1` = média/rateio, `2` = maior preço),
+ * and Spec #4 official `FinalizeOrder` `{ jsOrder }` payload normalization (`origin: 13`, unit price summed).
  */
+
+export const GASTROFOOD_CHATBOT_CRM_ORIGIN = 13;
+export const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
+const GUEST_DUMMY_CUSTOMER_UUID = '9EA3F679-5565-4DA0-930F-0971A8B8A3CD';
+const HARDCODED_FAKE_LAT = '-23.604002';
+const HARDCODED_FAKE_LON = '-46.763923';
+const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 export const ZERO_VALUE_EXCEPTIONS = [
   'catchup', 'ketchup', 'guardanapo', 'molho', 'maionese',
@@ -77,13 +87,78 @@ export function tokenizeSearchTerms(value, { keepStopwords = false } = {}) {
 }
 
 /**
- * Strips trailing product/passo suffix from composite Supabase IDs (`<opt>_<step>_<prod>`).
+ * Strips trailing product/passo suffix from composite Supabase IDs (`<opt>_<step>_<prod>`)
+ * and strips surrounding curly braces `{...}` if present.
  */
 export function extractRawGastrofoodId(compositeId) {
   if (!compositeId) return '';
-  const str = String(compositeId).trim();
+  const str = String(compositeId).replace(/[{}]/g, '').trim();
   if (!str.includes('_')) return str;
   return str.split('_')[0];
+}
+
+/**
+ * Extracts a canonical uppercase UUID (without `{}`) if valid; returns `''` otherwise.
+ * Rejects `ZERO_UUID` unless `allowZeroUuid` is explicitly set.
+ */
+export function extractValidGastrofoodUuid(value, { allowZeroUuid = false } = {}) {
+  if (!value) return '';
+  const raw = extractRawGastrofoodId(value);
+  if (!UUID_REGEX.test(raw)) return '';
+  const upper = raw.toUpperCase();
+  if (!allowZeroUuid && upper === ZERO_UUID) return '';
+  return upper;
+}
+
+/**
+ * Wraps a valid UUID in `{...}` as required by XData `ValidateGroupsByDisponibility`
+ * and `ValidateProductsByDisponibility` root JSON array payloads.
+ */
+export function formatBracedGastrofoodUuid(value) {
+  const uuid = extractValidGastrofoodUuid(value);
+  return uuid ? `{${uuid}}` : '';
+}
+
+function ensureBagUuid(candidate) {
+  const existing = extractValidGastrofoodUuid(candidate);
+  return existing ? existing.toLowerCase() : crypto.randomUUID();
+}
+
+function normalizePhoneDigitsWithoutDdi(rawPhone) {
+  const digits = String(rawPhone || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if ((digits.length === 12 || digits.length === 13) && digits.startsWith('55')) {
+    return digits.slice(2);
+  }
+  return digits.slice(0, 15);
+}
+
+/**
+ * Normalizes payment strings into the official GastroFood / DataDivas descriptions:
+ * `"Pix Online"`, `"Pix"`, `"Dinheiro"`, `"Debito com Maquininha"`, `"Cartao Credito"`.
+ */
+export function normalizeGastrofoodPaymentMethod(rawPagto, { isPixOnline = false } = {}) {
+  if (isPixOnline) return 'Pix Online';
+  const raw = String(rawPagto || '').trim();
+  if (!raw) return 'Dinheiro';
+  const norm = normalizeSearchText(raw);
+
+  if (/\bpix\s+(online|automatico|qr\s*code|app|integrado)\b/.test(norm) || norm === 'pixonline') {
+    return 'Pix Online';
+  }
+  if (/\bpix\b/.test(norm)) {
+    return 'Pix';
+  }
+  if (/\bdebito\b/.test(norm)) {
+    return 'Debito com Maquininha';
+  }
+  if (/\bcredito\b/.test(norm) || /\bcartao\b/.test(norm)) {
+    return 'Cartao Credito';
+  }
+  if (/\bdinheiro\b/.test(norm) || /\bespecie\b/.test(norm)) {
+    return 'Dinheiro';
+  }
+  return raw.slice(0, 30);
 }
 
 /**
@@ -109,20 +184,115 @@ export function extractOptionPrice(option) {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+function hasExplicitNonOneStatus(entity) {
+  if (!entity || typeof entity !== 'object') return false;
+  const rawStatus = entity.Status ?? entity.status;
+  if (rawStatus === undefined || rawStatus === null || rawStatus === '') return false;
+  return Number(rawStatus) !== 1;
+}
+
 /**
- * Parses live GastroFood `ProdutoComPassos` response into canonical step & option objects.
+ * Spec #3 — Validates whether a catalog group should be visible for Delivery/Chatbot:
+ * - `TipoGrupo === 1` when defined (excludes `TipoGrupo === 2` internal step/complement groups)
+ * - `MostrarDelivery !== false` / `delivery !== false`
+ * - `TemProduto !== false`
+ * - `Status === 1` when defined (`0, 2, 3` excluded)
+ * - `ativo / active !== false`
+ * Backwards-compatible with cached Supabase rows that omit XData PascalCase fields.
+ */
+export function shouldKeepCatalogGroup(group) {
+  if (!group || typeof group !== 'object') return false;
+  if (group.ativo === false || group.active === false || group.Ativo === false || group.Active === false) {
+    return false;
+  }
+  if (hasExplicitNonOneStatus(group)) {
+    return false;
+  }
+  const rawTipo = group.TipoGrupo ?? group.tipo_grupo ?? group.tipoGrupo;
+  if (rawTipo !== undefined && rawTipo !== null && rawTipo !== '' && Number(rawTipo) !== 1) {
+    return false;
+  }
+  if (
+    group.MostrarDelivery === false ||
+    group.mostrar_delivery === false ||
+    group.mostrarDelivery === false ||
+    group.delivery === false ||
+    group.Delivery === false
+  ) {
+    return false;
+  }
+  if (group.TemProduto === false || group.tem_produto === false || group.temProduto === false) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Spec #3 — Checks whether a `ProdutoComPassos` step is active (`Status === 1` and `FkGrupo.Status === 1` when defined).
+ * Note: `ps.FkGrupo.TipoGrupo` on steps is naturally `2` (internal step group), so `TipoGrupo` is NOT required to be `1` here.
+ */
+export function isCatalogStepActive(step) {
+  if (!step || typeof step !== 'object') return false;
+  if (step.Ativo === false || step.ativo === false || step.active === false || step.Active === false) {
+    return false;
+  }
+  if (hasExplicitNonOneStatus(step)) {
+    return false;
+  }
+  const fkGrupo = step.FkGrupo || step.fkGrupo || null;
+  if (fkGrupo && typeof fkGrupo === 'object') {
+    if (fkGrupo.Ativo === false || fkGrupo.ativo === false || fkGrupo.active === false) return false;
+    if (hasExplicitNonOneStatus(fkGrupo)) return false;
+  }
+  return true;
+}
+
+/**
+ * Spec #3 — Checks whether a step option in `ProdutoComPassos` / `cardapio_opcoes` is active (`Status === 1` when defined).
+ */
+export function isCatalogOptionActive(option) {
+  if (!option || typeof option !== 'object') return false;
+  if (option.Ativo === false || option.ativo === false || option.active === false || option.Active === false) {
+    return false;
+  }
+  if (hasExplicitNonOneStatus(option)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Parses live GastroFood `ProdutoComPassos` response into canonical step & option objects,
+ * strictly enforcing Spec #3 (`Status === 1` on product, steps, `FkGrupo`, and options).
  */
 export function parseGastrofoodStepsResponse(stepsData, productId) {
   const productRaw = stepsData?.product && typeof stepsData.product === 'object' ? stepsData.product : null;
-  const productMeta = productRaw
-    ? {
-        id: String(productRaw.IdProduto || productRaw.id || productId || ''),
-        codigo: String(productRaw.Codigo || productRaw.code || '').trim(),
-        codigo_pdv: String(productRaw.CodigoPdv || productRaw.externalCode || '').trim(),
-        name: String(productRaw.Descricao || productRaw.name || '').trim(),
-        price: extractOptionPrice(productRaw)
-      }
-    : null;
+  let productMeta = null;
+
+  if (productRaw) {
+    const rawProdStatus = productRaw.Status ?? productRaw.status;
+    const prodMostrarDelivery = productRaw.MostrarDelivery ?? productRaw.mostrar_delivery ?? productRaw.delivery;
+    const parentGroup = productRaw.FkGrupo || productRaw.fkGrupo || null;
+    const prodActive =
+      productRaw.Ativo !== false &&
+      productRaw.ativo !== false &&
+      productRaw.active !== false &&
+      prodMostrarDelivery !== false &&
+      !hasExplicitNonOneStatus(productRaw) &&
+      (!parentGroup || shouldKeepCatalogGroup(parentGroup));
+
+    productMeta = {
+      id: String(productRaw.IdProduto || productRaw.id || productId || ''),
+      grupo_id: parentGroup?.IdGrupo ? String(parentGroup.IdGrupo) : null,
+      codigo: String(productRaw.Codigo || productRaw.code || '').trim(),
+      codigo_pdv: String(productRaw.CodigoPdv || productRaw.externalCode || '').trim(),
+      name: String(productRaw.Descricao || productRaw.name || '').trim(),
+      price: extractOptionPrice(productRaw),
+      status: (rawProdStatus !== undefined && rawProdStatus !== null && rawProdStatus !== '') ? Number(rawProdStatus) : 1,
+      mostrar_delivery: prodMostrarDelivery !== false,
+      ativo: prodActive
+    };
+  }
 
   let passosList = [];
   if (Array.isArray(stepsData)) passosList = stepsData;
@@ -136,9 +306,9 @@ export function parseGastrofoodStepsResponse(stepsData, productId) {
 
   for (let i = 0; i < passosList.length; i++) {
     const ps = passosList[i];
-    if (!ps || ps.Ativo === false || ps.Status === 0) continue;
+    if (!isCatalogStepActive(ps)) continue;
 
-    const rawPassoId = String(ps.IdProdutoPassos || ps.id || ps.Id || ps.PassoId || `step_${i}`);
+    const rawPassoId = extractRawGastrofoodId(ps.IdProdutoPassos || ps.id || ps.Id || ps.PassoId || `step_${i}`);
     const compositePassoId = resolvedProductId && !rawPassoId.includes('_')
       ? `${rawPassoId}_${resolvedProductId}`
       : rawPassoId;
@@ -152,10 +322,13 @@ export function parseGastrofoodStepsResponse(stepsData, productId) {
     const rawMax = Number(ps.QtdMax ?? ps.qtd_max ?? 1);
     const qtdMax = Math.max(qtdMin, Number.isNaN(rawMax) ? 1 : rawMax);
     const qtdFree = Math.max(0, Number(ps.QtdFree ?? ps.qtd_free ?? 0) || 0);
-    const numeroPasso = Number(ps.NumeroPasso ?? ps.numero_passo ?? ps.ordem ?? (i + 1));
-    const tipoCalcCustom = Number(ps.TipoCalcCustom ?? ps.tipo_calc_custom ?? 0) || 0;
+    const rawNumPasso = Number(ps.NumeroPasso ?? ps.numero_passo ?? ps.ordem ?? (i + 1));
+    const numeroPasso = Number.isFinite(rawNumPasso) ? rawNumPasso : (i + 1);
+    const rawTipoCalc = Number(ps.TipoCalcCustom ?? ps.tipo_calc_custom ?? 0);
+    const tipoCalcCustom = Number.isFinite(rawTipoCalc) && [0, 1, 2].includes(rawTipoCalc) ? rawTipoCalc : 0;
     const obrigatorio = Boolean(ps.Obrigatoriedade === true || ps.obrigatorio === true);
     const passoAdicionais = Boolean(ps.PassoAdicionais === true || ps.passo_adicionais === true);
+    const fkGrupoId = extractValidGastrofoodUuid(ps.FkGrupo?.IdGrupo || ps.fk_grupo_id || '') || null;
 
     const rawOpcoes = Array.isArray(ps.ListaProdutos)
       ? ps.ListaProdutos
@@ -164,21 +337,23 @@ export function parseGastrofoodStepsResponse(stepsData, productId) {
     const opcoes = [];
     for (let j = 0; j < rawOpcoes.length; j++) {
       const opt = rawOpcoes[j];
-      if (!opt) continue;
-      if (opt.Ativo === false || opt.ativo === false || opt.Status === 0 || opt.Status === 2) continue;
+      if (!isCatalogOptionActive(opt)) continue;
 
       const descricao = String(opt.Descricao || opt.descricao || opt.Name || opt.name || '').trim();
       if (!descricao) continue; // Guards corrupt blank GastroFood rows like Código 1064
 
-      const rawOptId = String(opt.IdProduto || opt.id || opt.Id || opt.Codigo || `opt_${j}`);
-      const compositeOptId = rawOptId.includes('_')
-        ? rawOptId
-        : `${rawOptId}_${compositePassoId}`;
+      const rawOptSource = String(opt.IdProduto || opt.produto_opcao_id || opt.id || opt.Id || opt.Codigo || `opt_${j}`);
+      const cleanRawOptId = extractRawGastrofoodId(rawOptSource);
+      const compositeOptId = rawOptSource.includes('_')
+        ? rawOptSource
+        : `${cleanRawOptId}_${compositePassoId}`;
+      const optionProductUuid = extractValidGastrofoodUuid(opt.IdProduto || opt.produto_opcao_id || cleanRawOptId) || null;
 
+      const rawOrdem = Number(opt.Ordem ?? opt.ordem ?? j);
       opcoes.push({
         id: compositeOptId,
-        raw_opcao_id: extractRawGastrofoodId(rawOptId),
-        produto_opcao_id: opt.IdProduto ? String(opt.IdProduto) : null,
+        raw_opcao_id: cleanRawOptId,
+        produto_opcao_id: optionProductUuid,
         passo_id: compositePassoId,
         codigo: String(opt.Codigo || opt.codigo || opt.code || '').trim(),
         codigo_pdv: String(opt.CodigoPdv || opt.codigo_pdv || opt.externalCode || '').trim(),
@@ -186,25 +361,29 @@ export function parseGastrofoodStepsResponse(stepsData, productId) {
         preco: extractOptionPrice(opt),
         imagem: opt.Imagem || opt.imagem || null,
         ativo: true,
-        ordem: Number(opt.Ordem ?? opt.ordem ?? j) || j
+        status: 1,
+        ordem: Number.isFinite(rawOrdem) ? rawOrdem : j
       });
     }
 
+    const rawPassoOrdem = Number(ps.NumeroPasso ?? ps.ordem ?? i);
     passos.push({
       id: compositePassoId,
-      raw_passo_id: extractRawGastrofoodId(rawPassoId),
+      raw_passo_id: rawPassoId,
+      fk_grupo_id: fkGrupoId,
       produto_id: resolvedProductId,
       pergunta: perguntaText,
       sub_titulo: subTituloText || perguntaText,
       qtd_min: qtdMin,
       qtd_max: qtdMax,
       qtd_free: qtdFree,
-      numero_passo: Number.isNaN(numeroPasso) ? (i + 1) : numeroPasso,
+      numero_passo: numeroPasso,
       tipo_calc_custom: tipoCalcCustom,
       obrigatorio,
       passo_adicionais: passoAdicionais,
-      ordem: Number(ps.NumeroPasso ?? ps.ordem ?? i) || i,
+      ordem: Number.isFinite(rawPassoOrdem) ? rawPassoOrdem : i,
       ativo: true,
+      status: 1,
       opcoes
     });
   }
@@ -214,22 +393,78 @@ export function parseGastrofoodStepsResponse(stepsData, productId) {
 }
 
 /**
- * Determines whether a product is valid for the live menu, keeping R$ 0,00 products
- * that derive pricing/choices from active steps (like Refrigerante 600ml, 2L, Água, Açaí).
+ * Spec #3 — Determines whether a product is valid and available for Delivery/Chatbot:
+ * - Enforces `ativo/active !== false`, `Status === 1` (rejects `0, 2, 3`), `MostrarDelivery/delivery !== false`,
+ *   and parent group validity when provided.
+ * - Keeps R$ 0,00 products that derive pricing/choices from active steps (like Refrigerante 600ml, 2L, Açaí, Pizza).
  */
-export function shouldKeepCatalogProduct(product, productSteps = []) {
-  if (!product || product.ativo === false || product.active === false) return false;
-  const price = Number(product.price || 0);
+export function shouldKeepCatalogProduct(product, productSteps = [], group = null) {
+  if (!product || typeof product !== 'object') return false;
+  if (product.ativo === false || product.active === false || product.Ativo === false || product.Active === false) {
+    return false;
+  }
+  if (hasExplicitNonOneStatus(product)) {
+    return false;
+  }
+  if (
+    product.MostrarDelivery === false ||
+    product.mostrar_delivery === false ||
+    product.mostrarDelivery === false ||
+    product.delivery === false ||
+    product.Delivery === false
+  ) {
+    return false;
+  }
+
+  const parentGroup = group || product.FkGrupo || product.fkGrupo || null;
+  if (parentGroup && !shouldKeepCatalogGroup(parentGroup)) {
+    return false;
+  }
+
+  const price = Number(product.price ?? product.preco ?? product.Price ?? product.Preco ?? 0);
   if (price > 0) return true;
-  if (isLegitimateZeroValueItem(product.name, product.description)) return true;
-  if (Array.isArray(productSteps) && productSteps.some(st => st?.ativo !== false && Array.isArray(st.opcoes) && st.opcoes.length > 0)) {
+  if (isLegitimateZeroValueItem(product.name || product.Descricao || product.descricao, product.description || '')) {
+    return true;
+  }
+  if (
+    Array.isArray(productSteps) &&
+    productSteps.some(st => isCatalogStepActive(st) && Array.isArray(st.opcoes) && st.opcoes.some(o => isCatalogOptionActive(o)))
+  ) {
     return true;
   }
   return false;
 }
 
 /**
- * Returns a product's effective minimum display price (computing minimum required option cost for "A partir de" zero-base items).
+ * Convenience Spec #3 catalog filter for `GetCardapioCompleto` / cached catalogs.
+ */
+export function filterGastrofoodCatalog({ grupos = [], produtos = [], passosByProduto = null } = {}) {
+  const groupList = Array.isArray(grupos) ? grupos : [];
+  const validGroups = groupList.filter(g => shouldKeepCatalogGroup(g));
+  const groupMapById = new Map();
+  for (const g of groupList) {
+    const gid = String(g?.id ?? g?.IdGrupo ?? g?.code ?? '').trim();
+    if (gid) groupMapById.set(gid, g);
+  }
+
+  const getSteps = (produtoId) => {
+    if (!passosByProduto) return [];
+    if (passosByProduto instanceof Map) return passosByProduto.get(produtoId) || [];
+    return passosByProduto?.[produtoId] || [];
+  };
+
+  const validProducts = (Array.isArray(produtos) ? produtos : []).filter(p => {
+    const gid = String(p?.grupo_id ?? p?.groupId ?? p?.GrupoId ?? p?.FkGrupo?.IdGrupo ?? '').trim();
+    const matchedGroup = gid && groupMapById.has(gid) ? groupMapById.get(gid) : null;
+    return shouldKeepCatalogProduct(p, getSteps(p?.id), matchedGroup);
+  });
+
+  return { grupos: validGroups, produtos: validProducts };
+}
+
+/**
+ * Returns a product's effective minimum display price (computing minimum required option cost
+ * for "A partir de" zero-base items while respecting `TipoCalcCustom` 0, 1, and 2).
  */
 export function computeProductMinDisplayPrice(product, productSteps = []) {
   const base = Number(product?.price || 0);
@@ -238,23 +473,33 @@ export function computeProductMinDisplayPrice(product, productSteps = []) {
 
   let addedFromSteps = 0;
   for (const st of productSteps) {
-    if (!st || st.ativo === false || !Array.isArray(st.opcoes) || st.opcoes.length === 0) continue;
+    if (!isCatalogStepActive(st) || !Array.isArray(st.opcoes)) continue;
+    const activeOpts = st.opcoes.filter(o => isCatalogOptionActive(o));
+    if (activeOpts.length === 0) continue;
+
     const minNeeded = Math.max(0, Number(st.qtd_min ?? 0));
     const freeQuota = Math.max(0, Number(st.qtd_free ?? 0));
     const isRequired = Boolean(st.obrigatorio || minNeeded > 0);
     if (!isRequired) continue;
 
-    const paidSlots = Math.max(0, Math.max(1, minNeeded) - freeQuota);
+    const effectiveNeeded = Math.max(1, minNeeded);
+    if (freeQuota >= effectiveNeeded) continue;
+    const paidSlots = Math.max(0, effectiveNeeded - freeQuota);
     if (paidSlots === 0) continue;
 
-    const priced = st.opcoes.map(o => Number(o.preco || 0)).filter(p => p >= 0).sort((a, b) => a - b);
+    const typeCalc = Number(st.tipo_calc_custom ?? st.TipoCalcCustom ?? 0) || 0;
+    const priced = activeOpts.map(o => Number(o.preco || 0)).filter(p => p >= 0).sort((a, b) => a - b);
     if (priced.length > 0) {
-      // If all non-zero options represent item size/flavor, use minimum positive price when min=0 option doesn't exist
       const nonZero = priced.filter(p => p > 0);
-      const minOpt = nonZero.length > 0 && priced[0] === 0 && minNeeded > 0 && st.opcoes.length === nonZero.length
+      const minOpt = nonZero.length > 0 && priced[0] === 0 && minNeeded > 0 && activeOpts.length === nonZero.length
         ? nonZero[0]
         : priced[0];
-      addedFromSteps += minOpt * paidSlots;
+      // For TipoCalcCustom 1 (média) and 2 (maior preço), choosing `effectiveNeeded` units of the cheapest option costs `1 * minOpt`!
+      if (typeCalc === 1 || typeCalc === 2) {
+        addedFromSteps += minOpt;
+      } else {
+        addedFromSteps += minOpt * paidSlots;
+      }
     }
   }
   return Number((base + addedFromSteps).toFixed(2));
@@ -287,7 +532,6 @@ function scoreTextMatch(queryRaw, candidateRaw) {
     score += Math.round(overlapRatioCand * 80);
   }
 
-  // Strongly prefer exact modifier presence (`zero`, `light`, `sem`, etc.) matching the query
   for (const mod of MODIFIER_TOKENS) {
     const qHas = qTokens.includes(mod);
     const cHas = cTokens.includes(mod);
@@ -295,7 +539,6 @@ function scoreTextMatch(queryRaw, candidateRaw) {
     else if (!qHas && cHas) score -= 90;
   }
 
-  // Slight tie-breaker favoring tighter names over noisy long names
   score -= Math.min(40, Math.abs(cTokens.length - qTokens.length) * 8);
   return Math.max(0, score);
 }
@@ -315,7 +558,7 @@ function computeNestedContainerScore(queryRaw, opt, optScore, parentProduct, act
   const tokenCoverageRatio = qTokens.length > 0 ? (matchedTokens / qTokens.length) : 0;
   const coverageAdjustment = tokenCoverageRatio === 1 ? 260 : (tokenCoverageRatio < 0.7 ? -220 : 0);
 
-  const activeCount = (activeSteps || []).filter(s => s && s.ativo !== false).length;
+  const activeCount = (activeSteps || []).filter(s => isCatalogStepActive(s)).length;
   let simplicityAdjustment = 0;
   if (activeCount <= 1) simplicityAdjustment = 240;
   else if (activeCount === 2) simplicityAdjustment = 140;
@@ -329,13 +572,19 @@ function computeNestedContainerScore(queryRaw, opt, optScore, parentProduct, act
 }
 
 /**
- * Searches parent products AND nested subitems/flavors/sides (`cardapio_opcoes`).
- * Ensures items like "Coca-Cola" inside "Refrigerante 350 ml" or "Purê" inside "OMELETE" are always found.
+ * Searches parent products AND nested subitems/flavors/sides (`cardapio_opcoes`),
+ * strictly respecting Spec #3 group, product, step, and option availability flags.
  */
 export function searchCatalogAndSubitems({ produtos = [], grupos = [], passosByProduto = new Map(), termo = '', limit = 15 }) {
   const grupoMap = new Map();
-  for (const g of grupos) {
-    if (g && g.id) grupoMap.set(g.id, g.descricao || 'Geral');
+  const rawGroupById = new Map();
+  for (const g of (grupos || [])) {
+    const gid = String(g?.id ?? g?.IdGrupo ?? '').trim();
+    if (!gid) continue;
+    rawGroupById.set(gid, g);
+    if (shouldKeepCatalogGroup(g)) {
+      grupoMap.set(gid, g.descricao || g.description || g.Descricao || 'Geral');
+    }
   }
 
   const getSteps = (produtoId) => {
@@ -343,15 +592,20 @@ export function searchCatalogAndSubitems({ produtos = [], grupos = [], passosByP
     return passosByProduto?.[produtoId] || [];
   };
 
-  const activeProducts = produtos.filter(p => shouldKeepCatalogProduct(p, getSteps(p.id)));
+  const activeProducts = (produtos || []).filter(p => {
+    const gid = String(p?.grupo_id ?? p?.groupId ?? p?.GrupoId ?? '').trim();
+    const matchedGroup = gid && rawGroupById.has(gid) ? rawGroupById.get(gid) : null;
+    return shouldKeepCatalogProduct(p, getSteps(p?.id), matchedGroup);
+  });
   const cleanTerm = normalizeSearchText(termo);
 
   const ranked = [];
   const subitemHighlights = [];
 
   for (const p of activeProducts) {
-    const catName = grupoMap.get(p.grupo_id) || p.categoria || 'Geral';
-    const steps = getSteps(p.id);
+    const gid = String(p?.grupo_id ?? p?.groupId ?? '').trim();
+    const catName = grupoMap.get(gid) || p.categoria || 'Geral';
+    const steps = getSteps(p.id).filter(st => isCatalogStepActive(st));
     const minDisplayPrice = computeProductMinDisplayPrice(p, steps);
 
     const parentScore = cleanTerm
@@ -366,21 +620,25 @@ export function searchCatalogAndSubitems({ produtos = [], grupos = [], passosByP
     let bestOptionRankScore = 0;
 
     for (const st of steps) {
-      if (!st || st.ativo === false) continue;
       for (const opt of (st.opcoes || [])) {
-        if (!opt || opt.ativo === false) continue;
+        if (!isCatalogOptionActive(opt)) continue;
         const optScore = cleanTerm ? scoreTextMatch(cleanTerm, opt.descricao) : 0;
         if (optScore >= 240) {
           const nestedRankScore = computeNestedContainerScore(cleanTerm, opt, optScore, p, steps);
           if (nestedRankScore > bestOptionRankScore) bestOptionRankScore = nestedRankScore;
           const freeQuota = Number(st.qtd_free ?? 0);
+          const typeCalc = Number(st.tipo_calc_custom ?? 0) || 0;
           const optPrice = Number(opt.preco || 0);
           const includedInBase = freeQuota > 0 && Number(p.price || 0) > 0;
           const cotaInfo = includedInBase
             ? `Incluso na cota grátis do passo (${freeQuota} grátis; após cota +R$ ${optPrice.toFixed(2)})`
-            : optPrice > 0
-              ? `R$ ${optPrice.toFixed(2)}${Number(p.price || 0) === 0 ? ' (preço desta opção)' : ' (adicional)'}`
-              : 'Grátis (R$ 0,00)';
+            : typeCalc === 1
+              ? `R$ ${optPrice.toFixed(2)} (cobrado pela média das opções escolhidas neste passo)`
+              : typeCalc === 2
+                ? `R$ ${optPrice.toFixed(2)} (cobrado pelo maior preço entre as opções escolhidas neste passo)`
+                : optPrice > 0
+                  ? `R$ ${optPrice.toFixed(2)}${Number(p.price || 0) === 0 ? ' (preço desta opção)' : ' (adicional)'}`
+                  : 'Grátis (R$ 0,00)';
 
           const matchEntry = {
             produto_pai_id: p.id,
@@ -389,8 +647,9 @@ export function searchCatalogAndSubitems({ produtos = [], grupos = [], passosByP
             passo_id: st.raw_passo_id || extractRawGastrofoodId(st.id),
             passo_nome: st.pergunta || st.sub_titulo,
             numero_passo: st.numero_passo ?? 1,
+            tipo_calc_custom: typeCalc,
             qtd_free: freeQuota,
-            opcao_id: opt.raw_opcao_id || extractRawGastrofoodId(opt.id),
+            opcao_id: opt.produto_opcao_id || opt.raw_opcao_id || extractRawGastrofoodId(opt.id),
             opcao_codigo: opt.codigo || '',
             opcao_codigo_pdv: opt.codigo_pdv || '',
             opcao_nome: opt.descricao,
@@ -445,22 +704,28 @@ export function searchCatalogAndSubitems({ produtos = [], grupos = [], passosByP
 
 /**
  * Formats steps cleanly for Gemini tool responses so the model understands mandatory flags,
- * `qtd_gratis`, `tipo_calc_custom`, and exact option codes/prices.
+ * `qtd_gratis`, `tipo_calc_custom` (0=soma, 1=média, 2=maior preço), and exact option codes/prices.
  */
 export function formatStepsForAITool(product, steps = []) {
   const basePrice = Number(product?.price || 0);
   const formattedPassos = (steps || [])
-    .filter(st => st && st.ativo !== false)
+    .filter(st => isCatalogStepActive(st))
     .sort((a, b) => (a.numero_passo ?? a.ordem ?? 0) - (b.numero_passo ?? b.ordem ?? 0))
     .map(st => {
       const qtdMin = Number(st.qtd_min ?? 0);
       const qtdMax = Number(st.qtd_max ?? 1);
       const qtdFree = Number(st.qtd_free ?? 0);
+      const typeCalc = Number(st.tipo_calc_custom ?? st.TipoCalcCustom ?? 0) || 0;
       const obrigatorio = Boolean(st.obrigatorio || qtdMin > 0);
       const rawPassoId = st.raw_passo_id || extractRawGastrofoodId(st.id);
+      const rawNumPasso = Number(st.numero_passo ?? 1);
 
       let regraCobranca = '';
-      if (qtdFree > 0) {
+      if (typeCalc === 1) {
+        regraCobranca = `Cobrança pela MÉDIA (rateio) dos preços das opções selecionadas neste passo.`;
+      } else if (typeCalc === 2) {
+        regraCobranca = `Cobrança pelo MAIOR PREÇO entre as opções selecionadas neste passo.`;
+      } else if (qtdFree > 0) {
         regraCobranca = `${qtdFree} unidade(s)/item(ns) GRÁTIS já inclusos na cota deste passo (valor R$ 0,00). Itens extras além dos ${qtdFree} grátis serão cobrados pelo valor unitário de cada opção.`;
       } else if (basePrice === 0) {
         regraCobranca = `Produto com preço definido pela escolha deste passo (some o preço da opção escolhida).`;
@@ -470,8 +735,8 @@ export function formatStepsForAITool(product, steps = []) {
 
       return {
         passo_id: rawPassoId,
-        numero_passo: Number(st.numero_passo ?? 1),
-        tipo_calc_custom: Number(st.tipo_calc_custom ?? 0),
+        numero_passo: Number.isFinite(rawNumPasso) ? rawNumPasso : 1,
+        tipo_calc_custom: typeCalc,
         pergunta: st.pergunta || st.sub_titulo || 'Opções',
         obrigatorio,
         qtd_minima: qtdMin,
@@ -479,18 +744,23 @@ export function formatStepsForAITool(product, steps = []) {
         qtd_gratis: qtdFree,
         regra_cobranca: regraCobranca,
         opcoes: (st.opcoes || [])
-          .filter(o => o && o.ativo !== false && String(o.descricao || '').trim().length > 0)
+          .filter(o => isCatalogOptionActive(o) && String(o.descricao || '').trim().length > 0)
           .map(o => {
             const p = Number(o.preco || 0);
+            const optId = o.produto_opcao_id || o.raw_opcao_id || extractRawGastrofoodId(o.id);
             return {
-              id: o.raw_opcao_id || extractRawGastrofoodId(o.id),
+              id: optId,
               codigo: o.codigo || '',
               codigo_pdv: o.codigo_pdv || '',
               descricao: o.descricao,
               preco: p,
-              texto_preco: qtdFree > 0
-                ? `R$ 0,00 dentro dos ${qtdFree} grátis (após cota: +R$ ${p.toFixed(2).replace('.', ',')})`
-                : (p > 0 ? `+R$ ${p.toFixed(2).replace('.', ',')}` : 'Grátis')
+              texto_preco: typeCalc === 1
+                ? `R$ ${p.toFixed(2).replace('.', ',')} (média entre escolhas)`
+                : typeCalc === 2
+                  ? `R$ ${p.toFixed(2).replace('.', ',')} (prevalece o maior preço)`
+                  : qtdFree > 0
+                    ? `R$ 0,00 dentro dos ${qtdFree} grátis (após cota: +R$ ${p.toFixed(2).replace('.', ',')})`
+                    : (p > 0 ? `+R$ ${p.toFixed(2).replace('.', ',')}` : 'Grátis')
             };
           })
       };
@@ -513,8 +783,8 @@ function isBooleanNegativeInput(value) {
 }
 
 /**
- * Matches a single requested custom option against the steps of a product.
- * Supports IDs, GastroFood numeric `Codigo`, `CodigoPdv`, exact text, or fuzzy synonym match.
+ * Matches a single requested custom option against the active steps of a product.
+ * Supports UUID `id` (`produto_opcao_id`), numeric `Codigo`, `CodigoPdv`, exact text, or fuzzy synonym match.
  */
 export function matchOptionAcrossSteps(steps = [], requestedOpt = {}) {
   const reqId = extractRawGastrofoodId(requestedOpt.id || '');
@@ -523,22 +793,29 @@ export function matchOptionAcrossSteps(steps = [], requestedOpt = {}) {
   const reqFkPasso = extractRawGastrofoodId(requestedOpt.fkPasso || requestedOpt.stepId || '');
   const reqName = String(requestedOpt.name || requestedOpt.descricao || requestedOpt.opcao || '').trim();
 
+  const activeSteps = (steps || []).filter(st => isCatalogStepActive(st));
   const candidateSteps = reqFkPasso
-    ? steps.filter(st => extractRawGastrofoodId(st.id) === reqFkPasso || st.raw_passo_id === reqFkPasso)
-    : steps;
-  const searchSteps = candidateSteps.length > 0 ? candidateSteps : steps;
+    ? activeSteps.filter(st => extractRawGastrofoodId(st.id) === reqFkPasso || st.raw_passo_id === reqFkPasso)
+    : activeSteps;
+  const searchSteps = candidateSteps.length > 0 ? candidateSteps : activeSteps;
 
   let bestMatch = null;
   let bestScore = -1;
 
   for (const st of searchSteps) {
-    if (!st || st.ativo === false) continue;
     for (const opt of (st.opcoes || [])) {
-      if (!opt || opt.ativo === false) continue;
+      if (!isCatalogOptionActive(opt)) continue;
       const optRawId = opt.raw_opcao_id || extractRawGastrofoodId(opt.id);
+      const optProdUuid = opt.produto_opcao_id ? extractRawGastrofoodId(opt.produto_opcao_id) : '';
 
-      // Exact code or ID match wins immediately
-      if ((reqCode && opt.codigo && reqCode === opt.codigo) || (reqId && (optRawId === reqId || opt.id === reqId))) {
+      if (
+        (reqCode && opt.codigo && reqCode === opt.codigo) ||
+        (reqId && (
+          optRawId.toUpperCase() === reqId.toUpperCase() ||
+          String(opt.id || '').toUpperCase() === reqId.toUpperCase() ||
+          (optProdUuid && optProdUuid.toUpperCase() === reqId.toUpperCase())
+        ))
+      ) {
         return { step: st, option: opt, score: 2000 };
       }
       if (reqCodePdv && reqCodePdv !== 'C' && opt.codigo_pdv && reqCodePdv === opt.codigo_pdv) {
@@ -547,7 +824,6 @@ export function matchOptionAcrossSteps(steps = [], requestedOpt = {}) {
 
       if (reqName) {
         let s = scoreTextMatch(reqName, opt.descricao);
-        // Handle "Não" / "Sem descartáveis" on boolean steps ("Sim." / "Não.")
         const optNorm = normalizeSearchText(opt.descricao);
         if (optNorm === 'nao' && isBooleanNegativeInput(reqName)) {
           s = Math.max(s, 850);
@@ -563,19 +839,42 @@ export function matchOptionAcrossSteps(steps = [], requestedOpt = {}) {
   return bestMatch && bestScore >= 240 ? bestMatch : null;
 }
 
+function buildCustomItemEntry({ option, requestedIdBag, amount, price, numberPasso, typeCalc, rawPassoId }) {
+  const optUuid = extractValidGastrofoodUuid(option.produto_opcao_id || option.raw_opcao_id || option.id);
+  const optCode = option.codigo || option.raw_opcao_id || extractRawGastrofoodId(option.id);
+  const optCodePdv = option.codigo_pdv || optCode || 'C';
+  const optName = String(option.descricao || '').trim().slice(0, 60);
+
+  const entry = {};
+  if (optUuid) entry.id = optUuid;
+  entry.idBag = ensureBagUuid(requestedIdBag);
+  entry.code = String(optCode);
+  entry.codePdv = String(optCodePdv);
+  entry.name = optName;
+  entry.amount = amount;
+  entry.price = Number(toSafeGastrofoodNumber(price, 0).toFixed(2));
+  entry.numberPasso = numberPasso;
+  entry.typeCalc = typeCalc;
+  entry.fkPasso = String(rawPassoId);
+  return entry;
+}
+
 /**
- * Applies `QtdFree`, validates mandatory/max bounds, and returns exact GastroFood `itemsCuston`
- * entries along with extra cost and missing mandatory steps.
+ * Applies `TipoCalcCustom` (`0` = soma com `QtdFree`, `1` = média/rateio, `2` = maior preço),
+ * validates mandatory/max bounds, and returns exact GastroFood `itemsCuston` entries,
+ * selected option UUIDs, extra cost, and unit total (`base_price + extras_total`).
  */
 export function computeStepOptionsPricingAndBuildCustomItems({ product, steps = [], requestedOptions = [] }) {
   const basePrice = Number(product?.price || 0);
   const selectionsByStep = new Map();
   const unmatchedOptions = [];
+  const selectedOptionUuids = [];
+  const optionLabelsByUuid = {};
 
   for (const req of (requestedOptions || [])) {
     if (!req) continue;
     const reqObj = typeof req === 'string' ? { name: req, amount: 1 } : req;
-    const amount = Math.max(1, Number(reqObj.amount ?? reqObj.quantity ?? reqObj.qtd ?? 1) || 1);
+    const amount = Math.max(1, Number(toSafeGastrofoodNumber(reqObj.amount ?? reqObj.quantity ?? reqObj.qtd, 1)) || 1);
     const match = matchOptionAcrossSteps(steps, reqObj);
 
     if (!match) {
@@ -583,9 +882,20 @@ export function computeStepOptionsPricingAndBuildCustomItems({ product, steps = 
       continue;
     }
 
+    const optUuid = extractValidGastrofoodUuid(match.option.produto_opcao_id || match.option.raw_opcao_id || match.option.id);
+    if (optUuid) {
+      selectedOptionUuids.push(optUuid);
+      optionLabelsByUuid[optUuid.toLowerCase()] = String(match.option.descricao || '').trim();
+    }
+
     const stepKey = match.step.id;
     if (!selectionsByStep.has(stepKey)) selectionsByStep.set(stepKey, []);
-    selectionsByStep.get(stepKey).push({ option: match.option, amount, step: match.step });
+    selectionsByStep.get(stepKey).push({
+      option: match.option,
+      amount,
+      idBag: reqObj.idBag,
+      step: match.step
+    });
   }
 
   const itemsCuston = [];
@@ -594,87 +904,241 @@ export function computeStepOptionsPricingAndBuildCustomItems({ product, steps = 
   let extrasTotal = 0;
 
   for (const st of (steps || [])) {
-    if (!st || st.ativo === false) continue;
+    if (!isCatalogStepActive(st)) continue;
     const rawPassoId = st.raw_passo_id || extractRawGastrofoodId(st.id);
-    const numberPasso = Number(st.numero_passo ?? 1);
-    const typeCalc = Number(st.tipo_calc_custom ?? 0) || 0;
+    const rawNumPasso = Number(st.numero_passo ?? st.NumeroPasso ?? 1);
+    const numberPasso = Number.isFinite(rawNumPasso) ? rawNumPasso : 1;
+    const rawTypeCalc = Number(st.tipo_calc_custom ?? st.TipoCalcCustom ?? 0);
+    const typeCalc = Number.isFinite(rawTypeCalc) && [0, 1, 2].includes(rawTypeCalc) ? rawTypeCalc : 0;
     const qtdMin = Math.max(0, Number(st.qtd_min ?? 0));
-    const qtdMax = Number(st.qtd_max ?? 0);
+    const qtdMax = Math.max(0, Number(st.qtd_max ?? 0));
+    const freeQuota = Math.max(0, Number(st.qtd_free ?? 0));
     const isMandatory = Boolean(st.obrigatorio || qtdMin > 0);
 
     const stepSelections = selectionsByStep.get(st.id) || [];
-    let selectedTotal = 0;
-    let freeRemaining = Math.max(0, Number(st.qtd_free ?? 0));
+    const selectedTotal = stepSelections.reduce((acc, s) => acc + s.amount, 0);
 
-    for (const sel of stepSelections) {
-      const { option, amount } = sel;
-      selectedTotal += amount;
-      const optPrice = Number(option.preco || 0);
-      const optCode = option.codigo || option.raw_opcao_id || extractRawGastrofoodId(option.id);
-      const optCodePdv = option.codigo_pdv || optCode || 'C';
-      const optName = String(option.descricao || '').slice(0, 60);
+    if (stepSelections.length > 0) {
+      if (typeCalc === 1) {
+        // TipoCalcCustom = 1: Média / rateio across selected options of this step
+        if (freeQuota >= selectedTotal) {
+          for (const sel of stepSelections) {
+            itemsCuston.push(buildCustomItemEntry({
+              option: sel.option,
+              requestedIdBag: sel.idBag,
+              amount: sel.amount,
+              price: 0,
+              numberPasso,
+              typeCalc,
+              rawPassoId
+            }));
+          }
+        } else {
+          const weightedSum = stepSelections.reduce((acc, s) => acc + (s.amount * Number(s.option.preco || 0)), 0);
+          const stepAvgTotal = Number((weightedSum / selectedTotal).toFixed(2));
+          // Expand per-unit apportioned prices and adjust final cent remainder so sum(amount * price) === stepAvgTotal
+          let accumulated = 0;
+          const totalSelections = stepSelections.length;
+          for (let idx = 0; idx < totalSelections; idx++) {
+            const sel = stepSelections[idx];
+            const optPrice = Number(sel.option.preco || 0);
+            const isLast = idx === totalSelections - 1;
+            const unitRateado = Number((optPrice / selectedTotal).toFixed(2));
 
-      if (freeRemaining >= amount) {
-        itemsCuston.push({
-          code: String(optCode),
-          codePdv: String(optCodePdv),
-          name: optName,
-          amount,
-          price: 0,
-          typeCalc,
-          fkPasso: String(rawPassoId),
-          numberPasso
-        });
-        freeRemaining -= amount;
-      } else if (freeRemaining > 0) {
-        const freeQty = freeRemaining;
-        const paidQty = amount - freeRemaining;
-        freeRemaining = 0;
-        itemsCuston.push({
-          code: String(optCode),
-          codePdv: String(optCodePdv),
-          name: optName,
-          amount: freeQty,
-          price: 0,
-          typeCalc,
-          fkPasso: String(rawPassoId),
-          numberPasso
-        });
-        itemsCuston.push({
-          code: String(optCode),
-          codePdv: String(optCodePdv),
-          name: optName,
-          amount: paidQty,
-          price: optPrice,
-          typeCalc,
-          fkPasso: String(rawPassoId),
-          numberPasso
-        });
-        extrasTotal += optPrice * paidQty;
+            if (!isLast) {
+              accumulated = Number((accumulated + unitRateado * sel.amount).toFixed(2));
+              itemsCuston.push(buildCustomItemEntry({
+                option: sel.option,
+                requestedIdBag: sel.idBag,
+                amount: sel.amount,
+                price: unitRateado,
+                numberPasso,
+                typeCalc,
+                rawPassoId
+              }));
+            } else if (sel.amount === 1) {
+              const finalUnitPrice = Number(Math.max(0, stepAvgTotal - accumulated).toFixed(2));
+              itemsCuston.push(buildCustomItemEntry({
+                option: sel.option,
+                requestedIdBag: sel.idBag,
+                amount: 1,
+                price: finalUnitPrice,
+                numberPasso,
+                typeCalc,
+                rawPassoId
+              }));
+            } else {
+              const firstQty = sel.amount - 1;
+              const firstSubtotal = Number((unitRateado * firstQty).toFixed(2));
+              const lastUnitPrice = Number(Math.max(0, stepAvgTotal - accumulated - firstSubtotal).toFixed(2));
+              if (Math.abs(lastUnitPrice - unitRateado) < 0.001) {
+                itemsCuston.push(buildCustomItemEntry({
+                  option: sel.option,
+                  requestedIdBag: sel.idBag,
+                  amount: sel.amount,
+                  price: unitRateado,
+                  numberPasso,
+                  typeCalc,
+                  rawPassoId
+                }));
+              } else {
+                itemsCuston.push(buildCustomItemEntry({
+                  option: sel.option,
+                  requestedIdBag: sel.idBag,
+                  amount: firstQty,
+                  price: unitRateado,
+                  numberPasso,
+                  typeCalc,
+                  rawPassoId
+                }));
+                itemsCuston.push(buildCustomItemEntry({
+                  option: sel.option,
+                  requestedIdBag: undefined,
+                  amount: 1,
+                  price: lastUnitPrice,
+                  numberPasso,
+                  typeCalc,
+                  rawPassoId
+                }));
+              }
+            }
+          }
+          extrasTotal += stepAvgTotal;
+        }
+      } else if (typeCalc === 2) {
+        // TipoCalcCustom = 2: Maior preço among selected options of this step
+        if (freeQuota >= selectedTotal) {
+          for (const sel of stepSelections) {
+            itemsCuston.push(buildCustomItemEntry({
+              option: sel.option,
+              requestedIdBag: sel.idBag,
+              amount: sel.amount,
+              price: 0,
+              numberPasso,
+              typeCalc,
+              rawPassoId
+            }));
+          }
+        } else {
+          const maxPrice = Number(
+            Math.max(0, ...stepSelections.map(s => Number(s.option.preco || 0))).toFixed(2)
+          );
+          let maxAssigned = false;
+          for (const sel of stepSelections) {
+            const optPrice = Number(Number(sel.option.preco || 0).toFixed(2));
+            if (!maxAssigned && optPrice === maxPrice && maxPrice > 0) {
+              maxAssigned = true;
+              if (sel.amount === 1) {
+                itemsCuston.push(buildCustomItemEntry({
+                  option: sel.option,
+                  requestedIdBag: sel.idBag,
+                  amount: 1,
+                  price: maxPrice,
+                  numberPasso,
+                  typeCalc,
+                  rawPassoId
+                }));
+              } else {
+                itemsCuston.push(buildCustomItemEntry({
+                  option: sel.option,
+                  requestedIdBag: sel.idBag,
+                  amount: 1,
+                  price: maxPrice,
+                  numberPasso,
+                  typeCalc,
+                  rawPassoId
+                }));
+                itemsCuston.push(buildCustomItemEntry({
+                  option: sel.option,
+                  requestedIdBag: undefined,
+                  amount: sel.amount - 1,
+                  price: 0,
+                  numberPasso,
+                  typeCalc,
+                  rawPassoId
+                }));
+              }
+            } else {
+              itemsCuston.push(buildCustomItemEntry({
+                option: sel.option,
+                requestedIdBag: sel.idBag,
+                amount: sel.amount,
+                price: 0,
+                numberPasso,
+                typeCalc,
+                rawPassoId
+              }));
+            }
+          }
+          extrasTotal += maxPrice;
+        }
       } else {
-        itemsCuston.push({
-          code: String(optCode),
-          codePdv: String(optCodePdv),
-          name: optName,
-          amount,
-          price: optPrice,
-          typeCalc,
-          fkPasso: String(rawPassoId),
-          numberPasso
-        });
-        extrasTotal += optPrice * amount;
+        // TipoCalcCustom = 0: Soma padrão respeitando QtdFree
+        let freeRemaining = freeQuota;
+        for (const sel of stepSelections) {
+          const { option, amount } = sel;
+          const optPrice = Number(option.preco || 0);
+
+          if (freeRemaining >= amount) {
+            itemsCuston.push(buildCustomItemEntry({
+              option,
+              requestedIdBag: sel.idBag,
+              amount,
+              price: 0,
+              numberPasso,
+              typeCalc: 0,
+              rawPassoId
+            }));
+            freeRemaining -= amount;
+          } else if (freeRemaining > 0) {
+            const freeQty = freeRemaining;
+            const paidQty = amount - freeRemaining;
+            freeRemaining = 0;
+            itemsCuston.push(buildCustomItemEntry({
+              option,
+              requestedIdBag: sel.idBag,
+              amount: freeQty,
+              price: 0,
+              numberPasso,
+              typeCalc: 0,
+              rawPassoId
+            }));
+            itemsCuston.push(buildCustomItemEntry({
+              option,
+              requestedIdBag: undefined,
+              amount: paidQty,
+              price: optPrice,
+              numberPasso,
+              typeCalc: 0,
+              rawPassoId
+            }));
+            extrasTotal += optPrice * paidQty;
+          } else {
+            itemsCuston.push(buildCustomItemEntry({
+              option,
+              requestedIdBag: sel.idBag,
+              amount,
+              price: optPrice,
+              numberPasso,
+              typeCalc: 0,
+              rawPassoId
+            }));
+            extrasTotal += optPrice * amount;
+          }
+        }
       }
     }
 
     const requiredCount = Math.max(qtdMin, st.obrigatorio ? 1 : 0);
-    const activeOptionsCount = (st.opcoes || []).filter(o => o && o.ativo !== false).length;
-    if (isMandatory && activeOptionsCount > 0 && selectedTotal < requiredCount) {
+    const activeOptions = (st.opcoes || []).filter(o => isCatalogOptionActive(o));
+    if (isMandatory && activeOptions.length > 0 && selectedTotal < requiredCount) {
       missingMandatorySteps.push({
         passo_id: rawPassoId,
         pergunta: st.pergunta || st.sub_titulo,
         qtd_minima: requiredCount,
         selecionado: selectedTotal,
-        opcoes_disponiveis: (st.opcoes || []).slice(0, 15).map(o => ({
+        opcoes_disponiveis: activeOptions.slice(0, 15).map(o => ({
+          id: o.produto_opcao_id || o.raw_opcao_id || extractRawGastrofoodId(o.id),
           codigo: o.codigo,
           descricao: o.descricao,
           preco: Number(o.preco || 0)
@@ -696,31 +1160,42 @@ export function computeStepOptionsPricingAndBuildCustomItems({ product, steps = 
     extras_total: Number(extrasTotal.toFixed(2)),
     unit_total: Number((basePrice + extrasTotal).toFixed(2)),
     itemsCuston,
+    selected_option_uuids: selectedOptionUuids,
+    option_labels_by_uuid: optionLabelsByUuid,
     unmatched_options: unmatchedOptions,
     missing_mandatory_steps: missingMandatorySteps,
     exceeded_max_steps: exceededMaxSteps
   };
 }
 
-function findProductForOrderItem(rawItem, produtos = [], passosByProduto = new Map()) {
-  const rawCode = extractRawGastrofoodId(rawItem.id || rawItem.code || rawItem.codigo || '');
+function findProductForOrderItem(rawItem, produtos = [], passosByProduto = new Map(), groupMapById = new Map()) {
+  const rawIdOrCode = extractRawGastrofoodId(rawItem.id || rawItem.code || rawItem.codigo || '');
+  const rawCodeOnly = extractRawGastrofoodId(rawItem.code || rawItem.codigo || '');
   const rawCodePdv = String(rawItem.codePdv || rawItem.codigo_pdv || '').trim();
   const rawName = String(rawItem.name || '').trim();
 
   // 1. Direct UUID or numeric Codigo match
-  if (rawCode) {
-    const byId = produtos.find(p => p.id === rawCode || (p.codigo && p.codigo === rawCode));
+  if (rawIdOrCode) {
+    const byId = produtos.find(p =>
+      String(p.id || '').toUpperCase() === rawIdOrCode.toUpperCase() ||
+      (p.codigo && String(p.codigo).trim() === rawIdOrCode)
+    );
     if (byId) return { product: byId, promotedOption: null };
   }
+  if (rawCodeOnly && rawCodeOnly !== rawIdOrCode) {
+    const byCode = produtos.find(p => p.codigo && String(p.codigo).trim() === rawCodeOnly);
+    if (byCode) return { product: byCode, promotedOption: null };
+  }
   if (rawCodePdv) {
-    const byPdv = produtos.find(p => p.codigo_pdv && p.codigo_pdv === rawCodePdv);
+    const byPdv = produtos.find(p => p.codigo_pdv && String(p.codigo_pdv).trim() === rawCodePdv);
     if (byPdv) return { product: byPdv, promotedOption: null };
   }
 
-  // 2. Fuzzy parent product match (filtering out zero-price dummies without steps)
+  const getSteps = (pid) => (passosByProduto instanceof Map ? (passosByProduto.get(pid) || []) : (passosByProduto?.[pid] || []));
   const validProducts = produtos.filter(p => {
-    const st = passosByProduto instanceof Map ? (passosByProduto.get(p.id) || []) : (passosByProduto?.[p.id] || []);
-    return shouldKeepCatalogProduct(p, st);
+    const gid = String(p?.grupo_id ?? p?.groupId ?? p?.GrupoId ?? '').trim();
+    const grp = gid && groupMapById.has(gid) ? groupMapById.get(gid) : null;
+    return shouldKeepCatalogProduct(p, getSteps(p.id), grp);
   });
 
   if (rawName) {
@@ -733,21 +1208,36 @@ function findProductForOrderItem(rawItem, produtos = [], passosByProduto = new M
         bestParent = p;
       }
     }
+    if (bestParent && bestParentScore === 1000) {
+      return { product: bestParent, promotedOption: null };
+    }
+
+    // Guard against silently swapping an exact-name paused real product (e.g. "Combo Plus Burguer" Status=3)
+    // for a similarly named active product (e.g. "Combo Plus Big Burguer").
+    const exactInactiveMatch = produtos.find(p => {
+      if (validProducts.includes(p)) return false;
+      const hasRealPriceOrSteps = Number(p?.price || 0) > 0 || getSteps(p?.id).length > 0;
+      return hasRealPriceOrSteps && scoreTextMatch(rawName, p.name) === 1000;
+    });
+    if (exactInactiveMatch) {
+      return { product: exactInactiveMatch, promotedOption: null };
+    }
+
     if (bestParent && bestParentScore >= 450) {
       return { product: bestParent, promotedOption: null };
     }
 
     // 3. Fallback: LLM might have ordered a nested child option (e.g. "Coca Cola 600ml") as a top-level item!
-    const desiredPrice = Number(rawItem.price || 0);
+    const desiredPrice = toSafeGastrofoodNumber(rawItem.price, 0);
     let bestNested = null;
     let bestNestedScore = 0;
 
     for (const p of validProducts) {
-      const steps = passosByProduto instanceof Map ? (passosByProduto.get(p.id) || []) : (passosByProduto?.[p.id] || []);
+      const steps = getSteps(p.id);
       for (const st of steps) {
-        if (!st || st.ativo === false) continue;
+        if (!isCatalogStepActive(st)) continue;
         for (const opt of (st.opcoes || [])) {
-          if (!opt || opt.ativo === false) continue;
+          if (!isCatalogOptionActive(opt)) continue;
           const optScore = Math.max(
             scoreTextMatch(rawName, opt.descricao),
             scoreTextMatch(rawName, `${opt.descricao} ${p.name}`)
@@ -762,7 +1252,16 @@ function findProductForOrderItem(rawItem, produtos = [], passosByProduto = new M
           }
           if (s > bestNestedScore) {
             bestNestedScore = s;
-            bestNested = { product: p, promotedOption: { name: opt.descricao, code: opt.codigo, fkPasso: st.raw_passo_id || extractRawGastrofoodId(st.id), amount: 1 } };
+            bestNested = {
+              product: p,
+              promotedOption: {
+                id: opt.produto_opcao_id || undefined,
+                name: opt.descricao,
+                code: opt.codigo,
+                fkPasso: st.raw_passo_id || extractRawGastrofoodId(st.id),
+                amount: 1
+              }
+            };
           }
         }
       }
@@ -778,38 +1277,260 @@ function findProductForOrderItem(rawItem, produtos = [], passosByProduto = new M
   return { product: null, promotedOption: null };
 }
 
+function sanitizeEstimatedDeliveryInMinutes(rawVal, moduleNum = 1) {
+  const str = String(rawVal ?? '').trim();
+  const defaultStr = moduleNum === 2 ? '15 mins' : '30 mins';
+  if (!str) return defaultStr;
+  if (/^\d+\s*mins?$/i.test(str)) {
+    const n = Number(str.match(/\d+/)[0]);
+    return n > 0 ? `${n} ${n === 1 ? 'min' : 'mins'}` : defaultStr;
+  }
+  const match = str.match(/\d+/);
+  if (!match) return defaultStr;
+  const mins = Number(match[0]);
+  return mins > 0 ? `${mins} ${mins === 1 ? 'min' : 'mins'}` : defaultStr;
+}
+
+function sanitizeAddressDistance(rawDist) {
+  if (rawDist === null || rawDist === undefined) return '';
+  const str = String(rawDist).trim();
+  if (!str) return '';
+  const cleaned = str.replace(/\s*km\s*/gi, '').trim();
+  const numeric = Number(cleaned.replace(',', '.'));
+  if (!Number.isFinite(numeric) || numeric <= 0) return '';
+  return cleaned.replace('.', ',').slice(0, 20);
+}
+
+function sanitizeCoordinate(rawCoord, fakeValue) {
+  const str = String(rawCoord ?? '').trim();
+  if (!str || str === '0' || str === fakeValue) return '';
+  const n = Number(str);
+  if (!Number.isFinite(n) || Math.abs(n) < 0.0001) return '';
+  return str.slice(0, 25);
+}
+
+function buildOfficialAddressObject(rawAddress = {}, client = {}) {
+  const rawIdEnd = extractValidGastrofoodUuid(rawAddress.IdEndereco || rawAddress.idEndereco || '', { allowZeroUuid: true });
+  const cepDigits = String(rawAddress.Cep ?? rawAddress.cep ?? client.cep ?? '').replace(/\D/g, '').slice(0, 8);
+  const rawLat = sanitizeCoordinate(rawAddress.Latitude ?? rawAddress.latitude ?? rawAddress.lat, HARDCODED_FAKE_LAT);
+  const rawLon = sanitizeCoordinate(rawAddress.Longitude ?? rawAddress.longitude ?? rawAddress.lng ?? rawAddress.lon, HARDCODED_FAKE_LON);
+  const hasRealPair = Boolean(rawLat && rawLon);
+
+  return {
+    IdEndereco: rawIdEnd || ZERO_UUID,
+    Cep: cepDigits,
+    Logradouro: String(rawAddress.Logradouro ?? rawAddress.logradouro ?? rawAddress.rua ?? rawAddress.street ?? client.address ?? client.street ?? '').trim().slice(0, 100),
+    Numero: String(rawAddress.Numero ?? rawAddress.numero ?? rawAddress.number ?? client.number ?? '').trim().slice(0, 20),
+    Bairro: String(rawAddress.Bairro ?? rawAddress.bairro ?? rawAddress.neighborhood ?? client.neighborhood ?? '').trim().slice(0, 60),
+    Cidade: String(rawAddress.Cidade ?? rawAddress.cidade ?? rawAddress.city ?? client.city ?? '').trim().slice(0, 60),
+    Uf: (String(rawAddress.Uf ?? rawAddress.uf ?? rawAddress.estado ?? rawAddress.state ?? client.state ?? 'SP').trim().slice(0, 2).toUpperCase() || 'SP'),
+    Complemento: String(rawAddress.Complemento ?? rawAddress.complemento ?? rawAddress.complement ?? client.complement ?? '').trim().slice(0, 100),
+    Referencia: String(rawAddress.Referencia ?? rawAddress.referencia ?? rawAddress.reference ?? client.reference ?? '').trim().slice(0, 100),
+    Bloco: String(rawAddress.Bloco ?? rawAddress.bloco ?? rawAddress.block ?? client.block ?? '').trim().slice(0, 20),
+    Ap: String(rawAddress.Ap ?? rawAddress.ap ?? rawAddress.apartamento ?? rawAddress.apartment ?? client.apartment ?? client.ap ?? '').trim().slice(0, 20),
+    Distancia: sanitizeAddressDistance(rawAddress.Distancia ?? rawAddress.distancia),
+    Tempo: String(rawAddress.Tempo ?? rawAddress.tempo ?? '').trim().slice(0, 20),
+    Latitude: hasRealPair ? rawLat : '',
+    Longitude: hasRealPair ? rawLon : ''
+  };
+}
+
+function buildOfficialCustumerObject(jsOrder = {}, client = {}) {
+  const srcCust = jsOrder.custumer || jsOrder.customer || {};
+  const candidateUuid =
+    extractValidGastrofoodUuid(srcCust.IdUsuario || srcCust.idUsuario || srcCust.id) ||
+    extractValidGastrofoodUuid(jsOrder.fkCustomer || client.id) ||
+    GUEST_DUMMY_CUSTOMER_UUID;
+
+  const nomeRazao = String(
+    srcCust.NomeRazao ?? srcCust.nomeRazao ?? srcCust.name ?? jsOrder.name ?? client.name ?? 'Cliente'
+  ).trim().slice(0, 60) || 'Cliente';
+
+  const fantasia = String(srcCust.Fantasia ?? srcCust.fantasia ?? '').trim().slice(0, 60);
+  const cpfCnpj = String(srcCust.CpfCnpj ?? srcCust.cpfCnpj ?? jsOrder.cpf ?? '').replace(/\D/g, '').slice(0, 14);
+  const rawDdi = String(srcCust.Ddi ?? srcCust.ddi ?? '55').replace(/\D/g, '');
+  const ddi = rawDdi || '55';
+  const telefone = normalizePhoneDigitsWithoutDdi(srcCust.Telefone ?? srcCust.telefone ?? srcCust.phone ?? client.phone ?? '');
+
+  return {
+    IdUsuario: candidateUuid,
+    NomeRazao: nomeRazao,
+    Fantasia: fantasia,
+    CpfCnpj: cpfCnpj,
+    Ddi: ddi,
+    Telefone: telefone
+  };
+}
+
+function parseRawCustomArray(item = {}) {
+  const rawList =
+    (Array.isArray(item.itemsCuston) && item.itemsCuston) ||
+    (Array.isArray(item.customItems) && item.customItems) ||
+    (Array.isArray(item.adicionais) && item.adicionais) ||
+    (Array.isArray(item.opcoes) && item.opcoes) ||
+    (Array.isArray(item.passos_escolhidos) && item.passos_escolhidos) ||
+    (Array.isArray(item.passos) && item.passos) ||
+    (Array.isArray(item.subitems) && item.subitems) ||
+    [];
+  return [...rawList];
+}
+
+function normalizeFallbackCustomEntry(c = {}) {
+  const optUuid = extractValidGastrofoodUuid(c.id || c.produto_opcao_id || '');
+  const cleanCode = extractRawGastrofoodId(c.code || c.codigo || c.id || '');
+  const cleanFkPasso = extractRawGastrofoodId(c.fkPasso || c.stepId || '');
+  const rawNumPasso = Number(toSafeGastrofoodNumber(c.numberPasso, 1));
+  const rawTypeCalc = Number(toSafeGastrofoodNumber(c.typeCalc, 0));
+
+  const entry = {};
+  if (optUuid) entry.id = optUuid;
+  entry.idBag = ensureBagUuid(c.idBag);
+  entry.code = String(cleanCode || '0').slice(0, 40);
+  entry.codePdv = String(c.codePdv || c.codigo_pdv || cleanCode || 'C').slice(0, 40);
+  entry.name = String(c.name || c.descricao || '').trim().slice(0, 60);
+  entry.amount = Math.max(1, Number(toSafeGastrofoodNumber(c.amount ?? c.quantity ?? c.qtd, 1)) || 1);
+  entry.price = Number(toSafeGastrofoodNumber(c.price, 0).toFixed(2));
+  entry.numberPasso = Number.isFinite(rawNumPasso) ? rawNumPasso : 1;
+  entry.typeCalc = [0, 1, 2].includes(rawTypeCalc) ? rawTypeCalc : 0;
+  entry.fkPasso = String(cleanFkPasso).slice(0, 40);
+  return entry;
+}
+
 /**
- * Resolves items against catalog + steps, preserves real GastroFood codes without UUID truncation,
- * recomputes accurate free-quota pricing, prevents double-counting zero-base items, and injects `storeId`.
+ * Spec #4 — Builds the exact official `{ jsOrder }` payload for `PedidoCardapioService/FinalizeOrder`
+ * without any root `AGuidEstab` / `AIdEstab` / `GuidEstab` / `AIdStore` keys and without duplicate
+ * `"customer"`, `"troco"`, or `"total"` keys inside `jsOrder`.
+ *
+ * Guarantees:
+ * - `origin: 13` (`oriChatBootCrm = 13`)
+ * - `items[i].price` = unit price ALREADY summed with per-unit paid `itemsCuston` addons (`TipoCalcCustom` 0, 1, 2)
+ * - `subTotal === Number(items.reduce((acc, it) => acc + (it.amount * it.price), 0).toFixed(2))`
+ * - `custumer` (with `u`, `Ddi: "55"`, `Fantasia`, `CpfCnpj`)
+ * - `address` included ONLY for `module === 1` and omitted for `module === 2`
+ * - Returns `{ payload: { jsOrder }, missingMandatoryWarnings, exceededMaxWarnings, unavailableCatalogItems, availabilityTargets }`
+ *
+ * Accepts flexible call signatures:
+ * - `buildOfficialGastrofoodFinalizePayload(payload, { defaultStoreId, catalog, isPixOnline })`
+ * - `buildOfficialGastrofoodFinalizePayload(payload, defaultStoreId, catalog, extraOptions)`
+ * - `buildOfficialGastrofoodFinalizePayload(payload, catalog, defaultStoreId)`
  */
-export function resolveAndNormalizeGastrofoodOrder(payload, catalog = { produtos: [], passosByProduto: new Map() }, defaultStoreId = null) {
-  if (!payload || typeof payload !== 'object') return { payload, missingMandatoryWarnings: [] };
+export function buildOfficialGastrofoodFinalizePayload(
+  payload,
+  optionsOrStoreId = {},
+  maybeCatalog = null,
+  extraOptions = {}
+) {
+  const emptyTargets = {
+    groupUuids: [],
+    productUuids: [],
+    bracedGroupUuids: [],
+    bracedProductUuids: [],
+    labelsByUuid: {}
+  };
+
+  if (!payload || typeof payload !== 'object') {
+    return {
+      payload,
+      missingMandatoryWarnings: [],
+      exceededMaxWarnings: [],
+      unavailableCatalogItems: [],
+      availabilityTargets: emptyTargets
+    };
+  }
+
+  let opts = {};
+  if (typeof optionsOrStoreId === 'string' || optionsOrStoreId === null) {
+    opts = {
+      ...extraOptions,
+      defaultStoreId: typeof optionsOrStoreId === 'string' ? optionsOrStoreId : (extraOptions?.defaultStoreId || null),
+      catalog: maybeCatalog && typeof maybeCatalog === 'object' ? maybeCatalog : (extraOptions?.catalog || null)
+    };
+  } else if (optionsOrStoreId && typeof optionsOrStoreId === 'object') {
+    if (Array.isArray(optionsOrStoreId.produtos) || optionsOrStoreId.passosByProduto) {
+      opts = {
+        ...extraOptions,
+        catalog: optionsOrStoreId,
+        defaultStoreId: typeof maybeCatalog === 'string' ? maybeCatalog : (extraOptions?.defaultStoreId || null)
+      };
+    } else {
+      opts = { ...optionsOrStoreId };
+    }
+  }
 
   const cloned = JSON.parse(JSON.stringify(payload));
-  const jsOrder = cloned.jsOrder && typeof cloned.jsOrder === 'object' ? cloned.jsOrder : cloned;
-  if (!jsOrder.storeId && defaultStoreId) jsOrder.storeId = defaultStoreId;
-  if (cloned.jsOrder && !cloned.storeId && defaultStoreId) cloned.storeId = defaultStoreId;
+  const srcOrder = (cloned.jsOrder && typeof cloned.jsOrder === 'object') ? cloned.jsOrder : cloned;
+  const client = (srcOrder.client && typeof srcOrder.client === 'object') ? srcOrder.client : {};
 
-  const produtos = catalog?.produtos || [];
+  const catalog = opts.catalog || null;
+  const produtos = Array.isArray(catalog?.produtos) ? catalog.produtos : [];
+  const grupos = Array.isArray(catalog?.grupos) ? catalog.grupos : [];
   const passosByProduto = catalog?.passosByProduto || new Map();
 
-  let calculatedSubTotal = 0;
-  const missingMandatoryWarnings = [];
-  const rawItems = Array.isArray(jsOrder.items) ? jsOrder.items : [];
+  const groupMapById = new Map();
+  for (const g of grupos) {
+    const gid = String(g?.id ?? g?.IdGrupo ?? '').trim();
+    if (gid) groupMapById.set(gid, g);
+  }
 
-  jsOrder.items = rawItems.map(item => {
-    const amount = Math.max(1, toSafeGastrofoodNumber(item.amount ?? item.quantity ?? item.qtd, 1) || 1);
-    const { product, promotedOption } = findProductForOrderItem(item, produtos, passosByProduto);
-    const rawCustomList =
-      (Array.isArray(item.itemsCuston) && item.itemsCuston) ||
-      (Array.isArray(item.customItems) && item.customItems) ||
-      (Array.isArray(item.adicionais) && item.adicionais) ||
-      (Array.isArray(item.opcoes) && item.opcoes) ||
-      (Array.isArray(item.passos_escolhidos) && item.passos_escolhidos) ||
-      (Array.isArray(item.passos) && item.passos) ||
-      (Array.isArray(item.subitems) && item.subitems) ||
-      [];
-    const rawCustom = [...rawCustomList];
+  const rawStoreCandidate =
+    srcOrder.fkStore ||
+    opts.defaultStoreId ||
+    cloned.AGuidEstab ||
+    cloned.GuidEstab ||
+    cloned.AIdEstab ||
+    cloned.AIdStore ||
+    srcOrder.storeId ||
+    cloned.storeId ||
+    '';
+  const fkStore = extractValidGastrofoodUuid(rawStoreCandidate) || String(rawStoreCandidate || '').replace(/[{}]/g, '').trim().toUpperCase();
+
+  const rawMod = Number(toSafeGastrofoodNumber(srcOrder.module, 1));
+  const moduleNum = rawMod === 2 ? 2 : 1;
+
+  const missingMandatoryWarnings = [];
+  const exceededMaxWarnings = [];
+  const unavailableCatalogItems = [];
+  const groupUuidSet = new Set();
+  const productUuidSet = new Set();
+  const labelsByUuid = {};
+
+  const addGroupUuid = (uuidCandidate, label = '') => {
+    const u = extractValidGastrofoodUuid(uuidCandidate);
+    if (!u) return;
+    groupUuidSet.add(u);
+    if (label) labelsByUuid[u.toLowerCase()] = String(label).trim();
+  };
+
+  const addProductUuid = (uuidCandidate, label = '') => {
+    const u = extractValidGastrofoodUuid(uuidCandidate);
+    if (!u) return;
+    productUuidSet.add(u);
+    if (label) labelsByUuid[u.toLowerCase()] = String(label).trim();
+  };
+
+  const rawItems = Array.isArray(srcOrder.items) ? srcOrder.items : [];
+
+  // Detect whether fallback items (when no catalog match exists) already have addons summed into `item.price`
+  const rawOrderSubTotal = toSafeGastrofoodNumber(srcOrder.subTotal, 0);
+  let fallbackSumAssumingBase = 0;
+  let fallbackSumAssumingAlreadySummed = 0;
+  for (const rawIt of rawItems) {
+    const amt = Math.max(1, Number(toSafeGastrofoodNumber(rawIt?.amount ?? rawIt?.quantity ?? rawIt?.qtd, 1)) || 1);
+    const p = toSafeGastrofoodNumber(rawIt?.price ?? rawIt?.unitaryPrice, 0);
+    const cust = parseRawCustomArray(rawIt).map(normalizeFallbackCustomEntry);
+    const cSum = cust.reduce((acc, c) => acc + (c.price * c.amount), 0);
+    fallbackSumAssumingBase += (p + cSum) * amt;
+    fallbackSumAssumingAlreadySummed += Math.max(p, cSum) * amt;
+  }
+  const fallbackPricesAlreadyIncludeCustom =
+    rawOrderSubTotal > 0 &&
+    Math.abs(fallbackSumAssumingAlreadySummed - rawOrderSubTotal) < 0.05 &&
+    Math.abs(fallbackSumAssumingBase - rawOrderSubTotal) >= 0.05;
+
+  const normalizedItems = rawItems.map(item => {
+    const amount = Math.max(1, Number(toSafeGastrofoodNumber(item?.amount ?? item?.quantity ?? item?.qtd, 1)) || 1);
+    const { product, promotedOption } = findProductForOrderItem(item || {}, produtos, passosByProduto, groupMapById);
+    const rawCustom = parseRawCustomArray(item || {});
 
     if (promotedOption && rawCustom.length === 0) {
       rawCustom.push(promotedOption);
@@ -820,6 +1541,27 @@ export function resolveAndNormalizeGastrofoodOrder(payload, catalog = { produtos
         ? (passosByProduto.get(product.id) || [])
         : (passosByProduto?.[product.id] || []);
 
+      const prodUuid = extractValidGastrofoodUuid(product.id || item?.id);
+      const prodGroupId = String(product.grupo_id ?? product.groupId ?? product.GrupoId ?? product.FkGrupo?.IdGrupo ?? '').trim();
+      const matchedGroup = prodGroupId && groupMapById.has(prodGroupId) ? groupMapById.get(prodGroupId) : (product.FkGrupo || null);
+
+      addProductUuid(prodUuid, product.name || item?.name || '');
+      addGroupUuid(prodGroupId, matchedGroup?.descricao || matchedGroup?.description || matchedGroup?.Descricao || '');
+
+      if (!shouldKeepCatalogProduct(product, steps, matchedGroup)) {
+        unavailableCatalogItems.push({
+          uuid: prodUuid || String(product.id || ''),
+          code: String(product.codigo || ''),
+          name: String(product.name || item?.name || '').trim(),
+          reason: matchedGroup && !shouldKeepCatalogGroup(matchedGroup) ? 'group_unavailable' : 'product_unavailable'
+        });
+      }
+
+      const parentCode = String(product.codigo || extractRawGastrofoodId(item?.code || '') || product.id || '1').slice(0, 40);
+      const parentCodePdv = String(product.codigo_pdv || item?.codePdv || parentCode || '0').slice(0, 40);
+      const parentName = String(product.name || item?.name || '').trim().slice(0, 100);
+      const imgProd = String(product.image || product.imagem || product.Image || item?.imgProd || item?.image || '').trim();
+
       if (steps.length > 0) {
         const computed = computeStepOptionsPricingAndBuildCustomItems({
           product,
@@ -827,113 +1569,202 @@ export function resolveAndNormalizeGastrofoodOrder(payload, catalog = { produtos
           requestedOptions: rawCustom
         });
 
+        for (const optUuid of computed.selected_option_uuids) {
+          addProductUuid(optUuid, computed.option_labels_by_uuid[optUuid.toLowerCase()] || '');
+        }
+
         for (const miss of computed.missing_mandatory_steps) {
           missingMandatoryWarnings.push({ produto: product.name, ...miss });
         }
+        for (const exc of computed.exceeded_max_steps) {
+          exceededMaxWarnings.push({ produto: product.name, ...exc });
+        }
 
-        // Preserve any unmatched custom options cleanly without corrupting codes
         const fallbackCustom = computed.unmatched_options.map(u => {
-          const cleanCode = extractRawGastrofoodId(u.code || u.id || '');
-          const cleanPasso = extractRawGastrofoodId(u.fkPasso || u.stepId || '');
-          return {
-            code: String(cleanCode || '0').slice(0, 40),
-            codePdv: String(u.codePdv || cleanCode || 'C').slice(0, 40),
-            name: String(u.name || '').slice(0, 60),
-            amount: Math.max(1, toSafeGastrofoodNumber(u.amount ?? u.quantity ?? u.qtd, 1)),
-            price: toSafeGastrofoodNumber(u.price, 0),
-            typeCalc: toSafeGastrofoodNumber(u.typeCalc, 0),
-            fkPasso: String(cleanPasso).slice(0, 40),
-            numberPasso: toSafeGastrofoodNumber(u.numberPasso, 1)
-          };
+          const normFallback = normalizeFallbackCustomEntry(u);
+          if (normFallback.id) addProductUuid(normFallback.id, normFallback.name);
+          return normFallback;
         });
 
         const allCustom = [...computed.itemsCuston, ...fallbackCustom];
         const fallbackExtra = fallbackCustom.reduce((sum, c) => sum + (c.price * c.amount), 0);
-        const unitTotal = computed.unit_total + fallbackExtra;
-        calculatedSubTotal += unitTotal * amount;
+        // CRITICAL SPEC #4: `items[i].price` MUST be the per-unit total ALREADY summed with paid addons!
+        const unitPriceSummed = Number((computed.unit_total + fallbackExtra).toFixed(2));
 
-        const parentCode = String(product.codigo || item.code || product.id || '1').slice(0, 40);
-        const parentCodePdv = String(product.codigo_pdv || item.codePdv || parentCode || '0').slice(0, 40);
-
-        return {
-          code: parentCode,
-          codePdv: parentCodePdv,
-          name: String(product.name || item.name || '').slice(0, 100),
-          amount,
-          unitary: String(item.unitary || 'UN').slice(0, 10),
-          price: computed.base_price,
-          complement: String(item.complement || item.notes || '').slice(0, 200),
-          itemsCuston: allCustom
-        };
+        const outItem = {};
+        if (prodUuid) outItem.id = prodUuid;
+        outItem.idBag = ensureBagUuid(item?.idBag);
+        outItem.code = parentCode;
+        outItem.codePdv = parentCodePdv;
+        outItem.name = parentName;
+        outItem.amount = amount;
+        outItem.unitary = String(item?.unitary || 'UN').trim().slice(0, 10) || 'UN';
+        outItem.price = unitPriceSummed;
+        outItem.complement = String(item?.complement || item?.notes || item?.observacao || '').trim().slice(0, 200);
+        outItem.generatesPoints = Boolean(item?.generatesPoints === true);
+        outItem.imgProd = imgProd;
+        outItem.itemsCuston = allCustom;
+        return outItem;
       }
 
-      // Product found without steps
-      const catalogPrice = Number(product.price || item.price || 0);
-      calculatedSubTotal += catalogPrice * amount;
-      const parentCode = String(product.codigo || item.code || product.id || '1').slice(0, 40);
-      const parentCodePdv = String(product.codigo_pdv || item.codePdv || parentCode || '0').slice(0, 40);
+      // Product matched in catalog without steps: still preserve any explicit fallback custom items if present
+      const fallbackCustom = rawCustom.map(c => {
+        const normC = normalizeFallbackCustomEntry(c);
+        if (normC.id) addProductUuid(normC.id, normC.name);
+        return normC;
+      });
+      const fallbackExtra = fallbackCustom.reduce((sum, c) => sum + (c.price * c.amount), 0);
+      const catalogBasePrice = Number(product.price ?? 0);
+      const basePrice = catalogBasePrice > 0
+        ? catalogBasePrice
+        : (fallbackPricesAlreadyIncludeCustom
+            ? Math.max(0, toSafeGastrofoodNumber(item?.price, 0) - fallbackExtra)
+            : toSafeGastrofoodNumber(item?.price, 0));
+      const unitPriceSummed = Number((basePrice + fallbackExtra).toFixed(2));
 
-      return {
-        code: parentCode,
-        codePdv: parentCodePdv,
-        name: String(product.name || item.name || '').slice(0, 100),
-        amount,
-        unitary: String(item.unitary || 'UN').slice(0, 10),
-        price: catalogPrice,
-        complement: String(item.complement || item.notes || '').slice(0, 200),
-        itemsCuston: []
-      };
+      const outItem = {};
+      if (prodUuid) outItem.id = prodUuid;
+      outItem.idBag = ensureBagUuid(item?.idBag);
+      outItem.code = parentCode;
+      outItem.codePdv = parentCodePdv;
+      outItem.name = parentName;
+      outItem.amount = amount;
+      outItem.unitary = String(item?.unitary || 'UN').trim().slice(0, 10) || 'UN';
+      outItem.price = unitPriceSummed;
+      outItem.complement = String(item?.complement || item?.notes || item?.observacao || '').trim().slice(0, 200);
+      outItem.generatesPoints = Boolean(item?.generatesPoints === true);
+      outItem.imgProd = imgProd;
+      outItem.itemsCuston = fallbackCustom;
+      return outItem;
     }
 
-    // Fallback if item wasn't in catalog at all: sanitize without slicing UUIDs in half!
-    const price = toSafeGastrofoodNumber(item.price ?? item.unitaryPrice ?? item.unitary, 0);
-    const normalizedCustom = rawCustom.map(c => {
-      const cleanCode = extractRawGastrofoodId(c.code || c.id || '');
-      const cleanFkPasso = extractRawGastrofoodId(c.fkPasso || c.stepId || '');
-      return {
-        code: String(cleanCode || '0').slice(0, 40),
-        codePdv: String(c.codePdv || cleanCode || 'C').slice(0, 40),
-        name: String(c.name || '').slice(0, 60),
-        amount: Math.max(1, toSafeGastrofoodNumber(c.amount ?? c.quantity ?? c.qtd, 1)),
-        price: toSafeGastrofoodNumber(c.price, 0),
-        typeCalc: toSafeGastrofoodNumber(c.typeCalc, 0),
-        fkPasso: String(cleanFkPasso).slice(0, 40),
-        numberPasso: toSafeGastrofoodNumber(c.numberPasso, 1)
-      };
-    });
-    const customExtras = normalizedCustom.reduce((sum, c) => sum + (c.price * c.amount), 0);
-    calculatedSubTotal += (price + customExtras) * amount;
+    // Fallback when product is not found in catalog (or catalog was not supplied)
+    const itemUuid = extractValidGastrofoodUuid(item?.id);
+    if (itemUuid) addProductUuid(itemUuid, item?.name || '');
 
-    return {
-      code: String(item.code || item.id || '1').slice(0, 40),
-      codePdv: String(item.codePdv || item.code || item.id || '0').slice(0, 40),
-      name: String(item.name || '').slice(0, 100),
-      amount,
-      unitary: String(item.unitary || 'UN').slice(0, 10),
-      price,
-      complement: String(item.complement || item.notes || '').slice(0, 200),
-      itemsCuston: normalizedCustom
-    };
+    const normalizedCustom = rawCustom.map(c => {
+      const normC = normalizeFallbackCustomEntry(c);
+      if (normC.id) addProductUuid(normC.id, normC.name);
+      return normC;
+    });
+
+    const rawPrice = toSafeGastrofoodNumber(item?.price ?? item?.unitaryPrice, 0);
+    const customExtras = normalizedCustom.reduce((sum, c) => sum + (c.price * c.amount), 0);
+    const unitPriceSummed = fallbackPricesAlreadyIncludeCustom
+      ? Number(Math.max(rawPrice, customExtras).toFixed(2))
+      : Number((rawPrice + customExtras).toFixed(2));
+
+    const rawCode = extractRawGastrofoodId(item?.code || item?.codigo || item?.id || '1') || '1';
+    const outItem = {};
+    if (itemUuid) outItem.id = itemUuid;
+    outItem.idBag = ensureBagUuid(item?.idBag);
+    outItem.code = String(rawCode).slice(0, 40);
+    outItem.codePdv = String(item?.codePdv || item?.codigo_pdv || rawCode || '0').slice(0, 40);
+    outItem.name = String(item?.name || '').trim().slice(0, 100);
+    outItem.amount = amount;
+    outItem.unitary = String(item?.unitary || 'UN').trim().slice(0, 10) || 'UN';
+    outItem.price = unitPriceSummed;
+    outItem.complement = String(item?.complement || item?.notes || item?.observacao || '').trim().slice(0, 200);
+    outItem.generatesPoints = Boolean(item?.generatesPoints === true);
+    outItem.imgProd = String(item?.imgProd || item?.image || '').trim();
+    outItem.itemsCuston = normalizedCustom;
+    return outItem;
   });
 
-  const txDelivery = toSafeGastrofoodNumber(jsOrder.txDelivery !== undefined ? jsOrder.txDelivery : jsOrder.deliveryTax, 0);
-  const subTotal = Number(toSafeGastrofoodNumber(calculatedSubTotal > 0 ? calculatedSubTotal : jsOrder.subTotal, 0).toFixed(2));
-  const discount = toSafeGastrofoodNumber(jsOrder.discount, 0);
-  const total = Number(Math.max(0, subTotal + txDelivery - discount).toFixed(2));
+  // Mathematical invariant required by GastroFood / DataDivas PDV:
+  // subTotal MUST equal sum(item.amount * item.price)
+  const itemsSumSubTotal = Number(
+    normalizedItems.reduce((acc, it) => acc + (it.amount * it.price), 0).toFixed(2)
+  );
+  const subTotal = normalizedItems.length > 0
+    ? itemsSumSubTotal
+    : Number(Math.max(0, toSafeGastrofoodNumber(srcOrder.subTotal, 0)).toFixed(2));
 
-  jsOrder.txDelivery = txDelivery;
-  jsOrder.subTotal = subTotal;
-  jsOrder.discount = discount;
-  jsOrder.total = total;
-  jsOrder.troco = toSafeGastrofoodNumber(jsOrder.troco, 0);
-  if (!jsOrder.total_original || !Number.isFinite(Number(jsOrder.total_original))) jsOrder.total_original = total;
-  if (jsOrder.origin === undefined) jsOrder.origin = 1;
-  if (jsOrder.idMethodOrder === undefined) jsOrder.idMethodOrder = 1;
-  if (!jsOrder.dateOrder) jsOrder.dateOrder = new Date().toISOString();
+  const txDelivery = moduleNum === 2
+    ? 0
+    : Number(Math.max(0, toSafeGastrofoodNumber(srcOrder.txDelivery !== undefined ? srcOrder.txDelivery : srcOrder.deliveryTax, 0)).toFixed(2));
+  const discount = Number(Math.max(0, toSafeGastrofoodNumber(srcOrder.discount, 0)).toFixed(2));
+  const netOrderDue = Number(Math.max(0, subTotal + txDelivery - discount).toFixed(2));
 
-  if (jsOrder.client && jsOrder.client.address && !jsOrder.address) {
-    jsOrder.address = jsOrder.client.address;
+  const pagto = normalizeGastrofoodPaymentMethod(srcOrder.pagto || srcOrder.paymentMethod, {
+    isPixOnline: Boolean(opts.isPixOnline === true)
+  });
+
+  const parsedReceived = Number(toSafeGastrofoodNumber(srcOrder.received, netOrderDue).toFixed(2));
+  const received = pagto === 'Dinheiro'
+    ? Number(Math.max(netOrderDue, parsedReceived).toFixed(2))
+    : netOrderDue;
+
+  const custumer = buildOfficialCustumerObject(srcOrder, client);
+  const cpf = String(srcOrder.cpf ?? '').replace(/\D/g, '').slice(0, 14);
+  const estimatedDeliveryInMinutes = sanitizeEstimatedDeliveryInMinutes(srcOrder.estimatedDeliveryInMinutes, moduleNum);
+
+  const officialJsOrder = {
+    idBag: ensureBagUuid(srcOrder.idBag),
+    fkStore,
+    fkCustomer: custumer.IdUsuario,
+    origin: GASTROFOOD_CHATBOT_CRM_ORIGIN,
+    module: moduleNum,
+    subTotal,
+    txDelivery,
+    discount,
+    pagto,
+    received,
+    cpf,
+    estimatedDeliveryInMinutes,
+    custumer
+  };
+
+  if (moduleNum === 1) {
+    const srcAddress = (srcOrder.address && typeof srcOrder.address === 'object')
+      ? srcOrder.address
+      : (client.address && typeof client.address === 'object' ? client.address : {});
+    officialJsOrder.address = buildOfficialAddressObject(srcAddress, client);
   }
 
-  return { payload: cloned, missingMandatoryWarnings };
+  officialJsOrder.items = normalizedItems;
+
+  const groupUuids = [...groupUuidSet];
+  const productUuids = [...productUuidSet];
+
+  return {
+    payload: {
+      jsOrder: officialJsOrder
+    },
+    missingMandatoryWarnings,
+    exceededMaxWarnings,
+    unavailableCatalogItems,
+    availabilityTargets: {
+      groupUuids,
+      productUuids,
+      bracedGroupUuids: groupUuids.map(u => `{${u}}`),
+      bracedProductUuids: productUuids.map(u => `{${u}}`),
+      labelsByUuid
+    }
+  };
+}
+
+/**
+ * Idempotent final sanitizer that strips any accidental root keys (`AGuidEstab`, `AIdEstab`, `GuidEstab`, `AIdStore`)
+ * or forbidden `jsOrder` keys (`customer`, `troco`, `total`, `storeId`) after downstream enrichment (such as firewall quotes),
+ * while preserving verified customer/quote updates and enforcing `origin: 13` and `received >= (subTotal + txDelivery - discount)`.
+ */
+export function sanitizeOfficialGastrofoodFinalizePayload(payload, options = {}) {
+  return buildOfficialGastrofoodFinalizePayload(payload, options).payload;
+}
+
+/**
+ * Resolves items against catalog + steps, enforces `TipoCalcCustom` (`0`, `1`, `2`) and `QtdFree`,
+ * sets `items[i].price` to the per-unit price ALREADY summed with addons so `subTotal === sum(amount * price)`,
+ * and outputs the official Spec #4 `{ payload: { jsOrder }, missingMandatoryWarnings, availabilityTargets }`.
+ */
+export function resolveAndNormalizeGastrofoodOrder(
+  payload,
+  catalog = { produtos: [], grupos: [], passosByProduto: new Map() },
+  defaultStoreId = null
+) {
+  return buildOfficialGastrofoodFinalizePayload(payload, {
+    catalog,
+    defaultStoreId
+  });
 }

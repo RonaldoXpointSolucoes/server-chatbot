@@ -469,12 +469,26 @@ export class FlowEngine {
             };
         };
 
+        const nextSequentialInGroup = () => {
+            if (currentGroup?.data?.blocks) {
+                const blocks = currentGroup.data.blocks;
+                const idx = blocks.findIndex(b => b.id === currentBlock.id);
+                if (idx !== -1 && idx < blocks.length - 1) {
+                    return {
+                        groupId: currentGroup.id,
+                        blockId: blocks[idx + 1].id,
+                        isLegacy: false
+                    };
+                }
+            }
+            return null;
+        };
+
         if (Array.isArray(overrideHandleIds) && overrideHandleIds.length > 0) {
             const directEdge = edges.find(e =>
                 e.source === currentGroup?.id && overrideHandleIds.includes(e.sourceHandle)
             );
-            const pt = toTargetPoint(directEdge);
-            if (pt) return pt;
+            return toTargetPoint(directEdge) || nextSequentialInGroup();
         }
 
         const flowType = currentBlock.flowType || currentBlock.type;
@@ -493,76 +507,81 @@ export class FlowEngine {
                 const handleCandidates = buildChoiceHandleCandidates(currentBlock.id, matchedIndex, matchedOption);
 
                 let edge = edges.find(e =>
-                    e.source === currentGroup?.id && (
-                        handleCandidates.includes(e.sourceHandle) ||
-                        e.label?.startsWith(`${optPrefix} -`) ||
-                        e.label?.startsWith(`${optPrefix}.`) ||
-                        e.label?.startsWith(`${optPrefix} `) ||
-                        (matchedLabel && e.label === matchedLabel)
-                    )
+                    e.source === currentGroup?.id && handleCandidates.includes(e.sourceHandle)
                 );
 
-                // Se há apenas uma saída genérica no grupo (não ligada a outro botão), segue ela
                 if (!edge) {
-                    const genericGroupEdges = edges.filter(e =>
+                    edge = edges.find(e =>
                         e.source === currentGroup?.id &&
-                        (!e.sourceHandle || e.sourceHandle === currentBlock.id || e.sourceHandle === currentGroup?.id)
+                        (!e.sourceHandle || !String(e.sourceHandle).includes('-opt-')) && (
+                            e.label?.startsWith(`${optPrefix} -`) ||
+                            e.label?.startsWith(`${optPrefix}.`) ||
+                            e.label?.startsWith(`${optPrefix} `) ||
+                            (matchedLabel && e.label === matchedLabel)
+                        )
                     );
-                    if (genericGroupEdges.length === 1) {
-                        edge = genericGroupEdges[0];
-                    } else {
-                        const blockEdges = edges.filter(e => e.source === currentGroup?.id && e.sourceHandle?.startsWith(`${currentBlock.id}`));
-                        if (blockEdges.length > matchedIndex) {
-                            edge = blockEdges[matchedIndex];
+                }
+
+                // Se há apenas uma saída genérica no grupo (sem handles -opt- específicos no bloco), segue ela
+                if (!edge) {
+                    const hasExplicitOptionEdges = edges.some(e =>
+                        e.source === currentGroup?.id && String(e.sourceHandle || '').startsWith(`${currentBlock.id}-opt-`)
+                    );
+                    if (!hasExplicitOptionEdges) {
+                        const genericGroupEdges = edges.filter(e =>
+                            e.source === currentGroup?.id &&
+                            (!e.sourceHandle || e.sourceHandle === currentBlock.id || e.sourceHandle === currentGroup?.id)
+                        );
+                        if (genericGroupEdges.length === 1) {
+                            edge = genericGroupEdges[0];
                         }
                     }
                 }
 
-                const pt = toTargetPoint(edge);
-                if (pt) return pt;
+                return toTargetPoint(edge) || nextSequentialInGroup();
             }
+            return null;
         }
 
         // 2. Bloco condicional multi-regras (block.items[] ou legado)
         if (flowType === 'condition') {
             const evalRes = evaluateConditionBlock(currentBlock, variables);
-            let condEdge = edges.find(e =>
-                e.source === currentGroup?.id && (
-                    evalRes.handleIds.includes(e.sourceHandle) ||
-                    (evalRes.matched && ['sim', 'verdadeiro', 'true'].includes((e.label || '').toLowerCase())) ||
-                    (!evalRes.matched && ['não', 'nao', 'senão', 'senao', 'falso', 'false', 'else'].includes((e.label || '').toLowerCase()))
-                )
+            const hasModernHandles = edges.some(e =>
+                e.source === currentGroup?.id && Boolean(e.sourceHandle)
             );
 
+            let condEdge = edges.find(e =>
+                e.source === currentGroup?.id && evalRes.handleIds.includes(e.sourceHandle)
+            );
+
+            if (!condEdge && !hasModernHandles) {
+                condEdge = edges.find(e =>
+                    e.source === currentGroup?.id && (
+                        (evalRes.matched && ['sim', 'verdadeiro', 'true'].includes((e.label || '').toLowerCase())) ||
+                        (!evalRes.matched && ['não', 'nao', 'senão', 'senao', 'falso', 'false', 'else'].includes((e.label || '').toLowerCase()))
+                    )
+                );
+            }
+
             // Somente usa fallback posicional legado se NENHUMA aresta possuir sourceHandle moderno
-            if (!condEdge && (!currentBlock.items || currentBlock.items.length === 0)) {
+            if (!condEdge && !hasModernHandles && (!currentBlock.items || currentBlock.items.length === 0)) {
                 const allCondEdges = edges.filter(e => e.source === currentGroup?.id);
                 condEdge = evalRes.matched ? allCondEdges[0] : (allCondEdges[1] || null);
             }
 
-            const pt = toTargetPoint(condEdge);
-            if (pt) return pt;
+            return toTargetPoint(condEdge) || nextSequentialInGroup();
         }
 
         // 3. Próximo bloco sequencial dentro do mesmo grupo
-        if (currentGroup?.data?.blocks) {
-            const blocks = currentGroup.data.blocks;
-            const idx = blocks.findIndex(b => b.id === currentBlock.id);
-            if (idx !== -1 && idx < blocks.length - 1) {
-                return {
-                    groupId: currentGroup.id,
-                    blockId: blocks[idx + 1].id,
-                    isLegacy: false
-                };
-            }
-        }
+        const seqNext = nextSequentialInGroup();
+        if (seqNext) return seqNext;
 
-        // 4. Último bloco do grupo: segue aresta saindo do bloco ou do grupo (excluindo handles específicos não casados)
+        // 4. Último bloco do grupo: segue aresta saindo do próprio bloco ou saída legada sem sourceHandle específico
         let outgoingEdge = edges.find(e => e.sourceHandle === currentBlock.id);
         if (!outgoingEdge && currentGroup) {
             outgoingEdge = edges.find(e =>
                 e.source === currentGroup.id &&
-                (!e.sourceHandle || (!String(e.sourceHandle).includes('-opt-') && !String(e.sourceHandle).includes('-cond-') && !String(e.sourceHandle).endsWith('-else')))
+                (!e.sourceHandle || e.sourceHandle === currentGroup.id)
             );
         }
 

@@ -4,8 +4,13 @@ import { formatImageAnalysisForAi, isImagePlaceholderText } from './image-analyz
 
 export const EMPTY_AUDIO_PLACEHOLDER = '[Áudio sem fala detectável]';
 
-const DEFAULT_PRIMARY_TRANSCRIPTION_MODEL = 'gemini-3.8-flash';
-const DEFAULT_FALLBACK_TRANSCRIPTION_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_TRANSCRIPTION_MODEL_CANDIDATES = [
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash'
+];
 
 const DEFAULT_TRANSCRIPTION_PROMPT =
     'Você é um sistema especializado em transcrição de áudios em Português. ' +
@@ -17,11 +22,43 @@ const DEFAULT_TRANSCRIPTION_PROMPT =
 
 const MAX_TRANSCRIPTION_AUDIO_BYTES = 12 * 1024 * 1024;
 const AUDIO_FETCH_TIMEOUT_MS = 15000;
-const GEMINI_TRANSCRIPTION_TIMEOUT_MS = 25000;
+const GEMINI_TRANSCRIPTION_TIMEOUT_MS = 22000;
+const MODEL_NOT_FOUND_COOLDOWN_MS = 30 * 60 * 1000;
+const MODEL_DEGRADED_COOLDOWN_MS = 45 * 1000;
+const TRANSCRIPTION_WARN_THROTTLE_MS = 30 * 1000;
 const PERMANENT_MEDIA_HTTP_STATUSES = new Set([400, 404, 410]);
 const MAX_UNAVAILABLE_URL_CACHE = 2000;
 const permanentlyUnavailableMediaUrls = new Map();
 const pendingPermanentStatusByUrl = new Map();
+const modelNotFoundCooldownUntil = new Map();
+const modelDegradedCooldownUntil = new Map();
+const inFlightAudioTranscriptions = new Map();
+let lastTranscriptionOutageWarnAt = 0;
+let suppressedOutageWarnCount = 0;
+
+export function resetAudioTranscriberModelState() {
+    modelNotFoundCooldownUntil.clear();
+    modelDegradedCooldownUntil.clear();
+    inFlightAudioTranscriptions.clear();
+    lastTranscriptionOutageWarnAt = 0;
+    suppressedOutageWarnCount = 0;
+}
+
+function resolveOrderedTranscriptionModels(candidates = DEFAULT_TRANSCRIPTION_MODEL_CANDIDATES) {
+    const now = Date.now();
+    const available = candidates.filter((m) => (modelNotFoundCooldownUntil.get(m) || 0) <= now);
+    const pool = available.length > 0 ? available : [...candidates];
+    const healthy = [];
+    const degraded = [];
+    for (const modelName of pool) {
+        if ((modelDegradedCooldownUntil.get(modelName) || 0) > now) {
+            degraded.push(modelName);
+        } else {
+            healthy.push(modelName);
+        }
+    }
+    return [...healthy, ...degraded];
+}
 
 function markMediaUrlPermanentlyUnavailable(url, status) {
     if (!url) return;
@@ -185,8 +222,8 @@ async function loadAudioBase64({ audioBuffer = null, mediaUrl = '', fetchFn = fe
 }
 
 /**
- * Executa a transcrição de áudio via Gemini (gemini-3.8-flash com fallback para gemini-2.5-flash)
- * usando inlineData (buffer local ou mediaUrl).
+ * Executa a transcrição de áudio via Gemini com cadeia multi-modelo resiliente (flash + flash-lite),
+ * AbortSignal real para evitar conexões HTTP órfãs e cooldown dinâmico em modelos com 404/503/timeout.
  */
 export async function transcribeAudioWithGemini({
     geminiKey,
@@ -195,9 +232,13 @@ export async function transcribeAudioWithGemini({
     mimeType = '',
     fetchFn = fetch,
     generateContentFn = null,
+    genAiFactory = null,
+    modelCandidates = DEFAULT_TRANSCRIPTION_MODEL_CANDIDATES,
+    timeoutMs = GEMINI_TRANSCRIPTION_TIMEOUT_MS,
+    retryDelayMs = 350,
     logger = console
 }) {
-    if (!geminiKey && !generateContentFn) return null;
+    if (!geminiKey && !generateContentFn && !genAiFactory) return null;
     if (!audioBuffer && !mediaUrl) return null;
 
     try {
@@ -215,30 +256,61 @@ export async function transcribeAudioWithGemini({
             const res = await generateContentFn({ contents, mimeType: resolvedMime, base64Audio });
             rawText = typeof res === 'string' ? res : (res?.response?.text?.() || res?.text || '');
         } else {
-            const genAI = new GoogleGenerativeAI(geminiKey);
-            const candidates = [DEFAULT_PRIMARY_TRANSCRIPTION_MODEL, DEFAULT_FALLBACK_TRANSCRIPTION_MODEL];
+            const genAI = typeof genAiFactory === 'function'
+                ? genAiFactory(geminiKey)
+                : new GoogleGenerativeAI(geminiKey);
+            const orderedCandidates = resolveOrderedTranscriptionModels(modelCandidates);
             let lastErr = null;
-            for (const modelName of candidates) {
-                let timeoutHandle;
-                try {
-                    const model = genAI.getGenerativeModel({ model: modelName });
-                    const result = await Promise.race([
-                        model.generateContent(contents),
-                        new Promise((_, reject) => {
-                            timeoutHandle = setTimeout(() => reject(new Error('GEMINI_TRANSCRIPTION_TIMEOUT')), GEMINI_TRANSCRIPTION_TIMEOUT_MS);
-                        })
-                    ]);
-                    rawText = result?.response?.text?.() || '';
-                    if (String(rawText || '').trim()) break;
-                } catch (err) {
-                    lastErr = err;
-                    const msg = String(err?.message || err || '');
-                    if (/401|403|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg)) {
-                        throw err;
+
+            for (const modelName of orderedCandidates) {
+                const maxAttemptsForModel = 1;
+                for (let attempt = 1; attempt <= maxAttemptsForModel; attempt++) {
+                    const abortController = new AbortController();
+                    let timeoutHandle;
+                    let didTimeout = false;
+                    try {
+                        const model = genAI.getGenerativeModel({ model: modelName });
+                        const result = await Promise.race([
+                            model.generateContent(contents, { signal: abortController.signal }),
+                            new Promise((_, reject) => {
+                                timeoutHandle = setTimeout(() => {
+                                    didTimeout = true;
+                                    try { abortController.abort(); } catch (_) {}
+                                    reject(new Error('GEMINI_TRANSCRIPTION_TIMEOUT'));
+                                }, timeoutMs);
+                            })
+                        ]);
+                        rawText = result?.response?.text?.() || '';
+                        if (String(rawText || '').trim()) {
+                            modelDegradedCooldownUntil.delete(modelName);
+                            break;
+                        }
+                    } catch (err) {
+                        const normalizedErr = (didTimeout || err?.name === 'AbortError' || /AbortError|aborted/i.test(String(err?.message || '')))
+                            ? new Error('GEMINI_TRANSCRIPTION_TIMEOUT')
+                            : err;
+                        lastErr = normalizedErr;
+                        const msg = String(normalizedErr?.message || normalizedErr || '');
+
+                        if (/401|403|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg)) {
+                            throw normalizedErr;
+                        }
+                        if (/404|NOT_FOUND|is not found/i.test(msg)) {
+                            modelNotFoundCooldownUntil.set(modelName, Date.now() + MODEL_NOT_FOUND_COOLDOWN_MS);
+                            break;
+                        }
+                        if (/503|429|500|502|504|UNAVAILABLE|high demand|RESOURCE_EXHAUSTED|GEMINI_TRANSCRIPTION_TIMEOUT|fetch failed|ETIMEDOUT|ECONNRESET/i.test(msg)) {
+                            modelDegradedCooldownUntil.set(modelName, Date.now() + MODEL_DEGRADED_COOLDOWN_MS);
+                            if (attempt < maxAttemptsForModel && retryDelayMs > 0) {
+                                await new Promise((r) => setTimeout(r, retryDelayMs));
+                                continue;
+                            }
+                        }
+                    } finally {
+                        clearTimeout(timeoutHandle);
                     }
-                } finally {
-                    clearTimeout(timeoutHandle);
                 }
+                if (String(rawText || '').trim()) break;
             }
             if (!rawText && lastErr) throw lastErr;
         }
@@ -253,7 +325,17 @@ export async function transcribeAudioWithGemini({
             logger?.info?.(`[AudioTranscriber] Áudio indisponível (${err.httpStatus || 400}) ignorado para evitar retentativas em mídia expirada (${mediaUrl || 'mediaUrl'}).`);
             return null;
         }
-        logger?.warn?.(`[AudioTranscriber] Falha ao transcrever áudio (${mediaUrl ? 'mediaUrl' : 'buffer'}): ${err?.message || err}`);
+        const errText = err?.message || String(err);
+        const isTransientApiOutage = /503|429|UNAVAILABLE|high demand|GEMINI_TRANSCRIPTION_TIMEOUT/i.test(errText);
+        const now = Date.now();
+        if (!isTransientApiOutage || (now - lastTranscriptionOutageWarnAt >= TRANSCRIPTION_WARN_THROTTLE_MS)) {
+            const extra = suppressedOutageWarnCount > 0 ? ` (+${suppressedOutageWarnCount} falhas transitórias suprimidas nos últimos 30s)` : '';
+            suppressedOutageWarnCount = 0;
+            if (isTransientApiOutage) lastTranscriptionOutageWarnAt = now;
+            logger?.warn?.(`[AudioTranscriber] Falha ao transcrever áudio (${mediaUrl ? 'mediaUrl' : 'buffer'}): ${errText}${extra}`);
+        } else {
+            suppressedOutageWarnCount++;
+        }
         return null;
     }
 }
@@ -376,65 +458,85 @@ export async function transcribeAndPersistAudioMessage({
         }
     }
 
-    const geminiKey = await resolveKeyFn(supabase, tenantId);
-    if (!geminiKey && !generateContentFn) {
-        logger?.info?.(`[AudioTranscriber] Nenhuma chave Gemini disponível para transcrever áudio do tenant ${tenantId}.`);
-        return { transcription: null, aiText: String(textMessage || '🎵 Áudio'), reusedExisting: false };
+    const dedupTarget = messageId || whatsappMessageId || resolvedMediaUrl || '';
+    const inFlightKey = dedupTarget ? `${tenantId || 'global'}:${dedupTarget}` : '';
+    if (inFlightKey && inFlightAudioTranscriptions.has(inFlightKey)) {
+        return await inFlightAudioTranscriptions.get(inFlightKey);
     }
 
-    const generatedTranscript = await transcribeAudioWithGemini({
-        geminiKey,
-        audioBuffer,
-        mediaUrl: resolvedMediaUrl,
-        mimeType: resolvedMime,
-        fetchFn,
-        generateContentFn,
-        logger
-    });
-
-    if (!generatedTranscript) {
-        const permStatus = resolvedMediaUrl ? pendingPermanentStatusByUrl.get(resolvedMediaUrl) : null;
-        if (resolvedMediaUrl) pendingPermanentStatusByUrl.delete(resolvedMediaUrl);
-        if (permStatus && supabase && (messageId || whatsappMessageId)) {
-            try {
-                const nextMeta = {
-                    ...(existingMediaMetadata || {}),
-                    ...(resolvedMime && !existingMediaMetadata?.mime_type ? { mime_type: resolvedMime } : {}),
-                    transcription_unavailable_url: resolvedMediaUrl,
-                    transcription_error_status: permStatus,
-                    transcription_unavailable_at: new Date().toISOString()
-                };
-                let updQuery = supabase.from('messages').update({ media_metadata: nextMeta });
-                if (messageId) updQuery = updQuery.eq('id', messageId);
-                else {
-                    updQuery = updQuery.eq('whatsapp_message_id', whatsappMessageId);
-                    if (instanceId) updQuery = updQuery.eq('instance_id', instanceId);
-                }
-                await updQuery;
-            } catch (_) {}
+    const runTranscriptionFlow = async () => {
+        const geminiKey = await resolveKeyFn(supabase, tenantId);
+        if (!geminiKey && !generateContentFn) {
+            logger?.info?.(`[AudioTranscriber] Nenhuma chave Gemini disponível para transcrever áudio do tenant ${tenantId}.`);
+            return { transcription: null, aiText: String(textMessage || '🎵 Áudio'), reusedExisting: false };
         }
+
+        const generatedTranscript = await transcribeAudioWithGemini({
+            geminiKey,
+            audioBuffer,
+            mediaUrl: resolvedMediaUrl,
+            mimeType: resolvedMime,
+            fetchFn,
+            generateContentFn,
+            logger
+        });
+
+        if (!generatedTranscript) {
+            const permStatus = resolvedMediaUrl ? pendingPermanentStatusByUrl.get(resolvedMediaUrl) : null;
+            if (resolvedMediaUrl) pendingPermanentStatusByUrl.delete(resolvedMediaUrl);
+            if (permStatus && supabase && (messageId || whatsappMessageId)) {
+                try {
+                    const nextMeta = {
+                        ...(existingMediaMetadata || {}),
+                        ...(resolvedMime && !existingMediaMetadata?.mime_type ? { mime_type: resolvedMime } : {}),
+                        transcription_unavailable_url: resolvedMediaUrl,
+                        transcription_error_status: permStatus,
+                        transcription_unavailable_at: new Date().toISOString()
+                    };
+                    let updQuery = supabase.from('messages').update({ media_metadata: nextMeta });
+                    if (messageId) updQuery = updQuery.eq('id', messageId);
+                    else {
+                        updQuery = updQuery.eq('whatsapp_message_id', whatsappMessageId);
+                        if (instanceId) updQuery = updQuery.eq('instance_id', instanceId);
+                    }
+                    await updQuery;
+                } catch (_) {}
+            }
+            return {
+                transcription: null,
+                aiText: String(textMessage || '🎵 Áudio'),
+                reusedExisting: false,
+                ...(permStatus ? { skippedUnavailable: true, permanentHttpStatus: permStatus } : {})
+            };
+        }
+
+        await persistAudioTranscription({
+            supabase,
+            realtime,
+            tenantId,
+            conversationId,
+            messageId,
+            whatsappMessageId,
+            instanceId,
+            transcription: generatedTranscript
+        });
+
         return {
-            transcription: null,
-            aiText: String(textMessage || '🎵 Áudio'),
-            reusedExisting: false,
-            ...(permStatus ? { skippedUnavailable: true, permanentHttpStatus: permStatus } : {})
+            transcription: generatedTranscript,
+            aiText: formatAudioTranscriptForAi(generatedTranscript, speakerRole),
+            reusedExisting: false
         };
+    };
+
+    if (!inFlightKey) {
+        return await runTranscriptionFlow();
     }
 
-    await persistAudioTranscription({
-        supabase,
-        realtime,
-        tenantId,
-        conversationId,
-        messageId,
-        whatsappMessageId,
-        instanceId,
-        transcription: generatedTranscript
+    const promise = runTranscriptionFlow().finally(() => {
+        if (inFlightAudioTranscriptions.get(inFlightKey) === promise) {
+            inFlightAudioTranscriptions.delete(inFlightKey);
+        }
     });
-
-    return {
-        transcription: generatedTranscript,
-        aiText: formatAudioTranscriptForAi(generatedTranscript, speakerRole),
-        reusedExisting: false
-    };
+    inFlightAudioTranscriptions.set(inFlightKey, promise);
+    return await promise;
 }

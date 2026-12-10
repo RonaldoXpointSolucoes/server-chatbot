@@ -20,6 +20,34 @@ function normalizeJidList(jid, phone) {
 
 export const DEFAULT_HUMAN_CONVERSATION_WINDOW_MS = 30 * 60 * 1000;
 
+export function resolveExpiredTemporaryPauseTargetStatus(currentStatus) {
+    const normalized = String(currentStatus || '').trim().toLowerCase();
+    if (normalized === 'resolved' || normalized === 'closed' || normalized === 'snoozed') {
+        return normalized;
+    }
+    return 'bot';
+}
+
+/**
+ * Avalia se uma pausa temporária (`bot_paused_until`) já venceu e pode ser reativada automaticamente,
+ * preservando travas definitivas (`bot_status === 'paused'` ou ausência de prazo) e guarda de 30min.
+ */
+export function shouldAutoExpireTemporaryPause({
+    conversation = null,
+    contact = null,
+    humanGuard = null,
+    nowMs = Date.now()
+} = {}) {
+    if (!conversation || !contact) return false;
+    if (conversation.ai_paused !== true) return false;
+    if (String(contact.bot_status || '').trim().toLowerCase() === 'paused') return false;
+    if (!contact.bot_paused_until) return false;
+    if (humanGuard?.blocked) return false;
+
+    const pauseExpiryMs = new Date(contact.bot_paused_until).getTime();
+    return Number.isFinite(pauseExpiryMs) && pauseExpiryMs <= nowMs;
+}
+
 /**
  * Avalia no histórico recente da conversa se o atendimento está sob tutela humana:
  * bloqueia respostas automáticas caso um atendente humano tenha enviado mensagem

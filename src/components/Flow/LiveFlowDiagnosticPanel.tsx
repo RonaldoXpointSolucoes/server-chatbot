@@ -27,6 +27,7 @@ import {
   MessageSquare
 } from 'lucide-react';
 import { supabase } from '../../services/supabase';
+import { useChatStore } from '../../store/chatStore';
 import { cn } from '../../lib/utils';
 
 export interface NodeLiveTelemetry {
@@ -719,53 +720,20 @@ export function LiveFlowDiagnosticPanel({
     if (!tenantId) return;
     setUnblockingAll(true);
     try {
-      const nowIso = new Date().toISOString();
+      const res = await useChatStore.getState().bulkResumeAiConversations({
+        tenantId,
+        scope: 'all',
+        includeOpenHuman: true,
+        includeAssignedConversations: true
+      });
 
-      // 1. Atualiza todos os contatos da empresa para bot_status = 'active', bot_paused_until = null
-      await supabase
-        .from('contacts')
-        .update({ bot_status: 'active', bot_paused_until: null })
-        .eq('tenant_id', tenantId);
-
-      // 2. Atualiza todas as conversas abertas/pausadas da empresa para status = 'bot', ai_paused = false
-      const { data: updatedConvs } = await supabase
-        .from('conversations')
-        .update({
-          status: 'bot',
-          ai_paused: false,
-          ai_paused_manually: false,
-          updated_at: nowIso
-        })
-        .eq('tenant_id', tenantId)
-        .or('ai_paused.eq.true,status.eq.open')
-        .select('id, instance_id');
-
-      // 3. Limpa o lock em RAM no servidor para as conversas recentes
-      const recentToClear = (updatedConvs || []).slice(0, 15);
-      await Promise.all(
-        recentToClear.map(async (c) => {
-          await supabase.from('messages').insert({
-            conversation_id: c.id,
-            tenant_id: tenantId,
-            instance_id: c.instance_id || companyInstances[0]?.id || null,
-            direction: 'outgoing',
-            sender_type: 'system',
-            status: 'sent',
-            text_content: `▶️ IA Luna Retomada em Lote via Radar Técnico (${tenantName})`,
-            timestamp: nowIso,
-            raw_payload: { ai_resumed: true, source: 'flow_diagnostic_bulk_unblock' }
-          });
-          await fetch(`${PROD_ENGINE_URL}/api/v1/messages/resume-ai`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId },
-            body: JSON.stringify({ conversationId: c.id, clearOnly: true })
-          }).catch(() => {});
-        })
-      );
+      if (!res.success) {
+        throw new Error(res.error || 'Falha ao desbloquear conversas em lote.');
+      }
 
       window.dispatchEvent(new CustomEvent('toast', {
         detail: {
-          message: `${updatedConvs?.length || pausedConvsCount} conversa(s) liberada(s) para o Fluxo de Bot com sucesso!`,
+          message: `${res.count} conversa(s) liberada(s) para o Fluxo de Bot com sucesso!`,
           type: 'success'
         }
       }));

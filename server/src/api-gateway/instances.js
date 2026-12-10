@@ -18,7 +18,8 @@ import {
 } from '../session-manager/outbound-dispatch-registry.js';
 import outboundDedupGuard, {
     checkDatabaseOutboundDuplicate,
-    normalizeClientMessageId
+    normalizeClientMessageId,
+    resolveFastPathSendBudgetMs
 } from '../session-manager/outbound-dedup-guard.js';
 import crypto from 'node:crypto';
 import multer from 'multer';
@@ -446,11 +447,13 @@ router.get('/instances/:instanceId/ping-whatsapp', requireTenant, async (req, re
 });
 
 router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => {
+    const invokeEnteredAt = Date.now();
     try {
         const { instanceId } = req.params;
         const { method, args, meta: invokeMeta } = req.body;
         const operatorName = typeof invokeMeta?.operatorName === 'string' && invokeMeta.operatorName.trim() ? invokeMeta.operatorName.trim() : null;
         const operatorId = typeof invokeMeta?.operatorId === 'string' && invokeMeta.operatorId.trim() ? invokeMeta.operatorId.trim() : null;
+        const isRetrySend = Boolean(invokeMeta?.isRetry === true || req.body?.isRetry === true);
 
         // Se a instância pertence a outro worker (ex: alpha-worker vs production-worker), encaminha a requisição diretamente ao nó detentor do socket
         if (await forwardInternalInstanceRequest(req, res, instanceId)) {
@@ -619,7 +622,7 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                 let activeSock = isAllowedOnThisNode ? sessionManager.sessions.get(instanceId)?.sock : null;
                 let targetJid = jid;
                 if (targetJid && typeof targetJid === 'string' && !targetJid.endsWith('@g.us')) {
-                    targetJid = await resolveTargetJid(activeSock, jid, req.tenantId);
+                    targetJid = await resolveTargetJid(activeSock, jid, req.tenantId, { onWhatsAppTimeoutMs: 1500 });
                 }
 
                 const isAutomationSend = Boolean(
@@ -657,11 +660,12 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                         messageType,
                         body,
                         mediaUrl,
-                        clientMessageId
+                        clientMessageId,
+                        isRetry: isRetrySend
                     });
                     const dupCheck = ramDup.duplicate
                         ? ramDup
-                        : (clientMessageId
+                        : ((clientMessageId || isRetrySend)
                             ? await checkDatabaseOutboundDuplicate({
                                 supabase,
                                 instanceId,
@@ -669,7 +673,8 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                                 messageType,
                                 body,
                                 mediaUrl,
-                                clientMessageId
+                                clientMessageId,
+                                isRetry: isRetrySend
                             })
                             : ramDup);
 
@@ -778,9 +783,12 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                                 EventProcessor
                             });
                             inFlightSendPromise = Promise.resolve().then(() => sendFn(targetJid, content, fastDispatch.options));
+                            const fastPathBudgetMs = resolveFastPathSendBudgetMs({
+                                elapsedPreFlightMs: Date.now() - invokeEnteredAt
+                            });
                             let fastTimer = null;
                             const timeoutPromise = new Promise((_, reject) => {
-                                fastTimer = setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_SEND')), 12000);
+                                fastTimer = setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_SEND')), fastPathBudgetMs);
                             });
                             try {
                                 sentResult = await Promise.race([inFlightSendPromise, timeoutPromise]);

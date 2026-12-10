@@ -431,3 +431,78 @@ test('uploadFileViaTusResumable envia em chunks de 6MB, reporta progresso e reto
     'https://proj.supabase.co/storage/v1/object/public/chat_media/tenant_1/inst_1/jid/video_celular.mp4'
   );
 });
+
+test('Caso Samuel 13:06->13:07: wa_outgoing_messages ignora CircuitBreaker, preserva clientMessageId em texto restaurado e auto-limpa banner quando mensagem chega via Realtime', async () => {
+  const mod = await import('./mediaUploadResilience.mjs');
+  assert.equal(typeof mod.resolveOutboundAttemptIdentity, 'function');
+  assert.equal(typeof mod.hasOutboundMessageArrivedAfterAttempt, 'function');
+
+  // 1. Outbox idempotente (on_conflict=id) e consulta de confirmação NUNCA podem ser bloqueados pelo CircuitBreaker aberto durante oscilação de rede
+  const outboxUpsertPolicy = resolveSupabaseCircuitPolicy({
+    url: 'https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/wa_outgoing_messages?on_conflict=id',
+    method: 'POST',
+    isOffline: false
+  });
+  assert.equal(outboxUpsertPolicy.shouldBypassBreaker, true, 'Fallback idempotente em wa_outgoing_messages deve furar CircuitBreaker aberto');
+
+  const outboxSelectPolicy = resolveSupabaseCircuitPolicy({
+    url: 'https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/wa_outgoing_messages?select=id%2Cstatus%2Coptions&id=eq.77d30f79-9642-472b-b869-95f7286efd77',
+    method: 'GET',
+    isOffline: false
+  });
+  assert.equal(outboxSelectPolicy.shouldBypassBreaker, true, 'Leitura de confirmação do outbox deve furar CircuitBreaker aberto');
+
+  // 2. Reuso estrito do clientMessageId quando o texto é restaurado após timeout (57s depois, mesmo texto e mesmo contato)
+  const firstId = '77d30f79-9642-472b-b869-95f7286efd77';
+  const t0 = new Date('2026-12-10T16:05:44.000Z').getTime();
+  const failedAttempt = {
+    contactId: 'contact-samuel',
+    text: 'Combinado então Samuel obrigado.',
+    clientMessageId: firstId,
+    startedAtMs: t0
+  };
+
+  const retry57sLater = mod.resolveOutboundAttemptIdentity({
+    previousFailedAttempt: failedAttempt,
+    contactId: 'contact-samuel',
+    text: '  Combinado então Samuel obrigado.  ',
+    nowMs: t0 + 57_000
+  });
+  assert.equal(retry57sLater.clientMessageId, firstId, 'Retry do texto restaurado DEVE reutilizar o mesmo clientMessageId');
+  assert.equal(retry57sLater.isRetry, true);
+
+  // Se o operador alterou o texto para uma frase diferente, gera novo UUID e isRetry=false
+  const editedTextAttempt = mod.resolveOutboundAttemptIdentity({
+    previousFailedAttempt: failedAttempt,
+    contactId: 'contact-samuel',
+    text: 'Combinado Samuel, te ligo às 15h.',
+    nowMs: t0 + 57_000
+  });
+  assert.notEqual(editedTextAttempt.clientMessageId, firstId);
+  assert.equal(editedTextAttempt.isRetry, false);
+
+  // 3. Reconciliação Realtime: quando a bolha "*Arthur de Sousa Santana:*\n\nCombinado então Samuel obrigado." chega no chat, reconhece entrega e limpa banner + campo!
+  const arrivedCheck = mod.hasOutboundMessageArrivedAfterAttempt({
+    messages: [
+      {
+        id: 'old-msg-0958',
+        sender: 'human',
+        status: 'read',
+        text: '*Arthur de Sousa Santana:*\n\nOlá Samuel tudo bem? Bom dia.',
+        timestamp: new Date('2026-12-10T12:58:00.000Z')
+      },
+      {
+        id: '3EB0C86DBA3F996966D1E0',
+        whatsapp_id: '3EB0C86DBA3F996966D1E0',
+        sender: 'human',
+        status: 'sent',
+        text: '*Arthur de Sousa Santana:*\n\nCombinado então Samuel obrigado.',
+        timestamp: new Date('2026-12-10T16:06:04.000Z')
+      }
+    ],
+    targetText: 'Combinado então Samuel obrigado.',
+    attemptStartedAtMs: t0
+  });
+  assert.equal(arrivedCheck.arrived, true);
+  assert.equal(arrivedCheck.messageId, '3EB0C86DBA3F996966D1E0');
+});

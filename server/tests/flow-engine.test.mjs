@@ -535,3 +535,76 @@ test('FlowEngine quebra imediatamente loop infinito de Jump sem pausa e ciclo de
     assert.equal(mockDb.tables.conversation_states[0].status, 'FINISHED');
     assert.ok(mockDb.tables.execution_logs.some((l) => l.action_taken === 'LOOP_ABORTED'));
 });
+
+test('FlowEngine segue redirecionamento de seta (Opção 1 -> Finalização) e NUNCA vaza para outra porta quando uma seta de botão/condição/AB é desconectada', async () => {
+    const engine = new FlowEngine({ supabase: createMockSupabase(), sleep: async () => {} });
+
+    const op1Group = {
+        id: 'group-57de',
+        type: 'typebot_group',
+        data: { blocks: [{ id: 'blk-rodizio-1', flowType: 'send_message', text: 'Rodízio Tradicional' }] }
+    };
+    const choiceGroup = {
+        id: 'group-8295',
+        type: 'typebot_group',
+        data: {
+            blocks: [{
+                id: 'blk-choice',
+                flowType: 'buttons',
+                text: 'O que deseja fazer agora?',
+                options: ['Retornar ao menu', 'Finalizar a conversa']
+            }]
+        }
+    };
+    const condGroup = {
+        id: 'group-cond',
+        type: 'typebot_group',
+        data: {
+            blocks: [{
+                id: 'blk-cond',
+                flowType: 'condition',
+                items: [{ id: 'item-sim', varName: 'vip', operator: '=', value: 'sim' }]
+            }]
+        }
+    };
+    const abGroup = {
+        id: 'group-ab',
+        type: 'typebot_group',
+        data: {
+            blocks: [{ id: 'blk-ab', flowType: 'ab_test', splitA: 50 }]
+        }
+    };
+    const endGroup = {
+        id: 'group-5b74',
+        type: 'typebot_group',
+        data: { blocks: [{ id: 'blk-end', flowType: 'send_message', text: 'Obrigado por entrar contato!' }] }
+    };
+    const allNodes = [op1Group, choiceGroup, condGroup, abGroup, endGroup];
+
+    // 1. Seta redirecionada de Opção 1 direto para Finalização da conversa (sem excluir Nó de escolha)
+    const redirectedEdges = [
+        { source: 'group-57de', sourceHandle: 'blk-rodizio-1', target: 'group-5b74', targetHandle: 'group-5b74-in' },
+        { source: 'group-8295', sourceHandle: 'blk-choice-opt-1', target: 'group-5b74', targetHandle: 'group-5b74-in', label: '2 - Finalizar a conversa' }
+    ];
+    const nextFromOp1 = engine.resolveNextPoint(allNodes, redirectedEdges, op1Group, op1Group.data.blocks[0]);
+    assert.equal(nextFromOp1?.groupId, 'group-5b74');
+    assert.equal(nextFromOp1?.blockId, 'blk-end');
+
+    // 2. Botão 1 ("Retornar ao menu") desconectado enquanto Botão 2 está ligado -> escolher "1" deve encerrar (null) e NUNCA cair na seta do Botão 2!
+    const nextFromDisconnectedBtn1 = engine.resolveNextPoint(allNodes, redirectedEdges, choiceGroup, choiceGroup.data.blocks[0], '1');
+    assert.equal(nextFromDisconnectedBtn1, null, 'Botão 1 desconectado não pode roubar a seta do Botão 2');
+
+    // 3. Condição com "Senão" desconectado e "SE vip = sim" conectado -> quando vip = 'nao', deve retornar null e NUNCA cair no item-sim!
+    const condEdges = [
+        { source: 'group-cond', sourceHandle: 'item-sim', target: 'group-5b74', targetHandle: 'group-5b74-in' }
+    ];
+    const nextFromDisconnectedElse = engine.resolveNextPoint(allNodes, condEdges, condGroup, condGroup.data.blocks[0], '', { vip: 'nao' });
+    assert.equal(nextFromDisconnectedElse, null, 'Ramo Senão desconectado não pode vazar para a seta SE (item.id)');
+
+    // 4. AB Test com Ramo A (-a) desconectado e Ramo B (-b) conectado -> quando cai em A, deve retornar null e NUNCA vazar para B!
+    const abEdges = [
+        { source: 'group-ab', sourceHandle: 'blk-ab-b', target: 'group-5b74', targetHandle: 'group-5b74-in' }
+    ];
+    const nextFromDisconnectedBranchA = engine.resolveNextPoint(allNodes, abEdges, abGroup, abGroup.data.blocks[0], '', {}, ['blk-ab-a']);
+    assert.equal(nextFromDisconnectedBranchA, null, 'Ramo A desconectado não pode vazar para o Ramo B');
+});

@@ -53,6 +53,7 @@ import {
   Building2,
   Ticket,
   Monitor,
+  Play,
   BrainCircuit,
   Scale,
   AlertTriangle
@@ -1955,6 +1956,24 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               );
             })()}
 
+            <button 
+              className="w-full text-left px-4 py-2.5 text-sm font-semibold text-teal-300 bg-teal-500/10 hover:bg-teal-500/20 transition-colors flex items-start gap-2.5 border-b border-[#2a3942] cursor-pointer"
+              onClick={(e) => {
+                 e.stopPropagation();
+                 const targetId = instanceContextMenu.id;
+                 setInstanceContextMenu(null);
+                 useChatStore.getState().openBulkResumeAiModal({
+                   instanceIds: [targetId],
+                   initialScope: 'all'
+                 });
+              }}
+            >
+              <Play size={15} className="text-teal-400 shrink-0 mt-0.5 fill-teal-400/30" />
+              <div className="flex flex-col min-w-0">
+                <span className="leading-tight">Despausar Clientes desta Caixa</span>
+                <span className="text-[10px] font-normal text-teal-300/75 leading-tight mt-0.5">Retomar I.A em lote nesta caixa</span>
+              </div>
+            </button>
             <button 
               className="w-full text-left px-4 py-2.5 text-sm font-semibold text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 transition-colors flex items-start gap-2.5 border-b border-[#2a3942] mb-1 cursor-pointer"
               onClick={(e) => {

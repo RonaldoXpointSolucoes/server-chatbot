@@ -81,6 +81,9 @@ export interface FlowActionsContextType {
     setSelectedBlockId: (id: string | null) => void;
     onOpenBlockInstructions?: (flowType: string) => void;
     onGenerateBlockExample?: (flowType: string) => void;
+    onOpenEdgeRedirectMenu?: (edgeId: string, anchorPos?: { x: number; y: number }) => void;
+    onDeleteEdge?: (edgeId: string) => void;
+    activeRedirectEdgeId?: string | null;
     telemetryByGroup?: Record<string, any>;
     telemetryByBlock?: Record<string, any>;
 }

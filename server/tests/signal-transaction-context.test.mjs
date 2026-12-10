@@ -81,3 +81,114 @@ test('recreating 200 sockets does not add 200 Node 20 async hooks', async () => 
     }
     assert.ok(countContexts() <= before + 1, 'AsyncLocalStorage hooks accumulated after socket recreation');
 });
+
+test('decryptGroupMessage resolve SenderKey via participantAlt/lidMapping (PN <-> LID) e nao emite falso erro de rollback em miss de sessao', async () => {
+    const { makeLibSignalRepository } = await import('../../baileys-core/lib/Signal/libsignal.js');
+    const { DECRYPTION_RETRY_CONFIG } = await import('../../baileys-core/lib/Utils/decode-wa-message.js');
+    const { initAuthCreds } = await import('../../baileys-core/lib/Utils/auth-utils.js');
+
+    // 1. DECRYPTION_RETRY_CONFIG deve reconhecer erros de SenderKey de grupo como sessionRecordErrors
+    assert.ok(
+        DECRYPTION_RETRY_CONFIG.sessionRecordErrors.includes('No session found to decrypt message'),
+        'DECRYPTION_RETRY_CONFIG.sessionRecordErrors deve incluir "No session found to decrypt message"'
+    );
+
+    const errorLogs = [];
+    const debugLogs = [];
+    const trackedLogger = {
+        trace() {},
+        debug(obj, msg) { debugLogs.push({ obj, msg }); },
+        info() {},
+        warn() {},
+        error(obj, msg) { errorLogs.push({ obj, msg }); }
+    };
+
+    // Cria repositorio do remetente (Alice) e do receptor (Nosso Bot)
+    const makeRepo = () => {
+        const values = {};
+        const rawKeys = {
+            async get(type, ids) {
+                return Object.fromEntries(ids.filter(id => values[type]?.[id] != null).map(id => [id, values[type][id]]));
+            },
+            async set(data) {
+                for (const [type, entries] of Object.entries(data)) {
+                    values[type] ||= {};
+                    for (const [k, v] of Object.entries(entries)) {
+                        if (v === null) delete values[type][k];
+                        else values[type][k] = v;
+                    }
+                }
+            }
+        };
+        const keys = addTransactionCapability(rawKeys, trackedLogger, { maxCommitRetries: 1, delayBetweenTriesMs: 0 });
+        const creds = initAuthCreds();
+        const repo = makeLibSignalRepository({ creds, keys }, trackedLogger);
+        return { repo, values, keys };
+    };
+
+    const groupJid = '120363025831001595@g.us';
+    const alicePn = '5519971070904@s.whatsapp.net';
+    const aliceLid = '235119981912156@lid';
+
+    const alice = makeRepo();
+    const bot = makeRepo();
+
+    // Alice cria grupo + skdm usando seu PN antes da migracao LID do grupo
+    const plaintext = Buffer.from('Mensagem importante no grupo comercial', 'utf-8');
+    const { ciphertext, senderKeyDistributionMessage } = await alice.repo.encryptGroupMessage({
+        group: groupJid,
+        meId: alicePn,
+        data: plaintext
+    });
+
+    // Bot processou anteriormente a SenderKeyDistributionMessage de Alice sob o PN dela
+    await bot.repo.processSenderKeyDistributionMessage({
+        authorJid: alicePn,
+        item: {
+            groupId: groupJid,
+            axolotlSenderKeyDistributionMessage: senderKeyDistributionMessage
+        }
+    });
+
+    // Agora o WhatsApp entrega a mensagem skmsg enderecada por LID com participantAlt = PN
+    const decrypted = await bot.repo.decryptGroupMessage({
+        group: groupJid,
+        authorJid: aliceLid,
+        authorAltJid: alicePn,
+        msg: ciphertext
+    });
+
+    assert.equal(Buffer.from(decrypted).toString('utf-8'), 'Mensagem importante no grupo comercial');
+    assert.equal(errorLogs.length, 0, 'Nao deve emitir nenhum logger.error quando fallback PN<->LID recupera SenderKey');
+
+    // Mensagem seguinte de Alice enviada apenas com LID (sem participantAlt) tambem deve descriptografar pois a SenderKey foi migrada/persistida para o LID
+    const { ciphertext: ciphertext2 } = await alice.repo.encryptGroupMessage({
+        group: groupJid,
+        meId: alicePn,
+        data: Buffer.from('Segunda mensagem em LID puro', 'utf-8')
+    });
+    const decrypted2 = await bot.repo.decryptGroupMessage({
+        group: groupJid,
+        authorJid: aliceLid,
+        msg: ciphertext2
+    });
+    assert.equal(Buffer.from(decrypted2).toString('utf-8'), 'Segunda mensagem em LID puro');
+
+    // 2. Quando um participante inédito realmente ainda não enviou skdm (miss legítimo de SenderKey antes do retry receipt):
+    // deve rejeitar para acionar sendRetryRequest, MAS NÃO deve logar logger.error('transaction failed, rolling back')
+    errorLogs.length = 0;
+    await assert.rejects(
+        bot.repo.decryptGroupMessage({
+            group: groupJid,
+            authorJid: '999888777666555@lid',
+            authorAltJid: '5511988887777@s.whatsapp.net',
+            msg: ciphertext
+        }),
+        /No session found to decrypt message/
+    );
+    assert.equal(
+        errorLogs.filter(e => String(e.msg || '').includes('transaction failed, rolling back')).length,
+        0,
+        'Miss somente-leitura de SenderKey nao deve gerar falso [ERROR] transaction failed, rolling back'
+    );
+});

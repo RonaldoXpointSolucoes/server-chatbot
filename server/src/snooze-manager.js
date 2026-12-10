@@ -1,5 +1,10 @@
 import { supabase, isTransientSupabaseError, nodeSupabaseCircuitBreaker, retryWithBackoff } from './supabase.js';
 import { buildOutboxRowFromScheduled } from './session-manager/outbox-classifier.js';
+import {
+  fetchRecentHumanConversationGuard,
+  shouldAutoExpireTemporaryPause,
+  resolveExpiredTemporaryPauseTargetStatus
+} from './automation-worker/human-pause.js';
 
 class SnoozeManager {
   constructor() {
@@ -64,8 +69,9 @@ class SnoozeManager {
         this.wasOffline = false;
       }
 
-      // Processar também mensagens agendadas do WhatsApp (public.scheduled_messages)
+      // Processar também mensagens agendadas e expiração de pausas temporárias vencidas da IA
       await this.checkDueScheduledMessages(now);
+      await this.checkExpiredTemporaryAiPauses(now);
 
       if (!expiredConvs || expiredConvs.length === 0) {
         return;
@@ -207,6 +213,72 @@ class SnoozeManager {
     } catch (err) {
       if (!isTransientSupabaseError(err)) {
         console.warn('[SnoozeManager/ScheduledMsg] Aviso ao checar mensagens agendadas:', err?.message || err);
+      }
+    }
+  }
+
+  /**
+   * Varre pausas temporárias (`contacts.bot_paused_until <= now`) que já venceram,
+   * liberando as conversas vinculadas (quando fora da janela de 30m humana) para que a UI e a IA reflitam o retorno no horário exato.
+   */
+  async checkExpiredTemporaryAiPauses(nowIso = new Date().toISOString()) {
+    try {
+      const nowMs = new Date(nowIso).getTime();
+      const { data: expiredContacts, error } = await supabase
+        .from('contacts')
+        .select('id, tenant_id, bot_status, bot_paused_until')
+        .not('bot_paused_until', 'is', null)
+        .neq('bot_status', 'paused')
+        .lte('bot_paused_until', nowIso)
+        .limit(50);
+
+      if (error || !expiredContacts || expiredContacts.length === 0) return;
+
+      const contactIds = expiredContacts.map((c) => c.id).filter(Boolean);
+      const contactById = new Map(expiredContacts.map((c) => [c.id, c]));
+
+      const { data: pausedConvs } = await supabase
+        .from('conversations')
+        .select('id, tenant_id, instance_id, contact_id, status, ai_paused, ai_paused_manually')
+        .in('contact_id', contactIds)
+        .eq('ai_paused', true);
+
+      const contactsStillBlocked = new Set();
+
+      for (const conv of pausedConvs || []) {
+        const contact = contactById.get(conv.contact_id);
+        if (!contact) continue;
+        const humanGuard = await fetchRecentHumanConversationGuard({
+          supabase,
+          conversationId: conv.id,
+          nowMs
+        });
+        if (!shouldAutoExpireTemporaryPause({ conversation: conv, contact, humanGuard, nowMs })) {
+          contactsStillBlocked.add(conv.contact_id);
+          continue;
+        }
+        const nextStatus = resolveExpiredTemporaryPauseTargetStatus(conv.status);
+        await supabase
+          .from('conversations')
+          .update({
+            ai_paused: false,
+            ai_paused_manually: false,
+            status: nextStatus,
+            updated_at: nowIso
+          })
+          .eq('id', conv.id);
+      }
+
+      const contactIdsToClear = contactIds.filter((id) => !contactsStillBlocked.has(id));
+      if (contactIdsToClear.length > 0) {
+        await supabase
+          .from('contacts')
+          .update({ bot_paused_until: null })
+          .in('id', contactIdsToClear);
+      }
+    } catch (err) {
+      if (!isTransientSupabaseError(err)) {
+        console.warn('[SnoozeManager/TempAiPause] Aviso ao expirar pausas temporárias:', err?.message || err);
       }
     }
   }

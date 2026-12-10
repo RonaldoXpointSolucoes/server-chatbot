@@ -95,8 +95,8 @@ export const sendNativeMessage = async (
   number: string, 
   text: string, 
   apiKey: string,
-  timeoutMs = 20000,
-  meta?: { operatorName?: string; operatorId?: string; clientMessageId?: string }
+  timeoutMs = 25000,
+  meta?: { operatorName?: string; operatorId?: string; clientMessageId?: string; isRetry?: boolean }
 ) => {
   const apiUrl = getInstanceApiUrl(instanceId);
   const startTime = Date.now();

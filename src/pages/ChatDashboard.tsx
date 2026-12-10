@@ -29,6 +29,7 @@ import { InboxDeepAnalysisModal } from '../components/modals/InboxDeepAnalysisMo
 import { ScheduleMessageModal, ContactScheduledMessagesBar, ScheduledMessageRow } from '../components/modals/ScheduleMessageModal';
 import { invokeBaileysAction, getInstanceApiUrl } from '../services/whatsappEngine';
 import { shouldPreserveHumanAiPauseOnResolve } from '../utils/aiPause.mjs';
+import { isLocalContactAiPaused, isTemporaryPauseUiExpired } from '../utils/bulkAiResume.mjs';
 import { shouldIgnoreRapidStatusAction } from '../utils/conversationFieldUpdate.mjs';
 import clsx from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -37,7 +38,13 @@ import { geminiService } from '../services/geminiService';
 import { useScheduleMonitor } from '../hooks/useScheduleMonitor';
 import { useXPointRemoteBridge, resolveContactRemoteContext } from '../hooks/useXPointRemoteBridge';
 import { convertClipboardToWhatsAppFormat, formatStructuredPlainText, hasWhatsAppRichFormatting } from '../utils/whatsappRichText';
-import { classifyUploadFailure, resolveMediaTypeFromFile, runFileUploadQueue } from '../utils/mediaUploadResilience.mjs';
+import {
+  classifyUploadFailure,
+  hasOutboundMessageArrivedAfterAttempt,
+  resolveMediaTypeFromFile,
+  resolveOutboundAttemptIdentity,
+  runFileUploadQueue
+} from '../utils/mediaUploadResilience.mjs';
 import { isPlaceholderContactName, sanitizeContactNameValue } from '../utils/contactName.mjs';
 import {
   SearchScopeType,
@@ -2332,6 +2339,33 @@ export default function ChatDashboard() {
     return uniqueKeys.size;
   }, [contacts, isContactOpenTicket, filterType, agents]);
 
+  const pausedChatsCountInChannel = React.useMemo(() => {
+    const uniqueKeys = new Set<string>();
+    for (const c of contacts) {
+      if (!isMatchingChannel(c) || !isLocalContactAiPaused(c)) continue;
+      const key = getUniquePersonKey(c) || c.id;
+      uniqueKeys.add(key);
+    }
+    return uniqueKeys.size;
+  }, [contacts, isMatchingChannel]);
+
+  const handleOpenBulkResumeAiModal = React.useCallback(() => {
+    const resolveToken = (token?: string | null) => {
+      if (!token || token === 'all') return null;
+      return instanceCache.getId(token) || token;
+    };
+    const scopedIds =
+      selectedChannelFilters && selectedChannelFilters.length > 0
+        ? (selectedChannelFilters.map(resolveToken).filter(Boolean) as string[])
+        : activeChannelFilter
+          ? ([resolveToken(activeChannelFilter)].filter(Boolean) as string[])
+          : null;
+    useChatStore.getState().openBulkResumeAiModal({
+      instanceIds: scopedIds && scopedIds.length > 0 ? scopedIds : null,
+      initialScope: 'all'
+    });
+  }, [selectedChannelFilters, activeChannelFilter]);
+
   const getRemainingSnoozeText = (dateStr: string) => {
     const diff = new Date(dateStr).getTime() - Date.now();
     if (diff <= 0) return 'reabrendo';
@@ -2489,6 +2523,9 @@ export default function ChatDashboard() {
             }
             if (filterType === 'mine') {
                 if (!currentAgentForFilter || !c.assigned_to?.split(',').includes(currentAgentForFilter.id)) return false;
+            }
+            if (filterType === 'ai_paused' && !isLocalContactAiPaused(c)) {
+                return false;
             }
         }
 
@@ -2648,14 +2685,21 @@ export default function ChatDashboard() {
     }
   }, [inputText]);
 
-  // Estado para Banner de Erro no Envio com Restauração Instantânea (Padrão ChatGPT)
+  // Estado para Banner de Erro no Envio com Restauração Instantânea (Padrão ChatGPT) e preservação de Idempotência
   const [sendErrorBanner, setSendErrorBanner] = useState<{
     text: string;
     error: string;
     contactId: string;
     instanceName?: string;
     timestamp: number;
+    startedAtMs?: number;
     diagnostic?: any;
+  } | null>(null);
+  const pendingOutboundRetryRef = useRef<{
+    contactId: string;
+    text: string;
+    clientMessageId: string;
+    startedAtMs: number;
   } | null>(null);
   const [showSendDiagnosticModal, setShowSendDiagnosticModal] = useState(false);
   const [isSendingViaOutboxFallback, setIsSendingViaOutboxFallback] = useState(false);
@@ -3750,6 +3794,41 @@ export default function ChatDashboard() {
       useChatStore.setState({ activeChatId: null, activeTicket: null });
     }
   }, [activeChatId, activeChat, draftNewChat, isOpeningNotificationChat]);
+
+  // Reconciliação Reativa Pós-Timeout: Se o servidor concluiu o envio em voo logo após o corte de timeout HTTP do navegador
+  // e a bolha oficial chegou via Realtime na conversa, fecha automaticamente o banner de erro e limpa o texto restaurado
+  // idêntico no campo para impedir que o operador reenvie a mesma mensagem duplicada.
+  useEffect(() => {
+    if (!sendErrorBanner || !activeChat || sendErrorBanner.contactId !== activeChatId) return;
+    const check = hasOutboundMessageArrivedAfterAttempt({
+      messages: activeChat.messages || [],
+      targetText: sendErrorBanner.text,
+      attemptStartedAtMs: sendErrorBanner.startedAtMs || (sendErrorBanner.timestamp - 30000),
+      clientMessageId: sendErrorBanner.diagnostic?.clientMessageId || ''
+    });
+    if (!check.arrived) return;
+
+    const restoredText = (sendErrorBanner.text || '').trim();
+    pendingOutboundRetryRef.current = null;
+    setSendErrorBanner(null);
+
+    if (restoredText && inputText.trim() === restoredText) {
+      setInputText('');
+      if (textareaRef.current) {
+        textareaRef.current.value = '';
+        textareaRef.current.style.height = 'auto';
+      }
+      if (activeChatId) draftsRef.current[activeChatId] = '';
+    }
+
+    window.dispatchEvent(new CustomEvent('toast', {
+      detail: {
+        message: 'Mensagem confirmada e entregue no WhatsApp!',
+        type: 'success',
+        duration: 3500
+      }
+    }));
+  }, [activeChat?.messages, activeChatId, sendErrorBanner, inputText]);
 
   // Sincronização em tempo real do contato ativo com a ponte bidirecional XPoint Remote (somente quando habilitado para a empresa)
   const {
@@ -5073,8 +5152,25 @@ export default function ChatDashboard() {
           setQuickReplyToast({ shortcut: mediaInfo.cannedResponseType === 'TUTORIAL' ? 'Tutorial' : 'Mídia', type: 'sent' });
           setTimeout(() => setQuickReplyToast(null), 3500);
         } else {
+          // Reutiliza o mesmo clientMessageId se este envio for um retry do texto restaurado após timeout/oscilação
+          const attemptIdentity = resolveOutboundAttemptIdentity({
+            previousFailedAttempt: pendingOutboundRetryRef.current,
+            contactId: activeChatId,
+            text: finalMessageText
+          });
+          pendingOutboundRetryRef.current = {
+            contactId: activeChatId,
+            text: finalMessageText,
+            clientMessageId: attemptIdentity.clientMessageId,
+            startedAtMs: attemptIdentity.startedAtMs
+          };
           // Envia aguardando a finalização para manter a trava segura
-          await sendHumanMessage(activeChatId, finalMessageText, properTargetInstance as string);
+          await sendHumanMessage(activeChatId, finalMessageText, properTargetInstance as string, {
+            clientMessageId: attemptIdentity.clientMessageId,
+            isRetry: attemptIdentity.isRetry,
+            attemptStartedAtMs: attemptIdentity.startedAtMs
+          });
+          pendingOutboundRetryRef.current = null;
         }
 
         // Sucesso: fecha qualquer banner de erro pendente desta conversa
@@ -5115,9 +5211,20 @@ export default function ChatDashboard() {
 
       // Ativa o banner elegante de alerta e reenvio com enriquecimento diagnóstico
       const diag = error?.diagnostic;
+      const preservedClientMsgId = diag?.clientMessageId || pendingOutboundRetryRef.current?.clientMessageId;
+      const preservedStartedAtMs = diag?.attemptStartedAtMs || pendingOutboundRetryRef.current?.startedAtMs || Date.now();
+      if (preservedClientMsgId) {
+        pendingOutboundRetryRef.current = {
+          contactId: activeChatId,
+          text: savedTextToSend,
+          clientMessageId: preservedClientMsgId,
+          startedAtMs: preservedStartedAtMs
+        };
+      }
       let displayError = error?.message || 'Falha de comunicação com o WhatsApp';
       if (diag?.code === 'TIMEOUT') {
-        displayError = 'Tempo limite esgotado: o servidor Baileys demorou mais de 12s para responder.';
+        const elapsedSec = diag?.durationMs ? Math.round(diag.durationMs / 1000) : 25;
+        displayError = `Tempo limite esgotado: o servidor Baileys demorou mais de ${elapsedSec}s para responder.`;
       } else if (diag?.code === 'NETWORK_ERROR' || error?.message === 'Failed to fetch') {
         displayError = 'Servidor WhatsApp inacessível no momento (VPS offline ou rede oscilando).';
       } else if (error?.message === 'whatsapp_offline' || diag?.code === 'INSTANCE_DISCONNECTED') {
@@ -5130,14 +5237,18 @@ export default function ChatDashboard() {
         contactId: activeChatId,
         instanceName: properTargetInstance as string,
         timestamp: Date.now(),
-        diagnostic: diag || {
-          code: error?.code || (error?.message === 'Failed to fetch' ? 'NETWORK_ERROR' : 'UNKNOWN'),
-          reason: displayError,
-          durationMs: error?.durationMs || 0,
-          url: error?.targetUrl || '',
-          instanceId: properTargetInstance,
-          targetNumber: activeChat?.phone || '',
-          timestamp: new Date().toISOString()
+        startedAtMs: preservedStartedAtMs,
+        diagnostic: {
+          ...(diag || {
+            code: error?.code || (error?.message === 'Failed to fetch' ? 'NETWORK_ERROR' : 'UNKNOWN'),
+            reason: displayError,
+            durationMs: error?.durationMs || 0,
+            url: error?.targetUrl || '',
+            instanceId: properTargetInstance,
+            targetNumber: activeChat?.phone || '',
+            timestamp: new Date().toISOString()
+          }),
+          ...(preservedClientMsgId ? { clientMessageId: preservedClientMsgId } : {})
         }
       });
     } finally {
@@ -5163,7 +5274,10 @@ export default function ChatDashboard() {
         throw new Error('Instância ou contato não mapeados para envio via outbox.');
       }
 
-      const clientMsgId = sendErrorBanner?.diagnostic?.clientMessageId || generateClientMessageId();
+      const clientMsgId =
+        sendErrorBanner?.diagnostic?.clientMessageId ||
+        pendingOutboundRetryRef.current?.clientMessageId ||
+        generateClientMessageId();
       const { error: outboxErr } = await supabase
         .from('wa_outgoing_messages')
         .upsert({
@@ -5180,11 +5294,18 @@ export default function ChatDashboard() {
 
       if (outboxErr) throw outboxErr;
 
-      const mockId = `EDGE_${clientMsgId.replace(/-/g, '')}`;
+      const { data: existingOutbox } = await supabase
+        .from('wa_outgoing_messages')
+        .select('id, status, options')
+        .eq('id', clientMsgId)
+        .maybeSingle();
 
-      // Registra em messages
+      const alreadySentWaId = existingOutbox?.status === 'sent' ? existingOutbox?.options?.messageId : null;
+      const mockId = alreadySentWaId || `EDGE_${clientMsgId.replace(/-/g, '')}`;
+
+      // Só registra placeholder 'pending' se o servidor ainda não tiver confirmado o envio no Fast-Path
       const targetConvId = activeChat.conv_id || activeChatId;
-      if (targetConvId) {
+      if (targetConvId && !alreadySentWaId) {
         supabase.from('messages').upsert({
           conversation_id: targetConvId,
           tenant_id: tenantInfo.id,
@@ -5203,30 +5324,33 @@ export default function ChatDashboard() {
           },
           timestamp: new Date().toISOString()
         }, { onConflict: 'whatsapp_message_id' }).catch(() => {});
+
+        useChatStore.getState().addMessageLocally(activeChatId, {
+          id: mockId,
+          whatsapp_id: mockId,
+          text: textToQueue,
+          sender: 'human',
+          status: 'pending',
+          timestamp: new Date()
+        });
       }
 
-      // Adiciona localmente como 'pending'
-      useChatStore.getState().addMessageLocally(activeChatId, {
-        id: mockId,
-        whatsapp_id: mockId,
-        text: textToQueue,
-        sender: 'human',
-        status: 'pending',
-        timestamp: new Date()
-      });
-
-      // Limpa input e fecha banner
+      // Limpa input, retry ref e fecha banner
+      pendingOutboundRetryRef.current = null;
       setInputText('');
       if (textareaRef.current) {
         textareaRef.current.value = '';
         textareaRef.current.style.height = 'auto';
       }
+      if (activeChatId) draftsRef.current[activeChatId] = '';
       setSendErrorBanner(null);
       setShowSendDiagnosticModal(false);
 
       window.dispatchEvent(new CustomEvent('toast', {
         detail: {
-          message: 'Mensagem inserida na fila de saída do banco com sucesso! O envio será processado automaticamente.',
+          message: alreadySentWaId
+            ? 'Mensagem já confirmada e entregue pelo WhatsApp!'
+            : 'Mensagem inserida na fila de saída do banco com sucesso! O envio será processado automaticamente.',
           type: 'success',
           duration: 5000
         }
@@ -7552,6 +7676,24 @@ export default function ChatDashboard() {
                       <CheckCheck size={18} className="text-[#00a884]" />
                       <span className="text-[15px] text-[#3b4a54] dark:text-[#d1d7db]">Marcar todas lidas</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveDropdown(null);
+                        handleOpenBulkResumeAiModal();
+                      }}
+                      className="w-full text-left px-5 py-3 hover:bg-emerald-500/10 dark:hover:bg-emerald-500/10 flex items-center justify-between gap-2 border-t border-gray-100 dark:border-[#304046] cursor-pointer"
+                    >
+                      <span className="flex items-center gap-3">
+                        <Play size={17} className="text-emerald-500 fill-emerald-500/20" />
+                        <span className="text-[15px] font-medium text-[#3b4a54] dark:text-[#d1d7db]">Despausar I.A em Lote</span>
+                      </span>
+                      {pausedChatsCountInChannel > 0 && (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                          {pausedChatsCountInChannel}
+                        </span>
+                      )}
+                    </button>
                     {isDevLoggerEnabled && (
                       <a href="/swagger/teste.html" target="_blank" rel="noopener noreferrer" className="w-full text-left px-5 py-3 hover:bg-[#f5f6f6] dark:hover:bg-[#111b21] flex items-center gap-3 border-t border-gray-100 dark:border-[#304046]">
                         <Terminal size={18} className="text-blue-500" />
@@ -8541,6 +8683,19 @@ export default function ChatDashboard() {
                     className={cn("px-3 py-1.5 rounded-full text-xs font-semibold transition-all whitespace-nowrap flex items-center gap-1 border active:scale-95", filterType === 'blocked' ? "bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/35" : "bg-white/80 dark:bg-[#111b21]/75 text-[#54656f] dark:text-[#aebac1] border-black/5 dark:border-white/5 hover:bg-white dark:hover:bg-[#2a3942]")}>
                    <Ban size={13} className={filterType === 'blocked' ? "text-red-600 dark:text-red-400" : ""} /> Bloqueados
                  </button>
+                 <button 
+                    type="button"
+                    onContextMenu={(e) => { e.preventDefault(); setFilterContextMenu({ type: 'ai_paused', x: e.clientX, y: e.clientY }); }}
+                    onClick={() => { setFilterType('ai_paused'); setSelectedLabelId(null); }} 
+                    className={cn("px-3 py-1.5 rounded-full text-xs font-semibold transition-all whitespace-nowrap flex items-center gap-1.5 border active:scale-95", filterType === 'ai_paused' ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40" : "bg-white/80 dark:bg-[#111b21]/75 text-[#54656f] dark:text-[#aebac1] border-black/5 dark:border-white/5 hover:bg-white dark:hover:bg-[#2a3942]")}>
+                   <Pause size={12} className={filterType === 'ai_paused' ? "text-amber-600 dark:text-amber-400" : ""} />
+                   <span>IA Pausada</span>
+                   {pausedChatsCountInChannel > 0 && (
+                     <span className={cn("px-1.5 py-0.2 rounded-full text-[10px] font-extrabold", filterType === 'ai_paused' ? "bg-amber-500/25 text-amber-700 dark:text-amber-200" : "bg-amber-500/15 text-amber-600 dark:text-amber-400")}>
+                       {pausedChatsCountInChannel}
+                     </span>
+                   )}
+                 </button>
                 </div>
               </div>
 
@@ -8654,6 +8809,37 @@ export default function ChatDashboard() {
               {filterContextMenu.type === 'labels' && (
                  <div className="px-4 py-3 text-xs text-center text-gray-500 dark:text-gray-400">Sem ações globais para etiquetas ativas.</div>
               )}
+              {filterContextMenu.type === 'ai_paused' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFilterContextMenu(null);
+                    handleOpenBulkResumeAiModal();
+                  }}
+                  className="w-full text-left px-4 py-3 text-sm font-medium text-emerald-600 dark:text-emerald-400 hover:bg-[#f5f6f6] dark:hover:bg-[#182229] transition-colors flex items-center gap-3 cursor-pointer"
+                >
+                  <Play size={16} className="text-emerald-500 fill-emerald-500/30" /> Despausar todas em lote...
+                </button>
+              )}
+            </div>
+          )}
+
+          {filterType === 'ai_paused' && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs animate-in fade-in duration-150">
+              <div className="flex items-center gap-2 min-w-0">
+                <Pause size={13} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                <span className="font-semibold text-amber-800 dark:text-amber-200 truncate">
+                  Filtro: Conversas com I.A Pausada
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleOpenBulkResumeAiModal}
+                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 shrink-0 transition-colors shadow-sm cursor-pointer"
+              >
+                <Play size={11} className="fill-current" />
+                Despausar Todas
+              </button>
             </div>
           )}
         </div>
@@ -10077,7 +10263,9 @@ export default function ChatDashboard() {
                       !activeChat.ai_paused 
                         ? "I.A Ativa para este contato (Clique para gerenciar/pausar)" 
                         : activeChat.bot_paused_until
-                        ? `I.A Pausada temporariamente até ${new Date(activeChat.bot_paused_until).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`
+                        ? (isTemporaryPauseUiExpired(activeChat)
+                            ? `Pausa temporária expirou às ${new Date(activeChat.bot_paused_until).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} — clique para retomar`
+                            : `I.A Pausada temporariamente até ${new Date(activeChat.bot_paused_until).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`)
                         : "I.A Pausada Definitivamente para este contato (Clique para retomar)"
                     }
                   >
@@ -10134,7 +10322,9 @@ export default function ChatDashboard() {
                               </div>
                               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
                                 {activeChat.bot_paused_until 
-                                  ? `Retoma automaticamente às ${new Date(activeChat.bot_paused_until).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}.`
+                                  ? (isTemporaryPauseUiExpired(activeChat)
+                                      ? `O prazo de ${new Date(activeChat.bot_paused_until).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} já venceu. Clique abaixo para retomar agora.`
+                                      : `Retoma automaticamente às ${new Date(activeChat.bot_paused_until).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}.`)
                                   : 'Permanecerá silenciada por tempo indeterminado até que você clique em retomar.'}
                               </p>
                             </div>

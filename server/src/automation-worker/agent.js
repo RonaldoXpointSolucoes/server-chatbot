@@ -19,15 +19,21 @@ import {
 } from './inbox-behavior-cache.js';
 import {
   DEFAULT_HUMAN_CONVERSATION_WINDOW_MS,
-  fetchRecentHumanConversationGuard
+  fetchRecentHumanConversationGuard,
+  shouldAutoExpireTemporaryPause,
+  resolveExpiredTemporaryPauseTargetStatus
 } from './human-pause.js';
 import {
   normalizeSearchText,
   parseGastrofoodStepsResponse,
+  shouldKeepCatalogGroup,
   shouldKeepCatalogProduct,
+  filterGastrofoodCatalog,
   computeProductMinDisplayPrice,
   searchCatalogAndSubitems,
   formatStepsForAITool,
+  buildOfficialGastrofoodFinalizePayload,
+  sanitizeOfficialGastrofoodFinalizePayload,
   resolveAndNormalizeGastrofoodOrder,
   toSafeGastrofoodNumber
 } from './gastrofood-menu-helper.js';
@@ -36,6 +42,21 @@ import {
   extractGastrofoodOrderMeta,
   dispatchAvisoImpressao
 } from './aviso-impressao-helper.js';
+import {
+  normalizeGastrofoodPhone,
+  checkGastrofoodStoreOpen,
+  calculateGastrofoodDeliveryQuote,
+  fetchGastrofoodCustomerWithAddresses,
+  recordVerifiedGastrofoodCustomer,
+  getVerifiedGastrofoodCustomer,
+  recordSubmittedGastrofoodOrder,
+  clearGastrofoodCartProcessing,
+  recordPendingGastrofoodPixOrder,
+  clearPendingGastrofoodPixOrder,
+  checkRecentGastrofoodOrderAfterTimeout,
+  enforceGastrofoodPreOrderFirewall,
+  withGastrofoodOrderLock
+} from './gastrofood-order-firewall.js';
 import {
   buildGastrofoodPixPayload,
   classifyGastrofoodPixError
@@ -373,184 +394,33 @@ function injectStoreId(payloadObj, storeId) {
     return clone;
 }
 
-function normalizeGastrofoodPayload(payload, defaultStoreId, catalog = null) {
-    return normalizeGastrofoodPayloadWithValidation(payload, defaultStoreId, catalog).payload;
+function normalizeGastrofoodPayload(payload, defaultStoreId, catalog = null, options = {}) {
+    return normalizeGastrofoodPayloadWithValidation(payload, defaultStoreId, catalog, options).payload;
 }
 
-function normalizeGastrofoodPayloadWithValidation(payload, defaultStoreId, catalog = null) {
-    if (!payload || typeof payload !== 'object') return { payload, missingMandatoryWarnings: [] };
-
-    let resolvedSource = payload;
-    let missingMandatoryWarnings = [];
-    if (catalog && Array.isArray(catalog.produtos) && catalog.produtos.length > 0) {
-        const preResolved = resolveAndNormalizeGastrofoodOrder(payload, catalog, defaultStoreId);
-        resolvedSource = preResolved.payload || payload;
-        missingMandatoryWarnings = preResolved.missingMandatoryWarnings || [];
-    }
-
-    let jsOrder = resolvedSource.jsOrder;
-    if (!jsOrder) {
-        if (resolvedSource.items || resolvedSource.subTotal || resolvedSource.total || resolvedSource.client) {
-            jsOrder = { ...resolvedSource };
-        } else {
-            jsOrder = {};
-        }
-    } else {
-        jsOrder = { ...jsOrder };
-    }
-
-    const rawStoreId = jsOrder.fkStore || defaultStoreId || "6A728D2A-8612-4DC1-8676-0B10E4D38AD5";
-    const storeId = String(rawStoreId).trim().toUpperCase();
-    
-    let calculatedSubTotal = 0;
-    const rawItems = Array.isArray(jsOrder.items) ? jsOrder.items : [];
-    const normalizedItems = rawItems.map(item => {
-        const price = toSafeGastrofoodNumber(item.price ?? item.unitaryPrice ?? item.unitary, 0);
-        const amount = Math.max(1, toSafeGastrofoodNumber(item.amount ?? item.quantity ?? item.qtd, 1));
-
-        const rawCustom =
-            item.itemsCuston ||
-            item.customItems ||
-            item.adicionais ||
-            item.opcoes ||
-            item.passos_escolhidos ||
-            item.passos ||
-            item.subitems ||
-            [];
-        const normalizedCustom = (Array.isArray(rawCustom) ? rawCustom : []).map(c => {
-            const rawCode = String(c.code || c.id || "");
-            const rawFkPasso = String(c.fkPasso || c.stepId || "");
-            
-            // Strip any product_id/passo_id suffix from the step and option IDs to send original values to Gastrofood API
-            const cleanCode = rawCode.includes('_') ? rawCode.split('_')[0] : rawCode;
-            const cleanFkPasso = rawFkPasso.includes('_') ? rawFkPasso.split('_')[0] : rawFkPasso;
-
-            return {
-                code: String(cleanCode || "0").slice(0, 40),
-                codePdv: String(c.codePdv || cleanCode || "C").slice(0, 40),
-                name: String(c.name || "").slice(0, 60),
-                amount: Math.max(1, toSafeGastrofoodNumber(c.amount ?? c.quantity ?? c.qtd, 1)),
-                price: toSafeGastrofoodNumber(c.price, 0),
-                typeCalc: toSafeGastrofoodNumber(c.typeCalc, 0),
-                fkPasso: String(cleanFkPasso).slice(0, 40),
-                numberPasso: toSafeGastrofoodNumber(c.numberPasso, 1)
-            };
-        });
-
-        const customExtrasSum = normalizedCustom.reduce((sum, c) => sum + (c.price * c.amount), 0);
-        calculatedSubTotal += (price + customExtrasSum) * amount;
-
+function normalizeGastrofoodPayloadWithValidation(payload, defaultStoreId, catalog = null, options = {}) {
+    if (!payload || typeof payload !== 'object') {
         return {
-            code: String(item.code || item.id || "1").slice(0, 40),
-            codePdv: String(item.codePdv || item.code || item.id || "001489").slice(0, 40),
-            name: String(item.name || "").slice(0, 100),
-            amount: amount,
-            unitary: String(item.unitary || "UN").slice(0, 10),
-            price: price,
-            complement: String(item.complement || item.notes || "").slice(0, 200),
-            itemsCuston: normalizedCustom
-        };
-    });
-
-    const txDelivery = toSafeGastrofoodNumber(jsOrder.txDelivery !== undefined ? jsOrder.txDelivery : jsOrder.deliveryTax, 0);
-    const subTotal = catalog
-        ? toSafeGastrofoodNumber(calculatedSubTotal, 0)
-        : toSafeGastrofoodNumber(jsOrder.subTotal ?? calculatedSubTotal, calculatedSubTotal);
-    const discount = toSafeGastrofoodNumber(jsOrder.discount, 0);
-    const fallbackTotal = Math.max(0, subTotal + txDelivery - discount);
-    const total = catalog
-        ? Number(fallbackTotal.toFixed(2))
-        : toSafeGastrofoodNumber(jsOrder.total ?? fallbackTotal, fallbackTotal);
-    const parsedReceived = toSafeGastrofoodNumber(jsOrder.received, total);
-    const received = parsedReceived > 0 ? parsedReceived : total;
-
-    const client = jsOrder.client || {};
-    const address = jsOrder.address || {
-        Cep: client.cep || "",
-        Logradouro: client.address || client.street || "",
-        Numero: client.number || "",
-        Bairro: client.neighborhood || "",
-        Cidade: client.city || "",
-        Complemento: client.complement || "",
-        Referencia: client.reference || "",
-        Uf: client.state || "SP",
-        Bloco: client.block || "",
-        Ap: client.apartment || client.ap || ""
-    };
-
-    const customer = jsOrder.customer || jsOrder.custumer || {
-        IdUsuario: jsOrder.fkCustomer || client.id || "9EA3F679-5565-4DA0-930F-0971A8B8A3CD",
-        NomeRazao: client.name || "Cliente",
-        Ddi: "+55",
-        Telefone: client.phone || ""
-    };
-
-    const normalizedAddress = {
-        Cep: String(address.Cep || address.cep || "").replace(/\D/g, '').slice(0, 9),
-        Logradouro: String(address.Logradouro || address.logradouro || address.street || "").slice(0, 100),
-        Numero: String(address.Numero || address.numero || "").slice(0, 20),
-        Bairro: String(address.Bairro || address.bairro || "").slice(0, 20),
-        Cidade: String(address.Cidade || address.cidade || "").slice(0, 20),
-        Complemento: String(address.Complemento || address.complemento || "").slice(0, 20),
-        Referencia: String(address.Referencia || address.referencia || "").slice(0, 20),
-        Uf: String(address.Uf || address.uf || "SP").trim().slice(0, 2).toUpperCase(),
-        Bloco: String(address.Bloco || address.bloco || "").slice(0, 20),
-        Ap: String(address.Ap || address.ap || "").slice(0, 20),
-        Latitude: String(address.Latitude || address.lat || "-23.604002").slice(0, 20),
-        Longitude: String(address.Longitude || address.lng || "-46.763923").slice(0, 20),
-        Distancia: String(address.Distancia || address.distancia || "0").slice(0, 20),
-        Tempo: String(address.Tempo || address.tempo || "30 mins").slice(0, 20)
-    };
-
-    let idUsuario = customer.IdUsuario || customer.idUsuario || customer.id || "9EA3F679-5565-4DA0-930F-0971A8B8A3CD";
-    const uuidRegex = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
-    if (!uuidRegex.test(String(idUsuario).trim())) {
-        idUsuario = "9EA3F679-5565-4DA0-930F-0971A8B8A3CD";
-    }
-    idUsuario = String(idUsuario).trim().toUpperCase();
-
-    const normalizedCustomer = {
-        IdUsuario: idUsuario,
-        NomeRazao: String(customer.NomeRazao || customer.nomeRazao || customer.name || "Cliente").trim().slice(0, 60),
-        Ddi: String(customer.Ddi || "+55").slice(0, 5),
-        Telefone: String(customer.Telefone || customer.telefone || "").replace(/\D/g, '').slice(0, 20)
-    };
-
-    let rawPagto = String(jsOrder.pagto || jsOrder.paymentMethod || "Dinheiro").trim();
-    const lowerPagto = rawPagto.toLowerCase();
-    if (lowerPagto.includes('pix')) rawPagto = 'Pix';
-    else if (lowerPagto.includes('debito') || lowerPagto.includes('débito')) rawPagto = 'Debito com Maquininha';
-    else if (lowerPagto.includes('credito') || lowerPagto.includes('crédito')) rawPagto = 'Cartao Credito';
-    else if (lowerPagto.includes('dinheiro')) rawPagto = 'Dinheiro';
-    else if (!rawPagto) rawPagto = 'Dinheiro';
-    if (rawPagto.length > 30) rawPagto = rawPagto.slice(0, 30);
-
-    return {
-        missingMandatoryWarnings,
-        payload: {
-            AGuidEstab: storeId,
-            AIdEstab: storeId,
-            jsOrder: {
-                module: toSafeGastrofoodNumber(jsOrder.module, 1),
-                fkCustomer: normalizedCustomer.IdUsuario,
-                fkStore: storeId,
-                subTotal: Number(subTotal.toFixed(2)),
-                received: Number(received.toFixed(2)),
-                txDelivery: Number(txDelivery.toFixed(2)),
-                discount: Number(discount.toFixed(2)),
-                troco: Number(toSafeGastrofoodNumber(jsOrder.troco, 0).toFixed(2)),
-                cpf: String(jsOrder.cpf || "").replace(/\D/g, '').slice(0, 14),
-                pagto: rawPagto,
-                address: normalizedAddress,
-                items: normalizedItems,
-                customer: normalizedCustomer,
-                custumer: normalizedCustomer,
-                origin: toSafeGastrofoodNumber(jsOrder.origin, 2),
-                estimatedDeliveryInMinutes: String(jsOrder.estimatedDeliveryInMinutes || "30 mins").slice(0, 20),
-                total: Number(total.toFixed(2))
+            payload,
+            missingMandatoryWarnings: [],
+            exceededMaxWarnings: [],
+            unavailableCatalogItems: [],
+            availabilityTargets: {
+                groupUuids: [],
+                productUuids: [],
+                bracedGroupUuids: [],
+                bracedProductUuids: [],
+                labelsByUuid: {}
             }
-        }
-    };
+        };
+    }
+
+    const effectiveDefaultStoreId = defaultStoreId || "6A728D2A-8612-4DC1-8676-0B10E4D38AD5";
+    return buildOfficialGastrofoodFinalizePayload(payload, {
+        ...options,
+        defaultStoreId: effectiveDefaultStoreId,
+        catalog
+    });
 }
 
 function logGastrofoodCall({ direction, action, method, url, payload, status, response, error, tenantId }) {
@@ -829,12 +699,20 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
 
     const { productMeta, passos } = parseGastrofoodStepsResponse(stepsData, product.id);
     const hasSteps = passos.length > 0;
-    const shouldKeep = shouldKeepCatalogProduct(product, passos);
+    const productForEval = {
+        ...product,
+        ...(productMeta ? {
+            Status: productMeta.status,
+            MostrarDelivery: productMeta.mostrar_delivery,
+            ativo: product.ativo !== false && productMeta.ativo !== false
+        } : {})
+    };
+    const shouldKeep = shouldKeepCatalogProduct(productForEval, passos);
 
     const productUpsertRow = {
         id: product.id,
         tenant_id: tenantId,
-        grupo_id: product.grupo_id || null,
+        grupo_id: product.grupo_id || productMeta?.grupo_id || null,
         codigo: (productMeta?.codigo || product.codigo || '').trim() || null,
         codigo_pdv: (productMeta?.codigo_pdv || product.codigo_pdv || '').trim() || null,
         name: product.name || productMeta?.name || 'Produto',
@@ -854,6 +732,8 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
 
     if (productMeta?.codigo && !product.codigo) product.codigo = productMeta.codigo;
     if (productMeta?.codigo_pdv && !product.codigo_pdv) product.codigo_pdv = productMeta.codigo_pdv;
+    if (productMeta?.status !== undefined) product.Status = productMeta.status;
+    if (productMeta?.mostrar_delivery !== undefined) product.MostrarDelivery = productMeta.mostrar_delivery;
     product.ativo = shouldKeep;
     product.tem_passos = hasSteps;
 
@@ -1137,26 +1017,54 @@ async function getOrUpdateCardapioCache(tenantId, companySettings, botSettings) 
                     const { produtos: apiProdutos, grupos: apiGrupos } = extractGastrofoodProductsAndGroups(apiResponse);
                     
                     if (apiProdutos.length > 0) {
-                        const mappedProdutos = apiProdutos.map(p => ({
-                            id: String(p.id || p.code || p.Id || p.Code || p.codigo || ''),
-                            tenant_id: tenantId,
-                            grupo_id: p.groupId || p.grupo_id || p.GrupoId || p.grupoId || null,
-                            codigo: String(p.code || p.codigo || p.Codigo || '').trim() || null,
-                            codigo_pdv: String(p.externalCode || p.codigoPdv || p.CodigoPdv || '').trim() || null,
-                            name: p.name || p.nome || p.Name || p.descricao || p.description || '',
-                            description: p.description || p.descricao || p.Description || null,
-                            price: Number(p.price || p.preco || p.Price || p.Preco || p.valor || 0),
-                            image: p.image || p.imagem || p.Image || null,
-                            ativo: p.active !== false && p.ativo !== false && p.Active !== false && p.Ativo !== false
-                        }));
-                        
-                        const mappedGrupos = apiGrupos.map((g, idx) => ({
-                            id: String(g.id || g.code || g.Id || g.Code || idx),
-                            tenant_id: tenantId,
-                            descricao: g.description || g.descricao || g.Description || g.Nome || g.nome || '',
-                            ordem: idx,
-                            ativo: g.active !== false && g.ativo !== false && g.Active !== false
-                        }));
+                        const mappedGrupos = apiGrupos.map((g, idx) => {
+                            const groupKeep = shouldKeepCatalogGroup(g);
+                            return {
+                                id: String(g.id || g.code || g.Id || g.Code || g.IdGrupo || idx),
+                                tenant_id: tenantId,
+                                descricao: g.description || g.descricao || g.Description || g.Descricao || g.Nome || g.nome || '',
+                                ordem: idx,
+                                ativo: groupKeep,
+                                ...(g.TipoGrupo !== undefined ? { TipoGrupo: g.TipoGrupo } : {}),
+                                ...(g.Status !== undefined ? { Status: g.Status } : {}),
+                                ...(g.MostrarDelivery !== undefined ? { MostrarDelivery: g.MostrarDelivery } : {}),
+                                ...(g.TemProduto !== undefined ? { TemProduto: g.TemProduto } : {}),
+                                ...(g.delivery !== undefined ? { delivery: g.delivery } : {})
+                            };
+                        });
+                        const mappedGroupById = new Map(mappedGrupos.map(g => [String(g.id), g]));
+
+                        const mappedProdutos = apiProdutos.map(p => {
+                            const gid = String(p.groupId || p.grupo_id || p.GrupoId || p.grupoId || p.FkGrupo?.IdGrupo || '').trim() || null;
+                            const parentGrp = gid ? mappedGroupById.get(gid) : (p.FkGrupo || null);
+                            const rawStatus = p.Status ?? p.status;
+                            const statusActive = rawStatus === undefined || rawStatus === null || rawStatus === '' || Number(rawStatus) === 1;
+                            const deliveryActive = p.delivery !== false && p.Delivery !== false && p.MostrarDelivery !== false && p.mostrar_delivery !== false;
+                            const groupActive = !parentGrp || shouldKeepCatalogGroup(parentGrp);
+                            const isProdActive =
+                                p.active !== false &&
+                                p.ativo !== false &&
+                                p.Active !== false &&
+                                p.Ativo !== false &&
+                                statusActive &&
+                                deliveryActive &&
+                                groupActive;
+                            return {
+                                id: String(p.id || p.code || p.Id || p.Code || p.IdProduto || p.codigo || ''),
+                                tenant_id: tenantId,
+                                grupo_id: gid,
+                                codigo: String(p.code || p.codigo || p.Codigo || '').trim() || null,
+                                codigo_pdv: String(p.externalCode || p.codigoPdv || p.CodigoPdv || '').trim() || null,
+                                name: p.name || p.nome || p.Name || p.descricao || p.Descricao || p.description || '',
+                                description: p.description || p.descricao || p.Description || null,
+                                price: Number(p.price || p.preco || p.Price || p.Preco || p.valor || 0),
+                                image: p.image || p.imagem || p.Image || p.Imagem || null,
+                                ativo: isProdActive,
+                                ...(rawStatus !== undefined ? { Status: Number(rawStatus) } : {}),
+                                ...(p.MostrarDelivery !== undefined ? { MostrarDelivery: p.MostrarDelivery } : {}),
+                                ...(p.delivery !== undefined ? { delivery: p.delivery } : {})
+                            };
+                        });
 
                         const passosMap = await loadTenantPassosMap(tenantId);
                         
@@ -1290,12 +1198,19 @@ async function autoHealAndIndexCardapio(tenantId, companySettings, data) {
         return;
     }
     
-    // 1. Salvar os grupos no Supabase
+    // 1. Salvar os grupos no Supabase (apenas colunas do schema cardapio_grupos)
     if (grupos && grupos.length > 0) {
         console.log(`[AutoHealing] Salvando ${grupos.length} grupos no Supabase...`);
+        const gruposUpsertRows = grupos.map((g, idx) => ({
+            id: String(g.id),
+            tenant_id: tenantId,
+            descricao: g.descricao || '',
+            ordem: g.ordem ?? idx,
+            ativo: shouldKeepCatalogGroup(g)
+        }));
         const { error: errG } = await supabase
             .from('cardapio_grupos')
-            .upsert(grupos, { onConflict: 'tenant_id,id' });
+            .upsert(gruposUpsertRows, { onConflict: 'tenant_id,id' });
         if (errG) {
             console.error(`[AutoHealing] Erro ao salvar grupos no Supabase:`, errG);
         }
@@ -1678,8 +1593,18 @@ class AutomationWorker {
             }
         }
         const expiresAt = now + ttlMs;
+        const normConvId = conversationId ? String(conversationId).trim() : null;
+        const normInstId = instanceId ? String(instanceId).trim() : null;
+        const normContactId = contactId ? String(contactId).trim() : null;
+
         for (const k of this._buildHumanPauseKeys({ conversationId, instanceId, contactId, jid, phone })) {
-            this.recentHumanPauseMap.set(k, { expiresAt, reason });
+            this.recentHumanPauseMap.set(k, {
+                expiresAt,
+                reason,
+                conversationId: normConvId,
+                instanceId: normInstId,
+                contactId: normContactId
+            });
         }
     }
 
@@ -1692,6 +1617,84 @@ class AutomationWorker {
         for (const k of keys) {
             this.recentHumanPauseMap.delete(k);
         }
+        if (conversationId) {
+            this.clearHumanPauseOverrideBulk({
+                targets: [{ conversationId, contactId, instanceId }]
+            });
+        }
+    }
+
+    /**
+     * Limpa em lote travas recentes de intervenção humana na RAM sem afetar outras instâncias
+     * de contatos compartilhados nem outros tenants.
+     */
+    clearHumanPauseOverrideBulk({ targets = [] } = {}) {
+        if (!this.recentHumanPauseMap || !Array.isArray(targets) || targets.length === 0) {
+            return { clearedKeys: 0 };
+        }
+
+        const now = Date.now();
+        const convIdSet = new Set();
+        const contactInstSet = new Set();
+        const contactNoInstSet = new Set();
+        const exactKeysToDelete = new Set();
+
+        for (const target of targets) {
+            if (!target) continue;
+            const convId = target.conversationId ? String(target.conversationId).trim() : null;
+            const instId = target.instanceId ? String(target.instanceId).trim() : null;
+            const cId = target.contactId ? String(target.contactId).trim() : null;
+            const jidOrPhone = target.jid || target.phone || null;
+
+            if (convId) convIdSet.add(convId);
+            if (cId && instId) {
+                contactInstSet.add(`${cId}::${instId}`);
+            } else if (cId && !instId) {
+                contactNoInstSet.add(cId);
+            }
+
+            const builtKeys = this._buildHumanPauseKeys({
+                conversationId: convId,
+                instanceId: instId,
+                contactId: cId,
+                jid: target.jid || jidOrPhone,
+                phone: target.phone || jidOrPhone
+            });
+            for (const k of builtKeys) {
+                exactKeysToDelete.add(k);
+            }
+        }
+
+        let clearedKeys = 0;
+        for (const k of exactKeysToDelete) {
+            if (this.recentHumanPauseMap.delete(k)) {
+                clearedKeys++;
+            }
+        }
+
+        // Remove também chaves derivadas (ex: phone/jid salvos no markHumanPause) cujo metadata pertença ao alvo
+        for (const [entryKey, entryVal] of this.recentHumanPauseMap.entries()) {
+            if (!entryVal || entryVal.expiresAt <= now) {
+                this.recentHumanPauseMap.delete(entryKey);
+                continue;
+            }
+            const matchConv = entryVal.conversationId && convIdSet.has(entryVal.conversationId);
+            const matchContactInst =
+                entryVal.contactId &&
+                entryVal.instanceId &&
+                contactInstSet.has(`${entryVal.contactId}::${entryVal.instanceId}`);
+            const matchContactLegacy =
+                entryVal.contactId &&
+                !entryVal.instanceId &&
+                contactNoInstSet.has(entryVal.contactId);
+
+            if (matchConv || matchContactInst || matchContactLegacy) {
+                this.recentHumanPauseMap.delete(entryKey);
+                clearedKeys++;
+            }
+        }
+
+        return { clearedKeys };
     }
 
     isRecentlyHumanPaused({ conversationId = null, instanceId = null, contactId = null, jid = null, phone = null } = {}) {
@@ -2889,6 +2892,8 @@ class AutomationWorker {
                 await this._resolvePendingAudioItems(job);
 
                 const genStartSeq = this.turnCoordinator.getInboundSeq(key);
+                const consumedTextCount = Array.isArray(job.textMessages) ? job.textMessages.length : 0;
+                const consumedInboundCount = Array.isArray(job.inboundItems) ? job.inboundItems.length : 0;
                 const combinedText = job.textMessages.filter(t => String(t || '').trim() !== '').join('\n') || String(job.params?.textMessage || '');
                 job.lastGeneratedUserText = combinedText;
                 console.log(`[AutomationWorker] Iniciando geração da IA para ${key} (seq=${genStartSeq}) com lote:\n"${combinedText}"`);
@@ -2909,13 +2914,15 @@ class AutomationWorker {
                     : (job.params?.messageType || 'text');
 
                 let latestAttribution = null;
+                let hadIrreversibleSideEffect = false;
                 let responseText = await this.generateResponse({
                     ...job.params,
                     textMessage: combinedText,
                     messageType: dominantMessageType,
                     history: dbHistory,
                     mediaItems: job.inboundItems || job.params?.mediaItems || [],
-                    onAttribution: (attr) => { latestAttribution = attr; }
+                    onAttribution: (attr) => { latestAttribution = attr; },
+                    onIrreversibleSideEffect: () => { hadIrreversibleSideEffect = true; }
                 });
 
                 if (job.cancelled || this.pendingJobs?.get(key) !== job) {
@@ -2944,7 +2951,9 @@ class AutomationWorker {
                 }
 
                 // Se novas mensagens chegaram durante a geração, mantém TODAS as mensagens não respondidas e regera uma resposta única
-                if (job.obsolete || this.turnCoordinator.getInboundSeq(key) !== genStartSeq) {
+                // EXCEÇÃO CRÍTICA DE IDEMPOTÊNCIA: Se um pedido real já foi criado neste turno (side-effect irreversível),
+                // NUNCA descarte a confirmação do pedido nem reexecute o lote antigo (evita pedido duplicado quando o cliente envia "Obrigada!").
+                if (!hadIrreversibleSideEffect && (job.obsolete || this.turnCoordinator.getInboundSeq(key) !== genStartSeq)) {
                     console.log(`[AutomationWorker] Novas mensagens chegaram para ${key} durante a API do Gemini. Consolidando lote completo e regerando.`);
                     job.generating = false;
                     job.obsolete = false;
@@ -2962,10 +2971,11 @@ class AutomationWorker {
                     key,
                     job,
                     expectedSeq: genStartSeq,
-                    attribution: latestAttribution
+                    attribution: latestAttribution,
+                    forceDeliverIfNotCancelled: hadIrreversibleSideEffect
                 });
 
-                if (sendOutcome?.reason === 'superseded_by_new_inbound' && !job.cancelled && this.pendingJobs?.get(key) === job) {
+                if (!hadIrreversibleSideEffect && sendOutcome?.reason === 'superseded_by_new_inbound' && !job.cancelled && this.pendingJobs?.get(key) === job) {
                     console.log(`[AutomationWorker] Digitação/envio pré-disparo interceptado em ${key} por nova mensagem do cliente. Consolidando lote completo.`);
                     job.composing = false;
                     job.obsolete = false;
@@ -2973,6 +2983,22 @@ class AutomationWorker {
                     if (job.generationTimeout) clearTimeout(job.generationTimeout);
                     job.generationTimeout = setTimeout(() => this.triggerGeneration(key, job), 1500);
                     return;
+                }
+
+                // Se houve pedido criado e chegaram mensagens novas APÓS o início deste turno, remove apenas o lote já atendido
+                if (hadIrreversibleSideEffect && !job.cancelled && this.pendingJobs?.get(key) === job && this.turnCoordinator.getInboundSeq(key) !== genStartSeq) {
+                    const remainingTexts = Array.isArray(job.textMessages) ? job.textMessages.slice(consumedTextCount).filter(t => String(t || '').trim() !== '') : [];
+                    const remainingItems = Array.isArray(job.inboundItems) ? job.inboundItems.slice(consumedInboundCount) : [];
+                    if (remainingTexts.length > 0 || remainingItems.length > 0) {
+                        job.textMessages = remainingTexts;
+                        job.inboundItems = remainingItems;
+                        job.composing = false;
+                        job.obsolete = false;
+                        job.responseText = null;
+                        if (job.generationTimeout) clearTimeout(job.generationTimeout);
+                        job.generationTimeout = setTimeout(() => this.triggerGeneration(key, job), 1500);
+                        return;
+                    }
                 }
 
                 job.composing = false;
@@ -2990,7 +3016,7 @@ class AutomationWorker {
         });
     }
 
-    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, messageType = 'text', botId, botSettings, sock, botDelay, botInstructions, history: passedHistory, mediaItems = [], onAttribution = null }) {
+    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, messageType = 'text', botId, botSettings, sock, botDelay, botInstructions, history: passedHistory, mediaItems = [], onAttribution = null, onIrreversibleSideEffect = null }) {
         return tenantStorage.run(tenantId, async () => {
         let companyName = '';
         let companySettings = {};
@@ -3169,6 +3195,23 @@ class AutomationWorker {
                 }
             } catch (errHorario) {
                 console.error('[AutomationWorker] Erro ao calcular horário de funcionamento:', errHorario);
+            }
+
+            // Spec #1 — Checagem ao vivo de Loja Aberta no GastroFood (GetHorarioAtendimento / LojaAberta com cache rápido de 60s)
+            let gastrofoodLiveStoreStatus = null;
+            if (!domainCaps.isExplicitNonFoodCategory && !domainCaps.allowTotemProTools && companySettings?.gfood_store_id) {
+                try {
+                    gastrofoodLiveStoreStatus = await checkGastrofoodStoreOpen({
+                        storeId: companySettings.gfood_store_id,
+                        companySettings,
+                        cacheTtlMs: 60000
+                    });
+                    if (gastrofoodLiveStoreStatus?.ok && typeof gastrofoodLiveStoreStatus.open === 'boolean') {
+                        isClosed = !gastrofoodLiveStoreStatus.open;
+                    }
+                } catch (errStoreOpen) {
+                    console.warn('[AutomationWorker - HorarioGastrofood] Aviso ao verificar GetHorarioAtendimento no início do atendimento:', errStoreOpen?.message || errStoreOpen);
+                }
             }
 
             const replaceTokens = (text) => {
@@ -3510,11 +3553,11 @@ class AutomationWorker {
 
                 let addressInstruction = '';
                 if (hasSavedAddress) {
-                    addressInstruction = `O cliente JÁ POSSUI endereço completo salvo na ficha (${savedAddressSummary}). É TERMINANTEMENTE PROIBIDO pedir o CEP ou o endereço novamente! Apenas confirme com simpatia se a entrega será neste mesmo endereço cadastrado (ex: "Perfeito! A entrega será no seu endereço cadastrado: ${savedAddressSummary}? 😊") e, assim que o cliente confirmar, siga direto para a forma de pagamento! Somente peça novo CEP se o cliente disser que quer entregar em outro endereço diferente.`;
+                    addressInstruction = `O cliente JÁ POSSUI endereço salvo na ficha (${savedAddressSummary}). É TERMINANTEMENTE PROIBIDO pedir o CEP ou o endereço novamente quando rua, número, bairro e cidade já constam na ficha! Apenas confirme com simpatia se a entrega será neste mesmo endereço cadastrado (ex: "Perfeito! A entrega será no seu endereço cadastrado: ${savedAddressSummary}? 😊"). OBRIGAÇÃO INEGOCIÁVEL ASSIM QUE O CLIENTE CONFIRMAR O ENDEREÇO SALVO: você DEVE chamar IMEDIATAMENTE "Validar_cliente_cadastrado" E "Calcular_taxa_entrega_gastrofood" (passando numero, logradouro, bairro, cidade, uf e cep se disponível — o CEP é opcional quando logradouro + número + bairro + cidade já existem!) ANTES de informar qualquer taxa de entrega, total final ou resumo do pedido! Somente peça novo CEP se o cliente disser que quer entregar em outro endereço diferente.`;
                 } else if (hasPartialAddress) {
-                    addressInstruction = `O cliente JÁ POSSUI rua/CEP parcial salvo na ficha (${savedAddressSummary}), faltando apenas o número do imóvel e complemento. NÃO peça o CEP novamente! Informe que já tem a rua anotada (${contactInfo?.address_street || savedAddressSummary}) e pergunte apenas qual é o número da residência e se há complemento/ponto de referência, salvando imediatamente via "Atualizar_endereco_contato".`;
+                    addressInstruction = `O cliente JÁ POSSUI rua/CEP parcial salvo na ficha (${savedAddressSummary}), faltando apenas o número do imóvel e complemento. NÃO peça o CEP novamente! Informe que já tem a rua anotada (${contactInfo?.address_street || savedAddressSummary}) e pergunte apenas qual é o número da residência e se há complemento/ponto de referência, salvando imediatamente via "Atualizar_endereco_contato" e calculando a taxa real via "Calcular_taxa_entrega_gastrofood".`;
                 } else {
-                    addressInstruction = `Solicite de forma leve APENAS o CEP e o número da residência (NUNCA envie listas burocráticas pedindo rua, bairro, cidade e sobrenome de uma vez, pois com o CEP você consulta a rua automaticamente via "Consultar_cep"). Após obter CEP e número, pergunte apenas se há complemento/apartamento ou ponto de referência e salve OBRIGATORIAMENTE via "Atualizar_endereco_contato".`;
+                    addressInstruction = `Solicite de forma leve APENAS o CEP e o número da residência (NUNCA envie listas burocráticas pedindo rua, bairro, cidade e sobrenome de uma vez, pois com o CEP você consulta a rua automaticamente via "Consultar_cep"). Após obter CEP e número, pergunte apenas se há complemento/apartamento ou ponto de referência, salve OBRIGATORIAMENTE via "Atualizar_endereco_contato" e calcule a taxa real via "Calcular_taxa_entrega_gastrofood".`;
                 }
 
                 basePrompt += `\n\n### MÁQUINA DE ESTADOS DISCIPLINADA DE MONTAGEM DE PEDIDO (PROIBIDO PULAR ETAPAS!) ###\n` +
@@ -3524,16 +3567,19 @@ class AutomationWorker {
                               `  - Preferências de preparo ou retirada de ingredientes (ex: "sem tomate", "sem cebola", "bem passado", "capricha no queijo", "deixar na portaria") DEVEM ser aceitas normalmente como observação para a cozinha no campo "complement" do item em "Enviar_pedido_gastrofood" (NUNCA diga que não é possível anotar observações de preparo!). Já inclusões de adicionais pagos ou acompanhamentos reais seguem rigorosamente as opções e "qtd_gratis" do passo.\n` +
                               `  - Antes de ir para a Etapa 2, confirme se todas as perguntas obrigatórias dos passos (ex: descartáveis, sabor do refrigerante, tamanho, ponto da carne) foram respondidas e esclareça caso falte algum acompanhamento grátis ou pago.\n` +
                               `  - REGRA CRÍTICA ANTI-PERDA DE CONTEXTO: É TERMINANTEMENTE PROIBIDO pedir CEP, rua, número da casa ou dados cadastrais se o cliente ainda NÃO escolheu pelo menos um item com suas opções obrigatórias definidas (a única exceção é se o próprio cliente perguntar quanto custa a taxa de entrega para o CEP dele).\n` +
-                              `• ETAPA 2 — ENTREGA OU RETIRADA & CONFIRMAÇÃO INTELIGENTE DE ENDEREÇO (SOMENTE APÓS DEFINIR OS ITENS):\n` +
+                              `• ETAPA 2 — ENTREGA OU RETIRADA, VALIDAÇÃO DO RAIO E TAXA REAL (SOMENTE APÓS DEFINIR OS ITENS):\n` +
                               `  - Pergunte se o pedido será para Entrega ou Retirada na loja.\n` +
                               `  - Se for Entrega:\n` +
+                              `    * Consulte "Validar_cliente_cadastrado" pelo telefone do cliente (se não tiver cadastro no GastroFood, cadastre silenciosamente com "Cadastrar_cliente_gastrofood" usando o nome e o telefone do cliente).\n` +
                               `    * ${addressInstruction}\n` +
+                              `    * OBRIGAÇÃO INEGOCIÁVEL DE RAIO E TAXA (JAMAIS PULE E JAMAIS ENVIE DISTANCIA "0"): Assim que o endereço de entrega estiver confirmado (seja endereço salvo confirmado pelo cliente — mesmo sem CEP, passando logradouro + numero + bairro + cidade — ou novo CEP + número informados), chame OBRIGATORIAMENTE "Validar_cliente_cadastrado" e "Calcular_taxa_entrega_gastrofood" ANTES de citar qualquer valor de frete ou montar o resumo! Use EXCLUSIVAMENTE a "taxa_entrega", "distancia_formatada" e "dentro_do_raio" retornados pela ferramenta (NUNCA invente ou chute taxa por texto estático). Se "dentro_do_raio" for false, explique com muita educação que o endereço fica fora do raio de entrega da loja e ofereça Retirada no balcão (taxa R$ 0,00).\n` +
                               `• ETAPA 3 — FORMA DE PAGAMENTO (OBRIGATÓRIA ANTES DO RESUMO):\n` +
                               `  - Pergunte a forma de pagamento (Pix, Cartão de Crédito, Cartão de Débito ou Dinheiro — se dinheiro, pergunte se precisa de troco).\n` +
                               `• ETAPA 4 — RESUMO COMPLETO, CONFIRMAÇÃO EXPLÍCITA E PAGAMENTO PIX (ENVIO ESTRUTURADO EM itemsCuston):\n` +
-                              `  - Exiba o resumo organizado (Itens + Acompanhamentos/Sabores selecionados + Descartáveis, Endereço/Retirada, Forma de Pagamento, Taxa de Entrega e Total correto considerando "qtd_gratis") e aguarde o "sim/ok/pode confirmar" explícito antes de chamar "Enviar_pedido_gastrofood".\n` +
-                              `  - Ao chamar "Enviar_pedido_gastrofood", envie TODAS as opções de passos em "itemsCuston" com os códigos/passos retornados por "Consultar_adicionais_produto", mantendo em "complement" apenas observações livres (ex: "sem tomate, com bastante queijo, deixar na portaria").\n` +
-                              `  - Ao gerar PIX automático com "Iniciar_transacao_pix", se a ferramenta retornar "precisa_cpf: true", peça educadamente o CPF do cliente (apenas dígitos) e acione "Iniciar_transacao_pix" novamente informando "cpf_pagador".\n`;
+                              `  - Exiba o resumo organizado (Itens + Acompanhamentos/Sabores selecionados + Descartáveis, Endereço/Retirada, Forma de Pagamento, Taxa de Entrega validada por Calcular_taxa_entrega_gastrofood e Total correto considerando "qtd_gratis") e aguarde o "sim/ok/pode confirmar" explícito antes de chamar "Enviar_pedido_gastrofood".\n` +
+                              `  - Ao chamar "Enviar_pedido_gastrofood", envie apenas o objeto "jsOrder" limpo com TODAS as opções de passos em "itemsCuston" (códigos/passos retornados por "Consultar_adicionais_produto"), mantendo em "complement" apenas observações livres (ex: "sem tomate, com bastante queijo, deixar na portaria"). Quando o pagamento for PIX com geração de QR Code / Copia e Cola online ("Iniciar_transacao_pix"), utilize "pagto": "Pix Online" (e "Pix" apenas se for pagamento presencial na entrega).\n` +
+                              `  - Ao gerar PIX automático com "Iniciar_transacao_pix", se a ferramenta retornar "precisa_cpf: true", peça educadamente o CPF do cliente (apenas dígitos) e acione APENAS "Iniciar_transacao_pix" novamente informando "cpf_pagador".\n` +
+                              `  - PROIBIÇÃO ABSOLUTA DE DUPLICAR PEDIDO JÁ CRIADO (ESPECIALMENTE PIX): Uma vez que "Enviar_pedido_gastrofood" já tenha criado o pedido (ou enquanto houver um pedido PIX aguardando pagamento / já pago), JAMAIS chame "Enviar_pedido_gastrofood" uma segunda vez quando o cliente enviar o CPF, enviar o comprovante ou avisar que pagou o PIX! Use exclusivamente "Iniciar_transacao_pix" (para gerar o código) ou "Buscar_status_pedido" (para consultar confirmação de pagamento).\n`;
             }
 
             if (isFirstMessage) {
@@ -3601,7 +3647,21 @@ class AutomationWorker {
                                   `- Horário de Brasília Atual: ${currentTimeStr} (${nomeDiaAtual})\n` +
                                   `- Horário Geral da Empresa: ${vars.horarioFuncionamento || 'Não cadastrado'}\n`;
 
-                if (isClosed) {
+                if (gastrofoodLiveStoreStatus?.ok) {
+                    if (gastrofoodLiveStoreStatus.open === false) {
+                        const closedMsg = gastrofoodLiveStoreStatus.message || 'Fora do horário de atendimento!';
+                        const nextOpenMsg = gastrofoodLiveStoreStatus.nextOpening || '';
+                        storeStatusText += `\n### [STATUS DA LOJA EM TEMPO REAL NO GASTROFOOD] ###\n` +
+                                           `- Status Oficial na API GastroFood (GetHorarioAtendimento): FECHADA (open = false)\n` +
+                                           `- Mensagem Oficial da Loja (AMsg): ${closedMsg}\n` +
+                                           (nextOpenMsg ? `- Próxima Abertura (ANextOpening): ${nextOpenMsg}\n` : '') +
+                                           `- ⚠️ DIRETRIZ SOBERANA DE LOJA FECHADA NO GASTROFOOD: Informe imediatamente e com muita cordialidade ao cliente a mensagem "${closedMsg}"${nextOpenMsg ? ` e a previsão de próxima abertura (${nextOpenMsg})` : ''}. É TERMINANTEMENTE PROIBIDO montar carrinho, coletar endereço/pagamento ou chamar "Enviar_pedido_gastrofood" enquanto a loja estiver fechada!\n`;
+                    } else {
+                        storeStatusText += `\n### [STATUS DA LOJA EM TEMPO REAL NO GASTROFOOD] ###\n` +
+                                           `- Status Oficial na API GastroFood (GetHorarioAtendimento): ABERTA PARA PEDIDOS (open = true)\n` +
+                                           (gastrofoodLiveStoreStatus.message ? `- Aviso da Loja (AMsg): ${gastrofoodLiveStoreStatus.message}\n` : '');
+                    }
+                } else if (isClosed) {
                     storeStatusText += `\n⚠️ DIRETRIZ CRÍTICA (ESTRITA): A empresa está FECHADA neste momento. Você deve responder ao cliente de forma extremamente calorosa, empática e amigável informando que estamos fora do horário de atendimento. Indique os horários de funcionamento normais (acima) e convide-o com carinho a entrar em contato novamente quando reabrirmos. NUNCA faça anotações de pedidos, agendamento de turnos ou promessas de atendimento imediato se a casa estiver fechada.\n`;
                 }
             }
@@ -3757,6 +3817,7 @@ class AutomationWorker {
             const endpointToolsMap = {
                 Consultar_cep: 'cep',
                 Atualizar_endereco_contato: 'cep',
+                Calcular_taxa_entrega_gastrofood: 'pedido',
                 Atualizar_nome_contato: 'cadastro',
                 Consultar_produtos_cardapio: 'cardapio',
                 Consultar_adicionais_produto: 'adicionais',
@@ -3841,6 +3902,32 @@ class AutomationWorker {
                             }
                         },
                         required: ["cep"]
+                    }
+                },
+                {
+                    name: "Verificar_horario_loja_gastrofood",
+                    description: "Verifica em tempo real na API oficial do GastroFood (GetHorarioAtendimento / LojaAberta) se o restaurante está aberto para receber pedidos neste exato momento, retornando o status oficial (aberta: true/false), mensagem da loja (AMsg) e previsão de próxima abertura (ANextOpening).",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {}
+                    }
+                },
+                {
+                    name: "Calcular_taxa_entrega_gastrofood",
+                    description: "Calcula em tempo real na API oficial do GastroFood (GetTaxaEntrega) se o endereço do cliente está dentro do raio de atendimento da loja, qual é a distância exata (km), o tempo estimado e o valor exato da taxa de entrega. OBRIGATÓRIO chamar para TODO pedido Delivery (inclusive endereços salvos na ficha ou ListaEndereco!) antes de informar a taxa ou enviar o pedido.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            cep: { type: "STRING", description: "CEP do endereço de entrega com 8 dígitos (opcional quando logradouro + numero + bairro + cidade já estão disponíveis na ficha do contato ou na ListaEndereco do GastroFood)." },
+                            numero: { type: "STRING", description: "Número da residência ou imóvel (ex: 439)." },
+                            logradouro: { type: "STRING", description: "Rua/Avenida/Praça (obrigatório caso o CEP não esteja preenchido; opcional se o CEP de 8 dígitos for informado)." },
+                            bairro: { type: "STRING", description: "Bairro (obrigatório caso o CEP não esteja preenchido; opcional se o CEP de 8 dígitos for informado)." },
+                            cidade: { type: "STRING", description: "Cidade (obrigatória caso o CEP não esteja preenchido; opcional se o CEP de 8 dígitos for informado)." },
+                            uf: { type: "STRING", description: "Sigla do Estado/UF, ex: SP (opcional, padrão SP)." },
+                            complemento: { type: "STRING", description: "Complemento opcional (apartamento, bloco, referência)." },
+                            id_endereco: { type: "STRING", description: "UUID IdEndereco salvo na ListaEndereco do cliente no GastroFood, se disponível (opcional)." }
+                        },
+                        required: ["numero"]
                     }
                 },
                 {
@@ -4167,6 +4254,16 @@ class AutomationWorker {
                     }
                 }
             ].filter(decl => {
+                if (decl.name === 'Verificar_horario_loja_gastrofood') {
+                    return !domainCaps.allowTotemProTools && !domainCaps.isExplicitNonFoodCategory && (
+                        enabledEndpoints.includes('pedido') || enabledEndpoints.includes('cardapio')
+                    );
+                }
+                if (decl.name === 'Calcular_taxa_entrega_gastrofood') {
+                    return !domainCaps.allowTotemProTools && !domainCaps.isExplicitNonFoodCategory && (
+                        enabledEndpoints.includes('pedido') || enabledEndpoints.includes('cep')
+                    );
+                }
                 const endpointKey = endpointToolsMap[decl.name];
                 if (!endpointKey) return true; // Sempre habilitado
                 if (endpointKey === 'totem_pro') return Boolean(domainCaps.allowTotemProTools);
@@ -4215,7 +4312,10 @@ class AutomationWorker {
             const sessionOrderContext = {
                 lastOrderCpf: null,
                 lastOrderCustomerName: null,
-                validatedGastrofoodCpf: null
+                validatedGastrofoodCpf: null,
+                lastCreatedOrderId: null,
+                lastCreatedOrderNumber: null,
+                lastCreatedOrderPagto: null
             };
 
             const initialTurnImageParts = [];
@@ -4621,93 +4721,239 @@ class AutomationWorker {
                                 }
                             }
                         }
+                        else if (call.name === "Verificar_horario_loja_gastrofood") {
+                            try {
+                                const storeStatus = await checkGastrofoodStoreOpen({
+                                    storeId: companySettings?.gfood_store_id,
+                                    companySettings,
+                                    forceRefresh: true
+                                });
+                                logGastrofoodCall({
+                                    direction: storeStatus.ok ? 'response' : 'error',
+                                    action: 'Verificar Horário de Atendimento',
+                                    method: 'POST',
+                                    url: companySettings?.horario_json_url || `${GASTROFOOD_BASE_URL}/v6/usuario_2.0/UsuarioService/GetHorarioAtendimento`,
+                                    payload: { GuidEstab: companySettings?.gfood_store_id || '' },
+                                    status: storeStatus.ok ? 200 : 503,
+                                    response: storeStatus
+                                });
+                                if (!storeStatus.ok) {
+                                    functionResult = {
+                                        sucesso: false,
+                                        aberta: !isClosed,
+                                        modo_contingencia_local: true,
+                                        horario_cadastrado: vars?.horarioFuncionamento || ''
+                                    };
+                                } else if (storeStatus.open === false) {
+                                    functionResult = {
+                                        sucesso: true,
+                                        aberta: false,
+                                        mensagem: storeStatus.message || 'Fora do horário de atendimento!',
+                                        proxima_abertura: storeStatus.nextOpening || '',
+                                        orientacao: `A loja está FECHADA no GastroFood neste momento (${storeStatus.message || 'Fora do horário de atendimento!'}${storeStatus.nextOpening ? ` — ${storeStatus.nextOpening}` : ''}). Informe o cliente com simpatia e NÃO monte nem envie pedidos enquanto a loja estiver fechada.`
+                                    };
+                                } else {
+                                    functionResult = {
+                                        sucesso: true,
+                                        aberta: true,
+                                        mensagem: storeStatus.message || 'Loja aberta para pedidos!',
+                                        proxima_abertura: storeStatus.nextOpening || ''
+                                    };
+                                }
+                            } catch (errHor) {
+                                console.error('[AutomationWorker - HorarioGastrofood] Erro ao verificar horário da loja:', errHor);
+                                functionResult = { erro: `Erro ao verificar horário da loja no GastroFood: ${errHor.message}` };
+                            }
+                        }
+                        else if (call.name === "Calcular_taxa_entrega_gastrofood") {
+                            try {
+                                const hydratedAddrContact = evaluateContactAddressStatus(contactInfo || {}).hydratedContact || contactInfo || {};
+                                let verifiedCust = getVerifiedGastrofoodCustomer({ tenantId, conversationId });
+                                const normPhoneForAddr = normalizeGastrofoodPhone(contactInfo?.phone || '');
+                                if (!verifiedCust && normPhoneForAddr) {
+                                    try {
+                                        const lookupForAddr = await fetchGastrofoodCustomerWithAddresses({
+                                            rawPhone: normPhoneForAddr,
+                                            clienteUrl: companySettings.cliente_json_url || CLIENTE_DEFAULT_URL,
+                                            token: companySettings.cliente_json_token || companySettings.pedido_json_token || GASTROFOOD_DEFAULT_TOKEN
+                                        });
+                                        if (lookupForAddr.cadastrado && lookupForAddr.idUsuario) {
+                                            const fetchedDoc = String(lookupForAddr.dados_cadastro?.CpfCnpj || '').replace(/\D/g, '');
+                                            if (fetchedDoc) sessionOrderContext.validatedGastrofoodCpf = fetchedDoc;
+                                            recordVerifiedGastrofoodCustomer({
+                                                tenantId,
+                                                conversationId,
+                                                customer: {
+                                                    IdUsuario: lookupForAddr.idUsuario,
+                                                    NomeRazao: lookupForAddr.dados_cadastro?.NomeRazao || contactInfo?.name || '',
+                                                    Fantasia: lookupForAddr.dados_cadastro?.Fantasia || '',
+                                                    Telefone: normPhoneForAddr,
+                                                    CpfCnpj: fetchedDoc,
+                                                    ListaEndereco: lookupForAddr.dados_cadastro?.ListaEndereco || []
+                                                }
+                                            });
+                                            verifiedCust = getVerifiedGastrofoodCustomer({ tenantId, conversationId });
+                                        }
+                                    } catch (_) {}
+                                }
+
+                                const quote = await calculateGastrofoodDeliveryQuote({
+                                    tenantId,
+                                    conversationId,
+                                    storeId: companySettings?.gfood_store_id,
+                                    companySettings,
+                                    savedAddresses: verifiedCust?.ListaEndereco || [],
+                                    address: {
+                                        IdEndereco: call.args.id_endereco || '',
+                                        Cep: call.args.cep || hydratedAddrContact?.cep || '',
+                                        Numero: call.args.numero || hydratedAddrContact?.address_number || '',
+                                        Logradouro: call.args.logradouro || hydratedAddrContact?.address_street || '',
+                                        Bairro: call.args.bairro || hydratedAddrContact?.address_neighborhood || '',
+                                        Cidade: call.args.cidade || hydratedAddrContact?.address_city || '',
+                                        Uf: call.args.uf || hydratedAddrContact?.address_state || 'SP',
+                                        Complemento: call.args.complemento || hydratedAddrContact?.ap || '',
+                                        Referencia: hydratedAddrContact?.reference || '',
+                                        Bloco: hydratedAddrContact?.block || '',
+                                        Ap: hydratedAddrContact?.ap || '',
+                                        Latitude: hydratedAddrContact?.latitude || '',
+                                        Longitude: hydratedAddrContact?.longitude || ''
+                                    }
+                                });
+                                logGastrofoodCall({
+                                    direction: quote.ok ? 'response' : 'error',
+                                    action: 'Calcular Taxa e Raio de Entrega',
+                                    method: 'POST',
+                                    url: companySettings?.taxa_entrega_xdata_url || `${GASTROFOOD_BASE_URL}/v6/usuario_2.0/UsuarioService/GetTaxaEntrega`,
+                                    status: quote.ok ? 200 : 422,
+                                    response: quote
+                                });
+                                if (quote.ok && contactInfo && quote.enderecoNormalizado?.Cep && !contactInfo.cep) {
+                                    contactInfo.cep = quote.enderecoNormalizado.Cep;
+                                    if (quote.latitude && !contactInfo.latitude) contactInfo.latitude = quote.latitude;
+                                    if (quote.longitude && !contactInfo.longitude) contactInfo.longitude = quote.longitude;
+                                    if (contactId) {
+                                        supabase.from('contacts').update({
+                                            cep: quote.enderecoNormalizado.Cep,
+                                            ...(quote.latitude ? { latitude: quote.latitude } : {}),
+                                            ...(quote.longitude ? { longitude: quote.longitude } : {})
+                                        }).eq('id', contactId).then(() => {}, () => {});
+                                    }
+                                }
+                                if (!quote.ok) {
+                                    functionResult = {
+                                        sucesso: false,
+                                        dentro_do_raio: false,
+                                        erro: quote.motivoBloqueio || 'Não foi possível calcular a taxa de entrega para o endereço informado.'
+                                    };
+                                } else if (!quote.dentroDoRaio) {
+                                    functionResult = {
+                                        sucesso: true,
+                                        dentro_do_raio: false,
+                                        distancia_km: quote.distanciaKm,
+                                        distancia_formatada: quote.distanciaFormatted,
+                                        motivo_fora_do_raio: quote.motivoBloqueio || 'Endereço fora da área de entrega do restaurante.',
+                                        orientacao: 'Este endereço está FORA do raio de atendimento configurado no GastroFood. NÃO aceite entrega para este endereço; informe gentilmente o cliente e ofereça a opção de Retirada na loja (sem taxa).'
+                                    };
+                                } else {
+                                    functionResult = {
+                                        sucesso: true,
+                                        dentro_do_raio: true,
+                                        taxa_entrega: quote.taxaEntrega,
+                                        taxa_formatada: `R$ ${Number(quote.taxaEntrega || 0).toFixed(2).replace('.', ',')}`,
+                                        distancia_km: quote.distanciaKm,
+                                        distancia_formatada: quote.distanciaFormatted,
+                                        tempo_viagem: quote.tempoViagem,
+                                        tempo_preparo_e_entrega: quote.tempoPreparoEEntrega,
+                                        valor_minimo_pedido: quote.valorMinimoPedido,
+                                        latitude: quote.latitude,
+                                        longitude: quote.longitude,
+                                        id_endereco: quote.idEndereco,
+                                        endereco: quote.enderecoNormalizado
+                                    };
+                                }
+                            } catch (errTaxa) {
+                                console.error('[AutomationWorker - TaxaEntrega] Erro ao calcular taxa de entrega Gastrofood:', errTaxa);
+                                functionResult = { erro: `Erro ao calcular taxa de entrega: ${errTaxa.message}` };
+                            }
+                        }
                         else if (call.name === "Validar_cliente_cadastrado") {
-                            const rawPhone = String(call.args.telefone || '').replace(/\D/g, '');
-                            if (!rawPhone) {
+                            const normalizedPhone = normalizeGastrofoodPhone(call.args.telefone || contactInfo?.phone || '');
+                            if (!normalizedPhone) {
                                 functionResult = { erro: "O número de telefone é obrigatório para verificar o cadastro." };
                             } else {
                                 try {
                                     const clienteUrl = companySettings.cliente_json_url || CLIENTE_DEFAULT_URL;
                                     const clienteToken = companySettings.cliente_json_token || GASTROFOOD_DEFAULT_TOKEN;
-                                    const clientePayloadTemplate = companySettings.cliente_json_payload || DEFAULT_CLIENTE_PAYLOAD;
 
-                                    let bodyObj = { ATelefone: rawPhone };
-                                    if (clientePayloadTemplate) {
-                                        try {
-                                            const parsed = typeof clientePayloadTemplate === 'string' ? JSON.parse(clientePayloadTemplate) : clientePayloadTemplate;
-                                            bodyObj = { ...parsed };
-                                            const phoneKey = Object.keys(bodyObj).find(k => k.toLowerCase().includes('tel') || k.toLowerCase().includes('fone')) || 'ATelefone';
-                                            bodyObj[phoneKey] = rawPhone;
-                                        } catch (e) {}
-                                    }
-                                    if (companySettings && companySettings.gfood_store_id) {
-                                        bodyObj = injectStoreId(bodyObj, companySettings.gfood_store_id);
-                                    }
-
-                                    const headers = { 'Content-Type': 'application/json' };
-                                    if (clienteToken) {
-                                        headers['Authorization'] = clienteToken.startsWith('Bearer ') ? clienteToken : `Bearer ${clienteToken}`;
-                                    }
-
-                                    console.log(`[AutomationWorker - Cliente] Validando telefone ${rawPhone} via Gastrofood API...`);
+                                    console.log(`[AutomationWorker - Cliente] Validando telefone normalizado ${normalizedPhone} via Gastrofood API...`);
                                     logGastrofoodCall({
                                         direction: 'request',
                                         action: 'Validar Cliente',
                                         method: 'POST',
                                         url: clienteUrl,
-                                        payload: bodyObj
+                                        payload: { ATelefone: normalizedPhone }
                                     });
 
-                                    const response = await fetch(clienteUrl, {
-                                        method: 'POST',
-                                        headers,
-                                        body: JSON.stringify(bodyObj)
+                                    const lookup = await fetchGastrofoodCustomerWithAddresses({
+                                        rawPhone: normalizedPhone,
+                                        clienteUrl,
+                                        token: clienteToken
                                     });
 
-                                    if (response.ok) {
-                                        const resData = await response.json();
-                                        logGastrofoodCall({
-                                            direction: 'response',
-                                            action: 'Validar Cliente',
-                                            method: 'POST',
-                                            url: clienteUrl,
-                                            status: response.status,
-                                            response: resData
-                                        });
-
-                                        const data = resData.data || resData;
+                                    if (lookup.cadastrado && lookup.dados_cadastro) {
+                                        const data = lookup.dados_cadastro;
                                         const fetchedDoc = String(data?.CpfCnpj || data?.cpfCnpj || data?.cpf || '').replace(/\D/g, '');
                                         if (fetchedDoc) {
                                             sessionOrderContext.validatedGastrofoodCpf = fetchedDoc;
                                         }
-                                        functionResult = {
-                                            cadastrado: data.cadastrado !== false && !data.erro && (!!data.id || !!data.IdUsuario || !!data.NomeRazao || !!data.nome || !!data.customer || data.status === 200),
-                                            dados_cadastro: data
-                                        };
-                                    } else if (response.status === 404) {
-                                        const errText = await response.text();
-                                        console.log(`[AutomationWorker - Cliente] Cliente ${rawPhone} não cadastrado (Status: 404). Detalhes: ${errText}`);
+                                        recordVerifiedGastrofoodCustomer({
+                                            tenantId,
+                                            conversationId,
+                                            customer: {
+                                                IdUsuario: lookup.idUsuario,
+                                                NomeRazao: data.NomeRazao || data.nome || contactInfo?.name || '',
+                                                Telefone: normalizedPhone,
+                                                CpfCnpj: fetchedDoc,
+                                                ListaEndereco: data.ListaEndereco || []
+                                            }
+                                        });
                                         logGastrofoodCall({
                                             direction: 'response',
                                             action: 'Validar Cliente',
                                             method: 'POST',
                                             url: clienteUrl,
-                                            status: response.status,
+                                            status: lookup.status || 200,
+                                            response: { IdUsuario: lookup.idUsuario, NomeRazao: data.NomeRazao, EnderecosCount: (data.ListaEndereco || []).length }
+                                        });
+                                        functionResult = {
+                                            cadastrado: true,
+                                            id_usuario: lookup.idUsuario,
+                                            telefone_normalizado: normalizedPhone,
+                                            enderecos_cadastrados: data.ListaEndereco || [],
+                                            dados_cadastro: data
+                                        };
+                                    } else if (lookup.status === 404) {
+                                        console.log(`[AutomationWorker - Cliente] Cliente ${normalizedPhone} não cadastrado (Status: 404).`);
+                                        logGastrofoodCall({
+                                            direction: 'response',
+                                            action: 'Validar Cliente',
+                                            method: 'POST',
+                                            url: clienteUrl,
+                                            status: 404,
                                             response: { cadastrado: false, mensagem: "Cliente não cadastrado" }
                                         });
-                                        functionResult = { cadastrado: false };
+                                        functionResult = { cadastrado: false, telefone_normalizado: normalizedPhone };
                                     } else {
-                                        const errText = await response.text();
-                                        console.error(`[AutomationWorker - Cliente] Falha HTTP ao validar cliente ${rawPhone} (Status: ${response.status}). Detalhes: ${errText}`);
+                                        console.error(`[AutomationWorker - Cliente] Falha HTTP ao validar cliente ${normalizedPhone} (Status: ${lookup.status}). Detalhes: ${lookup.erroHttp}`);
                                         logGastrofoodCall({
                                             direction: 'error',
                                             action: 'Validar Cliente',
                                             method: 'POST',
                                             url: clienteUrl,
-                                            status: response.status,
-                                            error: errText
+                                            status: lookup.status,
+                                            error: lookup.erroHttp
                                         });
-                                        functionResult = { erro: `Serviço de validação de cliente indisponível (Status: ${response.status})` };
+                                        functionResult = { erro: `Serviço de validação de cliente indisponível (Status: ${lookup.status})` };
                                     }
                                 } catch (errCli) {
                                     console.error("[AutomationWorker - Cliente] Erro ao validar telefone:", errCli);
@@ -4715,7 +4961,7 @@ class AutomationWorker {
                                         direction: 'error',
                                         action: 'Validar Cliente',
                                         method: 'POST',
-                                        url: clienteUrl,
+                                        url: companySettings.cliente_json_url || CLIENTE_DEFAULT_URL,
                                         error: errCli.message
                                     });
                                     functionResult = { erro: `Erro ao conectar-se ao serviço de validação: ${errCli.message}` };
@@ -4727,7 +4973,29 @@ class AutomationWorker {
                             if (!payloadPedido) {
                                 functionResult = { erro: "O payload do pedido é obrigatório." };
                             } else {
-                                try {
+                                let parsedInitial = payloadPedido;
+                                if (typeof parsedInitial === 'string') {
+                                    try {
+                                        parsedInitial = JSON.parse(parsedInitial);
+                                    } catch (e) {}
+                                }
+                                const lockStoreId =
+                                    companySettings?.gfood_store_id ||
+                                    parsedInitial?.jsOrder?.fkStore ||
+                                    parsedInitial?.fkStore ||
+                                    '';
+                                const lockPhone =
+                                    contactInfo?.phone ||
+                                    parsedInitial?.jsOrder?.custumer?.Telefone ||
+                                    parsedInitial?.jsOrder?.customer?.Telefone ||
+                                    '';
+
+                                functionResult = await withGastrofoodOrderLock({
+                                    tenantId,
+                                    conversationId,
+                                    storeId: lockStoreId,
+                                    phone: lockPhone
+                                }, async () => {
                                     const pedidoOrigem = botSettings?.pedido_origem || 'company';
                                     const pedidoUrl = (pedidoOrigem === 'api' && botSettings?.pedido_json_url)
                                         ? botSettings.pedido_json_url
@@ -4736,58 +5004,199 @@ class AutomationWorker {
                                         ? botSettings.pedido_json_token
                                         : (companySettings.pedido_json_token || GASTROFOOD_DEFAULT_TOKEN);
 
-                                    const headers = { 'Content-Type': 'application/json' };
-                                    if (pedidoToken) {
-                                        headers['Authorization'] = pedidoToken.startsWith('Bearer ') ? pedidoToken : `Bearer ${pedidoToken}`;
-                                    }
+                                    let finalPayload = parsedInitial;
+                                    let firewallOutcome = null;
+                                    let effectiveStoreId = lockStoreId;
+                                    let effectivePhone = normalizeGastrofoodPhone(lockPhone);
+                                    let effectiveCustomerId = '';
+                                    let computedOrderTotal = 0;
 
-                                    let finalPayload = payloadPedido;
-                                    if (typeof finalPayload === 'string') {
-                                        try {
-                                            finalPayload = JSON.parse(finalPayload);
-                                        } catch (e) {}
-                                    }
-
-                                    const orderCache = await getOrUpdateCardapioCache(tenantId, companySettings, botSettings);
-                                    if (!(orderCache.adicionais instanceof Map) || orderCache.adicionais.size === 0) {
-                                        orderCache.adicionais = await loadTenantPassosMap(tenantId);
-                                    }
-
-                                    // Garante passos carregados (JIT se faltarem) para os itens sendo pedidos
-                                    const rawOrderItems = finalPayload?.jsOrder?.items || finalPayload?.items || [];
-                                    for (const rawIt of rawOrderItems) {
-                                        const itNameNorm = normalizeSearchText(rawIt?.name || '');
-                                        const matchedProd = (orderCache.produtos || []).find(p =>
-                                            p.id === rawIt?.id || p.id === rawIt?.code || (p.codigo && p.codigo === String(rawIt?.code || '')) ||
-                                            (itNameNorm && normalizeSearchText(p.name) === itNameNorm)
-                                        );
-                                        if (matchedProd && !orderCache.adicionais.has(matchedProd.id) && companySettings?.cardapio_json_url) {
-                                            await fetchAndPersistProductStepsJIT(tenantId, companySettings, matchedProd, orderCache);
+                                    const attemptPostTimeoutOrderRecovery = async (triggerReason = 'timeout') => {
+                                        if (!effectiveStoreId || !effectiveCustomerId) {
+                                            return null;
                                         }
-                                    }
+                                        console.warn(`[AutomationWorker - Pedido] Verificando BnPedido pós-timeout (${triggerReason}) antes de declarar falha para evitar duplicidade...`);
+                                        const recovery = await checkRecentGastrofoodOrderAfterTimeout({
+                                            storeId: effectiveStoreId,
+                                            customerId: effectiveCustomerId,
+                                            subTotal: finalPayload?.jsOrder?.subTotal,
+                                            windowSeconds: 120,
+                                            token: pedidoToken,
+                                            companySettings
+                                        });
+                                        logGastrofoodCall({
+                                            direction: recovery.recovered ? 'response' : 'error',
+                                            action: 'Recuperar Pedido Pós-Timeout (BnPedido)',
+                                            method: 'GET',
+                                            url: `${GASTROFOOD_BASE_URL}/v6/server/nuvem/BnPedido`,
+                                            payload: { storeId: effectiveStoreId, customerId: effectiveCustomerId, subTotal: finalPayload?.jsOrder?.subTotal, triggerReason },
+                                            status: recovery.recovered ? 200 : 404,
+                                            response: recovery
+                                        });
+                                        if (!recovery.recovered) {
+                                            return null;
+                                        }
 
-                                    const { payload: validatedPayload, missingMandatoryWarnings } = normalizeGastrofoodPayloadWithValidation(
-                                        finalPayload,
-                                        companySettings?.gfood_store_id,
-                                        { produtos: orderCache.produtos || [], passosByProduto: orderCache.adicionais }
-                                    );
-                                    finalPayload = validatedPayload;
+                                        const recoveredResData = recovery.syntheticFinalizeResponse;
+                                        recordSubmittedGastrofoodOrder({
+                                            tenantId,
+                                            conversationId,
+                                            storeId: effectiveStoreId,
+                                            phone: effectivePhone,
+                                            fingerprint: firewallOutcome?.fingerprint,
+                                            pagto: finalPayload?.jsOrder?.pagto || '',
+                                            status: Number(recovery.order?.Status ?? 1),
+                                            response: recoveredResData
+                                        });
+                                        onIrreversibleSideEffect?.();
 
-                                    if (missingMandatoryWarnings.length > 0) {
-                                        console.warn(`[AutomationWorker - Pedido] Bloqueio preventivo: passos obrigatórios pendentes:`, JSON.stringify(missingMandatoryWarnings));
-                                        functionResult = {
-                                            sucesso: false,
-                                            bloqueado_passo_obrigatorio: true,
-                                            passos_obrigatorios_faltantes: missingMandatoryWarnings,
-                                            orientacao: "ANTES de finalizar e enviar este pedido para a cozinha, pergunte educadamente ao cliente qual opção ele deseja nos passos obrigatórios faltantes acima (ex: descartáveis, sabor do refrigerante, ponto da carne). Assim que ele responder, confirme e chame Enviar_pedido_gastrofood novamente incluindo as escolhas em itemsCuston."
+                                        if (finalPayload?.jsOrder?.cpf) {
+                                            sessionOrderContext.lastOrderCpf = finalPayload.jsOrder.cpf;
+                                        }
+                                        const custName = finalPayload?.jsOrder?.custumer?.NomeRazao || finalPayload?.jsOrder?.customer?.NomeRazao;
+                                        if (custName) {
+                                            sessionOrderContext.lastOrderCustomerName = custName;
+                                        }
+                                        sessionOrderContext.lastCreatedOrderId = recovery.pedidoId || null;
+                                        sessionOrderContext.lastCreatedOrderNumber = recovery.cdPedido || null;
+                                        sessionOrderContext.lastCreatedOrderPagto = finalPayload?.jsOrder?.pagto || null;
+
+                                        const avisoImpressaoDisparado = this.triggerAvisoImpressaoPedidoIA({
+                                            tenantId,
+                                            conversationId,
+                                            contactInfo,
+                                            companySettings,
+                                            resData: { total: computedOrderTotal, ...recoveredResData },
+                                            finalPayload
+                                        });
+
+                                        return {
+                                            sucesso: true,
+                                            recuperado_apos_timeout: true,
+                                            cd_pedido: recovery.cdPedido,
+                                            id_pedido: recovery.pedidoId,
+                                            taxa_entrega_aplicada: finalPayload?.jsOrder?.txDelivery ?? 0,
+                                            distancia_aplicada: finalPayload?.jsOrder?.address?.Distancia || '',
+                                            subtotal_itens: finalPayload?.jsOrder?.subTotal ?? 0,
+                                            total_final: computedOrderTotal,
+                                            aviso_impressao_disparado: avisoImpressaoDisparado,
+                                            dados_resposta: recoveredResData,
+                                            orientacao: `Pedido #${recovery.cdPedido || recovery.pedidoId} foi gravado com sucesso no GastroFood e recuperado via BnPedido após latência na resposta HTTP. NÃO chame Enviar_pedido_gastrofood novamente!`
                                         };
-                                    } else {
-                                        if (companySettings && companySettings.gfood_store_id) {
-                                            finalPayload = injectStoreId(finalPayload, companySettings.gfood_store_id);
+                                    };
+
+                                    try {
+                                        const headers = { 'Content-Type': 'application/json' };
+                                        if (pedidoToken) {
+                                            headers['Authorization'] = pedidoToken.startsWith('Bearer ') ? pedidoToken : `Bearer ${pedidoToken}`;
                                         }
 
+                                        const orderCache = await getOrUpdateCardapioCache(tenantId, companySettings, botSettings);
+                                        if (!(orderCache.adicionais instanceof Map) || orderCache.adicionais.size === 0) {
+                                            orderCache.adicionais = await loadTenantPassosMap(tenantId);
+                                        }
 
-                                        console.log(`[AutomationWorker - Pedido] Enviando pedido para Gastrofood...`);
+                                        // Garante passos carregados (JIT se faltarem) para os itens sendo pedidos
+                                        const rawOrderItems = finalPayload?.jsOrder?.items || finalPayload?.items || [];
+                                        for (const rawIt of rawOrderItems) {
+                                            const itNameNorm = normalizeSearchText(rawIt?.name || '');
+                                            const matchedProd = (orderCache.produtos || []).find(p =>
+                                                p.id === rawIt?.id || p.id === rawIt?.code || (p.codigo && p.codigo === String(rawIt?.code || '')) ||
+                                                (itNameNorm && normalizeSearchText(p.name) === itNameNorm)
+                                            );
+                                            if (matchedProd && !orderCache.adicionais.has(matchedProd.id) && companySettings?.cardapio_json_url) {
+                                                await fetchAndPersistProductStepsJIT(tenantId, companySettings, matchedProd, orderCache);
+                                            }
+                                        }
+
+                                        const fullCatalog = {
+                                            grupos: orderCache.grupos || [],
+                                            produtos: orderCache.produtos || [],
+                                            passosByProduto: orderCache.adicionais
+                                        };
+
+                                        const rawOrderPagto = String(finalPayload?.jsOrder?.pagto || finalPayload?.jsOrder?.paymentMethod || finalPayload?.pagto || '').trim();
+                                        const normOrderPagto = normalizeSearchText(rawOrderPagto);
+                                        const isOnlinePixCandidate =
+                                            enabledEndpoints.includes('pix') &&
+                                            /\bpix\b/.test(normOrderPagto) &&
+                                            !/\b(entrega|maquininha|motoboy|presencial)\b/.test(normOrderPagto);
+
+                                        const {
+                                            payload: validatedPayload,
+                                            missingMandatoryWarnings,
+                                            exceededMaxWarnings,
+                                            availabilityTargets
+                                        } = normalizeGastrofoodPayloadWithValidation(
+                                            finalPayload,
+                                            companySettings?.gfood_store_id,
+                                            fullCatalog,
+                                            { isPixOnline: isOnlinePixCandidate }
+                                        );
+                                        finalPayload = validatedPayload;
+
+                                        if (missingMandatoryWarnings.length > 0) {
+                                            console.warn(`[AutomationWorker - Pedido] Bloqueio preventivo: passos obrigatórios pendentes:`, JSON.stringify(missingMandatoryWarnings));
+                                            return {
+                                                sucesso: false,
+                                                bloqueado_passo_obrigatorio: true,
+                                                passos_obrigatorios_faltantes: missingMandatoryWarnings,
+                                                orientacao: "ANTES de finalizar e enviar este pedido para a cozinha, pergunte educadamente ao cliente qual opção ele deseja nos passos obrigatórios faltantes acima (ex: descartáveis, sabor do refrigerante, ponto da carne). Assim que ele responder, confirme e chame Enviar_pedido_gastrofood novamente incluindo as escolhas em itemsCuston."
+                                            };
+                                        }
+
+                                        if (Array.isArray(exceededMaxWarnings) && exceededMaxWarnings.length > 0) {
+                                            console.warn(`[AutomationWorker - Pedido] Bloqueio preventivo: limite máximo de opções excedido:`, JSON.stringify(exceededMaxWarnings));
+                                            return {
+                                                sucesso: false,
+                                                bloqueado_limite_opcoes_excedido: true,
+                                                passos_acima_do_limite: exceededMaxWarnings,
+                                                orientacao: "Alguns passos excederam a quantidade máxima permitida pelo cardápio (qtd_maxima). Oriente gentilmente o cliente a ajustar a quantidade selecionada nesse passo antes de finalizar."
+                                            };
+                                        }
+
+                                        // CRÍTICO (Spec #4): JAMAIS chamar injectStoreId no payload de FinalizeOrder!
+                                        // FinalizeOrder aceita ESTRITAMENTE {"jsOrder": { ... }} na raiz (com fkStore dentro de jsOrder).
+
+                                        // FIREWALL SOBERANO PRÉ-LANÇAMENTO (Specs #1 Loja Aberta, #2 GetTaxaEntrega, #3 Disponibilidade em Tempo Real, #4 Contrato Limpo, #5 Estado EM_PROCESSAMENTO / PIX Guard)
+                                        firewallOutcome = await enforceGastrofoodPreOrderFirewall({
+                                            tenantId,
+                                            conversationId,
+                                            finalPayload,
+                                            companySettings,
+                                            contactInfo,
+                                            catalog: fullCatalog,
+                                            availabilityTargets
+                                        });
+
+                                        if (firewallOutcome.action === 'deduplicated') {
+                                            console.warn(`[AutomationWorker - Pedido] 🛡️ Pedido duplicado interceptado pelo Firewall de Idempotência para conversa ${conversationId}!`);
+                                            onIrreversibleSideEffect?.();
+                                            return firewallOutcome.toolResult;
+                                        }
+
+                                        if (firewallOutcome.action === 'block') {
+                                            if (firewallOutcome.reason === 'pix_awaiting_payment') {
+                                                onIrreversibleSideEffect?.();
+                                            }
+                                            console.warn(`[AutomationWorker - Pedido] 🛡️ Envio bloqueado pelo Firewall Pré-Lançamento (${firewallOutcome.reason}):`, JSON.stringify(firewallOutcome.toolResult));
+                                            return firewallOutcome.toolResult;
+                                        }
+
+                                        // Sanitização final idempotente Spec #4 (garante apenas { jsOrder }, origin: 13, custumer Ddi "55", sem customer/troco/total)
+                                        finalPayload = sanitizeOfficialGastrofoodFinalizePayload(firewallOutcome.payload);
+                                        effectiveStoreId = finalPayload?.jsOrder?.fkStore || companySettings?.gfood_store_id || lockStoreId;
+                                        effectivePhone = finalPayload?.jsOrder?.custumer?.Telefone || normalizeGastrofoodPhone(lockPhone);
+                                        effectiveCustomerId = finalPayload?.jsOrder?.fkCustomer || finalPayload?.jsOrder?.custumer?.IdUsuario || '';
+                                        computedOrderTotal = Number(
+                                            (firewallOutcome.computedTotal ??
+                                                (Number(finalPayload?.jsOrder?.subTotal || 0) +
+                                                 Number(finalPayload?.jsOrder?.txDelivery || 0) -
+                                                 Number(finalPayload?.jsOrder?.discount || 0))
+                                            ).toFixed(2)
+                                        );
+
+                                        console.log(`[AutomationWorker - Pedido] Enviando pedido validado (origin=13, timeout=45s, zero auto-retry) para Gastrofood...`);
                                         logGastrofoodCall({
                                             direction: 'request',
                                             action: 'Enviar Pedido',
@@ -4796,10 +5205,12 @@ class AutomationWorker {
                                             payload: finalPayload
                                         });
 
+                                        // Spec #5: Timeout >= 40s (45000ms) e ZERO retry automático HTTP!
                                         const response = await fetch(pedidoUrl, {
                                             method: 'POST',
                                             headers,
-                                            body: JSON.stringify(finalPayload)
+                                            body: JSON.stringify(finalPayload),
+                                            signal: AbortSignal.timeout(45000)
                                         });
 
                                         if (response.ok) {
@@ -4813,33 +5224,68 @@ class AutomationWorker {
                                                 response: resData
                                             });
 
-                                            const sucessoLogico = (response.status === 200 || response.status === 201) && (resData && resData.result !== false);
+                                            const sucessoLogico =
+                                                (response.status === 200 || response.status === 201) &&
+                                                Boolean(resData && resData.result !== false && resData.value !== false);
 
                                             if (sucessoLogico) {
+                                                recordSubmittedGastrofoodOrder({
+                                                    tenantId,
+                                                    conversationId,
+                                                    storeId: effectiveStoreId,
+                                                    phone: effectivePhone,
+                                                    fingerprint: firewallOutcome.fingerprint,
+                                                    pagto: finalPayload?.jsOrder?.pagto || '',
+                                                    status: 1,
+                                                    response: resData
+                                                });
+                                                onIrreversibleSideEffect?.();
+
                                                 if (finalPayload?.jsOrder?.cpf) {
                                                     sessionOrderContext.lastOrderCpf = finalPayload.jsOrder.cpf;
                                                 }
-                                                if (finalPayload?.jsOrder?.customer?.NomeRazao) {
-                                                    sessionOrderContext.lastOrderCustomerName = finalPayload.jsOrder.customer.NomeRazao;
+                                                const resolvedCustName = finalPayload?.jsOrder?.custumer?.NomeRazao || finalPayload?.jsOrder?.customer?.NomeRazao;
+                                                if (resolvedCustName) {
+                                                    sessionOrderContext.lastOrderCustomerName = resolvedCustName;
                                                 }
+                                                const createdMeta = extractGastrofoodOrderMeta(resData, finalPayload, contactInfo);
+                                                sessionOrderContext.lastCreatedOrderId = createdMeta.orderId || null;
+                                                sessionOrderContext.lastCreatedOrderNumber = createdMeta.orderNumber || null;
+                                                sessionOrderContext.lastCreatedOrderPagto = finalPayload?.jsOrder?.pagto || null;
+
                                                 const avisoImpressaoDisparado = this.triggerAvisoImpressaoPedidoIA({
                                                     tenantId,
                                                     conversationId,
                                                     contactInfo,
                                                     companySettings,
-                                                    resData,
+                                                    resData: {
+                                                        total: computedOrderTotal,
+                                                        ...(resData && typeof resData === 'object' ? resData : {})
+                                                    },
                                                     finalPayload
                                                 });
-                                                functionResult = {
+                                                return {
                                                     sucesso: true,
                                                     status: response.status,
+                                                    taxa_entrega_aplicada: finalPayload?.jsOrder?.txDelivery ?? 0,
+                                                    distancia_aplicada: finalPayload?.jsOrder?.address?.Distancia || '',
+                                                    subtotal_itens: finalPayload?.jsOrder?.subTotal ?? 0,
+                                                    total_final: computedOrderTotal,
                                                     aviso_impressao_disparado: avisoImpressaoDisparado,
                                                     dados_resposta: resData
                                                 };
                                             } else {
+                                                clearGastrofoodCartProcessing({
+                                                    tenantId,
+                                                    conversationId,
+                                                    storeId: effectiveStoreId,
+                                                    phone: effectivePhone,
+                                                    fingerprint: firewallOutcome?.fingerprint
+                                                });
+
                                                 const aRetorno = resData?.ARetorno || '';
                                                 let mensagemErro = "O sistema Gastrofood rejeitou a criação do pedido.";
-                                                
+
                                                 if (aRetorno.includes('value too long') || aRetorno.includes('FireDAC') || aRetorno.includes('ERROR:') || aRetorno.includes('Cadeia de caracteres de classe') || aRetorno.includes('TJSON') || aRetorno.includes('Conversion from') || aRetorno.includes('not supported')) {
                                                     mensagemErro = `Falha técnica no sistema do restaurante (Gastrofood: ${aRetorno}). NÃO TENTE ENVIAR NOVAMENTE. O pedido não pode ser processado de forma automática devido a essa incompatibilidade de campos. Peça desculpas ao cliente de forma muito atenciosa informando que o pedido já foi anotado e transferido com prioridade para a nossa equipe humana finalizar.`;
                                                 } else if (aRetorno) {
@@ -4847,7 +5293,7 @@ class AutomationWorker {
                                                 }
 
                                                 console.error(`[AutomationWorker - Pedido] Gastrofood recusou o pedido (Status: ${response.status}). Resposta:`, resData);
-                                                functionResult = {
+                                                return {
                                                     sucesso: false,
                                                     status: response.status,
                                                     erro: mensagemErro,
@@ -4865,90 +5311,134 @@ class AutomationWorker {
                                                 status: response.status,
                                                 error: errText
                                             });
-                                            functionResult = { erro: `Erro ao enviar pedido para o Gastrofood (Status: ${response.status}). Detalhes: ${errText}` };
+
+                                            if (response.status === 408 || response.status >= 500) {
+                                                const recoveredOnGatewayErr = await attemptPostTimeoutOrderRecovery(`http_${response.status}`);
+                                                if (recoveredOnGatewayErr) {
+                                                    return recoveredOnGatewayErr;
+                                                }
+                                            }
+
+                                            clearGastrofoodCartProcessing({
+                                                tenantId,
+                                                conversationId,
+                                                storeId: effectiveStoreId,
+                                                phone: effectivePhone,
+                                                fingerprint: firewallOutcome?.fingerprint
+                                            });
+                                            return {
+                                                erro: `Erro ao enviar pedido para o Gastrofood (Status: ${response.status}). NÃO reenvie automaticamente sem confirmação para evitar duplicidade. Detalhes: ${errText}`
+                                            };
                                         }
+                                    } catch (errPed) {
+                                        console.error("[AutomationWorker - Pedido] Exceção/Timeout ao enviar pedido:", errPed);
+                                        logGastrofoodCall({
+                                            direction: 'error',
+                                            action: 'Enviar Pedido',
+                                            method: 'POST',
+                                            url: pedidoUrl,
+                                            error: errPed.message
+                                        });
+
+                                        // Spec #5: Se ocorrer timeout ou queda de socket após envio do POST, consulta BnPedido (últimos 2 min) antes de qualquer resposta!
+                                        const recoveredAfterTimeout = await attemptPostTimeoutOrderRecovery(errPed?.name || errPed?.message || 'timeout_or_network');
+                                        if (recoveredAfterTimeout) {
+                                            console.log(`[AutomationWorker - Pedido] ✅ Pedido #${recoveredAfterTimeout.cd_pedido || recoveredAfterTimeout.id_pedido} recuperado com sucesso de BnPedido após timeout! Duplicidade evitada.`);
+                                            return recoveredAfterTimeout;
+                                        }
+
+                                        clearGastrofoodCartProcessing({
+                                            tenantId,
+                                            conversationId,
+                                            storeId: effectiveStoreId,
+                                            phone: effectivePhone,
+                                            fingerprint: firewallOutcome?.fingerprint
+                                        });
+                                        return {
+                                            erro: `O serviço de pedidos demorou para responder (${errPed.message}) e nenhum pedido recente foi localizado em BnPedido. NÃO tente reenviar automaticamente neste mesmo turno para evitar duplicidade; oriente o cliente com atenção.`
+                                        };
                                     }
-                                } catch (errPed) {
-                                    console.error("[AutomationWorker - Pedido] Erro ao enviar pedido:", errPed);
-                                    logGastrofoodCall({
-                                        direction: 'error',
-                                        action: 'Enviar Pedido',
-                                        method: 'POST',
-                                        url: pedidoUrl,
-                                        error: errPed.message
-                                    });
-                                    functionResult = { erro: `Erro ao conectar-se ao serviço de pedidos: ${errPed.message}` };
-                                }
+                                });
                             }
                         }
                         else if (call.name === "Buscar_status_pedido") {
-                            const idPedido = call.args.id_pedido;
+                            const idPedido = call.args.id_pedido || sessionOrderContext.lastCreatedOrderId || sessionOrderContext.lastCreatedOrderNumber;
                             if (!idPedido) {
                                 functionResult = { erro: "O ID do pedido é obrigatório para consultar o status." };
                             } else {
+                                let requestUrl = companySettings.status_pedido_json_url || STATUS_PEDIDO_DEFAULT_URL;
                                 try {
-                                    const statusUrl = companySettings.status_pedido_json_url || STATUS_PEDIDO_DEFAULT_URL;
                                     const statusToken = companySettings.status_pedido_json_token || GASTROFOOD_DEFAULT_TOKEN;
 
-                                    let requestUrl = statusUrl;
+                                    const cleanIdPedido = String(idPedido).replace(/[{}#\s]/g, '').trim();
                                     const uuidRegex = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
-                                    const isUuid = uuidRegex.test(String(idPedido).trim());
+                                    const isUuid = uuidRegex.test(cleanIdPedido);
 
                                     if (!isUuid) {
-                                        // It's a sequential ID (like 12675). Use OData $filter on CdPedido and FkUsuarioEstab
                                         if (requestUrl.includes('BnPedido(')) {
                                             requestUrl = requestUrl.replace(/BnPedido\([^)]+\)/, 'BnPedido');
                                         }
-                                        
-                                        let filter = `CdPedido eq ${idPedido}`;
-                                        const storeId = companySettings.gfood_store_id || "";
+
+                                        let filter = `CdPedido eq ${cleanIdPedido}`;
+                                        const storeId = String(companySettings.gfood_store_id || '').replace(/[{}]/g, '').trim();
                                         if (storeId) {
                                             filter += ` and FkUsuarioEstab eq ${storeId}`;
                                         }
-                                        
+
                                         if (requestUrl.includes('?')) {
                                             requestUrl += `&$filter=${encodeURIComponent(filter)}`;
                                         } else {
                                             requestUrl += `?$filter=${encodeURIComponent(filter)}`;
                                         }
                                     } else {
-                                        // Standard UUID key lookup replacement
                                         if (requestUrl.includes('BnPedido(')) {
-                                            requestUrl = requestUrl.replace(/BnPedido\([^)]+\)/, `BnPedido(${idPedido})`);
+                                            requestUrl = requestUrl.replace(/BnPedido\([^)]+\)/, `BnPedido(${cleanIdPedido})`);
                                         } else {
                                             const fullUuidRegex = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
                                             if (fullUuidRegex.test(requestUrl)) {
-                                                requestUrl = requestUrl.replace(fullUuidRegex, idPedido);
+                                                requestUrl = requestUrl.replace(fullUuidRegex, cleanIdPedido);
                                             } else {
-                                                requestUrl = requestUrl.endsWith('/') ? `${requestUrl}${idPedido}` : `${requestUrl}/${idPedido}`;
+                                                requestUrl = requestUrl.endsWith('/') ? `${requestUrl}${cleanIdPedido}` : `${requestUrl}/${cleanIdPedido}`;
                                             }
                                         }
                                     }
 
+                                    const isODataEntityRead = requestUrl.includes('/BnPedido');
                                     const headers = {
-                                        'Content-Type': 'application/json',
-                                        'Accept': 'application/json'
+                                        'Accept': 'application/json',
+                                        ...(isODataEntityRead ? {} : { 'Content-Type': 'application/json' })
                                     };
                                     if (statusToken) {
                                         headers['Authorization'] = statusToken.startsWith('Bearer ') ? statusToken : `Bearer ${statusToken}`;
                                     }
 
-                                    const postPayload = JSON.stringify({ id: idPedido, idPedido: idPedido });
+                                    const httpMethod = isODataEntityRead ? 'GET' : 'POST';
+                                    const postPayload = isODataEntityRead ? undefined : JSON.stringify({ id: cleanIdPedido, idPedido: cleanIdPedido });
 
-                                    console.log(`[AutomationWorker - Status Pedido] Buscando status do pedido ${idPedido} via Gastrofood API... URL: ${requestUrl}`);
+                                    console.log(`[AutomationWorker - Status Pedido] Buscando status do pedido ${cleanIdPedido} via Gastrofood API (${httpMethod})... URL: ${requestUrl}`);
                                     logGastrofoodCall({
                                         direction: 'request',
                                         action: 'Consultar Status',
-                                        method: 'POST',
+                                        method: httpMethod,
                                         url: requestUrl,
-                                        payload: postPayload
+                                        payload: postPayload || null
                                     });
 
-                                    const response = await fetch(requestUrl, {
-                                        method: 'POST',
+                                    let response = await fetch(requestUrl, {
+                                        method: httpMethod,
                                         headers,
-                                        body: postPayload
+                                        ...(postPayload ? { body: postPayload } : {}),
+                                        signal: AbortSignal.timeout(12000)
                                     });
+
+                                    if (!response.ok && isODataEntityRead && response.status === 405) {
+                                        response = await fetch(requestUrl, {
+                                            method: 'POST',
+                                            headers: { ...headers, 'Content-Type': 'application/json' },
+                                            body: JSON.stringify({ id: cleanIdPedido, idPedido: cleanIdPedido }),
+                                            signal: AbortSignal.timeout(12000)
+                                        });
+                                    }
 
                                     if (response.ok) {
                                         const rawText = await response.text();
@@ -4960,11 +5450,11 @@ class AutomationWorker {
                                                 console.warn(`[AutomationWorker - Status Pedido] Resposta da API não é um JSON válido: ${rawText}`);
                                             }
                                         }
-                                        
+
                                         logGastrofoodCall({
                                             direction: 'response',
                                             action: 'Consultar Status',
-                                            method: 'POST',
+                                            method: httpMethod,
                                             url: requestUrl,
                                             status: response.status,
                                             response: resData || rawText
@@ -4972,20 +5462,38 @@ class AutomationWorker {
 
                                         let finalData = resData ? (resData.data || resData) : null;
                                         if (finalData && Array.isArray(finalData.value)) {
-                                            if (finalData.value.length > 0) {
-                                                finalData = finalData.value[0];
-                                            } else {
-                                                finalData = null;
-                                            }
+                                            finalData = finalData.value.length > 0 ? finalData.value[0] : null;
                                         }
 
                                         if (!finalData) {
-                                            functionResult = { erro: `Pedido número ${idPedido} não encontrado.` };
+                                            functionResult = { erro: `Pedido número ${cleanIdPedido} não encontrado.` };
                                         } else {
+                                            const orderStatusNum = Number(finalData.Status ?? finalData.status ?? 0);
+                                            let orientacaoStatus = 'ATENÇÃO: Este pedido JÁ EXISTE no GastroFood. NUNCA chame Enviar_pedido_gastrofood novamente para este pedido!';
+                                            if (orderStatusNum === 9) {
+                                                clearPendingGastrofoodPixOrder({
+                                                    tenantId,
+                                                    conversationId,
+                                                    storeId: companySettings?.gfood_store_id || '',
+                                                    phone: contactInfo?.phone || ''
+                                                });
+                                                orientacaoStatus = 'Este pedido foi cancelado por expiração do prazo de pagamento PIX (Status = 9). Somente gere um novo pedido se o cliente desejar refazer a compra.';
+                                            } else if (orderStatusNum === 1) {
+                                                orientacaoStatus = 'O pedido já está criado e aguardando compensação do pagamento PIX (Status = 1). JAMAIS chame Enviar_pedido_gastrofood novamente!';
+                                            } else if (orderStatusNum > 1) {
+                                                clearPendingGastrofoodPixOrder({
+                                                    tenantId,
+                                                    conversationId,
+                                                    storeId: companySettings?.gfood_store_id || '',
+                                                    phone: contactInfo?.phone || ''
+                                                });
+                                                orientacaoStatus = 'Pagamento confirmado / pedido em andamento no restaurante! JAMAIS chame Enviar_pedido_gastrofood novamente para não duplicar na cozinha.';
+                                            }
                                             functionResult = {
                                                 sucesso: true,
                                                 status_http: response.status,
-                                                dados: finalData
+                                                dados: finalData,
+                                                orientacao: orientacaoStatus
                                             };
                                         }
                                     } else {
@@ -4994,7 +5502,7 @@ class AutomationWorker {
                                         logGastrofoodCall({
                                             direction: 'error',
                                             action: 'Consultar Status',
-                                            method: 'POST',
+                                            method: httpMethod,
                                             url: requestUrl,
                                             status: response.status,
                                             error: errText
@@ -5006,7 +5514,7 @@ class AutomationWorker {
                                     logGastrofoodCall({
                                         direction: 'error',
                                         action: 'Consultar Status',
-                                        method: 'POST',
+                                        method: 'GET',
                                         url: requestUrl,
                                         error: errStat.message
                                     });
@@ -5015,7 +5523,7 @@ class AutomationWorker {
                             }
                         }
                         else if (call.name === "Iniciar_transacao_pix") {
-                            const idPedido = call.args.id_pedido;
+                            const idPedido = String(call.args.id_pedido || sessionOrderContext.lastCreatedOrderId || '').replace(/[{}]/g, '').trim();
                             const idEstab = call.args.id_estab;
                             if (!idPedido) {
                                 functionResult = { erro: "O ID do pedido é obrigatório para iniciar a transação PIX." };
@@ -5025,6 +5533,19 @@ class AutomationWorker {
                                     const pixToken = companySettings.pagamento_pix_json_token || GASTROFOOD_DEFAULT_TOKEN;
                                     const pixPayloadTemplate = companySettings.pagamento_pix_json_payload || DEFAULT_PAGAMENTO_PIX_PAYLOAD;
                                     const effectiveStoreId = companySettings?.gfood_store_id || idEstab || "6D0187D9-E905-4479-AB15-B908F0222607";
+
+                                    // Garante bloqueio anti-repost de pedido PIX já criado na conversa
+                                    recordPendingGastrofoodPixOrder({
+                                        tenantId,
+                                        conversationId,
+                                        storeId: effectiveStoreId,
+                                        phone: contactInfo?.phone || '',
+                                        pagto: 'Pix Online',
+                                        cdPedido: sessionOrderContext.lastCreatedOrderNumber || '',
+                                        pedidoId: idPedido,
+                                        status: 1
+                                    });
+                                    onIrreversibleSideEffect?.();
 
                                     const builtPix = buildGastrofoodPixPayload({
                                         idPedido,
@@ -5040,7 +5561,11 @@ class AutomationWorker {
 
                                     if (!builtPix.ready) {
                                         console.warn(`[AutomationWorker - Pagamento PIX] Pré-validação bloqueou chamada sem payer.identification (pedido ${idPedido}).`);
-                                        functionResult = builtPix.aiErrorResult;
+                                        functionResult = {
+                                            ...builtPix.aiErrorResult,
+                                            id_pedido_ja_criado: idPedido,
+                                            orientacao_anti_duplicidade: 'ATENÇÃO: O pedido JÁ FOI CRIADO no GastroFood! Quando o cliente informar o CPF, chame APENAS Iniciar_transacao_pix com id_pedido e cpf_pagador — JAMAIS chame Enviar_pedido_gastrofood novamente!'
+                                        };
                                     } else {
                                         let bodyObj = injectStoreId(builtPix.bodyObj, effectiveStoreId);
 
@@ -5070,7 +5595,8 @@ class AutomationWorker {
                                         const response = await fetch(pixUrl, {
                                             method: 'POST',
                                             headers,
-                                            body: JSON.stringify(bodyObj)
+                                            body: JSON.stringify(bodyObj),
+                                            signal: AbortSignal.timeout(20000)
                                         });
 
                                         if (response.ok) {
@@ -5087,7 +5613,8 @@ class AutomationWorker {
                                             functionResult = {
                                                 sucesso: true,
                                                 status_http: response.status,
-                                                dados: resData.data || resData
+                                                dados: resData.data || resData,
+                                                orientacao_anti_duplicidade: 'ATENÇÃO: O pedido já está criado e aguardando pagamento PIX (Status = 1). JAMAIS chame Enviar_pedido_gastrofood uma segunda vez, mesmo quando o cliente avisar que pagou ou enviar comprovante! Para verificar compensação do pagamento, utilize apenas Buscar_status_pedido.'
                                             };
                                         } else {
                                             const errText = await response.text();
@@ -5100,7 +5627,11 @@ class AutomationWorker {
                                                 status: response.status,
                                                 error: errText
                                             });
-                                            functionResult = classifyGastrofoodPixError(response.status, errText);
+                                            functionResult = {
+                                                ...classifyGastrofoodPixError(response.status, errText),
+                                                id_pedido_ja_criado: idPedido,
+                                                orientacao_anti_duplicidade: 'O pedido já foi criado no GastroFood; NÃO chame Enviar_pedido_gastrofood novamente.'
+                                            };
                                         }
                                     }
                                 } catch (errPix) {
@@ -5117,87 +5648,133 @@ class AutomationWorker {
                             }
                         }
                         else if (call.name === "Cadastrar_cliente_gastrofood") {
-                            const nome = call.args.nome;
-                            const telefone = String(call.args.telefone || '').replace(/\D/g, '');
+                            const nome = String(call.args.nome || contactInfo?.name || '').trim();
+                            const telefone = normalizeGastrofoodPhone(call.args.telefone || contactInfo?.phone || '');
                             if (!nome || !telefone) {
                                 functionResult = { erro: "Nome e telefone celular são obrigatórios para cadastrar o cliente." };
                             } else {
+                                const cadastrarUrl = companySettings.cadastro_cliente_json_url || CADASTRO_CLIENTE_DEFAULT_URL;
                                 try {
-                                    const cadastrarUrl = companySettings.cadastro_cliente_json_url || CADASTRO_CLIENTE_DEFAULT_URL;
                                     const cadastrarToken = companySettings.cadastro_cliente_json_token || GASTROFOOD_DEFAULT_TOKEN;
-                                    const cadastrarPayloadTemplate = companySettings.cadastro_cliente_json_payload || DEFAULT_CADASTRO_CLIENTE_PAYLOAD;
 
-                                    let bodyObj = {
-                                        JSONUser: {
-                                            name: nome,
-                                            phone: telefone,
-                                            verified: true
-                                        }
-                                    };
-
-                                    if (cadastrarPayloadTemplate) {
-                                        try {
-                                            const parsed = typeof cadastrarPayloadTemplate === 'string' ? JSON.parse(cadastrarPayloadTemplate) : cadastrarPayloadTemplate;
-                                            bodyObj = { ...parsed };
-                                            if (!bodyObj.JSONUser) bodyObj.JSONUser = {};
-                                            bodyObj.JSONUser.name = nome;
-                                            bodyObj.JSONUser.phone = telefone;
-                                            bodyObj.JSONUser.verified = true;
-                                        } catch (e) {}
-                                    }
-                                    if (companySettings && companySettings.gfood_store_id) {
-                                        bodyObj = injectStoreId(bodyObj, companySettings.gfood_store_id);
-                                    }
-
-                                    const headers = { 'Content-Type': 'application/json' };
-                                    if (cadastrarToken) {
-                                        headers['Authorization'] = cadastrarToken.startsWith('Bearer ') ? cadastrarToken : `Bearer ${cadastrarToken}`;
-                                    }
-
-                                    console.log(`[AutomationWorker - Cadastro Cliente] Cadastrando cliente ${nome} (${telefone}) via Gastrofood API...`);
-                                    logGastrofoodCall({
-                                        direction: 'request',
-                                        action: 'Cadastrar Cliente',
-                                        method: 'POST',
-                                        url: cadastrarUrl,
-                                        payload: bodyObj
+                                    // Pré-checagem anti-duplicidade: CreateUserWithAuthentication do GastroFood não possui UNIQUE constraint em telefone!
+                                    const existingLookup = await fetchGastrofoodCustomerWithAddresses({
+                                        rawPhone: telefone,
+                                        clienteUrl: companySettings.cliente_json_url || CLIENTE_DEFAULT_URL,
+                                        token: companySettings.cliente_json_token || cadastrarToken
                                     });
-
-                                    const response = await fetch(cadastrarUrl, {
-                                        method: 'POST',
-                                        headers,
-                                        body: JSON.stringify(bodyObj)
-                                    });
-
-                                    if (response.ok) {
-                                        const resData = await response.json();
-                                        logGastrofoodCall({
-                                            direction: 'response',
-                                            action: 'Cadastrar Cliente',
-                                            method: 'POST',
-                                            url: cadastrarUrl,
-                                            status: response.status,
-                                            response: resData
+                                    if (existingLookup.cadastrado && existingLookup.idUsuario) {
+                                        recordVerifiedGastrofoodCustomer({
+                                            tenantId,
+                                            conversationId,
+                                            customer: {
+                                                IdUsuario: existingLookup.idUsuario,
+                                                NomeRazao: existingLookup.dados_cadastro?.NomeRazao || nome,
+                                                Telefone: telefone,
+                                                CpfCnpj: existingLookup.dados_cadastro?.CpfCnpj || '',
+                                                ListaEndereco: existingLookup.dados_cadastro?.ListaEndereco || []
+                                            }
                                         });
-
                                         functionResult = {
-                                            sucesso: response.status === 200 || response.status === 201,
-                                            status_http: response.status,
-                                            mensagem: "Cliente cadastrado com sucesso no Gastrofood! Cadastro ativo e apto para pedidos. Não execute Validar_cliente_cadastrado nem tente cadastrar novamente. Prossiga com o atendimento ou fechamento do pedido.",
-                                            dados: resData.data || resData
+                                            sucesso: true,
+                                            ja_cadastrado_reutilizado: true,
+                                            id_usuario: existingLookup.idUsuario,
+                                            mensagem: "Cliente já possuía cadastro ativo no Gastrofood! ID existente reutilizado com segurança sem duplicar conta.",
+                                            dados: existingLookup.dados_cadastro
                                         };
                                     } else {
-                                        const errText = await response.text();
-                                        console.error(`[AutomationWorker - Cadastro Cliente] Falha HTTP ao cadastrar cliente (Status: ${response.status}). Detalhes: ${errText}`);
+                                        const cadastrarPayloadTemplate = companySettings.cadastro_cliente_json_payload || DEFAULT_CADASTRO_CLIENTE_PAYLOAD;
+
+                                        let bodyObj = {
+                                            JSONUser: {
+                                                name: nome,
+                                                ddi: "55",
+                                                phone: telefone,
+                                                verified: true
+                                            }
+                                        };
+
+                                        if (cadastrarPayloadTemplate) {
+                                            try {
+                                                const parsed = typeof cadastrarPayloadTemplate === 'string' ? JSON.parse(cadastrarPayloadTemplate) : cadastrarPayloadTemplate;
+                                                bodyObj = { ...parsed };
+                                                if (!bodyObj.JSONUser) bodyObj.JSONUser = {};
+                                                bodyObj.JSONUser.name = nome;
+                                                bodyObj.JSONUser.ddi = "55";
+                                                bodyObj.JSONUser.phone = telefone;
+                                                bodyObj.JSONUser.verified = true;
+                                            } catch (e) {}
+                                        }
+                                        if (companySettings && companySettings.gfood_store_id) {
+                                            bodyObj = injectStoreId(bodyObj, companySettings.gfood_store_id);
+                                        }
+
+                                        const headers = { 'Content-Type': 'application/json' };
+                                        if (cadastrarToken) {
+                                            headers['Authorization'] = cadastrarToken.startsWith('Bearer ') ? cadastrarToken : `Bearer ${cadastrarToken}`;
+                                        }
+
+                                        console.log(`[AutomationWorker - Cadastro Cliente] Cadastrando cliente ${nome} (${telefone}) via Gastrofood API...`);
                                         logGastrofoodCall({
-                                            direction: 'error',
+                                            direction: 'request',
                                             action: 'Cadastrar Cliente',
                                             method: 'POST',
                                             url: cadastrarUrl,
-                                            status: response.status,
-                                            error: errText
+                                            payload: bodyObj
                                         });
-                                        functionResult = { erro: `Erro ao cadastrar cliente no sistema (Status: ${response.status})` };
+
+                                        const response = await fetch(cadastrarUrl, {
+                                            method: 'POST',
+                                            headers,
+                                            body: JSON.stringify(bodyObj),
+                                            signal: AbortSignal.timeout(12000)
+                                        });
+
+                                        if (response.ok) {
+                                            const resData = await response.json();
+                                            logGastrofoodCall({
+                                                direction: 'response',
+                                                action: 'Cadastrar Cliente',
+                                                method: 'POST',
+                                                url: cadastrarUrl,
+                                                status: response.status,
+                                                response: resData
+                                            });
+
+                                            const createdData = resData.data || resData || {};
+                                            const createdUserId = String(createdData.userId || createdData.IdUsuario || createdData.id || '').replace(/[{}]/g, '').trim().toUpperCase();
+                                            if (createdUserId) {
+                                                recordVerifiedGastrofoodCustomer({
+                                                    tenantId,
+                                                    conversationId,
+                                                    customer: {
+                                                        IdUsuario: createdUserId,
+                                                        NomeRazao: nome,
+                                                        Telefone: telefone
+                                                    }
+                                                });
+                                            }
+
+                                            functionResult = {
+                                                sucesso: (response.status === 200 || response.status === 201) && createdData.result !== false,
+                                                status_http: response.status,
+                                                id_usuario: createdUserId || undefined,
+                                                mensagem: "Cliente cadastrado com sucesso no Gastrofood! Cadastro ativo e apto para pedidos. Não execute Validar_cliente_cadastrado nem tente cadastrar novamente. Prossiga com o atendimento ou fechamento do pedido.",
+                                                dados: createdData
+                                            };
+                                        } else {
+                                            const errText = await response.text();
+                                            console.error(`[AutomationWorker - Cadastro Cliente] Falha HTTP ao cadastrar cliente (Status: ${response.status}). Detalhes: ${errText}`);
+                                            logGastrofoodCall({
+                                                direction: 'error',
+                                                action: 'Cadastrar Cliente',
+                                                method: 'POST',
+                                                url: cadastrarUrl,
+                                                status: response.status,
+                                                error: errText
+                                            });
+                                            functionResult = { erro: `Erro ao cadastrar cliente no sistema (Status: ${response.status})` };
+                                        }
                                     }
                                 } catch (errCad) {
                                     console.error("[AutomationWorker - Cadastro Cliente] Erro ao cadastrar cliente:", errCad);
@@ -5241,12 +5818,18 @@ class AutomationWorker {
                                 }
 
                                 const termo = (call.args.termo_busca || '').trim();
-                                const activeProducts = productsList.filter(p => shouldKeepCatalogProduct(p, passosMap.get(p.id) || []));
+                                const filteredCatalog = filterGastrofoodCatalog({
+                                    grupos: groupsList,
+                                    produtos: productsList,
+                                    passosByProduto: passosMap
+                                });
+                                const activeGroups = filteredCatalog.grupos;
+                                const activeProducts = filteredCatalog.produtos;
 
                                 // 1. Busca semântica unificada (Produtos Pai + Subitens/Sabores/Acompanhamentos aninhados em cardapio_opcoes)
                                 const catalogSearch = searchCatalogAndSubitems({
                                     produtos: activeProducts,
-                                    grupos: groupsList,
+                                    grupos: activeGroups,
                                     passosByProduto: passosMap,
                                     termo,
                                     limit: termo ? 25 : 200
@@ -5444,11 +6027,22 @@ class AutomationWorker {
                                             console.log(`[AutomationWorker - Adicionais] Cache HIT para adicionais do produto ${produto.name} (${produto.id}): ${passosAtivos.length} passos.`);
                                         }
 
-                                        if (!passosAtivos || passosAtivos.length === 0) {
+                                        const parentGrp = (cache.grupos || []).find(g => String(g.id) === String(produto.grupo_id)) || null;
+                                        if (!shouldKeepCatalogProduct(produto, passosAtivos, parentGrp)) {
+                                            functionResult = {
+                                                produto_id: produto.id,
+                                                codigo: produto.codigo || '',
+                                                produto_nome: produto.name,
+                                                disponivel: false,
+                                                produto_indisponivel: true,
+                                                orientacao: `ATENÇÃO: O produto "${produto.name}" está PAUSADO ou INDISPONÍVEL para delivery no GastroFood neste momento. NÃO ofereça nem adicione este produto ao pedido; informe cordialmente o cliente e sugira alternativas ativas do cardápio.`
+                                            };
+                                        } else if (!passosAtivos || passosAtivos.length === 0) {
                                             functionResult = { 
                                                 produto_id: produto.id,
                                                 codigo: produto.codigo || '',
                                                 produto_nome: produto.name,
+                                                disponivel: true,
                                                 possui_passos: false,
                                                 mensagem: "Este produto realmente não possui adicionais ou passos obrigatórios no sistema GastroFood. Prossiga normalmente." 
                                             };
@@ -5456,6 +6050,7 @@ class AutomationWorker {
                                             const formatted = formatStepsForAITool(produto, passosAtivos);
                                             functionResult = {
                                                 ...formatted,
+                                                disponivel: true,
                                                 produto_nome: produto.name,
                                                 passos_adicionais: formatted.passos
                                             };
@@ -5922,6 +6517,7 @@ ${formattedHist}
 Estrutura JSON de exemplo:
 {
   "jsOrder": {
+    "origin": 13,
     "module": 1,
     "fkCustomer": "GUID_DO_CLIENTE_OU_PADRAO",
     "fkStore": "${companySettings.gfood_store_id || ''}",
@@ -5930,7 +6526,7 @@ Estrutura JSON de exemplo:
     "txDelivery": 0,
     "discount": 0,
     "cpf": "",
-    "pagto": "Forma de pagamento (dinheiro, pix, credito, debito)",
+    "pagto": "Forma de pagamento (Dinheiro, Pix Online, Pix, Cartao Credito, Debito com Maquininha)",
     "address": {
       "Cep": "00000000",
       "Logradouro": "Rua",
@@ -5948,10 +6544,12 @@ Estrutura JSON de exemplo:
         "itemsCuston": []
       }
     ],
-    "customer": {
+    "custumer": {
       "IdUsuario": "GUID_DO_CLIENTE_OU_PADRAO",
       "NomeRazao": "Nome do Cliente",
-      "Ddi": "+55",
+      "Fantasia": "",
+      "CpfCnpj": "",
+      "Ddi": "55",
       "Telefone": "Telefone do Cliente"
     }
   }
@@ -6234,17 +6832,19 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
             }
 
             if (currentConv) {
-                // Se a pausa temporária (ex: 60m pós-impressão) expirou e NÃO foi pausada manualmente, reativa automaticamente
-                if (pauseExpiry && pauseExpiryMs <= nowMs && currentConv.ai_paused && !currentConv.ai_paused_manually) {
+                // Reativa automaticamente quando a pausa temporária (bot_paused_until) já expirou e NÃO é pausa definitiva no contato
+                if (shouldAutoExpireTemporaryPause({ conversation: currentConv, contact: currentContact, humanGuard, nowMs })) {
+                    const nextStatus = resolveExpiredTemporaryPauseTargetStatus(currentConv.status);
                     console.log(`[AutomationWorker] Período de pausa temporária (${pauseExpiry}) expirou para a conversa ${conversationId}. Reativando IA automaticamente.`);
                     Promise.all([
-                        supabaseClient.from('conversations').update({ ai_paused: false, status: 'bot' }).eq('id', conversationId),
+                        supabaseClient.from('conversations').update({ ai_paused: false, ai_paused_manually: false, status: nextStatus }).eq('id', conversationId),
                         contactId ? supabaseClient.from('contacts').update({ bot_paused_until: null }).eq('id', contactId) : Promise.resolve()
                     ]).catch((err) => {
                         console.warn('[AutomationWorker] Falha ao auto-reativar IA pós-pausa temporária:', err?.message || err);
                     });
                     currentConv.ai_paused = false;
-                    currentConv.status = 'bot';
+                    currentConv.ai_paused_manually = false;
+                    currentConv.status = nextStatus;
                 }
 
                 const isPaused = currentConv.ai_paused === true;
@@ -6269,9 +6869,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
     async sendFinalResponse(params, finalResponseText, coordOpts = null) {
         const { tenantId, instanceId, conversationId, contactId, jid, botSettings, sock, botDelay } = params;
         const convKey = coordOpts?.key || conversationId || jid;
+        const forceDeliver = Boolean(coordOpts?.forceDeliverIfNotCancelled);
         const isSuperseded = () => Boolean(
             coordOpts?.job?.cancelled ||
-            (coordOpts?.expectedSeq != null && convKey && this.turnCoordinator?.getInboundSeq(convKey) !== coordOpts.expectedSeq)
+            (!forceDeliver && coordOpts?.expectedSeq != null && convKey && this.turnCoordinator?.getInboundSeq(convKey) !== coordOpts.expectedSeq)
         );
 
         try {

@@ -712,6 +712,111 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.7.8',
+    date: '2026-12-10',
+    summary: 'Adequação Oficial API GastroFood (5 Etapas + Integração PDV DataDivas), Prevenção de Duplicidade Pós-Timeout, Retomada em Massa da IA Luna e Redirecionamento de Conexões no FlowBuilder (App v8.7.8 / Server v8.5.3)',
+    notes: [
+      {
+        id: 'v8-7-8-gastrofood-official-5steps',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title: 'Firewall Oficial de 5 Etapas na API GastroFood & Integração 100% com PDV DataDivas',
+        description:
+          'Adequação completa da Luna IA à especificação oficial do GastroFood: validação de loja aberta (GetHorarioAtendimento no início e no fechamento), cálculo real de raio/taxa em GetTaxaEntrega com AOrigem do cliente (eliminando Distancia = 0 km mesmo em endereços salvos), checagem ao vivo de disponibilidade (ValidateGroups/ProductsByDisponibility), payload puro { jsOrder } com origin: 13 e items[i].price somado aos adicionais (TipoCalcCustom 0/1/2), além de lock atômico por (loja + telefone) e recuperação pós-timeout em BnPedido.',
+        guide: {
+          moduleGroup: 'baileys-hub-catalog',
+          moduleLabel: 'Automações IA Luna • Integração GastroFood & PDV',
+          purpose:
+            'Garantir que todo pedido lançado pela IA no WhatsApp valide horário da loja, raio de entrega, distância real em km, disponibilidade de itens/turnos e integre automaticamente no PDV DataDivas sem duplicidade.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Configurações (/settings) ➔ Aba "Integrações & API GastroFood"',
+            '2. Confira o ID da Loja (gfood_store_id), Link do Cardápio e endpoints oficiais v6',
+            '3. No Chat ao Vivo (/chat), acompanhe os pedidos lançados automaticamente pela Luna Pedido'
+          ],
+          howToTest: [
+            '1. Envie um pedido de teste no WhatsApp para uma loja integrada ao GastroFood (com item + adicional pago e endereço salvo ou novo CEP).',
+            '2. Verifique que a Luna consulta a taxa e a distância real antes do resumo (bloqueando endereços fora do raio).',
+            '3. Confirme o pedido e valide no Gestor/PDV que o pedido entrou com origin = 13, distância real em km e valor unitário somado aos adicionais.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Configurações da Conta (/settings) ➔ Integração Oficial GastroFood v6',
+            contextElements: ['🏪 ID Loja GastroFood', '🗺️ Taxa & Raio GetTaxaEntrega', '🧾 FinalizeOrder (origin: 13)'],
+            targetButtonLabel: 'Salvar & Testar Integração GastroFood',
+            targetButtonPosition: 'Painel de Endpoints da API GastroFood nas Configurações da Conta',
+            visualPreviewVariant: 'hub-catalog-gastrofood'
+          },
+          quickAction: {
+            label: 'Abrir Configurações da Conta',
+            route: '/settings'
+          }
+        }
+      },
+      {
+        id: 'v8-7-8-bulk-resume-ai-flow-edges',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title: 'Retomada em Massa da IA Luna & Redirecionamento Visual de Conexões no FlowBuilder',
+        description:
+          'Permite reativar a IA Luna em lote nas conversas pausadas manualmente ou por intervenção humana com filtros inteligentes, além de arrastar e reconectar pontas de setas (arestas) entre blocos diretamente no editor visual do Typebot/FlowBuilder.',
+        guide: {
+          moduleGroup: 'typebot-flow',
+          moduleLabel: 'Chat ao Vivo & Construtor de Fluxos (/flows)',
+          purpose:
+            'Agilizar a operação diária reativando a IA em dezenas de conversas pausadas com 1 clique e permitindo redirecionar conexões de blocos no FlowBuilder sem precisar excluir e recriar linhas.',
+          whereToAccess: [
+            '• No Chat ao Vivo: Menu Lateral ➔ Conversas (/chat) ➔ Botão de gestão/retomada de IA nas conversas pausadas',
+            '• No Construtor de Fluxos: Menu Lateral ➔ Fluxos (/flows) ➔ Editar Fluxo ➔ Arraste a extremidade de qualquer seta conectada entre dois blocos'
+          ],
+          howToTest: [
+            '1. Abra um fluxo existente em Fluxos (/flows) e passe o mouse sobre a ponta de uma linha conectada a um bloco.',
+            '2. Arraste a extremidade da conexão para outro bloco de destino e solte para redirecionar instantaneamente.',
+            '3. No Chat ao Vivo (/chat), utilize o modal de Retomada em Massa da IA para despausar atendimentos selecionados.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Construtor de Fluxos (/flows) & Painel de Conversas (/chat)',
+            contextElements: ['🔀 Arestas Reconectáveis', '🤖 Retomar IA em Massa', '🧪 Simulador ao Vivo'],
+            targetButtonLabel: 'Arrastar Conexão / Retomar IA',
+            targetButtonPosition: 'Canvas do FlowBuilder (/flows) e Barra de Ações do Chat (/chat)',
+            visualPreviewVariant: 'typebot-poll'
+          },
+          quickAction: {
+            label: 'Abrir Construtor de Fluxos',
+            route: '/flows'
+          }
+        }
+      },
+      {
+        id: 'v8-7-8-audio-vision-resilience',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-blue-500/20 text-blue-300 border-blue-500/30',
+        title: 'Resiliência Multimodal (Áudio, Imagem e PDF) com Fallback Flash-Lite & Cooldown',
+        description:
+          'Transcrição de áudios e leitura de comprovantes/imagens agora contam com cascata automática para modelos flash-lite em picos HTTP 503/timeout da API Gemini, AbortSignal estrito, cooldown temporário de modelo degradado e deduplicação de chamadas simultâneas.'
+      },
+      {
+        id: 'v8-7-8-timeout-dedup-4layers',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title: 'Prevenção em 4 Camadas contra Mensagens Duplicadas após Aviso de Tempo Limite',
+        description:
+          'Preserva o clientMessageId determinístico ao restaurar o texto no campo após timeout, fecha automaticamente o alerta "Tempo Limite Esgotado" via Realtime assim que a mensagem em voo é confirmada pelo servidor e amplia a janela de deduplicação de retentativas para 3 minutos.'
+      },
+      {
+        id: 'v8-7-8-baileys-groupcipher-lid',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title: 'Fallback GroupCipher LID/PN na Descriptografia de Mensagens de Grupo (Baileys)',
+        description:
+          'Evita falhas "No session found to decrypt message" em grupos quando o WhatsApp alterna o identificador do remetente entre LID e número de telefone (participantAlt), enriquecendo também os logs de rollback de transação Signal.'
+      }
+    ]
+  },
+  {
     version: '8.7.7',
     date: '2026-12-09',
     summary: 'Resolução e Estorno de Vales/Saídas por Erro Operacional na Gaveta e Detecção Automática de Sobra Compatível (App v8.7.7)',

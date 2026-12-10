@@ -181,10 +181,10 @@ const DEFAULT_CADASTRO_CLIENTE_PAYLOAD = `{
 }`;
 
 const DEFAULT_TAXA_ENTREGA_PAYLOAD = `{
-  "GuidGrupo": "7A1B68B6-049E-43D4-B26C-C241800FCDC4",
-  "GuidEstab": "ABA16AA8-8C23-44AF-A3D1-77DB4FF4E636",
+  "GuidGrupo": "",
+  "GuidEstab": "",
   "AEndereco": {},
-  "AOrigem": "R. Isabel de Freitas Sassi 196, Jardim Santa Terezinha, Taboão da Serra - SP"
+  "AOrigem": ""
 }`;
 
 const DEFAULT_GEOLOC_PAYLOAD = `{

@@ -59,6 +59,134 @@ export function isNonIdempotentMessageRestInsert(url = '', method = 'GET') {
 }
 
 /**
+ * Identifica chamadas idempotentes críticas da fila Outbox (`wa_outgoing_messages`) que
+ * NUNCA devem ser bloqueadas pelo CircuitBreaker local durante oscilações de rede,
+ * garantindo que o fallback pós-timeout consiga confirmar ou enfileirar a mensagem.
+ */
+export function isCriticalIdempotentOutboxUrl(url = '', method = 'GET') {
+  if (typeof url !== 'string' || !url.includes('/rest/v1/wa_outgoing_messages')) {
+    return false;
+  }
+  const normalizedMethod = String(method || 'GET').toUpperCase();
+  if (normalizedMethod === 'GET' || normalizedMethod === 'HEAD' || normalizedMethod === 'PATCH') {
+    return true;
+  }
+  if (normalizedMethod === 'POST' && /[?&]on_conflict=/i.test(url)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Remove prefixo de assinatura de atendente (`*Nome do Atendente:*\n\n`) para comparação canônica de conteúdo.
+ */
+export function stripOperatorSignaturePrefix(text = '') {
+  const raw = String(text ?? '').trim();
+  if (!raw.startsWith('*')) return raw;
+  return raw.replace(/^\*[^*\n]{1,90}:\*\s*\n+/u, '').trim();
+}
+
+/**
+ * Preserva o MESMO `clientMessageId` quando o operador reenvia uma mensagem cujo texto foi
+ * restaurado após timeout/oscilação para o mesmo contato, gerando novo UUID apenas para mensagens distintas.
+ */
+export function resolveOutboundAttemptIdentity({
+  previousFailedAttempt = null,
+  contactId = '',
+  text = '',
+  nowMs = Date.now(),
+  ttlMs = 10 * 60 * 1000
+} = {}) {
+  const cleanContact = String(contactId || '').trim();
+  const cleanText = stripOperatorSignaturePrefix(text);
+
+  if (
+    previousFailedAttempt &&
+    typeof previousFailedAttempt.clientMessageId === 'string' &&
+    previousFailedAttempt.clientMessageId.trim().length > 0 &&
+    String(previousFailedAttempt.contactId || '').trim() === cleanContact &&
+    stripOperatorSignaturePrefix(previousFailedAttempt.text || '') === cleanText &&
+    cleanText.length > 0
+  ) {
+    const startedAt = Number(previousFailedAttempt.startedAtMs || 0);
+    if (!startedAt || (nowMs - startedAt) <= ttlMs) {
+      return {
+        clientMessageId: previousFailedAttempt.clientMessageId.trim(),
+        isRetry: true,
+        startedAtMs: startedAt || nowMs
+      };
+    }
+  }
+
+  return {
+    clientMessageId: generateClientMessageId(),
+    isRetry: false,
+    startedAtMs: nowMs
+  };
+}
+
+/**
+ * Verifica se a mensagem enviada em voo já chegou confirmada na lista de mensagens da conversa
+ * (ex: via Realtime/poll logo após um timeout HTTP do cliente), permitindo limpar automaticamente
+ * o banner de erro e o texto restaurado sem induzir o operador a reenviar duplicado.
+ */
+export function hasOutboundMessageArrivedAfterAttempt({
+  messages = [],
+  targetText = '',
+  attemptStartedAtMs = 0,
+  clientMessageId = ''
+} = {}) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return { arrived: false, messageId: null };
+  }
+  const cleanTarget = stripOperatorSignaturePrefix(targetText);
+  const cleanClientId = String(clientMessageId || '').trim().toLowerCase();
+  const expectedEdgeId = cleanClientId ? `edge_${cleanClientId.replace(/-/g, '')}` : '';
+
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m) continue;
+    const rawId = String(m.whatsapp_id || m.whatsapp_message_id || m.id || '');
+    if (!rawId || rawId.startsWith('optimistic-')) continue;
+    if (m.status === 'failed' || m.status === 'deleted') continue;
+
+    const isOutboundHuman =
+      m.sender === 'human' ||
+      m.direction === 'outbound' ||
+      m.sender_type === 'human';
+    if (!isOutboundHuman) continue;
+
+    const payloadClientId = String(
+      m.payload?.client_message_id ||
+      m.payload?.outbox_id ||
+      m.raw_payload?.client_message_id ||
+      m.raw_payload?.outbox_id ||
+      ''
+    ).trim().toLowerCase();
+
+    if (cleanClientId && (payloadClientId === cleanClientId || rawId.toLowerCase() === expectedEdgeId)) {
+      return { arrived: true, messageId: rawId };
+    }
+
+    if (!cleanTarget) continue;
+    const msgClean = stripOperatorSignaturePrefix(m.text ?? m.text_content ?? '');
+    if (msgClean !== cleanTarget) continue;
+
+    if (attemptStartedAtMs > 0) {
+      const tsRaw = m.timestamp;
+      const tsMs = tsRaw instanceof Date ? tsRaw.getTime() : Date.parse(String(tsRaw || ''));
+      if (Number.isFinite(tsMs) && tsMs < (attemptStartedAtMs - 3000)) {
+        continue;
+      }
+    }
+
+    return { arrived: true, messageId: rawId };
+  }
+
+  return { arrived: false, messageId: null };
+}
+
+/**
  * Define a política de retentativas e Circuit Breaker do customFetch Supabase por tipo de requisição.
  * Escritas no Storage e chamadas com navegador offline não devem gerar loops longos nem abrir o breaker do banco.
  */
@@ -100,6 +228,15 @@ export function resolveSupabaseRetryPolicy({
       isStorageObjectWrite: false,
       shouldBypassBreaker: false,
       shouldEmitCloudWarning: true
+    };
+  }
+
+  if (isCriticalIdempotentOutboxUrl(url, normalizedMethod)) {
+    return {
+      maxRetries: requestedRetries,
+      isStorageObjectWrite: false,
+      shouldBypassBreaker: true,
+      shouldEmitCloudWarning: false
     };
   }
 
@@ -185,7 +322,7 @@ export function resolveSupabaseCircuitPolicy({
     isStorageObjectWrite: false,
     isAuthRequest: false,
     timeoutMs,
-    shouldBypassBreaker: false,
+    shouldBypassBreaker: Boolean(basePolicy.shouldBypassBreaker),
     shouldEmitCloudWarning: basePolicy.shouldEmitCloudWarning
   };
 }
