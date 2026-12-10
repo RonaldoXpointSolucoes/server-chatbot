@@ -1,5 +1,7 @@
 import { supabase } from '../supabase.js';
 import { normalizeUrlsInText } from './url-helper.js';
+import { getBrPhoneVariations } from '../event-processor/helpers.js';
+import { generateSafeMessageId } from '../session-manager/outbound-dispatch-registry.js';
 import {
     evaluateConditionBlock,
     resolveMatchedOptionIndex,
@@ -14,11 +16,81 @@ import {
     createTickLoopGuard,
 } from './flow-helpers.js';
 
+export const FLOW_SESSION_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6h de cooldown por sessão ativa para fluxos de boas-vindas (ALL / saudações)
+const GENERIC_GREETING_KEYWORDS = new Set([
+    'oi', 'oii', 'oiii', 'ola', 'olá', 'opa', 'bom dia', 'boa tarde', 'boa noite', 'tudo bem', 'alo', 'alô'
+]);
+const HUMAN_HANDOFF_OPTION_RE = /\b(atendente|humano|suporte|equipe|falar\s+com|atendimento\s+humano)\b/i;
+
+function normalizeTriggerKeyword(val = '') {
+    return String(val || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s#]+/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
 export class FlowEngine {
     constructor(deps = {}) {
         this.db = deps.supabase || supabase;
         this.sleep = deps.sleep || ((ms) => new Promise(resolve => setTimeout(resolve, ms)));
         this.lastInboundPayloads = new Map();
+        this.flowLocks = new Map();
+    }
+
+    _buildCandidateJids(jid = '') {
+        const cleanJid = String(jid || '').trim();
+        if (!cleanJid) return [];
+        if (cleanJid.endsWith('@g.us') || cleanJid.endsWith('@lid')) return [cleanJid];
+        const digits = cleanJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+        const set = new Set([cleanJid]);
+        if (digits) {
+            for (const v of getBrPhoneVariations(digits)) {
+                set.add(`${v}@s.whatsapp.net`);
+            }
+        }
+        return Array.from(set);
+    }
+
+    _buildFlowLockKey(tenantId, conversationId, jid) {
+        if (conversationId) return `${tenantId || 't'}|conv:${conversationId}`;
+        const candidates = this._buildCandidateJids(jid);
+        return `${tenantId || 't'}|jid:${candidates[0] || jid || 'unknown'}`;
+    }
+
+    _runFlowSerialized(lockKey, taskFn) {
+        if (!lockKey) return Promise.resolve().then(taskFn);
+        const prev = this.flowLocks.get(lockKey) || Promise.resolve();
+        const next = prev.catch(() => {}).then(taskFn);
+        const tail = next.finally(() => {
+            if (this.flowLocks.get(lockKey) === tail) {
+                this.flowLocks.delete(lockKey);
+            }
+        });
+        this.flowLocks.set(lockKey, tail);
+        return next;
+    }
+
+    _isGenericWelcomeRuleSet(parsedRules = [], textMessage = '') {
+        const activeRules = (Array.isArray(parsedRules) ? parsedRules : []).filter(
+            (r) => r && r.type !== '__META__' && r.keyword !== '__META__'
+        );
+        if (activeRules.length === 0) return false;
+
+        // Se bateu apenas por ALL ou por saudação genérica ("Oi", "Olá", "Bom dia"...) sem comando explícito (ex: "#menu")
+        const specificNonGreetingRules = activeRules.filter((r) => {
+            if (r.type === 'ALL') return false;
+            const kw = normalizeTriggerKeyword(r.value || r.keyword || '');
+            if (!kw) return false;
+            return !GENERIC_GREETING_KEYWORDS.has(kw);
+        });
+
+        if (specificNonGreetingRules.length > 0 && this.checkTriggerRules(specificNonGreetingRules, textMessage)) {
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -44,14 +116,35 @@ export class FlowEngine {
             visitedFlowIds: [],
         };
 
+        const lockKey = this._buildFlowLockKey(tenantId, conversationId, jid);
+        return this._runFlowSerialized(lockKey, async () => {
+            return await this._processIncomingMessageLocked({
+                tenantId,
+                instanceId,
+                conversationId,
+                jid,
+                normalizedText,
+                mediaUrl,
+                runtimeMeta,
+                sock
+            });
+        });
+    }
+
+    async _processIncomingMessageLocked({ tenantId, instanceId, conversationId, jid, normalizedText, mediaUrl, runtimeMeta, sock }) {
         try {
+            const candidateJids = this._buildCandidateJids(jid);
             // 1. Procurar estado de conversa ativo no BOT (ordenado pelo mais recente para evitar falha caso haja duplicata histórica)
-            const { data: activeStates, error: stateErr } = await this.db
+            let stateQuery = this.db
                 .from('conversation_states')
                 .select('*')
                 .eq('tenant_id', tenantId)
-                .eq('remote_jid', jid)
-                .eq('status', 'BOT_ACTIVE')
+                .eq('status', 'BOT_ACTIVE');
+            stateQuery = candidateJids.length > 1
+                ? stateQuery.in('remote_jid', candidateJids)
+                : stateQuery.eq('remote_jid', jid);
+
+            const { data: activeStates, error: stateErr } = await stateQuery
                 .order('updated_at', { ascending: false })
                 .limit(5);
 
@@ -127,12 +220,76 @@ export class FlowEngine {
                 return Number(bHasSpecific) - Number(aHasSpecific);
             });
 
+        // Busca execuções recentes (FINISHED / HANDOFF_HUMAN) deste contato para impedir repetição em loop de boas-vindas (ALL / saudações)
+        const candidateJids = this._buildCandidateJids(jid);
+        let recentCompletedStates = [];
+        try {
+            let recentQuery = this.db
+                .from('conversation_states')
+                .select('*')
+                .eq('tenant_id', tenantId);
+            recentQuery = candidateJids.length > 1
+                ? recentQuery.in('remote_jid', candidateJids)
+                : recentQuery.eq('remote_jid', jid);
+            const { data: recentData } = await recentQuery
+                .order('updated_at', { ascending: false })
+                .limit(10);
+            const nowMs = Date.now();
+            recentCompletedStates = (recentData || []).filter((st) => {
+                if (!st || st.status === 'BOT_ACTIVE') return false;
+                const ts = new Date(st.updated_at || st.created_at || 0).getTime();
+                return Number.isFinite(ts) && ts > 0 && (nowMs - ts) <= FLOW_SESSION_COOLDOWN_MS;
+            });
+        } catch (_) {}
+
         for (const flow of scopedFlows) {
             const isMatch = this.checkTriggerRules(flow.parsedRules, textMessage);
             
             if (isMatch) {
                 const nodes = flow.flow_versions?.nodes || [];
                 const edges = flow.flow_versions?.edges || [];
+
+                // Guarda Anti-Repetição de Boas-Vindas: se este fluxo genérico (ALL / saudação) já rodou na sessão ativa (<6h),
+                // NUNCA repete "Seja bem-vindo" a cada mensagem subsequente do cliente!
+                if (this._isGenericWelcomeRuleSet(flow.parsedRules, textMessage) && recentCompletedStates.length > 0) {
+                    const prevFlowState = recentCompletedStates.find(
+                        (st) => st.flow_version_id === flow.active_version_id || st.variables?.__flow_id === flow.id
+                    );
+                    if (prevFlowState) {
+                        // Se o fluxo anterior encerrou em um menu informativo terminal (sem setas conectadas, ex: "2 - Falar com Atendente")
+                        // e o cliente respondeu com a opção de atendente humano, transfere imediatamente para humano sem repetir boas-vindas!
+                        const prevRef = String(prevFlowState.current_node_id || '');
+                        const [prevGrpId, prevBlkId] = prevRef.includes(':') ? prevRef.split(':') : [prevRef, null];
+                        const prevGrp = nodes.find((n) => n.id === prevGrpId);
+                        const prevBlk = prevGrp?.data?.blocks?.find((b) => b.id === prevBlkId) || nodes.find((n) => n.id === prevGrpId);
+                        const prevFlowType = prevBlk?.flowType || prevBlk?.type;
+                        if (prevBlk && ['buttons', 'cards', 'pic_choice', 'poll'].includes(prevFlowType)) {
+                            const opts = Array.isArray(prevBlk.options) ? prevBlk.options : [];
+                            const chosenIdx = resolveMatchedOptionIndex(textMessage, opts);
+                            if (chosenIdx !== -1) {
+                                const chosenOpt = opts[chosenIdx];
+                                const chosenLabel = typeof chosenOpt === 'string'
+                                    ? chosenOpt
+                                    : (chosenOpt?.label || chosenOpt?.title || '');
+                                if (HUMAN_HANDOFF_OPTION_RE.test(chosenLabel)) {
+                                    await this.db.from('conversation_states').update({ status: 'HANDOFF_HUMAN' }).eq('id', prevFlowState.id);
+                                    if (conversationId) {
+                                        await this.db.from('conversations').update({
+                                            status: 'open',
+                                            ai_paused: true
+                                        }).eq('id', conversationId);
+                                    }
+                                    console.log(`[FlowEngine] Opção terminal "${chosenLabel}" selecionada por ${jid}. Transferindo para atendimento humano sem repetir boas-vindas.`);
+                                    return true;
+                                }
+                            }
+                        }
+
+                        console.log(`[FlowEngine] Fluxo de boas-vindas [${flow.name}] já executado na sessão ativa para ${jid} (state: ${prevFlowState.id}). Suprimindo repetição.`);
+                        continue;
+                    }
+                }
+
                 const startPoint = this.findStartPoint(nodes, edges);
 
                 if (!startPoint) {
@@ -1323,8 +1480,11 @@ export class FlowEngine {
 
         const isSocketReady = activeSock && (!activeSock.ws || activeSock.ws.isOpen || activeSock.ws.readyState === 1 || activeSock.ws?.socket?.readyState === 1);
 
+        const deterministicMsgId = sendOptions?.messageId || generateSafeMessageId(activeSock);
+        const effectiveSendOptions = { ...sendOptions, messageId: deterministicMsgId };
+
         const enqueueFallback = async (reason) => {
-            console.log(`[FlowEngine] ${reason}. Enfileirando bloco (${messageType}) no Outbox Resiliente para ${jid}...`);
+            console.log(`[FlowEngine] ${reason}. Enfileirando bloco (${messageType}) no Outbox Resiliente para ${jid} (msgId=${deterministicMsgId})...`);
             const bodyText = textContent || payload?.text || payload?.caption || '';
             try {
                 const { default: sManager } = await import('../session-manager/index.js');
@@ -1333,7 +1493,7 @@ export class FlowEngine {
                         targetJid: jid,
                         type: mediaUrl ? 'media' : 'text',
                         content: payload,
-                        options: { isAutomation: true, isFallback: true, forceQueue: true, tenantId, mediaUrl }
+                        options: { isAutomation: true, isFallback: true, forceQueue: true, tenantId, mediaUrl, messageId: deterministicMsgId }
                     });
                 } else {
                     await this.db.from('wa_outgoing_messages').insert({
@@ -1345,7 +1505,7 @@ export class FlowEngine {
                         body: bodyText,
                         status: 'pending',
                         priority: 1,
-                        options: { isAutomation: true, senderType: 'automation' }
+                        options: { isAutomation: true, senderType: 'automation', messageId: deterministicMsgId }
                     });
                 }
             } catch (enqErr) {
@@ -1353,7 +1513,7 @@ export class FlowEngine {
             }
 
             const fallbackResult = {
-                key: { id: `flow_outbox_${Date.now()}_${Math.random().toString(36).substring(2, 8)}` },
+                key: { id: deterministicMsgId, fromMe: true, remoteJid: jid },
                 fallback: true
             };
             await this.persistOutboundMessage(tenantId, instanceId, conversationId, jid, bodyText, fallbackResult, messageType, mediaUrl, 'pending');
@@ -1365,30 +1525,40 @@ export class FlowEngine {
         }
 
         try {
-            const msgResult = await activeSock.sendMessage(jid, payload, { ...sendOptions, isAutomation: true });
+            const msgResult = await activeSock.sendMessage(jid, payload, { ...effectiveSendOptions, isAutomation: true });
             await this.persistOutboundMessage(tenantId, instanceId, conversationId, jid, textContent, msgResult, messageType, mediaUrl, 'sent');
             return msgResult;
         } catch (sendErr) {
             const errStr = sendErr?.message || String(sendErr || '');
-            const isTransientSocketError =
+            // CRÍTICO: Em TIMEOUT_BAILEYS_SOCKET_SEND / TIMEOUT_FASTPATH_SEND o frame JÁ foi escrito no WebSocket pelo Baileys!
+            // Reenfileirar gera segundo envio duplicado no WhatsApp. Registramos o ID determinístico sem duplicar disparo.
+            const isPostWireAckTimeout =
                 errStr.includes('TIMEOUT_BAILEYS_SOCKET_SEND') ||
-                errStr.includes('TIMEOUT_FASTPATH_SEND') ||
+                errStr.includes('TIMEOUT_FASTPATH_SEND');
+            if (isPostWireAckTimeout) {
+                console.warn(`[FlowEngine] Timeout de ACK pós-transmissão para ${jid} (msgId=${deterministicMsgId}). Preservando idempotência sem reenvio duplicado.`);
+                const ackTimeoutResult = {
+                    key: { id: deterministicMsgId, fromMe: true, remoteJid: jid },
+                    ackTimeout: true
+                };
+                await this.persistOutboundMessage(tenantId, instanceId, conversationId, jid, textContent, ackTimeoutResult, messageType, mediaUrl, 'sent');
+                return ackTimeoutResult;
+            }
+
+            const isPreWireConnectionClosed =
                 errStr.includes('Connection Closed') ||
                 errStr.includes('Connection Terminated') ||
                 errStr.includes('Connection was lost') ||
                 errStr.includes('not open') ||
                 errStr.includes('closed') ||
-                errStr.includes('timeout') ||
-                errStr.includes('timed out') ||
-                errStr.includes('ETIMEDOUT') ||
                 errStr.includes('ECONNRESET') ||
                 errStr.includes('1006') ||
                 errStr.includes('428') ||
                 errStr.includes('515') ||
                 errStr.includes('reading \'id\'');
 
-            if (isTransientSocketError) {
-                return await enqueueFallback(`Oscilação transitória no envio direto (${errStr})`);
+            if (isPreWireConnectionClosed) {
+                return await enqueueFallback(`Socket fechado antes do envio direto (${errStr})`);
             }
             throw sendErr;
         }

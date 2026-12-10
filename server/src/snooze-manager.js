@@ -6,8 +6,11 @@ import {
   resolveExpiredTemporaryPauseTargetStatus
 } from './automation-worker/human-pause.js';
 
-class SnoozeManager {
-  constructor() {
+export const ACTIVE_PAUSE_MAX_CONVERSATION_AGE_MS = 12 * 60 * 60 * 1000; // 12 horas
+
+export class SnoozeManager {
+  constructor(deps = {}) {
+    this.db = deps.supabase || supabase;
     this.intervalId = null;
     this.wasOffline = false;
   }
@@ -223,8 +226,11 @@ class SnoozeManager {
    */
   async checkExpiredTemporaryAiPauses(nowIso = new Date().toISOString()) {
     try {
+      const db = this.db || supabase;
       const nowMs = new Date(nowIso).getTime();
-      const { data: expiredContacts, error } = await supabase
+      const activeCutoffIso = new Date(nowMs - ACTIVE_PAUSE_MAX_CONVERSATION_AGE_MS).toISOString();
+
+      const { data: expiredContacts, error } = await db
         .from('contacts')
         .select('id, tenant_id, bot_status, bot_paused_until')
         .not('bot_paused_until', 'is', null)
@@ -237,19 +243,63 @@ class SnoozeManager {
       const contactIds = expiredContacts.map((c) => c.id).filter(Boolean);
       const contactById = new Map(expiredContacts.map((c) => [c.id, c]));
 
-      const { data: pausedConvs } = await supabase
+      // Somente reativa conversas genuinamente ativas nas últimas 12h e que NÃO estejam resolvidas/fechadas/adiadas.
+      // Conversas antigas/históricas (ex: semanas ou meses atrás) NUNCA devem ser reabertas para 'bot' nem ter updated_at alterado.
+      const { data: pausedConvs } = await db
         .from('conversations')
-        .select('id, tenant_id, instance_id, contact_id, status, ai_paused, ai_paused_manually')
+        .select('id, tenant_id, instance_id, contact_id, status, ai_paused, ai_paused_manually, last_message_at')
         .in('contact_id', contactIds)
-        .eq('ai_paused', true);
+        .eq('ai_paused', true)
+        .not('status', 'in', '("resolved","closed","snoozed")')
+        .gte('last_message_at', activeCutoffIso);
 
       const contactsStillBlocked = new Set();
 
       for (const conv of pausedConvs || []) {
         const contact = contactById.get(conv.contact_id);
         if (!contact) continue;
+
+        const normStatus = String(conv.status || '').trim().toLowerCase();
+        if (normStatus === 'resolved' || normStatus === 'closed' || normStatus === 'snoozed') {
+          continue;
+        }
+
+        const lastMsgMs = conv.last_message_at ? new Date(conv.last_message_at).getTime() : 0;
+        if (!Number.isFinite(lastMsgMs) || (nowMs - lastMsgMs) > ACTIVE_PAUSE_MAX_CONVERSATION_AGE_MS) {
+          continue;
+        }
+
+        // Verifica se a última mensagem da conversa já foi um encerramento de ticket ("Resolvido por...")
+        const { data: recentMsgs } = await db
+          .from('messages')
+          .select('sender_type, direction, text_content, timestamp, raw_payload')
+          .eq('conversation_id', conv.id)
+          .order('timestamp', { ascending: false })
+          .limit(20);
+
+        const orderedRecent = [...(recentMsgs || [])].sort(
+          (a, b) => new Date(b?.timestamp || 0).getTime() - new Date(a?.timestamp || 0).getTime()
+        );
+        const latestMsg = orderedRecent[0] || null;
+        const latestTxt = String(latestMsg?.text_content || '');
+        const wasAlreadyResolved =
+          latestMsg?.sender_type === 'system' &&
+          (latestTxt.includes('Resolvido por') || latestTxt.includes('Resolvido em lote'));
+
+        if (wasAlreadyResolved) {
+          await db
+            .from('conversations')
+            .update({
+              status: 'resolved',
+              ai_paused: false,
+              ai_paused_manually: false
+            })
+            .eq('id', conv.id);
+          continue;
+        }
+
         const humanGuard = await fetchRecentHumanConversationGuard({
-          supabase,
+          supabase: db,
           conversationId: conv.id,
           nowMs
         });
@@ -258,7 +308,7 @@ class SnoozeManager {
           continue;
         }
         const nextStatus = resolveExpiredTemporaryPauseTargetStatus(conv.status);
-        await supabase
+        await db
           .from('conversations')
           .update({
             ai_paused: false,
@@ -271,7 +321,7 @@ class SnoozeManager {
 
       const contactIdsToClear = contactIds.filter((id) => !contactsStillBlocked.has(id));
       if (contactIdsToClear.length > 0) {
-        await supabase
+        await db
           .from('contacts')
           .update({ bot_paused_until: null })
           .in('id', contactIdsToClear);

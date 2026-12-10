@@ -1,5 +1,5 @@
 {
-  "version": "8.7.8",
-  "buildDate": "2026-12-10T21:40:25.217Z",
-  "summary": "Adequação Oficial API GastroFood (5 Etapas + Integração PDV DataDivas), Prevenção de Duplicidade Pós-Timeout, Retomada em Massa da IA Luna e Redirecionamento de Conexões no FlowBuilder (App v8.7.8 / Server v8.5.3)"
+  "version": "8.7.9",
+  "buildDate": "2026-12-10T22:20:56.498Z",
+  "summary": "Blindagem Definitiva Anti-Saudação Duplicada (Luna IA + FlowEngine + Idempotência Pós-Timeout), Proteção de Conversas Históricas no SnoozeManager e Otimização de Busca Global FTS (App v8.7.9 / Server v8.5.4)"
 }

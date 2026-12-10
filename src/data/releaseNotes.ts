@@ -712,6 +712,40 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.7.9',
+    date: '2026-12-10',
+    summary: 'Blindagem Definitiva Anti-Saudação Duplicada (Luna IA + FlowEngine + Idempotência Pós-Timeout), Proteção de Conversas Históricas no SnoozeManager e Otimização de Busca Global FTS (App v8.7.9 / Server v8.5.4)',
+    notes: [
+      {
+        id: 'v8-7-9-anti-duplicate-welcome-luna-flow',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title: 'Eliminação Definitiva de Boas-Vindas Duplicadas na Luna IA e no FlowEngine',
+        description:
+          'Bloqueio multicamada contra repetição de "Olá, seja bem-vindo": memória de saudação de 2h entre sub-robôs (Luna Recepção -> Luna Menu) mesmo após clique rápido em Resolver, sanitizador pós-geração de cumprimentos/reapresentações redundantes, supressão quando a saudação do aparelho WhatsApp Business já respondeu o "Olá", cooldown de sessão ativa (6h) com mutex por conversa em fluxos ALL do Typebot/FlowEngine e eliminação de retry cego em TIMEOUT_BAILEYS_SOCKET_SEND.'
+      },
+      {
+        id: 'v8-7-9-snooze-historical-protection',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title: 'Proteção de Tickets Históricos e Resolvidos na Expiração de Pausa Temporária',
+        description:
+          'Impede que o monitor de expiração de pausas temporárias da IA reabra conversas antigas (>12h) ou já resolvidas para a fila ativa e bloqueia injeção Realtime de conversas históricas dormentes na caixa aberta.'
+      },
+      {
+        id: 'v8-7-9-global-search-fts-optimization',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title: 'Busca Global Instantânea com Full-Text Search (GIN) Paralelo',
+        description:
+          'Substituição de varredura ILIKE longa por índice GIN Full-Text Search paralelo na busca global de mensagens, reduzindo o tempo de resposta de ~8000ms para ~135ms em contas de alto volume.'
+      }
+    ]
+  },
+  {
     version: '8.7.8',
     date: '2026-12-10',
     summary: 'Adequação Oficial API GastroFood (5 Etapas + Integração PDV DataDivas), Prevenção de Duplicidade Pós-Timeout, Retomada em Massa da IA Luna e Redirecionamento de Conexões no FlowBuilder (App v8.7.8 / Server v8.5.3)',

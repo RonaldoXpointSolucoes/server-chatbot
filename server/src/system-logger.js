@@ -22,6 +22,8 @@ function broadcast(logEntry) {
 
 const APP_ENV = (process.env.APP_ENV || 'production').toUpperCase();
 const APP_NODE = process.env.APP_NODE || (APP_ENV === 'ALPHA' ? 'ALFA-A' : 'PROD-C');
+const ORIGINAL_SUPABASE_FROM = supabase?.from;
+const IS_NODE_TEST_RUNNER = Boolean(process.env.NODE_TEST_CONTEXT) || (Array.isArray(process.execArgv) && process.execArgv.includes('--test'));
 
 /**
  * Persiste erros de forma não-bloqueante no Supabase (system_logs) com proteção anti-flood.
@@ -29,6 +31,8 @@ const APP_NODE = process.env.APP_NODE || (APP_ENV === 'ALPHA' ? 'ALFA-A' : 'PROD
 export async function persistSystemLog({ type = 'Backend Error', message, level = 'error', payload = null, company_id = null, tenant_id = null }) {
   try {
     if (!supabase) return;
+    // Impede que execuções locais de suítes `node --test` sem mock gravem erros simulados ("Simulated DB outage") no Supabase de produção
+    if (IS_NODE_TEST_RUNNER && supabase.from === ORIGINAL_SUPABASE_FROM) return;
     const msgStr = typeof message === 'string' ? message : JSON.stringify(message);
     
     // Evita loops infinitos de recursão com o próprio Supabase

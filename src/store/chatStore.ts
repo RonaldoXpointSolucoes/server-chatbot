@@ -7451,20 +7451,31 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       }
 
-      // FASE 2 (Profunda e Resiliente): Janela recente (180d, ~370ms) com ILIKE + Fallback FTS para histórico antigo
+      // FASE 2 (Profunda e Resiliente): Full-Text Search indexado em todo o histórico (~130ms) + Janela curta (14d) com ILIKE para substrings exatas (elimina Timeout HTTP 8000ms em tenants de alto volume)
       if (shouldSearchDeepMessages && safeTerm.length >= 3) {
         if (requestSeq !== latestGlobalSearchSeq) return;
 
-        const since180DaysIso = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString();
+        const since14DaysIso = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+        const canRunFts = /[a-zA-ZÀ-ÿ0-9]{3,}/.test(safeTerm);
+
+        const ftsMsgQuery = canRunFts
+          ? supabase
+              .from('messages')
+              .select('id, whatsapp_message_id, conversation_id, text_content, transcription, message_type, timestamp, sender_type, status, instance_id')
+              .eq('tenant_id', tenantId)
+              .textSearch('text_content', safeTerm, { config: 'portuguese', type: 'plain' })
+              .order('timestamp', { ascending: false })
+              .limit(30)
+          : Promise.resolve({ data: [] as any[], error: null });
 
         const recentMsgQuery = supabase
           .from('messages')
           .select('id, whatsapp_message_id, conversation_id, text_content, transcription, message_type, timestamp, sender_type, status, instance_id')
           .eq('tenant_id', tenantId)
-          .gte('timestamp', since180DaysIso)
+          .gte('timestamp', since14DaysIso)
           .ilike('text_content', `%${safeTerm}%`)
           .order('timestamp', { ascending: false })
-          .limit(35);
+          .limit(25);
 
         const notesQuery = supabase
           .from('contact_notes')
@@ -7474,35 +7485,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
           .order('created_at', { ascending: false })
           .limit(15);
 
-        const [{ data: recentMsgs, error: msgErr }, { data: matchedNotes }] = await Promise.all([recentMsgQuery, notesQuery]);
+        const [{ data: ftsMsgs, error: ftsErr }, { data: recentMsgs, error: msgErr }, { data: matchedNotes }] = await Promise.all([
+          ftsMsgQuery,
+          recentMsgQuery,
+          notesQuery
+        ]);
         if (requestSeq !== latestGlobalSearchSeq) return;
-        if (msgErr) {
+        if (msgErr && ftsErr) {
           console.warn('[searchGlobalContacts] Erro na busca recente de mensagens:', msgErr.message || msgErr);
         }
 
-        let matchedMsgs: any[] = recentMsgs ? [...recentMsgs] : [];
-
-        // Se poucos ou nenhum match nos últimos 180 dias, busca em todo o histórico via Full-Text Search nativo (sem statement_timeout)
-        if (matchedMsgs.length < 5 && /[a-zA-ZÀ-ÿ0-9]{3,}/.test(safeTerm)) {
-          const { data: ftsMsgs, error: ftsErr } = await supabase
-            .from('messages')
-            .select('id, whatsapp_message_id, conversation_id, text_content, transcription, message_type, timestamp, sender_type, status, instance_id')
-            .eq('tenant_id', tenantId)
-            .textSearch('text_content', safeTerm, { config: 'portuguese', type: 'plain' })
-            .order('timestamp', { ascending: false })
-            .limit(25);
-
-          if (requestSeq !== latestGlobalSearchSeq) return;
-          if (!ftsErr && Array.isArray(ftsMsgs) && ftsMsgs.length > 0) {
-            const seenMsgIds = new Set(matchedMsgs.map(m => m.id));
-            ftsMsgs.forEach(fm => {
-              if (fm?.id && !seenMsgIds.has(fm.id)) {
-                seenMsgIds.add(fm.id);
-                matchedMsgs.push(fm);
-              }
-            });
+        const seenMsgIds = new Set<string>();
+        const matchedMsgs: any[] = [];
+        for (const m of [...(recentMsgs || []), ...(ftsMsgs || [])]) {
+          if (m?.id && !seenMsgIds.has(m.id)) {
+            seenMsgIds.add(m.id);
+            matchedMsgs.push(m);
           }
         }
+        matchedMsgs.sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
 
         const bestMsgByConv = new Map<string, any>();
         (matchedMsgs || []).forEach((m: any) => {
@@ -8596,13 +8597,46 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
           const combinedMsgs = sortMessagesChronologically([...mappedMsgs, ...mappedNotes]);
 
-          const uniqueMsgs: any[] = [];
+          const rawUniqueMsgs: any[] = [];
           const seenIds = new Set();
           for (const m of combinedMsgs) {
             const checkId = m.whatsapp_id || m.id;
             if (checkId) {
               if (seenIds.has(checkId)) continue;
               seenIds.add(checkId);
+            }
+            rawUniqueMsgs.push(m);
+          }
+
+          // Colapsa ecos duplicados adjacentes de boas-vindas (ex: retry legado de socket em <15s que gravou bot + human idênticos)
+          const uniqueMsgs: any[] = [];
+          const normWelcomeCompare = (txt: any) =>
+            String(txt || '')
+              .replace(/^\*([^*:]+):\*\s*/, '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .toLowerCase();
+          const isOutboundWelcomeSender = (s: any) =>
+            s === 'bot' || s === 'human' || s === 'automation' || s === 'me' || s === 'agent';
+
+          for (const m of rawUniqueMsgs) {
+            const prev = uniqueMsgs.length > 0 ? uniqueMsgs[uniqueMsgs.length - 1] : null;
+            if (prev && !m.mediaUrl && !prev.mediaUrl && isOutboundWelcomeSender(prev.sender) && isOutboundWelcomeSender(m.sender)) {
+              const normCurr = normWelcomeCompare(m.text);
+              const normPrev = normWelcomeCompare(prev.text);
+              const tsCurr = m.timestamp instanceof Date ? m.timestamp.getTime() : new Date(m.timestamp || 0).getTime();
+              const tsPrev = prev.timestamp instanceof Date ? prev.timestamp.getTime() : new Date(prev.timestamp || 0).getTime();
+              if (
+                normCurr.length >= 60 &&
+                normCurr === normPrev &&
+                /bem[- ]vind[oa]/i.test(normCurr) &&
+                Math.abs(tsCurr - tsPrev) <= 15000
+              ) {
+                if (prev.sender !== 'bot' && m.sender === 'bot') {
+                  uniqueMsgs[uniqueMsgs.length - 1] = m;
+                }
+                continue;
+              }
             }
             uniqueMsgs.push(m);
           }
@@ -10736,7 +10770,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
         // Se a conversa atualizada pertence a uma caixa que ainda não estava carregada em state.contacts
         // (ex: usuário está vendo Ronaldo-Web e chega mensagem na FoodNext), busca o contato e insere na store!
-        if (!foundMatchingContact && conv.contact_id) {
+        // GUARDIÃO HISTÓRICO: Nunca injeta conversas resolvidas/fechadas ou conversas dormentes (>24h sem mensagem nova e sem unread)
+        // em caso de atualizações administrativas em background.
+        const isDormantHistoricalConv = Boolean(
+          convLastMsgTs > 0 &&
+          (Date.now() - convLastMsgTs) > 24 * 60 * 60 * 1000 &&
+          !(Number(conv.unread_count) > 0)
+        );
+        const shouldInjectMissingContact = Boolean(
+          !foundMatchingContact &&
+          conv.contact_id &&
+          !isRecentResolveStaleEcho &&
+          conv.status !== 'resolved' &&
+          conv.status !== 'closed' &&
+          !isDormantHistoricalConv
+        );
+
+        if (shouldInjectMissingContact) {
           try {
             const { data: dbContact } = await supabase.from('contacts').select('*').eq('id', conv.contact_id).maybeSingle();
             if (dbContact) {

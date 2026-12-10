@@ -12,7 +12,87 @@ const PT_BR_ATTRIBUTION_STOPWORDS = new Set([
     'sobre', 'para', 'pelo', 'pela', 'pelos', 'pelas', 'ate', 'até', 'ainda', 'ja', 'já'
 ]);
 
-const GREETING_DETECTION_PATTERN = /\b(bom dia|boa tarde|boa noite|seja(?:\s+muito)?\s+bem[- ]vind[oa]|tudo bem(?:\s+por\s+a[íi])?|ol[áa])\b/i;
+const GREETING_DETECTION_PATTERN = /\b(bom dia|boa tarde|boa noite|seja(?:\s+muito)?\s+bem[- ]vind[oa]|bem[- ]vind[oa]\s+[àao]|tudo bem(?:\s+por\s+a[íi])?|ol[áa])\b/i;
+
+export const RECENT_GREETING_LOOKBACK_MS = 2 * 60 * 60 * 1000; // 2 horas
+
+function stripEmojisAndCollapseSpaces(str = '') {
+    return String(str || '')
+        .replace(/[\p{Extended_Pictographic}\u2600-\u27BF\uFE0F\u200D]/gu, '')
+        .replace(/\*{1,2}/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function isPureGreetingOrWelcomeClause(clause = '') {
+    const cleaned = stripEmojisAndCollapseSpaces(clause);
+    if (!cleaned) return true;
+    if (cleaned.length > 140) return false;
+
+    // 1. Cumprimentos clássicos ("Olá!", "Boa noite, Matheus!", "Bom dia, Cleber Sousa Fernandes!")
+    if (/^(?:ol[áa]+|oi+|opa+|e\s+a[íi]|bom\s+dia|boa\s+tarde|boa\s+noite)(?:[\s,:-]+(?:sr\.?|sra\.?|amigo\(a\)?|cliente|[A-ZÀ-Úa-zà-ú]{2,25}(?:\s+[A-ZÀ-Úa-zà-ú]{2,25}){0,4}))?[\s!?.:-]*$/i.test(cleaned)) {
+        return true;
+    }
+
+    // 2. Cortesia / "Tudo bem?" / "Tudo ótimo por aqui, e com você?"
+    if (/^(?:tudo\s+(?:bem|ótimo|otimo|certo|certinho|joia|maravilha|em\s+ordem|tranquilo)(?:\s+por\s+(?:aqui|a[íi]))?(?:[\s,]+e\s+(?:com\s+voc[êe]|por\s+a[íi]|voc[êe]))?|como\s+voc[êe]\s+est[áa]|espero\s+que\s+esteja\s+(?:tudo\s+)?bem)[\s!?.:-]*$/i.test(cleaned)) {
+        return true;
+    }
+
+    // 3. Boas-vindas ("Seja muito bem-vindo(a) à BURGUER PLUS!", "Bem-vindo novamente!")
+    if (/^(?:seja(?:\s+muito)?\s+bem[- ]vind[oa](?:\(a\))?|muito\s+bem[- ]vind[oa](?:\(a\))?|bem[- ]vind[oa](?:\(a\))?)(?:\s+(?:novamente|de\s+volta|[àao]s?\s+[^!?.]{1,65}))?[\s!?.:-]*$/i.test(cleaned)) {
+        return true;
+    }
+
+    // 4. Re-apresentação redundante do bot ("Sou a Luna, do atendimento da BURGUER PLUS!", "Aqui é a Luna da...")
+    if (/^(?:eu\s+sou|sou|aqui\s+[ée]|me\s+chamo)\s+(?:a\s+|o\s+)?luna\b[^!?.]{0,85}[\s!?.:-]*$/i.test(cleaned)) {
+        return true;
+    }
+
+    return false;
+}
+
+function stripInlineLeadingGreetingSentences(paragraph = '') {
+    let current = String(paragraph || '').trim();
+    if (!current) return { text: '', stripped: false };
+
+    let stripped = false;
+    // Separa sentenças iniciais terminadas em ! ? . seguidas de espaço ou emoji+espaço
+    while (current.length > 0) {
+        const match = current.match(/^([^.!?\n]{1,150}[.!?]+(?:\s*[\p{Extended_Pictographic}\u2600-\u27BF\uFE0F\u200D]+)*)\s+([\s\S]+)$/u);
+        if (!match) break;
+        const headSentence = match[1];
+        const tail = match[2].trim();
+        if (tail && isPureGreetingOrWelcomeClause(headSentence)) {
+            current = tail;
+            stripped = true;
+        } else {
+            break;
+        }
+    }
+
+    return { text: current, stripped };
+}
+
+/**
+ * Verifica se a mensagem enviada pelo cliente é estritamente uma saudação curta ("Olá", "Oi", "Boa tarde, tudo bem?")
+ * sem nenhuma pergunta, número de opção ou pedido específico.
+ */
+export function isPureGreetingInbound(text = '') {
+    const cleaned = stripEmojisAndCollapseSpaces(text);
+    if (!cleaned || cleaned.length > 60) return false;
+    if (/\d/.test(cleaned)) return false;
+
+    const parts = cleaned
+        .split(/[.!?\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+    if (parts.length === 0 || parts.length > 3) return false;
+    return parts.every((p) =>
+        /^(?:ol[áa]+|oi+|opa+|e\s+a[íi]|bom\s+dia|boa\s+tarde|boa\s+noite|tudo\s+bem(?:\s+com\s+voc[êe]|\s+por\s+a[íi])?|como\s+vai|al[ôo]+)$/i.test(p)
+    );
+}
 
 function tokenizeForAttribution(text = '') {
     return String(text || '')
@@ -35,11 +115,106 @@ export function hasSessionGreetingAlreadySent(activeSessionMsgs = []) {
             m.sender_type === 'bot' ||
             m.sender_type === 'human' ||
             m.sender_type === 'agent' ||
+            m.sender_type === 'automation' ||
             m.direction === 'outbound';
         if (!isStore) return false;
         const txt = String(m.text_content || m.transcription || '').trim();
         return txt.length > 0 && GREETING_DETECTION_PATTERN.test(txt);
     });
+}
+
+/**
+ * Verifica no histórico bruto recente da conversa (mesmo através de um clique rápido em "Resolver"
+ * nos últimos minutos/horas) se a loja/IA já cumprimentou o cliente recentemente,
+ * impedindo que outro especialista (ex: Luna Menu após Luna Recepção) repita "Seja muito bem-vindo!".
+ */
+export function hasRecentConversationGreeting(
+    rawConversationMsgs = [],
+    { nowMs = Date.now(), lookbackMs = RECENT_GREETING_LOOKBACK_MS } = {}
+) {
+    if (!Array.isArray(rawConversationMsgs) || rawConversationMsgs.length === 0) return false;
+    for (const m of rawConversationMsgs) {
+        if (!m || m.sender_type === 'system') continue;
+        const isStore =
+            m.sender_type === 'bot' ||
+            m.sender_type === 'human' ||
+            m.sender_type === 'agent' ||
+            m.sender_type === 'automation' ||
+            m.direction === 'outbound';
+        if (!isStore) continue;
+
+        const tsMs = m.timestamp ? new Date(m.timestamp).getTime() : NaN;
+        if (Number.isFinite(tsMs) && (nowMs - tsMs) > lookbackMs) continue;
+
+        const txt = String(m.text_content || m.transcription || '').trim();
+        if (txt.length > 0 && GREETING_DETECTION_PATTERN.test(txt)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Determina se um segundo envio de boas-vindas deve ser suprimido porque o cliente enviou
+ * apenas "Olá"/"Bom dia" e uma saudação automática (ex: Saudação nativa do WhatsApp Business no aparelho
+ * ou FlowEngine) já respondeu essa entrada nos últimos segundos.
+ */
+export function shouldSuppressRedundantWelcomeTurn({
+    inboundText = '',
+    candidateReplyText = '',
+    recentConversationMsgs = [],
+    nowMs = Date.now(),
+    windowMs = 180000
+} = {}) {
+    if (!isPureGreetingInbound(inboundText)) {
+        return { suppress: false, reason: null };
+    }
+    const candidateClean = String(candidateReplyText || '').trim();
+    if (!candidateClean || !GREETING_DETECTION_PATTERN.test(candidateClean)) {
+        return { suppress: false, reason: null };
+    }
+    if (!Array.isArray(recentConversationMsgs) || recentConversationMsgs.length === 0) {
+        return { suppress: false, reason: null };
+    }
+
+    let latestClientInboundTs = 0;
+    for (const m of recentConversationMsgs) {
+        if (!m) continue;
+        if (m.sender_type === 'client' || m.direction === 'inbound') {
+            const ts = m.timestamp ? new Date(m.timestamp).getTime() : 0;
+            if (Number.isFinite(ts) && ts > latestClientInboundTs) {
+                latestClientInboundTs = ts;
+            }
+        }
+    }
+
+    for (const m of recentConversationMsgs) {
+        if (!m || m.sender_type === 'system') continue;
+        const isStore =
+            m.sender_type === 'bot' ||
+            m.sender_type === 'human' ||
+            m.sender_type === 'agent' ||
+            m.sender_type === 'automation' ||
+            m.direction === 'outbound';
+        if (!isStore) continue;
+
+        const ts = m.timestamp ? new Date(m.timestamp).getTime() : 0;
+        if (!Number.isFinite(ts) || ts <= 0) continue;
+        if ((nowMs - ts) > windowMs) continue;
+
+        // A saudação da loja ocorreu após (ou praticamente simultânea a) última mensagem "Olá" do cliente
+        if (latestClientInboundTs > 0 && ts < (latestClientInboundTs - 5000)) continue;
+
+        const txt = String(m.text_content || '').trim();
+        if (txt.length > 0 && GREETING_DETECTION_PATTERN.test(txt)) {
+            return {
+                suppress: true,
+                reason: 'already_greeted_for_current_inbound'
+            };
+        }
+    }
+
+    return { suppress: false, reason: null };
 }
 
 /**
@@ -51,21 +226,29 @@ export function stripRedundantSessionGreeting(text = '', { hasGreetingInCurrentS
     if (!hasGreetingInCurrentSession || !raw.trim()) return raw;
 
     const lines = raw.split('\n');
-    const isRedundantGreetingLine = (line = '') => {
-        const cleaned = String(line || '')
-            .replace(/[\p{Extended_Pictographic}\u2600-\u27BF\uFE0F\u200D]/gu, '')
-            .replace(/\s+/g, ' ')
-            .trim();
-        if (!cleaned) return true;
-        if (cleaned.length > 90) return false;
-        return /^(?:(?:ol[áa]|oi|bom\s+dia|boa\s+tarde|boa\s+noite|tudo\s+bem(?:\s+por\s+a[íi])?|seja(?:\s+muito)?\s+bem[- ]vind[oa](?:\s+[àa]\s+[^!?.]+)?)(?:[\s,!?.:-]*(?:e\s+a[íi]|por\s+a[íi]|novamente|amigo|cliente|[^\s,!?.:-]{2,20}))*[\s,!?.:-]*)$/i.test(cleaned);
-    };
-
     let idx = 0;
     let strippedAny = false;
-    while (idx < lines.length && isRedundantGreetingLine(lines[idx])) {
-        if (lines[idx].trim()) strippedAny = true;
-        idx++;
+
+    while (idx < lines.length) {
+        const line = lines[idx];
+        if (!line.trim()) {
+            idx++;
+            continue;
+        }
+        if (isPureGreetingOrWelcomeClause(line)) {
+            strippedAny = true;
+            idx++;
+            continue;
+        }
+        // Verifica se a primeira linha substantiva começa com frases de saudação inline ("Boa tarde, João! Tudo bem? Seja bem-vindo! Claro, o valor é...")
+        const inlineRes = stripInlineLeadingGreetingSentences(line);
+        if (inlineRes.stripped && inlineRes.text) {
+            const updatedLines = [...lines.slice(idx)];
+            updatedLines[0] = inlineRes.text;
+            const joined = updatedLines.join('\n').trim();
+            return joined || raw;
+        }
+        break;
     }
 
     if (!strippedAny) return raw;
@@ -273,17 +456,20 @@ export function detectDuplicateBotReply({
         for (let i = activeSessionMsgs.length - 1; i >= 0; i--) {
             const msg = activeSessionMsgs[i];
             if (!msg) continue;
-            const isBot = msg.sender_type === 'bot' || msg.direction === 'outbound';
-            if (!isBot) continue;
+            const isStoreOutbound =
+                msg.sender_type === 'bot' ||
+                msg.sender_type === 'human' ||
+                msg.sender_type === 'automation' ||
+                msg.direction === 'outbound';
+            if (!isStoreOutbound) continue;
 
             const ts = msg.timestamp ? new Date(msg.timestamp).getTime() : 0;
-            if (ts && (nowMs - ts) > windowMs) break;
+            if (ts && (nowMs - ts) > windowMs) continue;
 
             const normalizedMsg = normalizeReplyTextForComparison(msg.text_content);
             if (normalizedMsg && normalizedMsg === normalizedCandidate) {
                 return { duplicate: true, reason: 'exact_recent_db_outbound' };
             }
-            break;
         }
     }
 

@@ -117,10 +117,13 @@ import {
   buildAudioUnderstandingPrompt,
   detectDuplicateBotReply,
   hasSessionGreetingAlreadySent,
+  hasRecentConversationGreeting,
+  shouldSuppressRedundantWelcomeTurn,
   stripRedundantSessionGreeting,
   evaluateResponseAttribution,
   ConversationTurnCoordinator
 } from './turn-coordinator.js';
+import { generateSafeMessageId } from '../session-manager/outbound-dispatch-registry.js';
 
 const tenantStorage = new AsyncLocalStorage();
 
@@ -2309,6 +2312,25 @@ class AutomationWorker {
         return 'unified';
     }
 
+    async getRawRecentConversationMessages(tenantId, conversationId, limit = 12) {
+        if (!conversationId) return [];
+        try {
+            let query = supabase
+                .from('messages')
+                .select('id, text_content, transcription, message_type, sender_type, direction, timestamp, raw_payload')
+                .eq('conversation_id', conversationId);
+            if (tenantId) {
+                query = query.eq('tenant_id', tenantId);
+            }
+            const { data } = await query
+                .order('timestamp', { ascending: false })
+                .limit(limit);
+            return Array.isArray(data) ? [...data].reverse() : [];
+        } catch (_) {
+            return [];
+        }
+    }
+
     async getActiveSessionMessages(tenantId, conversationId, limit = 24) {
         if (!conversationId) return [];
         try {
@@ -2729,7 +2751,10 @@ class AutomationWorker {
 
     async processMessage(params) {
         const { instanceId, conversationId, contactId, jid, whatsappMessageId } = params;
-        const key = conversationId || jid;
+        const canonicalPhoneKey = jid && !String(jid).endsWith('@g.us') && !String(jid).endsWith('@lid')
+            ? (getCanonicalBrPhone(String(jid).split('@')[0]) || jid)
+            : jid;
+        const key = conversationId || canonicalPhoneKey || jid;
 
         const recentPauseReason = this.isRecentlyHumanPaused({ conversationId, instanceId, contactId, jid });
         if (recentPauseReason) {
@@ -3436,20 +3461,32 @@ class AutomationWorker {
                 }
             }
 
+            const rawRecentConversationMsgs = conversationId
+                ? await this.getRawRecentConversationMessages(tenantId, conversationId, 14)
+                : [];
             const hasStoreReplyInCurrentSession = activeSessionMsgs.some(m =>
                 m.sender_type === 'bot' ||
                 m.sender_type === 'human' ||
                 m.sender_type === 'agent' ||
+                m.sender_type === 'automation' ||
                 m.direction === 'outbound'
             );
-            const hasGreetingInCurrentSession = hasSessionGreetingAlreadySent(activeSessionMsgs);
+            const hasGreetingInCurrentSession =
+                hasSessionGreetingAlreadySent(activeSessionMsgs) ||
+                hasRecentConversationGreeting(rawRecentConversationMsgs);
             hasGreetingFlag = hasGreetingInCurrentSession;
             isOngoingSessionFlag = hasStoreReplyInCurrentSession || hasGreetingInCurrentSession || activeSessionMsgs.length > 1;
-            const hasMenuLinkAlreadySent = Boolean(vars.linkCardapio) && activeSessionMsgs.some(m =>
-                (m.sender_type === 'bot' || m.sender_type === 'human' || m.direction === 'outbound') &&
-                String(m.text_content || '').toLowerCase().includes(vars.linkCardapio.replace(/^https?:\/\/(www\.)?/i, '').toLowerCase())
+            const hasMenuLinkAlreadySent = Boolean(vars.linkCardapio) && (
+                activeSessionMsgs.some(m =>
+                    (m.sender_type === 'bot' || m.sender_type === 'human' || m.direction === 'outbound') &&
+                    String(m.text_content || '').toLowerCase().includes(vars.linkCardapio.replace(/^https?:\/\/(www\.)?/i, '').toLowerCase())
+                ) ||
+                rawRecentConversationMsgs.some(m =>
+                    (m.sender_type === 'bot' || m.sender_type === 'human' || m.direction === 'outbound') &&
+                    String(m.text_content || '').toLowerCase().includes(vars.linkCardapio.replace(/^https?:\/\/(www\.)?/i, '').toLowerCase())
+                )
             );
-            const isFirstMessage = !hasStoreReplyInCurrentSession;
+            const isFirstMessage = !hasStoreReplyInCurrentSession && !hasGreetingInCurrentSession;
             const isMenuOrOrderRole = domainCaps.allowFoodMenuPrompt;
             const isOrderCapableRole = domainCaps.allowOrderStateMachine;
 
@@ -6938,7 +6975,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 let recentMsgsForDedup = [];
                 if (conversationId) {
                     try {
-                        recentMsgsForDedup = await this.getActiveSessionMessages(tenantId, conversationId, 4);
+                        recentMsgsForDedup = await this.getRawRecentConversationMessages(tenantId, conversationId, 8);
+                        if (!recentMsgsForDedup || recentMsgsForDedup.length === 0) {
+                            recentMsgsForDedup = await this.getActiveSessionMessages(tenantId, conversationId, 6);
+                        }
                     } catch (_) {}
                 }
                 const dupCheck = detectDuplicateBotReply({
@@ -6949,6 +6989,16 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 if (dupCheck.duplicate) {
                     console.warn(`[AutomationWorker] Envio duplicado bloqueado (${dupCheck.reason}) para conversa ${convKey}.`);
                     return { sent: false, reason: `duplicate_${dupCheck.reason}` };
+                }
+
+                const welcomeSuppression = shouldSuppressRedundantWelcomeTurn({
+                    inboundText: coordOpts?.job?.lastGeneratedUserText || params?.textMessage || '',
+                    candidateReplyText: finalResponseText,
+                    recentConversationMsgs: recentMsgsForDedup
+                });
+                if (welcomeSuppression.suppress) {
+                    console.warn(`[AutomationWorker] Boas-vindas redundante suprimida (${welcomeSuppression.reason}) para conversa ${convKey}.`);
+                    return { sent: false, reason: welcomeSuppression.reason };
                 }
 
                 // Garante socket ativo ou acorda conexão caso tenha oscilado durante o delay de digitação
@@ -6990,8 +7040,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 const { isSocketOpen: sManagerIsOpen } = await import('../session-manager/index.js').catch(() => ({}));
                 const isReady = isSockReady(activeSock) || (sManagerIsOpen && sManagerIsOpen(activeSock));
 
+                const deterministicOutboundId = generateSafeMessageId(activeSock);
+
                 const deliverViaFallback = async (reason = 'Socket desconectado ou em reconexão') => {
-                    console.log(`[AutomationWorker] ${reason}. Enfileirando resposta de IA com fallback resiliente para ${jid}...`);
+                    console.log(`[AutomationWorker] ${reason}. Enfileirando resposta de IA com fallback resiliente para ${jid} (msgId=${deterministicOutboundId})...`);
                     try {
                         const { default: sManager } = await import('../session-manager/index.js');
                         if (sManager && typeof sManager.enqueueMessage === 'function') {
@@ -7000,6 +7052,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                                 type: 'text',
                                 content: { text: finalResponseText },
                                 options: {
+                                    messageId: deterministicOutboundId,
                                     isBot: true,
                                     isAutomation: true,
                                     botName: botSettings?.name || 'Luna IA',
@@ -7017,6 +7070,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                                 status: 'pending',
                                 priority: 1,
                                 options: {
+                                    messageId: deterministicOutboundId,
                                     isBot: true,
                                     isAutomation: true,
                                     senderType: 'bot',
@@ -7030,9 +7084,8 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                         console.error('[AutomationWorker] Falha ao enfileirar mensagem de fallback:', enqErr.message);
                     }
 
-                    // Registra mensagem pendente no banco para manter histórico e UI sincronizados
+                    // Registra mensagem pendente no banco com o mesmo whatsapp_message_id determinístico
                     try {
-                        const fallbackMsgId = `fallback_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
                         const { data: savedFallbackMsg } = await supabase.from('messages').insert({
                             tenant_id: tenantId,
                             instance_id: instanceId,
@@ -7041,7 +7094,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                             message_type: 'text',
                             status: 'pending',
                             text_content: finalResponseText,
-                            whatsapp_message_id: fallbackMsgId,
+                            whatsapp_message_id: deterministicOutboundId,
                             sender_type: 'bot',
                             raw_payload: {
                                 fallback: true,
@@ -7081,43 +7134,46 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 } else {
                     try {
                         const sendFn = activeSock.sendMessage || activeSock.originalSendMessage;
-                        msgResult = await sendFn(jid, { text: finalResponseText }, { isBot: true, botName: botSettings?.name || 'Luna IA', botId: botSettings?.id });
-                    } catch (directErr) {
-                        const isConnClosed = directErr.message && (
-                            directErr.message.includes('Connection Closed') ||
-                            directErr.message.includes('Connection was lost') ||
-                            directErr.message.includes('not open') ||
-                            directErr.message.includes('closed') ||
-                            directErr.message.includes('TIMEOUT_BAILEYS_SOCKET_SEND') ||
-                            directErr.message.includes('TIMEOUT_FASTPATH_SEND') ||
-                            directErr.message.includes('timeout') ||
-                            directErr.message.includes('timed out') ||
-                            directErr.message.includes('ETIMEDOUT') ||
-                            directErr.message.includes('ECONNRESET') ||
-                            directErr.message.includes('reading \'id\'')
+                        msgResult = await sendFn(
+                            jid,
+                            { text: finalResponseText },
+                            {
+                                messageId: deterministicOutboundId,
+                                isBot: true,
+                                botName: botSettings?.name || 'Luna IA',
+                                botId: botSettings?.id
+                            }
                         );
-                        if (isConnClosed) {
-                            // Tenta 1 reenvio rápido de 200ms com socket atualizado antes de desistir para o fallback
-                            await new Promise(r => setTimeout(r, 200));
-                            let freshSent = false;
-                            try {
-                                const { default: sMgr } = await import('../session-manager/index.js');
-                                const freshSock = sMgr?.sessions?.get(instanceId)?.sock;
-                                const isFreshReady = freshSock && (!freshSock.ws || freshSock.ws.isOpen || freshSock.ws.readyState === 1);
-                                if (isFreshReady) {
-                                    const retrySendFn = freshSock.sendMessage || freshSock.originalSendMessage;
-                                    msgResult = await retrySendFn(jid, { text: finalResponseText }, { isBot: true, botName: botSettings?.name || 'Luna IA', botId: botSettings?.id });
-                                    freshSent = true;
-                                }
-                            } catch (freshErr) {
-                                // Falha no retry rápido, prossegue para fallback
-                            }
+                    } catch (directErr) {
+                        const errMsg = directErr?.message || String(directErr || '');
+                        // CRÍTICO: Em TIMEOUT_BAILEYS_SOCKET_SEND / TIMEOUT_FASTPATH_SEND o frame JÁ foi escrito no WebSocket!
+                        // Fazer retry cego após 200ms gera um SEGUNDO disparo real no WhatsApp (causando duas mensagens de boas-vindas!).
+                        const isPostWireAckTimeout =
+                            errMsg.includes('TIMEOUT_BAILEYS_SOCKET_SEND') ||
+                            errMsg.includes('TIMEOUT_FASTPATH_SEND');
 
-                            if (!freshSent) {
-                                await deliverViaFallback(`Socket oscilou durante envio direto (${directErr.message})`);
-                            }
+                        if (isPostWireAckTimeout) {
+                            console.warn(`[AutomationWorker] Timeout de ACK pós-envio para ${jid} (msgId=${deterministicOutboundId}). Preservando idempotência sem retry duplicado.`);
+                            msgResult = {
+                                key: { id: deterministicOutboundId, fromMe: true, remoteJid: jid },
+                                ackTimeout: true
+                            };
                         } else {
-                            throw directErr;
+                            const isPreWireConnClosed = Boolean(
+                                errMsg && (
+                                    errMsg.includes('Connection Closed') ||
+                                    errMsg.includes('Connection was lost') ||
+                                    errMsg.includes('not open') ||
+                                    errMsg.includes('closed') ||
+                                    errMsg.includes('ECONNRESET') ||
+                                    errMsg.includes('reading \'id\'')
+                                )
+                            );
+                            if (isPreWireConnClosed) {
+                                await deliverViaFallback(`Socket fechado antes do envio direto (${errMsg})`);
+                            } else {
+                                throw directErr;
+                            }
                         }
                     }
                 }
