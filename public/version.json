@@ -1,5 +1,5 @@
 {
-  "version": "8.7.5",
-  "buildDate": "2026-12-09T23:37:11.271Z",
-  "summary": "Hotfix Crítico React Error #31 no Diagnóstico da Gaveta e BI Executivo (Combos, Canais Reais, Terminais & Conta Equipe) (App v8.7.5)"
+  "version": "8.7.6",
+  "buildDate": "2026-12-10T01:41:16.017Z",
+  "summary": "Regra de Horário por Loja, Sugestões Automáticas de Madrugada Bancária (D+1) e Alerta de OFX Truncado antes do Fechamento (App v8.7.6)"
 }

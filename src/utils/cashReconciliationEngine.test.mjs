@@ -2413,3 +2413,103 @@ test('Frente 1C: separa PAGTO NP, PAGO ONLINE PIX embutido na RelConferencia, ti
   assert.ok(res.periodDiagnostics.validationWarnings.some((w) => w.code === 'pago_online_embedded_in_pix'));
 });
 
+test('Regra Madrugada D+1 (Burguer Plus abre 08h): sugere lançamento de 09/12 01h-07h30 para faltas de 08/12 (R$ 133,20), concilia ao confirmar e alerta OFX truncado', () => {
+  const pdv08 = {
+    fileName: 'vendas_08_12.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-12-08',
+    periodEnd: '2026-12-08',
+    rows: [
+      { rowIndex: 1, numero: '001', modulo: 'MESA', origem: 'MESA', amountCents: 1500, receivedCents: 1500, formaPagto: 'CARTÃO', administradora: 'PIX', category: 'pix', subType: 'pix_pdv', dateStr: '2026-12-08', timeStr: '08:15:00', secondsOfDay: 8 * 3600 + 900, operador: 'MARCELA', nomeMaquina: 'SERVIDOR' },
+      { rowIndex: 2, numero: '004', modulo: 'MESA', origem: 'MESA', amountCents: 10120, receivedCents: 10120, formaPagto: 'CARTÃO', administradora: 'PIX', category: 'pix', subType: 'pix_pdv', dateStr: '2026-12-08', timeStr: '22:12:47', secondsOfDay: 22 * 3600 + 12 * 60 + 47, operador: 'MARCELA', nomeMaquina: 'SERVIDOR' },
+      { rowIndex: 3, numero: '13', modulo: 'DELIVERY', origem: 'DataDivas', amountCents: 3200, receivedCents: 3200, formaPagto: 'CARTÃO', administradora: 'PIX', category: 'pix', subType: 'pix_pdv', dateStr: '2026-12-08', timeStr: '22:18:41', secondsOfDay: 22 * 3600 + 18 * 60 + 41, operador: 'MARCELA', nomeMaquina: 'SERVIDOR' },
+      { rowIndex: 4, numero: '015', modulo: 'MESA', origem: 'MESA', amountCents: 6500, receivedCents: 6500, formaPagto: 'CARTÃO', administradora: 'PIX', category: 'pix', subType: 'pix_pdv', dateStr: '2026-12-08', timeStr: '19:10:00', secondsOfDay: 19 * 3600 + 600, operador: 'MARCELA', nomeMaquina: 'SERVIDOR' }
+    ]
+  };
+
+  // Caso 1: Extrato OFX de 08/12 traz entradas de 09/12 de madrugada (01:42 R$ 133,20 = 101,20 + 32,00; 06:15 R$ 65,00 = venda das 19:10; e 10:15 R$ 55,00 legítima do dia 09 após abertura às 08h)
+  const ofxComMadrugada = {
+    fileName: 'Extrato_C6Bank_09_12.ofx',
+    fileType: 'extrato_ofx',
+    status: 'ok',
+    periodStart: '2026-12-08',
+    periodEnd: '2026-12-09',
+    rows: [
+      { rowIndex: 1, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 1500, dateStr: '2026-12-08', timeStr: '08:15:05', secondsOfDay: 8 * 3600 + 905, memo: 'Pix cliente mesa 001' },
+      // Banco compensou soma R$ 133,20 só às 01:42 da madrugada do dia 09 (antes da abertura às 08:00)
+      { rowIndex: 2, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 13320, dateStr: '2026-12-09', timeStr: '01:42:10', secondsOfDay: 1 * 3600 + 42 * 60 + 10, memo: 'Pix recebido madrugada C6' },
+      // Banco compensou R$ 65,00 de 19:10 somente às 06:15 de 09/12 (>11h de delay, mas impossível em 09/12 pois loja abre 08:00)
+      { rowIndex: 3, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 6500, dateStr: '2026-12-09', timeStr: '06:15:00', secondsOfDay: 6 * 3600 + 900, memo: 'Pix cliente 06h15 atraso banco' },
+      // Venda legítima de 09/12 às 10:15 (horário comercial após 08:00) -> JAMAIS pode ser sugerida para dia 08!
+      { rowIndex: 4, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 5500, dateStr: '2026-12-09', timeStr: '10:15:00', secondsOfDay: 10 * 3600 + 900, memo: 'Pix cliente dia 09 10h15' }
+    ]
+  };
+
+  const resPending = runCashReconciliation({
+    parsedFiles: [pdv08, ofxComMadrugada],
+    rulesConfig: mergeCompanyFormulaRules([
+      { rule_type: 'engine_setting', pattern: 'businessOpenHourSec', target_value: String(8 * 3600), is_active: true },
+      { rule_type: 'engine_setting', pattern: 'businessCloseHourSec', target_value: String(23 * 3600 + 59 * 60), is_active: true }
+    ])
+  });
+
+  // Deve sugerir R$ 133,20 (01:42 de 09/12) e R$ 65,00 (06:15 de 09/12), e isolar 10:15 (R$ 55,00) fora do período!
+  const overnightSugs = resPending.suggestions.filter((s) => s.reasonType === 'next_day_bank_delay');
+  assert.equal(overnightSugs.length, 2, 'Deve gerar 2 sugestões explicadas de madrugada D+1 pré-abertura');
+  const sug133 = overnightSugs.find((s) => s.amountCents === 13320);
+  const sug65 = overnightSugs.find((s) => s.amountCents === 6500);
+  assert.ok(sug133 && sug65);
+  assert.equal(sug133.systemItems.length, 2, 'Sugestão R$ 133,20 deve agrupar MESA 004 (101,20) + DELIVERY 13 (32,00)');
+  assert.match(sug133.reasonText, /09\/12.*01:42.*08:00/i, 'Texto deve pontuar explicitamente a data 09/12, horário de madrugada e abertura 08:00');
+  assert.equal(resPending.outOfPeriodItems.some((o) => o.amountCents === 5500), true, 'Venda das 10:15 de 09/12 fica isolada fora do período');
+  assert.equal(resPending.extraInBank.length, 0);
+  assert.ok(resPending.periodDiagnostics.validationWarnings.some((w) => w.code === 'overnight_bank_delay_detected'));
+
+  // Ao confirmar as duas sugestões, ambas entram no PIX real do dia 08 e zeram a falta (-R$ 198,20 -> R$ 0,00)
+  const resConfirmed = runCashReconciliation({
+    parsedFiles: [pdv08, ofxComMadrugada],
+    manualResolutions: [
+      { action: 'confirm_suggestion', suggestionId: sug133.id },
+      { action: 'confirm_suggestion', suggestionId: sug65.id }
+    ]
+  });
+  const pixMirror = resConfirmed.mirrorRows.find((r) => r.key === 'pix');
+  assert.equal(pixMirror.realCents, 21320);
+  assert.equal(pixMirror.diffCents, 0);
+  assert.equal(resConfirmed.missingInBank.length, 0);
+  assert.equal(resConfirmed.status, 'balanced');
+
+  // Caso 2: OFX enviado termina às 21:06 de 08/12 sem nenhuma transação de 09/12 -> alerta ofx_truncated_before_closing
+  const ofxTruncated = {
+    fileName: 'Extrato_C6Bank_09_12.ofx',
+    fileType: 'extrato_ofx',
+    status: 'ok',
+    periodStart: '2026-12-08',
+    periodEnd: '2026-12-08',
+    rows: [
+      { rowIndex: 1, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 1500, dateStr: '2026-12-08', timeStr: '08:15:05', secondsOfDay: 8 * 3600 + 905, memo: 'Pix cliente mesa 001' },
+      { rowIndex: 2, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 6500, dateStr: '2026-12-08', timeStr: '19:10:05', secondsOfDay: 19 * 3600 + 605, memo: 'Pix cliente mesa 015' },
+      { rowIndex: 3, source: 'ofx', ofxClass: 'debito_saida', category: 'nao_pdv', amountCents: -11980, dateStr: '2026-12-08', timeStr: '21:06:01', secondsOfDay: 21 * 3600 + 361, memo: 'TRANSF ENVIADA' }
+    ]
+  };
+  const resTruncated = runCashReconciliation({ parsedFiles: [pdv08, ofxTruncated] });
+  assert.ok(
+    resTruncated.periodDiagnostics.validationWarnings.some((w) => w.code === 'ofx_truncated_before_closing'),
+    'Deve alertar que o extrato OFX terminou às 21:06 antes das vendas de 22:12/22:18'
+  );
+
+  // Caso 3: Estabelecimento 24h (businessOpenHourSec: 0) não sugere lançamentos de madrugada D+1
+  const res24h = runCashReconciliation({
+    parsedFiles: [pdv08, ofxComMadrugada],
+    rulesConfig: mergeCompanyFormulaRules([
+      { rule_type: 'engine_setting', pattern: 'businessOpenHourSec', target_value: '0', is_active: true }
+    ])
+  });
+  assert.equal(
+    res24h.suggestions.filter((s) => s.reasonType === 'next_day_bank_delay').length,
+    0,
+    'Loja 24h não deve sugerir vendas de 09/12 madrugada para 08/12'
+  );
+});
+

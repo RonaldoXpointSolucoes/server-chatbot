@@ -87,6 +87,7 @@ import {
   deleteCashReconciliationSession,
   listCashFormulaRules,
   saveCashFormulaRule,
+  saveCashBusinessHoursSettings,
   toggleCashFormulaRule,
   deleteCashFormulaRule,
   getMergedSavedFilePasswords,
@@ -3593,6 +3594,19 @@ export default function CashReconciliationPage() {
                                   if (activeTenantRef.current !== reqTenantId) return;
                                   setRules(prev => [saved.rule, ...prev]);
                                   notifyToast('Regra salva na Fórmula 1 e aplicada!', 'success');
+                                }}
+                                rulesConfig={rulesConfig}
+                                onSaveBusinessHours={async (settings) => {
+                                  const reqTenantId = tenantId;
+                                  if (!reqTenantId) return;
+                                  const savedRows = await saveCashBusinessHoursSettings(reqTenantId, settings);
+                                  if (activeTenantRef.current !== reqTenantId) return;
+                                  const savedPatterns = new Set(['businessOpenHourSec', 'businessCloseHourSec', ...(settings.midnightRolloverSec != null ? ['midnightRolloverSec'] : [])]);
+                                  setRules(prev => [
+                                    ...savedRows,
+                                    ...prev.filter((r) => !(r.rule_type === 'engine_setting' && savedPatterns.has(r.pattern)))
+                                  ]);
+                                  notifyToast('Horário de funcionamento e regra de madrugada D+1 atualizados!', 'success');
                                 }}
                                 onToggleRule={async (ruleId, isActive) => {
                                   const reqTenantId = tenantId;

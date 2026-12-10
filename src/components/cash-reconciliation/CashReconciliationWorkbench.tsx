@@ -41,6 +41,7 @@ import {
 import { CashRuleRow, type CashSessionRow } from '../../services/cashReconciliationService';
 import { filterVisibleFormulaRules } from '../../utils/cashFilePasswordHelper.mjs';
 import {
+  DEFAULT_FORMULA_CONFIG,
   evaluateNonPdvTransferCandidate,
   extractOfxOriginPattern
 } from '../../utils/cashFormulaRules.mjs';
@@ -140,8 +141,14 @@ interface CashReconciliationWorkbenchProps {
   manualResolutionsCount?: number;
   onUndoLastResolution?: () => void;
   rules: CashRuleRow[];
+  rulesConfig?: typeof DEFAULT_FORMULA_CONFIG;
   savedPasswords?: SavedCashFilePassword[];
   onDeleteSavedPassword?: (patternKey: string, ruleId?: string) => Promise<void>;
+  onSaveBusinessHours?: (settings: {
+    businessOpenHourSec: number;
+    businessCloseHourSec: number;
+    midnightRolloverSec: number | null;
+  }) => Promise<void>;
   onCreateRule: (rule: {
     rule_type: CashRuleRow['rule_type'];
     pattern: string;
@@ -195,8 +202,10 @@ export function CashReconciliationWorkbench({
   manualResolutionsCount = 0,
   onUndoLastResolution,
   rules,
+  rulesConfig,
   savedPasswords = [],
   onDeleteSavedPassword,
+  onSaveBusinessHours,
   onCreateRule,
   onToggleRule,
   onDeleteRule,
@@ -236,6 +245,47 @@ export function CashReconciliationWorkbench({
   const [newRulePattern, setNewRulePattern] = useState('');
   const [newRuleTarget, setNewRuleTarget] = useState('pix');
   const [newRuleNotes, setNewRuleNotes] = useState('');
+
+  // Horário de funcionamento do estabelecimento (Regra de madrugada D+1)
+  const effectiveOpenSec = Number.isFinite(rulesConfig?.businessOpenHourSec)
+    ? Number(rulesConfig?.businessOpenHourSec)
+    : DEFAULT_FORMULA_CONFIG.businessOpenHourSec;
+  const effectiveCloseSec = Number.isFinite(rulesConfig?.businessCloseHourSec)
+    ? Number(rulesConfig?.businessCloseHourSec)
+    : DEFAULT_FORMULA_CONFIG.businessCloseHourSec;
+  const effectiveRolloverSec =
+    rulesConfig?.midnightRolloverSec !== null &&
+    rulesConfig?.midnightRolloverSec !== undefined &&
+    Number.isFinite(Number(rulesConfig?.midnightRolloverSec))
+      ? Number(rulesConfig?.midnightRolloverSec)
+      : effectiveOpenSec === 0
+        ? 0
+        : Math.max(Math.round(5.5 * 3600), effectiveOpenSec - 30 * 60);
+
+  const secToHHMM = (sec: number) => {
+    const safe = Math.max(0, Math.min(24 * 3600 - 60, Math.round(sec)));
+    const hh = Math.floor(safe / 3600);
+    const mm = Math.floor((safe % 3600) / 60);
+    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  };
+  const hhmmToSec = (hhmm: string) => {
+    const m = String(hhmm || '').match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return 8 * 3600;
+    return Math.min(23 * 3600 + 59 * 60, Number(m[1]) * 3600 + Number(m[2]) * 60);
+  };
+
+  const [is24hStore, setIs24hStore] = useState<boolean>(effectiveOpenSec === 0);
+  const [openTimeInput, setOpenTimeInput] = useState<string>(secToHHMM(effectiveOpenSec || 8 * 3600));
+  const [closeTimeInput, setCloseTimeInput] = useState<string>(secToHHMM(effectiveCloseSec || 23 * 3600 + 59 * 60));
+  const [rolloverTimeInput, setRolloverTimeInput] = useState<string>(secToHHMM(effectiveRolloverSec || Math.round(7.5 * 3600)));
+  const [isSavingHours, setIsSavingHours] = useState<boolean>(false);
+
+  useEffect(() => {
+    setIs24hStore(effectiveOpenSec === 0);
+    if (effectiveOpenSec > 0) setOpenTimeInput(secToHHMM(effectiveOpenSec));
+    if (effectiveCloseSec > 0) setCloseTimeInput(secToHHMM(effectiveCloseSec));
+    if (effectiveRolloverSec > 0) setRolloverTimeInput(secToHHMM(effectiveRolloverSec));
+  }, [effectiveOpenSec, effectiveCloseSec, effectiveRolloverSec]);
 
   // Estado para Justificativas manuais de gaveta (saídas/entradas sem lançamento no PDV)
   const [showAdjustmentForm, setShowAdjustmentForm] = useState(false);
@@ -1926,6 +1976,96 @@ export function CashReconciliationWorkbench({
                 </div>
               )}
             </div>
+
+            {/* Gerenciador de Horário de Funcionamento & Regras da Fórmula 1 */}
+            {onSaveBusinessHours && (
+              <div className="rounded-2xl border border-violet-500/30 bg-violet-500/[0.04] p-4 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-black uppercase tracking-wider text-violet-700 dark:text-violet-300 flex items-center gap-1.5">
+                      <CalendarClock size={14} /> Horário do Estabelecimento & Regra de Madrugada Bancária (D+1)
+                    </h4>
+                    <p className="text-[11px] text-slate-600 dark:text-[#aebac1] mt-0.5">
+                      Define a janela impossível de madrugada do dia seguinte antes da abertura (ex.: se a loja abre às <strong>08:00</strong>, entradas do banco em D+1 entre <strong>00:00</strong> e <strong>07:30</strong> são sugeridas como vendas deste movimento).
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-[#d1d7db] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={is24hStore}
+                      onChange={(e) => setIs24hStore(e.target.checked)}
+                      className="rounded border-slate-300 text-violet-600 focus:ring-violet-500"
+                    />
+                    Estabelecimento 24h (desativar janela)
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end">
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 dark:text-[#8696a0] mb-1">
+                      Horário de Abertura
+                    </label>
+                    <input
+                      type="time"
+                      disabled={is24hStore}
+                      value={openTimeInput}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setOpenTimeInput(val);
+                        const nextOpen = hhmmToSec(val);
+                        const suggestedRoll = Math.max(Math.round(5.5 * 3600), nextOpen - 30 * 60);
+                        setRolloverTimeInput(secToHHMM(suggestedRoll));
+                      }}
+                      className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-xs text-slate-800 dark:text-white disabled:opacity-40"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 dark:text-[#8696a0] mb-1">
+                      Encerramento do Caixa
+                    </label>
+                    <input
+                      type="time"
+                      disabled={is24hStore}
+                      value={closeTimeInput}
+                      onChange={(e) => setCloseTimeInput(e.target.value)}
+                      className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-xs text-slate-800 dark:text-white disabled:opacity-40"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 dark:text-[#8696a0] mb-1">
+                      Fim Madrugada Impossível (D+1)
+                    </label>
+                    <input
+                      type="time"
+                      disabled={is24hStore}
+                      value={rolloverTimeInput}
+                      onChange={(e) => setRolloverTimeInput(e.target.value)}
+                      className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-xs text-slate-800 dark:text-white disabled:opacity-40"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSavingHours}
+                    onClick={async () => {
+                      setIsSavingHours(true);
+                      try {
+                        await onSaveBusinessHours({
+                          businessOpenHourSec: is24hStore ? 0 : hhmmToSec(openTimeInput),
+                          businessCloseHourSec: is24hStore ? 24 * 3600 : hhmmToSec(closeTimeInput),
+                          midnightRolloverSec: is24hStore ? 0 : hhmmToSec(rolloverTimeInput)
+                        });
+                      } finally {
+                        setIsSavingHours(false);
+                      }
+                    }}
+                    className="px-3 py-2 min-h-[36px] rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                  >
+                    {isSavingHours ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
+                    Salvar Horário da Loja
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Gerenciador de Regras da Fórmula 1 */}
             {savedPasswords.length > 0 && (

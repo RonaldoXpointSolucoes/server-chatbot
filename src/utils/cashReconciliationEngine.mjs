@@ -651,6 +651,247 @@ function buildCashSimilarityBankSuggestions({
   }
 }
 
+function formatSecAsHHMM(sec) {
+  const safe = Math.max(0, Math.round(Number(sec || 0)));
+  const hh = Math.floor(safe / 3600) % 24;
+  const mm = Math.floor((safe % 3600) / 60);
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function formatIsoShortBr(isoDate) {
+  const m = String(isoDate || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  return m ? `${m[3]}/${m[2]}` : String(isoDate || '');
+}
+
+/**
+ * Sugere conciliações para recebimentos bancários/adquirentes que caíram na madrugada do dia seguinte (D+1)
+ * antes do horário de abertura do estabelecimento (janela impossível de nova venda em D+1),
+ * evitando descartá-los silenciosamente como fora do período.
+ */
+function buildOvernightRolloverSuggestions({
+  overnightPool = [],
+  systemItems = [],
+  realItems = [],
+  usedSys,
+  usedReal,
+  ignoredIds,
+  reservedSugSys,
+  rejectedSuggestionIds,
+  confirmedSuggestionIds,
+  matchedPairs,
+  suggestions,
+  periodSpec,
+  businessOpenHourSec = 8 * 3600,
+  tol = 1,
+  recordKeptFileStatItem,
+  admitLinkedC6pForOfx,
+  outOfPeriodItems
+}) {
+  if (!Array.isArray(overnightPool) || overnightPool.length === 0) return;
+
+  const overnightPendingRealIds = new Set();
+  const usedOvernightRealIds = new Set();
+
+  if (businessOpenHourSec <= 0) {
+    for (const cand of overnightPool) {
+      if (cand.admitted) continue;
+      recordOutOfPeriodItem(outOfPeriodItems, cand.fileStat, {
+        ...cand.item,
+        metadata: { ...(cand.item.metadata || {}), outOfPeriodReason: 'next_day_rollover_unmatched' }
+      });
+    }
+    return;
+  }
+
+  const openTimeLabel = formatSecAsHHMM(businessOpenHourSec);
+  const targetDayBr = formatIsoShortBr(periodSpec.targetEndDate);
+
+  const getFreeSys = (catFilter = null) =>
+    systemItems.filter(
+      (s) =>
+        !usedSys.has(s.id) &&
+        !ignoredIds.has(s.id) &&
+        !reservedSugSys.has(s.id) &&
+        s.dateStr === periodSpec.targetEndDate &&
+        (s.category === 'pix' || s.category === 'cartao') &&
+        (!catFilter || s.category === catFilter)
+    );
+
+  const registerOvernightMatch = ({
+    sugId,
+    sysList,
+    realCands,
+    matchKindLabel,
+    diffCents = 0,
+    similarityPct
+  }) => {
+    if (rejectedSuggestionIds.has(sugId)) return false;
+    const sumSysCents = sysList.reduce((acc, s) => acc + Number(s.amountCents || 0), 0);
+    const sumRealCents = realCands.reduce((acc, c) => acc + Number(c.item.amountCents || 0), 0);
+    const firstReal = realCands[0].item;
+    const nextDayBr = formatIsoShortBr(firstReal.dateStr);
+    const realTimes = realCands.map((c) => c.item.timeStr || formatSecAsHHMM(c.item.secondsOfDay)).join(' e ');
+    const sysTimes = sysList.map((s) => s.timeStr || '-').join(' / ');
+    const srcLabel = String(firstReal.source || 'banco').toUpperCase();
+    const diffLabel =
+      diffCents !== 0 ? ` • dif. ${diffCents > 0 ? '+' : '-'}${formatBrlDiagnostic(diffCents)}` : '';
+
+    const reasonText =
+      `Este lançamento entrou em ${srcLabel} no dia ${nextDayBr} às ${realTimes} (madrugada pré-abertura — loja abre às ${openTimeLabel}), sendo provável venda de ${targetDayBr} (${sysTimes}) contabilizada pelo banco na data seguinte (${matchKindLabel}${diffLabel}).`;
+
+    sysList.forEach((s) => reservedSugSys.add(s.id));
+    realCands.forEach((c) => usedOvernightRealIds.add(c.item.id));
+
+    if (confirmedSuggestionIds.has(sugId)) {
+      realCands.forEach((cand) => {
+        if (!cand.admitted) {
+          cand.admitted = true;
+          recordKeptFileStatItem(cand.fileStat, cand.item.amountCents, true);
+          realItems.push(cand.item);
+          if (admitLinkedC6pForOfx) admitLinkedC6pForOfx(cand);
+        }
+        usedReal.add(cand.item.id);
+      });
+      sysList.forEach((s) => usedSys.add(s.id));
+      matchedPairs.push({
+        id: `match_conf_${sugId}`,
+        matchType: 'matched_manual',
+        reasonType: 'next_day_bank_delay',
+        reasonText,
+        systemItems: sysList,
+        realItems: realCands.map((c) => c.item),
+        amountCents: sumSysCents,
+        ...(diffCents !== 0 ? { diffCents } : {})
+      });
+    } else {
+      realCands.forEach((c) => overnightPendingRealIds.add(c.item.id));
+      suggestions.push({
+        id: sugId,
+        reasonType: 'next_day_bank_delay',
+        reasonText,
+        amountCents: sumRealCents,
+        ...(diffCents !== 0 ? { diffCents } : {}),
+        ...(similarityPct !== undefined ? { similarityPct } : {}),
+        overnightMeta: {
+          bankDateStr: firstReal.dateStr || '',
+          bankTimeStr: realTimes,
+          targetDateStr: periodSpec.targetEndDate || '',
+          businessOpenTimeStr: openTimeLabel,
+          matchKindLabel
+        },
+        systemIds: sysList.map((s) => s.id),
+        realIds: realCands.map((c) => c.item.id),
+        systemItems: sysList,
+        realItems: realCands.map((c) => c.item)
+      });
+    }
+    return true;
+  };
+
+  // 1) Exact 1:1 (mesma categoria primeiro, depois troca digital pix <-> cartao)
+  const exact1to1 = [];
+  for (const cand of overnightPool) {
+    if (cand.admitted || usedOvernightRealIds.has(cand.item.id) || ignoredIds.has(cand.item.id)) continue;
+    for (const sys of getFreeSys()) {
+      const absDiff = Math.abs(sys.amountCents - cand.item.amountCents);
+      if (absDiff > tol) continue;
+      const catPenalty = sys.category === cand.item.category ? 0 : 100000;
+      const dt = getTimeDiffSec(sys, cand.item);
+      exact1to1.push({ sys, cand, absDiff, score: catPenalty + absDiff * 1000 + dt });
+    }
+  }
+  exact1to1.sort((a, b) => a.score - b.score);
+  for (const m of exact1to1) {
+    if (reservedSugSys.has(m.sys.id) || usedOvernightRealIds.has(m.cand.item.id)) continue;
+    const isSameCat = m.sys.category === m.cand.item.category;
+    registerOvernightMatch({
+      sugId: `sug_overnight_1to1_${m.sys.id}_${m.cand.item.id}`,
+      sysList: [m.sys],
+      realCands: [m.cand],
+      matchKindLabel: isSameCat ? '1:1 exato' : '1:1 c/ troca de meio'
+    });
+  }
+
+  // 2) Grouped N:1 (2..4 vendas PDV em D somando = 1 entrada na madrugada D+1, ex: 101,20 + 32,00 = 133,20)
+  for (const cand of overnightPool) {
+    if (cand.admitted || usedOvernightRealIds.has(cand.item.id) || ignoredIds.has(cand.item.id)) continue;
+    const sameCatPool = getFreeSys(cand.item.category);
+    const subset = findBestSubsetSums(cand.item.amountCents, sameCatPool, 4, tol, 24 * 3600, cand.item);
+    if (!subset) continue;
+    const sugId = `sug_overnight_group_${cand.item.id}_${subset.map((s) => s.id).join('_')}`;
+    registerOvernightMatch({
+      sugId,
+      sysList: subset,
+      realCands: [cand],
+      matchKindLabel: `Soma ${subset.length} vendas PDV (${formatBrlDiagnostic(cand.item.amountCents)})`
+    });
+  }
+
+  // 3) Split 1:N (1 venda PDV em D = soma de 2..4 entradas na madrugada D+1)
+  for (const sys of getFreeSys()) {
+    const freeRealCands = overnightPool.filter(
+      (c) => !c.admitted && !usedOvernightRealIds.has(c.item.id) && !ignoredIds.has(c.item.id) && c.item.category === sys.category
+    );
+    const candById = new Map(freeRealCands.map((c) => [c.item.id, c]));
+    const subsetItems = findBestSubsetSums(
+      sys.amountCents,
+      freeRealCands.map((c) => c.item),
+      4,
+      tol,
+      24 * 3600,
+      sys
+    );
+    if (!subsetItems) continue;
+    const realCands = subsetItems.map((it) => candById.get(it.id)).filter(Boolean);
+    if (realCands.length !== subsetItems.length) continue;
+    const sugId = `sug_overnight_split_${sys.id}_${realCands.map((c) => c.item.id).join('_')}`;
+    registerOvernightMatch({
+      sugId,
+      sysList: [sys],
+      realCands,
+      matchKindLabel: `${realCands.length} entradas fracionadas em D+1`
+    });
+  }
+
+  // 4) Proximidade / Alta semelhança na madrugada D+1 (ex: Delivery ~R$ 113 c/ diferença de taxa ou centavos)
+  const simPairs = [];
+  for (const cand of overnightPool) {
+    if (cand.admitted || usedOvernightRealIds.has(cand.item.id) || ignoredIds.has(cand.item.id)) continue;
+    for (const sys of getFreeSys(cand.item.category)) {
+      const rawDiff = cand.item.amountCents - sys.amountCents;
+      const absDiff = Math.abs(rawDiff);
+      const similarityPct = computeAmountSimilarityPct(sys.amountCents, cand.item.amountCents);
+      if (absDiff > 2500 && similarityPct < 78) continue;
+      const dt = getTimeDiffSec(sys, cand.item);
+      simPairs.push({ sys, cand, rawDiff, absDiff, similarityPct, score: (100 - similarityPct) * 100000 + absDiff * 100 + dt });
+    }
+  }
+  simPairs.sort((a, b) => a.score - b.score);
+  for (const m of simPairs) {
+    if (reservedSugSys.has(m.sys.id) || usedOvernightRealIds.has(m.cand.item.id)) continue;
+    registerOvernightMatch({
+      sugId: `sug_overnight_sim_${m.sys.id}_${m.cand.item.id}`,
+      sysList: [m.sys],
+      realCands: [m.cand],
+      matchKindLabel: `${m.similarityPct}% semelhante`,
+      diffCents: m.rawDiff,
+      similarityPct: m.similarityPct
+    });
+  }
+
+  // 5) Qualquer item de madrugada restante não sugerido nem admitido vai limpo para outOfPeriodItems
+  for (const cand of overnightPool) {
+    if (cand.admitted || overnightPendingRealIds.has(cand.item.id)) continue;
+    recordOutOfPeriodItem(outOfPeriodItems, cand.fileStat, {
+      ...cand.item,
+      metadata: {
+        ...(cand.item.metadata || {}),
+        outOfPeriodReason: 'next_day_rollover_unmatched'
+      }
+    });
+  }
+}
+
 /**
  * Analisa falta/sobra física na gaveta (Saldo em Dinheiro) contra pedidos do PDV:
  * - Se faltar dinheiro: detecta pedidos em Dinheiro (priorizando Delivery) compatíveis com a falta,
@@ -1493,7 +1734,9 @@ function resolveTargetClosingPeriod({
   discountsFile,
   redeFiles,
   c6PayFiles,
-  ofxFiles
+  ofxFiles,
+  businessOpenHourSec = 8 * 3600,
+  businessCloseHourSec = 23 * 3600 + 59 * 60
 }) {
   const weightedCandidates = [
     { file: pdvFile, weight: 3 },
@@ -1610,11 +1853,13 @@ function resolveTargetClosingPeriod({
     if (txtStartSec > 0 && txtStartSec < earliestSystemSec) earliestSystemSec = txtStartSec;
   }
   if (!Number.isFinite(earliestSystemSec)) earliestSystemSec = 0;
-  // Se a operação do caixa iniciou pela manhã (>= 07h), lançamentos bancários OFX na madrugada (00:00..05:29) pertencem à virada do dia anterior
+  // Se o estabelecimento NÃO for 24h e iniciou pela manhã (>= 07h), lançamentos bancários de madrugada pré-abertura (00:00..05:29) pertencem à virada do dia anterior
   const preOpeningCutoffSec =
-    earliestSystemSec >= 7 * 3600
-      ? Math.min(Math.round(5.5 * 3600), earliestSystemSec - 2 * 3600)
-      : 0;
+    businessOpenHourSec === 0
+      ? 0
+      : earliestSystemSec >= 7 * 3600
+        ? Math.min(Math.round(5.5 * 3600), earliestSystemSec - 2 * 3600)
+        : 0;
 
   let latestSystemSec = 0;
   for (const row of pdvFile?.rows || []) {
@@ -1632,7 +1877,9 @@ function resolveTargetClosingPeriod({
 
   const endDateHasOnlyEarlyRollover = targetEndDate > targetStartDate && latestSystemSec > 0 && latestSystemSec <= 6 * 3600;
   const allowMidnightRollover =
-    targetEndDate > targetStartDate ? endDateHasOnlyEarlyRollover : latestSystemSec >= 18 * 3600;
+    targetEndDate > targetStartDate
+      ? endDateHasOnlyEarlyRollover
+      : latestSystemSec >= 18 * 3600 || businessCloseHourSec >= 18 * 3600;
 
   return {
     hasSystemPeriodAnchor: true,
@@ -1792,7 +2039,11 @@ function buildPeriodDiagnostics({
   sysPendentes,
   basePendentesCents = null,
   reclassifiedPendDeltaCents = 0,
-  overrides
+  overrides,
+  suggestions = [],
+  missingInBank = [],
+  rolloverWindowSec = 7.5 * 3600,
+  businessOpenHourSec = 8 * 3600
 }) {
   const datesMap = new Map();
   let outOfPeriodPixCount = 0;
@@ -2185,6 +2436,53 @@ function buildPeriodDiagnostics({
     });
   }
 
+  const overnightSugs = (suggestions || []).filter((s) => s && s.reasonType === 'next_day_bank_delay');
+  if (overnightSugs.length > 0) {
+    const overnightSum = overnightSugs.reduce((acc, s) => acc + Number(s.amountCents || 0), 0);
+    validationWarnings.push({
+      code: 'overnight_bank_delay_detected',
+      severity: 'warning',
+      title: `${overnightSugs.length} possível(is) lançamento(s) de madrugada D+1 (${formatBrlDiagnostic(overnightSum)})`,
+      message: `O banco registrou ${overnightSugs.length} entrada(s) após a meia-noite antes da abertura (${formatSecAsHHMM(businessOpenHourSec)}) pertencente(s) provavelmente a vendas de ${refBr} contabilizadas na data seguinte. Confira e aceite na aba Sugestões / PIX.`
+    });
+  }
+
+  // Detecta se extrato OFX encerrou mais cedo que as últimas faltas PIX do dia (sem trazer dados de madrugada D+1)
+  if (periodSpec.hasSystemPeriodAnchor && Array.isArray(ofxFiles) && ofxFiles.length > 0) {
+    let maxOfxSecInEndDate = -1;
+    let hasNextDayOfxMadrugada = false;
+    for (const f of ofxFiles) {
+      for (const r of f?.rows || []) {
+        if (r?.dateStr === periodSpec.targetEndDate && Number.isFinite(Number(r.secondsOfDay))) {
+          const sec = Number(r.secondsOfDay);
+          if (sec > maxOfxSecInEndDate) maxOfxSecInEndDate = sec;
+        }
+        if (r?.dateStr === periodSpec.nextDayAfterEnd && Number(r.secondsOfDay || 0) <= rolloverWindowSec) {
+          hasNextDayOfxMadrugada = true;
+        }
+      }
+    }
+    const missingPixAfterOfx = (missingInBank || []).filter(
+      (m) =>
+        m.category === 'pix' &&
+        m.dateStr === periodSpec.targetEndDate &&
+        maxOfxSecInEndDate >= 0 &&
+        Number(m.secondsOfDay || 0) > maxOfxSecInEndDate + 15 * 60
+    );
+    if (!hasNextDayOfxMadrugada && missingPixAfterOfx.length > 0 && overnightSugs.length === 0) {
+      const missingAfterSum = missingPixAfterOfx.reduce((acc, m) => acc + Number(m.amountCents || 0), 0);
+      const lastSaleTime = missingPixAfterOfx
+        .slice()
+        .sort((a, b) => Number(b.secondsOfDay || 0) - Number(a.secondsOfDay || 0))[0]?.timeStr || '-';
+      validationWarnings.push({
+        code: 'ofx_truncated_before_closing',
+        severity: 'warning',
+        title: `Extrato OFX termina antes das últimas vendas PIX (${formatSecAsHHMM(maxOfxSecInEndDate)} vs ${lastSaleTime})`,
+        message: `O extrato OFX enviado vai até ${formatSecAsHHMM(maxOfxSecInEndDate)} de ${formatIsoShortBr(periodSpec.targetEndDate)} e não inclui lançamentos de ${formatIsoShortBr(periodSpec.nextDayAfterEnd)} madrugada. Existem ${missingPixAfterOfx.length} venda(s) PIX em aberto (${formatBrlDiagnostic(missingAfterSum)}) após esse horário; re-exporte o OFX incluindo a madrugada seguinte para detectar compensações tardias.`
+      });
+    }
+  }
+
   return {
     targetStartDate: periodSpec.targetStartDate,
     targetEndDate: periodSpec.targetEndDate,
@@ -2293,9 +2591,25 @@ export function runCashReconciliation({
     duplicateFiles = []
   } = rawInputs;
   const nextId = createIdGenerator();
-  const rolloverWindowSec = Number.isFinite(cfg.midnightRolloverSec)
-    ? cfg.midnightRolloverSec
-    : Math.round(5.5 * 3600);
+  const businessOpenHourSec = Number.isFinite(cfg.businessOpenHourSec)
+    ? Math.max(0, Math.min(23 * 3600 + 59 * 60, Math.round(cfg.businessOpenHourSec)))
+    : 8 * 3600;
+  const businessCloseHourSec = Number.isFinite(cfg.businessCloseHourSec)
+    ? Math.max(0, Math.min(24 * 3600, Math.round(cfg.businessCloseHourSec)))
+    : 23 * 3600 + 59 * 60;
+  const defaultRolloverCutoff =
+    businessOpenHourSec === 0
+      ? 0
+      : Math.min(
+          Math.round(8.5 * 3600),
+          Math.max(Math.round(5.5 * 3600), businessOpenHourSec - 30 * 60)
+        );
+  const rolloverWindowSec =
+    cfg.midnightRolloverSec !== null &&
+    cfg.midnightRolloverSec !== undefined &&
+    Number.isFinite(Number(cfg.midnightRolloverSec))
+      ? Math.max(0, Math.round(Number(cfg.midnightRolloverSec)))
+      : defaultRolloverCutoff;
   const periodSpec = resolveTargetClosingPeriod({
     pdvFile: rawInputs.pdvFile,
     relConfFile: rawInputs.relConfFile,
@@ -2306,7 +2620,9 @@ export function runCashReconciliation({
     discountsFile: rawInputs.discountsFile,
     redeFiles,
     c6PayFiles,
-    ofxFiles
+    ofxFiles,
+    businessOpenHourSec,
+    businessCloseHourSec
   });
   const {
     pdvFile,
@@ -2997,14 +3313,32 @@ export function runCashReconciliation({
     });
   }
 
-  // 3C. Passe pós-expediente D -> D+1 (delay bancário de madrugada 00:00..05:30 para vendas do encerramento noturno)
+  // 3C. Passe pós-expediente D -> D+1 (delay bancário de madrugada para vendas do encerramento noturno)
   // Evita falsos positivos (ex: transações Rede 12h da tarde de D+1): só admite item de D+1 se houver venda noturna pendente em D!
   const swapEligiblePostCloseIds = new Set();
+  const overnightSuggestionPool = [];
+  let linkedC6pByOfxId = new Map();
+  const admitLinkedC6pForOfx = (ofxCand) => {
+    const linked = linkedC6pByOfxId.get(ofxCand.item.id) || [];
+    for (const c6Cand of linked) {
+      if (c6Cand.admitted) continue;
+      c6Cand.admitted = true;
+      recordKeptFileStatItem(c6Cand.fileStat, c6Cand.item.amountCents, true);
+      ofxCand.item.metadata.linkedC6PayId = c6Cand.item.id;
+      ofxCand.item.description = `${ofxCand.item.description} (Confirmado C6 Pay)`;
+      deduplicatedItems.push({
+        ...c6Cand.item,
+        matchStatus: 'deduplicated_ofx',
+        linkedOfxId: ofxCand.item.id,
+        matchReason: `PIX C6 Pay já contabilizado no extrato OFX (${c6Cand.linkedDedupDt || 0}s)`
+      });
+    }
+  };
+
   if (deferredRolloverCandidates.length > 0) {
     // 3C.0 Deduplicar C6 Pay PIX de madrugada contra OFX PIX do fim de D ou da mesma madrugada de D+1
     const deferredOfxPix = deferredRolloverCandidates.filter(c => !c.admitted && c.categoryBucket === 'ofx_pix');
     const usedDeferredOfxForDedup = new Set();
-    const linkedC6pByOfxId = new Map();
 
     for (const cand of deferredRolloverCandidates) {
       if (cand.admitted || cand.categoryBucket !== 'c6pay_pix') continue;
@@ -3035,7 +3369,7 @@ export function runCashReconciliation({
         continue;
       }
 
-      // 2) Tenta parear com OFX da própria madrugada (só vira deduplicated se o OFX for admitido no Passe 3C.1/3C.2)
+      // 2) Tenta parear com OFX da própria madrugada (só vira deduplicated se o OFX for admitido no Passe 3C.1/3C.2/4C)
       let bestDeferred = null;
       let bestDefDt = Infinity;
       for (const ofxCand of deferredOfxPix) {
@@ -3056,23 +3390,6 @@ export function runCashReconciliation({
         linkedC6pByOfxId.set(bestDeferred.item.id, list);
       }
     }
-
-    const admitLinkedC6pForOfx = (ofxCand) => {
-      const linked = linkedC6pByOfxId.get(ofxCand.item.id) || [];
-      for (const c6Cand of linked) {
-        if (c6Cand.admitted) continue;
-        c6Cand.admitted = true;
-        recordKeptFileStatItem(c6Cand.fileStat, c6Cand.item.amountCents, true);
-        ofxCand.item.metadata.linkedC6PayId = c6Cand.item.id;
-        ofxCand.item.description = `${ofxCand.item.description} (Confirmado C6 Pay)`;
-        deduplicatedItems.push({
-          ...c6Cand.item,
-          matchStatus: 'deduplicated_ofx',
-          linkedOfxId: ofxCand.item.id,
-          matchReason: `PIX C6 Pay já contabilizado no extrato OFX (${c6Cand.linkedDedupDt || 0}s)`
-        });
-      }
-    };
 
     // 3C.1 Conciliação exata pós-expediente (venda noturna D -> madrugada D+1) + carimbo contábil D+1 na adquirente (mesmo horário)
     const accountingShiftWindowSec = 15 * 60;
@@ -3162,9 +3479,20 @@ export function runCashReconciliation({
       }
     }
 
-    // 3C.3 Isolar os demais candidatos de D+1 como fora do período (evita falsos positivos no caixa)
+    // 3C.3 Separar candidatos bancários 24h da madrugada impossível de D+1 (pré-abertura) para análise de sugestões no Passe 4C;
+    // os demais (ex: Rede 12h da tarde de D+1) seguem diretamente para outOfPeriodItems
     for (const cand of deferredRolloverCandidates) {
       if (cand.admitted) continue;
+      if (
+        !cand.linkedDeferredOfx &&
+        !cand.accountingDateShiftCandidate &&
+        cand.item.source !== 'rede' &&
+        businessOpenHourSec > 0 &&
+        Number(cand.item.secondsOfDay || 0) <= rolloverWindowSec
+      ) {
+        overnightSuggestionPool.push(cand);
+        continue;
+      }
       recordOutOfPeriodItem(outOfPeriodItems, cand.fileStat, {
         ...cand.item,
         metadata: {
@@ -3455,6 +3783,27 @@ export function runCashReconciliation({
     swapWindowSec: cfg.swapWindowSec
   });
 
+  // 4C. Sugestões de Madrugada Bancária D+1 (antes da abertura do estabelecimento, ex: 01h-07:30 quando abre às 08:00)
+  buildOvernightRolloverSuggestions({
+    overnightPool: overnightSuggestionPool,
+    systemItems,
+    realItems,
+    usedSys,
+    usedReal,
+    ignoredIds,
+    reservedSugSys,
+    rejectedSuggestionIds,
+    confirmedSuggestionIds,
+    matchedPairs,
+    suggestions,
+    periodSpec,
+    businessOpenHourSec,
+    tol,
+    recordKeptFileStatItem,
+    admitLinkedC6pForOfx,
+    outOfPeriodItems
+  });
+
   // Auditoria operacional consolidada para enriquecer alertas em Faltas sem recebimento
   const auditInsights = buildAuditInsights({
     soldItemsFile,
@@ -3726,7 +4075,11 @@ export function runCashReconciliation({
     sysPendentes,
     basePendentesCents,
     reclassifiedPendDeltaCents: reclassifiedDeltaByCat.pendente,
-    overrides
+    overrides,
+    suggestions,
+    missingInBank,
+    rolloverWindowSec,
+    businessOpenHourSec
   });
 
   const effectiveCancelledCount =

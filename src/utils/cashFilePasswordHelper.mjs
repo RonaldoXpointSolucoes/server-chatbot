@@ -93,7 +93,10 @@ export function formatSavedPasswordLabel(patternOrKey, notes = '') {
 const INTERNAL_ENGINE_SETTING_PATTERNS = new Set([
   'company_routine:profile',
   'whatsapp_notify:phone',
-  'pdv_api:config'
+  'pdv_api:config',
+  'businessOpenHourSec',
+  'businessCloseHourSec',
+  'midnightRolloverSec'
 ]);
 
 export function isFilePasswordRule(rule) {

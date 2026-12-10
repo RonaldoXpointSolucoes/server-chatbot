@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRightLeft, Ban, CheckCircle2, EyeOff, ShoppingBag, Sparkles, Truck, XCircle } from 'lucide-react';
+import { ArrowRightLeft, Ban, CheckCircle2, Clock, EyeOff, ShoppingBag, Sparkles, Truck, XCircle } from 'lucide-react';
 import {
   CashReconciliationItem,
   CashSuggestion,
@@ -54,51 +54,58 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
   const isSurplusToCash = suggestion.reasonType === 'surplus_to_cash';
   const isCashSimilarity = suggestion.reasonType === 'cash_similarity';
   const isHighSimilarity = suggestion.reasonType === 'high_similarity';
+  const isNextDayBankDelay = suggestion.reasonType === 'next_day_bank_delay';
   const isDrawerAnomaly = isCashToPending || isSurplusToCash;
   const sysIds = (suggestion.systemIds?.length
     ? suggestion.systemIds
     : (suggestion.systemItems || []).map((s) => s.id)
   ).filter(Boolean);
 
-  const badgeText = isCashToPending
-    ? 'Dinheiro → Nota Pendente'
-    : isSurplusToCash
-      ? 'Sobra Gaveta → Dinheiro'
-      : isCashSimilarity
-        ? `Alta Semelhança • Dinheiro ↔ ${
-            suggestion.suggestedTargetCategory
-              ? TARGET_LABEL[suggestion.suggestedTargetCategory]
-              : 'Banco'
-          }`
-        : isHighSimilarity
-          ? 'Alta Semelhança (Digital)'
-          : suggestion.reasonType === 'swapped_method'
-            ? 'Troca de Pagamento'
-            : suggestion.reasonType === 'split_1_to_n'
-              ? 'Pagamento Dividido (1:N)'
-              : suggestion.reasonType === 'small_diff'
-                ? 'Pequena Diferença (Troco / Taxa)'
-                : 'Agrupado (N:1)';
+  const badgeText = isNextDayBankDelay
+    ? 'Madrugada D+1 • Delay Bancário'
+    : isCashToPending
+      ? 'Dinheiro → Nota Pendente'
+      : isSurplusToCash
+        ? 'Sobra Gaveta → Dinheiro'
+        : isCashSimilarity
+          ? `Alta Semelhança • Dinheiro ↔ ${
+              suggestion.suggestedTargetCategory
+                ? TARGET_LABEL[suggestion.suggestedTargetCategory]
+                : 'Banco'
+            }`
+          : isHighSimilarity
+            ? 'Alta Semelhança (Digital)'
+            : suggestion.reasonType === 'swapped_method'
+              ? 'Troca de Pagamento'
+              : suggestion.reasonType === 'split_1_to_n'
+                ? 'Pagamento Dividido (1:N)'
+                : suggestion.reasonType === 'small_diff'
+                  ? 'Pequena Diferença (Troco / Taxa)'
+                  : 'Agrupado (N:1)';
 
-  const cardToneClass = isCashToPending
-    ? 'border-orange-500/35 bg-orange-500/[0.06]'
-    : isSurplusToCash
-      ? 'border-teal-500/35 bg-teal-500/[0.06]'
-      : isCashSimilarity
-        ? 'border-cyan-500/35 bg-cyan-500/[0.06]'
-        : isHighSimilarity
-          ? 'border-indigo-500/35 bg-indigo-500/[0.06]'
-          : 'border-amber-500/30 bg-amber-500/5';
+  const cardToneClass = isNextDayBankDelay
+    ? 'border-violet-500/40 bg-violet-500/[0.06]'
+    : isCashToPending
+      ? 'border-orange-500/35 bg-orange-500/[0.06]'
+      : isSurplusToCash
+        ? 'border-teal-500/35 bg-teal-500/[0.06]'
+        : isCashSimilarity
+          ? 'border-cyan-500/35 bg-cyan-500/[0.06]'
+          : isHighSimilarity
+            ? 'border-indigo-500/35 bg-indigo-500/[0.06]'
+            : 'border-amber-500/30 bg-amber-500/5';
 
-  const badgeToneClass = isCashToPending
-    ? 'bg-orange-500/20 text-orange-700 dark:text-orange-300'
-    : isSurplusToCash
-      ? 'bg-teal-500/20 text-teal-700 dark:text-teal-300'
-      : isCashSimilarity
-        ? 'bg-cyan-500/20 text-cyan-700 dark:text-cyan-300'
-        : isHighSimilarity
-          ? 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-300'
-          : 'bg-amber-500/20 text-amber-700 dark:text-amber-300';
+  const badgeToneClass = isNextDayBankDelay
+    ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
+    : isCashToPending
+      ? 'bg-orange-500/20 text-orange-700 dark:text-orange-300'
+      : isSurplusToCash
+        ? 'bg-teal-500/20 text-teal-700 dark:text-teal-300'
+        : isCashSimilarity
+          ? 'bg-cyan-500/20 text-cyan-700 dark:text-cyan-300'
+          : isHighSimilarity
+            ? 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-300'
+            : 'bg-amber-500/20 text-amber-700 dark:text-amber-300';
 
   const canQuickReclassify = Boolean(
     onReclassifySystemItems && sysIds.length > 0 && suggestion.suggestedTargetCategory
@@ -124,6 +131,13 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
           {typeof suggestion.similarityPct === 'number' && (
             <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-black uppercase tabular-nums">
               {suggestion.similarityPct}% semelhante
+            </span>
+          )}
+          {isNextDayBankDelay && suggestion.overnightMeta && (
+            <span className="px-2 py-0.5 rounded-full bg-violet-500/15 text-violet-700 dark:text-violet-300 text-[10px] font-bold inline-flex items-center gap-1 tabular-nums">
+              <Clock size={11} />
+              Banco {suggestion.overnightMeta.bankDateStr.split('-').reverse().slice(0, 2).join('/')} às{' '}
+              {suggestion.overnightMeta.bankTimeStr} • Abre {suggestion.overnightMeta.businessOpenTimeStr}
             </span>
           )}
           <span className="text-sm font-black text-slate-900 dark:text-white tabular-nums">
@@ -288,9 +302,11 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
             <button
               type="button"
               onClick={() => onConfirmSuggestion(suggestion.id)}
-              className="px-3.5 py-2 min-h-[40px] rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+              className={`px-3.5 py-2 min-h-[40px] rounded-xl ${
+                isNextDayBankDelay ? 'bg-violet-600 hover:bg-violet-700' : 'bg-emerald-500 hover:bg-emerald-600'
+              } text-white text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all`}
             >
-              <CheckCircle2 size={14} /> Confirmar Vínculo
+              <CheckCircle2 size={14} /> {isNextDayBankDelay ? 'Confirmar Vínculo D → D+1' : 'Confirmar Vínculo'}
             </button>
             {isCashSimilarity && canQuickReclassify && suggestion.suggestedTargetCategory && (
               <button

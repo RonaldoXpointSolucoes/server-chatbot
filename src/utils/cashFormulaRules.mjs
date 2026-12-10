@@ -10,6 +10,9 @@ export const DEFAULT_FORMULA_CONFIG = Object.freeze({
   swapWindowSec: 2 * 60 * 60,
   splitWindowSec: 3 * 60 * 60,
   exactMatchWindowSec: 4 * 60 * 60,
+  businessOpenHourSec: 8 * 3600,
+  businessCloseHourSec: 23 * 3600 + 59 * 60,
+  midnightRolloverSec: null,
   nonPdvOfxKeywords: ['LOCASERV', 'TRANSFERENCIA ENTRE CONTAS', 'MESMA TITULARIDADE'],
   settlementOfxKeywords: [
     'PAYGO',
@@ -54,6 +57,7 @@ export function mergeCompanyFormulaRules(customRules = []) {
 
   if (!Array.isArray(customRules)) return config;
 
+  const seenNumericSettings = new Set();
   for (const rule of customRules) {
     if (!rule || rule.is_active === false) continue;
     const type = String(rule.rule_type || '').trim();
@@ -91,10 +95,14 @@ export function mergeCompanyFormulaRules(customRules = []) {
         'ofxPixDedupWindowSec',
         'swapWindowSec',
         'splitWindowSec',
-        'exactMatchWindowSec'
+        'exactMatchWindowSec',
+        'businessOpenHourSec',
+        'businessCloseHourSec',
+        'midnightRolloverSec'
       ]);
       const num = Number(targetValue);
-      if (NUMERIC_SETTINGS.has(pattern) && Number.isFinite(num) && num >= 0) {
+      if (NUMERIC_SETTINGS.has(pattern) && Number.isFinite(num) && num >= 0 && !seenNumericSettings.has(pattern)) {
+        seenNumericSettings.add(pattern);
         config[pattern] = Math.round(num);
       }
     }

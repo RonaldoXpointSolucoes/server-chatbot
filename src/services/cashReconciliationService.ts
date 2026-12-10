@@ -745,6 +745,51 @@ async function upsertEngineSettingRule(
   }
 }
 
+export async function saveCashBusinessHoursSettings(
+  tenantId: string,
+  settings: {
+    businessOpenHourSec: number;
+    businessCloseHourSec: number;
+    midnightRolloverSec: number | null;
+  }
+): Promise<CashRuleRow[]> {
+  const rolloverVal =
+    settings.midnightRolloverSec !== null && settings.midnightRolloverSec !== undefined
+      ? String(Math.max(0, Math.round(settings.midnightRolloverSec)))
+      : '';
+  const pairs: Array<{ pattern: string; targetValue: string; label: string }> = [
+    {
+      pattern: 'businessOpenHourSec',
+      targetValue: String(Math.max(0, Math.round(settings.businessOpenHourSec))),
+      label: 'horário de abertura do estabelecimento'
+    },
+    {
+      pattern: 'businessCloseHourSec',
+      targetValue: String(Math.max(0, Math.round(settings.businessCloseHourSec))),
+      label: 'horário de encerramento do estabelecimento'
+    }
+  ];
+  if (rolloverVal !== '') {
+    pairs.push({
+      pattern: 'midnightRolloverSec',
+      targetValue: rolloverVal,
+      label: 'limite da madrugada D+1'
+    });
+  }
+  const results = await Promise.all(
+    pairs.map((p) =>
+      upsertEngineSettingRule(tenantId, {
+        pattern: p.pattern,
+        targetValue: p.targetValue,
+        notes: p.label,
+        label: p.label,
+        throwOnError: true
+      })
+    )
+  );
+  return results.map((r) => r.rule).filter(Boolean) as CashRuleRow[];
+}
+
 export function getMergedSavedFilePasswords(tenantId: string, rules: CashRuleRow[] = []): SavedCashFilePassword[] {
   const storage = getBrowserStorage();
   const local = loadSavedFilePasswordsFromStorage(storage, tenantId);

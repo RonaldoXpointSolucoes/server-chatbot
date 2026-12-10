@@ -712,6 +712,63 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.7.6',
+    date: '2026-12-09',
+    summary: 'Regra de Horário por Loja, Sugestões Automáticas de Madrugada Bancária (D+1) e Alerta de OFX Truncado antes do Fechamento (App v8.7.6)',
+    notes: [
+      {
+        category: 'features',
+        title: 'Horário de Funcionamento & Sugestões de Madrugada Bancária (D+1)',
+        description:
+          'Detecta automaticamente recebimentos de PIX/C6 no extrato bancário registrados na madrugada do dia seguinte (antes da abertura da loja) e os sugere como conciliação do movimento do dia D, com card dedicado "Madrugada D+1 • Delay Bancário", suporte a múltiplos pedidos tardios somados e regra configurável na Fórmula 1.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa',
+          purpose:
+            'Evitar falsas faltas no fechamento do caixa quando o banco ou maquininha registra vendas do final da noite (ex.: 22h–23h59) apenas na madrugada do dia seguinte (00h–07h30), janela impossível para estabelecimentos com abertura matinal.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Para ajustar horários da loja: abra a aba [Auditor IA & Fórmula 1] ➔ card [Horário do Estabelecimento & Regra de Madrugada Bancária (D+1)]',
+            '3. Para conciliar atrasos da madrugada: abra a aba [Sugestões] ➔ card [Madrugada D+1 • Delay Bancário]'
+          ],
+          howToTest: [
+            '1. Acesse Conferência Caixa (/conferencia-caixa) e confira os horários em [Auditor IA & Fórmula 1] (ex.: Abertura 08:00, Encerramento 23:59, Fim Madrugada D+1 07:30) ➔ [Salvar Horário da Loja].',
+            '2. Carregue uma sessão cujo extrato OFX ou C6 Pay possua lançamentos da madrugada D+1 correspondentes a vendas tardias do PDV.',
+            '3. Na aba [Sugestões], clique em [Confirmar Vínculo D → D+1] para aceitar a correspondência entre os dias e eliminar a pendência.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Sugestões & Fórmula 1',
+            contextElements: [
+              'Aba Sugestões',
+              'Card Madrugada D+1 • Delay Bancário',
+              'Auditor IA & Fórmula 1'
+            ],
+            targetButtonLabel: 'Confirmar Vínculo D → D+1',
+            targetButtonPosition:
+              'Botão de ação no card "Madrugada D+1 • Delay Bancário" dentro da aba [Sugestões]',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        category: 'improvements',
+        title: 'Alerta Preventivo de Extrato OFX Encerrado Antes do Fechamento',
+        description:
+          'Identifica quando o arquivo OFX anexado termina em horário anterior às últimas vendas PIX do PDV e exibe o diagnóstico preventivo (ofx_truncated_before_closing), orientando anexar o OFX contendo a madrugada D+1.'
+      },
+      {
+        category: 'improvements',
+        title: 'Configuração Persistente de Expediente & Flag 24h na Fórmula 1',
+        description:
+          'Permite configurar Horário de Abertura, Encerramento do Caixa, Fim Madrugada Impossível (D+1) ou modo Estabelecimento 24h por tenant, salvando as preferências como regras engine_setting sincronizadas com o motor de conciliação.'
+      }
+    ]
+  },
+  {
     version: '8.7.5',
     date: '2026-12-09',
     summary: 'Hotfix Crítico React Error #31 no Diagnóstico da Gaveta e BI Executivo (Combos, Canais Reais, Terminais & Conta Equipe) (App v8.7.5)',

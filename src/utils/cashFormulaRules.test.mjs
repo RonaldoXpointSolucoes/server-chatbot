@@ -100,3 +100,17 @@ test('extractOfxOriginPattern e evaluateNonPdvTransferCandidate detectam transfe
   assert.equal(classifyOfxCredit('Pix recebido de X POINT ST', '01a25245-04c3-dc1c-166f-ad0b671d89c9', 28000, ruleCfg), 'credito_nao_pdv');
   assert.equal(classifyOfxCredit('Pix qr code recebido de X POINT ST', '01a2507a-a2ff-9a96-bf6e-6e92d6ae884b', 5950, ruleCfg), 'pix_cliente');
 });
+
+test('mergeCompanyFormulaRules suporta horário de abertura/fechamento e janela de madrugada D+1 por estabelecimento', () => {
+  assert.equal(DEFAULT_FORMULA_CONFIG.businessOpenHourSec, 8 * 3600);
+  assert.equal(DEFAULT_FORMULA_CONFIG.businessCloseHourSec, 23 * 3600 + 59 * 60);
+
+  const customHours = mergeCompanyFormulaRules([
+    { rule_type: 'engine_setting', pattern: 'businessOpenHourSec', target_value: String(9 * 3600), is_active: true },
+    { rule_type: 'engine_setting', pattern: 'businessCloseHourSec', target_value: String(22 * 3600 + 30 * 60), is_active: true },
+    { rule_type: 'engine_setting', pattern: 'midnightRolloverSec', target_value: String(8 * 3600), is_active: true }
+  ]);
+  assert.equal(customHours.businessOpenHourSec, 9 * 3600);
+  assert.equal(customHours.businessCloseHourSec, 22 * 3600 + 30 * 60);
+  assert.equal(customHours.midnightRolloverSec, 8 * 3600);
+});

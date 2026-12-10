@@ -305,7 +305,8 @@ export interface CashSuggestion {
     | 'high_similarity'
     | 'cash_to_pending'
     | 'surplus_to_cash'
-    | 'cash_similarity';
+    | 'cash_similarity'
+    | 'next_day_bank_delay';
   reasonText: string;
   amountCents: number;
   diffCents?: number;
@@ -313,6 +314,13 @@ export interface CashSuggestion {
   suggestedTargetCategory?: 'dinheiro' | 'cartao' | 'pix' | 'pendente';
   drawerTargetCents?: number;
   isDelivery?: boolean;
+  overnightMeta?: {
+    bankDateStr: string;
+    bankTimeStr: string;
+    targetDateStr: string;
+    businessOpenTimeStr: string;
+    matchKindLabel: string;
+  };
   systemIds: string[];
   realIds: string[];
   systemItems: CashReconciliationItem[];
@@ -503,7 +511,9 @@ export interface CashValidationWarning {
     | 'bank_system_surplus_anomaly'
     | 'cash_drawer_negative_balance'
     | 'blind_close_control_diff'
-    | 'pago_online_embedded_in_pix';
+    | 'pago_online_embedded_in_pix'
+    | 'overnight_bank_delay_detected'
+    | 'ofx_truncated_before_closing';
   severity: 'info' | 'warning' | 'error';
   title: string;
   message: string;
