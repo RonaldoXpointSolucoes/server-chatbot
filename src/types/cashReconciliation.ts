@@ -422,9 +422,15 @@ export interface CashDrawerSummary {
     informadoCents: number;
     diffCents: number;
   } | null;
+  rawSaidasPagamentosCents?: number;
+  rawSangriaIntermediariaCents?: number;
+  reversedOutflowsCents?: number;
+  reversedSangriaIntermediariaCents?: number;
   saidasDetalhadas?: Array<{
     label: string;
     amountCents: number;
+    effectiveAmountCents?: number;
+    reversedCents?: number;
     isSangria: boolean;
     kind?: 'pagamento_vale' | 'sangria_intermediaria' | 'sangria_fechamento' | 'justificativa';
     source?: string;
@@ -434,6 +440,9 @@ export interface CashDrawerSummary {
     operator?: string;
     outflowCategory?: string;
     detailNote?: string;
+    outflowKey?: string;
+    occurrenceIndex?: number;
+    resolution?: CashOutflowResolution | null;
   }>;
   drawerDiagnosis?: CashDrawerDiagnosis | null;
 }
@@ -690,6 +699,22 @@ export interface ParsedCashFileResult {
   fileSizeBytes?: number;
 }
 
+export type CashOutflowResolutionAction =
+  | 'ignore_operational_error'
+  | 'paid_via_bank'
+  | 'partial_reversal'
+  | 'duplicate_entry';
+
+export interface CashOutflowResolution {
+  action: CashOutflowResolutionAction;
+  reversedCents: number;
+  originalAmountCents: number;
+  reason?: string;
+  linkedOfxDebitId?: string;
+  linkedOfxDescription?: string;
+  resolvedAt?: string;
+}
+
 export interface CashManualInputs {
   cashCountedCents?: number | null;
   fundoManhaOverrideCents?: number | null;
@@ -703,6 +728,7 @@ export interface CashManualInputs {
   pendentesTouched?: boolean;
   pendentesAutoSynced?: boolean;
   outflowNotesByKey?: Record<string, string>;
+  outflowResolutionsByKey?: Record<string, CashOutflowResolution>;
   forcedBalanced?: CashForcedBalancedInput | null;
   notes?: string;
   shiftLabel?: string;

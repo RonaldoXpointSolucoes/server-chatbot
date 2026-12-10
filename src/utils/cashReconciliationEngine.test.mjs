@@ -4,6 +4,10 @@ import fs from 'node:fs';
 import { parseUploadedCashFile } from './cashFileParsers.mjs';
 import { DEFAULT_FORMULA_CONFIG, mergeCompanyFormulaRules } from './cashFormulaRules.mjs';
 import { runCashReconciliation } from './cashReconciliationEngine.mjs';
+import {
+  buildOutflowItemKey,
+  computeOutflowDrawerSurplusMatch
+} from './cashOutflowResolutionHelper.mjs';
 import { buildAcquirerFeeComparison } from './cashReconciliationServiceHelper.mjs';
 
 const UPLOAD_DIR = 'C:/Users/NOTE-(FORM)02JUL26/.gemini/antigravity/brain/15c2c45d-2e4f-4867-9efb-2507905522dd/.user_uploaded';
@@ -2511,5 +2515,148 @@ test('Regra Madrugada D+1 (Burguer Plus abre 08h): sugere lançamento de 09/12 0
     0,
     'Loja 24h não deve sugerir vendas de 09/12 madrugada para 08/12'
   );
+});
+
+test('resolução de saída/vale (erro operacional, pago via banco e estorno parcial) recompõe Saldo em Dinheiro, zera sobra de +R$ 19,98 e isola ocorrências idênticas', () => {
+  const relConf = {
+    fileName: 'RelConferencia.xlsx',
+    fileType: 'rel_conferencia',
+    status: 'ok',
+    periodStart: '2026-12-08',
+    periodEnd: '2026-12-08',
+    summary: {
+      systemRows: {
+        saldo_dinheiro: 48652,
+        cartao: 0,
+        ifood: 0,
+        pendentes: 0,
+        pix: 0,
+        pago_online: 0,
+        ticket: 0,
+        sem_bandeira: 0,
+        outros: 0
+      },
+      realRows: {},
+      cashBlock: {
+        fundoManhaCents: 0,
+        vendaDinheiroCents: 90865,
+        fundoNoiteCents: 0,
+        outrasEntradasCents: 0,
+        sangriaManhaCents: 20000,
+        sangriaNoiteCents: 0,
+        saidasPagamentosCents: 42213, // 222,13 de vales/contas + 200,00 de sangria intermediária
+        outrasSaidasCents: 0
+      }
+    },
+    rows: []
+  };
+
+  const txtFile = {
+    fileName: 'mov_fechamento_caixa.txt',
+    fileType: 'fechamento_txt',
+    status: 'ok',
+    periodStart: '2026-12-08',
+    periodEnd: '2026-12-08',
+    summary: {
+      sangriaCents: 70650,
+      saidasPagamentosCents: 22213,
+      saldoDinheiroCents: -66573,
+      saidasDetalhadas: [
+        { label: 'SANGRIA', amountCents: 20000, isSangria: true },
+        { label: 'VALE FUNC. - DAVID', amountCents: 2000, isSangria: false },
+        { label: 'Baixa em Contas a Pagar Ref.', amountCents: 15213, isSangria: false },
+        { label: 'VALE FUNC. - TIAGO BURGUER', amountCents: 5000, isSangria: false },
+        { label: 'SANGRIA CX. RET', amountCents: 50650, isSangria: true }
+      ]
+    },
+    rows: []
+  };
+
+  // 1) Sem resolução: sobra aparente +R$ 19,98 (Real 506,50 vs Sistema 486,52)
+  const beforeRes = runCashReconciliation({
+    parsedFiles: [relConf, txtFile],
+    manualInputs: { cashCountedCents: 50650 }
+  });
+  const beforeRow = beforeRes.mirrorRows.find((r) => r.key === 'saldo_dinheiro');
+  assert.equal(beforeRow.systemCents, 48652);
+  assert.equal(beforeRow.realCents, 50650);
+  assert.equal(beforeRow.diffCents, 1998);
+  assert.equal(beforeRes.status, 'surplus');
+
+  const davidItem = beforeRes.cashDrawerSummary.saidasDetalhadas.find((it) => it.label === 'VALE FUNC. - DAVID');
+  assert.ok(davidItem && davidItem.outflowKey);
+  const surplusMatch = computeOutflowDrawerSurplusMatch(davidItem, beforeRow.diffCents, davidItem.resolution);
+  assert.ok(surplusMatch && surplusMatch.isMatch);
+  assert.equal(surplusMatch.similarityPct, 99.9);
+  assert.equal(surplusMatch.residualAfterCents, -2);
+
+  // 2) Ao ignorar VALE FUNC. - DAVID (-R$ 20,00), Sistema sobe para R$ 506,52 e sobra cai para -R$ 0,02 (batido!)
+  const resolvedRes = runCashReconciliation({
+    parsedFiles: [relConf, txtFile],
+    manualInputs: {
+      cashCountedCents: 50650,
+      outflowResolutionsByKey: {
+        [davidItem.outflowKey]: {
+          action: 'ignore_operational_error',
+          reversedCents: 2000,
+          originalAmountCents: 2000,
+          reason: 'Vale digitado por erro operacional, dinheiro não saiu da gaveta'
+        }
+      }
+    }
+  });
+  const afterRow = resolvedRes.mirrorRows.find((r) => r.key === 'saldo_dinheiro');
+  assert.equal(afterRow.systemCents, 50652);
+  assert.equal(afterRow.realCents, 50650);
+  assert.equal(afterRow.diffCents, -2);
+  assert.equal(resolvedRes.status, 'balanced');
+  assert.equal(resolvedRes.healthScore, 100);
+  assert.equal(resolvedRes.cashDrawerSummary.rawSaidasPagamentosCents, 22213);
+  assert.equal(resolvedRes.cashDrawerSummary.saidasPagamentosCents, 20213);
+  assert.equal(resolvedRes.cashDrawerSummary.reversedOutflowsCents, 2000);
+  const resolvedDavid = resolvedRes.cashDrawerSummary.saidasDetalhadas.find((it) => it.outflowKey === davidItem.outflowKey);
+  assert.equal(resolvedDavid.amountCents, 2000);
+  assert.equal(resolvedDavid.effectiveAmountCents, 0);
+  assert.equal(resolvedDavid.reversedCents, 2000);
+  assert.equal(resolvedDavid.resolution.action, 'ignore_operational_error');
+
+  // 3) Sem RelConferencia (somente TXT) + duas saídas idênticas no mesmo TXT + estorno parcial (R$ 5 de R$ 20 devolvido)
+  const txtDupOnly = {
+    fileName: 'mov_fechamento_caixa.txt',
+    fileType: 'fechamento_txt',
+    status: 'ok',
+    periodStart: '2026-12-08',
+    periodEnd: '2026-12-08',
+    summary: {
+      fundoCaixaCents: 10000,
+      sangriaCents: 0,
+      saidasPagamentosCents: 4000,
+      saidasDetalhadas: [
+        { label: 'VALE FUNC. - DAVID', amountCents: 2000, isSangria: false },
+        { label: 'VALE FUNC. - DAVID', amountCents: 2000, isSangria: false }
+      ]
+    },
+    rows: []
+  };
+  const keyOcc0 = buildOutflowItemKey('VALE FUNC. - DAVID', 2000, 0);
+  const partialRes = runCashReconciliation({
+    parsedFiles: [txtDupOnly],
+    manualInputs: {
+      cashCountedCents: 7500,
+      outflowResolutionsByKey: {
+        [keyOcc0]: {
+          action: 'partial_reversal',
+          reversedCents: 1500, // só R$ 5 saiu em dinheiro
+          originalAmountCents: 2000,
+          reason: 'Só R$ 5,00 saíram da gaveta'
+        }
+      }
+    }
+  });
+  const dupItems = partialRes.cashDrawerSummary.saidasDetalhadas.filter((x) => x.label === 'VALE FUNC. - DAVID');
+  assert.equal(dupItems[0].effectiveAmountCents, 500);
+  assert.equal(dupItems[1].effectiveAmountCents, 2000, 'Segunda ocorrência idêntica não pode ser afetada');
+  assert.equal(partialRes.cashDrawerSummary.saidasPagamentosCents, 2500);
+  assert.equal(partialRes.cashDrawerSummary.expectedTotalCents, 7500);
 });
 

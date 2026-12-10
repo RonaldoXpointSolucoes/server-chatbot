@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import {
   CheckCircle2,
   XCircle,
@@ -29,6 +29,7 @@ import {
   CashAuditInsights,
   CashManualInputs,
   CashMirrorRow,
+  CashOutflowResolution,
   CashPendingAgendaItem,
   CashReconciliationItem,
   CashReconciliationResult,
@@ -38,6 +39,11 @@ import {
   formatCents,
   getPrimaryDrawerDiagnosisText
 } from '../../types/cashReconciliation';
+import {
+  computeOutflowDrawerSurplusMatch,
+  findOutflowResolution,
+  getOutflowResolutionMeta
+} from '../../utils/cashOutflowResolutionHelper.mjs';
 import { CashRuleRow, type CashSessionRow } from '../../services/cashReconciliationService';
 import { filterVisibleFormulaRules } from '../../utils/cashFilePasswordHelper.mjs';
 import {
@@ -228,6 +234,30 @@ export function CashReconciliationWorkbench({
   const [showZeroMirrorRows, setShowZeroMirrorRows] = useState(false);
   const [drawerDetailTab, setDrawerDetailTab] = useState<DrawerOutflowModalTab | null>(null);
   const [selectedOutflowOrigin, setSelectedOutflowOrigin] = useState<any | null>(null);
+
+  const handleSaveNoteUnified = useCallback(
+    (key: string, note: string) => {
+      if (onSaveOutflowNote) {
+        onSaveOutflowNote(key, note);
+        return;
+      }
+      const nextNotes = { ...(manualInputs.outflowNotesByKey || {}) };
+      if (note.trim()) nextNotes[key] = note.trim();
+      else delete nextNotes[key];
+      onUpdateManualInputs({ outflowNotesByKey: nextNotes });
+    },
+    [onSaveOutflowNote, manualInputs.outflowNotesByKey, onUpdateManualInputs]
+  );
+
+  const handleResolveOutflow = useCallback(
+    (outflowKey: string, resolution: CashOutflowResolution | null) => {
+      const nextRes = { ...(manualInputs.outflowResolutionsByKey || {}) };
+      if (resolution) nextRes[outflowKey] = resolution;
+      else delete nextRes[outflowKey];
+      onUpdateManualInputs({ outflowResolutionsByKey: nextRes });
+    },
+    [manualInputs.outflowResolutionsByKey, onUpdateManualInputs]
+  );
   const [inspectedOp, setInspectedOp] = useState<{
     item: CashReconciliationItem;
     paired: CashReconciliationItem[];
@@ -580,8 +610,13 @@ export function CashReconciliationWorkbench({
                     title="Clique para detalhar todas as baixas, vales e contas pagas pela gaveta"
                     className="w-full flex justify-between items-center gap-2 text-left rounded-lg px-1.5 py-1 -mx-1.5 hover:bg-rose-500/10 transition-colors group"
                   >
-                    <span className="inline-flex items-center gap-1 underline decoration-dotted underline-offset-2 group-hover:text-rose-500">
+                    <span className="inline-flex items-center gap-1.5 flex-wrap underline decoration-dotted underline-offset-2 group-hover:text-rose-500">
                       (-) Saídas Pagamentos (Vales/Contas):
+                      {(drawer.reversedOutflowsCents || 0) > 0 && (
+                        <span className="no-underline px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[9.5px] font-black">
+                          +{formatCents(drawer.reversedOutflowsCents)} estornado
+                        </span>
+                      )}
                       <ChevronRight size={12} className="opacity-70 group-hover:translate-x-0.5 transition-transform" />
                     </span>
                     <strong className="tabular-nums text-rose-500 whitespace-nowrap shrink-0">{`-${formatCents(drawer.saidasPagamentosCents)}`}</strong>
@@ -1713,16 +1748,9 @@ export function CashReconciliationWorkbench({
             parsedFiles={parsedFiles}
             initialSectionRequest={initialOwnerSectionRequest}
             outflowNotesByKey={manualInputs.outflowNotesByKey || {}}
-            onSaveOutflowNote={(key, note) => {
-              if (onSaveOutflowNote) {
-                onSaveOutflowNote(key, note);
-                return;
-              }
-              const nextNotes = { ...(manualInputs.outflowNotesByKey || {}) };
-              if (note.trim()) nextNotes[key] = note.trim();
-              else delete nextNotes[key];
-              onUpdateManualInputs({ outflowNotesByKey: nextNotes });
-            }}
+            outflowResolutionsByKey={manualInputs.outflowResolutionsByKey || {}}
+            onSaveOutflowNote={handleSaveNoteUnified}
+            onResolveOutflow={handleResolveOutflow}
           />
         )}
 
@@ -1772,6 +1800,10 @@ export function CashReconciliationWorkbench({
                   {drawer.saidasDetalhadas.map((s, idx: number) => {
                     const noteKey = `${s.label}|${Math.abs(Number(s.amountCents || 0))}`;
                     const savedNote = String(manualInputs.outflowNotesByKey?.[noteKey] || '').trim();
+                    const resolution = s.resolution || findOutflowResolution(manualInputs.outflowResolutionsByKey || {}, s);
+                    const resMeta = getOutflowResolutionMeta(resolution);
+                    const effectiveAmt = Math.max(0, Number(s.effectiveAmountCents ?? s.amountCents ?? 0));
+                    const surplusMatch = computeOutflowDrawerSurplusMatch(s, cashRow?.diffCents || 0, resolution);
                     return (
                       <button
                         key={idx}
@@ -1784,6 +1816,16 @@ export function CashReconciliationWorkbench({
                             <span className="text-slate-700 dark:text-[#e9edef] font-semibold group-hover:text-indigo-500 dark:group-hover:text-indigo-300 transition-colors">
                               {s.label}
                             </span>
+                            {resMeta && (
+                              <span className={`px-2 py-0.5 rounded-full border text-[10px] font-black ${resMeta.badgeClass}`}>
+                                {resMeta.shortLabel}
+                              </span>
+                            )}
+                            {!resMeta && surplusMatch && (
+                              <span className="px-2 py-0.5 rounded-full border border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-black">
+                                {surplusMatch.similarityPct}% c/ sobra
+                              </span>
+                            )}
                             {savedNote && (
                               <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[10px] font-bold">
                                 Obs: {savedNote}
@@ -1796,9 +1838,20 @@ export function CashReconciliationWorkbench({
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <span className="text-[10px] font-bold text-indigo-500 dark:text-indigo-400 opacity-75 group-hover:opacity-100">
-                            Ver origem →
+                            {resMeta ? 'Gerenciar →' : 'Ver origem / Resolver →'}
                           </span>
-                          <strong className="tabular-nums text-rose-500">{`-${formatCents(s.amountCents)}`}</strong>
+                          {resMeta ? (
+                            <span className="flex items-baseline gap-1.5 tabular-nums">
+                              <span className="text-[10px] line-through text-slate-400">
+                                {`-${formatCents(s.amountCents)}`}
+                              </span>
+                              <strong className="text-emerald-500">
+                                {effectiveAmt === 0 ? 'R$ 0,00' : `-${formatCents(effectiveAmt)}`}
+                              </strong>
+                            </span>
+                          ) : (
+                            <strong className="tabular-nums text-rose-500">{`-${formatCents(s.amountCents)}`}</strong>
+                          )}
                         </div>
                       </button>
                     );
@@ -2188,16 +2241,9 @@ export function CashReconciliationWorkbench({
           cashRow={cashRow}
           dateBadge={dateBadge}
           outflowNotesByKey={manualInputs.outflowNotesByKey || {}}
-          onSaveOutflowNote={(key, note) => {
-            if (onSaveOutflowNote) {
-              onSaveOutflowNote(key, note);
-              return;
-            }
-            const nextNotes = { ...(manualInputs.outflowNotesByKey || {}) };
-            if (note.trim()) nextNotes[key] = note.trim();
-            else delete nextNotes[key];
-            onUpdateManualInputs({ outflowNotesByKey: nextNotes });
-          }}
+          outflowResolutionsByKey={manualInputs.outflowResolutionsByKey || {}}
+          onSaveOutflowNote={handleSaveNoteUnified}
+          onResolveOutflow={handleResolveOutflow}
           parsedFiles={parsedFiles}
           result={result}
           historicalSessions={historicalSessions}
@@ -2218,17 +2264,10 @@ export function CashReconciliationWorkbench({
             result={result}
             parsedFiles={parsedFiles}
             outflowNotesByKey={manualInputs.outflowNotesByKey || {}}
+            outflowResolutionsByKey={manualInputs.outflowResolutionsByKey || {}}
             historicalSessions={historicalSessions}
-            onSaveOutflowNote={(key, note) => {
-              if (onSaveOutflowNote) {
-                onSaveOutflowNote(key, note);
-                return;
-              }
-              const nextNotes = { ...(manualInputs.outflowNotesByKey || {}) };
-              if (note.trim()) nextNotes[key] = note.trim();
-              else delete nextNotes[key];
-              onUpdateManualInputs({ outflowNotesByKey: nextNotes });
-            }}
+            onSaveOutflowNote={handleSaveNoteUnified}
+            onResolveOutflow={handleResolveOutflow}
             onApplyPreviousFundo={(cents) => onUpdateManualInputs({ fundoManhaOverrideCents: cents })}
             onSelectMirrorKey={(k) => setExpandedMirrorKey(k)}
             onConfirmSuggestion={onConfirmSuggestion}
@@ -2250,17 +2289,10 @@ export function CashReconciliationWorkbench({
         result={result}
         parsedFiles={parsedFiles}
         outflowNotesByKey={manualInputs.outflowNotesByKey || {}}
+        outflowResolutionsByKey={manualInputs.outflowResolutionsByKey || {}}
         historicalSessions={historicalSessions}
-        onSaveNote={(key, note) => {
-          if (onSaveOutflowNote) {
-            onSaveOutflowNote(key, note);
-            return;
-          }
-          const nextNotes = { ...(manualInputs.outflowNotesByKey || {}) };
-          if (note.trim()) nextNotes[key] = note.trim();
-          else delete nextNotes[key];
-          onUpdateManualInputs({ outflowNotesByKey: nextNotes });
-        }}
+        onSaveNote={handleSaveNoteUnified}
+        onResolveOutflow={handleResolveOutflow}
         onClose={() => setSelectedOutflowOrigin(null)}
       />
 

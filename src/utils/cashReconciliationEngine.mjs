@@ -2,6 +2,11 @@ import { classifyOfxCredit, DEFAULT_FORMULA_CONFIG, normalizeAsciiUpper } from '
 import { addDaysIso } from './cashFileParsers.mjs';
 import { assessCashReportCompleteness } from './cashReportCompleteness.mjs';
 import {
+  buildOutflowItemKey,
+  findOutflowResolution,
+  normalizeOutflowKeyLabel
+} from './cashOutflowResolutionHelper.mjs';
+import {
   annotateMissingItemsWithOperationalHints,
   buildAuditInsights,
   linkPendingDebtorsToSystemItems,
@@ -16,7 +21,12 @@ const CLOSING_SANGRIA_LABEL_RE = /\b(CX\.?\s*RET|RETIRADA|FECHAMENTO)\b/i;
  * (já descontadas em `Saídas Pagamentos` do RelConferencia) sejam subtraídas em duplicidade
  * junto com a `SANGRIA CX. RET` do fechamento do turno.
  */
-export function classifyTxtDrawerOutflows({ txtSum = {}, relCash = {}, summaryTxtFile = null } = {}) {
+export function classifyTxtDrawerOutflows({
+  txtSum = {},
+  relCash = {},
+  summaryTxtFile = null,
+  outflowResolutionsByKey = {}
+} = {}) {
   const rawList = Array.isArray(txtSum?.saidasDetalhadas) ? txtSum.saidasDetalhadas : [];
   const controleRows = Array.isArray(summaryTxtFile?.summary?.controleRows)
     ? summaryTxtFile.summary.controleRows
@@ -113,42 +123,104 @@ export function classifyTxtDrawerOutflows({ txtSum = {}, relCash = {}, summaryTx
     }
   }
 
-  const sangriaIntermediariaCents = classifiedItems
+  const occCounter = new Map();
+  const annotatedItems = classifiedItems.map((it) => {
+    const rawAmt = Math.abs(Math.round(Number(it.amountCents || 0)));
+    const occSig = `${normalizeOutflowKeyLabel(it.label)}|${rawAmt}`;
+    const occ = occCounter.get(occSig) || 0;
+    occCounter.set(occSig, occ + 1);
+    const outflowKey = buildOutflowItemKey(it.label, rawAmt, occ);
+    const baseItem = {
+      ...it,
+      amountCents: rawAmt,
+      occurrenceIndex: occ,
+      outflowKey
+    };
+    if (baseItem.kind === 'sangria_fechamento') {
+      return {
+        ...baseItem,
+        effectiveAmountCents: rawAmt,
+        reversedCents: 0,
+        resolution: null
+      };
+    }
+    const rawRes = findOutflowResolution(outflowResolutionsByKey, baseItem);
+    const reversedCents = rawRes
+      ? Math.min(rawAmt, Math.max(0, Math.round(Number(rawRes.reversedCents ?? rawAmt))))
+      : 0;
+    const effectiveAmountCents = Math.max(0, rawAmt - reversedCents);
+    const resolution =
+      rawRes && reversedCents > 0
+        ? {
+            ...rawRes,
+            reversedCents,
+            originalAmountCents: rawAmt
+          }
+        : null;
+    return {
+      ...baseItem,
+      effectiveAmountCents,
+      reversedCents,
+      resolution
+    };
+  });
+
+  const rawSangriaIntermediariaCents = annotatedItems
     .filter((x) => x.kind === 'sangria_intermediaria')
     .reduce((s, x) => s + Number(x.amountCents || 0), 0);
 
+  const reversedSangriaIntermediariaCents = annotatedItems
+    .filter((x) => x.kind === 'sangria_intermediaria')
+    .reduce((s, x) => s + Number(x.reversedCents || 0), 0);
+
+  const sangriaIntermediariaCents = Math.max(
+    0,
+    rawSangriaIntermediariaCents - reversedSangriaIntermediariaCents
+  );
+
   const sangriaFechamentoCents =
-    classifiedItems.length > 0
-      ? classifiedItems
+    annotatedItems.length > 0
+      ? annotatedItems
           .filter((x) => x.kind === 'sangria_fechamento')
           .reduce((s, x) => s + Number(x.amountCents || 0), 0)
       : Number(txtSum?.sangriaCents || 0);
 
   const sangriaTotalTxtCents =
-    classifiedItems.length > 0
-      ? sangriaIntermediariaCents + sangriaFechamentoCents
+    annotatedItems.length > 0
+      ? rawSangriaIntermediariaCents + sangriaFechamentoCents
       : Number(txtSum?.sangriaCents || 0);
 
   const relConfIncludesIntermediateSangria =
     relSaidasPagamentosCents !== null &&
-    sangriaIntermediariaCents > 0 &&
-    relSaidasPagamentosCents - valesSum >= sangriaIntermediariaCents;
+    rawSangriaIntermediariaCents > 0 &&
+    relSaidasPagamentosCents - valesSum >= rawSangriaIntermediariaCents;
 
-  const saidasPagamentosCents =
+  const rawSaidasPagamentosCents =
     relSaidasPagamentosCents !== null
       ? relConfIncludesIntermediateSangria
-        ? relSaidasPagamentosCents - sangriaIntermediariaCents
+        ? relSaidasPagamentosCents - rawSangriaIntermediariaCents
         : relSaidasPagamentosCents
       : valesSum;
 
+  const reversedValesCents = annotatedItems
+    .filter((x) => x.kind === 'pagamento_vale')
+    .reduce((s, x) => s + Number(x.reversedCents || 0), 0);
+
+  const saidasPagamentosCents = Math.max(0, rawSaidasPagamentosCents - reversedValesCents);
+  const reversedOutflowsCents = reversedValesCents + reversedSangriaIntermediariaCents;
+
   return {
+    rawSaidasPagamentosCents,
     saidasPagamentosCents,
     relConfSaidasPagamentosCents: relSaidasPagamentosCents,
     relConfIncludesIntermediateSangria,
+    rawSangriaIntermediariaCents,
     sangriaIntermediariaCents,
+    reversedSangriaIntermediariaCents,
+    reversedOutflowsCents,
     sangriaFechamentoCents,
     sangriaTotalTxtCents,
-    items: classifiedItems,
+    items: annotatedItems,
     caixaCegoDinheiro,
     caixaCegoSangria
   };
@@ -1107,13 +1179,25 @@ function computeBaseCashDrawerSummary({
   const relCash = relConfFile?.summary?.cashBlock || {};
   const txtSum = txtFile?.summary || {};
   const cegoSum = summaryTxtFile?.summary || {};
-  const outflowClassification = classifyTxtDrawerOutflows({ txtSum, relCash, summaryTxtFile });
+  const outflowClassification = classifyTxtDrawerOutflows({
+    txtSum,
+    relCash,
+    summaryTxtFile,
+    outflowResolutionsByKey: manualInputs?.outflowResolutionsByKey || {}
+  });
 
   const baseFundoManhaCents = relCash.fundoManhaCents ?? txtSum.fundoCaixaCents ?? 0;
   const baseFundoNoiteCents = relCash.fundoNoiteCents ?? 0;
   const baseOutrasEntradasCents = relCash.outrasEntradasCents ?? 0;
-  const baseSaidasPagamentosCents = outflowClassification.saidasPagamentosCents;
-  const baseSangriaIntermediariaCents = outflowClassification.sangriaIntermediariaCents;
+  const rawSaidasPagamentosCents =
+    outflowClassification.rawSaidasPagamentosCents ?? outflowClassification.saidasPagamentosCents;
+  const rawSangriaIntermediariaCents =
+    outflowClassification.rawSangriaIntermediariaCents ?? outflowClassification.sangriaIntermediariaCents;
+  const reversedSangriaIntermediariaCents = outflowClassification.reversedSangriaIntermediariaCents ?? 0;
+  const reversedOutflowsCents = outflowClassification.reversedOutflowsCents ?? 0;
+
+  const baseSaidasPagamentosCents = rawSaidasPagamentosCents;
+  const baseSangriaIntermediariaCents = rawSangriaIntermediariaCents;
   const baseOutrasSaidasCents = relCash.outrasSaidasCents ?? 0;
 
   const {
@@ -1134,29 +1218,38 @@ function computeBaseCashDrawerSummary({
   const sangriaCents =
     manualInputs.sangriaOverrideCents ??
     (sangriaRelConfCents > 0 ? sangriaRelConfCents : outflowClassification.sangriaFechamentoCents);
-  const saidasPagamentosCents = manualInputs.saidasPagamentosOverrideCents ?? baseSaidasPagamentosCents;
-  const sangriaIntermediariaCents = baseSangriaIntermediariaCents;
+  const saidasPagamentosCents = manualInputs.saidasPagamentosOverrideCents ?? outflowClassification.saidasPagamentosCents;
+  const sangriaIntermediariaCents = outflowClassification.sangriaIntermediariaCents;
   const outrasSaidasCents = (manualInputs.outrasSaidasOverrideCents ?? baseOutrasSaidasCents) + manualOutflowsCents;
 
   const drawerManualDeltaCents =
     (fundoManhaCents - baseFundoManhaCents) +
     (fundoNoiteCents - baseFundoNoiteCents) +
     (outrasEntradasCents - baseOutrasEntradasCents) -
-    (saidasPagamentosCents - baseSaidasPagamentosCents) -
+    (saidasPagamentosCents - baseSaidasPagamentosCents) +
+    reversedSangriaIntermediariaCents -
     (outrasSaidasCents - baseOutrasSaidasCents);
 
   // Evita subtrair em duplicidade caso RelConferencia já tenha lançado a sangria intermediária em sangriaManha/Noite
-  const sangriaIntermediariaToSubtract =
-    sangriaRelConfCents > 0 && sangriaRelConfCents === sangriaIntermediariaCents
-      ? 0
-      : sangriaIntermediariaCents;
+  const intermediateAlreadyInRelConf =
+    sangriaRelConfCents > 0 && sangriaRelConfCents === baseSangriaIntermediariaCents;
+  const effectiveSangriaRelConfCents = intermediateAlreadyInRelConf
+    ? Math.max(0, sangriaRelConfCents - reversedSangriaIntermediariaCents)
+    : sangriaRelConfCents;
+  const effectiveClosingSangriaCents =
+    manualInputs.sangriaOverrideCents == null && intermediateAlreadyInRelConf
+      ? Math.max(0, sangriaCents - reversedSangriaIntermediariaCents)
+      : sangriaCents;
+  const sangriaIntermediariaToSubtract = intermediateAlreadyInRelConf
+    ? 0
+    : sangriaIntermediariaCents;
 
   const expectedTotalCents =
     fundoManhaCents +
     vendaDinheiroCents +
     fundoNoiteCents +
     outrasEntradasCents -
-    sangriaRelConfCents -
+    effectiveSangriaRelConfCents -
     sangriaIntermediariaToSubtract -
     saidasPagamentosCents -
     outrasSaidasCents;
@@ -1165,7 +1258,7 @@ function computeBaseCashDrawerSummary({
     vendaDinheiroCents +
     fundoNoiteCents +
     outrasEntradasCents -
-    sangriaCents -
+    effectiveClosingSangriaCents -
     sangriaIntermediariaToSubtract -
     saidasPagamentosCents -
     outrasSaidasCents;
@@ -1303,8 +1396,12 @@ function computeBaseCashDrawerSummary({
     outrasEntradasCents,
     sangriaRelConfCents,
     sangriaCents,
+    rawSaidasPagamentosCents,
     saidasPagamentosCents,
+    rawSangriaIntermediariaCents,
     sangriaIntermediariaCents,
+    reversedSangriaIntermediariaCents,
+    reversedOutflowsCents,
     outrasSaidasCents,
     drawerManualDeltaCents,
     sangriaIntermediariaToSubtract,
@@ -3841,8 +3938,12 @@ export function runCashReconciliation({
     fundoNoiteCents,
     outrasEntradasCents,
     sangriaCents,
+    rawSaidasPagamentosCents,
     saidasPagamentosCents,
+    rawSangriaIntermediariaCents,
     sangriaIntermediariaCents,
+    reversedSangriaIntermediariaCents,
+    reversedOutflowsCents,
     outrasSaidasCents,
     expectedTotalCents,
     expectedAfterSangriaCents,
@@ -4128,7 +4229,11 @@ export function runCashReconciliation({
       sangriaTotalTxtCents: outflowClassification.sangriaTotalTxtCents,
       relConfSaidasPagamentosCents: outflowClassification.relConfSaidasPagamentosCents,
       relConfIncludesIntermediateSangria: outflowClassification.relConfIncludesIntermediateSangria,
+      rawSaidasPagamentosCents: baseCashDrawer.rawSaidasPagamentosCents,
       saidasPagamentosCents,
+      rawSangriaIntermediariaCents: baseCashDrawer.rawSangriaIntermediariaCents,
+      reversedOutflowsCents: baseCashDrawer.reversedOutflowsCents,
+      reversedSangriaIntermediariaCents: baseCashDrawer.reversedSangriaIntermediariaCents,
       outrasSaidasCents,
       expectedTotalCents,
       expectedAfterSangriaCents,

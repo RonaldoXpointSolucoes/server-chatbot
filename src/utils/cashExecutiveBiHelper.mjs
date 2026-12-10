@@ -343,16 +343,22 @@ export function categorizeDrawerOutflows(saidasDetalhadas = [], fallbackSupplier
   const itemMap = new Map();
   let operationalOutflowsCents = 0;
   let sangriaCents = 0;
+  let rawOperationalRowCount = 0;
 
   const list = Array.isArray(saidasDetalhadas) ? saidasDetalhadas : [];
   for (const row of list) {
     if (!row) continue;
-    const amt = Math.max(0, Math.round(Number(row.amountCents || 0)));
-    if (amt <= 0) continue;
+    const rawAmt = Math.max(0, Math.round(Number(row.amountCents || 0)));
+    const amt = Math.max(0, Math.round(Number(row.effectiveAmountCents ?? row.amountCents ?? 0)));
     const cat = categorizeDrawerOutflowLabel(row.label, {
       isSangria: Boolean(row.isSangria),
       kind: String(row.kind || '')
     });
+
+    if (cat.isOperationalExpense && rawAmt > 0) {
+      rawOperationalRowCount += 1;
+    }
+    if (amt <= 0) continue;
 
     if (!cat.isOperationalExpense) {
       sangriaCents += amt;
@@ -384,7 +390,7 @@ export function categorizeDrawerOutflows(saidasDetalhadas = [], fallbackSupplier
     itemMap.set(itemKey, curItem);
   }
 
-  if (operationalOutflowsCents === 0 && Number(fallbackSupplierCents || 0) > 0) {
+  if (operationalOutflowsCents === 0 && rawOperationalRowCount === 0 && Number(fallbackSupplierCents || 0) > 0) {
     const fbAmt = Math.round(Number(fallbackSupplierCents || 0));
     operationalOutflowsCents = fbAmt;
     catMap.set('fornecedores_gerais', {

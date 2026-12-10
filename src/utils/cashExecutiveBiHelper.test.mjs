@@ -551,4 +551,21 @@ test('Frente 3A: gera comboIntelligence, realChannels (GastroFood/Delivery/Totem
   assert.ok(bi.menuEngineering.realChannels.find((c) => c.channel === 'GASTROFOOD'));
   assert.equal(bi.staffAccountLedger.totalPendingCents, 20300);
   assert.equal(bi.fraudRadar.terminals.find((t) => t.name.includes('POS-REDE')).blankOperatorCount, 1);
+
+  // 5. Saída / Vale marcado como ignorado (erro operacional) zera saída no BI e não cobra na Conta da Equipe
+  const ignoredOutflowBi = categorizeDrawerOutflows(
+    [
+      {
+        label: 'VALE FUNC. - DAVID',
+        amountCents: 2000,
+        effectiveAmountCents: 0,
+        reversedCents: 2000,
+        isSangria: false,
+        kind: 'pagamento_vale'
+      }
+    ],
+    2000
+  );
+  assert.equal(ignoredOutflowBi.totalOperationalOutflowsCents, 0);
+  assert.equal(ignoredOutflowBi.topOutflows.length, 0);
 });

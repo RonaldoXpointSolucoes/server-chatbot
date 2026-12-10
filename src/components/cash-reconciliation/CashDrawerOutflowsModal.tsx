@@ -16,6 +16,7 @@ import {
   CashDrawerSummary,
   CashManualInputs,
   CashMirrorRow,
+  CashOutflowResolution,
   CashReconciliationResult,
   ParsedCashFileResult,
   formatCents,
@@ -24,6 +25,11 @@ import {
 import type { CashSessionRow } from '../../services/cashReconciliationService';
 import { CashOutflowOriginModal } from './CashOutflowOriginModal';
 import { parseUiMoneyInputToCents } from '../../utils/cashReconciliationServiceHelper.mjs';
+import {
+  computeOutflowDrawerSurplusMatch,
+  findOutflowResolution,
+  getOutflowResolutionMeta
+} from '../../utils/cashOutflowResolutionHelper.mjs';
 
 export type DrawerOutflowModalTab = 'pagamentos' | 'sangria' | 'dinheiro';
 
@@ -38,7 +44,9 @@ interface CashDrawerOutflowsModalProps {
   cashRow?: CashMirrorRow | null;
   dateBadge?: string;
   outflowNotesByKey?: Record<string, string>;
+  outflowResolutionsByKey?: Record<string, CashOutflowResolution>;
   onSaveOutflowNote?: (key: string, note: string) => void;
+  onResolveOutflow?: (outflowKey: string, resolution: CashOutflowResolution | null) => void;
   onOpenCashRowDetail?: () => void;
   parsedFiles?: ParsedCashFileResult[];
   result?: CashReconciliationResult | null;
@@ -55,7 +63,9 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
   cashRow = null,
   dateBadge = '',
   outflowNotesByKey = {},
+  outflowResolutionsByKey,
   onSaveOutflowNote,
+  onResolveOutflow,
   onOpenCashRowDetail,
   parsedFiles = [],
   result = null,
@@ -64,6 +74,18 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
   onUpdateManualInputs,
   onClose
 }) => {
+  const effectiveResolutionsByKey =
+    outflowResolutionsByKey ?? manualInputs?.outflowResolutionsByKey ?? {};
+  const effectiveResolveOutflow =
+    onResolveOutflow ??
+    (onUpdateManualInputs
+      ? (outflowKey: string, resolution: CashOutflowResolution | null) => {
+          const nextRes = { ...(manualInputs?.outflowResolutionsByKey || {}) };
+          if (resolution) nextRes[outflowKey] = resolution;
+          else delete nextRes[outflowKey];
+          onUpdateManualInputs({ outflowResolutionsByKey: nextRes });
+        }
+      : undefined);
   const [activeTab, setActiveTab] = useState<DrawerOutflowModalTab>(initialTab);
   const [editingNoteKey, setEditingNoteKey] = useState<string | null>(null);
   const [draftNoteText, setDraftNoteText] = useState('');
@@ -129,6 +151,8 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
   const fundoNoiteCents = Number(drawer.fundoNoiteCents || 0);
   const outrasEntradasCents = Number(drawer.outrasEntradasCents || 0);
   const saidasPagamentosCents = Number(drawer.saidasPagamentosCents || 0);
+  const rawSaidasPagamentosCents = Number(drawer.rawSaidasPagamentosCents ?? saidasPagamentosCents);
+  const reversedOutflowsCents = Number(drawer.reversedOutflowsCents || 0);
   const sangriaIntermediariaCents = Number(drawer.sangriaIntermediariaCents || 0);
   const sangriaCents = Number(drawer.sangriaCents || 0);
   const sangriaTotalTxtCents = Number(
@@ -273,6 +297,11 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
                   <p className="text-lg font-black text-rose-600 dark:text-rose-400 tabular-nums">
                     -{formatCents(saidasPagamentosCents)}
                   </p>
+                  {reversedOutflowsCents > 0 && (
+                    <p className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">
+                      Bruto -{formatCents(rawSaidasPagamentosCents)} • Estornado +{formatCents(reversedOutflowsCents)}
+                    </p>
+                  )}
                 </div>
                 {relConfPagCents !== null && (
                   <div className="rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#202c33] p-3">
@@ -311,6 +340,10 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
                       const noteKey = buildOutflowNoteKey(item.label, item.amountCents);
                       const savedNote = String(outflowNotesByKey?.[noteKey] || '').trim();
                       const isEditing = editingNoteKey === noteKey;
+                      const resolution = item.resolution || findOutflowResolution(effectiveResolutionsByKey, item);
+                      const resMeta = getOutflowResolutionMeta(resolution);
+                      const effectiveAmt = Math.max(0, Number(item.effectiveAmountCents ?? item.amountCents ?? 0));
+                      const surplusMatch = computeOutflowDrawerSurplusMatch(item, diffMirrorCents, resolution);
 
                       return (
                         <div key={`pag_${idx}`} className="px-4 py-2.5 flex flex-col gap-2 text-xs">
@@ -320,6 +353,16 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
                                 <p className="font-semibold text-slate-800 dark:text-[#e9edef] break-words">
                                   {item.label}
                                 </p>
+                                {resMeta && (
+                                  <span className={`px-2 py-0.5 rounded-full border text-[10px] font-black ${resMeta.badgeClass}`}>
+                                    {resMeta.shortLabel}
+                                  </span>
+                                )}
+                                {!resMeta && surplusMatch && (
+                                  <span className="px-2 py-0.5 rounded-full border border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-black">
+                                    {surplusMatch.similarityPct}% c/ sobra +{formatCents(surplusMatch.surplusCents)}
+                                  </span>
+                                )}
                                 {savedNote && !isEditing && (
                                   <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[10.5px] font-bold">
                                     Obs.: {savedNote}
@@ -327,17 +370,26 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
                                 )}
                               </div>
                               <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0]">
-                                {item.source || 'Fechamento TXT'} • Saída do caixa em dinheiro
+                                {item.source || 'Fechamento TXT'} •{' '}
+                                {resMeta
+                                  ? resMeta.reason || 'Estornado no cálculo da gaveta'
+                                  : 'Saída do caixa em dinheiro'}
                               </p>
                             </div>
                             <div className="flex items-center gap-2 shrink-0">
                               <button
                                 type="button"
                                 onClick={() => setSelectedOriginItem(item)}
-                                className="px-2 py-1 rounded-lg border border-indigo-500/35 bg-indigo-500/10 hover:bg-indigo-500/20 text-[10.5px] font-bold text-indigo-600 dark:text-indigo-300"
-                                title="Rastrear origem nos relatórios e no extrato OFX"
+                                className={`px-2.5 py-1 rounded-lg border text-[10.5px] font-bold transition-colors ${
+                                  surplusMatch
+                                    ? 'border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-200'
+                                    : resMeta
+                                      ? 'border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-200'
+                                      : 'border-indigo-500/35 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300'
+                                }`}
+                                title="Rastrear origem e resolver ou estornar esta saída"
                               >
-                                Ver origem
+                                {resMeta ? 'Gerenciar / Desfazer' : surplusMatch ? 'Resolver sobra →' : 'Ver origem / Resolver'}
                               </button>
                               {onSaveOutflowNote && !isEditing && (
                                 <button
@@ -353,9 +405,20 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
                                   {savedNote ? 'Editar obs.' : 'Anotar'}
                                 </button>
                               )}
-                              <strong className="text-rose-600 dark:text-rose-400 tabular-nums">
-                                -{formatCents(item.amountCents)}
-                              </strong>
+                              {resMeta ? (
+                                <div className="text-right tabular-nums">
+                                  <span className="block text-[10px] line-through text-slate-400">
+                                    -{formatCents(item.amountCents)}
+                                  </span>
+                                  <strong className="text-emerald-600 dark:text-emerald-400">
+                                    {effectiveAmt === 0 ? 'R$ 0,00' : `-${formatCents(effectiveAmt)}`}
+                                  </strong>
+                                </div>
+                              ) : (
+                                <strong className="text-rose-600 dark:text-rose-400 tabular-nums">
+                                  -{formatCents(item.amountCents)}
+                                </strong>
+                              )}
                             </div>
                           </div>
 
@@ -834,8 +897,10 @@ export const CashDrawerOutflowsModal: React.FC<CashDrawerOutflowsModalProps> = (
         result={result}
         parsedFiles={parsedFiles}
         outflowNotesByKey={outflowNotesByKey}
+        outflowResolutionsByKey={effectiveResolutionsByKey}
         historicalSessions={historicalSessions}
         onSaveNote={onSaveOutflowNote}
+        onResolveOutflow={effectiveResolveOutflow}
         onClose={() => setSelectedOriginItem(null)}
       />
     </div>

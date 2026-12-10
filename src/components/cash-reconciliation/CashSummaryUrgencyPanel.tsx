@@ -39,6 +39,11 @@ import {
   buildConfirmCashZeroSangriaPatch,
   buildConfirmPendentesSystemPatch
 } from '../../utils/cashWorkspaceModeHelper.mjs';
+import {
+  computeOutflowDrawerSurplusMatch,
+  findOutflowResolution,
+  getOutflowItemKey
+} from '../../utils/cashOutflowResolutionHelper.mjs';
 import { BrlCurrencyInput } from '../ui/BrlCurrencyInput';
 import { CashOperationDetailModal } from './CashOperationDetailModal';
 import { CashBlindCloseReportCard } from './CashBlindCloseReportCard';
@@ -183,6 +188,19 @@ export function CashSummaryUrgencyPanel({
   );
 
   const drawer = result.cashDrawerSummary || {};
+  const matchingSurplusOutflow = useMemo(() => {
+    if (!urgency.cashDiffCents || urgency.cashDiffCents < 100) return null;
+    const list = Array.isArray(drawer.saidasDetalhadas) ? drawer.saidasDetalhadas : [];
+    let best: { item: any; match: NonNullable<ReturnType<typeof computeOutflowDrawerSurplusMatch>> } | null = null;
+    for (const item of list) {
+      const res = item.resolution || findOutflowResolution(manualInputs.outflowResolutionsByKey || {}, item);
+      const match = computeOutflowDrawerSurplusMatch(item, urgency.cashDiffCents, res);
+      if (match && (!best || match.similarityPct > best.match.similarityPct)) {
+        best = { item, match };
+      }
+    }
+    return best;
+  }, [drawer.saidasDetalhadas, urgency.cashDiffCents, manualInputs.outflowResolutionsByKey]);
   const pendRow = useMemo(
     () => (result.mirrorRows || []).find((r) => r.key === 'pendentes') || null,
     [result.mirrorRows]
@@ -432,6 +450,34 @@ export function CashSummaryUrgencyPanel({
                           'Saídas e sangria do turno superam o dinheiro em caixa sem fundo inicial.'
                         )}
                       </p>
+                    </div>
+                  )}
+                  {matchingSurplusOutflow && (
+                    <div className="rounded-xl border border-amber-500/45 bg-amber-500/12 p-2.5 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-amber-900 dark:text-amber-200 leading-snug">
+                        Sobra de <strong>{formatSignedCurrency(urgency.cashDiffCents)}</strong> bate em{' '}
+                        <strong>{matchingSurplusOutflow.match.similarityPct}%</strong> com{' '}
+                        <strong>{matchingSurplusOutflow.item.label}</strong> (-{formatCents(matchingSurplusOutflow.item.amountCents)}). Erro operacional sem saída física?
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const key = getOutflowItemKey(matchingSurplusOutflow.item);
+                          const amt = Math.abs(Math.round(Number(matchingSurplusOutflow.item.amountCents || 0)));
+                          const nextRes = { ...(manualInputs.outflowResolutionsByKey || {}) };
+                          nextRes[key] = {
+                            action: 'ignore_operational_error',
+                            reversedCents: amt,
+                            originalAmountCents: amt,
+                            reason: 'Erro operacional no PDV — valor não saiu fisicamente da gaveta',
+                            resolvedAt: new Date().toISOString()
+                          };
+                          onUpdateManualInputs({ outflowResolutionsByKey: nextRes });
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[10.5px] shrink-0"
+                      >
+                        Ignorar Saída (Erro Op.)
+                      </button>
                     </div>
                   )}
                   <BrlCurrencyInput

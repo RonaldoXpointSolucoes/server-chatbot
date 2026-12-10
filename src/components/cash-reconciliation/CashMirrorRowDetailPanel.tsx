@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import {
   CashMirrorRow,
+  CashOutflowResolution,
   CashReconciliationItem,
   CashReconciliationResult,
   ParsedCashFileResult,
@@ -52,6 +53,11 @@ import {
   CashOriginStatusPill,
   PdvModuleBadge
 } from './CashSourceBadge';
+import {
+  computeOutflowDrawerSurplusMatch,
+  findOutflowResolution,
+  getOutflowResolutionMeta
+} from '../../utils/cashOutflowResolutionHelper.mjs';
 
 export type CashSystemCategoryTarget = 'dinheiro' | 'cartao' | 'pix' | 'pendente';
 type DetailTabKey = 'sobras' | 'faltas' | 'tabela' | 'sugestoes' | 'conciliados' | 'todos';
@@ -98,6 +104,8 @@ interface ReconciliationBridgeData {
 interface MirrorSaidaDetalhadaItem {
   label: string;
   amountCents: number;
+  effectiveAmountCents?: number;
+  reversedCents?: number;
   isSangria: boolean;
   kind?: string;
   source?: string;
@@ -107,6 +115,9 @@ interface MirrorSaidaDetalhadaItem {
   operator?: string;
   outflowCategory?: string;
   detailNote?: string;
+  outflowKey?: string;
+  occurrenceIndex?: number;
+  resolution?: CashOutflowResolution | null;
 }
 
 interface CashMirrorRowDetailPanelProps {
@@ -115,8 +126,10 @@ interface CashMirrorRowDetailPanelProps {
   result: CashReconciliationResult;
   parsedFiles?: ParsedCashFileResult[];
   outflowNotesByKey?: Record<string, string>;
+  outflowResolutionsByKey?: Record<string, CashOutflowResolution>;
   historicalSessions?: CashSessionRow[];
   onSaveOutflowNote?: (noteKey: string, note: string) => void;
+  onResolveOutflow?: (outflowKey: string, resolution: CashOutflowResolution | null) => void;
   onApplyPreviousFundo?: (cents: number) => void;
   onSelectMirrorKey?: (key: string) => void;
   onConfirmSuggestion: (suggestionId: string) => void;
@@ -136,8 +149,10 @@ export function CashMirrorRowDetailPanel({
   result,
   parsedFiles = [],
   outflowNotesByKey = {},
+  outflowResolutionsByKey = {},
   historicalSessions = [],
   onSaveOutflowNote,
+  onResolveOutflow,
   onApplyPreviousFundo,
   onSelectMirrorKey,
   onConfirmSuggestion,
@@ -1546,11 +1561,18 @@ export function CashMirrorRowDetailPanel({
               (saidasDetalhadas.length > 0 || (result.cashDrawerSummary?.manualCashAdjustments?.length || 0) > 0) && (
                 <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33]/75 p-4 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-[#aebac1]">
-                      Saídas, Vales, Justificativas e Sangrias Registradas no Turno
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-[#aebac1]">
+                        Saídas, Vales, Justificativas e Sangrias Registradas no Turno
+                      </p>
+                      {Number(result.cashDrawerSummary?.reversedOutflowsCents || 0) > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[10px] font-black tabular-nums">
+                          +{formatCents(result.cashDrawerSummary?.reversedOutflowsCents)} estornado(s) na gaveta
+                        </span>
+                      )}
+                    </div>
                     <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
-                      Clique em qualquer card para rastrear o que gerou o valor
+                      Clique em qualquer card para rastrear e resolver/ignorar
                     </span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
@@ -1559,32 +1581,65 @@ export function CashMirrorRowDetailPanel({
                       .map((s, idx) => {
                         const noteKey = `${s.label}|${Math.abs(Number(s.amountCents || 0))}`;
                         const savedNote = String(outflowNotesByKey?.[noteKey] || '').trim();
+                        const resolution = s.resolution || findOutflowResolution(outflowResolutionsByKey, s);
+                        const resMeta = getOutflowResolutionMeta(resolution);
+                        const effectiveAmt = Math.max(0, Number(s.effectiveAmountCents ?? s.amountCents ?? 0));
+                        const surplusMatch = computeOutflowDrawerSurplusMatch(s, diff, resolution);
                         return (
                           <button
                             key={`det-${idx}`}
                             type="button"
                             onClick={() => setSelectedOutflowOrigin(s)}
-                            className="flex flex-col gap-1 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#111b21] border border-transparent hover:border-indigo-500/50 hover:bg-indigo-500/5 text-left transition-all cursor-pointer group"
-                            title="Clique para rastrear origem no Mov.Caixa, Caixa Cego, OFX e histórico"
+                            className={`flex flex-col gap-1 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#111b21] border text-left transition-all cursor-pointer group ${
+                              resMeta
+                                ? 'border-emerald-500/40 bg-emerald-500/5 hover:border-emerald-400'
+                                : surplusMatch
+                                  ? 'border-amber-500/55 bg-amber-500/10 hover:border-amber-400'
+                                  : 'border-transparent hover:border-indigo-500/50 hover:bg-indigo-500/5'
+                            }`}
+                            title="Clique para rastrear origem, ignorar por erro operacional ou estornar na gaveta"
                           >
                             <div className="w-full flex items-center justify-between gap-2">
                               <span className="text-slate-700 dark:text-[#d1d7db] font-semibold truncate group-hover:text-indigo-500 dark:group-hover:text-indigo-300 transition-colors">
                                 {s.label}
                               </span>
-                              <strong
-                                className={`tabular-nums shrink-0 whitespace-nowrap ${
-                                  s.isSangria ? 'text-indigo-500 dark:text-indigo-300' : 'text-rose-500'
-                                }`}
-                              >
-                                {`-${formatCents(s.amountCents)}`}
-                              </strong>
+                              {resMeta ? (
+                                <div className="flex items-baseline gap-1.5 shrink-0 tabular-nums">
+                                  <span className="text-[10px] line-through text-slate-400">
+                                    {`-${formatCents(s.amountCents)}`}
+                                  </span>
+                                  <strong className="text-emerald-600 dark:text-emerald-400">
+                                    {effectiveAmt === 0 ? 'R$ 0,00' : `-${formatCents(effectiveAmt)}`}
+                                  </strong>
+                                </div>
+                              ) : (
+                                <strong
+                                  className={`tabular-nums shrink-0 whitespace-nowrap ${
+                                    s.isSangria ? 'text-indigo-500 dark:text-indigo-300' : 'text-rose-500'
+                                  }`}
+                                >
+                                  {`-${formatCents(s.amountCents)}`}
+                                </strong>
+                              )}
                             </div>
                             <div className="w-full flex items-center justify-between gap-1.5 text-[10px]">
-                              <span className="text-slate-500 dark:text-[#8696a0] truncate">
-                                {savedNote ? `Obs: ${savedNote}` : s.detailNote || s.source || 'Ver origem'}
+                              <span className="text-slate-500 dark:text-[#8696a0] truncate flex items-center gap-1">
+                                {resMeta ? (
+                                  <span className="font-black text-emerald-600 dark:text-emerald-300">
+                                    {resMeta.shortLabel}
+                                  </span>
+                                ) : surplusMatch ? (
+                                  <span className="font-black text-amber-600 dark:text-amber-300">
+                                    {surplusMatch.similarityPct}% compatível c/ sobra
+                                  </span>
+                                ) : savedNote ? (
+                                  `Obs: ${savedNote}`
+                                ) : (
+                                  s.detailNote || s.source || 'Ver origem'
+                                )}
                               </span>
                               <span className="text-indigo-500 dark:text-indigo-400 font-bold opacity-80 group-hover:opacity-100 shrink-0">
-                                Detalhar →
+                                {resMeta ? 'Alterar →' : surplusMatch ? 'Resolver →' : 'Detalhar →'}
                               </span>
                             </div>
                           </button>
@@ -1692,8 +1747,10 @@ export function CashMirrorRowDetailPanel({
         result={result}
         parsedFiles={parsedFiles}
         outflowNotesByKey={outflowNotesByKey}
+        outflowResolutionsByKey={outflowResolutionsByKey}
         historicalSessions={historicalSessions}
         onSaveNote={onSaveOutflowNote}
+        onResolveOutflow={onResolveOutflow}
         onClose={() => setSelectedOutflowOrigin(null)}
       />
     </div>

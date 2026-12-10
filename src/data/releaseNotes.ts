@@ -712,6 +712,63 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.7.7',
+    date: '2026-12-09',
+    summary: 'Resolução e Estorno de Vales/Saídas por Erro Operacional na Gaveta e Detecção Automática de Sobra Compatível (App v8.7.7)',
+    notes: [
+      {
+        category: 'features',
+        title: 'Resolver / Ignorar Vales e Saídas por Erro Operacional na Gaveta',
+        description:
+          'Permite ignorar, marcar como Pago via Banco/OFX, marcar duplicidade ou aplicar estorno parcial diretamente em saídas/vales lançados por engano na gaveta (ex.: vale digitado que não saiu em espécie), recompondo o Saldo em Dinheiro (Sistema), a diferença do fechamento e a Conta da Equipe no BI sem apagar a fita original.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa',
+          purpose:
+            'Corrigir sobras aparentes na gaveta causadas por vales ou pagamentos digitados no PDV que não retiraram dinheiro físico da gaveta ou foram quitados via banco/PIX.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. No Espelho (aba [Saldo em Dinheiro]), role até [Saídas, Vales, Justificativas e Sangrias Registradas no Turno] e clique no lançamento desejado (ex.: VALE FUNC.)',
+            '3. Dentro do modal [Rastreamento de origem], localize o bloco [Resolver Divergência / Estornar Saída na Gaveta] — ou use o atalho [Ignorar Saída (Erro Op.)] direto no Modo Resumido'
+          ],
+          howToTest: [
+            '1. Abra Conferência Caixa (/conferencia-caixa) em um turno com vale/pagamento lançado que gerou sobra na gaveta.',
+            '2. Clique no card do vale em [Saldo em Dinheiro] ➔ observe o diagnóstico automático de compatibilidade com a sobra e a prévia do novo saldo.',
+            '3. Clique em [Ignorar Saída (Erro Operacional)] (ou [Pago via Banco / PIX]) e confirme que o Saldo em Dinheiro sobe e a diferença do caixa é resolvida (podendo usar [Desfazer Resolução] se precisar).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Saldo em Dinheiro ➔ Rastreamento de Saída',
+            contextElements: [
+              'Saídas, Vales e Sangrias do Turno',
+              'Modal Rastreamento de Origem',
+              'Resolver Divergência / Estornar Saída'
+            ],
+            targetButtonLabel: 'Ignorar Saída (Erro Operacional)',
+            targetButtonPosition:
+              'Bloco verde "Resolver Divergência / Estornar Saída na Gaveta" no modal de rastreamento de qualquer vale ou saída',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        category: 'improvements',
+        title: 'Detecção Proativa de Sobra Compatível no Modo Resumido e Detalhado',
+        description:
+          'Quando existe sobra na gaveta compatível com algum vale ou saída do turno (ex.: +R$ 19,98 vs vale de -R$ 20,00 = 99,9%), o sistema destaca o card automaticamente e oferece resolução em 1 clique no Modo Resumido.'
+      },
+      {
+        category: 'improvements',
+        title: 'Rastro Auditável com Desfazer e Reflexo no BI / Conta da Equipe',
+        description:
+          'Saídas resolvidas exibem o valor original riscado + valor efetivo no card e nos modais, com botão Desfazer Resolução e dedução automática em Vales/Equipe e despesas operacionais do BI.'
+      }
+    ]
+  },
+  {
     version: '8.7.6',
     date: '2026-12-09',
     summary: 'Regra de Horário por Loja, Sugestões Automáticas de Madrugada Bancária (D+1) e Alerta de OFX Truncado antes do Fechamento (App v8.7.6)',

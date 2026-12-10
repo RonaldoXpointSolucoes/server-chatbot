@@ -1,5 +1,5 @@
 {
-  "version": "8.7.6",
-  "buildDate": "2026-12-10T01:41:16.017Z",
-  "summary": "Regra de Horário por Loja, Sugestões Automáticas de Madrugada Bancária (D+1) e Alerta de OFX Truncado antes do Fechamento (App v8.7.6)"
+  "version": "8.7.7",
+  "buildDate": "2026-12-10T02:04:54.305Z",
+  "summary": "Resolução e Estorno de Vales/Saídas por Erro Operacional na Gaveta e Detecção Automática de Sobra Compatível (App v8.7.7)"
 }

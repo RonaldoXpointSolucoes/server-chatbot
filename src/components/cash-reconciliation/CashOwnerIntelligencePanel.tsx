@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Flame, Layers, Receipt, ShieldAlert, Wallet } from 'lucide-react';
 import {
+  CashOutflowResolution,
   CashReconciliationResult,
   CashSessionOwnerIntelligence,
   ParsedCashFileResult,
   formatCents
 } from '../../types/cashReconciliation';
+import { normalizeOutflowKeyLabel } from '../../utils/cashOutflowResolutionHelper.mjs';
 import { buildSessionOwnerIntelligence } from '../../utils/cashExecutiveBiHelper.mjs';
 import {
   CashWaterfallCard,
@@ -24,7 +26,9 @@ interface CashOwnerIntelligencePanelProps {
   parsedFiles: ParsedCashFileResult[];
   initialSectionRequest?: { section: OwnerIntelSectionKey; nonce: number } | null;
   outflowNotesByKey?: Record<string, string>;
+  outflowResolutionsByKey?: Record<string, CashOutflowResolution>;
   onSaveOutflowNote?: (noteKey: string, note: string) => void;
+  onResolveOutflow?: (outflowKey: string, resolution: CashOutflowResolution | null) => void;
 }
 
 export function CashOwnerIntelligencePanel({
@@ -32,7 +36,9 @@ export function CashOwnerIntelligencePanel({
   parsedFiles,
   initialSectionRequest,
   outflowNotesByKey = {},
-  onSaveOutflowNote
+  outflowResolutionsByKey = {},
+  onSaveOutflowNote,
+  onResolveOutflow
 }: CashOwnerIntelligencePanelProps) {
   const [section, setSection] = useState<OwnerIntelSectionKey>(() => initialSectionRequest?.section || 'resumo');
   const [selectedOutflowOrigin, setSelectedOutflowOrigin] = useState<any | null>(null);
@@ -244,14 +250,22 @@ export function CashOwnerIntelligencePanel({
             byCategory={intel.outflowsInsights.byCategory}
             topOutflows={intel.outflowsInsights.topOutflows}
             staffAccountLedger={intel.staffAccountLedger}
-            onInspectOutflowItem={(o) =>
-              setSelectedOutflowOrigin({
-                label: o.label,
-                amountCents: o.amountCents,
-                isSangria: /SANGRIA/i.test(o.label),
-                source: o.categoryLabel
-              })
-            }
+            onInspectOutflowItem={(o) => {
+              const targetNorm = normalizeOutflowKeyLabel(o.label);
+              const matched = (result?.cashDrawerSummary?.saidasDetalhadas || []).find(
+                (it) =>
+                  normalizeOutflowKeyLabel(it.label).includes(targetNorm) &&
+                  Math.abs(Math.round(Number(it.amountCents || 0)) - Math.round(Number(o.amountCents || 0))) <= 5
+              );
+              setSelectedOutflowOrigin(
+                matched || {
+                  label: o.label,
+                  amountCents: o.amountCents,
+                  isSangria: /SANGRIA/i.test(o.label),
+                  source: o.categoryLabel
+                }
+              );
+            }}
           />
         </div>
       )}
@@ -262,7 +276,9 @@ export function CashOwnerIntelligencePanel({
         result={result}
         parsedFiles={parsedFiles}
         outflowNotesByKey={outflowNotesByKey}
+        outflowResolutionsByKey={outflowResolutionsByKey}
         onSaveNote={onSaveOutflowNote}
+        onResolveOutflow={onResolveOutflow}
         onClose={() => setSelectedOutflowOrigin(null)}
       />
     </div>
