@@ -334,6 +334,7 @@ self.addEventListener('push', (event) => {
     }
 
     const rawUrl = data.data?.url || '/';
+    const tenantId = data.data?.tenantId || extractQueryParam(rawUrl, 'tenant') || extractQueryParam(rawUrl, 'tenantId') || null;
     const instanceId = data.data?.instanceId || extractQueryParam(rawUrl, 'instance') || null;
     const conversationId = data.data?.conversationId || extractQueryParam(rawUrl, 'conversation') || null;
     const contactId = data.data?.contactId || extractQueryParam(rawUrl, 'contactId') || null;
@@ -395,7 +396,7 @@ self.addEventListener('push', (event) => {
       bodyText = `${bodyText}\n${metaParts.join(' • ')}`;
     }
 
-    const deepLinkUrl = `/chat?conversation=${encodeURIComponent(conversationId || '')}&instance=${encodeURIComponent(instanceId || '')}&contactId=${encodeURIComponent(contactId || '')}&phone=${encodeURIComponent(contactPhone || '')}&contactName=${encodeURIComponent(cleanContactName || '')}`;
+    const deepLinkUrl = `/chat?tenant=${encodeURIComponent(tenantId || '')}&conversation=${encodeURIComponent(conversationId || '')}&instance=${encodeURIComponent(instanceId || '')}&contactId=${encodeURIComponent(contactId || '')}&phone=${encodeURIComponent(contactPhone || '')}&contactName=${encodeURIComponent(cleanContactName || '')}`;
 
     const notifTag = data.tag || (conversationId ? `conv_${conversationId}` : `inst_${instanceId || 'default'}_${cleanContactName}`);
     const notifImage = data.image || data.data?.mediaUrl || undefined;
@@ -411,6 +412,7 @@ self.addEventListener('push', (event) => {
       data: {
         ...(data.data || {}),
         url: deepLinkUrl,
+        tenantId,
         conversationId,
         instanceId,
         instanceName,
@@ -498,6 +500,7 @@ self.addEventListener('notificationclick', (event) => {
 
   const rawUrl = notifData.url || '/';
 
+  const tenantId = notifData.tenantId || extractQueryParam(rawUrl, 'tenant') || extractQueryParam(rawUrl, 'tenantId') || null;
   const conversationId = notifData.conversationId || extractQueryParam(rawUrl, 'conversation') || null;
   const instanceId = notifData.instanceId || extractQueryParam(rawUrl, 'instance') || null;
   const contactId = notifData.contactId || extractQueryParam(rawUrl, 'contactId') || null;
@@ -506,9 +509,10 @@ self.addEventListener('notificationclick', (event) => {
   const contactName = notifData.contactName || extractQueryParam(rawUrl, 'contactName') || rawTitle || null;
   const instanceName = notifData.instanceName || null;
 
-  const targetUrl = `/chat?conversation=${encodeURIComponent(conversationId || '')}&instance=${encodeURIComponent(instanceId || '')}&contactId=${encodeURIComponent(contactId || '')}&phone=${encodeURIComponent(contactPhone || '')}&contactName=${encodeURIComponent(contactName || '')}`;
+  const targetUrl = `/chat?tenant=${encodeURIComponent(tenantId || '')}&conversation=${encodeURIComponent(conversationId || '')}&instance=${encodeURIComponent(instanceId || '')}&contactId=${encodeURIComponent(contactId || '')}&phone=${encodeURIComponent(contactPhone || '')}&contactName=${encodeURIComponent(contactName || '')}`;
 
   const clickPayload = {
+    tenantId,
     conversationId,
     instanceId,
     instanceName,

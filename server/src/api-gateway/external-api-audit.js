@@ -24,6 +24,21 @@ const POLLING_FAULT_LOG_CODES = new Set([
     'APIKEY_STRIPPED_OR_MISSING'
 ]);
 
+/**
+ * Calcula backoff progressivo de cooldown para clientes externos que fazem polling
+ * contínuo com credencial antiga, instância desconectada ou slug inexistente:
+ * 1ª janela: 1x base (1h) | 2ª janela: 4x base (4h) | 3ª..5ª: 12x base (12h) | 6ª+: 24x base (24h).
+ */
+export function computePollingFaultCooldownMs(baseCooldownMs = DEFAULT_FAULT_LOG_COOLDOWN_MS, consecutiveHits = 1) {
+    const safeBase = Math.max(0, Number(baseCooldownMs) || 0);
+    if (safeBase === 0) return 0;
+    const streak = Math.max(1, Number(consecutiveHits) || 1);
+    if (streak === 1) return safeBase;
+    if (streak === 2) return safeBase * 4;
+    if (streak <= 5) return safeBase * 12;
+    return safeBase * 24;
+}
+
 const EXTERNAL_PATH_PREFIXES = [
     '/message/',
     '/messages/',
@@ -645,20 +660,40 @@ export function createExternalApiAudit({
         const isPollingFault = POLLING_FAULT_LOG_CODES.has(diagnosis.code);
         const faultTarget = inst?.id || inst?.display_name || extractCandidateInstanceIdentifier(req) || clientIp || 'N/A';
         const faultLogKey = `${diagnosis.code}:${String(faultTarget).trim().toLowerCase()}`;
-        const prevLoggedAt = faultLogCooldowns.get(faultLogKey) || 0;
-        if (!bypassCooldown && isPollingFault && prevLoggedAt > 0 && (logNowMs - prevLoggedAt) < logCooldownMs) {
+        const prevEntry = faultLogCooldowns.get(faultLogKey);
+        const prevLoggedAt = typeof prevEntry === 'number' ? prevEntry : (prevEntry?.lastLoggedAt || 0);
+        const prevStreak = typeof prevEntry === 'object' && prevEntry ? (prevEntry.streak || 1) : (prevLoggedAt > 0 ? 1 : 0);
+        const prevSuppressed = typeof prevEntry === 'object' && prevEntry ? (prevEntry.suppressed || 0) : 0;
+        const activeCooldownWindowMs = prevStreak > 0 ? computePollingFaultCooldownMs(logCooldownMs, prevStreak) : logCooldownMs;
+
+        if (!bypassCooldown && isPollingFault && prevLoggedAt > 0 && (logNowMs - prevLoggedAt) < activeCooldownWindowMs) {
+            faultLogCooldowns.set(faultLogKey, {
+                lastLoggedAt: prevLoggedAt,
+                streak: prevStreak,
+                suppressed: prevSuppressed + 1
+            });
             console.info(`${sanitizedMessage} [polling repetido em cooldown]`);
             return { diagnosis, traceId, clientTransferMs, serverProcessMs, deduplicated: true };
         }
+        const nextStreak = (prevLoggedAt > 0 && (logNowMs - prevLoggedAt) < activeCooldownWindowMs * 3)
+            ? prevStreak + 1
+            : 1;
         if (isPollingFault) {
-            faultLogCooldowns.set(faultLogKey, logNowMs);
+            faultLogCooldowns.set(faultLogKey, {
+                lastLoggedAt: logNowMs,
+                streak: nextStreak,
+                suppressed: 0
+            });
         }
+        const messageWithSuppressedCount = prevSuppressed > 0
+            ? `${sanitizedMessage} (+${prevSuppressed} tentativas idênticas suprimidas no período)`
+            : sanitizedMessage;
 
-        console[diagnosis.level === 'error' ? 'error' : 'warn'](sanitizedMessage);
+        console[diagnosis.level === 'error' ? 'error' : 'warn'](messageWithSuppressedCount);
 
         await persistSystemLog({
             type: 'External API Diagnostic',
-            message: sanitizedMessage,
+            message: messageWithSuppressedCount,
             level: diagnosis.level,
             company_id: inst?.tenant_id || null,
             tenant_id: inst?.tenant_id || null,

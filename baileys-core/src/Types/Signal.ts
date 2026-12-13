@@ -4,6 +4,7 @@ import type { LIDMappingStore } from '../Signal/lid-mapping'
 type DecryptGroupSignalOpts = {
 	group: string
 	authorJid: string
+	authorAltJid?: string
 	msg: Uint8Array
 }
 

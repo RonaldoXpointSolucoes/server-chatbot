@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useCallback } from 'react';
-import { useChatStore, ContactType, getEffectiveContactTime } from '../store/chatStore';
+import { useChatStore, ContactType, getEffectiveContactTime, instanceCache } from '../store/chatStore';
+import { buildTenantInstanceTokenSet, isContactValidForActiveTenant } from '../utils/tenantChatIsolation.mjs';
 
 export interface UseRealtimeConversationsOptions {
   statusFilter?: 'all' | 'open' | 'bot' | 'snoozed' | 'resolved' | 'closed';
@@ -29,6 +30,7 @@ export function useRealtimeConversations(
   const { statusFilter = 'all', searchQuery = '', inboxFilter } = options;
 
   const contacts = useChatStore((state) => state.contacts);
+  const rawInstances = useChatStore((state) => state.rawInstances);
   const activeChatId = useChatStore((state) => state.activeChatId);
   const realtimeStatus = useChatStore((state) => state.realtimeStatus);
   const isChannelLoading = useChatStore((state) => state.isChannelLoading);
@@ -49,9 +51,21 @@ export function useRealtimeConversations(
 
   const effectiveInbox = inboxFilter !== undefined ? inboxFilter : activeChannelFilter;
 
-  // Filtra e ordena as conversas
+  // Filtra e ordena as conversas com isolamento estrito por empresa ativa
   const conversations = useMemo(() => {
-    let list = [...contacts];
+    const activeTenantId =
+      tenantInfo?.id ||
+      (typeof window !== 'undefined'
+        ? (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id'))
+        : null);
+    const validTenantTokens = buildTenantInstanceTokenSet(rawInstances || []);
+    let list = contacts.filter((c) =>
+      isContactValidForActiveTenant(c, {
+        activeTenantId,
+        validTenantInstanceTokens: validTenantTokens,
+        resolveCachedId: (id) => instanceCache.getId(id)
+      })
+    );
 
     // Filtro por Caixa / Instância
     if (effectiveInbox && effectiveInbox !== 'all' && effectiveInbox !== 'default') {
@@ -80,7 +94,7 @@ export function useRealtimeConversations(
 
     // Ordenação estrita por atividade mais recente
     return list.sort((a, b) => getEffectiveContactTime(b) - getEffectiveContactTime(a));
-  }, [contacts, effectiveInbox, statusFilter, searchQuery]);
+  }, [contacts, rawInstances, tenantInfo?.id, effectiveInbox, statusFilter, searchQuery]);
 
   // Total de mensagens não lidas
   const totalUnread = useMemo(() => {

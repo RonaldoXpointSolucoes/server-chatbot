@@ -79,6 +79,7 @@ import {
   haveTenantFieldsChanged,
   shouldFetchTenantOnAuthEvent
 } from '../utils/realtimeEditStability.mjs';
+import { filterInstancesForActiveTenant } from '../utils/tenantChatIsolation.mjs';
 import { supabase, masterSupabase } from '../services/supabase';
 import { createPortal } from 'react-dom';
 import { WorkspaceSwitcherPopover } from './WorkspaceSwitcherPopover';
@@ -232,7 +233,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
     try {
       const raw = localStorage.getItem(`cached_sidebar_instances_${tId}`);
       const parsed = raw ? JSON.parse(raw) : null;
-      return Array.isArray(parsed) ? parsed : [];
+      return Array.isArray(parsed) ? filterInstancesForActiveTenant(parsed, tId) : [];
     } catch (_) {
       return [];
     }
@@ -545,34 +546,8 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
             // Instâncias carregadas com sucesso de forma read-only (sem disparar mutations que ativam loop de Realtime)
           }
 
-          if ((!data || data.length === 0) && comp?.email) {
-            try {
-              const { data: siblingCompanies } = await supabase
-                .from('companies')
-                .select('id, evolution_api_instance')
-                .eq('email', comp.email)
-                .not('evolution_api_instance', 'is', null);
-
-              if (siblingCompanies && siblingCompanies.length > 0) {
-                const siblingInstIds = siblingCompanies.map(s => s.evolution_api_instance).filter(Boolean);
-                if (siblingInstIds.length > 0) {
-                  const { data: siblingInsts } = await supabase
-                    .from('whatsapp_instances')
-                    .select('id, display_name, status, color, phone_number, settings, tenant_id')
-                    .in('id', siblingInstIds);
-
-                  if (siblingInsts && siblingInsts.length > 0) {
-                    data = siblingInsts;
-                  }
-                }
-              }
-            } catch (fErr) {
-              console.warn('[MainSidebar] Fallback sibling insts error:', fErr);
-            }
-          }
-
           if (data) {
-             let finalData = data;
+             let finalData = filterInstancesForActiveTenant(data, tenantId, companyInstId);
 
              finalData = finalData.filter(d => {
                const settings = d.settings || {};
@@ -598,7 +573,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
              }
 
              const { setInstanceStatus } = useChatStore.getState();
-             data.forEach(inst => {
+             finalData.forEach(inst => {
                 setInstanceStatus(inst.id, inst.status);
              });
 
@@ -938,7 +913,9 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
     localStorage.setItem('chat_filter_preference', 'all');
 
     try {
+      instanceCache.clear();
       useChatStore.getState().clearChannelFilters();
+      useChatStore.setState({ contacts: [], rawInstances: [], activeChatId: null });
       useXPointRemoteStore.getState().resetForTenantChange(company.id);
     } catch (e) {}
     
@@ -946,10 +923,15 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
     if (keepLogged) {
       localStorage.setItem('current_tenant_id', company.id);
       localStorage.setItem('current_tenant_name', company.name);
-    }
-    if (sessionStorage.getItem('current_tenant_id') || !keepLogged) {
+      if (sessionStorage.getItem('current_tenant_id')) {
+        sessionStorage.setItem('current_tenant_id', company.id);
+        sessionStorage.setItem('current_tenant_name', company.name);
+      }
+    } else {
       sessionStorage.setItem('current_tenant_id', company.id);
       sessionStorage.setItem('current_tenant_name', company.name);
+      localStorage.removeItem('current_tenant_id');
+      localStorage.removeItem('current_tenant_name');
     }
     
     window.location.reload();

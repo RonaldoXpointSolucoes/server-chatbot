@@ -82,25 +82,38 @@ export function buildInboxKnowledgeMigrationSql() {
           AS $$
           BEGIN
             PERFORM set_config('hnsw.iterative_scan', 'relaxed_order', true);
-            PERFORM set_config('hnsw.ef_search', '120', true);
+            PERFORM set_config('hnsw.ef_search', '64', true);
+            PERFORM set_config('hnsw.max_scan_tuples', '5000', true);
             RETURN QUERY
+            WITH top_k AS (
+              SELECT
+                kc.id,
+                kc.document_id,
+                kc.instance_id,
+                kc.content,
+                kc.metadata,
+                (1 - (kc.embedding <=> query_embedding))::double precision AS sim
+              FROM public.knowledge_chunks kc
+              INNER JOIN public.knowledge_documents kd ON kd.id = kc.document_id
+              WHERE kc.tenant_id = p_tenant_id
+                AND kd.status IN ('ready', 'processed')
+                AND (p_agent_id IS NULL OR kc.agent_id IS NULL OR kc.agent_id = p_agent_id)
+                AND (p_instance_id IS NULL OR kc.instance_id IS NULL OR kc.instance_id = p_instance_id)
+              ORDER BY kc.embedding <=> query_embedding ASC
+              LIMIT GREATEST(match_count * 2, 24)
+            )
             SELECT
-              kc.id,
-              kc.document_id,
-              kc.instance_id,
-              kc.content,
-              kc.metadata,
-              1 - (kc.embedding <=> query_embedding) AS similarity
-            FROM public.knowledge_chunks kc
-            INNER JOIN public.knowledge_documents kd ON kd.id = kc.document_id
-            WHERE kc.tenant_id = p_tenant_id
-              AND kd.status IN ('ready', 'processed')
-              AND (p_agent_id IS NULL OR kc.agent_id IS NULL OR kc.agent_id = p_agent_id)
-              AND (p_instance_id IS NULL OR kc.instance_id IS NULL OR kc.instance_id = p_instance_id)
-              AND (1 - (kc.embedding <=> query_embedding)) > match_threshold
+              top_k.id,
+              top_k.document_id,
+              top_k.instance_id,
+              top_k.content,
+              top_k.metadata,
+              top_k.sim AS similarity
+            FROM top_k
+            WHERE top_k.sim > match_threshold
             ORDER BY
-              CASE WHEN p_instance_id IS NOT NULL AND kc.instance_id = p_instance_id THEN 0 ELSE 1 END,
-              kc.embedding <=> query_embedding
+              CASE WHEN p_instance_id IS NOT NULL AND top_k.instance_id = p_instance_id THEN 0 ELSE 1 END,
+              top_k.sim DESC
             LIMIT match_count;
           END;
           $$;
@@ -131,21 +144,35 @@ export function buildInboxKnowledgeMigrationSql() {
           LANGUAGE plpgsql
           AS $$
           DECLARE
+            v_trimmed_query text;
             v_plain text;
+            v_terms text[];
             v_or_tsq tsquery;
           BEGIN
             PERFORM set_config('hnsw.iterative_scan', 'relaxed_order', true);
-            PERFORM set_config('hnsw.ef_search', '120', true);
+            PERFORM set_config('hnsw.ef_search', '64', true);
+            PERFORM set_config('hnsw.max_scan_tuples', '5000', true);
 
-            v_plain := coalesce(plainto_tsquery('portuguese', coalesce(query_text, ''))::text, '');
+            v_trimmed_query := left(coalesce(query_text, ''), 240);
+            v_plain := coalesce(plainto_tsquery('portuguese', v_trimmed_query)::text, '');
             IF length(trim(v_plain)) > 0 THEN
-              v_or_tsq := to_tsquery('portuguese', replace(v_plain, ' & ', ' | '));
+              v_terms := (ARRAY(
+                SELECT DISTINCT t
+                FROM unnest(string_to_array(v_plain, ' & ')) AS t
+                WHERE length(trim(t)) > 0
+                LIMIT 12
+              ));
+              IF coalesce(array_length(v_terms, 1), 0) > 0 THEN
+                v_or_tsq := to_tsquery('portuguese', array_to_string(v_terms, ' | '));
+              ELSE
+                v_or_tsq := NULL;
+              END IF;
             ELSE
               v_or_tsq := NULL;
             END IF;
 
             RETURN QUERY
-            WITH vector_hits AS (
+            WITH v_raw AS (
               SELECT
                 kc.id,
                 kc.document_id,
@@ -153,19 +180,24 @@ export function buildInboxKnowledgeMigrationSql() {
                 kd.name AS document_name,
                 kc.content,
                 kc.metadata,
-                (1 - (kc.embedding <=> query_embedding))::double precision AS v_sim,
-                row_number() OVER (ORDER BY kc.embedding <=> query_embedding ASC) AS v_rank
+                (1 - (kc.embedding <=> query_embedding))::double precision AS v_sim
               FROM public.knowledge_chunks kc
               INNER JOIN public.knowledge_documents kd ON kd.id = kc.document_id
               WHERE kc.tenant_id = p_tenant_id
                 AND kd.status IN ('ready', 'processed')
                 AND (p_agent_id IS NULL OR kc.agent_id IS NULL OR kc.agent_id = p_agent_id)
                 AND (p_instance_id IS NULL OR kc.instance_id IS NULL OR kc.instance_id = p_instance_id)
-                AND (1 - (kc.embedding <=> query_embedding)) > vector_threshold
               ORDER BY kc.embedding <=> query_embedding ASC
               LIMIT GREATEST(match_count * 2, 24)
             ),
-            lexical_hits AS (
+            vector_hits AS (
+              SELECT
+                v_raw.*,
+                row_number() OVER (ORDER BY v_raw.v_sim DESC) AS v_rank
+              FROM v_raw
+              WHERE v_raw.v_sim > vector_threshold
+            ),
+            lexical_candidates AS (
               SELECT
                 kc.id,
                 kc.document_id,
@@ -173,10 +205,7 @@ export function buildInboxKnowledgeMigrationSql() {
                 kd.name AS document_name,
                 kc.content,
                 kc.metadata,
-                ts_rank_cd(to_tsvector('portuguese', coalesce(kc.content, '')), v_or_tsq)::double precision AS l_rank_raw,
-                row_number() OVER (
-                  ORDER BY ts_rank_cd(to_tsvector('portuguese', coalesce(kc.content, '')), v_or_tsq) DESC
-                ) AS l_rank
+                ts_rank(to_tsvector('portuguese', coalesce(kc.content, '')), v_or_tsq)::double precision AS l_rank_raw
               FROM public.knowledge_chunks kc
               INNER JOIN public.knowledge_documents kd ON kd.id = kc.document_id
               WHERE kc.tenant_id = p_tenant_id
@@ -185,7 +214,14 @@ export function buildInboxKnowledgeMigrationSql() {
                 AND (p_instance_id IS NULL OR kc.instance_id IS NULL OR kc.instance_id = p_instance_id)
                 AND v_or_tsq IS NOT NULL
                 AND to_tsvector('portuguese', coalesce(kc.content, '')) @@ v_or_tsq
-              ORDER BY l_rank_raw DESC
+              LIMIT 200
+            ),
+            lexical_hits AS (
+              SELECT
+                lc.*,
+                row_number() OVER (ORDER BY lc.l_rank_raw DESC) AS l_rank
+              FROM lexical_candidates lc
+              ORDER BY lc.l_rank_raw DESC
               LIMIT GREATEST(match_count * 2, 24)
             ),
             combined AS (

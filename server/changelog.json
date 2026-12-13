@@ -1,6 +1,7 @@
 {
-  "version": "8.5.2",
+  "version": "8.5.5",
   "changelog": [
+    "🛡️ Estabilidade Multimodal, Baileys LID/SenderKey & HybridRAG 111k+ Chunks (v8.5.5): Correção do payload JSON v1beta no DocumentAnalyzer (fim do HTTP 400 em PDFs), portabilidade definitiva do fallback LID↔PN de grupos (skmsg) para os fontes TypeScript do baileys-core compilados no Docker, limite HNSW max_scan_tuples + query FTS enxuta contra statement timeout no HybridRAG e backoff progressivo (1h→24h) para polling externo inválido no API Gateway",
     "🛡️ Blindagem Anti-Duplicação de Mensagens Outbound (v8.5.2): Idempotência ponta a ponta por clientMessageId, coalescência single-flight no /invoke, janela de graça de 8s para reconciliação de envios Fast-Path tardios, bloqueio de retries POST sem on_conflict e supressão de duplicatas no QueueProcessor",
     "🛡️ Refinamento do EventBuffer Watchdog & Sincronização de Catálogo GastroFood por Tenant: Eliminação de falsos alertas WARN em lotes transitórios do Baileys (atuação silenciosa apenas >60s) e correção de escopo tenant_id/colunas reais em cardapio_produtos",
     "🛡️ Blindagem Anti-Deadlock em Ingestão de Mensagens (EventProcessor & Supabase Fetch): Eliminação definitiva de congelamento perpétuo em getInstanceConfig/instanceConfigInFlight por timeout de body stream, auto-evicção >6s, watchdog de flushQueue e reconciliação automática multi-instância",

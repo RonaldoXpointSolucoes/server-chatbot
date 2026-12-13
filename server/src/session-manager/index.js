@@ -131,6 +131,52 @@ async function getCachedBaileysVersion(forceRefresh = false) {
     });
 }
 
+const TRANSIENT_SIGNAL_DECRYPT_MISS_RE =
+    /No session found to decrypt message|No SenderKeyRecord found|No session record|Invalid PreKey ID|Bad MAC|verifyMAC|Failed to decrypt message with any known session|Received message with old counter|Over 2000 messages into the future/i;
+
+function serializeErrorAwareValue(key, value) {
+    if (['msg', 'level', 'time', 'pid', 'hostname'].includes(key)) {
+        return undefined;
+    }
+    if (value instanceof Error) {
+        return {
+            name: value.name || 'Error',
+            message: value.message || String(value),
+            ...(value.stack ? { stack: value.stack } : {})
+        };
+    }
+    return value;
+}
+
+/**
+ * Formata objetos de log Pino emitidos pelo Baileys:
+ * 1. Garante que objetos `Error` (cujas propriedades `message`/`stack` não são enumeráveis) nunca virem `{}` vazio.
+ * 2. Rebaixa misses transitórios de chave Signal / SenderKey (`skmsg` / `No session found to decrypt message`, recuperados
+ *    automaticamente via retry receipt do WhatsApp) de `error` para `warn`.
+ */
+export function formatBaileysPinoLogPayload(parsed = {}) {
+    const errText = [
+        parsed?.msg,
+        parsed?.errorMessage,
+        parsed?.errMessage,
+        parsed?.error instanceof Error ? parsed.error.message : (typeof parsed?.error === 'string' ? parsed.error : parsed?.error?.message),
+        parsed?.err instanceof Error ? parsed.err.message : (typeof parsed?.err === 'string' ? parsed.err : parsed?.err?.message)
+    ].filter(Boolean).join(' ');
+
+    const isTransientSignalMiss =
+        TRANSIENT_SIGNAL_DECRYPT_MISS_RE.test(errText) &&
+        (String(parsed?.msg || '').includes('failed to decrypt message') ||
+         String(parsed?.msg || '').includes('signal transaction aborted'));
+
+    let level = parsed.level >= 50 ? 'error' : parsed.level >= 40 ? 'warn' : 'info';
+    if (level === 'error' && isTransientSignalMiss) {
+        level = 'warn';
+    }
+
+    const serializedContext = JSON.stringify(parsed, serializeErrorAwareValue);
+    return { level, serializedContext };
+}
+
 class SessionManager {
     constructor() {
         this.sessions = new Map();
@@ -286,8 +332,8 @@ class SessionManager {
                         return;
                     }
 
-                    const lvl = parsed.level >= 50 ? 'error' : parsed.level >= 40 ? 'warn' : 'info';
-                    addLog(lvl, `[Baileys] ${parsed.msg || ''} ${JSON.stringify(parsed, (k,v) => ['msg','level','time','pid','hostname'].includes(k) ? undefined : v)}`);
+                    const { level: lvl, serializedContext } = formatBaileysPinoLogPayload(parsed);
+                    addLog(lvl, `[Baileys] ${parsed.msg || ''} ${serializedContext}`);
                 } catch(e) {
                     if (typeof msg === 'string' && !msg.includes('Closing session:') && !msg.includes('_chains')) {
                         addLog('info', `[Baileys] ${msg.trim()}`);

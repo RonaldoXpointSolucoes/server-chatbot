@@ -24,10 +24,35 @@ const DEFAULT_FALLBACK_VISION_MODEL = 'gemini-2.5-flash';
 const MAX_VISION_IMAGE_BYTES = 12 * 1024 * 1024;
 const IMAGE_FETCH_TIMEOUT_MS = 15000;
 const GEMINI_VISION_TIMEOUT_MS = 25000;
+const VISION_MODEL_NOT_FOUND_COOLDOWN_MS = 12 * 60 * 60 * 1000;
+const VISION_MODEL_DEGRADED_COOLDOWN_MS = 45 * 1000;
 const PERMANENT_MEDIA_HTTP_STATUSES = new Set([400, 404, 410]);
 const MAX_UNAVAILABLE_IMAGE_URL_CACHE = 2000;
 const permanentlyUnavailableImageUrls = new Map();
 const pendingPermanentImageStatusByUrl = new Map();
+const visionModelNotFoundUntil = new Map();
+const visionModelDegradedUntil = new Map();
+
+export function resetVisionAnalyzerModelState() {
+    visionModelNotFoundUntil.clear();
+    visionModelDegradedUntil.clear();
+}
+
+function resolveOrderedVisionModels(candidates = []) {
+    const now = Date.now();
+    const available = candidates.filter((m) => (visionModelNotFoundUntil.get(m) || 0) <= now);
+    const pool = available.length > 0 ? available : [...candidates];
+    const healthy = [];
+    const degraded = [];
+    for (const modelName of pool) {
+        if ((visionModelDegradedUntil.get(modelName) || 0) > now) {
+            degraded.push(modelName);
+        } else {
+            healthy.push(modelName);
+        }
+    }
+    return [...healthy, ...degraded];
+}
 
 function markImageUrlUnavailable(url, status) {
     if (!url) return;
@@ -165,9 +190,13 @@ export async function loadImageBase64({ imageBuffer = null, mediaUrl = '', fetch
 async function generateVisionTextWithFallback({ geminiKey, modelCandidates, contents, mimeType, base64Image, generateContentFn }) {
     const isMockFn = typeof generateContentFn === 'function';
     const genAI = isMockFn ? null : new GoogleGenerativeAI(geminiKey);
-    const effectiveCandidates = isMockFn
+    const rawCandidates = isMockFn
         ? modelCandidates
         : Array.from(new Set([...modelCandidates, 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']));
+    const effectiveCandidates = isMockFn ? rawCandidates : resolveOrderedVisionModels(rawCandidates);
+    const sdkRequest = Array.isArray(contents) && contents.some((item) => item && ('role' in item || Array.isArray(item.parts)))
+        ? { contents }
+        : contents;
     let lastErr = null;
 
     for (const modelName of effectiveCandidates) {
@@ -177,7 +206,7 @@ async function generateVisionTextWithFallback({ geminiKey, modelCandidates, cont
             const rawResult = await Promise.race([
                 isMockFn
                     ? generateContentFn({ contents, mimeType, base64Image, model: modelName, modelName })
-                    : genAI.getGenerativeModel({ model: modelName }).generateContent(contents, { signal: abortController.signal }),
+                    : genAI.getGenerativeModel({ model: modelName }).generateContent(sdkRequest, { signal: abortController.signal }),
                 new Promise((_, reject) => {
                     timeoutHandle = setTimeout(() => {
                         try { abortController.abort(); } catch (_) {}
@@ -191,6 +220,7 @@ async function generateVisionTextWithFallback({ geminiKey, modelCandidates, cont
                     : (rawResult?.response?.text?.() || rawResult?.text || '')
             ).trim();
             if (rawText) {
+                visionModelDegradedUntil.delete(modelName);
                 return { text: rawText, modelUsed: modelName };
             }
         } catch (err) {
@@ -198,6 +228,14 @@ async function generateVisionTextWithFallback({ geminiKey, modelCandidates, cont
             const msg = String(err?.message || err || '');
             const isAuth = /401|403|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg);
             if (isAuth) throw err;
+            if (/Invalid JSON payload received|Unknown name/i.test(msg)) throw err;
+            if (!isMockFn && /404|NOT_FOUND|is not found/i.test(msg)) {
+                visionModelNotFoundUntil.set(modelName, Date.now() + VISION_MODEL_NOT_FOUND_COOLDOWN_MS);
+                continue;
+            }
+            if (!isMockFn && /503|429|500|502|504|UNAVAILABLE|high demand|RESOURCE_EXHAUSTED|GEMINI_VISION_TIMEOUT|fetch failed|ETIMEDOUT|ECONNRESET/i.test(msg)) {
+                visionModelDegradedUntil.set(modelName, Date.now() + VISION_MODEL_DEGRADED_COOLDOWN_MS);
+            }
         } finally {
             clearTimeout(timeoutHandle);
         }

@@ -1414,6 +1414,52 @@ export async function sanitizeTenantKnowledgeBase({ supabase, transformer, tenan
     };
 }
 
+const HYBRID_FTS_STOPWORDS = new Set([
+    'para', 'com', 'uma', 'uns', 'umas', 'dos', 'das', 'por', 'que', 'isso',
+    'esse', 'essa', 'este', 'esta', 'como', 'qual', 'quais', 'onde', 'quando',
+    'voce', 'voces', 'nosso', 'nossa', 'sobre', 'mais', 'menos', 'muito', 'tudo',
+    'bom', 'boa', 'dia', 'tarde', 'noite', 'ola', 'oi', 'aqui', 'quero', 'gostaria',
+    'preciso', 'pode', 'poderia', 'favor', 'obrigado', 'obrigada'
+]);
+
+/**
+ * Compacta o texto da consulta para o motor FTS do PostgreSQL (`match_knowledge_chunks_hybrid`),
+ * mantendo até 12 termos informativos únicos e no máximo 200 caracteres para evitar `tsquery` gigante
+ * com dezenas de cláusulas `OR` em mensagens ou transcrições longas.
+ */
+export function buildCompactHybridFtsQuery(rawQuery = '') {
+    const raw = String(rawQuery || '').trim();
+    if (!raw) return '';
+    const tokens = raw
+        .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 3);
+
+    const seen = new Set();
+    const selected = [];
+    let currentLen = 0;
+
+    for (const tok of tokens) {
+        const folded = tok
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '');
+        if (!folded || HYBRID_FTS_STOPWORDS.has(folded) || seen.has(folded)) continue;
+        const nextLen = currentLen === 0 ? tok.length : currentLen + 1 + tok.length;
+        if (nextLen > 200) break;
+        seen.add(folded);
+        selected.push(tok);
+        currentLen = nextLen;
+        if (selected.length >= 12) break;
+    }
+
+    if (selected.length === 0) {
+        return raw.slice(0, 200);
+    }
+    return selected.join(' ');
+}
+
 /**
  * Next-Gen Hybrid Retrieval + MMR Diversity Filter:
  * Combines pgvector semantic cosine similarity + PostgreSQL PT-BR FTS + keyword bonus
@@ -1528,11 +1574,12 @@ export async function hybridRetrieveKnowledge({
     };
 
     let candidates = [];
+    const compactFtsQuery = buildCompactHybridFtsQuery(cleanQuery);
 
     // 1. Primary path: Native Postgres Hybrid RPC (HNSW iterative scan + PT-BR FTS OR-rank + RRF)
     const { data: hybridRows, error: hybridErr } = await supabase.rpc('match_knowledge_chunks_hybrid', {
         query_embedding: queryEmbedding,
-        query_text: cleanQuery,
+        query_text: compactFtsQuery,
         p_tenant_id: tenantId,
         p_agent_id: agentId,
         vector_threshold: vectorThreshold,

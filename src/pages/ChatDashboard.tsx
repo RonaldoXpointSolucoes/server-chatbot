@@ -31,6 +31,11 @@ import { invokeBaileysAction, getInstanceApiUrl } from '../services/whatsappEngi
 import { shouldPreserveHumanAiPauseOnResolve } from '../utils/aiPause.mjs';
 import { isLocalContactAiPaused, isTemporaryPauseUiExpired } from '../utils/bulkAiResume.mjs';
 import { shouldIgnoreRapidStatusAction } from '../utils/conversationFieldUpdate.mjs';
+import {
+  buildTenantInstanceTokenSet,
+  isContactValidForActiveTenant,
+  filterInstancesForActiveTenant
+} from '../utils/tenantChatIsolation.mjs';
 import clsx from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { supabase } from '../services/supabase';
@@ -609,7 +614,9 @@ export default function ChatDashboard() {
         const cached = localStorage.getItem(`cached_available_instances_${tid}`);
         if (cached) {
           const parsed = JSON.parse(cached);
-          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            return filterInstancesForActiveTenant(parsed, tid);
+          }
         }
       }
     } catch (_) {}
@@ -769,12 +776,16 @@ export default function ChatDashboard() {
     fetchTenantLabels: state.fetchTenantLabels,
   })));
 
-  const currentTenantId = typeof window !== 'undefined' ? (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id')) : null;
+  const currentTenantId = tenantInfo?.id || (typeof window !== 'undefined' ? (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id')) : null);
   const [isScheduleMessageModalOpen, setIsScheduleMessageModalOpen] = useState(false);
   const [editingScheduledMessage, setEditingScheduledMessage] = useState<ScheduledMessageRow | null>(null);
   const tenantInstances = React.useMemo(() => {
-    return availableInstancesList.filter(inst => !currentTenantId || inst.tenant_id === currentTenantId);
-  }, [availableInstancesList, currentTenantId]);
+    return filterInstancesForActiveTenant(availableInstancesList, currentTenantId, tenantInfo?.evolution_api_instance);
+  }, [availableInstancesList, currentTenantId, tenantInfo?.evolution_api_instance]);
+  const validTenantInstanceTokens = React.useMemo(() => {
+    const sourceInstances = (rawInstances && rawInstances.length > 0) ? rawInstances : tenantInstances;
+    return buildTenantInstanceTokenSet(sourceInstances as any[]);
+  }, [rawInstances, tenantInstances]);
   const hasMultipleInstances = tenantInstances.length > 1;
 
   useEffect(() => {
@@ -2224,7 +2235,7 @@ export default function ChatDashboard() {
 
   // Helper de leitura única de contexto RBAC (evita JSON.parse repetido N vezes em loops de filtros)
   const getRbacRuntimeContext = React.useCallback(() => {
-    const currentTenantId = tenantInfo?.id || (typeof window !== 'undefined' ? (sessionStorage.getItem('current_tenant_id') || localStorage.getItem('current_tenant_id')) : null);
+    const currentTenantId = tenantInfo?.id || (typeof window !== 'undefined' ? (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id')) : null);
     const roleStr = typeof window !== 'undefined' ? (sessionStorage.getItem('current_user_role') || localStorage.getItem('current_user_role')) : null;
     const loggedEmail = typeof window !== 'undefined' ? (sessionStorage.getItem('current_user_email') || localStorage.getItem('current_user_email')) : null;
     const isRonaldo = loggedEmail?.toLowerCase() === 'ronaldo.xpointsolucoes@gmail.com';
@@ -2250,10 +2261,19 @@ export default function ChatDashboard() {
     return { currentTenantId, loggedEmail, isRonaldo, allowedSet, allowedInvalidOrEmpty };
   }, [tenantInfo?.id]);
 
+  const isContactInActiveTenant = React.useCallback((c: any, explicitTenantId?: string | null) => {
+    const resolvedTid = explicitTenantId !== undefined ? explicitTenantId : currentTenantId;
+    return isContactValidForActiveTenant(c, {
+      activeTenantId: resolvedTid,
+      validTenantInstanceTokens,
+      resolveCachedId: (id) => instanceCache.getId(id)
+    });
+  }, [currentTenantId, validTenantInstanceTokens]);
+
   // Helper de validação de Ticket Aberto para a caixa atual
   const isContactOpenTicket = React.useCallback((c: any) => {
-    const { currentTenantId, isRonaldo, allowedSet, allowedInvalidOrEmpty } = getRbacRuntimeContext();
-    if (currentTenantId && c.tenant_id && c.tenant_id !== currentTenantId) {
+    const { currentTenantId: rbacTenantId, isRonaldo, allowedSet, allowedInvalidOrEmpty } = getRbacRuntimeContext();
+    if (!isContactInActiveTenant(c, rbacTenantId)) {
       return false;
     }
 
@@ -2289,7 +2309,7 @@ export default function ChatDashboard() {
     }
 
     return true;
-  }, [getRbacRuntimeContext, connectedInstanceName, isMatchingChannel]);
+  }, [getRbacRuntimeContext, isContactInActiveTenant, connectedInstanceName, isMatchingChannel]);
 
   // Sincroniza o filtro de mensagens estritamente quando o Modo Ticket for alternado pelo usuário
   const prevTicketModeRef = useRef(ticketMode);
@@ -2342,12 +2362,12 @@ export default function ChatDashboard() {
   const pausedChatsCountInChannel = React.useMemo(() => {
     const uniqueKeys = new Set<string>();
     for (const c of contacts) {
-      if (!isMatchingChannel(c) || !isLocalContactAiPaused(c)) continue;
+      if (!isContactInActiveTenant(c) || !isMatchingChannel(c) || !isLocalContactAiPaused(c)) continue;
       const key = getUniquePersonKey(c) || c.id;
       uniqueKeys.add(key);
     }
     return uniqueKeys.size;
-  }, [contacts, isMatchingChannel]);
+  }, [contacts, isContactInActiveTenant, isMatchingChannel]);
 
   const handleOpenBulkResumeAiModal = React.useCallback(() => {
     const resolveToken = (token?: string | null) => {
@@ -2403,23 +2423,20 @@ export default function ChatDashboard() {
     }
 
     const sorted = contacts.filter(c => {
-        // 0) ISOLAMENTO ESTRITO POR EMPRESA / TENANT ATIVO:
-        if (currentTenantId && c.tenant_id && c.tenant_id !== currentTenantId) {
+        // 0) ISOLAMENTO ESTRITO POR EMPRESA / TENANT ATIVO E CAIXAS DA EMPRESA:
+        // Nenhum usuário (nem super-admin / Ronaldo) pode visualizar conversas de caixas pertencentes a outra empresa dentro do workspace atual.
+        if (!isContactValidForActiveTenant(c, {
+            activeTenantId: currentTenantId,
+            validTenantInstanceTokens: validRawInstTokens.size > 0 ? validRawInstTokens : validTenantInstanceTokens,
+            resolveCachedId: (id) => instanceCache.getId(id)
+        })) {
             return false;
         }
 
         const instanceIdFromId = c.id.includes('_') ? c.id.split('_')[1] : null;
         const effectiveInstId = instanceIdFromId || c.instance_id || connectedInstanceName;
 
-        // Se houver caixas válidas carregadas para a empresa ativa (rawInstances), garantir que a conversa pertence a uma dessas caixas
-        if (validRawInstTokens.size > 0 && effectiveInstId && effectiveInstId !== 'default') {
-            const resolvedEffUuid = instanceCache.getId(effectiveInstId) || effectiveInstId;
-            if (!validRawInstTokens.has(effectiveInstId) && !validRawInstTokens.has(resolvedEffUuid) && !isRonaldo) {
-                return false;
-            }
-        }
-
-        // --- PROTEÇÃO RIGOROSA RONALDO-WEB ---
+        // --- PROTEÇÃO RIGOROSA RONALDO-WEB (RBAC dentro da própria empresa dona da caixa) ---
         if (!isRonaldo) {
             if (effectiveInstId === '5c78d358-d449-41c4-b396-a04ab20a39e4') return false;
             if (allowedInvalidOrEmpty) return false;
@@ -3766,27 +3783,29 @@ export default function ChatDashboard() {
     return () => window.removeEventListener('click', closeCb);
   }, []);
 
-  // Seleção estrita de chat ativo garantindo isolamento absoluto por caixa comercial (activeChannelFilter)
+  // Seleção estrita de chat ativo garantindo isolamento absoluto por empresa ativa e caixa comercial (activeChannelFilter)
   const activeChat = useMemo(() => {
     if (!activeChatId) return null;
 
+    const scopedContacts = contacts.filter(c => isContactInActiveTenant(c));
+
     // 1. Prioridade: correspondência exata de ID (composto ou simples) que satisfaça a caixa ativa selecionada
-    let found = contacts.find(c => (c.id === activeChatId || c.conv_id === activeChatId) && isMatchingChannel(c));
+    let found = scopedContacts.find(c => (c.id === activeChatId || c.conv_id === activeChatId) && isMatchingChannel(c));
 
     // 2. Fallback: correspondência por realContactId MAS ESTRITAMENTE DENTRO DA CAIXA ATIVA SELECIONADA
     if (!found) {
       const realId = getRealContactId(activeChatId);
-      found = contacts.find(c => getRealContactId(c.id) === realId && isMatchingChannel(c));
+      found = scopedContacts.find(c => getRealContactId(c.id) === realId && isMatchingChannel(c));
     }
 
-    // 3. Somente se activeChannelFilter estiver em 'all' ou não configurado, aceita correspondência global
+    // 3. Somente se activeChannelFilter estiver em 'all' ou não configurado, aceita correspondência global (ainda restrita à empresa ativa)
     if (!found && (!activeChannelFilter || activeChannelFilter === 'all')) {
-      found = contacts.find(c => c.id === activeChatId || c.conv_id === activeChatId)
-        || contacts.find(c => getRealContactId(c.id) === getRealContactId(activeChatId));
+      found = scopedContacts.find(c => c.id === activeChatId || c.conv_id === activeChatId)
+        || scopedContacts.find(c => getRealContactId(c.id) === getRealContactId(activeChatId));
     }
 
     return found || null;
-  }, [contacts, activeChatId, isMatchingChannel, activeChannelFilter]);
+  }, [contacts, activeChatId, isMatchingChannel, activeChannelFilter, isContactInActiveTenant]);
 
   // Efeito protetor: se activeChatId foi definido mas não pertence à caixa atual, limpa a seleção para evitar resíduo fantasma
   useEffect(() => {
@@ -3910,6 +3929,7 @@ export default function ChatDashboard() {
     const checkUrlNotificationParams = () => {
       if (typeof window === 'undefined') return;
       const params = new URLSearchParams(window.location.search);
+      const tenantIdParam = params.get('tenant') || params.get('tenantId');
       const conversationId = params.get('conversation');
       const instanceId = params.get('instance');
       const contactId = params.get('contactId');
@@ -3917,7 +3937,7 @@ export default function ChatDashboard() {
       const contactName = params.get('contactName');
 
       if (conversationId || contactId || contactPhone) {
-        const dedupKey = `url_${conversationId || ''}_${instanceId || ''}_${contactId || ''}_${contactPhone || ''}`;
+        const dedupKey = `url_${tenantIdParam || ''}_${conversationId || ''}_${instanceId || ''}_${contactId || ''}_${contactPhone || ''}`;
         // Limpa os parâmetros da URL imediatamente para não reexecutar em reloads futuros
         const cleanUrl = window.location.pathname;
         window.history.replaceState({}, document.title, cleanUrl);
@@ -3925,6 +3945,7 @@ export default function ChatDashboard() {
         if (lastHandledNotifRef.current !== dedupKey) {
           lastHandledNotifRef.current = dedupKey;
           useChatStore.getState().openConversationFromNotification({
+            tenantId: tenantIdParam,
             conversationId,
             instanceId,
             contactId,
@@ -4375,34 +4396,31 @@ export default function ChatDashboard() {
 
     const loadAllowedInstances = async () => {
       try {
-        const tenantId = localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id') || useChatStore.getState().tenantInfo?.id;
+        const tenantId = useChatStore.getState().tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
         if (!tenantId) return;
 
-        // 1. Buscar informações da empresa logada para ver seu grupo econômico
+        // 1. Buscar apenas informações da empresa ativa (ISOLAMENTO ESTRITO: não misturar caixas de outras empresas do mesmo economic_group_id)
         const { data: currentComp } = await supabase
           .from('companies')
-          .select('id, economic_group_id')
+          .select('id, evolution_api_instance')
           .eq('id', tenantId)
           .maybeSingle();
 
-        let allowedTenants = [tenantId];
+        // 2. Buscar estritamente as instâncias pertencentes à empresa ativa
+        let instQuery = supabase
+          .from('whatsapp_instances')
+          .select('id, display_name, color, status, tenant_id, ticket_mode, hide_ticket_modal, api_key, phone_number, settings');
 
-        if (currentComp?.economic_group_id) {
-          const { data: groupCompanies } = await supabase
-            .from('companies')
-            .select('id')
-            .eq('economic_group_id', currentComp.economic_group_id);
-          
-          if (groupCompanies && groupCompanies.length > 0) {
-            allowedTenants = groupCompanies.map(c => c.id);
-          }
+        if (currentComp?.evolution_api_instance) {
+          instQuery = instQuery.or(`tenant_id.eq.${tenantId},id.eq.${currentComp.evolution_api_instance}`);
+        } else {
+          instQuery = instQuery.eq('tenant_id', tenantId);
         }
 
-        // 2. Buscar instâncias pertencentes ao grupo econômico
-        const { data, error: instError } = await supabase
-          .from('whatsapp_instances')
-          .select('id, display_name, color, status, tenant_id, ticket_mode, hide_ticket_modal, api_key, phone_number, settings')
-          .in('tenant_id', allowedTenants);
+        const { data: rawData, error: instError } = await instQuery;
+        const data = rawData
+          ? filterInstancesForActiveTenant(rawData, tenantId, currentComp?.evolution_api_instance)
+          : null;
 
         if (!instError && data) {
           const nameMap: Record<string, string> = {};

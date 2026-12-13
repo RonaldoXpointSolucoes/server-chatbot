@@ -248,6 +248,7 @@ function interceptConsole() {
       (lowerText.includes('[audiotranscriber]') ||
         lowerText.includes('[imageanalyzer]') ||
         lowerText.includes('[documentanalyzer]') ||
+        lowerText.includes('[hybridrag] fallback') ||
         lowerText.includes('gemini_transcription_timeout'));
     const isTimeout =
       !isExternalAiMediaWarn &&

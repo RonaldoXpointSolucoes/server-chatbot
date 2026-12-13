@@ -712,6 +712,49 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.8.0',
+    date: '2026-12-12',
+    summary: 'Isolamento Multi-Tenant Estrito entre Empresas e Caixas, Correção de Leitura de PDFs no Gemini (DocumentAnalyzer), Fallback LID↔PN em Grupos Baileys e Anti-Timeout HybridRAG em Bases 111k+ Chunks (App v8.8.0 / Server v8.5.5)',
+    notes: [
+      {
+        id: 'v8-8-0-strict-multi-tenant-isolation',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title: 'Isolamento Multi-Tenant Estrito de Conversas, Caixas e Notificações entre Empresas',
+        description:
+          'Impede definitivamente que conversas, contatos com mesmo telefone ou caixas WhatsApp de outra empresa do mesmo grupo econômico apareçam ou se mesclem dentro do workspace selecionado (inclusive para super-administradores), com auto-cura imediata de snapshots em cache local e escopo estrito de tenant_id em Realtime, deep-links de notificação e histórico de mensagens.'
+      },
+      {
+        id: 'v8-8-0-document-analyzer-gemini-v1beta-fix',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title: 'Correção da Interpretação Multimodal de PDFs e Comprovantes no DocumentAnalyzer',
+        description:
+          'Normalização estrita do payload { contents } enviado ao SDK @google/generative-ai (eliminando falhas HTTP 400 Invalid JSON payload em PDFs como comprovantes e e-tickets), além de cache de cooldown de 12h para modelos indisponíveis no DocumentAnalyzer, ImageAnalyzer e AudioTranscriber.'
+      },
+      {
+        id: 'v8-8-0-baileys-ts-lid-group-senderkey',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title: 'Sincronização LID↔PN de SenderKey em Grupos nos Fontes TypeScript do Baileys',
+        description:
+          'Portabilidade completa do fallback de SenderKey por participantAlt (LID↔PN) em mensagens skmsg de grupo, acionamento nativo de retry receipt e serialização limpa de erros Signal diretamente nos fontes TypeScript compilados pelo container Docker.'
+      },
+      {
+        id: 'v8-8-0-hybrid-rag-hnsw-timeout-and-gateway-backoff',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title: 'Otimização Anti-Timeout do HybridRAG (111k+ Chunks) & Backoff Progressivo no API Gateway',
+        description:
+          'Separação do filtro vector_threshold da busca top-K HNSW com limite max_scan_tuples=5000 e compactação de termos FTS para eliminar statement timeout no PostgreSQL, somada a backoff progressivo (1h ➔ 4h ➔ 12h ➔ 24h) para conter logs repetitivos de integrações PDV externas desconectadas ou com API Key inválida.'
+      }
+    ]
+  },
+  {
     version: '8.7.9',
     date: '2026-12-10',
     summary: 'Blindagem Definitiva Anti-Saudação Duplicada (Luna IA + FlowEngine + Idempotência Pós-Timeout), Proteção de Conversas Históricas no SnoozeManager e Otimização de Busca Global FTS (App v8.7.9 / Server v8.5.4)',

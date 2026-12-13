@@ -351,8 +351,33 @@ export const addTransactionCapability = (
 						logger.trace({ dbQueries: ctx.dbQueries }, 'transaction completed')
 
 						return result
-					} catch (error) {
-						logger.error({ error }, 'transaction failed, rolling back')
+					} catch (error: any) {
+						const errorMessage = error?.message || String(error)
+						const errorName = error?.name || 'Error'
+						const mutationKeys = Object.keys(ctx.mutations).filter(
+							k => ctx.mutations[k as keyof SignalDataTypeMap] && Object.keys(ctx.mutations[k as keyof SignalDataTypeMap]!).length > 0
+						)
+						const hasCriticalSessionMutations = mutationKeys.some(
+							k => k !== 'lid-mapping'
+						)
+						const isExpectedSignalDecryptMiss =
+							/No session found to decrypt message|No SenderKeyRecord found|No session record|Bad MAC|Invalid PreKey ID|Received message with old counter|Over 2000 messages into the future|InvalidMessageException/i.test(
+								errorMessage
+							)
+
+						if (isExpectedSignalDecryptMiss && !hasCriticalSessionMutations) {
+							logger.debug({ errorMessage, key, rolledBackKeys: mutationKeys }, 'signal transaction aborted on missing/stale session key')
+						} else {
+							logger.error(
+								{
+									errorMessage,
+									errorName,
+									...(error?.stack ? { stack: error.stack } : {}),
+									key
+								},
+								'transaction failed, rolling back'
+							)
+						}
 						throw error
 					} finally {
 						if (txTimer) clearTimeout(txTimer)

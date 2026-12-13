@@ -57,7 +57,12 @@ export const ACCOUNT_RESTRICTED_TEXT = 'Your account has been restricted'
 export const DECRYPTION_RETRY_CONFIG = {
 	maxRetries: 3,
 	baseDelayMs: 100,
-	sessionRecordErrors: ['No session record', 'SessionError: No session record']
+	sessionRecordErrors: [
+		'No session record',
+		'SessionError: No session record',
+		'No session found to decrypt message',
+		'No SenderKeyRecord found for decryption'
+	]
 }
 
 /** NACK reason codes we send to the server (client → server) */
@@ -318,6 +323,7 @@ export const decryptMessageNode = (
 								msgBuffer = await repository.decryptGroupMessage({
 									group: sender,
 									authorJid: author,
+									authorAltJid: fullMessage.key.participantAlt ?? undefined,
 									msg: content
 								})
 								break
@@ -361,13 +367,22 @@ export const decryptMessageNode = (
 						const errorContext = {
 							key: fullMessage.key,
 							err,
+							errMessage: err?.message || String(err),
 							messageType: tag === 'plaintext' ? 'plaintext' : attrs.type,
 							sender,
 							author,
 							isSessionRecordError: isSessionRecordError(err)
 						}
 
-						logger.error(errorContext, 'failed to decrypt message')
+						if (errorContext.isSessionRecordError) {
+							if ((fullMessage.retryCount || 0) >= 2) {
+								logger.warn(errorContext, 'failed to decrypt message after retry (missing signal session)')
+							} else {
+								logger.debug(errorContext, 'missing signal session for incoming message, scheduling retry receipt')
+							}
+						} else {
+							logger.error(errorContext, 'failed to decrypt message')
+						}
 
 						fullMessage.messageStubType = proto.WebMessageInfo.StubType.CIPHERTEXT
 						fullMessage.messageStubParameters = [err.message.toString()]

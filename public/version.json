@@ -1,5 +1,5 @@
 {
-  "version": "8.7.9",
-  "buildDate": "2026-12-10T22:20:56.498Z",
-  "summary": "Blindagem Definitiva Anti-Saudação Duplicada (Luna IA + FlowEngine + Idempotência Pós-Timeout), Proteção de Conversas Históricas no SnoozeManager e Otimização de Busca Global FTS (App v8.7.9 / Server v8.5.4)"
+  "version": "8.8.0",
+  "buildDate": "2026-12-13T00:26:53.866Z",
+  "summary": "Isolamento Multi-Tenant Estrito entre Empresas e Caixas, Correção de Leitura de PDFs no Gemini (DocumentAnalyzer), Fallback LID↔PN em Grupos Baileys e Anti-Timeout HybridRAG em Bases 111k+ Chunks (App v8.8.0 / Server v8.5.5)"
 }

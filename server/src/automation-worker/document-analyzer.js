@@ -14,6 +14,61 @@ const MAX_GEMINI_PDF_INLINE_BYTES = 8 * 1024 * 1024;
 const MAX_EXTRACTED_TEXT_CHARS = 18000;
 const DOCUMENT_FETCH_TIMEOUT_MS = 20000;
 const GEMINI_DOCUMENT_TIMEOUT_MS = 32000;
+const MODEL_NOT_FOUND_COOLDOWN_MS = 12 * 60 * 60 * 1000;
+const MODEL_DEGRADED_COOLDOWN_MS = 45 * 1000;
+const documentModelNotFoundUntil = new Map();
+const documentModelDegradedUntil = new Map();
+
+export function resetDocumentAnalyzerModelState() {
+    documentModelNotFoundUntil.clear();
+    documentModelDegradedUntil.clear();
+}
+
+function resolveOrderedDocumentModels(candidates = []) {
+    const now = Date.now();
+    const available = candidates.filter((m) => (documentModelNotFoundUntil.get(m) || 0) <= now);
+    const pool = available.length > 0 ? available : [...candidates];
+    const healthy = [];
+    const degraded = [];
+    for (const modelName of pool) {
+        if ((documentModelDegradedUntil.get(modelName) || 0) > now) {
+            degraded.push(modelName);
+        } else {
+            healthy.push(modelName);
+        }
+    }
+    return [...healthy, ...degraded];
+}
+
+/**
+ * Normaliza o input para `model.generateContent(...)` do SDK `@google/generative-ai`.
+ * Quando o chamador monta `[{ role: 'user', parts: [...] }]` (Content[]), o SDK legado interpreta
+ * qualquer `Array` cru como `Part[]`, gerando `contents[0].parts[0] = { role, parts }` e HTTP 400.
+ * Encapsular sempre em `{ contents: [...] }` garante contrato estrito com o endpoint v1beta.
+ */
+export function normalizeGeminiGenerateContentRequest(input) {
+    if (!input) return input;
+    if (!Array.isArray(input) && typeof input === 'object' && Array.isArray(input.contents)) {
+        return input;
+    }
+    if (Array.isArray(input)) {
+        const isContentArray = input.some(
+            (item) => item && typeof item === 'object' && ('role' in item || Array.isArray(item.parts))
+        );
+        if (isContentArray) {
+            return { contents: input };
+        }
+        return {
+            contents: [{ role: 'user', parts: input }]
+        };
+    }
+    if (typeof input === 'string') {
+        return {
+            contents: [{ role: 'user', parts: [{ text: input }] }]
+        };
+    }
+    return input;
+}
 
 const TEXT_EXTENSIONS = new Set(['txt', 'csv', 'tsv', 'json', 'xml', 'md', 'markdown', 'log', 'vcf', 'yaml', 'yml', 'html', 'htm']);
 const OFFICE_XML_EXTENSIONS = new Set(['docx', 'xlsx', 'pptx', 'odt', 'ods']);
@@ -254,13 +309,18 @@ async function generateDocumentAnalysisWithFallback({
     contents,
     mimeType,
     fileName,
-    generateContentFn
+    generateContentFn,
+    genAiFactory = null
 }) {
     const isMockFn = typeof generateContentFn === 'function';
-    const genAI = isMockFn ? null : new GoogleGenerativeAI(geminiKey);
-    const effectiveCandidates = isMockFn
+    const genAI = isMockFn
+        ? null
+        : (typeof genAiFactory === 'function' ? genAiFactory(geminiKey) : new GoogleGenerativeAI(geminiKey));
+    const rawCandidates = isMockFn
         ? modelCandidates
         : Array.from(new Set([...modelCandidates, 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']));
+    const effectiveCandidates = isMockFn ? rawCandidates : resolveOrderedDocumentModels(rawCandidates);
+    const sdkRequest = normalizeGeminiGenerateContentRequest(contents);
     let lastErr = null;
 
     for (const modelName of effectiveCandidates) {
@@ -270,7 +330,7 @@ async function generateDocumentAnalysisWithFallback({
             const rawResult = await Promise.race([
                 isMockFn
                     ? generateContentFn({ contents, mimeType, fileName, model: modelName, modelName })
-                    : genAI.getGenerativeModel({ model: modelName }).generateContent(contents, { signal: abortController.signal }),
+                    : genAI.getGenerativeModel({ model: modelName }).generateContent(sdkRequest, { signal: abortController.signal }),
                 new Promise((_, reject) => {
                     timeoutHandle = setTimeout(() => {
                         try { abortController.abort(); } catch (_) {}
@@ -284,6 +344,7 @@ async function generateDocumentAnalysisWithFallback({
                     : (rawResult?.response?.text?.() || rawResult?.text || '')
             ).trim();
             if (rawText) {
+                documentModelDegradedUntil.delete(modelName);
                 return { text: rawText, modelUsed: modelName };
             }
         } catch (err) {
@@ -291,6 +352,16 @@ async function generateDocumentAnalysisWithFallback({
             const msg = String(err?.message || err || '');
             const isAuth = /401|403|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg);
             if (isAuth) throw err;
+            if (/Invalid JSON payload received|Unknown name/i.test(msg)) {
+                throw err;
+            }
+            if (!isMockFn && /404|NOT_FOUND|is not found/i.test(msg)) {
+                documentModelNotFoundUntil.set(modelName, Date.now() + MODEL_NOT_FOUND_COOLDOWN_MS);
+                continue;
+            }
+            if (!isMockFn && /503|429|500|502|504|UNAVAILABLE|high demand|RESOURCE_EXHAUSTED|GEMINI_DOCUMENT_TIMEOUT|fetch failed|ETIMEDOUT|ECONNRESET/i.test(msg)) {
+                documentModelDegradedUntil.set(modelName, Date.now() + MODEL_DEGRADED_COOLDOWN_MS);
+            }
         } finally {
             clearTimeout(timeoutHandle);
         }
@@ -313,6 +384,7 @@ export async function analyzeDocumentWithGemini({
     caption = '',
     fetchFn = fetch,
     generateContentFn = null,
+    genAiFactory = null,
     logger = console
 }) {
     if (!documentBuffer && !mediaUrl) return null;
@@ -346,7 +418,7 @@ export async function analyzeDocumentWithGemini({
                 : '\nObservação: Pouco ou nenhum texto selecionável foi extraído diretamente; leia visualmente o arquivo anexo.'
         ].filter(Boolean).join('\n');
 
-        const canUseGemini = Boolean(geminiKey || generateContentFn) && (Boolean(extractedText) || canSendInlineBinary);
+        const canUseGemini = Boolean(geminiKey || generateContentFn || genAiFactory) && (Boolean(extractedText) || canSendInlineBinary);
         if (canUseGemini) {
             const parts = [{ text: headerContext }];
             if (canSendInlineBinary) {
@@ -365,7 +437,8 @@ export async function analyzeDocumentWithGemini({
                     contents: [{ role: 'user', parts }],
                     mimeType: effectiveMime,
                     fileName,
-                    generateContentFn
+                    generateContentFn,
+                    genAiFactory
                 });
                 if (text) {
                     return {

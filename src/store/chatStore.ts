@@ -175,6 +175,15 @@ import {
   applyBulkResumeToLocalContacts,
   applyBulkUndoToLocalContacts
 } from '../utils/bulkAiResume.mjs';
+import {
+  buildTenantInstanceTokenSet,
+  isInstanceOwnedByTenantTokens,
+  canAcceptIncomingContactForTenant,
+  canMergeExistingWithIncomingContact,
+  shouldAcceptNotificationForActiveTenant,
+  filterInstancesForActiveTenant,
+  sanitizeContactsForActiveTenant
+} from '../utils/tenantChatIsolation.mjs';
 
 const triggerBackendCancelAiImmediately = (
   tenantId: string | undefined,
@@ -597,6 +606,15 @@ export const instanceCache = {
     if (!identifier) return null;
     if (identifier.includes('-')) return identifier;
     return this.byName[identifier.toLowerCase()] || null;
+  },
+
+  clear() {
+    this.byName = {};
+    this.byId = {};
+    this.apiKeys = {};
+    this.phoneNumbers = {};
+    this.settings = {};
+    this.ticketConfig = {};
   }
 };
 
@@ -706,20 +724,14 @@ export const resolveInstanceUuid = async (tenantId: string, rawIdentifier: strin
   if (cachedId) return cachedId;
 
   try {
-    let { data } = await supabase
+    let instQuery = supabase
       .from('whatsapp_instances')
       .select('id, display_name, whatsapp_name, api_key, phone_number')
-      .eq('tenant_id', tenantId)
-      .or(`display_name.eq.${identifier},whatsapp_name.eq.${identifier}`)
-      .limit(1);
-    if (!data || data.length === 0) {
-      const fallbackRes = await supabase
-        .from('whatsapp_instances')
-        .select('id, display_name, whatsapp_name, api_key, phone_number')
-        .or(`display_name.eq.${identifier},whatsapp_name.eq.${identifier}`)
-        .limit(1);
-      data = fallbackRes.data;
+      .or(`display_name.eq.${identifier},whatsapp_name.eq.${identifier}`);
+    if (tenantId) {
+      instQuery = instQuery.eq('tenant_id', tenantId);
     }
+    const { data } = await instQuery.limit(1);
     if (data && data.length > 0) {
       const inst = data[0];
       instanceCache.set(inst.id, inst.display_name || inst.whatsapp_name || '', inst.api_key || '', inst.phone_number || '');
@@ -998,6 +1010,7 @@ interface ChatState {
   notificationJumpToast: { contactName: string; instanceName: string; timestamp: number } | null;
   setNotificationJumpToast: (toast: { contactName: string; instanceName: string; timestamp: number } | null) => void;
   openConversationFromNotification: (payload: {
+    tenantId?: string | null;
     conversationId?: string | null;
     instanceId?: string | null;
     instanceName?: string | null;
@@ -3379,6 +3392,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   openConversationFromNotification: async (payload) => {
     const {
+      tenantId: payloadTenantId,
       conversationId,
       instanceId: rawInstanceId,
       contactId: rawContactId,
@@ -3388,22 +3402,56 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     if (!conversationId && !rawContactId && !contactPhone) return false;
 
+    const initialState = get();
+    const activeTenantId =
+      initialState.tenantInfo?.id ||
+      (typeof window !== 'undefined'
+        ? (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id'))
+        : null);
+    const initialValidTokens = buildTenantInstanceTokenSet(initialState.rawInstances || []);
+
+    if (
+      !shouldAcceptNotificationForActiveTenant({
+        activeTenantId,
+        payloadTenantId,
+        targetInstanceId: rawInstanceId,
+        validTenantInstanceTokens: initialValidTokens,
+        resolveCachedId: (id) => instanceCache.getId(id)
+      })
+    ) {
+      console.warn('[openConversationFromNotification] Bloqueando notificação pertencente a outra empresa/caixa fora do workspace ativo.', {
+        activeTenantId,
+        payloadTenantId,
+        rawInstanceId
+      });
+      return false;
+    }
+
     set({ isOpeningNotificationChat: true });
 
     try {
       const state = get();
+      const tenantId =
+        state.tenantInfo?.id ||
+        activeTenantId ||
+        (typeof window !== 'undefined'
+          ? (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id'))
+          : null);
       let resolvedConv: any = null;
       let resolvedContact: any = null;
       let targetInstanceId: string | null = rawInstanceId || null;
       let targetContactId: string | null = rawContactId ? getRealContactId(rawContactId) : null;
 
-      // 1. Se temos conversationId, buscamos a conversa no Supabase junto com o contato
+      // 1. Se temos conversationId, buscamos a conversa no Supabase estritamente escopada ao tenantId ativo
       if (conversationId) {
-        const { data: convData } = await supabase
+        let convByIdQuery = supabase
           .from('conversations')
           .select('*, conversation_labels(tenant_labels(*)), contact:contacts(*)')
-          .eq('id', conversationId)
-          .maybeSingle();
+          .eq('id', conversationId);
+        if (tenantId) {
+          convByIdQuery = convByIdQuery.eq('tenant_id', tenantId);
+        }
+        const { data: convData } = await convByIdQuery.maybeSingle();
 
         if (convData) {
           resolvedConv = convData;
@@ -3412,20 +3460,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
           if (convData.contact) {
             resolvedContact = Array.isArray(convData.contact) ? convData.contact[0] : convData.contact;
           }
+        } else if (!rawContactId && !contactPhone) {
+          // Conversa não pertence à empresa ativa
+          set({ isOpeningNotificationChat: false });
+          return false;
         }
       }
 
-      // 2. Se ainda não temos o contato completo do banco, buscamos por targetContactId ou contactPhone
-      const tenantId = state.tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
+      // 2. Se ainda não temos o contato completo do banco, buscamos por targetContactId ou contactPhone (escopado ao tenantId)
       if (!resolvedContact && targetContactId) {
-        const { data: cData } = await supabase
+        let contactByIdQuery = supabase
           .from('contacts')
           .select('*')
-          .eq('id', targetContactId)
-          .maybeSingle();
+          .eq('id', targetContactId);
+        if (tenantId) {
+          contactByIdQuery = contactByIdQuery.eq('tenant_id', tenantId);
+        }
+        const { data: cData } = await contactByIdQuery.maybeSingle();
         if (cData) {
           resolvedContact = cData;
           targetInstanceId = targetInstanceId || cData.instance_id || null;
+        } else {
+          // targetContactId informado na notificação pertence a outra empresa: zera para não injetar registro cruzado
+          targetContactId = null;
         }
       }
 
@@ -3440,14 +3497,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
             .ilike('phone', `%${last8}%`)
             .limit(5);
           if (cList && cList.length > 0) {
-            resolvedContact = cList.find((c: any) => !targetInstanceId || c.instance_id === targetInstanceId) || cList[0];
+            const validTokensNow = buildTenantInstanceTokenSet(get().rawInstances || []);
+            const safeTargetInst =
+              targetInstanceId && isInstanceOwnedByTenantTokens(targetInstanceId, validTokensNow, (id) => instanceCache.getId(id))
+                ? targetInstanceId
+                : null;
+            targetInstanceId = safeTargetInst;
+            resolvedContact = cList.find((c: any) => !safeTargetInst || c.instance_id === safeTargetInst) || cList[0];
             targetContactId = resolvedContact.id;
             targetInstanceId = targetInstanceId || resolvedContact.instance_id || null;
           }
         }
       }
 
-      // 3. Se tínhamos contato mas não tínhamos a conversa, busca a conversa mais recente
+      // 3. Se tínhamos contato mas não tínhamos a conversa, busca a conversa mais recente na empresa ativa
       if (!resolvedConv && targetContactId) {
         let convQ = supabase
           .from('conversations')
@@ -3455,6 +3518,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           .eq('contact_id', targetContactId)
           .order('last_message_at', { ascending: false })
           .limit(1);
+        if (tenantId) {
+          convQ = convQ.eq('tenant_id', tenantId);
+        }
         if (targetInstanceId) {
           convQ = convQ.eq('instance_id', targetInstanceId);
         }
@@ -3463,6 +3529,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
           resolvedConv = convFallback;
           targetInstanceId = convFallback.instance_id || targetInstanceId;
         }
+      }
+
+      // Validação final de fronteira Multi-Tenant antes de injetar qualquer contato/caixa no estado ativo
+      const finalValidTokens = buildTenantInstanceTokenSet(get().rawInstances || []);
+      if (
+        !shouldAcceptNotificationForActiveTenant({
+          activeTenantId: tenantId,
+          payloadTenantId,
+          conversationTenantId: resolvedConv?.tenant_id,
+          contactTenantId: resolvedContact?.tenant_id,
+          targetInstanceId,
+          validTenantInstanceTokens: finalValidTokens,
+          resolveCachedId: (id) => instanceCache.getId(id)
+        })
+      ) {
+        console.warn('[openConversationFromNotification] Conversa/caixa resolvida não pertence à empresa ativa. Abortando injeção.', {
+          tenantId,
+          convTenant: resolvedConv?.tenant_id,
+          contactTenant: resolvedContact?.tenant_id,
+          targetInstanceId
+        });
+        set({ isOpeningNotificationChat: false });
+        return false;
       }
 
       // Fallback local caso offline ou falha de rede
@@ -6024,6 +6113,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   upsertContactLocally: (contact) => {
+    // ISOLAMENTO MULTI-TENANT ESTRITO: Impede que contatos/conversas de outra empresa ou caixa estrangeira entrem ou mesclem na store
+    const currentSnapshot = get();
+    const activeTenantId =
+      currentSnapshot.tenantInfo?.id ||
+      (typeof window !== 'undefined'
+        ? (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id'))
+        : null);
+    const validTenantTokens = buildTenantInstanceTokenSet(currentSnapshot.rawInstances || []);
+    if (
+      !canAcceptIncomingContactForTenant(contact as any, {
+        activeTenantId,
+        validTenantInstanceTokens: validTenantTokens,
+        resolveCachedId: (id) => instanceCache.getId(id)
+      })
+    ) {
+      return;
+    }
+
     // RBAC: Se o usuário não possui acesso à caixa (instance_id), ignora o contato
     if (contact.instance_id && !hasUserAccessToInstance(contact.instance_id)) {
       return;
@@ -6037,6 +6144,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
 
     set((state) => {
+      const stateActiveTenantId =
+        state.tenantInfo?.id ||
+        activeTenantId;
       // 1. Resolvemos os dois principais identificadores unicos independentes (JID ou Telefone Formatado/Puro)
       const contactPhoneMatch = contact.phone || (contact.whatsapp_jid ? contact.whatsapp_jid.split('@')[0] : null);
       const realContactId = getRealContactId(contact.id);
@@ -6052,6 +6162,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       let foundAny = false;
       const updatedContacts = state.contacts.map((c) => {
+        if (!canMergeExistingWithIncomingContact(c as any, contact as any, stateActiveTenantId)) {
+          return c;
+        }
         const cRealId = getRealContactId(c.id);
         const cCompositeInst = (c.id && c.id.includes('_') && c.id.split('_')[1] !== 'default') ? c.id.split('_')[1] : null;
         const cInst = cCompositeInst || c.instance_id;
@@ -6059,7 +6172,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ? contact.id.split('_')[1]
           : contact.instance_id;
         // Se for um UPDATE genérico da tabela `contacts` (sem ID composto e sem conv_id), atualiza os metadados do contato
-        // em todas as caixas existentes dele, MAS preservando estritamente o `instance_id` de cada caixa!
+        // em todas as caixas existentes dele NA MESMA EMPRESA, MAS preservando estritamente o `instance_id` e `tenant_id`!
         const sameInst = !isCompositePayload || !cInst || !targetInst || cInst === 'default' || targetInst === 'default' || cInst === targetInst;
 
         const isMatch = sameInst && (
@@ -6096,6 +6209,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ...c,
             ...contact,
             id: finalId,
+            tenant_id: c.tenant_id || contact.tenant_id || stateActiveTenantId || undefined,
             instance_id: preservedBoxInstanceId !== 'default' ? preservedBoxInstanceId : (contact.instance_id || c.instance_id || null),
             custom_name: finalCustomName,
             name: finalName,
@@ -7650,16 +7764,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const rawSnapshot = localStorage.getItem(contactsCacheKey);
         const parsedSnapshot = rawSnapshot ? JSON.parse(rawSnapshot) : null;
         if (Array.isArray(parsedSnapshot) && parsedSnapshot.length > 0) {
-          const hydratedSnapshot = parsedSnapshot.map((c: any) => ({
-            ...c,
-            messages: Array.isArray(c.messages)
-              ? c.messages.map((m: any) => ({
-                  ...m,
-                  timestamp: m?.timestamp ? new Date(m.timestamp) : new Date()
-                }))
-              : []
-          }));
-          set({ contacts: hydratedSnapshot });
+          const snapshotValidTokens = buildTenantInstanceTokenSet(get().rawInstances || []);
+          const hydratedSnapshot = sanitizeContactsForActiveTenant(
+            parsedSnapshot.map((c: any) => ({
+              ...c,
+              messages: Array.isArray(c.messages)
+                ? c.messages.map((m: any) => ({
+                    ...m,
+                    timestamp: m?.timestamp ? new Date(m.timestamp) : new Date()
+                  }))
+                : []
+            })),
+            {
+              activeTenantId: tenant.id,
+              validTenantInstanceTokens: snapshotValidTokens,
+              resolveCachedId: (id) => instanceCache.getId(id)
+            }
+          );
+          if (hydratedSnapshot.length > 0) {
+            set({ contacts: hydratedSnapshot });
+          }
         }
       } catch (_) {}
     }
@@ -7871,17 +7995,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
         });
 
         set((s) => {
-          const newContacts = [...s.contacts];
+          const validTenantTokens = buildTenantInstanceTokenSet(s.rawInstances || []);
+          const newContacts = sanitizeContactsForActiveTenant([...s.contacts], {
+            activeTenantId: tenant?.id,
+            validTenantInstanceTokens: validTenantTokens,
+            resolveCachedId: (id) => instanceCache.getId(id)
+          });
 
           validConvs.forEach(conv => {
             const dbC = validContacts.find(c => c.id === conv.contact_id);
             if (!dbC) return; // Segurança extra
+            if (validTenantTokens.size > 0 && conv.instance_id && !isInstanceOwnedByTenantTokens(conv.instance_id, validTenantTokens, (id) => instanceCache.getId(id))) {
+              return;
+            }
 
             const phoneMatch = dbC.phone || (dbC.whatsapp_jid ? dbC.whatsapp_jid.split('@')[0] : null);
             const effectiveInst = conv.instance_id || dbC.instance_id || 'default';
             const compositeId = dbC.id + '_' + effectiveInst;
 
             const idx = newContacts.findIndex(c => {
+              if (!canMergeExistingWithIncomingContact(c as any, dbC, tenant?.id)) return false;
               if (c.id === compositeId) return true;
               const cInst = c.instance_id || (c.id.includes('_') ? c.id.split('_')[1] : null);
               if (cInst && effectiveInst && cInst !== 'default' && effectiveInst !== 'default' && cInst !== effectiveInst) {
@@ -8206,10 +8339,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       if (tenantData) {
         const previousTenantId = get().tenantInfo?.id;
-        const hadContactsLoaded = (get().contacts || []).length > 0;
+        if (previousTenantId && previousTenantId !== tenantData.id) {
+          instanceCache.clear();
+          messagesMemoryCache.clear();
+          contactUuidCache.clear();
+          conversationMetadataCache.clear();
+          globalSearchCache.clear();
+        }
+        const hadContactsLoaded = previousTenantId === tenantData.id && (get().contacts || []).length > 0;
         writeCachedGlobalAiState(tenantData.id, resolvedTenantAi);
         const curState = get();
         const tenantPatch: any = {};
+        if (previousTenantId && previousTenantId !== tenantData.id) {
+          tenantPatch.contacts = sanitizeContactsForActiveTenant(curState.contacts || [], {
+            activeTenantId: tenantData.id
+          });
+          tenantPatch.rawInstances = [];
+          tenantPatch.activeChatId = null;
+        }
         if (haveTenantFieldsChanged(curState.tenantInfo, tenantData)) {
           tenantPatch.tenantInfo = tenantData;
         }
@@ -8242,7 +8389,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
             instQuery = instQuery.eq('tenant_id', currentTenantId);
           }
 
-          const { data: instances } = await instQuery;
+          const { data: rawFetchedInstances } = await instQuery;
+          const instances = rawFetchedInstances
+            ? filterInstancesForActiveTenant(rawFetchedInstances, currentTenantId, tenantData.evolution_api_instance)
+            : null;
 
           if (instances) {
             const statusUpdates: Record<string, string> = {};
@@ -8262,10 +8412,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 get().setInstanceStatus(inst.id, inst.status);
               }
             });
+            const loadedTenantTokens = buildTenantInstanceTokenSet(instances);
             set(s => {
               const nextPatch: any = {};
               if (haveInstanceListsChanged(s.rawInstances || [], instances)) {
                 nextPatch.rawInstances = instances;
+              }
+              // Auto-cura imediata: assim que rawInstances da empresa ativa é carregado,
+              // remove qualquer card em memória/cache que pertença a uma caixa de outra empresa
+              if (Array.isArray(s.contacts) && s.contacts.length > 0 && loadedTenantTokens.size > 0) {
+                const sanitized = sanitizeContactsForActiveTenant(s.contacts, {
+                  activeTenantId: currentTenantId,
+                  validTenantInstanceTokens: loadedTenantTokens,
+                  resolveCachedId: (id) => instanceCache.getId(id)
+                });
+                if (sanitized.length !== s.contacts.length) {
+                  nextPatch.contacts = sanitized;
+                  if (s.activeChatId && !sanitized.some((c: any) => c.id === s.activeChatId || c.conv_id === s.activeChatId)) {
+                    nextPatch.activeChatId = null;
+                  }
+                }
               }
               const hasStatusDiff = Object.entries(statusUpdates).some(
                 ([instId, st]) => s.instancesStatus[instId] !== st
@@ -8454,6 +8620,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
         const hasValidInstanceId = targetInstanceId && isUuid(targetInstanceId);
 
+        // ISOLAMENTO MULTI-TENANT ESTRITO: Impede carregamento de histórico de caixa ou contato de outra empresa
+        const tenantTokensForHistory = buildTenantInstanceTokenSet(get().rawInstances || []);
+        if (
+          (activeContactObj?.tenant_id && activeContactObj.tenant_id !== tenant.id) ||
+          (hasValidInstanceId &&
+            tenantTokensForHistory.size > 0 &&
+            !isInstanceOwnedByTenantTokens(targetInstanceId, tenantTokensForHistory, (id) => instanceCache.getId(id)))
+        ) {
+          console.warn('[loadHistoricalMessages] Bloqueando carregamento de mensagens de conversa/caixa fora da empresa ativa:', {
+            activeTenant: tenant.id,
+            contactTenant: activeContactObj?.tenant_id,
+            targetInstanceId
+          });
+          return;
+        }
+
         // Se knownConvId pertence a outra instância que não a alvo, ignora-o
         const activeContactInst = getInstanceIdFromContact(activeContactObj?.id || '') || activeContactObj?.instance_id;
         const isConvSameInstance = !hasValidInstanceId || !activeContactInst || activeContactInst === targetInstanceId;
@@ -8531,10 +8713,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
             .order('created_at', { ascending: true })
           : Promise.resolve({ data: [] });
 
-        // Query direta e antecipada de mensagens se knownConvId já for conhecido e da mesma instância (usa índice primário conversation_id + timestamp sem interseção redundante de tenant_id)
+        // Query direta e antecipada de mensagens se knownConvId já for conhecido e da mesma instância (sempre escopada por tenant_id para isolamento estrito)
         const directMsgPromise = (knownConvId && isUuid(knownConvId))
           ? supabase.from('messages')
             .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, media_metadata, raw_payload')
+            .eq('tenant_id', tenant.id)
             .eq('conversation_id', knownConvId)
             .order('timestamp', { ascending: false })
             .limit(80)
@@ -8735,6 +8918,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (rawFetchedMsgs.length === 0 && safeConvIds.length > 0) {
           let msgQuery = supabase.from('messages')
             .select('id, whatsapp_message_id, text_content, sender_type, media_url, message_type, status, timestamp, transcription, media_metadata, raw_payload')
+            .eq('tenant_id', tenant.id)
             .in('conversation_id', convIds);
 
           if (hasValidInstanceId) {
@@ -8964,12 +9148,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const [beforeRes, afterRes] = await Promise.all([
         supabase.from('messages')
           .select('id, whatsapp_message_id, text_content, sender_type, media_url, media_metadata, message_type, status, timestamp, transcription, raw_payload')
+          .eq('tenant_id', tenant.id)
           .eq('conversation_id', conversationId)
           .lte('timestamp', timestampIso)
           .order('timestamp', { ascending: false })
           .limit(30),
         supabase.from('messages')
           .select('id, whatsapp_message_id, text_content, sender_type, media_url, media_metadata, message_type, status, timestamp, transcription, raw_payload')
+          .eq('tenant_id', tenant.id)
           .eq('conversation_id', conversationId)
           .gt('timestamp', timestampIso)
           .order('timestamp', { ascending: true })
@@ -10040,13 +10226,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
 
     const inboxChannelName = `tenant:${tenantId}:inbox`;
+    const channelName = `realtime_chat_${tenantId}`;
     try {
-      const existingInbox = supabase.getChannels().find(c => c.topic === `realtime:${inboxChannelName}`);
-      if (existingInbox) {
-        supabase.removeChannel(existingInbox);
+      // Remove tanto canais duplicados do mesmo tenant quanto eventuais canais órfãos de empresas anteriores
+      for (const ch of [...supabase.getChannels()]) {
+        if (
+          ch.topic === `realtime:${inboxChannelName}` ||
+          ch.topic === `realtime:${channelName}` ||
+          ch.topic.startsWith('realtime:realtime_chat_') ||
+          (ch.topic.startsWith('realtime:tenant:') && ch.topic.endsWith(':inbox'))
+        ) {
+          supabase.removeChannel(ch);
+        }
       }
     } catch (e) {
-      console.warn('[Realtime] Erro ao limpar canal inbox anterior:', e);
+      console.warn('[Realtime] Erro ao limpar canais anteriores:', e);
     }
 
     const inboxChannel = supabase.channel(inboxChannelName);
@@ -10097,17 +10291,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       });
 
-    const channelName = `realtime_chat_${tenantId}`;
-    // HMR fallback: Remove o canal caso já exista no cache do Supabase Client para evitar "cannot add callback after subscribe"
-    try {
-      const existingChannel = supabase.getChannels().find(c => c.topic === `realtime:${channelName}`);
-      if (existingChannel) {
-        supabase.removeChannel(existingChannel);
-      }
-    } catch (e) {
-      console.warn('[Realtime] Erro ao limpar canal anterior:', e);
-    }
-
     const channel = supabase.channel(channelName);
 
     // Escuta novas mensagens e atualizações em tempo real (ex: término de upload de mídia em background)
@@ -10132,6 +10315,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `tenant_id=eq.${tenantId}` }, async (payload) => {
         const m = payload.new as any;
+        const activeRealtimeTenantId =
+          get().tenantInfo?.id ||
+          (typeof window !== 'undefined'
+            ? (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id'))
+            : tenantId);
+        if (m?.tenant_id && activeRealtimeTenantId && m.tenant_id !== activeRealtimeTenantId) {
+          return;
+        }
         // Allow system and automation messages to sync in realtime so they display on screen
 
         let targetContactId = null;
@@ -10159,12 +10350,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
         }
 
-        // 2. Se não achou localmente, busca o contact_id na tabela conversations
+        // 2. Se não achou localmente, busca o contact_id na tabela conversations (escopado ao tenantId)
         if (!targetContactId && m.conversation_id) {
           try {
             const { data: conv } = await supabase
               .from('conversations')
-              .select('contact_id, instance_id')
+              .select('contact_id, instance_id, tenant_id')
+              .eq('tenant_id', tenantId)
               .eq('id', m.conversation_id)
               .maybeSingle();
             if (conv) {
@@ -10183,7 +10375,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           try {
             const { data: conv } = await supabase
               .from('conversations')
-              .select('contact_id, instance_id')
+              .select('contact_id, instance_id, tenant_id')
+              .eq('tenant_id', tenantId)
               .eq('id', m.conversation_id)
               .maybeSingle();
             if (conv) {
@@ -10227,7 +10420,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
         let cData = null;
         if (!targetContactLocally) {
           try {
-            const { data } = await supabase.from('contacts').select('*').eq('id', targetContactId).single();
+            const { data } = await supabase
+              .from('contacts')
+              .select('*')
+              .eq('tenant_id', tenantId)
+              .eq('id', targetContactId)
+              .maybeSingle();
             cData = data;
             if (!cData) return;
           } catch (err) {
@@ -10546,6 +10744,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
                       const notifData = {
                         url: deepUrl,
+                        tenantId,
                         conversationId: m.conversation_id,
                         instanceId: effectiveInstanceId,
                         instanceName: instName || null,
@@ -10689,10 +10888,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
       })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'conversations', filter: `tenant_id=eq.${tenantId}` }, async (payload) => {
         const conv = payload.new as any;
+        const activeRealtimeTenantId = get().tenantInfo?.id || tenantId;
+        if (conv?.tenant_id && activeRealtimeTenantId && conv.tenant_id !== activeRealtimeTenantId) return;
         console.log('[Realtime] Conversation INSERT:', conv);
         if (!conv || !conv.contact_id) return;
         try {
-          const { data: dbContact } = await supabase.from('contacts').select('*').eq('id', conv.contact_id).maybeSingle();
+          const { data: dbContact } = await supabase
+            .from('contacts')
+            .select('*')
+            .eq('tenant_id', tenantId)
+            .eq('id', conv.contact_id)
+            .maybeSingle();
           if (dbContact) {
             const instanceId = conv.instance_id || dbContact.instance_id || 'default';
             const compositeId = `${dbContact.id}_${instanceId}`;
@@ -10717,6 +10923,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
       })
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'conversations', filter: `tenant_id=eq.${tenantId}` }, async (payload) => {
         const conv = payload.new as any;
+        const activeRealtimeTenantId = get().tenantInfo?.id || tenantId;
+        if (conv?.tenant_id && activeRealtimeTenantId && conv.tenant_id !== activeRealtimeTenantId) {
+          return;
+        }
+        const activeTenantTokens = buildTenantInstanceTokenSet(get().rawInstances || []);
+        if (
+          conv?.instance_id &&
+          activeTenantTokens.size > 0 &&
+          !isInstanceOwnedByTenantTokens(conv.instance_id, activeTenantTokens, (id) => instanceCache.getId(id))
+        ) {
+          return;
+        }
 
         // RBAC RIGOROSO: Verifica se o usuário tem acesso a esta caixa antes de exibir/atualizar
         if (conv.instance_id && !hasUserAccessToInstance(conv.instance_id)) {
@@ -10788,7 +11006,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
         if (shouldInjectMissingContact) {
           try {
-            const { data: dbContact } = await supabase.from('contacts').select('*').eq('id', conv.contact_id).maybeSingle();
+            const { data: dbContact } = await supabase
+              .from('contacts')
+              .select('*')
+              .eq('tenant_id', tenantId)
+              .eq('id', conv.contact_id)
+              .maybeSingle();
             if (dbContact) {
               const instanceId = conv.instance_id || dbContact.instance_id || 'default';
               const compositeId = `${dbContact.id}_${instanceId}`;

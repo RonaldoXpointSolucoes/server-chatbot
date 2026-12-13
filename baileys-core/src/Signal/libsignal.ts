@@ -74,14 +74,103 @@ export function makeLibSignalRepository(
 		return { senderName, skdm }
 	}
 
+	const isMissingGroupSenderKeyError = (err: unknown): boolean => {
+		const msg = (err as Error)?.message || String(err || '')
+		return (
+			msg.includes('No session found to decrypt message') ||
+			msg.includes('No SenderKeyRecord found for decryption')
+		)
+	}
+
+	const resolveAlternateGroupAuthorJids = async (authorJid: string, authorAltJid?: string): Promise<string[]> => {
+		const candidates: string[] = []
+		const pushUnique = (jid?: string | null) => {
+			if (jid && jid !== authorJid && !candidates.includes(jid)) {
+				candidates.push(jid)
+			}
+		}
+
+		if (authorAltJid) {
+			try {
+				pushUnique(transferDevice(authorJid, authorAltJid))
+			} catch {}
+			pushUnique(authorAltJid)
+		}
+
+		try {
+			if (isLidUser(authorJid) || isHostedLidUser(authorJid)) {
+				const mappedPn = await lidMapping.getPNForLID(authorJid)
+				if (mappedPn) {
+					try {
+						pushUnique(transferDevice(authorJid, mappedPn))
+					} catch {}
+					pushUnique(mappedPn)
+				}
+			} else if (isPnUser(authorJid) || isHostedPnUser(authorJid)) {
+				const mappedLid = await lidMapping.getLIDForPN(authorJid)
+				if (mappedLid) {
+					try {
+						pushUnique(transferDevice(authorJid, mappedLid))
+					} catch {}
+					pushUnique(mappedLid)
+				}
+			}
+		} catch {}
+
+		return candidates
+	}
+
 	const repository: SignalRepositoryWithLIDStore = {
-		decryptGroupMessage({ group, authorJid, msg }) {
+		decryptGroupMessage({ group, authorJid, authorAltJid, msg }) {
 			const senderName = jidToSignalSenderKeyName(group, authorJid)
 			const cipher = new GroupCipher(storage, senderName)
 
 			// Use transaction to ensure atomicity
 			return parsedKeys.transaction(async () => {
-				return cipher.decrypt(msg)
+				try {
+					return await cipher.decrypt(msg)
+				} catch (primaryErr) {
+					if (!isMissingGroupSenderKeyError(primaryErr)) {
+						throw primaryErr
+					}
+
+					const altJids = await resolveAlternateGroupAuthorJids(authorJid, authorAltJid)
+					const primaryKeyId = senderName.toString()
+					const seenKeyIds = new Set<string>([primaryKeyId])
+
+					for (const altJid of altJids) {
+						let altSenderName: SenderKeyName
+						try {
+							altSenderName = jidToSignalSenderKeyName(group, altJid)
+						} catch {
+							continue
+						}
+
+						const altKeyId = altSenderName.toString()
+						if (seenKeyIds.has(altKeyId)) continue
+						seenKeyIds.add(altKeyId)
+
+						const { [altKeyId]: existingAltKey } = await auth.keys.get('sender-key', [altKeyId])
+						if (!existingAltKey) continue
+
+						try {
+							const plaintext = await new GroupCipher(storage, altSenderName).decrypt(msg)
+							const updatedRecord = await storage.loadSenderKey(altSenderName)
+							await storage.storeSenderKey(senderName, updatedRecord)
+							logger.debug(
+								{ group, authorJid, altJid },
+								'decrypted group skmsg using alternate LID/PN sender-key and migrated key'
+							)
+							return plaintext
+						} catch (altErr) {
+							if (!isMissingGroupSenderKeyError(altErr)) {
+								throw altErr
+							}
+						}
+					}
+
+					throw primaryErr
+				}
 			}, group)
 		},
 		async processSenderKeyDistributionMessage({ item, authorJid }) {
