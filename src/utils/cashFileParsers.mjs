@@ -931,6 +931,10 @@ function parseFechamentoTxt(text) {
     moduleTotals: [],
     waiterSummary: [],
     groupTotals: [],
+    soldProducts: [],
+    soldProductsComplementsCents: 0,
+    soldProductsTotalQty: 0,
+    soldProductsTotalCents: 0,
     comboItemsSummary: [],
     entradasBreakdown: [],
     entradasTotalCents: 0,
@@ -1068,6 +1072,30 @@ function parseFechamentoTxt(text) {
           });
         }
       }
+    } else if (section === 'PRODUTOS_VENDIDOS') {
+      if (!line.startsWith('-') && !line.startsWith('=') && !upper.startsWith('DESCRICAO')) {
+        if (upper.startsWith('COMPLEMENTOS')) {
+          summary.soldProductsComplementsCents = extractTrailingMoney(line);
+        } else if (upper.startsWith('TOTAL QUANT')) {
+          const qm = line.match(/([\d.,]+)\s*$/);
+          if (qm) {
+            const qNum = Number(String(qm[1]).replace(/\./g, '').replace(',', '.'));
+            if (Number.isFinite(qNum)) summary.soldProductsTotalQty = qNum;
+          }
+        } else if (upper.startsWith('TOTAL PRECO')) {
+          summary.soldProductsTotalCents = extractTrailingMoney(line);
+        } else {
+          const spm = line.match(/^(.+?)\s+(\d+(?:[.,]\d+)?)\s+(-?[\d.]+,\d{2})\s*$/);
+          if (spm) {
+            const qtyVal = Number(String(spm[2]).replace(',', '.'));
+            summary.soldProducts.push({
+              name: spm[1].trim(),
+              qty: Number.isFinite(qtyVal) ? qtyVal : 1,
+              totalCents: parseMoneyToCents(spm[3])
+            });
+          }
+        }
+      }
     } else if (section === 'ITENS_COMBO') {
       if (!line.startsWith('-') && !line.startsWith('=') && !upper.startsWith('DESCRICAO') && !upper.startsWith('TOTAL QUANT')) {
         const cm = line.match(/^(.+?)\s+(\d+)\s*$/);
@@ -1187,6 +1215,7 @@ function parseFechamentoTxt(text) {
   summary.endDate = endDate || periodDate;
   summary.startTime = startTime;
   summary.endTime = endTime;
+  summary.rawText = String(text || '');
 
   const warnings = [];
   if (
@@ -1439,6 +1468,7 @@ function parseFechamentoResumoTxt(text) {
   summary.machineName = machineName;
   summary.startTime = startTime;
   summary.endTime = endTime;
+  summary.rawText = String(text || '');
 
   return {
     fileType: 'fechamento_resumo_txt',

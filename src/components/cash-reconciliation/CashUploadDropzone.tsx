@@ -15,7 +15,8 @@ import {
   ChevronUp,
   FolderOpen,
   PlugZap,
-  Download
+  Download,
+  Eye
 } from 'lucide-react';
 
 import {
@@ -30,6 +31,7 @@ import {
 } from '../../types/cashReconciliation';
 import { formatDateBr } from '../../utils/cashReconciliationServiceHelper.mjs';
 import { CashReportCompletenessBanner } from './CashReportCompletenessBanner';
+import { CashRawReportViewerModal } from './CashRawReportViewerModal';
 
 function formatParsedFileSubtitle(parsed: Partial<ParsedCashFileResult>, stat?: CashSourcePeriodStat): string {
   if (parsed.status !== 'ok') {
@@ -204,6 +206,7 @@ export function CashUploadDropzone({
   const [isDragging, setIsDragging] = useState(false);
   const [passwordMap, setPasswordMap] = useState<Record<string, string>>({});
   const [isFilesMenuOpen, setIsFilesMenuOpen] = useState<boolean>(false);
+  const [inspectedFileId, setInspectedFileId] = useState<string | null>(null);
   const prevWrongDayCountRef = useRef<number>(0);
   const prevDuplicateCountRef = useRef<number>(0);
 
@@ -307,6 +310,28 @@ export function CashUploadDropzone({
     setIsDragging(false);
     if (e.dataTransfer?.files?.length) {
       onAddFiles(e.dataTransfer.files);
+    }
+  };
+
+  const handleInspectFileByType = (fileType: string, bankKey?: string) => {
+    const okFiles = files.filter((f) => f?.parsed?.status === 'ok');
+    if (bankKey) {
+      const byBank = okFiles.find(
+        (f) => String((f.parsed?.summary as Record<string, unknown> | undefined)?.bankKey || '') === bankKey
+      );
+      if (byBank) {
+        setInspectedFileId(byBank.id);
+        return;
+      }
+    }
+    const byExactType = okFiles.find((f) => f.parsed?.fileType === fileType);
+    if (byExactType) {
+      setInspectedFileId(byExactType.id);
+      return;
+    }
+    if (fileType === 'extrato_ofx') {
+      const byGen = okFiles.find((f) => f.parsed?.fileType === 'extrato_generico');
+      if (byGen) setInspectedFileId(byGen.id);
     }
   };
 
@@ -594,6 +619,7 @@ export function CashUploadDropzone({
               onToggleRoutineBank={onToggleRoutineBank}
               onToggleRoutineReport={onToggleRoutineReport}
               onAddRoutineBank={onAddRoutineBank}
+              onInspectFileByType={handleInspectFileByType}
             />
           )}
 
@@ -608,11 +634,28 @@ export function CashUploadDropzone({
             const fileStat = duplicateReason
               ? undefined
               : statByFileNameType.get(`${item.fileName}::${parsed.fileType || 'unknown'}`);
+            const canInspect = parsed.status === 'ok';
 
             return (
               <div
                 key={item.id}
-                className={`rounded-xl border backdrop-blur-md p-3 shadow-sm flex flex-col gap-2 ${
+                role={canInspect ? 'button' : undefined}
+                tabIndex={canInspect ? 0 : undefined}
+                onClick={canInspect ? () => setInspectedFileId(item.id) : undefined}
+                onKeyDown={
+                  canInspect
+                    ? (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setInspectedFileId(item.id);
+                        }
+                      }
+                    : undefined
+                }
+                title={canInspect ? `Clique para abrir o relatório real: ${item.fileName}` : undefined}
+                className={`group/filecard rounded-xl border backdrop-blur-md p-3 shadow-sm flex flex-col gap-2 transition-all ${
+                  canInspect ? 'cursor-pointer hover:border-[#00a884] hover:shadow-md' : ''
+                } ${
                   wrongDayReason
                     ? 'animate-cash-wrong-day-blink border-rose-500 bg-rose-500/15 dark:bg-rose-950/30'
                     : duplicateReason
@@ -651,6 +694,12 @@ export function CashUploadDropzone({
                       )}
                       {isPwd && <Lock size={14} className="text-amber-500 shrink-0" />}
                       {isErr && <AlertTriangle size={14} className="text-rose-500 shrink-0" />}
+                      {canInspect && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-[#111b21] border border-slate-200/80 dark:border-[#2a3942] group-hover/filecard:border-[#00a884]/50 group-hover/filecard:text-[#00a884] text-[10px] font-bold text-slate-600 dark:text-[#aebac1] transition-colors">
+                          <Eye size={10} />
+                          Ver Relatório
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs font-semibold text-slate-800 dark:text-[#e9edef] truncate mt-1.5" title={item.fileName}>
                       {item.fileName}
@@ -668,8 +717,11 @@ export function CashUploadDropzone({
 
                   <button
                     type="button"
-                    onClick={() => onRemoveFile(item.id)}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 transition-colors"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemoveFile(item.id);
+                    }}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 transition-colors shrink-0"
                     title="Remover arquivo"
                   >
                     <X size={14} />
@@ -733,6 +785,13 @@ export function CashUploadDropzone({
           </div>
         </div>
       )}
+
+      <CashRawReportViewerModal
+        files={files}
+        selectedFileId={inspectedFileId}
+        onSelectFileId={setInspectedFileId}
+        onClose={() => setInspectedFileId(null)}
+      />
     </div>
   );
 }

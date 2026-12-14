@@ -8,6 +8,7 @@ import {
   Landmark,
   Sparkles,
   RotateCcw,
+  Eye,
   EyeOff
 } from 'lucide-react';
 import {
@@ -33,6 +34,7 @@ interface CashReportCompletenessBannerProps {
   onToggleRoutineBank?: (bankKey: string, enabled: boolean) => void;
   onToggleRoutineReport?: (fileType: string, enabled: boolean) => void;
   onAddRoutineBank?: (bank: { bankCode: string; bankLabel: string; acctLast4?: string }) => void;
+  onInspectFileByType?: (fileType: string, bankKey?: string) => void;
 }
 
 export function CashReportCompletenessBanner({
@@ -41,7 +43,8 @@ export function CashReportCompletenessBanner({
   sourcePeriodStats = [],
   onToggleRoutineBank,
   onToggleRoutineReport,
-  onAddRoutineBank
+  onAddRoutineBank,
+  onInspectFileByType
 }: CashReportCompletenessBannerProps) {
   const [expanded, setExpanded] = useState(false);
 
@@ -155,9 +158,13 @@ export function CashReportCompletenessBanner({
                   return (
                     <div
                       key={lb.bankKey}
+                      onClick={isPresent && onInspectFileByType ? () => onInspectFileByType('extrato_ofx', lb.bankKey) : undefined}
+                      title={isPresent && onInspectFileByType ? 'Clique para visualizar o extrato bancário real enviado' : undefined}
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-bold transition-colors ${
                         isPresent
-                          ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-800 dark:text-emerald-300'
+                          ? `bg-emerald-500/15 border-emerald-500/35 text-emerald-800 dark:text-emerald-300 ${
+                              onInspectFileByType ? 'cursor-pointer hover:border-[#00a884] hover:bg-emerald-500/25' : ''
+                            }`
                           : 'bg-white/85 dark:bg-[#111b21] border-amber-500/40 text-amber-800 dark:text-amber-300'
                       }`}
                     >
@@ -243,10 +250,13 @@ export function CashReportCompletenessBanner({
                 return (
                   <div
                     key={item.fileType}
-                    title={item.hint}
-                    className={`rounded-xl border px-2.5 py-2 flex items-start justify-between gap-2 ${
+                    title={item.present && onInspectFileByType ? `${item.hint} — Clique para abrir o relatório real` : item.hint}
+                    onClick={item.present && onInspectFileByType ? () => onInspectFileByType(item.fileType) : undefined}
+                    className={`rounded-xl border px-2.5 py-2 flex items-start justify-between gap-2 transition-colors ${
                       item.present
-                        ? 'bg-white/90 dark:bg-[#111b21] border-emerald-500/30'
+                        ? `bg-white/90 dark:bg-[#111b21] border-emerald-500/30 ${
+                            onInspectFileByType ? 'cursor-pointer hover:border-[#00a884]' : ''
+                          }`
                         : 'bg-amber-500/5 dark:bg-[#202c33]/80 border-amber-500/30'
                     }`}
                   >
@@ -259,6 +269,9 @@ export function CashReportCompletenessBanner({
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1">
                           <p className="text-[11px] font-bold text-slate-800 dark:text-[#e9edef] truncate">{item.shortLabel}</p>
+                          {item.present && onInspectFileByType && (
+                            <Eye size={11} className="text-[#00a884] shrink-0" />
+                          )}
                           {item.isHabitual && (
                             <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[9px] font-bold">
                               Habitual
@@ -271,7 +284,10 @@ export function CashReportCompletenessBanner({
                     {onToggleRoutineReport && (!item.present || !isReportEnabled) && (
                       <button
                         type="button"
-                        onClick={() => onToggleRoutineReport(item.fileType, !isReportEnabled)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleRoutineReport(item.fileType, !isReportEnabled);
+                        }}
                         className={`px-1.5 py-0.5 rounded-lg border text-[9.5px] font-semibold shrink-0 active:scale-95 transition-all ${
                           isReportEnabled
                             ? 'border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#202c33] hover:border-rose-400 hover:text-rose-600 dark:hover:text-rose-300 text-slate-500 dark:text-[#aebac1]'
@@ -338,12 +354,21 @@ export function CashReportCompletenessBanner({
                 return (
                   <div
                     key={item.bankKey ? `${item.fileType}_${item.bankKey}` : item.fileType}
-                    title={item.hint}
-                    className={`rounded-xl border px-2.5 py-2 flex items-start justify-between gap-2 ${
+                    title={item.present && onInspectFileByType ? `${item.hint} — Clique para abrir o relatório real` : item.hint}
+                    onClick={
+                      item.present && onInspectFileByType
+                        ? () => onInspectFileByType(item.fileType, item.bankKey)
+                        : undefined
+                    }
+                    className={`rounded-xl border px-2.5 py-2 flex items-start justify-between gap-2 transition-colors ${
                       hasZeroValueIssue
-                        ? 'bg-rose-500/5 dark:bg-[#202c33]/90 border-rose-500/40'
+                        ? `bg-rose-500/5 dark:bg-[#202c33]/90 border-rose-500/40 ${
+                            item.present && onInspectFileByType ? 'cursor-pointer hover:border-rose-500' : ''
+                          }`
                         : item.present
-                          ? 'bg-white/90 dark:bg-[#111b21] border-emerald-500/30'
+                          ? `bg-white/90 dark:bg-[#111b21] border-emerald-500/30 ${
+                              onInspectFileByType ? 'cursor-pointer hover:border-[#00a884]' : ''
+                            }`
                           : isLearned
                             ? 'bg-[#00a884]/5 dark:bg-[#202c33]/90 border-amber-500/40'
                             : 'bg-amber-500/5 dark:bg-[#202c33]/80 border-amber-500/30'
@@ -360,6 +385,9 @@ export function CashReportCompletenessBanner({
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p className="text-[11px] font-bold text-slate-800 dark:text-[#e9edef] truncate">{item.label}</p>
+                          {item.present && onInspectFileByType && (
+                            <Eye size={11} className="text-[#00a884] shrink-0" />
+                          )}
                           {hasZeroValueIssue && (
                             <span className="px-1.5 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[9.5px] font-black">
                               Sem valores na data
@@ -384,7 +412,10 @@ export function CashReportCompletenessBanner({
                     {canToggleBank && (!item.present || !isBankEnabled) && item.bankKey && onToggleRoutineBank && (
                       <button
                         type="button"
-                        onClick={() => onToggleRoutineBank(item.bankKey!, !isBankEnabled)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleRoutineBank(item.bankKey!, !isBankEnabled);
+                        }}
                         className={`px-2 py-1 rounded-lg border text-[10px] font-bold shrink-0 active:scale-95 transition-all ${
                           isBankEnabled
                             ? 'border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#202c33] text-slate-600 dark:text-[#aebac1] hover:border-rose-400 hover:text-rose-600 dark:hover:text-rose-300'
@@ -398,7 +429,10 @@ export function CashReportCompletenessBanner({
                     {canToggleAcquirer && (!item.present || !isBankEnabled) && onToggleRoutineReport && (
                       <button
                         type="button"
-                        onClick={() => onToggleRoutineReport(item.fileType, !isBankEnabled)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleRoutineReport(item.fileType, !isBankEnabled);
+                        }}
                         className={`px-2 py-1 rounded-lg border text-[10px] font-bold shrink-0 active:scale-95 transition-all ${
                           isBankEnabled
                             ? 'border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#202c33] text-slate-600 dark:text-[#aebac1] hover:border-rose-400 hover:text-rose-600 dark:hover:text-rose-300'

@@ -712,6 +712,64 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.8.3',
+    date: '2026-12-14',
+    summary:
+      'Visualizador Individual de Relatórios Reais Clicáveis na Conferência de Caixa com Organização para Análise, Filtros, Busca e Visão Integral das Fitas TXT (App v8.8.3)',
+    notes: [
+      {
+        id: 'v8-8-3-clickable-raw-reports-viewer',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title: 'Visualizador Individual de Relatórios Reais Clicáveis (100% Fiéis ao Arquivo Enviado)',
+        description:
+          'Todos os cards de relatórios na grade de arquivos e no Checklist (7+3) agora são clicáveis e abrem a tela dedicada do Relatório Real Original. Organiza os dados 100% reais de cada arquivo individual (sem mutar valores nem misturar ajustes) com busca instantânea, ordenação, filtros por módulo/forma/status/data, somatórios reais e navegação em 1 clique entre os 10 relatórios.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Arquivos & Checklist',
+          purpose:
+            'Permitir inspecionar e auditar individualmente qualquer um dos relatórios enviados (planilhas PDV, maquininhas Rede/C6 Pay, extrato OFX, planilha de conferência e fitas TXT) com seus valores e registros 100% originais, porém organizados com filtros, busca e somatórios para análise rápida.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Na barra de arquivos no topo, expanda [Gerenciar Arquivos & Checklist]',
+            '3. Clique em qualquer card de relatório (selo [👁 Ver Relatório]) ou em qualquer item enviado dentro de [Ver Checklist (7+3)]'
+          ],
+          howToTest: [
+            '1. Expanda a grade de arquivos de uma conferência e clique em qualquer um dos cards (ex.: vendas_do_dia.xlsx, Extrato OFX ou fechamento_cego.txt).',
+            '2. Use a busca, a ordenação e as pílulas de filtro (por data, módulo, forma de pagamento ou status) e veja os somatórios reais da seleção atualizarem no topo.',
+            '3. Utilize as pílulas superiores ou as setas [← / →] para navegar entre todos os relatórios enviados sem fechar a tela (e alterne para "Fita Original (.txt)" nos relatórios em texto).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Grade de Arquivos & Checklist dos Relatórios',
+            contextElements: [
+              'Checklist dos Relatórios (10/10 • 100%)',
+              'Cards de Relatórios Enviados (.txt, .xlsx, .ofx)',
+              'Navegação Rápida entre Relatórios (1/10)'
+            ],
+            targetButtonLabel: '👁 Ver Relatório (Clique em qualquer card)',
+            targetButtonPosition:
+              'Grade de cards de relatórios abaixo do Checklist dos Relatórios no topo da Conferência',
+            visualPreviewVariant: 'hub-catalog-gastrofood'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v8-8-3-txt-sold-products-and-original-tape',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title: 'Leitura Completa de Produtos Vendidos na Fita Mov.Caixa & Modo Fita Original (.txt)',
+        description:
+          'Enriquece o parser das fitas .txt para preservar a tabela de Produtos Vendidos e Complementos da fita Mov.Caixa e disponibiliza o alternador "Visão Organizada × Fita Original (.txt)" com cópia em 1 clique.'
+      }
+    ]
+  },
+  {
     version: '8.8.2',
     date: '2026-12-14',
     summary:
