@@ -712,12 +712,73 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.8.2',
+    date: '2026-12-14',
+    summary:
+      'Checklist Interativo de Pendentes com Botão OK Item a Item e Limpeza Imediata da Tela, Alerta de Divergência com Fita TXT e Progresso no Espelho (App v8.8.2)',
+    notes: [
+      {
+        id: 'v8-8-2-pending-ok-checklist-clearing',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title: 'Conferência Passo a Passo de Pendentes (Botão ✓ OK com Limpeza Imediata da Tela)',
+        description:
+          'Novo sistema de conferência na linha Pendentes: a lista abre na fila "A Conferir" e, ao clicar em [✓ OK] em cada lançamento pendente, ele limpa imediatamente da tela atualizando a barra de progresso financeira (confirmados × falta conferir). Inclui abas A Conferir / Conferidos OK / Todos, botão Desfazer último OK, atalho "OK nos c/ cliente no TXT" para isolar divergências e selo de evolução automática no Espelho (Conferindo X/Y ➔ ✓ Y/Y Conferidos OK).',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Pendentes',
+          purpose:
+            'Permitir que o operador valide nota por nota dos Pendentes/Fiado clicando em OK para limpar a fila visualmente sem perder o controle do que falta conferir e isolando rapidamente lançamentos que não saíram na fita de Fechamento TXT.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. No quadro Espelho RelConferencia, clique na linha [> Pendentes]',
+            '3. Na aba [Todos do PDV], utilize o painel [Checklist OK Item a Item] e o botão verde [✓ OK] ao lado de cada lançamento'
+          ],
+          howToTest: [
+            '1. Abra um fechamento que possua lançamentos em Pendentes e clique na linha [Pendentes] do Espelho.',
+            '2. Clique no botão verde [✓ OK] em qualquer nota pendente e veja o item limpar imediatamente da fila "A Conferir", atualizando a barra de progresso e o valor restante.',
+            '3. Quando houver divergência com a fita TXT, teste o botão [OK nos c/ cliente no TXT] para deixar na tela apenas o lançamento sem cliente no TXT, ou alterne para [Conferidos OK] / [Desfazer último OK].'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Conciliação Detalhada — Pendentes',
+            contextElements: [
+              'Barra Checklist OK Item a Item (A Conferir • Conferidos OK • Todos)',
+              'Desfazer último OK',
+              'Mover para: Dinheiro | Cartão | Pix'
+            ],
+            targetButtonLabel: '✓ OK',
+            targetButtonPosition:
+              'Botão verde em destaque à direita de cada nota pendente (antes de "Mover para:")',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v8-8-2-pending-txt-divergence-and-mirror-badge',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title: 'Selo de Progresso no Espelho & Destaque de Pendente Sem Cliente na Fita TXT',
+        description:
+          'Destaca automaticamente com alerta âmbar os pedidos pendentes do PDV que não constam na relação de devedores do Fechamento TXT, persiste os OKs na nuvem entre computadores sem distorcer o valor REAL do caixa e evolui o selo da linha Pendentes no Espelho até "✓ Y/Y Conferidos OK".'
+      }
+    ]
+  },
+  {
     version: '8.8.1',
     date: '2026-12-13',
     summary: 'Mapa Operacional dos 3 Setores (Mesa, Delivery, Balcão) por Período (Café, Almoço, Jantar) e Auditoria Estruturada de Cancelamentos e Itens Zerados (App v8.8.1)',
     notes: [
       {
+        id: 'v8-8-1-sectors-periods-explorer',
         category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
         title: 'Mapa Interativo dos 3 Grandes Setores (Mesa, Delivery e Balcão) × Períodos (Café, Almoço e Jantar)',
         description:
           'Nova seção clicável no Mapa de Conferência de Caixa permitindo inspecionar em 1 clique o desempenho de Atendimento Mesa (Salão), Atendimento Delivery (Casa, incluindo GastroFood, DataDivas e ChatBot-CRM) e Atendimento Balcão (Retirada), cruzado com os turnos Café da Manhã (07:00–11:00), Almoço (11:00–17:00) e Jantar (17:00–23:00), revelando produtos vendidos, mix de pagamentos, equipe ativa e alertas de cada janela.',

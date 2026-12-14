@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  CheckCheck,
   CheckCircle2,
   AlertTriangle,
   Link2,
@@ -58,6 +59,14 @@ import {
   findOutflowResolution,
   getOutflowResolutionMeta
 } from '../../utils/cashOutflowResolutionHelper.mjs';
+import {
+  computePendingChecklistState,
+  hasPendingItemTxtDebtor,
+  markMultiplePendingItemsOk,
+  markPendingItemOk,
+  undoLastPendingOk,
+  unmarkPendingItemOk
+} from '../../utils/cashPendingChecklistHelper.mjs';
 
 export type CashSystemCategoryTarget = 'dinheiro' | 'cartao' | 'pix' | 'pendente';
 type DetailTabKey = 'sobras' | 'faltas' | 'tabela' | 'sugestoes' | 'conciliados' | 'todos';
@@ -127,6 +136,8 @@ interface CashMirrorRowDetailPanelProps {
   parsedFiles?: ParsedCashFileResult[];
   outflowNotesByKey?: Record<string, string>;
   outflowResolutionsByKey?: Record<string, CashOutflowResolution>;
+  verifiedPendingIds?: string[];
+  onUpdateVerifiedPendingIds?: (nextIds: string[]) => void;
   historicalSessions?: CashSessionRow[];
   onSaveOutflowNote?: (noteKey: string, note: string) => void;
   onResolveOutflow?: (outflowKey: string, resolution: CashOutflowResolution | null) => void;
@@ -150,6 +161,8 @@ export function CashMirrorRowDetailPanel({
   parsedFiles = [],
   outflowNotesByKey = {},
   outflowResolutionsByKey = {},
+  verifiedPendingIds = [],
+  onUpdateVerifiedPendingIds,
   historicalSessions = [],
   onSaveOutflowNote,
   onResolveOutflow,
@@ -207,6 +220,7 @@ export function CashMirrorRowDetailPanel({
   const [onlyMadrugada, setOnlyMadrugada] = useState(false);
   const [onlyWithCandidate, setOnlyWithCandidate] = useState(false);
   const [onlyDeliveryItems, setOnlyDeliveryItems] = useState(false);
+  const [pendingQueueTab, setPendingQueueTab] = useState<'to_verify' | 'verified' | 'all'>('to_verify');
   const [linkingSystemId, setLinkingSystemId] = useState<string | null>(null);
   const [linkingRealId, setLinkingRealId] = useState<string>('');
   const [linkingExtraId, setLinkingExtraId] = useState<string | null>(null);
@@ -237,6 +251,7 @@ export function CashMirrorRowDetailPanel({
     setOnlyMadrugada(false);
     setOnlyWithCandidate(false);
     setOnlyDeliveryItems(false);
+    setPendingQueueTab('to_verify');
     setSortBy('amount_desc');
     setActiveTab(resolveDetailPanelDefaultTab(defaultTabArgsRef.current) as DetailTabKey);
   }, [row.key]);
@@ -372,6 +387,47 @@ export function CashMirrorRowDetailPanel({
     });
     return filtered;
   }, [systemCategoryItems, matchedIds, qLower, onlyDeliveryItems, row.key, diff, sortBy]);
+
+  const pendingChecklist = useMemo(
+    () =>
+      computePendingChecklistState({
+        pendingItems: row.key === 'pendentes' ? systemCategoryItems : [],
+        verifiedPendingIds,
+        pendingDebtors
+      }) as {
+        totalCount: number;
+        verifiedCount: number;
+        remainingCount: number;
+        totalCents: number;
+        verifiedCents: number;
+        remainingCents: number;
+        progressPct: number;
+        isFullyVerified: boolean;
+        orderedVerifiedIds: string[];
+        verifiedIdSet: Set<string>;
+        toVerifyItems: CashReconciliationItem[];
+        verifiedItems: CashReconciliationItem[];
+        hasTxtDebtorsReport: boolean;
+        txtDebtorsTotalCents: number;
+        hasTxtDivergence: boolean;
+        unmatchedTxtItems: CashReconciliationItem[];
+        unmatchedTxtIdSet: Set<string>;
+        txtMatchedUnverifiedIds: string[];
+        lastVerifiedItem: CashReconciliationItem | null;
+      },
+    [row.key, systemCategoryItems, verifiedPendingIds, pendingDebtors]
+  );
+
+  const visibleSystemItems = useMemo(() => {
+    if (row.key !== 'pendentes') return sortedSystemItems;
+    if (pendingQueueTab === 'to_verify') {
+      return sortedSystemItems.filter((it) => !pendingChecklist.verifiedIdSet.has(String(it.id)));
+    }
+    if (pendingQueueTab === 'verified') {
+      return sortedSystemItems.filter((it) => pendingChecklist.verifiedIdSet.has(String(it.id)));
+    }
+    return sortedSystemItems;
+  }, [row.key, sortedSystemItems, pendingQueueTab, pendingChecklist.verifiedIdSet]);
 
   const matchedTotalCents = matchedPairs.reduce((acc, m) => acc + Number(m.amountCents || 0), 0);
   const filteredExtraCents = filteredExtra.reduce((acc, ex) => acc + Number(ex.amountCents || 0), 0);
@@ -1225,11 +1281,13 @@ export function CashMirrorRowDetailPanel({
             {/* ABA 5: TODOS OS LANÇAMENTOS DO PDV NESTA FORMA + RECLASSIFICAÇÃO */}
             {activeTab === 'todos' && (
               <div className="space-y-4">
-                {sortedSystemItems.length > 0 || reclassifiedOutItems.length > 0 ? (
+                {systemCategoryItems.length > 0 || sortedSystemItems.length > 0 || reclassifiedOutItems.length > 0 ? (
                   <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33]/75 p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <p className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-[#aebac1]">
-                        Lançamentos do PDV em {row.label} ({sortedSystemItems.length}) — ajuste a forma caso tenha sido lançado errado no caixa
+                        {row.key === 'pendentes'
+                          ? `Conferência de Pendentes (${visibleSystemItems.length} exibido(s) de ${pendingChecklist.totalCount}) — clique em OK para validar e limpar da tela`
+                          : `Lançamentos do PDV em ${row.label} (${sortedSystemItems.length}) — ajuste a forma caso tenha sido lançado errado no caixa`}
                       </p>
                       <div className="flex flex-wrap items-center gap-2">
                         {deliverySystemItemsCount > 0 && (
@@ -1246,14 +1304,161 @@ export function CashMirrorRowDetailPanel({
                           </button>
                         )}
                         <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-[#111b21] border border-slate-200 dark:border-[#2a3942] text-xs font-black text-slate-800 dark:text-white tabular-nums">
-                          Soma listada: {formatCents(sortedSystemItems.reduce((acc, it) => acc + Number(it.amountCents || 0), 0))}
+                          Soma listada: {formatCents(visibleSystemItems.reduce((acc, it) => acc + Number(it.amountCents || 0), 0))}
                         </span>
                       </div>
                     </div>
                     {row.key === 'pendentes' && (
-                      <div className="space-y-2">
+                      <div className="space-y-2.5">
+                        {pendingChecklist.totalCount > 0 && (
+                          <div className="rounded-2xl border border-emerald-500/30 bg-gradient-to-r from-emerald-500/10 via-slate-50 to-teal-500/5 dark:from-emerald-500/10 dark:via-[#111b21]/95 dark:to-[#111b21]/80 p-3.5 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-xs font-black uppercase tracking-wider text-emerald-700 dark:text-emerald-300 inline-flex items-center gap-1.5">
+                                  <CheckCheck size={15} /> Checklist OK Item a Item
+                                </span>
+                                <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-800 dark:text-emerald-200 text-[11px] font-black tabular-nums">
+                                  Conferidos {pendingChecklist.verifiedCount} de {pendingChecklist.totalCount} ({pendingChecklist.progressPct}%)
+                                </span>
+                                <span className="text-[11px] font-semibold text-slate-600 dark:text-[#aebac1] tabular-nums">
+                                  Confirmados: <strong className="text-emerald-600 dark:text-emerald-400">{formatCents(pendingChecklist.verifiedCents)}</strong>
+                                  {' • '}
+                                  Falta conferir: <strong className="text-slate-900 dark:text-white">{formatCents(pendingChecklist.remainingCents)}</strong>
+                                </span>
+                              </div>
+
+                              {onUpdateVerifiedPendingIds && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {pendingChecklist.verifiedCount > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateVerifiedPendingIds(
+                                          undoLastPendingOk(pendingChecklist.orderedVerifiedIds)
+                                        )
+                                      }
+                                      className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] hover:border-amber-500/40 text-[11px] font-bold text-slate-700 dark:text-[#d1d7db] inline-flex items-center gap-1 transition-colors"
+                                      title={
+                                        pendingChecklist.lastVerifiedItem
+                                          ? `Desfazer OK de ${formatCents(pendingChecklist.lastVerifiedItem.amountCents)} (${pendingChecklist.lastVerifiedItem.description})`
+                                          : 'Desfazer último OK'
+                                      }
+                                    >
+                                      <RotateCcw size={11} /> Desfazer último OK
+                                    </button>
+                                  )}
+                                  {pendingChecklist.txtMatchedUnverifiedIds.length > 0 &&
+                                    pendingChecklist.unmatchedTxtItems.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onUpdateVerifiedPendingIds(
+                                            markMultiplePendingItemsOk(
+                                              pendingChecklist.orderedVerifiedIds,
+                                              pendingChecklist.txtMatchedUnverifiedIds
+                                            )
+                                          )
+                                        }
+                                        className="px-2.5 py-1 rounded-lg border border-cyan-500/35 bg-cyan-500/15 hover:bg-cyan-500 hover:text-white text-[11px] font-black text-cyan-800 dark:text-cyan-200 inline-flex items-center gap-1 transition-colors"
+                                        title="Marca como OK todos os lançamentos que já possuem cliente identificado no Fechamento TXT, deixando na tela apenas os sem cliente no TXT"
+                                      >
+                                        <CheckCheck size={12} /> OK nos {pendingChecklist.txtMatchedUnverifiedIds.length} c/ cliente no TXT
+                                      </button>
+                                    )}
+                                  {pendingChecklist.remainingCount > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateVerifiedPendingIds(
+                                          markMultiplePendingItemsOk(
+                                            pendingChecklist.orderedVerifiedIds,
+                                            pendingChecklist.toVerifyItems.map((x) => x.id)
+                                          )
+                                        )
+                                      }
+                                      className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-[11px] font-black inline-flex items-center gap-1 transition-colors"
+                                    >
+                                      <CheckCheck size={12} /> OK em Todos ({pendingChecklist.remainingCount})
+                                    </button>
+                                  )}
+                                  {pendingChecklist.verifiedCount > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onUpdateVerifiedPendingIds([]);
+                                        setPendingQueueTab('to_verify');
+                                      }}
+                                      className="px-2 py-1 rounded-lg text-[10.5px] font-bold text-slate-500 hover:text-rose-500 dark:text-[#8696a0] dark:hover:text-rose-400 transition-colors"
+                                    >
+                                      Reiniciar fila
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="h-2 w-full rounded-full bg-slate-200/80 dark:bg-[#202c33] overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all duration-300"
+                                style={{ width: `${pendingChecklist.progressPct}%` }}
+                              />
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingQueueTab('to_verify')}
+                                  className={`px-3 py-1 rounded-xl text-[11px] font-black transition-all ${
+                                    pendingQueueTab === 'to_verify'
+                                      ? 'bg-emerald-500 text-white shadow-sm shadow-emerald-500/20'
+                                      : 'bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] text-slate-700 dark:text-[#aebac1] hover:border-emerald-500/40'
+                                  }`}
+                                >
+                                  A Conferir ({pendingChecklist.remainingCount})
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingQueueTab('verified')}
+                                  className={`px-3 py-1 rounded-xl text-[11px] font-black transition-all ${
+                                    pendingQueueTab === 'verified'
+                                      ? 'bg-emerald-500 text-white shadow-sm shadow-emerald-500/20'
+                                      : 'bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] text-slate-700 dark:text-[#aebac1] hover:border-emerald-500/40'
+                                  }`}
+                                >
+                                  Conferidos OK ({pendingChecklist.verifiedCount})
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingQueueTab('all')}
+                                  className={`px-3 py-1 rounded-xl text-[11px] font-black transition-all ${
+                                    pendingQueueTab === 'all'
+                                      ? 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900'
+                                      : 'bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] text-slate-700 dark:text-[#aebac1] hover:border-slate-400'
+                                  }`}
+                                >
+                                  Todos ({pendingChecklist.totalCount})
+                                </button>
+                              </div>
+
+                              {pendingChecklist.unmatchedTxtItems.length > 0 && (
+                                <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300 inline-flex items-center gap-1">
+                                  <AlertTriangle size={12} />
+                                  {pendingChecklist.unmatchedTxtItems.length} item(ns) sem cliente listado na fita TXT (
+                                  {formatCents(
+                                    pendingChecklist.unmatchedTxtItems.reduce(
+                                      (acc, x) => acc + Number(x.amountCents || 0),
+                                      0
+                                    )
+                                  )}
+                                  )
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
                         <p className="text-[11px] font-medium text-cyan-800 dark:text-cyan-200 bg-cyan-500/10 border border-cyan-500/25 rounded-xl px-3 py-2">
-                          Notas Pendentes (fiado para recebimento posterior) já estão resolvidas no fechamento e não entram nas sugestões nem em vínculos de banco/maquininha. Só use os botões ao lado se o operador tiver registrado uma venda de Cartão/Pix/Dinheiro como Pendente por engano.
+                          Notas Pendentes (fiado para recebimento posterior) já estão resolvidas no fechamento e não entram nas sugestões nem em vínculos de banco/maquininha. Clique em <strong>OK</strong> para validar cada nota e limpá-la da tela, ou use <strong>Mover para</strong> se tiver sido lançada como Pendente por engano.
                         </p>
                         {result.periodDiagnostics?.integrityChecks && (
                           <div className="flex flex-wrap items-center gap-2 text-[11px] bg-slate-50 dark:bg-[#111b21]/80 border border-slate-200 dark:border-[#2a3942] rounded-xl px-3 py-2">
@@ -1331,123 +1536,221 @@ export function CashMirrorRowDetailPanel({
                       </div>
                     )}
 
-                    <div className="divide-y divide-slate-100 dark:divide-[#2a3942]">
-                      {sortedSystemItems.map((it) => {
-                        const isMatched = matchedIds.has(it.id);
-                        const reclassifiedFrom = typeof it.metadata?.reclassifiedFrom === 'string' ? it.metadata.reclassifiedFrom : '';
-                        const orderDetail = it.metadata?.orderDetail;
-                        const absCashShortage = row.key === 'saldo_dinheiro' && diff < -100 ? Math.abs(diff) : 0;
-                        const shortageSimPct =
-                          absCashShortage > 0
-                            ? Math.round(
-                                (1 -
-                                  Math.abs(Number(it.amountCents || 0) - absCashShortage) /
-                                    Math.max(Number(it.amountCents || 0), absCashShortage, 1)) *
-                                  100
-                              )
-                            : 0;
-                        const isHighShortageMatch = absCashShortage > 0 && shortageSimPct >= 75;
-                        return (
-                          <div key={it.id} className="py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-2 text-xs">
-                            <div className="space-y-0.5 min-w-0 flex-1">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <button
-                                  type="button"
-                                  onClick={() => setInspectedOp({ item: it, paired: pairedByItemId.get(it.id) || [] })}
-                                  className="text-left group flex items-center gap-2 flex-wrap hover:text-[#00a884] transition-colors"
-                                  title="Clique para detalhar a operação e os itens consumidos"
-                                >
-                                  <span className="text-sm font-black text-slate-900 dark:text-white group-hover:text-[#00a884] tabular-nums">
-                                    {formatCents(it.amountCents)}
-                                  </span>
-                                  <span className="font-semibold text-slate-800 dark:text-[#e9edef] group-hover:underline">
-                                    {it.description}
-                                  </span>
-                                </button>
-                                <PdvModuleBadge item={it} compact />
-                                {isHighShortageMatch && (
-                                  <span className="px-2 py-0.5 rounded-full bg-orange-500/20 border border-orange-500/35 text-orange-700 dark:text-orange-300 text-[10px] font-black">
-                                    {shortageSimPct}% da falta ({formatCents(absCashShortage)})
-                                  </span>
-                                )}
-                                {it.metadata?.debtorName ? (
-                                  <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-800 dark:text-cyan-200 text-[10.5px] font-black">
-                                    Cliente: {it.metadata.debtorName}
-                                  </span>
-                                ) : (it.metadata?.debtorCandidates?.length || 0) > 0 ? (
-                                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-[10px] font-bold">
-                                    Possível: {it.metadata?.debtorCandidates?.join(' / ')} (mesmo valor)
-                                  </span>
-                                ) : null}
-                                {orderDetail && (
+                    {row.key === 'pendentes' &&
+                    pendingQueueTab === 'to_verify' &&
+                    pendingChecklist.isFullyVerified &&
+                    visibleSystemItems.length === 0 ? (
+                      <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-6 text-center space-y-2.5">
+                        <div className="mx-auto w-10 h-10 rounded-full bg-emerald-500/20 text-emerald-600 dark:text-emerald-300 flex items-center justify-center">
+                          <CheckCheck size={22} />
+                        </div>
+                        <p className="text-sm font-black text-emerald-800 dark:text-emerald-200">
+                          100% dos Pendentes Conferidos!
+                        </p>
+                        <p className="text-xs text-slate-600 dark:text-[#aebac1]">
+                          Todos os <strong>{pendingChecklist.totalCount}</strong> lançamentos pendentes (
+                          <strong>{formatCents(pendingChecklist.totalCents)}</strong>) receberam OK e limparam da fila.
+                        </p>
+                        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setPendingQueueTab('verified')}
+                            className="px-3 py-1.5 rounded-xl bg-white dark:bg-[#111b21] border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-xs font-black hover:bg-emerald-500/15 transition-colors"
+                          >
+                            Ver Conferidos OK ({pendingChecklist.verifiedCount})
+                          </button>
+                          {onUpdateVerifiedPendingIds && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateVerifiedPendingIds(
+                                  undoLastPendingOk(pendingChecklist.orderedVerifiedIds)
+                                )
+                              }
+                              className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-slate-700 dark:text-[#d1d7db] text-xs font-bold inline-flex items-center gap-1 hover:border-amber-500/40 transition-colors"
+                            >
+                              <RotateCcw size={12} /> Desfazer último OK
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ) : visibleSystemItems.length === 0 ? (
+                      <p className="text-xs text-slate-500 dark:text-[#8696a0] text-center py-6">
+                        {row.key === 'pendentes' && pendingQueueTab === 'verified'
+                          ? 'Nenhum lançamento pendente foi marcado com OK ainda. Volte para "A Conferir" e clique em OK em cada item.'
+                          : 'Nenhum lançamento corresponde ao filtro atual.'}
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-slate-100 dark:divide-[#2a3942]">
+                        {visibleSystemItems.map((it) => {
+                          const isMatched = matchedIds.has(it.id);
+                          const isPendingVerified =
+                            row.key === 'pendentes' && pendingChecklist.verifiedIdSet.has(String(it.id));
+                          const isMissingTxtDebtor =
+                            row.key === 'pendentes' &&
+                            pendingChecklist.hasTxtDebtorsReport &&
+                            !hasPendingItemTxtDebtor(it);
+                          const reclassifiedFrom = typeof it.metadata?.reclassifiedFrom === 'string' ? it.metadata.reclassifiedFrom : '';
+                          const orderDetail = it.metadata?.orderDetail;
+                          const absCashShortage = row.key === 'saldo_dinheiro' && diff < -100 ? Math.abs(diff) : 0;
+                          const shortageSimPct =
+                            absCashShortage > 0
+                              ? Math.round(
+                                  (1 -
+                                    Math.abs(Number(it.amountCents || 0) - absCashShortage) /
+                                      Math.max(Number(it.amountCents || 0), absCashShortage, 1)) *
+                                    100
+                                )
+                              : 0;
+                          const isHighShortageMatch = absCashShortage > 0 && shortageSimPct >= 75;
+                          return (
+                            <div
+                              key={it.id}
+                              className={`py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-2 text-xs ${
+                                isPendingVerified ? 'opacity-80' : ''
+                              }`}
+                            >
+                              <div className="space-y-0.5 min-w-0 flex-1">
+                                <div className="flex items-center gap-2 flex-wrap">
                                   <button
                                     type="button"
                                     onClick={() => setInspectedOp({ item: it, paired: pairedByItemId.get(it.id) || [] })}
-                                    className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold inline-flex items-center gap-1 hover:bg-indigo-500/25"
+                                    className="text-left group flex items-center gap-2 flex-wrap hover:text-[#00a884] transition-colors"
+                                    title="Clique para detalhar a operação e os itens consumidos"
                                   >
-                                    <ShoppingBag size={10} /> {orderDetail.items.length} item(ns)
+                                    <span className="text-sm font-black text-slate-900 dark:text-white group-hover:text-[#00a884] tabular-nums">
+                                      {formatCents(it.amountCents)}
+                                    </span>
+                                    <span className="font-semibold text-slate-800 dark:text-[#e9edef] group-hover:underline">
+                                      {it.description}
+                                    </span>
                                   </button>
+                                  <PdvModuleBadge item={it} compact />
+                                  {isHighShortageMatch && (
+                                    <span className="px-2 py-0.5 rounded-full bg-orange-500/20 border border-orange-500/35 text-orange-700 dark:text-orange-300 text-[10px] font-black">
+                                      {shortageSimPct}% da falta ({formatCents(absCashShortage)})
+                                    </span>
+                                  )}
+                                  {it.metadata?.debtorName ? (
+                                    <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-800 dark:text-cyan-200 text-[10.5px] font-black">
+                                      Cliente: {it.metadata.debtorName}
+                                    </span>
+                                  ) : (it.metadata?.debtorCandidates?.length || 0) > 0 ? (
+                                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-[10px] font-bold">
+                                      Possível: {it.metadata?.debtorCandidates?.join(' / ')} (mesmo valor)
+                                    </span>
+                                  ) : isMissingTxtDebtor ? (
+                                    <span
+                                      className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-800 dark:text-amber-300 text-[10px] font-black inline-flex items-center gap-1"
+                                      title="Este pedido pendente consta no PDV, mas não apareceu na lista de devedores do arquivo Fechamento TXT"
+                                    >
+                                      <AlertTriangle size={10} /> Sem cliente no Fechamento TXT
+                                    </span>
+                                  ) : null}
+                                  {orderDetail && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setInspectedOp({ item: it, paired: pairedByItemId.get(it.id) || [] })}
+                                      className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold inline-flex items-center gap-1 hover:bg-indigo-500/25"
+                                    >
+                                      <ShoppingBag size={10} /> {orderDetail.items.length} item(ns)
+                                    </button>
+                                  )}
+                                  {isMatched && (
+                                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 text-[10px] font-bold">
+                                      Conciliado
+                                    </span>
+                                  )}
+                                  {orderDetail?.hasFeeRemoval && (
+                                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
+                                      Taxa removida
+                                    </span>
+                                  )}
+                                  {reclassifiedFrom && (
+                                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
+                                      Ajustado de {CATEGORY_LABELS[reclassifiedFrom] || reclassifiedFrom}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-slate-500 dark:text-[#8696a0]">
+                                  {it.timeStr} • Operador: {it.operatorName || '-'} • {it.terminalName || '-'}
+                                  {orderDetail?.items?.length ? (
+                                    <span className="ml-1.5 text-slate-600 dark:text-[#aebac1]">
+                                      • {orderDetail.items.slice(0, 2).map((x) => `${x.qty}x ${x.displayName}`).join(', ')}
+                                      {orderDetail.items.length > 2 ? ` (+${orderDetail.items.length - 2})` : ''}
+                                    </span>
+                                  ) : null}
+                                </p>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                {row.key === 'pendentes' && onUpdateVerifiedPendingIds && (
+                                  !isPendingVerified ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateVerifiedPendingIds(
+                                          markPendingItemOk(pendingChecklist.orderedVerifiedIds, it.id)
+                                        )
+                                      }
+                                      className="px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 active:scale-95 text-white text-xs font-black shadow-sm shadow-emerald-500/20 inline-flex items-center gap-1.5 transition-all mr-1"
+                                      title="Confirmar este lançamento pendente e limpar da tela"
+                                    >
+                                      <CheckCircle2 size={13} /> OK
+                                    </button>
+                                  ) : (
+                                    <>
+                                      <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-black inline-flex items-center gap-1">
+                                        <CheckCircle2 size={12} /> Conferido OK
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onUpdateVerifiedPendingIds(
+                                            unmarkPendingItemOk(pendingChecklist.orderedVerifiedIds, it.id)
+                                          )
+                                        }
+                                        className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#111b21] hover:border-amber-500/50 hover:text-amber-600 dark:hover:text-amber-300 text-[11px] font-bold text-slate-600 dark:text-[#aebac1] inline-flex items-center gap-1 transition-colors mr-1"
+                                        title="Devolver este lançamento para a fila A Conferir"
+                                      >
+                                        <RotateCcw size={11} /> Desmarcar
+                                      </button>
+                                    </>
+                                  )
                                 )}
-                                {isMatched && (
-                                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 text-[10px] font-bold">
-                                    Conciliado
-                                  </span>
-                                )}
-                                {orderDetail?.hasFeeRemoval && (
-                                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
-                                    Taxa removida
-                                  </span>
-                                )}
+                                <span className="text-[10.5px] font-bold text-slate-400 mr-0.5">Mover para:</span>
+                                {targetChoicesForCategory(it.category).map((targetCat) => {
+                                  const highlightPend = it.category === 'dinheiro' && targetCat === 'pendente';
+                                  return (
+                                    <button
+                                      key={targetCat}
+                                      type="button"
+                                      onClick={() => onReclassifySystemItem(it.id, targetCat)}
+                                      className={
+                                        highlightPend
+                                          ? 'px-2.5 py-1 rounded-lg border border-orange-500/40 bg-orange-500/15 hover:bg-orange-500 hover:text-white text-[11px] font-black text-orange-700 dark:text-orange-300 transition-colors'
+                                          : 'px-2.5 py-1 rounded-lg border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] hover:border-[#00a884] hover:text-[#00a884] text-[11px] font-bold text-slate-600 dark:text-[#aebac1] transition-colors'
+                                      }
+                                    >
+                                      {highlightPend ? 'Nota Pendente' : CATEGORY_LABELS[targetCat]}
+                                    </button>
+                                  );
+                                })}
                                 {reclassifiedFrom && (
-                                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
-                                    Ajustado de {CATEGORY_LABELS[reclassifiedFrom] || reclassifiedFrom}
-                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => onReclassifySystemItem(it.id, null)}
+                                    className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[11px] font-bold flex items-center gap-1"
+                                  >
+                                    <RotateCcw size={11} /> Desfazer
+                                  </button>
                                 )}
                               </div>
-                              <p className="text-[11px] text-slate-500 dark:text-[#8696a0]">
-                                {it.timeStr} • Operador: {it.operatorName || '-'} • {it.terminalName || '-'}
-                                {orderDetail?.items?.length ? (
-                                  <span className="ml-1.5 text-slate-600 dark:text-[#aebac1]">
-                                    • {orderDetail.items.slice(0, 2).map((x) => `${x.qty}x ${x.displayName}`).join(', ')}
-                                    {orderDetail.items.length > 2 ? ` (+${orderDetail.items.length - 2})` : ''}
-                                  </span>
-                                ) : null}
-                              </p>
                             </div>
-
-                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                              <span className="text-[10.5px] font-bold text-slate-400 mr-0.5">Mover para:</span>
-                              {targetChoicesForCategory(it.category).map((targetCat) => {
-                                const highlightPend = it.category === 'dinheiro' && targetCat === 'pendente';
-                                return (
-                                  <button
-                                    key={targetCat}
-                                    type="button"
-                                    onClick={() => onReclassifySystemItem(it.id, targetCat)}
-                                    className={
-                                      highlightPend
-                                        ? 'px-2.5 py-1 rounded-lg border border-orange-500/40 bg-orange-500/15 hover:bg-orange-500 hover:text-white text-[11px] font-black text-orange-700 dark:text-orange-300 transition-colors'
-                                        : 'px-2.5 py-1 rounded-lg border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] hover:border-[#00a884] hover:text-[#00a884] text-[11px] font-bold text-slate-600 dark:text-[#aebac1] transition-colors'
-                                    }
-                                  >
-                                    {highlightPend ? 'Nota Pendente' : CATEGORY_LABELS[targetCat]}
-                                  </button>
-                                );
-                              })}
-                              {reclassifiedFrom && (
-                                <button
-                                  type="button"
-                                  onClick={() => onReclassifySystemItem(it.id, null)}
-                                  className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[11px] font-bold flex items-center gap-1"
-                                >
-                                  <RotateCcw size={11} /> Desfazer
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     {reclassifiedOutItems.length > 0 && (
                       <div className="pt-3 border-t border-slate-200 dark:border-[#2a3942] space-y-2">

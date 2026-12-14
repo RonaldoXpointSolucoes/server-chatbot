@@ -172,9 +172,10 @@ export function CashSummaryUrgencyPanel({
   const validation = useMemo(
     () =>
       buildMirrorExpressValidation(result, parsedFiles, {
-        crossDaySuggestions
+        crossDaySuggestions,
+        verifiedPendingIds: manualInputs.verifiedPendingIds || []
       }) as MirrorExpressValidationData,
-    [result, parsedFiles, crossDaySuggestions]
+    [result, parsedFiles, crossDaySuggestions, manualInputs.verifiedPendingIds]
   );
 
   const urgency = useMemo(

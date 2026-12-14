@@ -1,5 +1,5 @@
 {
-  "version": "8.8.1",
-  "buildDate": "2026-12-14T00:15:34.019Z",
-  "summary": "Mapa Operacional dos 3 Setores (Mesa, Delivery, Balcão) por Período (Café, Almoço, Jantar) e Auditoria Estruturada de Cancelamentos e Itens Zerados (App v8.8.1)"
+  "version": "8.8.2",
+  "buildDate": "2026-12-14T13:12:51.755Z",
+  "summary": "Checklist Interativo de Pendentes com Botão OK Item a Item e Limpeza Imediata da Tela, Alerta de Divergência com Fita TXT e Progresso no Espelho (App v8.8.2)"
 }

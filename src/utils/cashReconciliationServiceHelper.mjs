@@ -13,6 +13,7 @@ import {
   findMatchingPdvOperationsForAudit,
   normalizeOrderNumber
 } from './cashOperationItemsHelper.mjs';
+import { computePendingChecklistState } from './cashPendingChecklistHelper.mjs';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -2623,6 +2624,16 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
     ? Math.abs(Number(pendentesRow.systemCents || 0) - Number(pendentesTxtCents)) <= 5
     : Boolean(integrityChecks.pendentesMatchAcrossReports);
 
+  const verifiedPendingIds = Array.isArray(options?.verifiedPendingIds) ? options.verifiedPendingIds : [];
+  const pendingSysItems = (Array.isArray(result?.systemItems) ? result.systemItems : []).filter(
+    (it) => it && it.category === 'pendente'
+  );
+  const pendingChecklist = computePendingChecklistState({
+    pendingItems: pendingSysItems,
+    verifiedPendingIds,
+    pendingDebtors: financialMetrics.pendingDebtors || []
+  });
+
   const confidenceChecks = [
     {
       id: 'gaveta',
@@ -2656,12 +2667,16 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
       label: 'Pendentes = TXT',
       status: missingPendentesConfirm
         ? 'warning'
-        : (pendentesRow && Math.abs(pendentesDiffCents) <= 5 && pendentesMatchTxt ? 'ok' : 'warning'),
+        : (pendentesRow && Math.abs(pendentesDiffCents) <= 5 && (pendentesMatchTxt || pendingChecklist.isFullyVerified) ? 'ok' : 'warning'),
       detail: missingPendentesConfirm
         ? `Confirmar ${formatExpressBrl(pendentesRow?.systemCents || 0)}`
-        : (pendentesMatchTxt
-          ? `Batido (${formatExpressBrl(pendentesRow?.realCents || 0)})`
-          : `Dif. ${formatExpressBrl(pendentesDiffCents)}`),
+        : pendingChecklist.isFullyVerified
+          ? `✓ ${pendingChecklist.totalCount}/${pendingChecklist.totalCount} conferidos OK`
+          : pendingChecklist.verifiedCount > 0
+            ? `Conferindo ${pendingChecklist.verifiedCount}/${pendingChecklist.totalCount} (faltam ${pendingChecklist.remainingCount})`
+            : (pendentesMatchTxt
+              ? `Batido (${formatExpressBrl(pendentesRow?.realCents || 0)})`
+              : `Dif. ${formatExpressBrl(pendentesDiffCents)}`),
       actionType: 'focus_pendentes'
     }
   ];
@@ -2713,14 +2728,26 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
       };
     } else if (key === 'pendentes') {
       const canConfirmSystem = !row.isAuto && row.systemCents >= 0 && (!row.hasRealInput || Math.abs(diff) > 0);
+      const baseHint = pendentesTxtCents != null
+        ? `Fita TXT devedores soma ${formatExpressBrl(pendentesTxtCents)}${pendentesMatchTxt ? ' (100% igual ao PDV)' : ''}.`
+        : 'Contas a receber / pendências informadas no fechamento do operador.';
+      let badgeLabel = !row.hasRealInput
+        ? 'Confirmar = Sistema'
+        : (Math.abs(diff) <= 5 ? (pendentesMatchTxt ? 'Conferido = TXT' : 'Igual ao Sistema') : diff > 0 ? 'Maior que PDV' : 'Menor que PDV');
+      let hint = baseHint;
+      if (row.hasRealInput && Math.abs(diff) <= 5 && pendingChecklist.totalCount > 0) {
+        if (pendingChecklist.isFullyVerified) {
+          badgeLabel = `✓ ${pendingChecklist.totalCount}/${pendingChecklist.totalCount} Conferidos OK`;
+          hint = `${baseHint} • Todos os ${pendingChecklist.totalCount} itens conferidos com OK.`;
+        } else if (pendingChecklist.verifiedCount > 0) {
+          badgeLabel = `Conferindo ${pendingChecklist.verifiedCount}/${pendingChecklist.totalCount}`;
+          hint = `${baseHint} • Conferidos ${pendingChecklist.verifiedCount}/${pendingChecklist.totalCount} (faltam ${pendingChecklist.remainingCount}: ${formatExpressBrl(pendingChecklist.remainingCents)}).`;
+        }
+      }
       rowValidations[key] = {
         status: !row.hasRealInput ? 'uninformed' : (Math.abs(diff) <= 5 ? 'ok' : diff > 0 ? 'surplus' : 'shortage'),
-        badgeLabel: !row.hasRealInput
-          ? 'Confirmar = Sistema'
-          : (Math.abs(diff) <= 5 ? (pendentesMatchTxt ? 'Conferido = TXT' : 'Igual ao Sistema') : diff > 0 ? 'Maior que PDV' : 'Menor que PDV'),
-        hint: pendentesTxtCents != null
-          ? `Fita TXT devedores soma ${formatExpressBrl(pendentesTxtCents)}${pendentesMatchTxt ? ' (100% igual ao PDV)' : ''}.`
-          : 'Contas a receber / pendências informadas no fechamento do operador.',
+        badgeLabel,
+        hint,
         canConfirmSystem,
         canConfirmZeroDrawer: false
       };

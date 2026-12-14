@@ -775,6 +775,7 @@ export interface CashManualInputs {
   pendentesAutoSynced?: boolean;
   outflowNotesByKey?: Record<string, string>;
   outflowResolutionsByKey?: Record<string, CashOutflowResolution>;
+  verifiedPendingIds?: string[];
   forcedBalanced?: CashForcedBalancedInput | null;
   notes?: string;
   shiftLabel?: string;

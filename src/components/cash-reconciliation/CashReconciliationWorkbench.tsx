@@ -405,9 +405,10 @@ export function CashReconciliationWorkbench({
   const expressValidation = useMemo(
     () =>
       buildMirrorExpressValidation(result, parsedFiles, {
-        crossDaySuggestions
+        crossDaySuggestions,
+        verifiedPendingIds: manualInputs.verifiedPendingIds || []
       }) as MirrorExpressValidationData,
-    [result, parsedFiles, crossDaySuggestions]
+    [result, parsedFiles, crossDaySuggestions, manualInputs.verifiedPendingIds]
   );
 
   const tabs: Array<{ key: TabKey; label: string; count?: number; highlight?: string }> = [
@@ -2277,6 +2278,10 @@ export function CashReconciliationWorkbench({
             parsedFiles={parsedFiles}
             outflowNotesByKey={manualInputs.outflowNotesByKey || {}}
             outflowResolutionsByKey={manualInputs.outflowResolutionsByKey || {}}
+            verifiedPendingIds={manualInputs.verifiedPendingIds || []}
+            onUpdateVerifiedPendingIds={(nextIds) =>
+              onUpdateManualInputs({ verifiedPendingIds: nextIds })
+            }
             historicalSessions={historicalSessions}
             onSaveOutflowNote={handleSaveNoteUnified}
             onResolveOutflow={handleResolveOutflow}
