@@ -317,6 +317,278 @@ export function formatSoldProductName(rawProduct) {
   };
 }
 
+export function parseTimeStrToSeconds(timeStr) {
+  const m = String(timeStr || '').trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return 0;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3] || 0);
+}
+
+/**
+ * Classifica o horário nas faixas operacionais do restaurante:
+ * - Café da Manhã: 07:00 – 10:59:59 (07:00 às 11:00)
+ * - Almoço:        11:00 – 16:59:59 (11:00 às 17:00)
+ * - Jantar:        17:00 – 22:59:59 (17:00 às 23:00)
+ * - Outros:        < 07:00 ou >= 23:00 (ou sem horário)
+ */
+export function classifyDayPeriodBySeconds(secondsOfDay, timeStr = '') {
+  const hasExplicitTime = Boolean(String(timeStr || '').trim()) || Number(secondsOfDay || 0) > 0;
+  if (!hasExplicitTime) {
+    return { periodKey: 'OUTROS', periodLabel: 'Outros Horários', rangeLabel: 'Fora de 07h–23h' };
+  }
+  const sec = Number(secondsOfDay || 0) > 0 ? Number(secondsOfDay) : parseTimeStrToSeconds(timeStr);
+  if (sec >= 7 * 3600 && sec < 11 * 3600) {
+    return { periodKey: 'CAFE', periodLabel: 'Café da Manhã', rangeLabel: '07:00 às 11:00' };
+  }
+  if (sec >= 11 * 3600 && sec < 17 * 3600) {
+    return { periodKey: 'ALMOCO', periodLabel: 'Almoço', rangeLabel: '11:00 às 17:00' };
+  }
+  if (sec >= 17 * 3600 && sec < 23 * 3600) {
+    return { periodKey: 'JANTAR', periodLabel: 'Jantar', rangeLabel: '17:00 às 23:00' };
+  }
+  return { periodKey: 'OUTROS', periodLabel: 'Pós-23h / Madrugada', rangeLabel: '23:00 às 07:00' };
+}
+
+/**
+ * Enriquece um registro de cancelamento (novo ou salvo em snapshot) extraindo:
+ * - Quem lançou (`launchedBy` / Garçom),
+ * - Quem cancelou (`cancelledBy` + canal `App Garçom` vs `Caixa / Terminal PDV`),
+ * - Motivo limpo mesmo quando gravado dentro de `"EXCLUIDO PELO APP GARÇOM. MOTIVO: ..."`,
+ * - Preço unitário, decomposição de combo, horário, período do dia e categoria.
+ */
+export function enrichCancellationRecord(raw = {}) {
+  const product = String(raw.product || raw.item || '').trim();
+  const parsedProd = formatSoldProductName(product);
+  const qty = Math.max(1, Number(raw.qty || 1));
+  const totalCents = Math.max(0, Math.round(Number(raw.totalCents || 0)));
+  const rawUnit = Math.max(0, Math.round(Number(raw.unitCents || 0)));
+  const unitCents = rawUnit > 0 ? rawUnit : Math.round(totalCents / qty);
+
+  const waiter = String(raw.waiter || '').trim();
+  const operator = String(raw.operator || '').trim();
+  const reason = String(raw.reason || '').trim();
+  const reasonDetails = String(raw.reasonDetails || '').trim();
+  const launchedBy = waiter && waiter !== '-' ? waiter : '';
+
+  const appWaiterMatch = reasonDetails.match(
+    /EXCLU[IÍ]DO\s+PELO\s+APP\s+GAR[CÇ]OM\.?\s*(?:MOTIVO\s*:\s*(.*))?$/i
+  );
+
+  let cancelChannel = 'pdv';
+  let cancelChannelLabel = 'PDV';
+  let cancelledBy = '';
+  let effectiveReason = reason && reason !== '-' ? reason : '';
+  let cleanDetails = reasonDetails;
+
+  if (appWaiterMatch) {
+    cancelChannel = 'app_garcom';
+    cancelChannelLabel = 'App Garçom';
+    cancelledBy = (operator && operator !== '-' ? operator : '') || launchedBy || 'App Garçom';
+    const extracted = String(appWaiterMatch[1] || '').trim();
+    if (!effectiveReason) {
+      effectiveReason = extracted || 'Excluído pelo App Garçom';
+    }
+    cleanDetails = extracted ? `Excluído pelo App Garçom • Motivo: ${extracted}` : reasonDetails;
+  } else if (operator && operator !== '-') {
+    cancelChannel = 'terminal_caixa';
+    cancelChannelLabel = 'Caixa / Terminal PDV';
+    cancelledBy = operator;
+    if (!effectiveReason) {
+      effectiveReason = reasonDetails || 'Cancelado no Caixa';
+    }
+  } else {
+    cancelledBy = launchedBy || 'Não informado';
+    if (!effectiveReason) {
+      effectiveReason = reasonDetails || 'Motivo não informado';
+    }
+  }
+
+  const timeStr = String(raw.timeStr || '').trim();
+  const secondsOfDay =
+    Number(raw.secondsOfDay || 0) > 0 ? Number(raw.secondsOfDay) : parseTimeStrToSeconds(timeStr);
+  const period = classifyDayPeriodBySeconds(secondsOfDay, timeStr);
+
+  const rawGroup = String(raw.rawGroup || raw.group || '').trim();
+  const subGroup = String(raw.subGroup || raw.group || '').trim();
+  const categoryLabel =
+    rawGroup && subGroup && normalizeAsciiToken(rawGroup) !== normalizeAsciiToken(subGroup) && normalizeAsciiToken(rawGroup) !== 'DIVERSOS'
+      ? `${rawGroup} • ${subGroup}`
+      : subGroup || rawGroup || '';
+
+  return {
+    code: String(raw.code || '').trim(),
+    product,
+    displayName: parsedProd.displayName || product,
+    comboParts: parsedProd.comboParts,
+    qty,
+    unitCents,
+    totalCents,
+    table: String(raw.table ?? raw.orderNumber ?? '').trim(),
+    module: String(raw.module || '').trim(),
+    origin: String(raw.origin || '').trim(),
+    dateStr: String(raw.dateStr || '').trim(),
+    timeStr,
+    secondsOfDay,
+    periodKey: period.periodKey,
+    periodLabel: period.periodLabel,
+    waiter,
+    operator,
+    launchedBy,
+    cancelledBy,
+    cancelChannel,
+    cancelChannelLabel,
+    machineName: String(raw.machineName || '').trim(),
+    turn: String(raw.turn || '').trim(),
+    reason,
+    reasonDetails,
+    effectiveReason,
+    cleanDetails,
+    group: subGroup || rawGroup,
+    rawGroup,
+    subGroup,
+    categoryLabel
+  };
+}
+
+/**
+ * Separa os cancelamentos de uma mesma mesa/pedido entre os que ocorreram
+ * durante a ocupação/comanda inspecionada (`sameRound`) e os que ocorreram
+ * em outra ocupação/horário da mesma mesa no mesmo dia (`otherRounds`).
+ */
+export function classifyOrderCancellationsByRound(cancellations = [], orderDetail = null, anchorItem = null) {
+  const enriched = (Array.isArray(cancellations) ? cancellations : []).map((c) => enrichCancellationRecord(c));
+  if (enriched.length === 0) return { sameRound: [], otherRounds: [] };
+
+  const anchorSec =
+    Number(anchorItem?.secondsOfDay || 0) > 0
+      ? Number(anchorItem.secondsOfDay)
+      : parseTimeStrToSeconds(anchorItem?.timeStr || '');
+
+  const winStart =
+    orderDetail && Number.isFinite(Number(orderDetail.windowStartSec))
+      ? Number(orderDetail.windowStartSec)
+      : anchorSec > 0
+        ? Math.max(0, anchorSec - 3 * 3600)
+        : 0;
+  const winEnd =
+    orderDetail && Number.isFinite(Number(orderDetail.windowEndSec)) && Number(orderDetail.windowEndSec) > 0
+      ? Number(orderDetail.windowEndSec)
+      : anchorSec > 0
+        ? anchorSec + 15 * 60
+        : 86400;
+
+  const sameRound = [];
+  const otherRounds = [];
+  for (const canc of enriched) {
+    if (!canc.secondsOfDay || (!anchorSec && !orderDetail)) {
+      sameRound.push(canc);
+      continue;
+    }
+    if (canc.secondsOfDay >= winStart && canc.secondsOfDay <= winEnd) {
+      sameRound.push(canc);
+    } else {
+      otherRounds.push(canc);
+    }
+  }
+  return { sameRound, otherRounds };
+}
+
+function buildProductReferencePriceMap(nonAggregateItems = []) {
+  const byKey = new Map();
+  for (const it of nonAggregateItems) {
+    const unitCents = Math.max(0, Math.round(Number(it?.unitCents || 0)));
+    const totalCents = Math.max(0, Math.round(Number(it?.totalCents || 0)));
+    const qty = Math.max(1, Number(it?.qty || 1));
+    const effectiveUnit = unitCents > 0 ? unitCents : totalCents > 0 ? Math.round(totalCents / qty) : 0;
+    if (effectiveUnit <= 0) continue;
+
+    const code = String(it?.code || '').trim();
+    const prodKey = normalizeAsciiToken(formatSoldProductName(it?.product).displayName || it?.product || '');
+    const keys = [];
+    if (code && code !== '000000') keys.push(`CODE:${code}`);
+    if (prodKey) keys.push(`NAME:${prodKey}`);
+
+    for (const k of keys) {
+      const cur = byKey.get(k) || {
+        unitPrices: [],
+        paidCount: 0,
+        sampleOrders: []
+      };
+      cur.unitPrices.push(effectiveUnit);
+      cur.paidCount += 1;
+      const ordLabel = it?.orderNumber ? `${normalizeOrderModule(it?.module || '') === 'DELIVERY' ? 'Deliv.' : 'Mesa'} ${it.orderNumber}` : '';
+      if (ordLabel && !cur.sampleOrders.includes(ordLabel) && cur.sampleOrders.length < 3) {
+        cur.sampleOrders.push(ordLabel);
+      }
+      byKey.set(k, cur);
+    }
+  }
+
+  const resolved = new Map();
+  for (const [k, entry] of byKey.entries()) {
+    const sorted = [...entry.unitPrices].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)] || sorted[0] || 0;
+    resolved.set(k, {
+      referenceUnitCents: median,
+      paidCount: entry.paidCount,
+      sampleOrders: entry.sampleOrders
+    });
+  }
+  return resolved;
+}
+
+function classifySoldItemZeroPrice(it, refPriceMap) {
+  const totalCents = Math.round(Number(it?.totalCents || 0));
+  const unitCents = Math.round(Number(it?.unitCents || 0));
+  if (totalCents > 0 || unitCents > 0) {
+    return { isZeroPriced: false };
+  }
+
+  const code = String(it?.code || '').trim();
+  const parsedName = formatSoldProductName(it?.product);
+  const prodToken = normalizeAsciiToken(parsedName.displayName || it?.product || '');
+  const ref =
+    (code && code !== '000000' ? refPriceMap.get(`CODE:${code}`) : null) ||
+    (prodToken ? refPriceMap.get(`NAME:${prodToken}`) : null) ||
+    null;
+
+  if (ref && ref.referenceUnitCents > 0) {
+    const refBrl = `R$ ${(ref.referenceUnitCents / 100).toFixed(2).replace('.', ',')}`;
+    const samples = ref.sampleOrders.length > 0 ? ` (${ref.sampleOrders.join(', ')})` : '';
+    return {
+      isZeroPriced: true,
+      zeroPriceKind: 'normally_paid_zeroed',
+      referenceUnitCents: ref.referenceUnitCents,
+      referencePaidCount: ref.paidCount,
+      referenceSampleOrders: ref.sampleOrders,
+      zeroPriceContextNote: `Este item costuma ser cobrado a ${refBrl} — vendido com valor em ${ref.paidCount} outro(s) pedido(s) do turno${samples}. A planilha do PDV não exporta observação livre para este código.`
+    };
+  }
+
+  if (/^(AVISO|OBS\b|OBSERVACAO|RECADO|BRINDE|CORTESIA|CAIPIRINHA\s*FEIJOA|GELATINA)/.test(prodToken)) {
+    const isNote = /^(AVISO|OBS\b|OBSERVACAO|RECADO)/.test(prodToken);
+    return {
+      isZeroPriced: true,
+      zeroPriceKind: 'courtesy_or_kitchen_note',
+      referenceUnitCents: 0,
+      referencePaidCount: 0,
+      referenceSampleOrders: [],
+      zeroPriceContextNote: isNote
+        ? 'Registro informativo/recado de produção no PDV (sem valor comercial).'
+        : 'Cortesia ou acompanhamento gratuito padrão do cardápio.'
+    };
+  }
+
+  return {
+    isZeroPriced: true,
+    zeroPriceKind: 'unpriced_item',
+    referenceUnitCents: 0,
+    referencePaidCount: 0,
+    referenceSampleOrders: [],
+    zeroPriceContextNote:
+      'Item lançado com R$ 0,00 e sem descrição complementar exportada nos relatórios do DataDivas — verifique se é guarnição inclusa ou item não cobrado.'
+  };
+}
+
 function getUniqueSorted(values) {
   return Array.from(new Set(values.map((v) => String(v || '').trim()).filter(Boolean)));
 }
@@ -468,8 +740,9 @@ export function computeOrderServiceAndDeliveryFees(soldRows = [], txtSummary = n
  * Vincula os itens detalhados (`pdv_itens_vendidos`) a cada pagamento (`systemItems`)
  * respeitando (Módulo, Número do Pedido/Mesa) e a ordem cronológica das rodadas de fechamento no turno.
  */
-export function linkSoldItemsToPdvOperations({ systemItems = [], soldItems = [] }) {
+export function linkSoldItemsToPdvOperations({ systemItems = [], soldItems = [], pdvRows = [] }) {
   const nonAggregateItems = (soldItems || []).filter((it) => !it.isAggregateRow);
+  const refPriceMap = buildProductReferencePriceMap(nonAggregateItems);
   const itemsByScope = new Map();
 
   for (const item of nonAggregateItems) {
@@ -480,6 +753,31 @@ export function linkSoldItemsToPdvOperations({ systemItems = [], soldItems = [] 
   }
 
   for (const list of itemsByScope.values()) {
+    list.sort((a, b) => (a.secondsOfDay || 0) - (b.secondsOfDay || 0));
+  }
+
+  const zeroClosuresByScope = new Map();
+  for (const row of pdvRows || []) {
+    if (!row || Math.round(Number(row.amountCents || 0)) !== 0) continue;
+    const sk = buildOrderScopeKey(
+      row.numero || row.orderNumber,
+      row.modulo || row.module || '',
+      row.origem || row.origin || '',
+      row.nomeMaquina || row.machineName || ''
+    );
+    if (!sk) continue;
+    const sec = Number(row.secondsOfDay || 0) > 0 ? Number(row.secondsOfDay) : parseTimeStrToSeconds(row.timeStr);
+    if (!zeroClosuresByScope.has(sk)) zeroClosuresByScope.set(sk, []);
+    zeroClosuresByScope.get(sk).push({
+      timeStr: String(row.timeStr || '').trim(),
+      secondsOfDay: sec,
+      operator: String(row.operador || row.operatorName || '').trim(),
+      machineName: String(row.nomeMaquina || row.machineName || '').trim(),
+      formaPagto: String(row.formaPagto || '').trim(),
+      administradora: String(row.administradora || '').trim()
+    });
+  }
+  for (const list of zeroClosuresByScope.values()) {
     list.sort((a, b) => (a.secondsOfDay || 0) - (b.secondsOfDay || 0));
   }
 
@@ -533,17 +831,100 @@ export function linkSoldItemsToPdvOperations({ systemItems = [], soldItems = [] 
     for (let rIdx = 0; rIdx < rounds.length; rIdx++) {
       const round = rounds[rIdx];
       const isLastRound = rIdx === rounds.length - 1;
-      const roundItems = [];
+      let cursorBeforeRound = cursor;
+      const rawRoundItems = [];
 
       while (cursor < scopeItems.length) {
         const it = scopeItems[cursor];
         const itSec = it.secondsOfDay || 0;
         // Tolerância +120s porque pedidos Delivery/Totem às vezes registram pagamento e itens no mesmo minuto
         if (isLastRound || itSec <= round.lastPaySec + 120) {
-          roundItems.push(it);
+          rawRoundItems.push(it);
           cursor++;
         } else {
           break;
+        }
+      }
+      void cursorBeforeRound;
+
+      const prevRoundEndSec = rIdx > 0 ? rounds[rIdx - 1].lastPaySec : 0;
+      const scopeZeroClosures = (zeroClosuresByScope.get(scopeKey) || []).filter(
+        (zc) => zc.secondsOfDay > prevRoundEndSec && zc.secondsOfDay < round.firstPaySec - 120
+      );
+      const firstPaidItemSec = rawRoundItems
+        .filter((it) => Math.round(Number(it.totalCents || 0)) > 0)
+        .reduce((min, it) => {
+          const s = Number(it.secondsOfDay || 0);
+          return s > 0 && (min === 0 || s < min) ? s : min;
+        }, 0);
+
+      const toCompactItem = (it, linkedZeroClosure = null) => {
+        const parsedName = formatSoldProductName(it.product);
+        const zeroMeta = classifySoldItemZeroPrice(it, refPriceMap);
+        const opUpper = normalizeAsciiToken(it.operator || '');
+        const launchChannelLabel =
+          opUpper === 'PEDIDO WEB'
+            ? 'App Garçom (PEDIDO WEB)'
+            : opUpper.includes('TOTEM')
+              ? 'Totem Autoatendimento'
+              : String(it.operator || '').trim();
+        return {
+          code: it.code || '',
+          product: it.product || '',
+          displayName: parsedName.displayName,
+          comboParts: parsedName.comboParts,
+          qty: Number(it.qty || 1),
+          unitCents: Number(it.unitCents || 0),
+          totalCents: Number(it.totalCents || 0),
+          serviceFeeCents: Number(it.serviceFeeCents || 0),
+          discountCents: Number(it.discountCents || 0),
+          bonusCents: Number(it.bonusCents || 0),
+          group: it.group || '',
+          subGroup: it.subGroup || '',
+          origin: it.origin || '',
+          machineName: it.machineName || '',
+          turn: it.turn || '',
+          timeStr: it.timeStr || '',
+          secondsOfDay: Number(it.secondsOfDay || 0) || parseTimeStrToSeconds(it.timeStr),
+          waiter: it.waiter || '',
+          operator: it.operator || '',
+          launchChannelLabel,
+          feeRemovalReason: it.feeRemovalReason || '',
+          feeRemovalDetails: it.feeRemovalDetails || '',
+          feeRemovalOperator: it.feeRemovalOperator || '',
+          discountReason: it.discountReason || '',
+          discountDetails: it.discountDetails || '',
+          discountOperator: it.discountOperator || '',
+          ...zeroMeta,
+          ...(linkedZeroClosure ? { linkedZeroClosure } : {})
+        };
+      };
+
+      const roundItems = [];
+      const priorZeroClosureItems = [];
+      for (const it of rawRoundItems) {
+        const itSec = Number(it.secondsOfDay || 0) || parseTimeStrToSeconds(it.timeStr);
+        const isZeroItem = Math.round(Number(it.totalCents || 0)) === 0;
+        const matchedZeroClosure =
+          isZeroItem && scopeZeroClosures.length > 0
+            ? scopeZeroClosures.find(
+                (zc) =>
+                  itSec > 0 &&
+                  zc.secondsOfDay >= itSec - 15 &&
+                  zc.secondsOfDay <= itSec + 10 * 60 &&
+                  (firstPaidItemSec === 0 || zc.secondsOfDay < firstPaidItemSec - 180)
+              ) || null
+            : null;
+
+        if (matchedZeroClosure && (firstPaidItemSec === 0 || firstPaidItemSec - itSec >= 300)) {
+          priorZeroClosureItems.push(
+            toCompactItem(it, {
+              ...matchedZeroClosure,
+              delaySec: Math.max(0, matchedZeroClosure.secondsOfDay - itSec)
+            })
+          );
+        } else {
+          roundItems.push(toCompactItem(it, matchedZeroClosure));
         }
       }
 
@@ -572,32 +953,18 @@ export function linkSoldItemsToPdvOperations({ systemItems = [], soldItems = [] 
       const itemDiscountsCents = uniqueItemDiscounts.reduce((s, d) => s + Number(d.amountCents || 0), 0);
       const totalOrderPaidCents = round.payments.reduce((s, p) => s + Number(p.amountCents || 0), 0);
 
-      const compactItems = roundItems.map((it) => {
-        const parsedName = formatSoldProductName(it.product);
-        return {
-          code: it.code || '',
-          product: it.product || '',
-          displayName: parsedName.displayName,
-          comboParts: parsedName.comboParts,
-          qty: Number(it.qty || 1),
-          unitCents: Number(it.unitCents || 0),
-          totalCents: Number(it.totalCents || 0),
-          serviceFeeCents: Number(it.serviceFeeCents || 0),
-          discountCents: Number(it.discountCents || 0),
-          bonusCents: Number(it.bonusCents || 0),
-          group: it.group || '',
-          subGroup: it.subGroup || '',
-          timeStr: it.timeStr || '',
-          waiter: it.waiter || '',
-          operator: it.operator || '',
-          feeRemovalReason: it.feeRemovalReason || '',
-          feeRemovalDetails: it.feeRemovalDetails || '',
-          feeRemovalOperator: it.feeRemovalOperator || '',
-          discountReason: it.discountReason || '',
-          discountDetails: it.discountDetails || '',
-          discountOperator: it.discountOperator || ''
-        };
-      });
+      const compactItems = roundItems;
+      const lastPriorZeroSec = priorZeroClosureItems.reduce(
+        (max, z) => Math.max(max, Number(z.linkedZeroClosure?.secondsOfDay || z.secondsOfDay || 0)),
+        0
+      );
+      const windowStartSec = Math.max(prevRoundEndSec + (rIdx > 0 ? 1 : 0), lastPriorZeroSec > 0 ? lastPriorZeroSec + 1 : 0);
+      const windowEndSec = round.lastPaySec + 180;
+      const zeroPricedItemsCount =
+        compactItems.filter((i) => i.isZeroPriced).length + priorZeroClosureItems.length;
+      const suspiciousZeroItemsCount =
+        compactItems.filter((i) => i.zeroPriceKind === 'normally_paid_zeroed').length +
+        priorZeroClosureItems.filter((i) => i.zeroPriceKind === 'normally_paid_zeroed').length;
 
       const orderDetail = {
         scopeKey,
@@ -613,7 +980,14 @@ export function linkSoldItemsToPdvOperations({ systemItems = [], soldItems = [] 
         itemDiscountsCents,
         hasFeeRemoval: roundItems.some((it) => Boolean(it.feeRemovalReason || it.feeRemovalDetails)),
         hasDiscount: roundItems.some((it) => Number(it.discountCents || 0) > 0 || Boolean(it.discountReason)),
-        items: compactItems
+        zeroPricedItemsCount,
+        suspiciousZeroItemsCount,
+        windowStartSec,
+        windowEndSec,
+        firstItemTimeStr: compactItems[0]?.timeStr || '',
+        lastPaymentTimeStr: round.payments[round.payments.length - 1]?.timeStr || '',
+        items: compactItems,
+        priorZeroClosureItems
       };
 
       for (const pay of round.payments) {
@@ -993,36 +1367,39 @@ export function buildAuditInsights({
 
   // 1. Cancelamentos ricos (preferência para pdv_cancelamentos; fallback para fita .txt)
   const cancelledRows = Array.isArray(cancelledFile?.rows) && cancelledFile.rows.length > 0
-    ? cancelledFile.rows.map((r) => ({
-        code: r.code || '',
-        product: r.product || '',
-        qty: Number(r.qty || 1),
-        totalCents: Number(r.totalCents || 0),
-        table: r.orderNumber || '',
-        timeStr: r.timeStr || '',
-        waiter: r.waiter || '',
-        operator: r.operator || '',
-        machineName: r.machineName || '',
-        turn: r.turn || '',
-        reason: r.reason || '',
-        reasonDetails: r.reasonDetails || '',
-        group: r.subGroup || r.group || ''
-      }))
-    : (txtFile?.summary?.cancelledItems || []).map((c) => ({
-        code: '',
-        product: c.item || '',
-        qty: Number(c.qty || 1),
-        totalCents: 0,
-        table: c.table || '',
-        timeStr: '',
-        waiter: '',
-        operator: '',
-        machineName: '',
-        turn: '',
-        reason: '',
-        reasonDetails: '',
-        group: ''
-      }));
+    ? cancelledFile.rows.map((r) =>
+        enrichCancellationRecord({
+          code: r.code || '',
+          product: r.product || '',
+          qty: Number(r.qty || 1),
+          unitCents: Number(r.unitCents || 0),
+          totalCents: Number(r.totalCents || 0),
+          table: r.orderNumber || '',
+          module: r.module || '',
+          origin: r.origin || '',
+          dateStr: r.dateStr || '',
+          timeStr: r.timeStr || '',
+          secondsOfDay: Number(r.secondsOfDay || 0),
+          waiter: r.waiter || '',
+          operator: r.operator || '',
+          machineName: r.machineName || '',
+          turn: r.turn || '',
+          reason: r.reason || '',
+          reasonDetails: r.reasonDetails || '',
+          rawGroup: r.group || '',
+          subGroup: r.subGroup || r.group || '',
+          group: r.subGroup || r.group || ''
+        })
+      )
+    : (txtFile?.summary?.cancelledItems || []).map((c) =>
+        enrichCancellationRecord({
+          code: '',
+          product: c.item || '',
+          qty: Number(c.qty || 1),
+          totalCents: 0,
+          table: c.table || ''
+        })
+      );
 
   // 2. Descontos detalhados (mescla planilha pdv_descontos + fita fechamento_resumo_txt + descontos em itens + desc. casa)
   const rawDiscountRows = [];

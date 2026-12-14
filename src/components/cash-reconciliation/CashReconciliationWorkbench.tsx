@@ -75,6 +75,10 @@ import {
 import { CashManualReconciliationTable } from './CashManualReconciliationTable';
 import { CashOperationDetailModal } from './CashOperationDetailModal';
 import { CashPdvOrdersPanel } from './CashPdvOrdersPanel';
+import type {
+  CanonicalSectorFilterKey,
+  DayPeriodFilterKey
+} from './CashSectorPeriodExplorer';
 import { CashSuggestionCard } from './CashSuggestionCard';
 import {
   CrossDayAgendaSuggestion,
@@ -122,6 +126,11 @@ interface CashReconciliationWorkbenchProps {
   onSaveOutflowNote?: (noteKey: string, note: string) => void;
   initialTabRequest?: { tab: CashWorkbenchTabKey; nonce: number } | null;
   initialOwnerSectionRequest?: { section: OwnerIntelSectionKey; nonce: number } | null;
+  initialSectorPeriodRequest?: {
+    sector: CanonicalSectorFilterKey;
+    period: DayPeriodFilterKey;
+    nonce: number;
+  } | null;
   onOpenChecklist?: () => void;
   selectedMirrorKey?: string | null;
   onSelectMirrorKey?: (key: string | null) => void;
@@ -183,6 +192,7 @@ export function CashReconciliationWorkbench({
   onSaveOutflowNote,
   initialTabRequest = null,
   initialOwnerSectionRequest = null,
+  initialSectorPeriodRequest = null,
   onOpenChecklist,
   selectedMirrorKey: controlledMirrorKey,
   onSelectMirrorKey,
@@ -404,7 +414,7 @@ export function CashReconciliationWorkbench({
     { key: 'espelho', label: 'Espelho RelConferencia' },
     {
       key: 'pedidos',
-      label: 'Pedidos PDV',
+      label: 'Setores & Pedidos PDV',
       count: pdvOrdersCount
     },
     {
@@ -1189,6 +1199,8 @@ export function CashReconciliationWorkbench({
         {activeTab === 'pedidos' && (
           <CashPdvOrdersPanel
             result={result}
+            parsedFiles={parsedFiles}
+            initialSectorPeriodRequest={initialSectorPeriodRequest}
             onInspectOrder={(item, paired) => setInspectedOp({ item, paired })}
             onReclassifySystemItem={onReclassifySystemItem}
           />

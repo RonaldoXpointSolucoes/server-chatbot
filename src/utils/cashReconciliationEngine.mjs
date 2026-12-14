@@ -2825,7 +2825,8 @@ export function runCashReconciliation({
   if (soldItemsFile?.rows?.length) {
     const orderDetailsBySystemId = linkSoldItemsToPdvOperations({
       systemItems,
-      soldItems: soldItemsFile.rows
+      soldItems: soldItemsFile.rows,
+      pdvRows: pdvFile?.rows || []
     });
     for (const sys of systemItems) {
       if (orderDetailsBySystemId[sys.id]) {

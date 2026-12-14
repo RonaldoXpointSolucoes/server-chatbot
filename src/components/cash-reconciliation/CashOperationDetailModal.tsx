@@ -12,9 +12,12 @@ import {
   Receipt,
   ArrowRightLeft,
   RotateCcw,
-  CalendarClock
+  CalendarClock,
+  Smartphone,
+  Monitor
 } from 'lucide-react';
 import {
+  CashOrderItemDetail,
   CashPendingAgendaItem,
   CashReconciliationItem,
   CashReconciliationResult,
@@ -22,6 +25,7 @@ import {
 } from '../../types/cashReconciliation';
 import { formatDateBr, formatDateBrShort } from '../../utils/cashReconciliationServiceHelper.mjs';
 import {
+  classifyOrderCancellationsByRound,
   deduplicateDiscountEvents,
   formatReopenedTableAudit,
   isAuditEventMatchingOrderScope,
@@ -131,6 +135,150 @@ export function CashOperationDetailModal({
     )
   );
   const linkedDiscounts = deduplicateDiscountEvents(matchedDiscounts) as typeof matchedDiscounts;
+  const cancellationSplit = classifyOrderCancellationsByRound(
+    linkedCancellations,
+    orderDetail || null,
+    systemAnchor
+  ) as {
+    sameRound: Array<NonNullable<CashReconciliationResult['auditInsights']>['cancelledDetails'][number]>;
+    otherRounds: Array<NonNullable<CashReconciliationResult['auditInsights']>['cancelledDetails'][number]>;
+  };
+  const orderedCancellations = [
+    ...cancellationSplit.sameRound.map((c) => ({ item: c, isOtherRound: false })),
+    ...cancellationSplit.otherRounds.map((c) => ({ item: c, isOtherRound: true }))
+  ];
+  const priorZeroItems = orderDetail?.priorZeroClosureItems || [];
+
+  const renderOrderItemRow = (item: CashOrderItemDetail, idx: number, isPriorZero = false) => {
+    const isZero = Boolean(item.isZeroPriced || Number(item.totalCents || 0) === 0);
+    const isSuspiciousZero =
+      isZero && (item.zeroPriceKind === 'normally_paid_zeroed' || Number(item.referenceUnitCents || 0) > 0);
+    const isCourtesyZero = isZero && item.zeroPriceKind === 'courtesy_or_kitchen_note';
+    const groupPath =
+      item.group && item.subGroup && item.group.toUpperCase() !== item.subGroup.toUpperCase() && item.group.toUpperCase() !== 'DIVERSOS'
+        ? `${item.group} • ${item.subGroup}`
+        : item.subGroup || item.group || '';
+
+    return (
+      <div
+        key={`${item.code || idx}_${idx}_${isPriorZero ? 'pz' : 'it'}`}
+        className={`px-4 py-3 flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 ${
+          isSuspiciousZero
+            ? 'bg-amber-500/10 dark:bg-amber-500/[0.08]'
+            : isZero
+              ? 'bg-slate-50/70 dark:bg-[#1a252d]/60'
+              : ''
+        }`}
+      >
+        <div className="space-y-1.5 min-w-0 flex-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#202c33] font-black text-slate-700 dark:text-white">
+              {item.qty}x
+            </span>
+            <span className="font-bold text-slate-900 dark:text-white">{item.displayName}</span>
+            {item.code && item.code !== '000000' && (
+              <span className="px-1.5 py-0.5 rounded border border-slate-200 dark:border-[#2a3942] bg-white/80 dark:bg-[#111b21] font-mono text-[10px] font-bold text-slate-500 dark:text-[#aebac1]">
+                #{item.code}
+              </span>
+            )}
+            {groupPath && (
+              <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#202c33] text-[10px] font-semibold text-slate-500 dark:text-[#8696a0]">
+                {groupPath}
+              </span>
+            )}
+            {isSuspiciousZero ? (
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/45 text-amber-800 dark:text-amber-200 text-[10px] font-black inline-flex items-center gap-1">
+                <AlertTriangle size={10} /> Item Zerado • Preço habitual: {formatCents(item.referenceUnitCents)}
+              </span>
+            ) : isCourtesyZero ? (
+              <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-800 dark:text-cyan-200 text-[10px] font-bold">
+                Cortesia / Aviso Operacional (R$ 0,00)
+              </span>
+            ) : isZero ? (
+              <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-800 dark:text-amber-300 text-[10px] font-black inline-flex items-center gap-1">
+                <AlertTriangle size={10} /> Valor Zerado (R$ 0,00)
+              </span>
+            ) : null}
+          </div>
+
+          {item.comboParts && item.comboParts.length > 1 && (
+            <div className="flex flex-wrap gap-1 pl-1">
+              {item.comboParts.map((part, pIdx) => (
+                <span key={pIdx} className="px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 text-[10px] font-medium">
+                  • {part}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <p className="text-[11px] text-slate-500 dark:text-[#8696a0] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span>Horário: <strong className="text-slate-700 dark:text-[#d1d7db]">{item.timeStr || '-'}</strong></span>
+            <span>• Unit: {formatCents(item.unitCents)}</span>
+            <span>• Garçom: <strong className="text-slate-700 dark:text-[#d1d7db]">{item.waiter || '-'}</strong></span>
+            {(item.launchChannelLabel || item.operator) && (
+              <span>• Canal/Op: <strong className="text-slate-700 dark:text-[#d1d7db]">{item.launchChannelLabel || item.operator}</strong></span>
+            )}
+            {item.machineName && <span>• Terminal: {item.machineName}</span>}
+            {item.feeRemovalReason && (
+              <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                • Sem taxa ({item.feeRemovalReason})
+              </span>
+            )}
+          </p>
+
+          {isZero && item.zeroPriceContextNote && (
+            <div
+              className={`rounded-xl px-3 py-2 text-[11px] leading-relaxed border ${
+                isSuspiciousZero
+                  ? 'border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-100'
+                  : 'border-slate-200 dark:border-[#2a3942] bg-white/70 dark:bg-[#111b21]/80 text-slate-600 dark:text-[#aebac1]'
+              }`}
+            >
+              <p>{item.zeroPriceContextNote}</p>
+              {item.linkedZeroClosure && (
+                <p className="mt-1 font-semibold text-amber-800 dark:text-amber-200 flex flex-wrap items-center gap-1.5">
+                  <Smartphone size={11} className="shrink-0" />
+                  <span>
+                    Baixa R$ 0,00 vinculada em <code className="font-mono">vendas_do_dia</code> às{' '}
+                    <strong>{item.linkedZeroClosure.timeStr || '-'}</strong>
+                    {typeof item.linkedZeroClosure.delaySec === 'number'
+                      ? ` (+${item.linkedZeroClosure.delaySec}s)`
+                      : ''}{' '}
+                    • Operador: <strong>{item.linkedZeroClosure.operator || '-'}</strong>
+                    {item.linkedZeroClosure.machineName
+                      ? ` • Dispositivo: ${item.linkedZeroClosure.machineName}`
+                      : ''}
+                    {item.linkedZeroClosure.formaPagto
+                      ? ` (${item.linkedZeroClosure.formaPagto}${item.linkedZeroClosure.administradora ? ` / ${item.linkedZeroClosure.administradora}` : ''})`
+                      : ''}
+                  </span>
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="text-left sm:text-right tabular-nums shrink-0">
+          <p
+            className={`text-sm font-black ${
+              isSuspiciousZero
+                ? 'text-amber-600 dark:text-amber-300'
+                : isZero
+                  ? 'text-slate-500 dark:text-[#8696a0]'
+                  : 'text-slate-900 dark:text-white'
+            }`}
+          >
+            {formatCents(item.totalCents)}
+          </p>
+          {Number(item.discountCents || 0) > 0 && (
+            <p className="text-[10px] text-amber-600 dark:text-amber-400">
+              Desc: -{formatCents(item.discountCents)}
+            </p>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   const modal = (
     <div
@@ -360,19 +508,124 @@ export function CashOperationDetailModal({
                   </div>
                 );
               })}
-              {linkedCancellations.map((c, i) => (
-                <div key={`canc_${i}`} className="px-3 py-2 rounded-xl bg-rose-500/10 border border-rose-500/25 flex items-center justify-between gap-2">
-                  <div>
-                    <span className="font-bold text-rose-700 dark:text-rose-300 flex items-center gap-1">
-                      <Ban size={12} /> Cancelado: {c.qty}x {c.product}
-                    </span>
-                    <span className="text-[11px] text-slate-600 dark:text-[#d1d7db]">
-                      Motivo: {c.reason || '-'} {c.reasonDetails ? `• "${c.reasonDetails}"` : ''} • Op: {c.operator || '-'}
-                    </span>
+              {orderedCancellations.map(({ item: c, isOtherRound }, i) => {
+                const isAppChannel = c.cancelChannel === 'app_garcom';
+                const titleName = c.displayName || c.product;
+                const launchedBy = c.launchedBy || c.waiter || 'Não informado';
+                const cancelledBy = c.cancelledBy || c.operator || launchedBy;
+                const channelLabel = c.cancelChannelLabel || (c.operator ? 'Caixa / Terminal' : 'PDV');
+                const cleanReason = c.effectiveReason || c.reason || c.reasonDetails || 'Não especificado';
+
+                return (
+                  <div
+                    key={`canc_${i}`}
+                    className={`px-3.5 py-3 rounded-xl border space-y-2 ${
+                      isOtherRound
+                        ? 'bg-slate-100/80 dark:bg-[#182229] border-rose-500/20'
+                        : 'bg-rose-500/10 border-rose-500/30'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-black text-rose-700 dark:text-rose-300 flex items-center gap-1 text-xs">
+                            <Ban size={13} className="shrink-0" /> Cancelado: {c.qty}x {titleName}
+                          </span>
+                          {c.code && (
+                            <span className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-[#111b21] border border-rose-500/20 font-mono text-[10px] font-bold text-slate-600 dark:text-[#aebac1]">
+                              #{c.code}
+                            </span>
+                          )}
+                          {(c.categoryLabel || c.group) && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-[10px] font-bold text-rose-700 dark:text-rose-200">
+                              {c.categoryLabel || c.group}
+                            </span>
+                          )}
+                          {isOtherRound && (
+                            <span
+                              className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-800 dark:text-amber-200 text-[10px] font-black"
+                              title="Esta mesa foi reutilizada em outro horário do dia; este cancelamento ocorreu em outra ocupação da mesma mesa."
+                            >
+                              Outra ocupação da Mesa #{normRef} {c.periodLabel ? `• ${c.periodLabel}` : ''}
+                            </span>
+                          )}
+                        </div>
+
+                        {c.comboParts && c.comboParts.length > 1 && (
+                          <div className="flex flex-wrap gap-1">
+                            {c.comboParts.map((part, pIdx) => (
+                              <span
+                                key={pIdx}
+                                className="px-2 py-0.5 rounded-full bg-rose-500/10 text-rose-700 dark:text-rose-200 text-[10px] font-medium"
+                              >
+                                • {part}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="text-right tabular-nums shrink-0">
+                        <strong className="text-sm font-black text-rose-600 dark:text-rose-400 block">
+                          {formatCents(c.totalCents)}
+                        </strong>
+                        {c.qty > 1 && Number(c.unitCents || 0) > 0 && (
+                          <span className="text-[10px] text-slate-500 dark:text-[#8696a0]">
+                            Unit: {formatCents(c.unitCents)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1 border-t border-rose-500/15 text-[11px]">
+                      <div className="rounded-lg bg-white/70 dark:bg-[#111b21]/75 px-2.5 py-1.5">
+                        <span className="text-[9.5px] font-bold uppercase text-slate-400 block">Horário</span>
+                        <span className="font-bold text-slate-800 dark:text-white inline-flex items-center gap-1">
+                          <Clock size={11} className="text-rose-500 shrink-0" />
+                          {c.timeStr || 'Não registrado'}
+                          {c.periodLabel ? <span className="text-[10px] font-normal text-slate-500">({c.periodLabel})</span> : null}
+                        </span>
+                      </div>
+                      <div className="rounded-lg bg-white/70 dark:bg-[#111b21]/75 px-2.5 py-1.5">
+                        <span className="text-[9.5px] font-bold uppercase text-slate-400 block">Quem Lançou</span>
+                        <span className="font-bold text-slate-800 dark:text-white inline-flex items-center gap-1 truncate">
+                          <UserCheck size={11} className="text-indigo-400 shrink-0" />
+                          {launchedBy}
+                        </span>
+                      </div>
+                      <div className="rounded-lg bg-white/70 dark:bg-[#111b21]/75 px-2.5 py-1.5">
+                        <span className="text-[9.5px] font-bold uppercase text-slate-400 block">Quem Cancelou</span>
+                        <span className="font-bold text-rose-700 dark:text-rose-300 inline-flex items-center gap-1 flex-wrap">
+                          {isAppChannel ? <Smartphone size={11} className="shrink-0" /> : <Monitor size={11} className="shrink-0" />}
+                          <span>{cancelledBy}</span>
+                          <span className="px-1.5 py-0.2 rounded bg-rose-500/15 text-[9.5px] font-black">
+                            {channelLabel}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="rounded-lg bg-white/70 dark:bg-[#111b21]/75 px-2.5 py-1.5">
+                        <span className="text-[9.5px] font-bold uppercase text-slate-400 block">Motivo & Terminal</span>
+                        <span className="font-bold text-slate-800 dark:text-white block truncate" title={cleanReason}>
+                          {cleanReason}
+                        </span>
+                        {(c.machineName || c.turn) && (
+                          <span className="text-[10px] text-slate-500 dark:text-[#8696a0] block truncate">
+                            {c.machineName ? `Maq: ${c.machineName}` : ''}
+                            {c.machineName && c.turn ? ' • ' : ''}
+                            {c.turn ? `Turno ${c.turn}` : ''}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {c.reasonDetails && (!c.effectiveReason || !c.reasonDetails.toUpperCase().endsWith(c.effectiveReason.toUpperCase())) && (
+                      <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0] italic">
+                        Log bruto PDV: "{c.reasonDetails}"
+                      </p>
+                    )}
                   </div>
-                  <strong className="text-rose-600 dark:text-rose-400 tabular-nums shrink-0">{formatCents(c.totalCents)}</strong>
-                </div>
-              ))}
+                );
+              })}
               {linkedDiscounts.map((d, i) => (
                 <div key={`disc_${i}`} className="px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-between gap-2">
                   <span>
@@ -418,7 +671,7 @@ export function CashOperationDetailModal({
               )}
             </div>
 
-            {!orderDetail || orderDetail.items.length === 0 ? (
+            {!orderDetail || (orderDetail.items.length === 0 && priorZeroItems.length === 0) ? (
               <div className="p-6 text-center text-slate-500 dark:text-[#8696a0] space-y-1">
                 <p className="font-semibold text-slate-700 dark:text-[#d1d7db]">
                   Nenhum item detalhado vinculado a este lançamento.
@@ -428,50 +681,30 @@ export function CashOperationDetailModal({
                 </p>
               </div>
             ) : (
-              <div className="divide-y divide-slate-100 dark:divide-[#2a3942]">
-                {orderDetail.items.map((item, idx) => (
-                  <div key={`${item.code || idx}_${idx}`} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#202c33] font-black text-slate-700 dark:text-white">
-                          {item.qty}x
-                        </span>
-                        <span className="font-bold text-slate-900 dark:text-white">{item.displayName}</span>
-                        {item.subGroup && (
-                          <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#202c33] text-[10px] font-semibold text-slate-500 dark:text-[#8696a0]">
-                            {item.subGroup}
-                          </span>
-                        )}
-                      </div>
-                      {item.comboParts && item.comboParts.length > 1 && (
-                        <div className="flex flex-wrap gap-1 pl-1">
-                          {item.comboParts.map((part, pIdx) => (
-                            <span key={pIdx} className="px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 text-[10px] font-medium">
-                              • {part}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                      <p className="text-[11px] text-slate-500 dark:text-[#8696a0]">
-                        {item.timeStr || '-'} • Unit: {formatCents(item.unitCents)} • Garçom: {item.waiter || '-'}
-                        {item.feeRemovalReason && (
-                          <span className="ml-1.5 text-amber-600 dark:text-amber-400 font-semibold">
-                            • Sem taxa ({item.feeRemovalReason})
-                          </span>
-                        )}
+              <>
+                {orderDetail.items.length > 0 && (
+                  <div className="divide-y divide-slate-100 dark:divide-[#2a3942]">
+                    {orderDetail.items.map((item, idx) => renderOrderItemRow(item, idx, false))}
+                  </div>
+                )}
+
+                {priorZeroItems.length > 0 && (
+                  <div className="border-t-2 border-amber-500/35 bg-amber-500/[0.04]">
+                    <div className="px-4 py-2.5 bg-amber-500/15 flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] font-black uppercase tracking-wider text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                        <AlertTriangle size={13} />
+                        Lançamento(s) R$ 0,00 / Baixa Zerada Anterior na Mesa #{normRef} ({priorZeroItems.length})
                       </p>
+                      <span className="text-[10.5px] font-semibold text-amber-700 dark:text-amber-300">
+                        Encerrado com R$ 0,00 antes dos itens pagos desta conta
+                      </span>
                     </div>
-                    <div className="text-left sm:text-right tabular-nums shrink-0">
-                      <p className="text-sm font-black text-slate-900 dark:text-white">{formatCents(item.totalCents)}</p>
-                      {Number(item.discountCents || 0) > 0 && (
-                        <p className="text-[10px] text-amber-600 dark:text-amber-400">
-                          Desc: -{formatCents(item.discountCents)}
-                        </p>
-                      )}
+                    <div className="divide-y divide-amber-500/15">
+                      {priorZeroItems.map((item, idx) => renderOrderItemRow(item, idx, true))}
                     </div>
                   </div>
-                ))}
-              </div>
+                )}
+              </>
             )}
           </div>
         </div>

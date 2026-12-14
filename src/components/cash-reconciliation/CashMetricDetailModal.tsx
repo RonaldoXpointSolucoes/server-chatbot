@@ -711,35 +711,55 @@ export function CashMetricDetailModal({ metricKey, result, onClose }: CashMetric
             const detailed = (detail.detailedItems as Array<{
               code?: string;
               product: string;
+              displayName?: string;
+              comboParts?: string[];
               qty: number;
+              unitCents?: number;
               totalCents: number;
               table: string;
               timeStr?: string;
+              periodLabel?: string;
               waiter?: string;
               operator?: string;
+              launchedBy?: string;
+              cancelledBy?: string;
+              cancelChannel?: string;
+              cancelChannelLabel?: string;
               machineName?: string;
               turn?: string;
               reason?: string;
               reasonDetails?: string;
+              effectiveReason?: string;
+              categoryLabel?: string;
               group?: string;
             }>) || [];
             const fallbackItems = (detail.items as Array<{ table: string; item: string; qty: number }>) || [];
             const byReason = (detail.byReason as Array<{ reason: string; count: number; totalCents: number; waiters: string[] }>) || [];
             const byWaiter = (detail.byWaiter as Array<{ name: string; count: number; totalCents: number; tablesCount: number }>) || [];
+            const byCanceller = (detail.byCanceller as Array<{ name: string; channelLabel: string; count: number; totalCents: number; tablesCount: number }>) || [];
+            const byChannel = (detail.byChannel as Array<{ channel: string; label: string; count: number; totalCents: number }>) || [];
             const byGroup = (detail.byGroup as Array<{ group: string; count: number; totalCents: number }>) || [];
             const cancelledCents = Number(detail.cancelledCents || 0);
             const impactPct = Number(detail.impactPctOfSales || 0);
 
-            const waiterOptions = Array.from(new Set(detailed.map((d) => d.waiter || d.operator || '').filter((x) => x && x !== '-')));
+            const waiterOptions = Array.from(
+              new Set(
+                detailed
+                  .flatMap((d) => [d.launchedBy || d.waiter || '', d.cancelledBy || d.operator || ''])
+                  .map((x) => x.trim())
+                  .filter((x) => x && x !== '-')
+              )
+            );
             const reasonOptions = byReason.map((r) => r.reason);
 
             const filteredDetailed = detailed.filter((it) => {
-              const effWaiter = (it.waiter || it.operator || '').trim();
-              if (waiterFilter !== 'ALL' && effWaiter !== waiterFilter) return false;
-              const effReason = (it.reason && it.reason !== '-' ? it.reason : (it.reasonDetails || 'Motivo não especificado')).trim();
+              const lBy = (it.launchedBy || it.waiter || '').trim();
+              const cBy = (it.cancelledBy || it.operator || '').trim();
+              if (waiterFilter !== 'ALL' && lBy !== waiterFilter && cBy !== waiterFilter) return false;
+              const effReason = (it.effectiveReason || (it.reason && it.reason !== '-' ? it.reason : (it.reasonDetails || 'Motivo não especificado'))).trim();
               if (reasonFilter !== 'ALL' && effReason !== reasonFilter) return false;
               if (qLower) {
-                const hay = `${it.product} ${it.table} ${it.reason || ''} ${it.reasonDetails || ''} ${it.waiter || ''} ${it.operator || ''} ${it.group || ''}`.toLowerCase();
+                const hay = `${it.displayName || it.product} ${it.code || ''} ${it.table} ${effReason} ${it.reasonDetails || ''} ${lBy} ${cBy} ${it.cancelChannelLabel || ''} ${it.group || ''} ${it.timeStr || ''}`.toLowerCase();
                 if (!hay.includes(qLower)) return false;
               }
               return true;
@@ -813,15 +833,29 @@ export function CashMetricDetailModal({ metricKey, result, onClose }: CashMetric
                       </div>
                     </div>
 
-                    <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-slate-50/70 dark:bg-[#202c33]/70 p-3.5">
-                      <p className="text-[10.5px] font-black uppercase tracking-wider text-slate-600 dark:text-[#aebac1] mb-1">
-                        Cancelamentos por Garçom / Operador ({byWaiter.length})
-                      </p>
+                    <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-slate-50/70 dark:bg-[#202c33]/70 p-3.5 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[10.5px] font-black uppercase tracking-wider text-slate-600 dark:text-[#aebac1]">
+                          Quem Lançou & Quem Cancelou ({byWaiter.length})
+                        </p>
+                        {byChannel.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {byChannel.map((ch) => (
+                              <span
+                                key={ch.channel}
+                                className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-700 dark:text-rose-300 text-[10px] font-black"
+                              >
+                                {ch.label}: {ch.count}x ({formatCents(ch.totalCents)})
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                       <div className="divide-y divide-slate-200/60 dark:divide-[#2a3942]">
-                        {byWaiter.slice(0, 6).map((w) => (
+                        {(byCanceller.length > 0 ? byCanceller : byWaiter.map((w) => ({ ...w, channelLabel: 'PDV' }))).slice(0, 6).map((w, wIdx) => (
                           <ProgressRankBar
-                            key={w.name}
-                            label={w.name}
+                            key={`${w.name}_${w.channelLabel}_${wIdx}`}
+                            label={`${w.name} (${w.channelLabel})`}
                             sublabel={`${w.tablesCount} mesa(s)/pedido(s)`}
                             valueCents={w.totalCents}
                             maxCents={maxWaiterCents}
@@ -891,50 +925,105 @@ export function CashMetricDetailModal({ metricKey, result, onClose }: CashMetric
                     {filteredDetailed.length === 0 ? (
                       <p className="p-6 text-center text-slate-500">Nenhum item cancelado para os filtros aplicados.</p>
                     ) : (
-                      filteredDetailed.map((it, idx) => (
-                        <div key={idx} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-slate-50/70 dark:hover:bg-[#202c33]/40 transition-colors">
-                          <div className="space-y-1 min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-700 dark:text-rose-300 font-black">
-                                {it.qty}x
-                              </span>
-                              <p className="font-bold text-slate-900 dark:text-white">{it.product}</p>
-                              <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] text-[10px] font-black text-slate-600 dark:text-[#aebac1]">
-                                Pedido/Mesa {it.table || '-'}
-                              </span>
-                              {it.group && (
-                                <span className="px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 text-[10px] font-bold">
-                                  {it.group}
+                      filteredDetailed.map((it, idx) => {
+                        const launchedBy = it.launchedBy || it.waiter || 'Não informado';
+                        const cancelledBy = it.cancelledBy || it.operator || launchedBy;
+                        const channelLabel = it.cancelChannelLabel || (it.operator ? 'Caixa / Terminal' : 'PDV');
+                        const cleanReason = it.effectiveReason || (it.reason && it.reason !== '-' ? it.reason : 'Não especificado');
+
+                        return (
+                          <div key={idx} className="px-4 py-3.5 space-y-2 hover:bg-slate-50/70 dark:hover:bg-[#202c33]/40 transition-colors">
+                            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                              <div className="space-y-1 min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-700 dark:text-rose-300 font-black">
+                                    {it.qty}x
+                                  </span>
+                                  <p className="font-bold text-slate-900 dark:text-white">
+                                    {it.displayName || it.product}
+                                  </p>
+                                  {it.code && (
+                                    <span className="px-1.5 py-0.5 rounded border border-slate-200 dark:border-[#2a3942] font-mono text-[10px] font-bold text-slate-500 dark:text-[#aebac1]">
+                                      #{it.code}
+                                    </span>
+                                  )}
+                                  <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] text-[10px] font-black text-slate-600 dark:text-[#aebac1]">
+                                    Pedido/Mesa {it.table || '-'}
+                                  </span>
+                                  {(it.categoryLabel || it.group) && (
+                                    <span className="px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 text-[10px] font-bold">
+                                      {it.categoryLabel || it.group}
+                                    </span>
+                                  )}
+                                </div>
+                                {it.comboParts && it.comboParts.length > 1 && (
+                                  <div className="flex flex-wrap gap-1">
+                                    {it.comboParts.map((part, pIdx) => (
+                                      <span
+                                        key={pIdx}
+                                        className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-[#202c33] text-slate-600 dark:text-[#aebac1] text-[10px]"
+                                      >
+                                        • {part}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="text-left sm:text-right shrink-0 tabular-nums">
+                                <p className="text-sm font-black text-rose-600 dark:text-rose-400">
+                                  {it.totalCents > 0 ? formatCents(it.totalCents) : 'Cortesia/R$ 0,00'}
+                                </p>
+                                {it.qty > 1 && Number(it.unitCents || 0) > 0 && (
+                                  <p className="text-[10px] text-slate-400">
+                                    Unit: {formatCents(it.unitCents)}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
+                              <div className="rounded-xl bg-slate-50 dark:bg-[#202c33]/70 border border-slate-200/70 dark:border-[#2a3942] px-2.5 py-1.5">
+                                <span className="text-[9.5px] font-bold uppercase text-slate-400 block">Horário</span>
+                                <span className="font-bold text-slate-800 dark:text-white inline-flex items-center gap-1">
+                                  <Clock size={11} className="text-rose-500 shrink-0" />
+                                  {it.timeStr || 'Não informado'}
+                                  {it.periodLabel ? <span className="text-[10px] font-normal text-slate-500">({it.periodLabel})</span> : null}
                                 </span>
-                              )}
+                              </div>
+                              <div className="rounded-xl bg-slate-50 dark:bg-[#202c33]/70 border border-slate-200/70 dark:border-[#2a3942] px-2.5 py-1.5">
+                                <span className="text-[9.5px] font-bold uppercase text-slate-400 block">Quem Lançou</span>
+                                <span className="font-bold text-slate-800 dark:text-white inline-flex items-center gap-1 truncate">
+                                  <UserCheck size={11} className="text-indigo-400 shrink-0" />
+                                  {launchedBy}
+                                </span>
+                              </div>
+                              <div className="rounded-xl bg-slate-50 dark:bg-[#202c33]/70 border border-slate-200/70 dark:border-[#2a3942] px-2.5 py-1.5">
+                                <span className="text-[9.5px] font-bold uppercase text-slate-400 block">Quem Cancelou</span>
+                                <span className="font-bold text-rose-600 dark:text-rose-300 inline-flex items-center gap-1 flex-wrap">
+                                  <span>{cancelledBy}</span>
+                                  <span className="px-1.5 py-0.2 rounded bg-rose-500/15 text-[9.5px] font-black">
+                                    {channelLabel}
+                                  </span>
+                                </span>
+                              </div>
+                              <div className="rounded-xl bg-slate-50 dark:bg-[#202c33]/70 border border-slate-200/70 dark:border-[#2a3942] px-2.5 py-1.5">
+                                <span className="text-[9.5px] font-bold uppercase text-slate-400 block">Motivo & Máquina</span>
+                                <span className="font-bold text-slate-800 dark:text-white block truncate" title={cleanReason}>
+                                  {cleanReason}
+                                </span>
+                                {(it.machineName || it.turn) && (
+                                  <span className="text-[10px] text-slate-500 block truncate">
+                                    {it.machineName ? `Terminal: ${it.machineName}` : ''}
+                                    {it.machineName && it.turn ? ' • ' : ''}
+                                    {it.turn ? `Turno ${it.turn}` : ''}
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-rose-700 dark:text-rose-300">
-                              <span>
-                                Motivo: <strong>{it.reason && it.reason !== '-' ? it.reason : 'Registrado no App/Caixa'}</strong>
-                                {it.reasonDetails ? ` — "${it.reasonDetails}"` : ''}
-                              </span>
-                            </div>
-                            <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0] flex flex-wrap items-center gap-2">
-                              {it.waiter && it.waiter !== '-' && (
-                                <span className="inline-flex items-center gap-1"><UserCheck size={11} /> Garçom: <strong>{it.waiter}</strong></span>
-                              )}
-                              {it.operator && it.operator !== '-' && <span>• Op: {it.operator}</span>}
-                              {it.machineName && <span>• Terminal: {it.machineName}</span>}
-                              {it.turn && <span>• Turno {it.turn}</span>}
-                            </p>
                           </div>
-                          <div className="text-left sm:text-right shrink-0 tabular-nums">
-                            <p className="text-sm font-black text-rose-600 dark:text-rose-400">
-                              {it.totalCents > 0 ? formatCents(it.totalCents) : 'Cortesia/R$ 0,00'}
-                            </p>
-                            {it.timeStr && (
-                              <p className="text-[10.5px] text-slate-400 inline-flex items-center gap-1 justify-end">
-                                <Clock size={10} /> {it.timeStr}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 ) : fallbackItems.length === 0 ? (

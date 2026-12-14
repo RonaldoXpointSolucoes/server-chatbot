@@ -9,6 +9,7 @@ import {
   normalizePdvPayment
 } from './cashFormulaRules.mjs';
 import {
+  enrichCancellationRecord,
   findMatchingPdvOperationsForAudit,
   normalizeOrderNumber
 } from './cashOperationItemsHelper.mjs';
@@ -1232,7 +1233,8 @@ export function buildHealthMetricDetail(result = {}, metricKey = '') {
   }
 
   if (metricKey === 'cancelled') {
-    const detailed = Array.isArray(audit.cancelledDetails) ? audit.cancelledDetails : [];
+    const rawDetailed = Array.isArray(audit.cancelledDetails) ? audit.cancelledDetails : [];
+    const detailed = rawDetailed.map((it) => enrichCancellationRecord(it));
     const fallbackItems = Array.isArray(metrics.cancelledItems) ? metrics.cancelledItems : [];
     const cancelledCents = Number(metrics.cancelledCents || 0);
     const totalSalesRef = Math.max(Number(result.systemTotalCents || 0), 1);
@@ -1240,24 +1242,51 @@ export function buildHealthMetricDetail(result = {}, metricKey = '') {
 
     const byReasonMap = new Map();
     const byWaiterMap = new Map();
+    const byCancellerMap = new Map();
+    const byChannelMap = new Map();
     const byGroupMap = new Map();
 
     for (const it of detailed) {
-      const reasonLabel = (it.reason && it.reason !== '-') ? it.reason : (it.reasonDetails || 'Motivo não especificado');
+      const reasonLabel = it.effectiveReason || (it.reason && it.reason !== '-' ? it.reason : (it.reasonDetails || 'Motivo não especificado'));
       const rKey = reasonLabel.toUpperCase();
       const rCur = byReasonMap.get(rKey) || { reason: reasonLabel, count: 0, totalCents: 0, waiters: new Set() };
       rCur.count += 1;
       rCur.totalCents += Number(it.totalCents || 0);
-      if (it.waiter && it.waiter !== '-') rCur.waiters.add(it.waiter);
+      if (it.launchedBy) rCur.waiters.add(it.launchedBy);
+      else if (it.waiter && it.waiter !== '-') rCur.waiters.add(it.waiter);
       byReasonMap.set(rKey, rCur);
 
-      const waiterName = String(it.waiter || it.operator || 'Não informado').trim() || 'Não informado';
+      const waiterName = String(it.launchedBy || it.waiter || it.operator || 'Não informado').trim() || 'Não informado';
       const wKey = waiterName.toUpperCase();
       const wCur = byWaiterMap.get(wKey) || { name: waiterName, count: 0, totalCents: 0, tables: new Set() };
       wCur.count += 1;
       wCur.totalCents += Number(it.totalCents || 0);
       if (it.table) wCur.tables.add(it.table);
       byWaiterMap.set(wKey, wCur);
+
+      const cancellerName = String(it.cancelledBy || 'Não informado').trim() || 'Não informado';
+      const cKey = `${cancellerName.toUpperCase()}|${it.cancelChannel}`;
+      const cCur = byCancellerMap.get(cKey) || {
+        name: cancellerName,
+        channelLabel: it.cancelChannelLabel,
+        count: 0,
+        totalCents: 0,
+        tables: new Set()
+      };
+      cCur.count += 1;
+      cCur.totalCents += Number(it.totalCents || 0);
+      if (it.table) cCur.tables.add(it.table);
+      byCancellerMap.set(cKey, cCur);
+
+      const chCur = byChannelMap.get(it.cancelChannel) || {
+        channel: it.cancelChannel,
+        label: it.cancelChannelLabel,
+        count: 0,
+        totalCents: 0
+      };
+      chCur.count += 1;
+      chCur.totalCents += Number(it.totalCents || 0);
+      byChannelMap.set(it.cancelChannel, chCur);
 
       const grpName = String(it.group || 'OUTROS').trim() || 'OUTROS';
       const gCur = byGroupMap.get(grpName) || { group: grpName, count: 0, totalCents: 0 };
@@ -1284,6 +1313,17 @@ export function buildHealthMetricDetail(result = {}, metricKey = '') {
       }))
       .sort((a, b) => b.totalCents - a.totalCents || b.count - a.count);
 
+    const byCanceller = Array.from(byCancellerMap.values())
+      .map((x) => ({
+        name: x.name,
+        channelLabel: x.channelLabel,
+        count: x.count,
+        totalCents: x.totalCents,
+        tablesCount: x.tables.size
+      }))
+      .sort((a, b) => b.totalCents - a.totalCents || b.count - a.count);
+
+    const byChannel = Array.from(byChannelMap.values()).sort((a, b) => b.totalCents - a.totalCents);
     const byGroup = Array.from(byGroupMap.values()).sort((a, b) => b.totalCents - a.totalCents);
 
     return {
@@ -1293,6 +1333,8 @@ export function buildHealthMetricDetail(result = {}, metricKey = '') {
       impactPctOfSales,
       byReason,
       byWaiter,
+      byCanceller,
+      byChannel,
       byGroup,
       items: fallbackItems,
       detailedItems: detailed

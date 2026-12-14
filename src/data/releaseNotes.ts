@@ -712,6 +712,95 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.8.1',
+    date: '2026-12-13',
+    summary: 'Mapa Operacional dos 3 Setores (Mesa, Delivery, Balcão) por Período (Café, Almoço, Jantar) e Auditoria Estruturada de Cancelamentos e Itens Zerados (App v8.8.1)',
+    notes: [
+      {
+        category: 'features',
+        title: 'Mapa Interativo dos 3 Grandes Setores (Mesa, Delivery e Balcão) × Períodos (Café, Almoço e Jantar)',
+        description:
+          'Nova seção clicável no Mapa de Conferência de Caixa permitindo inspecionar em 1 clique o desempenho de Atendimento Mesa (Salão), Atendimento Delivery (Casa, incluindo GastroFood, DataDivas e ChatBot-CRM) e Atendimento Balcão (Retirada), cruzado com os turnos Café da Manhã (07:00–11:00), Almoço (11:00–17:00) e Jantar (17:00–23:00), revelando produtos vendidos, mix de pagamentos, equipe ativa e alertas de cada janela.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa',
+          purpose:
+            'Dar visibilidade imediata ao gestor sobre o que aconteceu e o que vendeu em cada um dos 3 grandes setores da empresa (Mesa, Delivery e Balcão) e em cada faixa de horário (Café, Almoço e Jantar).',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. No painel superior, clique em qualquer card da faixa [Setores da Operação & Períodos do Dia] (Mesa, Delivery, Balcão ou Café/Almoço/Jantar)',
+            '3. Ou acesse diretamente a aba [Setores & Pedidos PDV] para combinar filtros de Setor + Período em tempo real'
+          ],
+          howToTest: [
+            '1. Abra Conferência Caixa (/conferencia-caixa) em um fechamento com relatórios PDV Vendas e Itens Vendidos.',
+            '2. Clique em [Café da Manhã (07:00–11:00)], [Almoço (11:00–17:00)] ou [Jantar (17:00–23:00)] e depois em [Atendimento Mesa], [Atendimento Delivery] ou [Atendimento Balcão].',
+            '3. Confira no painel "O que Vendeu neste Recorte" os produtos líderes, categorias, meios de pagamento, cancelamentos/itens R$ 0,00 e a lista filtrada de comandas abaixo.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Setores & Pedidos PDV',
+            contextElements: [
+              'Vendas por Período (Café • Almoço • Jantar)',
+              '3 Cards de Setores (Mesa • Delivery • Balcão)',
+              'O que Vendeu neste Recorte'
+            ],
+            targetButtonLabel: 'Setores & Pedidos PDV',
+            targetButtonPosition:
+              'Faixa clicável no topo do Mapa da Conferência e aba [Setores & Pedidos PDV] no Workbench',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        category: 'features',
+        title: 'Auditoria Estruturada de Cancelamentos & Detalhamento Forense de Itens R$ 0,00',
+        description:
+          'Exibe horário, período, quem lançou (garçom), quem cancelou e canal de exclusão (App Garçom vs Caixa/Terminal), motivo limpo extraído, código, categoria, preço unitário e separação por ocupação da mesa; nos itens da comanda, alerta itens zerados cujo código tem preço habitual cobrado no turno (ex.: ADICIONAL GUARNICAO) e vincula baixas R$ 0,00 registradas em vendas_do_dia.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa',
+          purpose:
+            'Rastrear com precisão quem lançou e quem cancelou cada item (no App Garçom ou no Caixa) e auditar itens com valor R$ 0,00 nas comandas confrontando com o preço habitual praticado no dia.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Para visão geral de cancelamentos: clique no card [Cancelados] na barra de métricas do topo',
+            '3. Para auditar uma comanda específica e seus itens R$ 0,00: clique em qualquer pedido/mesa para abrir o modal de detalhamento da operação'
+          ],
+          howToTest: [
+            '1. Abra uma comanda com evento de cancelamento ou item R$ 0,00 (ex.: ADICIONAL GUARNICAO).',
+            '2. Verifique no bloco de Cancelamento os 4 quadros: Horário, Quem Lançou, Quem Cancelou (App Garçom / Caixa) e Motivo & Terminal, além da indicação caso o cancelamento pertença a outra ocupação da mesma mesa.',
+            '3. Confira nos Itens da Comanda o alerta âmbar de preço habitual em itens zerados e eventuais baixas R$ 0,00 anteriores vinculadas.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Modal da Comanda & Modal Cancelados',
+            contextElements: [
+              'Eventos de Auditoria neste Pedido / Mesa',
+              'Itens da Comanda / Pedido',
+              'Alerta Item Zerado • Preço Habitual'
+            ],
+            targetButtonLabel: 'Ver Itens / Cancelados',
+            targetButtonPosition:
+              'Card [Cancelados] no topo da Conferência ou botão [Ver Itens] em qualquer pedido',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        category: 'improvements',
+        title: 'Isolamento de Baixas Zeradas e Ocupações Reutilizadas da Mesma Mesa',
+        description:
+          'Evita que itens R$ 0,00 encerrados em baixa zerada anterior se misturem silenciosamente com os produtos pagos do próximo cliente na mesma mesa, mantendo bloco próprio de auditoria na comanda.'
+      }
+    ]
+  },
+  {
     version: '8.8.0',
     date: '2026-12-12',
     summary: 'Isolamento Multi-Tenant Estrito entre Empresas e Caixas, Correção de Leitura de PDFs no Gemini (DocumentAnalyzer), Fallback LID↔PN em Grupos Baileys e Anti-Timeout HybridRAG em Bases 111k+ Chunks (App v8.8.0 / Server v8.5.5)',

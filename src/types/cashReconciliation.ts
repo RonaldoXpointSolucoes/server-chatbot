@@ -9,6 +9,16 @@ export interface CashMirrorRow {
   sourceNote: string;
 }
 
+export interface CashZeroClosureLink {
+  timeStr: string;
+  secondsOfDay: number;
+  operator: string;
+  machineName: string;
+  formaPagto?: string;
+  administradora?: string;
+  delaySec?: number;
+}
+
 export interface CashOrderItemDetail {
   code?: string;
   product: string;
@@ -22,15 +32,27 @@ export interface CashOrderItemDetail {
   bonusCents?: number;
   group?: string;
   subGroup?: string;
+  origin?: string;
+  machineName?: string;
+  turn?: string;
   timeStr?: string;
+  secondsOfDay?: number;
   waiter?: string;
   operator?: string;
+  launchChannelLabel?: string;
   feeRemovalReason?: string;
   feeRemovalDetails?: string;
   feeRemovalOperator?: string;
   discountReason?: string;
   discountDetails?: string;
   discountOperator?: string;
+  isZeroPriced?: boolean;
+  zeroPriceKind?: 'normally_paid_zeroed' | 'courtesy_or_kitchen_note' | 'unpriced_item';
+  referenceUnitCents?: number;
+  referencePaidCount?: number;
+  referenceSampleOrders?: string[];
+  zeroPriceContextNote?: string;
+  linkedZeroClosure?: CashZeroClosureLink | null;
 }
 
 export interface CashOperationOrderDetail {
@@ -47,7 +69,14 @@ export interface CashOperationOrderDetail {
   itemDiscountsCents: number;
   hasFeeRemoval?: boolean;
   hasDiscount?: boolean;
+  zeroPricedItemsCount?: number;
+  suspiciousZeroItemsCount?: number;
+  windowStartSec?: number;
+  windowEndSec?: number;
+  firstItemTimeStr?: string;
+  lastPaymentTimeStr?: string;
   items: CashOrderItemDetail[];
+  priorZeroClosureItems?: CashOrderItemDetail[];
 }
 
 export interface LearnedBankRoutineEntry {
@@ -128,18 +157,35 @@ export interface CashAuditInsights {
   cancelledDetails: Array<{
     code?: string;
     product: string;
+    displayName?: string;
+    comboParts?: string[];
     qty: number;
+    unitCents?: number;
     totalCents: number;
     table: string;
     module?: string;
+    origin?: string;
+    dateStr?: string;
     timeStr?: string;
+    secondsOfDay?: number;
+    periodKey?: string;
+    periodLabel?: string;
     waiter?: string;
     operator?: string;
+    launchedBy?: string;
+    cancelledBy?: string;
+    cancelChannel?: 'app_garcom' | 'terminal_caixa' | 'pdv';
+    cancelChannelLabel?: string;
     machineName?: string;
     turn?: string;
     reason?: string;
     reasonDetails?: string;
+    effectiveReason?: string;
+    cleanDetails?: string;
     group?: string;
+    rawGroup?: string;
+    subGroup?: string;
+    categoryLabel?: string;
   }>;
   discountDetails: Array<{
     source: string;

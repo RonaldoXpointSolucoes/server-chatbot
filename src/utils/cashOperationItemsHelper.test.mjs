@@ -16,7 +16,9 @@ import {
   deduplicateDiscountEvents,
   isAuditEventMatchingOrderScope,
   computeOrderServiceAndDeliveryFees,
-  classifyFeeRemovalsAndPhantomDiscounts
+  classifyFeeRemovalsAndPhantomDiscounts,
+  enrichCancellationRecord,
+  classifyOrderCancellationsByRound
 } from './cashOperationItemsHelper.mjs';
 
 test('formatSoldProductName parses pipe-delimited DataDivas combos into readable names', () => {
@@ -786,4 +788,124 @@ test('Frente 2: classifica isenções de 10% (interno/equipe/ajuste/atraso real)
   assert.equal(insights.criticalAlerts.manualAdjustmentItems.length, 1);
   assert.equal(insights.criticalAlerts.changeAnomalies.length, 1);
   assert.equal(insights.criticalAlerts.changeAnomalies[0].changeCents, 2200);
+});
+
+test('enrichCancellationRecord, classifyOrderCancellationsByRound e detecção de ADICIONAL GUARNICAO R$ 0,00 (caso real 11/12 Mesa #5)', () => {
+  const appCanc = enrichCancellationRecord({
+    code: '001280',
+    product: 'PORCAO CONTRA FILE ACEBOLADO',
+    qty: 1,
+    totalCents: 6500,
+    table: '005',
+    dateStr: '2026-12-11',
+    timeStr: '20:37:52',
+    waiter: 'karina',
+    operator: '',
+    machineName: 'SERVIDOR',
+    turn: '1',
+    reason: '',
+    reasonDetails: 'EXCLUIDO PELO APP GARÇOM. MOTIVO: Acabou',
+    group: 'DIVERSOS',
+    subGroup: 'PORCOES'
+  });
+
+  assert.equal(appCanc.launchedBy, 'karina');
+  assert.equal(appCanc.cancelledBy, 'karina');
+  assert.equal(appCanc.cancelChannel, 'app_garcom');
+  assert.equal(appCanc.cancelChannelLabel, 'App Garçom');
+  assert.equal(appCanc.effectiveReason, 'Acabou');
+  assert.equal(appCanc.unitCents, 6500);
+  assert.equal(appCanc.periodKey, 'JANTAR');
+  assert.equal(appCanc.secondsOfDay, 20 * 3600 + 37 * 60 + 52);
+
+  const boxCanc = enrichCancellationRecord({
+    code: '001800',
+    product: 'COMBO|(1,000)PLUS CHURRASCO|(1,000)BATATA FRITA FINA|(1,000)COCA COLA',
+    qty: 2,
+    totalCents: 11200,
+    table: '004',
+    timeStr: '12:30:00',
+    waiter: 'JULINHA GERENTE',
+    operator: 'CAIXA',
+    machineName: 'SERVIDOR',
+    reason: 'ATRASO NOS PRATOS',
+    reasonDetails: 'demorou muito'
+  });
+  assert.equal(boxCanc.launchedBy, 'JULINHA GERENTE');
+  assert.equal(boxCanc.cancelledBy, 'CAIXA');
+  assert.equal(boxCanc.cancelChannel, 'terminal_caixa');
+  assert.equal(boxCanc.displayName, 'COMBO: PLUS CHURRASCO');
+  assert.deepEqual(boxCanc.comboParts, ['PLUS CHURRASCO', 'BATATA FRITA FINA', 'COCA COLA']);
+  assert.equal(boxCanc.unitCents, 5600);
+  assert.equal(boxCanc.periodKey, 'ALMOCO');
+
+  // Cenário real 11/12 Mesa 005: ocupação 14:24 (R$ 38), baixa R$ 0,00 às 15:03:46 c/ ADICIONAL GUARNICAO R$ 0,00 (15:03:40),
+  // ocupação tarde 15:42 (Sorvete 19,80 + Água 4,00), ocupação jantar 21:22 (Chopp + cancelamento 20:37:52)
+  const soldItems = [
+    { code: '001660', product: 'ADICIONAL GUARNICAO', qty: 1, unitCents: 600, totalCents: 600, orderNumber: '085', module: 'MESA', origin: 'MESA', timeStr: '10:52:44', secondsOfDay: 39164, waiter: 'TIAGO BURGUER', operator: 'PEDIDO WEB', group: 'DIVERSOS', subGroup: 'ALMOCO A PARTE' },
+    { code: '001660', product: 'ADICIONAL GUARNICAO', qty: 1, unitCents: 600, totalCents: 600, orderNumber: '050', module: 'MESA', origin: 'MESA', timeStr: '14:49:41', secondsOfDay: 53381, waiter: 'KARINA JESSICA', operator: 'PEDIDO WEB', group: 'DIVERSOS', subGroup: 'ALMOCO A PARTE' },
+    { code: '000084', product: 'CONTRA FILE PREMIUM', qty: 1, unitCents: 3800, totalCents: 3800, orderNumber: '005', module: 'MESA', origin: 'MESA', timeStr: '14:03:43', secondsOfDay: 50623, waiter: 'TIAGO BURGUER', operator: 'PEDIDO WEB', group: 'DIVERSOS', subGroup: 'ALMOCO' },
+    { code: '001275', product: 'GELATINA', qty: 1, unitCents: 0, totalCents: 0, orderNumber: '005', module: 'MESA', origin: 'MESA', timeStr: '14:17:28', secondsOfDay: 51448, waiter: 'TIAGO BURGUER', operator: 'PEDIDO WEB', group: 'DIVERSOS', subGroup: 'SOBREMESA' },
+    { code: '001660', product: 'ADICIONAL GUARNICAO', qty: 1, unitCents: 0, totalCents: 0, orderNumber: '005', module: 'MESA', origin: 'MESA', timeStr: '15:03:40', secondsOfDay: 54220, waiter: 'KARINA JESSICA', operator: 'PEDIDO WEB', group: 'DIVERSOS', subGroup: 'ALMOCO A PARTE' },
+    { code: '001501', product: 'SORVETE COOKS CONE BINGO', qty: 2, unitCents: 990, totalCents: 1980, orderNumber: '005', module: 'MESA', origin: 'MESA', timeStr: '15:42:22', secondsOfDay: 56542, waiter: 'TIAGO BURGUER', operator: 'Julinha Gerente', group: 'DIVERSOS', subGroup: 'SORVETES' },
+    { code: '000010', product: 'AGUA 500ML', qty: 1, unitCents: 400, totalCents: 400, orderNumber: '005', module: 'MESA', origin: 'MESA', timeStr: '15:43:22', secondsOfDay: 56602, waiter: 'RONALDO', operator: 'Julinha Gerente', group: 'DIVERSOS', subGroup: 'REFRIGERANTES' },
+    { code: '001450', product: 'CHOPP BRAHMA 300ML', qty: 2, unitCents: 800, totalCents: 1600, orderNumber: '005', module: 'MESA', origin: 'MESA', timeStr: '20:48:48', secondsOfDay: 74928, waiter: 'KARINA JESSICA', operator: 'PEDIDO WEB', group: 'DIVERSOS', subGroup: 'CERVEJAS' }
+  ];
+
+  const pdvRows = [
+    { numero: '005', modulo: 'MESA', origem: 'MESA', amountCents: 3800, timeStr: '14:24:20', secondsOfDay: 51860, operador: 'TOTEM AUTOATENDIMENTO', nomeMaquina: 'DESKTOP-S7VUVBE', formaPagto: 'CARTÃO', administradora: 'CREDITO' },
+    { numero: '005', modulo: 'MESA', origem: 'MESA', amountCents: 0, timeStr: '15:03:46', secondsOfDay: 54226, operador: 'karina', nomeMaquina: 'MOBILE - Apple - iPhone 13/iPhone', formaPagto: 'CARTÃO', administradora: 'DEBITO' },
+    { numero: '005', modulo: 'MESA', origem: 'MESA', amountCents: 1980, timeStr: '15:42:48', secondsOfDay: 56568, operador: 'Julinha Gerente', nomeMaquina: 'SERVIDOR', formaPagto: 'CARTÃO', administradora: 'DEBITO' },
+    { numero: '005', modulo: 'MESA', origem: 'MESA', amountCents: 400, timeStr: '15:43:45', secondsOfDay: 56625, operador: 'Julinha Gerente', nomeMaquina: 'SERVIDOR', formaPagto: 'CARTÃO', administradora: 'VISA ELECTRON' },
+    { numero: '005', modulo: 'MESA', origem: 'MESA', amountCents: 1600, timeStr: '21:22:54', secondsOfDay: 76974, operador: '', nomeMaquina: 'POS-REDE - qti - N960K/N960K', formaPagto: 'CARTÃO', administradora: 'DEBITO' }
+  ];
+
+  const systemItems = pdvRows
+    .filter((r) => r.amountCents > 0)
+    .map((r, idx) => ({
+      id: `sys_${idx}`,
+      side: 'system',
+      source: 'pdv',
+      referenceCode: r.numero,
+      amountCents: r.amountCents,
+      timeStr: r.timeStr,
+      secondsOfDay: r.secondsOfDay,
+      operatorName: r.operador,
+      terminalName: r.nomeMaquina,
+      metadata: { modulo: r.modulo, origem: r.origem }
+    }));
+
+  const linked = linkSoldItemsToPdvOperations({ systemItems, soldItems, pdvRows });
+  const lunch14 = linked.sys_0;
+  const afternoon15 = linked.sys_1;
+  const dinner21 = linked.sys_3;
+
+  // Na conta das 14:24, GELATINA R$ 0,00 é cortesia padrão da ocupação
+  const gelatina = lunch14.items.find((i) => i.product === 'GELATINA');
+  assert.ok(gelatina);
+  assert.equal(gelatina.isZeroPriced, true);
+  assert.equal(gelatina.zeroPriceKind, 'courtesy_or_kitchen_note');
+
+  // Na conta das 15:42, os itens pagos da ocupação são Sorvete + Água (2 itens, R$ 23,80),
+  // enquanto ADICIONAL GUARNICAO R$ 0,00 (15:03:40 + baixa R$ 0,00 às 15:03:46) fica documentado em priorZeroClosureItems com preço habitual R$ 6,00!
+  assert.equal(afternoon15.items.length, 2);
+  assert.equal(afternoon15.itemsSubtotalCents, 2380);
+  assert.equal(afternoon15.priorZeroClosureItems.length, 1);
+  const adic = afternoon15.priorZeroClosureItems[0];
+  assert.equal(adic.product, 'ADICIONAL GUARNICAO');
+  assert.equal(adic.zeroPriceKind, 'normally_paid_zeroed');
+  assert.equal(adic.referenceUnitCents, 600);
+  assert.equal(adic.referencePaidCount, 2);
+  assert.equal(adic.linkedZeroClosure.timeStr, '15:03:46');
+  assert.equal(adic.linkedZeroClosure.operator, 'karina');
+  assert.match(adic.linkedZeroClosure.machineName, /iPhone 13/i);
+
+  // O cancelamento das 20:37:52 deve ser classificado como otherRounds na conta das 15:42 e sameRound na conta das 21:22!
+  const split15 = classifyOrderCancellationsByRound([appCanc], afternoon15, systemItems[1]);
+  assert.equal(split15.sameRound.length, 0);
+  assert.equal(split15.otherRounds.length, 1);
+
+  const split21 = classifyOrderCancellationsByRound([appCanc], dinner21, systemItems[3]);
+  assert.equal(split21.sameRound.length, 1);
+  assert.equal(split21.otherRounds.length, 0);
 });

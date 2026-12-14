@@ -1570,6 +1570,8 @@ function parsePdvCancelamentosMatrix(rawMatrix, fmtMatrix) {
   const headerIdx = findHeaderRowIndex(rawMatrix, ['CODIGO', 'PRODUTO', 'TOTAL', 'MOTIVO']);
   const col = resolveColumnIndices(buildColumnMap(rawMatrix[headerIdx]), {
     product: 'PRODUTO',
+    unit: 'UN',
+    unitCentsCol: 'UNITARIO',
     data: 'DATA',
     hora: 'HORA',
     qty: 'QTD',
@@ -1578,6 +1580,8 @@ function parsePdvCancelamentosMatrix(rawMatrix, fmtMatrix) {
     group: 'GRUPO',
     subGroup: 'SUB-GRUPO',
     orderNumber: 'NUMERO',
+    module: 'MODULO',
+    origin: 'ORIGEM',
     waiter: 'GARCON',
     operator: 'OPERADOR',
     machineName: 'NOME MAQUINA',
@@ -1606,14 +1610,33 @@ function parsePdvCancelamentosMatrix(rawMatrix, fmtMatrix) {
     }
 
     const qtyRaw = Number(String((col.qty !== -1 ? raw[col.qty] : undefined) ?? 1).replace(',', '.'));
+    const qty = Number.isFinite(qtyRaw) && qtyRaw > 0 ? qtyRaw : 1;
+    const totalCents = parseMoneyToCents(col.totalCents !== -1 ? raw[col.totalCents] : undefined);
+    const rawUnVal = col.unit !== -1 ? String(raw[col.unit] ?? fmt[col.unit] ?? '').trim() : '';
+    const unNumericCents = /^\d+(?:[.,]\d+)?$/.test(rawUnVal)
+      ? Math.round(Number(rawUnVal.replace(',', '.')) * 100)
+      : 0;
+    const explicitUnitCents =
+      col.unitCentsCol !== -1 ? parseMoneyToCents(raw[col.unitCentsCol]) : 0;
+    const unitCents =
+      explicitUnitCents > 0
+        ? explicitUnitCents
+        : unNumericCents > 0
+          ? unNumericCents
+          : Math.round(totalCents / Math.max(1, qty));
+
     rows.push({
       code: col.code !== -1 ? String(fmt[col.code] ?? '').trim() : '',
       product,
-      qty: Number.isFinite(qtyRaw) && qtyRaw > 0 ? qtyRaw : 1,
-      totalCents: parseMoneyToCents(col.totalCents !== -1 ? raw[col.totalCents] : undefined),
+      unit: /^[A-Za-z]+$/.test(rawUnVal) ? rawUnVal : '',
+      qty,
+      unitCents,
+      totalCents,
       group: col.group !== -1 ? String(fmt[col.group] ?? '').trim() : '',
       subGroup: col.subGroup !== -1 ? String(fmt[col.subGroup] ?? '').trim() : '',
       orderNumber: col.orderNumber !== -1 ? String(fmt[col.orderNumber] ?? '').trim() : '',
+      module: col.module !== -1 ? String(fmt[col.module] ?? '').trim() : '',
+      origin: col.origin !== -1 ? String(fmt[col.origin] ?? '').trim() : '',
       dateStr: dt.dateStr,
       timeStr: dt.timeStr,
       secondsOfDay: dt.secondsOfDay,

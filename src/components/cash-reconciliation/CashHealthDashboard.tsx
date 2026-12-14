@@ -23,7 +23,12 @@ import {
   Zap,
   ShieldAlert,
   Layers,
-  Wallet
+  Wallet,
+  Utensils,
+  Bike,
+  Store,
+  Sun,
+  Moon
 } from 'lucide-react';
 
 import {
@@ -36,7 +41,13 @@ import {
 } from '../../types/cashReconciliation';
 import type { CashSessionRow } from '../../services/cashReconciliationService';
 import { buildSessionOwnerIntelligence } from '../../utils/cashExecutiveBiHelper.mjs';
+import { buildSectorAndPeriodAnalytics } from '../../utils/cashSectorPeriodMapHelper.mjs';
 import type { OwnerIntelSectionKey } from './CashOwnerIntelligencePanel';
+import type {
+  CanonicalSectorFilterKey,
+  DayPeriodFilterKey,
+  SectorPeriodAnalyticsResult
+} from './CashSectorPeriodExplorer';
 import {
   BankOfxLogoBadge,
   C6PayLogoBadge,
@@ -389,6 +400,7 @@ interface CashHealthDashboardProps {
   onOpenHealthRoadmap?: () => void;
   onOpenChecklist?: () => void;
   onOpenOwnerSection?: (section: OwnerIntelSectionKey) => void;
+  onOpenSectorPeriod?: (sector: CanonicalSectorFilterKey, period: DayPeriodFilterKey) => void;
 }
 
 const STATUS_BADGE: Record<string, { label: string; badgeClass: string; barClass: string; icon: React.ReactNode }> = {
@@ -432,9 +444,14 @@ export function CashHealthDashboard({
   onOpenGeneralDiff,
   onOpenHealthRoadmap,
   onOpenChecklist,
-  onOpenOwnerSection
+  onOpenOwnerSection,
+  onOpenSectorPeriod
 }: CashHealthDashboardProps) {
   const isSummaryMode = displayMode === 'summary';
+  const sectorOverview = useMemo(
+    () => buildSectorAndPeriodAnalytics({ result, parsedFiles }) as SectorPeriodAnalyticsResult,
+    [result, parsedFiles]
+  );
   const [activeMetricKey, setActiveMetricKey] = useState<HealthMetricKey | null>(null);
   const [validationExpandOverride, setValidationExpandOverride] = useState<boolean | null>(null);
   const prevCriticalSigRef = useRef<string>('');
@@ -748,6 +765,85 @@ export function CashHealthDashboard({
                 : '10%, bônus e auditoria de terminal'}
             </p>
           </button>
+        </div>
+      )}
+
+      {/* Mapa Operacional Clicável: 3 Grandes Setores (Mesa • Delivery • Balcão) & Períodos (Café 07-11h • Almoço 11-17h • Jantar 17-23h) */}
+      {sectorOverview.allOrdersCount > 0 && onOpenSectorPeriod && (
+        <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[10.5px] font-black uppercase tracking-wider text-slate-600 dark:text-[#aebac1] flex items-center gap-1.5">
+              <Layers size={12} className="text-[#00a884]" />
+              Setores da Operação & Períodos do Dia
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {sectorOverview.periods
+                .filter((p) => p.key !== 'OUTROS' || sectorOverview.hasOutOfHoursActivity)
+                .map((per) => (
+                  <button
+                    key={per.key}
+                    type="button"
+                    onClick={() => onOpenSectorPeriod('ALL', per.key)}
+                    title={`Abrir vendas de ${per.label} (${per.rangeLabel})`}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] hover:border-[#00a884] text-[10.5px] font-bold text-slate-700 dark:text-[#e9edef] transition-all cursor-pointer active:scale-95 tabular-nums"
+                  >
+                    {per.key === 'CAFE' ? (
+                      <Coffee size={11} className="text-amber-500" />
+                    ) : per.key === 'ALMOCO' ? (
+                      <Sun size={11} className="text-orange-500" />
+                    ) : per.key === 'JANTAR' ? (
+                      <Moon size={11} className="text-indigo-400" />
+                    ) : (
+                      <Clock size={11} className="text-slate-400" />
+                    )}
+                    <span>{per.label}:</span>
+                    <strong className="text-slate-900 dark:text-white">{formatCents(per.totalCents)}</strong>
+                    <span className="text-[9.5px] text-slate-400">({per.ordersCount})</span>
+                  </button>
+                ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            {sectorOverview.sectors.map((sec) => {
+              const IconComp = sec.key === 'MESA' ? Utensils : sec.key === 'DELIVERY' ? Bike : Store;
+              const badgeCls =
+                sec.key === 'MESA'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : sec.key === 'DELIVERY'
+                    ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                    : 'bg-amber-500/15 text-amber-800 dark:text-amber-300';
+              return (
+                <button
+                  key={sec.key}
+                  type="button"
+                  onClick={() => onOpenSectorPeriod(sec.key, 'ALL')}
+                  title={`Ver tudo que aconteceu em ${sec.label} (${sec.subtitle})`}
+                  className="text-left group rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-slate-50/80 dark:bg-[#111b21]/85 hover:border-[#00a884] px-3 py-2.5 transition-all cursor-pointer active:scale-[0.99]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-black text-slate-800 dark:text-white truncate">
+                      <span className={`p-1 rounded-lg ${badgeCls}`}>
+                        <IconComp size={12} />
+                      </span>
+                      <span className="truncate">{sec.shortLabel}</span>
+                    </span>
+                    <span className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black tabular-nums ${badgeCls}`}>
+                      {sec.sharePct.toFixed(0)}%
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2 mt-1">
+                    <p className="text-sm font-black text-slate-900 dark:text-white tabular-nums">
+                      {formatCents(sec.totalCents)}
+                    </p>
+                    <span className="text-[10.5px] font-semibold text-slate-500 dark:text-[#8696a0] tabular-nums">
+                      {sec.ordersCount} ped. • TM {formatCents(sec.avgTicketCents)}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -1420,6 +1516,85 @@ export function CashHealthDashboard({
                 : '10%, bônus e auditoria de terminal'}
             </p>
           </button>
+        </div>
+      )}
+
+      {/* Mapa Operacional Clicável: 3 Grandes Setores (Mesa • Delivery • Balcão) & Períodos (Café 07-11h • Almoço 11-17h • Jantar 17-23h) */}
+      {sectorOverview.allOrdersCount > 0 && onOpenSectorPeriod && (
+        <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[10.5px] font-black uppercase tracking-wider text-slate-600 dark:text-[#aebac1] flex items-center gap-1.5">
+              <Layers size={12} className="text-[#00a884]" />
+              Setores da Operação & Períodos do Dia
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {sectorOverview.periods
+                .filter((p) => p.key !== 'OUTROS' || sectorOverview.hasOutOfHoursActivity)
+                .map((per) => (
+                  <button
+                    key={per.key}
+                    type="button"
+                    onClick={() => onOpenSectorPeriod('ALL', per.key)}
+                    title={`Abrir vendas de ${per.label} (${per.rangeLabel})`}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] hover:border-[#00a884] text-[10.5px] font-bold text-slate-700 dark:text-[#e9edef] transition-all cursor-pointer active:scale-95 tabular-nums"
+                  >
+                    {per.key === 'CAFE' ? (
+                      <Coffee size={11} className="text-amber-500" />
+                    ) : per.key === 'ALMOCO' ? (
+                      <Sun size={11} className="text-orange-500" />
+                    ) : per.key === 'JANTAR' ? (
+                      <Moon size={11} className="text-indigo-400" />
+                    ) : (
+                      <Clock size={11} className="text-slate-400" />
+                    )}
+                    <span>{per.label}:</span>
+                    <strong className="text-slate-900 dark:text-white">{formatCents(per.totalCents)}</strong>
+                    <span className="text-[9.5px] text-slate-400">({per.ordersCount})</span>
+                  </button>
+                ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            {sectorOverview.sectors.map((sec) => {
+              const IconComp = sec.key === 'MESA' ? Utensils : sec.key === 'DELIVERY' ? Bike : Store;
+              const badgeCls =
+                sec.key === 'MESA'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : sec.key === 'DELIVERY'
+                    ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                    : 'bg-amber-500/15 text-amber-800 dark:text-amber-300';
+              return (
+                <button
+                  key={sec.key}
+                  type="button"
+                  onClick={() => onOpenSectorPeriod(sec.key, 'ALL')}
+                  title={`Ver tudo que aconteceu em ${sec.label} (${sec.subtitle})`}
+                  className="text-left group rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-slate-50/80 dark:bg-[#111b21]/85 hover:border-[#00a884] px-3 py-2.5 transition-all cursor-pointer active:scale-[0.99]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-black text-slate-800 dark:text-white truncate">
+                      <span className={`p-1 rounded-lg ${badgeCls}`}>
+                        <IconComp size={12} />
+                      </span>
+                      <span className="truncate">{sec.shortLabel}</span>
+                    </span>
+                    <span className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black tabular-nums ${badgeCls}`}>
+                      {sec.sharePct.toFixed(0)}%
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2 mt-1">
+                    <p className="text-sm font-black text-slate-900 dark:text-white tabular-nums">
+                      {formatCents(sec.totalCents)}
+                    </p>
+                    <span className="text-[10.5px] font-semibold text-slate-500 dark:text-[#8696a0] tabular-nums">
+                      {sec.ordersCount} ped. • TM {formatCents(sec.avgTicketCents)}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 

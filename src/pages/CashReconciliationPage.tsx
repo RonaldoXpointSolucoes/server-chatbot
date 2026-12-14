@@ -236,6 +236,11 @@ export default function CashReconciliationPage() {
     section: OwnerIntelSectionKey;
     nonce: number;
   } | null>(null);
+  const [requestedSectorPeriod, setRequestedSectorPeriod] = useState<{
+    sector: 'ALL' | 'MESA' | 'DELIVERY' | 'BALCAO';
+    period: 'ALL' | 'CAFE' | 'ALMOCO' | 'JANTAR' | 'OUTROS';
+    nonce: number;
+  } | null>(null);
   const [biSessions, setBiSessions] = useState<CashSessionRow[]>([]);
   const [isLoadingBiSessions, setIsLoadingBiSessions] = useState(false);
   const [biSessionsError, setBiSessionsError] = useState<string | null>(null);
@@ -3470,6 +3475,10 @@ export default function CashReconciliationPage() {
                                 setRequestedOwnerSection({ section: sec, nonce: Date.now() });
                                 openDetailedAt('inteligencia');
                               }}
+                              onOpenSectorPeriod={(sector, period) => {
+                                setRequestedSectorPeriod({ sector, period, nonce: Date.now() });
+                                openDetailedAt('pedidos');
+                              }}
                             />
 
                             {workspaceDisplayMode === 'summary' ? (
@@ -3519,6 +3528,7 @@ export default function CashReconciliationPage() {
                                 onSaveOutflowNote={handleSaveOutflowNote}
                                 initialTabRequest={requestedWorkbenchTab}
                                 initialOwnerSectionRequest={requestedOwnerSection}
+                                initialSectorPeriodRequest={requestedSectorPeriod}
                                 onOpenChecklist={() => {
                                   setOpenChecklistNonce((n) => n + 1);
                                   dropzoneContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });

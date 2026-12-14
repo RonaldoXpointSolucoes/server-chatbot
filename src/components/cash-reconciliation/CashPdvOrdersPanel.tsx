@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Search,
   ShoppingBag,
@@ -18,6 +18,7 @@ import {
 import {
   CashReconciliationItem,
   CashReconciliationResult,
+  ParsedCashFileResult,
   formatCents
 } from '../../types/cashReconciliation';
 import { CashSystemCategoryTarget } from './CashSuggestionCard';
@@ -25,6 +26,13 @@ import {
   buildPdvOrdersCatalog,
   filterPdvOrdersCatalog
 } from '../../utils/cashOperationItemsHelper.mjs';
+import { buildSectorAndPeriodAnalytics } from '../../utils/cashSectorPeriodMapHelper.mjs';
+import {
+  CanonicalSectorFilterKey,
+  CashSectorPeriodExplorer,
+  DayPeriodFilterKey,
+  SectorPeriodAnalyticsResult
+} from './CashSectorPeriodExplorer';
 
 interface PdvOrderPaymentEntry {
   id: string;
@@ -79,6 +87,12 @@ export interface PdvOrderCatalogEntry {
 
 interface CashPdvOrdersPanelProps {
   result: CashReconciliationResult;
+  parsedFiles?: ParsedCashFileResult[];
+  initialSectorPeriodRequest?: {
+    sector: CanonicalSectorFilterKey;
+    period: DayPeriodFilterKey;
+    nonce: number;
+  } | null;
   onInspectOrder: (item: CashReconciliationItem, pairedItems: CashReconciliationItem[]) => void;
   onReclassifySystemItem?: (systemId: string, targetCategory: CashSystemCategoryTarget | null) => void;
 }
@@ -125,13 +139,39 @@ const STATUS_BADGES: Record<
   }
 };
 
-export function CashPdvOrdersPanel({ result, onInspectOrder, onReclassifySystemItem }: CashPdvOrdersPanelProps) {
+export function CashPdvOrdersPanel({
+  result,
+  parsedFiles = [],
+  initialSectorPeriodRequest = null,
+  onInspectOrder,
+  onReclassifySystemItem
+}: CashPdvOrdersPanelProps) {
+  const [activeSector, setActiveSector] = useState<CanonicalSectorFilterKey>(() => initialSectorPeriodRequest?.sector || 'ALL');
+  const [activePeriod, setActivePeriod] = useState<DayPeriodFilterKey>(() => initialSectorPeriodRequest?.period || 'ALL');
   const [channelFilter, setChannelFilter] = useState<ChannelTabKey>('ALL');
   const [paymentFilter, setPaymentFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [operatorFilter, setOperatorFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<string>('recent');
   const [query, setQuery] = useState<string>('');
+
+  useEffect(() => {
+    if (!initialSectorPeriodRequest) return;
+    setActiveSector(initialSectorPeriodRequest.sector || 'ALL');
+    setActivePeriod(initialSectorPeriodRequest.period || 'ALL');
+    setChannelFilter('ALL');
+  }, [initialSectorPeriodRequest?.nonce, initialSectorPeriodRequest?.sector, initialSectorPeriodRequest?.period]);
+
+  const sectorAnalytics = useMemo(
+    () =>
+      buildSectorAndPeriodAnalytics({
+        result,
+        parsedFiles,
+        activeSector,
+        activePeriod
+      }) as SectorPeriodAnalyticsResult,
+    [result, parsedFiles, activeSector, activePeriod]
+  );
 
   const catalog = useMemo(
     () =>
@@ -153,15 +193,15 @@ export function CashPdvOrdersPanel({ result, onInspectOrder, onReclassifySystemI
 
   const filteredOrders = useMemo(
     () =>
-      filterPdvOrdersCatalog(catalog.orders, {
+      filterPdvOrdersCatalog(sectorAnalytics.activeSlice.orders, {
         moduleFilter: channelFilter,
         paymentFilter,
         statusFilter,
         operatorFilter,
         query,
         sortBy
-      }) as PdvOrderCatalogEntry[],
-    [catalog.orders, channelFilter, paymentFilter, statusFilter, operatorFilter, query, sortBy]
+      }) as Array<PdvOrderCatalogEntry & { periodLabel?: string; subChannelLabel?: string; sectorKey?: string }>,
+    [sectorAnalytics.activeSlice.orders, channelFilter, paymentFilter, statusFilter, operatorFilter, query, sortBy]
   );
 
   const filteredTotalCents = useMemo(
@@ -170,6 +210,8 @@ export function CashPdvOrdersPanel({ result, onInspectOrder, onReclassifySystemI
   );
 
   const hasActiveSubFilters =
+    activeSector !== 'ALL' ||
+    activePeriod !== 'ALL' ||
     channelFilter !== 'ALL' ||
     paymentFilter !== 'all' ||
     statusFilter !== 'all' ||
@@ -178,6 +220,18 @@ export function CashPdvOrdersPanel({ result, onInspectOrder, onReclassifySystemI
 
   return (
     <div className="space-y-4">
+      {/* Mapa Operacional: 3 Setores (Mesa, Delivery, Balcão) x Períodos (Café 07-11h, Almoço 11-17h, Jantar 17-23h) */}
+      <CashSectorPeriodExplorer
+        analytics={sectorAnalytics}
+        activeSector={activeSector}
+        activePeriod={activePeriod}
+        onSelectSector={(sec) => {
+          setActiveSector(sec);
+          setChannelFilter('ALL');
+        }}
+        onSelectPeriod={setActivePeriod}
+      />
+
       {/* Pílulas de Canais (Delivery, Mesa, Balcão, Totem, Pendente, Outros) */}
       <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-2">
         {CHANNEL_PILLS.map((pill) => {
@@ -229,6 +283,8 @@ export function CashPdvOrdersPanel({ result, onInspectOrder, onReclassifySystemI
             <button
               type="button"
               onClick={() => {
+                setActiveSector('ALL');
+                setActivePeriod('ALL');
                 setChannelFilter('ALL');
                 setPaymentFilter('all');
                 setStatusFilter('all');
@@ -338,6 +394,16 @@ export function CashPdvOrdersPanel({ result, onInspectOrder, onReclassifySystemI
                     <span className="px-2 py-0.5 rounded-lg bg-indigo-500/10 border border-indigo-500/25 text-indigo-700 dark:text-indigo-300 text-[10.5px] font-black uppercase">
                       {ord.moduleLabel}
                     </span>
+                    {ord.subChannelLabel && ord.subChannelLabel.toUpperCase() !== ord.moduleLabel.toUpperCase() && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#202c33] text-slate-600 dark:text-[#aebac1] text-[10px] font-bold">
+                        {ord.subChannelLabel}
+                      </span>
+                    )}
+                    {ord.periodLabel && (
+                      <span className="px-2 py-0.5 rounded-full bg-teal-500/10 border border-teal-500/25 text-teal-700 dark:text-teal-300 text-[10px] font-bold">
+                        {ord.periodLabel}
+                      </span>
+                    )}
                     <span className="text-xs sm:text-sm font-black text-slate-900 dark:text-white">
                       {ord.orderTitle}
                     </span>
