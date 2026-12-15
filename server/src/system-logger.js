@@ -9,6 +9,18 @@ const gastrofoodBuffer = [];
 const MAX_GASTROFOOD_LOGS = 100;
 const RECENT_LOG_DEDUP_MS = 15000;
 const recentPersistedLogCache = new Map();
+const EXTERNAL_CLIENT_POLLING_FAULT_TAGS = [
+  '[INSTANCE_DISCONNECTED]',
+  '[INSTANCE_NOT_FOUND]',
+  '[ROUTE_NOT_FOUND]',
+  '[INVALID_APIKEY]',
+  '[APIKEY_STRIPPED_OR_MISSING]'
+];
+
+function isExternalClientPollingFault(text = '') {
+  if (!text.includes('[API Gateway] [ClientFault]')) return false;
+  return EXTERNAL_CLIENT_POLLING_FAULT_TAGS.some((tag) => text.includes(tag));
+}
 let clients = [];
 
 const router = express.Router();
@@ -269,7 +281,7 @@ function interceptConsole() {
     const extractedTenant = tenantMatch ? tenantMatch[1] : null;
     const extractedInstance = instanceMatch ? instanceMatch[1].trim() : null;
 
-    if (level === 'error' || level === 'warn') {
+    if ((level === 'error' || level === 'warn') && !isExternalClientPollingFault(text)) {
       errorBuffer.push({
         ...logEntry,
         tenant_id: extractedTenant,
@@ -551,7 +563,7 @@ router.post('/error', async (req, res) => {
     };
     logBuffer.push(logEntry);
     if (logBuffer.length > MAX_LOGS) logBuffer.shift();
-    if (level === 'error' || level === 'warn') {
+    if ((level === 'error' || level === 'warn') && !isExternalClientPollingFault(logEntry.message)) {
       errorBuffer.push(logEntry);
       if (errorBuffer.length > MAX_ERRORS) errorBuffer.shift();
     }

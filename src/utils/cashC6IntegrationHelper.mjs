@@ -1972,3 +1972,239 @@ export function convertC6ChargebacksToSettlementResolutions(
     nextManualSettlementMap
   };
 }
+
+const C6_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Valida o campo `Client ID` da Aba 1 do modal C6-Rel, detectando imediatamente
+ * quando o gerenciador de senhas do navegador injeta um endereço de e-mail por engano.
+ */
+export function validateC6ClientIdInput(rawValue) {
+  const trimmed = String(rawValue ?? '').trim();
+  if (!trimmed) {
+    return {
+      valid: false,
+      status: 'empty',
+      warningMessage: ''
+    };
+  }
+
+  if (trimmed.includes('@')) {
+    return {
+      valid: false,
+      status: 'looks_like_email',
+      warningMessage:
+        'O navegador preencheu um e-mail por engano! O Client ID do C6 Bank nunca é um e-mail: use o código UUID de 36 caracteres (ex.: a1b2c3d4-e5f6-7890-abcd-ef1234567890) obtido no Portal C6 Developers.'
+    };
+  }
+
+  if (C6_UUID_RE.test(trimmed)) {
+    return {
+      valid: true,
+      status: 'looks_like_uuid',
+      warningMessage: ''
+    };
+  }
+
+  if (trimmed.length >= 8 && !/\s/.test(trimmed)) {
+    return {
+      valid: true,
+      status: 'custom_id',
+      warningMessage:
+        'Dica: o Client ID padrão do C6 Bank costuma ser um código UUID de 36 caracteres com traços (ex.: a1b2c3d4-e5f6-7890-abcd-ef1234567890). Confira se copiou o campo Client ID correto no Portal C6 Developers.'
+    };
+  }
+
+  return {
+    valid: false,
+    status: 'custom_id',
+    warningMessage:
+      'O Client ID informado parece incompleto ou contém espaços inválidos. Copie o código UUID completo de 36 caracteres (ex.: a1b2c3d4-e5f6-7890-abcd-ef1234567890) obtido no Portal C6 Developers.'
+  };
+}
+
+/**
+ * Inspeciona no cliente o arquivo PEM (.crt ou .key) selecionado pelo usuário antes de enviar ao servidor:
+ * - Bloqueia certificados A1 (.pfx/.p12) binários de Nota Fiscal ou textos sem bloco PEM.
+ * - Detecta troca acidental entre Certificado Público (.crt) e Chave Privada (.key).
+ * - Identifica indício de ambiente Sandbox no texto do certificado.
+ */
+export function inspectC6PemUploadClientSide(pemText, expectedTarget = 'cert') {
+  const trimmed = String(pemText ?? '').trim();
+  if (!trimmed || !trimmed.includes('-----BEGIN')) {
+    return {
+      ok: false,
+      code: 'NOT_PEM_OR_PFX',
+      message:
+        'Este arquivo não está em formato PEM (.crt/.key). Atenção: não use o certificado A1 (.pfx/.p12) de Nota Fiscal; o C6 Bank exige o par .crt e .key exclusivo da API BaaS.'
+    };
+  }
+
+  const hasBeginCertificate = /-----BEGIN\s+(?:TRUSTED\s+)?CERTIFICATE-----/i.test(trimmed);
+  const hasPrivateKey = /PRIVATE\s+KEY/i.test(trimmed);
+
+  if (expectedTarget === 'cert' && hasPrivateKey && !hasBeginCertificate) {
+    return {
+      ok: false,
+      code: 'SWAPPED_KEY_IN_CERT',
+      message:
+        'Você selecionou a Chave Privada (.key) no campo do Certificado Público (.crt). Selecione este arquivo no botão ao lado ("Chave Privada RSA .key")!'
+    };
+  }
+
+  if (expectedTarget === 'key' && hasBeginCertificate && !hasPrivateKey) {
+    return {
+      ok: false,
+      code: 'SWAPPED_CERT_IN_KEY',
+      message:
+        'Você selecionou o Certificado Público (.crt) no campo da Chave Privada (.key). Selecione este arquivo no primeiro botão ("Certificado Público .crt")!'
+    };
+  }
+
+  const detectedEnvironmentHint = /baas-api-sandbox|sandbox/i.test(trimmed) ? 'sandbox' : null;
+
+  return {
+    ok: true,
+    code: 'VALID_PEM',
+    detectedEnvironmentHint
+  };
+}
+
+export const C6_CREDENTIAL_FIELD_GUIDES = Object.freeze({
+  quickSteps: Object.freeze({
+    whereToFind:
+      'Portal C6 Developers (developers.c6bank.com.br) ou Portal Web C6 Empresas ➔ menu Integrações / APIs BaaS (ou kit técnico enviado pelo gerente BaaS do C6 Bank).',
+    howToFill:
+      'Siga os 3 passos: (1) copie o Client ID e Client Secret da sua aplicação; (2) envie o par de arquivos mTLS (.crt e .key); (3) clique em Testar Homologação C6 Agora e depois em Salvar Configuração Segura.',
+    formatExample: 'Client ID (UUID) + Client Secret + Certificado (.crt) + Chave Privada (.key)',
+    importantNote:
+      'Importante: NÃO é o certificado A1 (.pfx/.p12) do contador usado para emitir Nota Fiscal; são os 2 arquivos exclusivos (.crt e .key) da API BaaS do C6 Bank.',
+    steps: Object.freeze([
+      Object.freeze({
+        stepNumber: 1,
+        title: 'Passo 1 — Portal C6 Developers / Gerente BaaS',
+        description:
+          'Acesse developers.c6bank.com.br (ou Portal Web C6 Empresas ➔ Integrações / APIs BaaS), habilite os escopos Extrato, PIX e C6 Pay na aplicação da empresa e copie o Client ID e o Client Secret.'
+      }),
+      Object.freeze({
+        stepNumber: 2,
+        title: 'Passo 2 — Par de Certificados mTLS (.crt e .key)',
+        description:
+          'No menu Certificados mTLS do painel C6 Developers (ou no pacote .zip enviado pelo suporte BaaS do C6 Bank), baixe os 2 arquivos da API: o Certificado Público (.crt) e a Chave Privada (.key).'
+      }),
+      Object.freeze({
+        stepNumber: 3,
+        title: 'Passo 3 — Testar & Ativar 1-Clique',
+        description:
+          'Clique em "⚡ Testar Homologação C6 Agora" para validar os 6 itens de conexão abaixo e, em seguida, clique em "Salvar Configuração Segura" para liberar o botão C6-Rel em 1 clique.'
+      })
+    ])
+  }),
+  environment: Object.freeze({
+    whereToFind:
+      'Definido conforme a origem da sua credencial no Portal C6 Developers: credenciais de testes usam Sandbox; credenciais vinculadas à conta PJ real usam Produção.',
+    howToFill:
+      'Escolha Sandbox (Homologação) apenas para testar chaves fictícias (baas-api-sandbox.c6bank.info) sem tocar na conta real, ou Produção (Conta Real) para puxar o extrato, PIX e C6 Pay reais da empresa (baas-api.c6bank.info).',
+    formatExample: 'Sandbox (baas-api-sandbox.c6bank.info) ou Produção (baas-api.c6bank.info)',
+    importantNote:
+      'Ao selecionar o arquivo .crt abaixo, o sistema lê o certificado X.509 e identifica automaticamente se ele pertence ao ambiente Sandbox ou Produção.'
+  }),
+  oneClickToggle: Object.freeze({
+    whereToFind:
+      'Controle interno do sistema localizado à direita da barra de Host mTLS nesta própria janela.',
+    howToFill:
+      'Mantenha marcado para que o botão "C6-Rel" no topo da Conferência de Caixa e da Conciliação de Recebimentos Banco dispare a captura automática em 1 clique sem abrir configurações.',
+    formatExample: 'Marcado = Captura direta em 1 clique | Desmarcado = Abre este painel antes de sincronizar',
+    importantNote:
+      'Se desmarcar esta opção, suas credenciais continuam salvas no cofre, mas clicar em C6-Rel abrirá esta central em vez de sincronizar direto.'
+  }),
+  clientId: Object.freeze({
+    whereToFind:
+      'Portal C6 Developers (developers.c6bank.com.br) ➔ Aplicações / Credenciais OAuth2, ou no arquivo de credenciais do kit BaaS enviado pelo C6 Bank.',
+    howToFill:
+      'Cole o código UUID de 36 caracteres com traços da sua aplicação. Nunca preencha com seu e-mail pessoal, login do banco ou CNPJ.',
+    formatExample: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890',
+    importantNote:
+      'Atenção: se o navegador tentar preencher seu e-mail salvo neste campo, limpe-o e cole apenas o UUID técnico gerado no C6 Developers.'
+  }),
+  clientSecret: Object.freeze({
+    whereToFind:
+      'Gerado junto com o Client ID no Portal C6 Developers no momento em que a credencial OAuth2 da aplicação é criada (ou entregue no kit BaaS).',
+    howToFill:
+      'Cole a chave secreta alfanumérica (~32 caracteres) exatamente como fornecida pelo C6. Após salvar pela primeira vez, deixe em branco se não quiser trocá-la.',
+    formatExample: 'Chave alfanumérica de ~32 caracteres (ex.: K9mP2x... — nunca a senha do app)',
+    importantNote:
+      'Não é a senha do aplicativo C6 Empresas, nem a senha de transação de 4/6 dígitos e nem a senha do seu e-mail.'
+  }),
+  mtlsPairOverview: Object.freeze({
+    whereToFind:
+      'Portal C6 Developers / C6 Empresas Web ➔ Integrações BaaS ➔ Certificados mTLS (gerados via CSR) ou no pacote .zip enviado pela equipe técnica BaaS do C6 Bank.',
+    howToFill:
+      'Envie sempre os 2 arquivos que formam o par criptográfico: primeiro o Certificado Público (.crt / .pem) assinado pelo C6 e ao lado a Chave Privada (.key / .pem) correspondente.',
+    formatExample: 'certificado_c6.crt (público) + chave_privada_c6.key (privada)',
+    importantNote:
+      'Não confunda com o certificado digital e-CNPJ A1 (.pfx / .p12) usado pelo contador para emitir Nota Fiscal (NF-e/NFC-e): o mTLS do C6 usa um par .crt e .key próprio da API.'
+  }),
+  publicCertCrt: Object.freeze({
+    whereToFind:
+      'No pacote de certificados mTLS baixado no Portal C6 Developers após o C6 assinar seu certificado, ou no .zip técnico enviado pelo suporte BaaS C6.',
+    howToFill:
+      'Clique em "Selecionar arquivo .crt" e escolha o arquivo com extensão .crt, .pem ou .cer (ou cole o texto iniciado por -----BEGIN CERTIFICATE-----).',
+    formatExample: '-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----',
+    importantNote:
+      'Este é o arquivo público assinado pelo C6 Bank. Se você selecionar o arquivo .key por engano aqui, o sistema avisará na hora.'
+  }),
+  privateKeyRsa: Object.freeze({
+    whereToFind:
+      'Gerada no exato momento da criação do pedido de certificado (CSR) mTLS ou entregue junto com o .crt dentro do kit técnico .zip do C6 Bank.',
+    howToFill:
+      'Clique em "Selecionar arquivo .key" e escolha o arquivo com extensão .key ou .pem correspondente ao certificado ao lado.',
+    formatExample: '-----BEGIN PRIVATE KEY----- ou -----BEGIN RSA PRIVATE KEY-----',
+    importantNote:
+      'Guardada com criptografia militar AES-256-GCM no servidor e jamais exposta no navegador após o envio.'
+  }),
+  cnpj: Object.freeze({
+    whereToFind:
+      'Cartão CNPJ ou cabeçalho do extrato da empresa titular da conta corrente C6 Bank PJ.',
+    howToFill:
+      'Digite os 14 dígitos numéricos do CNPJ (com ou sem pontuação). Este campo é opcional.',
+    formatExample: '00000000000191 (14 dígitos numéricos)',
+    importantNote:
+      'Opcional porque o sistema já utiliza automaticamente o CNPJ do cadastro da loja ou extrai direto de dentro do certificado .crt.'
+  }),
+  accountId: Object.freeze({
+    whereToFind:
+      'App C6 Empresas ou Web Banking C6 ➔ toque no Perfil / Dados da Conta no topo da tela inicial.',
+    howToFill:
+      'Informe o número da conta corrente com dígito verificador caso queira fixar uma conta específica, ou deixe em branco.',
+    formatExample: '1234567-8',
+    importantNote:
+      'Pode deixar em branco quando o seu Client ID acessa apenas 1 conta corrente PJ; preencha apenas se houver múltiplas contas/filiais no mesmo acesso BaaS.'
+  }),
+  paygoOptional: Object.freeze({
+    whereToFind:
+      'Portal Desenvolvedor PayGo / C6 Pay (paygodev.readme.io) — somente para empresas que contrataram credencial direta separada da API EDI PayGo.',
+    howToFill:
+      'Deixe totalmente em branco se sua C6 Pay já estiver integrada pela conta C6 acima (mTLS) ou se preferir importar arquivos EDI na 3ª aba. Preencha apenas se possuir token/login exclusivo do portal técnico PayGo.',
+    formatExample: 'Bearer Token EDI ou Login + Senha do Portal Técnico PayGo',
+    importantNote:
+      'Em 95% das lojas C6 Bank, não é necessário preencher estes campos extras porque as liquidações PAYGO e vendas C6 Pay já vêm pelo mTLS ou pela 3ª aba.',
+    subFields: Object.freeze({
+      token: Object.freeze({
+        label: 'Bearer Token EDI PayGo (Opcional)',
+        whereToFind: 'Portal Técnico PayGo (paygodev.readme.io) ➔ Chaves de API / Token EDI.',
+        howToFill: 'Cole o token Bearer de API caso a PayGo tenha emitido uma chave estática (sem a palavra Bearer).'
+      }),
+      email: Object.freeze({
+        label: 'Login / Usuário Portal PayGo (Opcional)',
+        whereToFind: 'E-mail técnico cadastrado especificamente no Portal de Conciliação EDI PayGo.',
+        howToFill: 'Preencha somente se utilizar autenticação por usuário/senha na API EDI PayGo em vez de Token.'
+      }),
+      password: Object.freeze({
+        label: 'Senha Portal PayGo (Opcional)',
+        whereToFind: 'Senha correspondente ao usuário técnico do Portal EDI PayGo.',
+        howToFill: 'Senha exclusiva da API EDI PayGo (não é a senha do C6 Bank nem do seu e-mail pessoal).'
+      })
+    })
+  })
+});

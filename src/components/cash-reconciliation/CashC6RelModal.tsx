@@ -5,6 +5,8 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CreditCard,
   Download,
   Eye,
@@ -17,6 +19,7 @@ import {
   Loader2,
   Lock,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -41,10 +44,13 @@ import {
 import { ParsedCashFileResult, formatCents } from '../../types/cashReconciliation';
 import { parseUploadedCashFile } from '../../utils/cashFileParsers.mjs';
 import {
+  C6_CREDENTIAL_FIELD_GUIDES,
   convertC6SyncPayloadToUploadedItems,
+  inspectC6PemUploadClientSide,
   normalizeC6ChargebackRecord,
   parsePaygoEdiContent,
-  resolveC6RelSyncDateWindow
+  resolveC6RelSyncDateWindow,
+  validateC6ClientIdInput
 } from '../../utils/cashC6IntegrationHelper.mjs';
 import {
   extractCashErrorMessage,
@@ -52,6 +58,60 @@ import {
 } from '../../utils/cashReconciliationServiceHelper.mjs';
 
 export type CashC6RelModalTab = 'credentials' | 'capture' | 'edi';
+
+interface C6QuickStepSpec {
+  stepNumber: number;
+  title: string;
+  description: string;
+}
+
+interface C6SubFieldGuideSpec {
+  label: string;
+  whereToFind: string;
+  howToFill: string;
+}
+
+interface C6FieldGuideSpec {
+  whereToFind: string;
+  howToFill: string;
+  formatExample: string;
+  importantNote: string;
+}
+
+interface C6CredentialFieldGuidesCatalog {
+  quickSteps: C6FieldGuideSpec & { steps: ReadonlyArray<C6QuickStepSpec> };
+  environment: C6FieldGuideSpec;
+  oneClickToggle: C6FieldGuideSpec;
+  clientId: C6FieldGuideSpec;
+  clientSecret: C6FieldGuideSpec;
+  mtlsPairOverview: C6FieldGuideSpec;
+  publicCertCrt: C6FieldGuideSpec;
+  privateKeyRsa: C6FieldGuideSpec;
+  cnpj: C6FieldGuideSpec;
+  accountId: C6FieldGuideSpec;
+  paygoOptional: C6FieldGuideSpec & {
+    subFields: {
+      token: C6SubFieldGuideSpec;
+      email: C6SubFieldGuideSpec;
+      password: C6SubFieldGuideSpec;
+    };
+  };
+}
+
+interface C6ClientIdValidationResult {
+  valid: boolean;
+  status: 'empty' | 'looks_like_email' | 'looks_like_uuid' | 'custom_id';
+  warningMessage: string;
+}
+
+interface C6PemClientInspectionResult {
+  ok: boolean;
+  code: 'NOT_PEM_OR_PFX' | 'SWAPPED_KEY_IN_CERT' | 'SWAPPED_CERT_IN_KEY' | 'VALID_PEM';
+  message?: string;
+  detectedEnvironmentHint?: 'sandbox' | 'production' | null;
+}
+
+const FIELD_GUIDES = C6_CREDENTIAL_FIELD_GUIDES as C6CredentialFieldGuidesCatalog;
 
 export interface CashC6RelModalProps {
   isOpen: boolean;
@@ -156,6 +216,10 @@ export function CashC6RelModal({
   const [paygoEmail, setPaygoEmail] = useState<string>('');
   const [paygoPassword, setPaygoPassword] = useState<string>('');
   const [showPaygoExtra, setShowPaygoExtra] = useState<boolean>(false);
+  const [showPaygoSecrets, setShowPaygoSecrets] = useState<boolean>(false);
+  const [showQuickGuide, setShowQuickGuide] = useState<boolean>(
+    () => !Boolean(initialConfig?.configured)
+  );
 
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [isTesting, setIsTesting] = useState<boolean>(false);
@@ -185,6 +249,28 @@ export function CashC6RelModal({
   const crtInputRef = useRef<HTMLInputElement | null>(null);
   const keyInputRef = useRef<HTMLInputElement | null>(null);
   const ediFileInputRef = useRef<HTMLInputElement | null>(null);
+  const quickGuideTouchedRef = useRef<boolean>(false);
+
+  const clientIdValidation = useMemo(
+    () => validateC6ClientIdInput(clientId) as C6ClientIdValidationResult,
+    [clientId]
+  );
+
+  const certPemInspection = useMemo(
+    () =>
+      certPem.trim()
+        ? (inspectC6PemUploadClientSide(certPem, 'cert') as C6PemClientInspectionResult)
+        : null,
+    [certPem]
+  );
+
+  const keyPemInspection = useMemo(
+    () =>
+      keyPem.trim()
+        ? (inspectC6PemUploadClientSide(keyPem, 'key') as C6PemClientInspectionResult)
+        : null,
+    [keyPem]
+  );
 
   useEffect(() => {
     if (!isOpen) return;
@@ -192,7 +278,9 @@ export function CashC6RelModal({
     setFeedbackBanner(null);
     setSyncStartDate(defaultStartDateIso || autoWindow.startDate);
     setSyncEndDate(defaultEndDateIso || autoWindow.endDate);
-  }, [isOpen, initialTab, defaultStartDateIso, defaultEndDateIso, autoWindow.startDate, autoWindow.endDate]);
+    quickGuideTouchedRef.current = false;
+    setShowQuickGuide(!Boolean(initialConfig?.configured));
+  }, [isOpen, initialTab, defaultStartDateIso, defaultEndDateIso, autoWindow.startDate, autoWindow.endDate, initialConfig?.configured]);
 
   useEffect(() => {
     if (!isOpen || !tenantId) return;
@@ -207,6 +295,9 @@ export function CashC6RelModal({
         if (res.config.clientId) setClientId(res.config.clientId);
         if (res.config.cnpj || companyCnpj) setCnpjInput(res.config.cnpj || companyCnpj);
         if (res.config.accountId) setAccountId(res.config.accountId);
+        if (!quickGuideTouchedRef.current) {
+          setShowQuickGuide(!Boolean(res.config.configured));
+        }
         setNeedsServerDeploy(Boolean(res.needsServerDeploy));
         onConfigUpdated?.(res.config);
       })
@@ -273,16 +364,28 @@ export function CashC6RelModal({
     if (!file) return;
     try {
       const content = (await file.text()).trim();
-      if (!content.includes('-----BEGIN')) {
+      const pemCheck = inspectC6PemUploadClientSide(
+        content,
+        target
+      ) as C6PemClientInspectionResult;
+      if (!pemCheck.ok) {
         setFeedbackBanner({
           type: 'error',
-          message: `O arquivo "${file.name}" não parece estar em formato PEM válido (-----BEGIN ...-----).`
+          message: `Arquivo "${file.name}": ${pemCheck.message || 'Formato PEM inválido.'}`
         });
         return;
       }
       if (target === 'cert') {
         setCertPem(content);
         setCertFileName(file.name);
+        if (pemCheck.detectedEnvironmentHint === 'sandbox' && environment !== 'sandbox') {
+          setEnvironment('sandbox');
+          setFeedbackBanner({
+            type: 'info',
+            message: `O certificado "${file.name}" é do ambiente Sandbox do C6 Bank — alteramos o ambiente automaticamente para Sandbox (Homologação).`
+          });
+          return;
+        }
       } else {
         setKeyPem(content);
         setKeyFileName(file.name);
@@ -293,16 +396,30 @@ export function CashC6RelModal({
         type: 'error',
         message: extractCashErrorMessage(err, 'Não foi possível ler o arquivo selecionado.')
       });
+    } finally {
+      if (target === 'cert' && crtInputRef.current) crtInputRef.current.value = '';
+      if (target === 'key' && keyInputRef.current) keyInputRef.current.value = '';
     }
   };
 
   const handleSaveConfig = async () => {
     if (!tenantId) return;
     const creds = buildInlineCredentials();
-    if (!creds.clientId && !config.clientId) {
+    const candidateClientId = creds.clientId || config.clientId || '';
+    if (!candidateClientId) {
       setFeedbackBanner({
         type: 'error',
-        message: 'Informe o Client ID fornecido pelo portal C6 Bank Developers.'
+        message: 'Informe o Client ID (código UUID de 36 caracteres) fornecido pelo Portal C6 Developers.'
+      });
+      return;
+    }
+    const idCheck = validateC6ClientIdInput(candidateClientId) as C6ClientIdValidationResult;
+    if (idCheck.status === 'looks_like_email' || (creds.clientId && !idCheck.valid)) {
+      setFeedbackBanner({
+        type: 'error',
+        message:
+          idCheck.warningMessage ||
+          'O Client ID informado é inválido. Use o código UUID de 36 caracteres do Portal C6 Developers.'
       });
       return;
     }
@@ -313,10 +430,36 @@ export function CashC6RelModal({
       });
       return;
     }
+    if (creds.certPem) {
+      const certCheck = inspectC6PemUploadClientSide(
+        creds.certPem,
+        'cert'
+      ) as C6PemClientInspectionResult;
+      if (!certCheck.ok) {
+        setFeedbackBanner({
+          type: 'error',
+          message: certCheck.message || 'Certificado Público (.crt) em formato inválido.'
+        });
+        return;
+      }
+    }
+    if (creds.keyPem) {
+      const keyCheck = inspectC6PemUploadClientSide(
+        creds.keyPem,
+        'key'
+      ) as C6PemClientInspectionResult;
+      if (!keyCheck.ok) {
+        setFeedbackBanner({
+          type: 'error',
+          message: keyCheck.message || 'Chave Privada (.key) em formato inválido.'
+        });
+        return;
+      }
+    }
     if ((!creds.certPem || !creds.keyPem) && !config.hasCertificate) {
       setFeedbackBanner({
         type: 'error',
-        message: 'Selecione os arquivos de Certificado (.crt) e Chave Privada (.key) do mTLS.'
+        message: 'Selecione os 2 arquivos mTLS da API C6 Bank: Certificado Público (.crt) e Chave Privada (.key).'
       });
       return;
     }
@@ -350,10 +493,50 @@ export function CashC6RelModal({
 
   const handleRunHomologationTest = async () => {
     if (!tenantId) return;
+    const inline = buildInlineCredentials();
+    const candidateClientId = inline.clientId || config.clientId || '';
+    if (candidateClientId) {
+      const idCheck = validateC6ClientIdInput(candidateClientId) as C6ClientIdValidationResult;
+      if (idCheck.status === 'looks_like_email' || (inline.clientId && !idCheck.valid)) {
+        setFeedbackBanner({
+          type: 'error',
+          message:
+            idCheck.warningMessage ||
+            'Corrija o Client ID antes de testar: informe o UUID de 36 caracteres do Portal C6 Developers.'
+        });
+        return;
+      }
+    }
+    if (inline.certPem) {
+      const certCheck = inspectC6PemUploadClientSide(
+        inline.certPem,
+        'cert'
+      ) as C6PemClientInspectionResult;
+      if (!certCheck.ok) {
+        setFeedbackBanner({
+          type: 'error',
+          message: certCheck.message || 'Certificado Público (.crt) inválido.'
+        });
+        return;
+      }
+    }
+    if (inline.keyPem) {
+      const keyCheck = inspectC6PemUploadClientSide(
+        inline.keyPem,
+        'key'
+      ) as C6PemClientInspectionResult;
+      if (!keyCheck.ok) {
+        setFeedbackBanner({
+          type: 'error',
+          message: keyCheck.message || 'Chave Privada (.key) inválida.'
+        });
+        return;
+      }
+    }
+
     setIsTesting(true);
     setFeedbackBanner(null);
     try {
-      const inline = buildInlineCredentials();
       const res = await testC6BankHomologation({
         tenantId,
         apiKey: pdvApiKey,
@@ -705,8 +888,69 @@ export function CashC6RelModal({
               ABA 1: HOMOLOGAÇÃO & CREDENCIAIS mTLS
              ============================================================== */}
           {activeTab === 'credentials' && (
-            <div className="space-y-4">
-              {/* Ambiente Sandbox vs Produção */}
+            <div
+              className="space-y-4"
+              data-form-type="other"
+              data-lpignore="true"
+              data-1p-ignore="true"
+            >
+              {/* Roteiro Passo a Passo Recolhível no Topo da Aba 1 */}
+              <div className="rounded-2xl border border-emerald-500/35 bg-gradient-to-br from-emerald-500/[0.08] via-white to-amber-500/[0.06] dark:from-emerald-500/15 dark:via-[#202c33] dark:to-[#182229] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <h3 className="text-xs sm:text-sm font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Sparkles size={15} className="text-[#00a884] shrink-0" />
+                      <span>Roteiro Passo a Passo • Onde conseguir cada credencial no C6 Bank</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-600 dark:text-[#aebac1] mt-0.5">
+                      {FIELD_GUIDES.quickSteps.whereToFind}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      quickGuideTouchedRef.current = true;
+                      setShowQuickGuide((prev) => !prev);
+                    }}
+                    className="px-3 py-1.5 min-h-[34px] rounded-xl border border-[#00a884]/40 bg-white dark:bg-[#111b21] hover:border-[#00a884] text-[11px] font-black text-[#008f6f] dark:text-[#00e5a8] inline-flex items-center gap-1.5 shrink-0 transition-all active:scale-95"
+                  >
+                    {showQuickGuide ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                    <span>
+                      {showQuickGuide ? 'Ocultar guia' : 'Como conseguir esses dados no C6 Bank?'}
+                    </span>
+                  </button>
+                </div>
+
+                {showQuickGuide && (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                      {FIELD_GUIDES.quickSteps.steps.map((step) => (
+                        <div
+                          key={step.stepNumber}
+                          className="rounded-xl border border-slate-200/90 dark:border-[#2a3942] bg-white/95 dark:bg-[#111b21]/90 p-3 space-y-1"
+                        >
+                          <div className="text-[11px] font-black text-slate-900 dark:text-white">
+                            {step.title}
+                          </div>
+                          <p className="text-[10.5px] text-slate-600 dark:text-[#aebac1] leading-relaxed">
+                            {step.description}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="rounded-xl border border-amber-500/45 bg-amber-500/12 px-3 py-2 text-[11px] text-amber-950 dark:text-amber-200 flex items-start gap-2">
+                      <AlertTriangle size={14} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-300" />
+                      <p className="font-bold leading-snug">
+                        {FIELD_GUIDES.quickSteps.importantNote}
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Seção 1: Ambiente Sandbox vs Produção & OAuth2 */}
               <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
@@ -745,43 +989,130 @@ export function CashC6RelModal({
                   </div>
                 </div>
 
-                <div className="text-[11px] font-mono px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-[#111b21] border border-slate-200/70 dark:border-[#2a3942] text-slate-600 dark:text-[#aebac1] flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    Host mTLS:{' '}
-                    <strong className="text-slate-900 dark:text-white">
-                      {environment === 'production'
-                        ? 'https://baas-api.c6bank.info'
-                        : 'https://baas-api-sandbox.c6bank.info'}
-                    </strong>
-                  </span>
-                  <label className="inline-flex items-center gap-1.5 font-sans font-bold cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={enabled}
-                      onChange={(e) => setEnabled(e.target.checked)}
-                      className="rounded border-slate-300 text-[#00a884] focus:ring-[#00a884]"
-                    />
-                    <span>Integração Ativa para 1-Clique</span>
-                  </label>
+                {/* Orientação compacta: Sandbox vs Produção */}
+                <div className="rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-slate-50/80 dark:bg-[#111b21]/70 px-3 py-2.5 text-[10.5px] text-slate-600 dark:text-[#aebac1] space-y-1 leading-relaxed">
+                  <p>
+                    <strong className="text-slate-800 dark:text-white">Onde encontrar / Qual escolher:</strong>{' '}
+                    {FIELD_GUIDES.environment.whereToFind}
+                  </p>
+                  <p>
+                    <strong className="text-slate-800 dark:text-white">Como preencher:</strong>{' '}
+                    {FIELD_GUIDES.environment.howToFill}{' '}
+                    <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                      {FIELD_GUIDES.environment.importantNote}
+                    </span>
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-slate-50 dark:bg-[#111b21] border border-slate-200/70 dark:border-[#2a3942] px-3 py-2 space-y-1.5">
+                  <div className="text-[11px] font-mono text-slate-600 dark:text-[#aebac1] flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Host mTLS:{' '}
+                      <strong className="text-slate-900 dark:text-white">
+                        {environment === 'production'
+                          ? 'https://baas-api.c6bank.info'
+                          : 'https://baas-api-sandbox.c6bank.info'}
+                      </strong>
+                    </span>
+                    <label className="inline-flex items-center gap-1.5 font-sans font-bold cursor-pointer text-slate-800 dark:text-white">
+                      <input
+                        type="checkbox"
+                        checked={enabled}
+                        onChange={(e) => setEnabled(e.target.checked)}
+                        className="rounded border-slate-300 text-[#00a884] focus:ring-[#00a884]"
+                      />
+                      <span>Integração Ativa para 1-Clique</span>
+                    </label>
+                  </div>
+                  <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0] leading-snug">
+                    <strong className="text-slate-700 dark:text-[#d1d7db]">O que faz o 1-Clique:</strong>{' '}
+                    {FIELD_GUIDES.oneClickToggle.howToFill} {FIELD_GUIDES.oneClickToggle.importantNote}
+                  </p>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-black text-slate-700 dark:text-[#d1d7db]">
-                      Client ID (C6 Developers)
-                    </label>
+                  {/* Campo Client ID */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="c6_baas_oauth_client_uuid"
+                        className="text-[11px] font-black text-slate-700 dark:text-[#d1d7db]"
+                      >
+                        Client ID (C6 Developers)
+                      </label>
+                      {clientIdValidation.status === 'looks_like_uuid' && (
+                        <span className="text-[10px] font-black text-emerald-600 dark:text-emerald-400">
+                          ✓ UUID válido
+                        </span>
+                      )}
+                    </div>
                     <input
+                      id="c6_baas_oauth_client_uuid"
+                      name="c6_baas_oauth_client_uuid"
                       type="text"
+                      autoComplete="off"
+                      data-lpignore="true"
+                      data-1p-ignore="true"
+                      data-form-type="other"
+                      spellCheck={false}
                       value={clientId}
                       onChange={(e) => setClientId(e.target.value)}
-                      placeholder={config.clientIdMasked || 'Ex.: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'}
-                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-300 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#00a884]"
+                      placeholder={config.clientIdMasked || 'Ex.: a1b2c3d4-e5f6-7890-abcd-ef1234567890'}
+                      className={`w-full min-h-[40px] px-3 py-2 rounded-xl border bg-slate-50 dark:bg-[#111b21] text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 ${
+                        clientIdValidation.status === 'looks_like_email'
+                          ? 'border-amber-500 focus:ring-amber-500'
+                          : 'border-slate-300 dark:border-[#2a3942] focus:ring-[#00a884]'
+                      }`}
                     />
+
+                    {clientIdValidation.status === 'looks_like_email' && (
+                      <div className="rounded-xl border border-amber-500/55 bg-amber-500/15 p-2.5 text-[11px] text-amber-950 dark:text-amber-200 space-y-2">
+                        <div className="flex items-start gap-1.5">
+                          <AlertTriangle size={14} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-300" />
+                          <p className="font-bold leading-snug">{clientIdValidation.warningMessage}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setClientId('');
+                            setClientSecret('');
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10.5px] font-black inline-flex items-center gap-1.5 active:scale-95 transition-all"
+                        >
+                          <RotateCcw size={12} />
+                          <span>Limpar e-mail preenchido pelo navegador</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {clientIdValidation.status === 'custom_id' && clientIdValidation.warningMessage && (
+                      <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[10.5px] text-amber-900 dark:text-amber-200">
+                        {clientIdValidation.warningMessage}
+                      </div>
+                    )}
+
+                    <div className="rounded-xl border border-slate-200/75 dark:border-[#2a3942] bg-slate-50/70 dark:bg-[#111b21]/60 p-2.5 text-[10.5px] text-slate-600 dark:text-[#aebac1] space-y-1 leading-snug">
+                      <p>
+                        <strong className="text-slate-800 dark:text-white">Onde encontrar:</strong>{' '}
+                        {FIELD_GUIDES.clientId.whereToFind}
+                      </p>
+                      <p>
+                        <strong className="text-slate-800 dark:text-white">Como preencher:</strong>{' '}
+                        {FIELD_GUIDES.clientId.howToFill}{' '}
+                        <code className="font-mono text-[10px] px-1 py-0.5 rounded bg-slate-200/70 dark:bg-[#202c33] text-slate-800 dark:text-emerald-300">
+                          {FIELD_GUIDES.clientId.formatExample}
+                        </code>
+                      </p>
+                    </div>
                   </div>
 
-                  <div className="space-y-1">
+                  {/* Campo Client Secret */}
+                  <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <label className="text-[11px] font-black text-slate-700 dark:text-[#d1d7db]">
+                      <label
+                        htmlFor="c6_baas_oauth_secret_key"
+                        className="text-[11px] font-black text-slate-700 dark:text-[#d1d7db]"
+                      >
                         Client Secret
                       </label>
                       {config.hasClientSecret && !clientSecret && (
@@ -792,13 +1123,25 @@ export function CashC6RelModal({
                     </div>
                     <div className="relative">
                       <input
-                        type={showSecret ? 'text' : 'password'}
+                        id="c6_baas_oauth_secret_key"
+                        name="c6_baas_oauth_secret_key"
+                        type="text"
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-form-type="other"
+                        spellCheck={false}
+                        style={
+                          !showSecret
+                            ? ({ WebkitTextSecurity: 'disc' } as React.CSSProperties)
+                            : undefined
+                        }
                         value={clientSecret}
                         onChange={(e) => setClientSecret(e.target.value)}
                         placeholder={
                           config.hasClientSecret
                             ? '•••••••••••••••• (deixe em branco p/ manter o atual)'
-                            : 'Cole o Client Secret gerado no C6 Bank'
+                            : 'Cole o Client Secret gerado no C6 Developers'
                         }
                         className="w-full min-h-[40px] pl-3 pr-9 py-2 rounded-xl border border-slate-300 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#00a884]"
                       />
@@ -811,11 +1154,25 @@ export function CashC6RelModal({
                         {showSecret ? <EyeOff size={14} /> : <Eye size={14} />}
                       </button>
                     </div>
+
+                    <div className="rounded-xl border border-slate-200/75 dark:border-[#2a3942] bg-slate-50/70 dark:bg-[#111b21]/60 p-2.5 text-[10.5px] text-slate-600 dark:text-[#aebac1] space-y-1 leading-snug">
+                      <p>
+                        <strong className="text-slate-800 dark:text-white">Onde encontrar:</strong>{' '}
+                        {FIELD_GUIDES.clientSecret.whereToFind}
+                      </p>
+                      <p>
+                        <strong className="text-slate-800 dark:text-white">Como preencher:</strong>{' '}
+                        {FIELD_GUIDES.clientSecret.howToFill}{' '}
+                        <span className="font-semibold text-amber-700 dark:text-amber-300">
+                          {FIELD_GUIDES.clientSecret.importantNote}
+                        </span>
+                      </p>
+                    </div>
                   </div>
                 </div>
               </div>
 
-              {/* Certificados X.509 mTLS (.crt e .key) */}
+              {/* Seção 2: Certificados X.509 mTLS (.crt e .key) */}
               <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -834,6 +1191,22 @@ export function CashC6RelModal({
                   >
                     {showPastePem ? 'Ocultar campos de texto PEM' : 'Colar texto PEM manualmente'}
                   </button>
+                </div>
+
+                {/* Banner explicativo: Onde encontro esses 2 arquivos (.crt e .key)? */}
+                <div className="rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3 py-2.5 text-[10.5px] text-slate-700 dark:text-[#d1d7db] space-y-1 leading-relaxed">
+                  <p className="font-black text-amber-900 dark:text-amber-300">
+                    Onde encontro esses 2 arquivos (.crt e .key)?
+                  </p>
+                  <p>
+                    <strong>Onde encontrar:</strong> {FIELD_GUIDES.mtlsPairOverview.whereToFind}
+                  </p>
+                  <p>
+                    <strong>Como preencher:</strong> {FIELD_GUIDES.mtlsPairOverview.howToFill}{' '}
+                    <span className="font-bold text-amber-900 dark:text-amber-200">
+                      {FIELD_GUIDES.mtlsPairOverview.importantNote}
+                    </span>
+                  </p>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -864,14 +1237,35 @@ export function CashC6RelModal({
                       <Upload size={13} />
                       <span>{certFileName || 'Selecionar arquivo .crt'}</span>
                     </button>
+                    <div className="text-[10.5px] text-slate-600 dark:text-[#aebac1] space-y-0.5 leading-snug">
+                      <p>
+                        <strong className="text-slate-800 dark:text-white">Onde encontrar:</strong>{' '}
+                        {FIELD_GUIDES.publicCertCrt.whereToFind}
+                      </p>
+                      <p>
+                        <strong className="text-slate-800 dark:text-white">Como identificar:</strong>{' '}
+                        {FIELD_GUIDES.publicCertCrt.howToFill} (inicia com{' '}
+                        <code className="font-mono text-[10px]">-----BEGIN CERTIFICATE-----</code>).
+                      </p>
+                    </div>
                     {showPastePem && (
                       <textarea
                         rows={3}
                         value={certPem}
                         onChange={(e) => setCertPem(e.target.value)}
+                        spellCheck={false}
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-form-type="other"
                         placeholder="-----BEGIN CERTIFICATE----- ..."
                         className="w-full p-2 rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-[10.5px] font-mono"
                       />
+                    )}
+                    {certPemInspection && !certPemInspection.ok && (
+                      <div className="rounded-lg border border-rose-500/45 bg-rose-500/12 px-2.5 py-1.5 text-[10.5px] font-bold text-rose-800 dark:text-rose-200">
+                        {certPemInspection.message}
+                      </div>
                     )}
                   </div>
 
@@ -902,14 +1296,37 @@ export function CashC6RelModal({
                       <KeyRound size={13} />
                       <span>{keyFileName || 'Selecionar arquivo .key'}</span>
                     </button>
+                    <div className="text-[10.5px] text-slate-600 dark:text-[#aebac1] space-y-0.5 leading-snug">
+                      <p>
+                        <strong className="text-slate-800 dark:text-white">Onde encontrar:</strong>{' '}
+                        {FIELD_GUIDES.privateKeyRsa.whereToFind}
+                      </p>
+                      <p>
+                        <strong className="text-slate-800 dark:text-white">Como identificar:</strong>{' '}
+                        {FIELD_GUIDES.privateKeyRsa.howToFill} (inicia com{' '}
+                        <code className="font-mono text-[10px]">-----BEGIN PRIVATE KEY-----</code> ou{' '}
+                        <code className="font-mono text-[10px]">-----BEGIN RSA PRIVATE KEY-----</code>).{' '}
+                        {FIELD_GUIDES.privateKeyRsa.importantNote}
+                      </p>
+                    </div>
                     {showPastePem && (
                       <textarea
                         rows={3}
                         value={keyPem}
                         onChange={(e) => setKeyPem(e.target.value)}
+                        spellCheck={false}
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-form-type="other"
                         placeholder="-----BEGIN PRIVATE KEY----- ..."
                         className="w-full p-2 rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-[10.5px] font-mono"
                       />
+                    )}
+                    {keyPemInspection && !keyPemInspection.ok && (
+                      <div className="rounded-lg border border-rose-500/45 bg-rose-500/12 px-2.5 py-1.5 text-[10.5px] font-bold text-rose-800 dark:text-rose-200">
+                        {keyPemInspection.message}
+                      </div>
                     )}
                   </div>
                 </div>
@@ -931,70 +1348,214 @@ export function CashC6RelModal({
                   </div>
                 )}
 
-                {/* Campos opcionais: CNPJ, Conta e PayGo EDI */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-bold text-slate-600 dark:text-[#aebac1]">
-                      CNPJ do Estabelecimento (Opcional)
-                    </label>
-                    <input
-                      type="text"
-                      value={cnpjInput}
-                      onChange={(e) => setCnpjInput(e.target.value)}
-                      placeholder="Somente números (14 dígitos)"
-                      className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] text-xs font-mono"
-                    />
+                {/* Seção 3: Campos Opcionais (CNPJ, Conta Corrente e API EDI PayGo) */}
+                <div className="pt-3 border-t border-slate-200/80 dark:border-[#2a3942] space-y-3">
+                  <div>
+                    <h4 className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Landmark size={14} className="text-cyan-500" />
+                      <span>3. Identificação da Conta &amp; API EDI PayGo Opcional</span>
+                    </h4>
+                    <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0]">
+                      Estes campos complementares são opcionais — na maioria das contas C6 PJ você pode deixá-los em branco.
+                    </p>
                   </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-bold text-slate-600 dark:text-[#aebac1]">
-                      Conta Corrente C6 / Account ID (Opcional)
-                    </label>
-                    <input
-                      type="text"
-                      value={accountId}
-                      onChange={(e) => setAccountId(e.target.value)}
-                      placeholder="Ex.: 1234567-8"
-                      className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] text-xs font-mono"
-                    />
-                  </div>
-                </div>
 
-                <div>
-                  <button
-                    type="button"
-                    onClick={() => setShowPaygoExtra((v) => !v)}
-                    className="text-[11px] font-bold text-slate-600 dark:text-[#aebac1] hover:text-[#00a884]"
-                  >
-                    {showPaygoExtra
-                      ? '▾ Ocultar credenciais opcionais da API EDI PayGo'
-                      : '▸ Configurar Token / Login opcional da API EDI PayGo (Conciliação & Chargebacks)'}
-                    {config.hasPaygoToken ? ' (✓ Configurado)' : ''}
-                  </button>
-                  {showPaygoExtra && (
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mt-2 p-3 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21]">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="c6_baas_merchant_cnpj"
+                        className="text-[11px] font-bold text-slate-700 dark:text-[#d1d7db]"
+                      >
+                        CNPJ do Estabelecimento (Opcional)
+                      </label>
                       <input
-                        type="password"
-                        value={paygoToken}
-                        onChange={(e) => setPaygoToken(e.target.value)}
-                        placeholder="Bearer Token EDI PayGo (opcional)"
-                        className="px-3 py-1.5 min-h-[36px] rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-xs font-mono"
+                        id="c6_baas_merchant_cnpj"
+                        name="c6_baas_merchant_cnpj"
+                        type="text"
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-form-type="other"
+                        spellCheck={false}
+                        value={cnpjInput}
+                        onChange={(e) => setCnpjInput(e.target.value)}
+                        placeholder="Somente números (14 dígitos)"
+                        className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] text-xs font-mono"
                       />
-                      <input
-                        type="email"
-                        value={paygoEmail}
-                        onChange={(e) => setPaygoEmail(e.target.value)}
-                        placeholder="E-mail Portal PayGo (opcional)"
-                        className="px-3 py-1.5 min-h-[36px] rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-xs"
-                      />
-                      <input
-                        type="password"
-                        value={paygoPassword}
-                        onChange={(e) => setPaygoPassword(e.target.value)}
-                        placeholder="Senha Portal PayGo (opcional)"
-                        className="px-3 py-1.5 min-h-[36px] rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-xs"
-                      />
+                      <div className="rounded-xl border border-slate-200/75 dark:border-[#2a3942] bg-slate-50/70 dark:bg-[#111b21]/60 p-2 text-[10.5px] text-slate-600 dark:text-[#aebac1] space-y-0.5 leading-snug">
+                        <p>
+                          <strong className="text-slate-800 dark:text-white">Onde encontrar:</strong>{' '}
+                          {FIELD_GUIDES.cnpj.whereToFind}
+                        </p>
+                        <p>
+                          <strong className="text-slate-800 dark:text-white">Como preencher:</strong>{' '}
+                          {FIELD_GUIDES.cnpj.howToFill} {FIELD_GUIDES.cnpj.importantNote}
+                        </p>
+                      </div>
                     </div>
-                  )}
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="c6_baas_account_number"
+                        className="text-[11px] font-bold text-slate-700 dark:text-[#d1d7db]"
+                      >
+                        Conta Corrente C6 / Account ID (Opcional)
+                      </label>
+                      <input
+                        id="c6_baas_account_number"
+                        name="c6_baas_account_number"
+                        type="text"
+                        autoComplete="off"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-form-type="other"
+                        spellCheck={false}
+                        value={accountId}
+                        onChange={(e) => setAccountId(e.target.value)}
+                        placeholder="Ex.: 1234567-8"
+                        className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] text-xs font-mono"
+                      />
+                      <div className="rounded-xl border border-slate-200/75 dark:border-[#2a3942] bg-slate-50/70 dark:bg-[#111b21]/60 p-2 text-[10.5px] text-slate-600 dark:text-[#aebac1] space-y-0.5 leading-snug">
+                        <p>
+                          <strong className="text-slate-800 dark:text-white">Onde encontrar:</strong>{' '}
+                          {FIELD_GUIDES.accountId.whereToFind}
+                        </p>
+                        <p>
+                          <strong className="text-slate-800 dark:text-white">Como preencher:</strong>{' '}
+                          {FIELD_GUIDES.accountId.howToFill} (ex.:{' '}
+                          <code className="font-mono text-[10px]">{FIELD_GUIDES.accountId.formatExample}</code>
+                          ). {FIELD_GUIDES.accountId.importantNote}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Credenciais Opcionais API EDI PayGo */}
+                  <div className="rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-slate-50/60 dark:bg-[#111b21]/50 p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowPaygoExtra((v) => !v)}
+                        className="text-[11px] font-black text-slate-700 dark:text-[#d1d7db] hover:text-[#00a884] text-left"
+                      >
+                        {showPaygoExtra
+                          ? '▾ Ocultar credenciais opcionais da API EDI PayGo'
+                          : '▸ Configurar Token / Login opcional da API EDI PayGo (Conciliação & Chargebacks)'}
+                        {config.hasPaygoToken ? ' (✓ Configurado)' : ''}
+                      </button>
+
+                      {showPaygoExtra && (
+                        <button
+                          type="button"
+                          onClick={() => setShowPaygoSecrets((s) => !s)}
+                          className="text-[10.5px] font-bold text-slate-500 hover:text-slate-800 dark:hover:text-white inline-flex items-center gap-1"
+                        >
+                          {showPaygoSecrets ? <EyeOff size={12} /> : <Eye size={12} />}
+                          <span>{showPaygoSecrets ? 'Ocultar chaves PayGo' : 'Mostrar chaves PayGo'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <p className="text-[10.5px] text-slate-600 dark:text-[#aebac1] leading-snug">
+                      <strong className="text-slate-800 dark:text-white">Quando preencher?</strong>{' '}
+                      {FIELD_GUIDES.paygoOptional.howToFill}
+                    </p>
+
+                    {showPaygoExtra && (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="c6_paygo_bearer_token"
+                            className="text-[10.5px] font-black text-slate-700 dark:text-[#d1d7db] block"
+                          >
+                            {FIELD_GUIDES.paygoOptional.subFields.token.label}
+                          </label>
+                          <input
+                            id="c6_paygo_bearer_token"
+                            name="c6_paygo_bearer_token"
+                            type="text"
+                            autoComplete="off"
+                            data-lpignore="true"
+                            data-1p-ignore="true"
+                            data-form-type="other"
+                            spellCheck={false}
+                            style={
+                              !showPaygoSecrets
+                                ? ({ WebkitTextSecurity: 'disc' } as React.CSSProperties)
+                                : undefined
+                            }
+                            value={paygoToken}
+                            onChange={(e) => setPaygoToken(e.target.value)}
+                            placeholder="Token estático da API EDI PayGo"
+                            className="w-full px-3 py-1.5 min-h-[36px] rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-xs font-mono"
+                          />
+                          <p className="text-[10px] text-slate-500 dark:text-[#8696a0] leading-snug">
+                            <strong>Onde:</strong> {FIELD_GUIDES.paygoOptional.subFields.token.whereToFind}{' '}
+                            <strong>Como:</strong> {FIELD_GUIDES.paygoOptional.subFields.token.howToFill}
+                          </p>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="c6_paygo_portal_login"
+                            className="text-[10.5px] font-black text-slate-700 dark:text-[#d1d7db] block"
+                          >
+                            {FIELD_GUIDES.paygoOptional.subFields.email.label}
+                          </label>
+                          <input
+                            id="c6_paygo_portal_login"
+                            name="c6_paygo_portal_login"
+                            type="text"
+                            autoComplete="off"
+                            data-lpignore="true"
+                            data-1p-ignore="true"
+                            data-form-type="other"
+                            spellCheck={false}
+                            value={paygoEmail}
+                            onChange={(e) => setPaygoEmail(e.target.value)}
+                            placeholder="Usuário técnico Portal PayGo"
+                            className="w-full px-3 py-1.5 min-h-[36px] rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-xs"
+                          />
+                          <p className="text-[10px] text-slate-500 dark:text-[#8696a0] leading-snug">
+                            <strong>Onde:</strong> {FIELD_GUIDES.paygoOptional.subFields.email.whereToFind}{' '}
+                            <strong>Como:</strong> {FIELD_GUIDES.paygoOptional.subFields.email.howToFill}
+                          </p>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="c6_paygo_portal_secret"
+                            className="text-[10.5px] font-black text-slate-700 dark:text-[#d1d7db] block"
+                          >
+                            {FIELD_GUIDES.paygoOptional.subFields.password.label}
+                          </label>
+                          <input
+                            id="c6_paygo_portal_secret"
+                            name="c6_paygo_portal_secret"
+                            type="text"
+                            autoComplete="off"
+                            data-lpignore="true"
+                            data-1p-ignore="true"
+                            data-form-type="other"
+                            spellCheck={false}
+                            style={
+                              !showPaygoSecrets
+                                ? ({ WebkitTextSecurity: 'disc' } as React.CSSProperties)
+                                : undefined
+                            }
+                            value={paygoPassword}
+                            onChange={(e) => setPaygoPassword(e.target.value)}
+                            placeholder="Senha técnica Portal PayGo"
+                            className="w-full px-3 py-1.5 min-h-[36px] rounded-lg border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-xs"
+                          />
+                          <p className="text-[10px] text-slate-500 dark:text-[#8696a0] leading-snug">
+                            <strong>Onde:</strong> {FIELD_GUIDES.paygoOptional.subFields.password.whereToFind}{' '}
+                            <strong>Como:</strong> {FIELD_GUIDES.paygoOptional.subFields.password.howToFill}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {/* Botões de Ação Principal: Salvar & Testar Homologação */}
@@ -1134,6 +1695,12 @@ export function CashC6RelModal({
                     <span>Capturar Período Personalizado</span>
                   </button>
                 </div>
+
+                <p className="text-[10.5px] text-slate-600 dark:text-[#aebac1] leading-snug">
+                  <strong className="text-slate-800 dark:text-white">Como preencher as datas:</strong> Para o fechamento diário, clique direto no botão verde{' '}
+                  <strong>Capturar Dia do Caixa</strong> (ele já inclui o próximo dia útil para pegar o lote PAYGO e PIX da virada). Use{' '}
+                  <strong>Data Inicial / Data Final</strong> apenas quando quiser conciliar períodos retroativos em Recebimentos Banco.
+                </p>
               </div>
 
               {syncPreviewConverted && lastSyncResponse && (
@@ -1236,11 +1803,32 @@ export function CashC6RelModal({
                   </div>
                 </div>
 
+                <div className="rounded-xl border border-purple-500/25 bg-purple-500/[0.06] px-3 py-2 text-[10.5px] text-slate-600 dark:text-[#aebac1] space-y-0.5 leading-snug">
+                  <p>
+                    <strong className="text-slate-800 dark:text-white">Onde encontrar o arquivo EDI:</strong>{' '}
+                    Acesse o Portal C6 Pay / Web Banking C6 ou Portal Lojista PayGo ➔ menu{' '}
+                    <strong>Relatórios / Conciliação EDI / Chargebacks</strong> e baixe o arquivo em{' '}
+                    <code className="font-mono">.edi</code>, <code className="font-mono">.txt</code>,{' '}
+                    <code className="font-mono">.json</code>, <code className="font-mono">.csv</code> ou{' '}
+                    <code className="font-mono">.xlsx</code>.
+                  </p>
+                  <p>
+                    <strong className="text-slate-800 dark:text-white">Como preencher:</strong>{' '}
+                    Clique em <strong>Selecionar Arquivo EDI / Chargeback</strong> acima ou cole o conteúdo bruto do arquivo na caixa abaixo e clique em{' '}
+                    <strong>Analisar Texto EDI Colado</strong>.
+                  </p>
+                </div>
+
                 <div className="space-y-2">
                   <textarea
                     rows={5}
                     value={ediPasteText}
                     onChange={(e) => setEdiPasteText(e.target.value)}
+                    spellCheck={false}
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-1p-ignore="true"
+                    data-form-type="other"
                     placeholder='Ou cole aqui o JSON PayGo EDI V2 ({"c6-pay": ...}) ou linhas posicionais (A0;PAYGO... / CV;... / CB;...)'
                     className="w-full p-3 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] text-xs font-mono text-slate-800 dark:text-[#e9edef] focus:outline-none focus:ring-2 focus:ring-purple-500/40"
                   />

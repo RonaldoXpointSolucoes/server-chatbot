@@ -1,5 +1,5 @@
 {
-  "version": "8.8.4",
-  "buildDate": "2026-12-15T22:11:40.655Z",
-  "summary": "Conciliação de Recebimentos no Banco (OFX × Vendas PDV, Lotes D+1 e Radar de Chargebacks) & Botão C6-Rel mTLS / PayGo EDI em 1 Clique (App v8.8.4 / Server v8.5.6)"
+  "version": "8.8.5",
+  "buildDate": "2026-12-15T23:16:09.650Z",
+  "summary": "Guia Passo a Passo Campo a Campo & Blindagem Anti-Autofill na Central C6-Rel + Eliminação do Falso Loop de Logs Externos no DevLogger (App v8.8.5 / Server v8.5.7)"
 }

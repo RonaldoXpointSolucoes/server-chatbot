@@ -86,6 +86,7 @@ export function extractCandidateInstanceIdentifier(req = {}) {
     if (req.query?.instance) return String(req.query.instance);
     if (req.body?.instance_id) return String(req.body.instance_id);
     if (req.body?.instance) return String(req.body.instance);
+    if (req.body?.instanceName) return String(req.body.instanceName);
     return UUID_RE.test(tail) ? tail : '';
 }
 
@@ -127,7 +128,7 @@ const FAILURE_CATALOG = {
         supportRecommendation: 'Orientar o cliente a copiar novamente a Chave de API atualizada no painel ConectaZap / ReconectaZap.'
     },
     INSTANCE_NOT_FOUND: {
-        level: 'warn',
+        level: 'info',
         isClientIsolatedIssue: true,
         supportDiagnosis: 'O sistema externo informou um ID ou nome de instância que não existe no banco.',
         supportRecommendation: 'Orientar o cliente a utilizar exatamente o UUID da instância exibido no ConectaZap.'
@@ -579,45 +580,154 @@ export function buildClientFallbackGuideUrl(instanceId) {
     return `https://reconecta-zap.vercel.app/${encodeURIComponent(instanceId)}`;
 }
 
+function doesSystemLogMatchPollingFault(row, diagnosisCode, normalizedTarget) {
+    if (!row || !normalizedTarget) return false;
+    const rowCode = String(row?.payload?.diagnosis_code || '').trim();
+    const rowMsg = String(row?.message || '');
+    const codeMatches = rowCode ? rowCode === diagnosisCode : rowMsg.includes(`[${diagnosisCode}]`);
+    if (!codeMatches) return false;
+
+    const rowInstId = String(row?.payload?.instance_id || '').trim().toLowerCase();
+    const rowInstName = String(row?.payload?.instance_name || '').trim().toLowerCase();
+    const rowIp = String(row?.payload?.client_ip || '').trim().toLowerCase();
+    const lowerMsg = rowMsg.toLowerCase();
+
+    if (rowInstId && rowInstId === normalizedTarget) return true;
+    if (rowInstName && rowInstName === normalizedTarget) return true;
+    if (!rowInstId && !rowInstName && rowIp && rowIp === normalizedTarget) return true;
+    return lowerMsg.includes(`| instância: ${normalizedTarget} |`);
+}
+
+async function hydratePollingFaultCooldownFromDb({ supabase, diagnosisCode, faultTarget, nowMs, baseCooldownMs }) {
+    try {
+        const normalizedTarget = String(faultTarget || '').trim().toLowerCase();
+        if (!normalizedTarget || normalizedTarget === 'n/a' || !(baseCooldownMs > 0)) return null;
+
+        const tableBuilder = supabase?.from?.('system_logs');
+        if (!tableBuilder || typeof tableBuilder.select !== 'function') return null;
+
+        const lookbackMs = Math.max(baseCooldownMs, baseCooldownMs * 24);
+        const sinceIso = new Date(nowMs - lookbackMs).toISOString();
+
+        let query = tableBuilder.select('created_at, message, payload');
+        if (typeof query?.eq === 'function') {
+            query = query.eq('type', 'External API Diagnostic');
+        }
+        if (typeof query?.gte === 'function') {
+            query = query.gte('created_at', sinceIso);
+        }
+        if (typeof query?.order === 'function') {
+            query = query.order('created_at', { ascending: false });
+        }
+        if (typeof query?.limit === 'function') {
+            query = query.limit(100);
+        }
+
+        const result = await query;
+        const rows = Array.isArray(result?.data) ? result.data : [];
+        if (rows.length === 0) return null;
+
+        const matchingTimestamps = [];
+        for (const row of rows) {
+            if (!doesSystemLogMatchPollingFault(row, diagnosisCode, normalizedTarget)) continue;
+            const ts = Date.parse(row?.created_at || row?.timestamp || '');
+            if (Number.isFinite(ts) && ts > 0 && ts >= (nowMs - lookbackMs)) {
+                matchingTimestamps.push(ts);
+            }
+        }
+        if (matchingTimestamps.length === 0) return null;
+
+        matchingTimestamps.sort((a, b) => b - a);
+        return {
+            lastLoggedAt: matchingTimestamps[0],
+            streak: matchingTimestamps.length,
+            suppressed: 0
+        };
+    } catch {
+        return null;
+    }
+}
+
 export function createExternalApiAudit({
     supabase = defaultSupabase,
     persistSystemLog = defaultPersistSystemLog,
     whatsappNotifier = null,
     sessionManager = null,
-    logCooldownMs = DEFAULT_FAULT_LOG_COOLDOWN_MS
+    logCooldownMs = DEFAULT_FAULT_LOG_COOLDOWN_MS,
+    nowFn = () => Date.now()
 } = {}) {
-    const notifySupport = whatsappNotifier || createWhatsappSupportNotifier({ supabase, sessionManager });
-    const apiKeyInstanceCache = new Map();
+    const notifySupport = whatsappNotifier || createWhatsappSupportNotifier({ supabase, sessionManager, nowFn });
+    const apiKeyInstanceCache = new BoundedMap(2000);
+    const instanceIdCache = new BoundedMap(2000);
+    const pendingApiKeyLookups = new Map();
+    const pendingInstanceIdLookups = new Map();
     const faultLogCooldowns = new BoundedMap(2000);
+    const pendingFaultHydrations = new Map();
+    const CONTEXT_CACHE_TTL_MS = 60 * 1000;
 
     async function resolveInstanceContext(req) {
         if (req.instanceData?.id) return req.instanceData;
         const apiKey = extractPublicApiKey(req.headers || {}, req.query || {});
-        if (apiKey && apiKeyInstanceCache.has(apiKey)) {
-            return apiKeyInstanceCache.get(apiKey);
-        }
+        const now = nowFn();
 
-        const candidate = extractCandidateInstanceIdentifier(req);
         if (apiKey) {
-            const { data } = await supabase
-                .from('whatsapp_instances')
-                .select('id, tenant_id, display_name, status')
-                .eq('api_key', apiKey)
-                .maybeSingle();
-            if (data?.id) {
-                apiKeyInstanceCache.set(apiKey, data);
-                if (apiKeyInstanceCache.size > 200) apiKeyInstanceCache.clear();
-                return data;
+            const cachedKeyEntry = apiKeyInstanceCache.get(apiKey);
+            if (cachedKeyEntry && cachedKeyEntry.expiresAt > now) {
+                if (cachedKeyEntry.data?.id) return cachedKeyEntry.data;
+            } else {
+                if (!pendingApiKeyLookups.has(apiKey)) {
+                    pendingApiKeyLookups.set(
+                        apiKey,
+                        Promise.resolve(
+                            supabase
+                                .from('whatsapp_instances')
+                                .select('id, tenant_id, display_name, status')
+                                .eq('api_key', apiKey)
+                                .maybeSingle()
+                        )
+                            .then(({ data }) => {
+                                const found = data?.id ? data : null;
+                                apiKeyInstanceCache.set(apiKey, { data: found, expiresAt: nowFn() + CONTEXT_CACHE_TTL_MS });
+                                return found;
+                            })
+                            .catch(() => null)
+                            .finally(() => pendingApiKeyLookups.delete(apiKey))
+                    );
+                }
+                const foundByKey = await pendingApiKeyLookups.get(apiKey);
+                if (foundByKey?.id) return foundByKey;
             }
         }
 
+        const candidate = extractCandidateInstanceIdentifier(req);
         if (candidate && UUID_RE.test(candidate)) {
-            const { data } = await supabase
-                .from('whatsapp_instances')
-                .select('id, tenant_id, display_name, status')
-                .eq('id', candidate)
-                .maybeSingle();
-            if (data?.id) return data;
+            const normCandidate = candidate.toLowerCase();
+            const cachedIdEntry = instanceIdCache.get(normCandidate);
+            if (cachedIdEntry && cachedIdEntry.expiresAt > nowFn()) {
+                if (cachedIdEntry.data?.id) return cachedIdEntry.data;
+            } else {
+                if (!pendingInstanceIdLookups.has(normCandidate)) {
+                    pendingInstanceIdLookups.set(
+                        normCandidate,
+                        Promise.resolve(
+                            supabase
+                                .from('whatsapp_instances')
+                                .select('id, tenant_id, display_name, status')
+                                .eq('id', candidate)
+                                .maybeSingle()
+                        )
+                            .then(({ data }) => {
+                                const found = data?.id ? data : null;
+                                instanceIdCache.set(normCandidate, { data: found, expiresAt: nowFn() + CONTEXT_CACHE_TTL_MS });
+                                return found;
+                            })
+                            .catch(() => null)
+                            .finally(() => pendingInstanceIdLookups.delete(normCandidate))
+                    );
+                }
+                const foundById = await pendingInstanceIdLookups.get(normCandidate);
+                if (foundById?.id) return foundById;
+            }
         }
         return candidate ? { id: UUID_RE.test(candidate) ? candidate : null, display_name: candidate, tenant_id: null } : null;
     }
@@ -656,10 +766,30 @@ export function createExternalApiAudit({
             [extractPublicApiKey(req.headers || {}, req.query || {})]
         );
 
-        const logNowMs = Date.now();
         const isPollingFault = POLLING_FAULT_LOG_CODES.has(diagnosis.code);
         const faultTarget = inst?.id || inst?.display_name || extractCandidateInstanceIdentifier(req) || clientIp || 'N/A';
         const faultLogKey = `${diagnosis.code}:${String(faultTarget).trim().toLowerCase()}`;
+
+        if (!bypassCooldown && isPollingFault && !faultLogCooldowns.has(faultLogKey)) {
+            if (!pendingFaultHydrations.has(faultLogKey)) {
+                pendingFaultHydrations.set(
+                    faultLogKey,
+                    hydratePollingFaultCooldownFromDb({
+                        supabase,
+                        diagnosisCode: diagnosis.code,
+                        faultTarget,
+                        nowMs: nowFn(),
+                        baseCooldownMs: logCooldownMs
+                    }).finally(() => pendingFaultHydrations.delete(faultLogKey))
+                );
+            }
+            const hydratedEntry = await pendingFaultHydrations.get(faultLogKey);
+            if (hydratedEntry && !faultLogCooldowns.has(faultLogKey)) {
+                faultLogCooldowns.set(faultLogKey, hydratedEntry);
+            }
+        }
+
+        const logNowMs = nowFn();
         const prevEntry = faultLogCooldowns.get(faultLogKey);
         const prevLoggedAt = typeof prevEntry === 'number' ? prevEntry : (prevEntry?.lastLoggedAt || 0);
         const prevStreak = typeof prevEntry === 'object' && prevEntry ? (prevEntry.streak || 1) : (prevLoggedAt > 0 ? 1 : 0);
@@ -689,7 +819,8 @@ export function createExternalApiAudit({
             ? `${sanitizedMessage} (+${prevSuppressed} tentativas idênticas suprimidas no período)`
             : sanitizedMessage;
 
-        console[diagnosis.level === 'error' ? 'error' : 'warn'](messageWithSuppressedCount);
+        const consoleMethod = diagnosis.level === 'error' ? 'error' : (diagnosis.level === 'info' ? 'info' : 'warn');
+        console[consoleMethod](messageWithSuppressedCount);
 
         await persistSystemLog({
             type: 'External API Diagnostic',
@@ -721,7 +852,7 @@ export function createExternalApiAudit({
             }
         });
 
-        if (diagnosis.isClientIsolatedIssue && diagnosis.code !== 'ROUTE_NOT_FOUND') {
+        if (diagnosis.isClientIsolatedIssue && diagnosis.code !== 'ROUTE_NOT_FOUND' && diagnosis.code !== 'INSTANCE_NOT_FOUND') {
             await notifySupport({
                 instanceDisplayName: inst?.display_name || 'Não identificada',
                 instanceId: inst?.id || '',

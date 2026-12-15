@@ -712,6 +712,64 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.8.5',
+    date: '2026-12-15',
+    summary:
+      'Guia Passo a Passo Campo a Campo & Blindagem Anti-Autofill na Central C6-Rel + Eliminação do Falso Loop de Logs Externos no DevLogger (App v8.8.5 / Server v8.5.7)',
+    notes: [
+      {
+        id: 'v8-8-5-c6-rel-field-guides-and-anti-autofill',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+        title: 'Guia Passo a Passo Campo a Campo & Blindagem Anti-Autofill na Central C6-Rel (C6 Bank mTLS & PayGo)',
+        description:
+          'Roteiro visual em 3 etapas no topo da aba de homologação e orientação didática ("Onde encontrar no C6 Bank" + "Como preencher" + formato esperado) em 100% dos campos do modal C6-Rel. Inclui detector preventivo de troca entre arquivos .crt/.key ou certificado A1 (.pfx) de Nota Fiscal e bloqueio definitivo contra preenchimento automático de e-mail/senha pelo navegador.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Central C6-Rel (Guia de Homologação mTLS)',
+          purpose:
+            'Guiar qualquer gestor ou financeiro passo a passo na configuração das credenciais mTLS e OAuth2 do C6 Bank (onde gerar no portal PJ/Developers, como preencher cada campo e qual arquivo subir), impedindo erros de certificado trocado (.crt × .key ou A1 .pfx) e bloqueando o autofill indevido de senhas salvas do navegador.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Na barra superior da tela (ou na área de Upload de Arquivos), localize o botão dividido "🏛️ C6-Rel | ⚙️"',
+            '3. Clique na engrenagem "⚙️" para abrir a Central de Integração C6-Rel na aba "Credenciais & Homologação mTLS"'
+          ],
+          howToTest: [
+            '1. Acesse Conferência Caixa (/conferencia-caixa) e clique na engrenagem "⚙️" do botão "🏛️ C6-Rel | ⚙️".',
+            '2. Confira o roteiro em 3 etapas no topo e os blocos "Onde encontrar no C6 Bank" + "Como preencher" em cada campo (Client ID, Client Secret, Certificado .crt, Chave .key, Pix Key, Estabelecimento C6 Pay e Webhook).',
+            '3. Verifique que o navegador não injeta e-mail/senha salvos automaticamente nos campos de credenciais e teste o alerta preventivo ao colar ou anexar um conteúdo de chave/certificado invertido.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Botão C6-Rel | ⚙️ ➔ Guia Passo a Passo mTLS',
+            contextElements: [
+              'Checklist dos Relatórios (7+3)',
+              '🎓 Treinamento',
+              '🏛️ Recebimentos Banco (OFX)'
+            ],
+            targetButtonLabel: '🏛️ C6-Rel | ⚙️ 👆 Clique Aqui',
+            targetButtonPosition:
+              'Engrenagem ⚙️ no botão dividido "C6-Rel | ⚙️" no topo esquerdo da barra de ações da Conferência de Caixa',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v8-8-5-fix-devlogger-external-polling-duplicate-loop',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title: 'Eliminação do Falso Loop [INSTANCE_NOT_FOUND] no DevLogger & Cooldown Pós-Deploy no API Gateway',
+        description:
+          'Deduplicação determinística por ID único dos logs do Servidor Node.js entre SSE e /recent-errors no DevLogger (preservando o horário real do evento), isolamento do buffer de erros contra polling externo de instâncias descomissionadas e hidratação automática de cooldown cold-start no backend (v8.5.7).'
+      }
+    ]
+  },
+  {
     version: '8.8.4',
     date: '2026-12-15',
     summary:

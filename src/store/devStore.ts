@@ -2,6 +2,9 @@ import { create } from 'zustand';
 import { v4 as uuidv4 } from 'uuid';
 import { persist } from 'zustand/middleware';
 import { supabase } from '../services/supabase';
+import { isExternalClientPollingFaultNoise, shouldSkipDuplicateServerLog } from '../utils/devLoggerNetworkFilter';
+
+const seenServerLogIds = new Set<string>();
 
 export interface LogEntry {
   id: string;
@@ -55,6 +58,7 @@ export const useDevStore = create<DevStore>()(
 
         // 1. Filtragem e supressão de ruídos operacionais irrelevantes (INFO ou WARN que não exigem ação)
         const isIrrelevantNoise =
+          isExternalClientPollingFaultNoise(msg) ||
           lowerMsg.includes('telemetria temporariamente') ||
           lowerMsg.includes('telemetria em espera') ||
           lowerMsg.includes('mensagens processadas: 0') ||
@@ -92,6 +96,17 @@ export const useDevStore = create<DevStore>()(
 
         if (isIrrelevantNoise) {
           return; // Suprime avisos cosméticos e oscilações transitórias de CircuitBreaker
+        }
+
+        if (
+          shouldSkipDuplicateServerLog({
+            existingLogs: get().logs,
+            seenIds: seenServerLogIds,
+            source: log.source,
+            details: log.details
+          })
+        ) {
+          return;
         }
 
         // 2. Detecção e Priorização de Erros Críticos e Ação Requerida
@@ -280,7 +295,10 @@ export const useDevStore = create<DevStore>()(
               });
             },
               showServerLogs: false,
-                clearLogs: () => set({ logs: [] }),
+                clearLogs: () => {
+                  seenServerLogIds.clear();
+                  set({ logs: [] });
+                },
                   toggleVisibility: () => set((state) => ({ isVisible: !state.isVisible })),
                     toggleEnabled: () => set((state) => ({ isEnabled: !state.isEnabled })),
                       setShowServerLogs: (val) => set({ showServerLogs: val })

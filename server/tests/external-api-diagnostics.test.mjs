@@ -33,6 +33,8 @@ function createDiagnosticMocks(overrides = {}) {
     const logs = [];
     const whatsappDispatches = [];
     const messageRows = overrides.messageRows || [];
+    const systemLogRows = overrides.systemLogRows || [];
+    const dbLatencyMs = Number(overrides.dbLatencyMs || 0);
     const nowFn = overrides.nowFn || (() => Date.parse('2026-12-05T14:00:00-03:00'));
     const instances = [
         {
@@ -63,8 +65,12 @@ function createDiagnosticMocks(overrides = {}) {
                 ilike(col, val) { filters.push(['ilike', col, val]); return chain; },
                 gte(col, val) { gteFilters.push([col, val]); return chain; },
                 or() { return chain; },
+                order() { return chain; },
                 limit() { return chain; },
                 async maybeSingle() {
+                    if (dbLatencyMs > 0) {
+                        await new Promise((r) => setTimeout(r, dbLatencyMs));
+                    }
                     if (table !== 'whatsapp_instances') return { data: null, error: null };
                     const found = instances.find((row) =>
                         filters.every(([op, col, val]) =>
@@ -86,6 +92,18 @@ function createDiagnosticMocks(overrides = {}) {
                 then(resolve, reject) {
                     if (table === 'messages') {
                         const matched = messageRows.filter((row) => {
+                            const eqOk = filters.every(([op, col, val]) =>
+                                op === 'eq'
+                                    ? row[col] === val
+                                    : String(row[col] || '').toLowerCase().includes(String(val || '').replace(/%/g, '').toLowerCase())
+                            );
+                            const gteOk = gteFilters.every(([col, val]) => String(row[col] || '') >= String(val || ''));
+                            return eqOk && gteOk;
+                        });
+                        return Promise.resolve({ data: matched, error: null }).then(resolve, reject);
+                    }
+                    if (table === 'system_logs') {
+                        const matched = systemLogRows.filter((row) => {
                             const eqOk = filters.every(([op, col, val]) =>
                                 op === 'eq'
                                     ? row[col] === val
@@ -515,5 +533,170 @@ test('API Gateway 401 INVALID_APIKEY nao duplica console.warn no Auth middleware
         assert.equal(diagLogs.length, 1);
     } finally {
         console.warn = originalWarn;
+    }
+});
+
+test('sushiamerica zombie ERP burst: 4 concurrent POST /message/sendText for non-existent instance emit 0 console.warn, 0 WhatsApp alerts, and at most 1 info system_log', async (t) => {
+    const fakeNowMs = Date.parse('2026-12-15T19:27:41-03:00');
+    const { logs, whatsappDispatches, supabase, persistSystemLog, whatsappNotifier } = createDiagnosticMocks({
+        dbLatencyMs: 25,
+        nowFn: () => fakeNowMs
+    });
+    const audit = createExternalApiAudit({
+        supabase,
+        persistSystemLog,
+        whatsappNotifier,
+        nowFn: () => fakeNowMs,
+        logCooldownMs: 60 * 60 * 1000
+    });
+
+    const app = express();
+    app.set('trust proxy', true);
+    app.use(audit.auditMiddleware);
+    app.use(express.json());
+    app.use('/', createPublicRestRouter({ supabase, externalAudit: audit }));
+    app.use(audit.handleExternalApiError);
+
+    const { baseUrl } = await listen(t, app);
+    const originalWarn = console.warn;
+    const capturedWarns = [];
+    console.warn = (...a) => capturedWarns.push(a.join(' '));
+    try {
+        const responses = await Promise.all(
+            Array.from({ length: 4 }, (_, idx) =>
+                fetch(`${baseUrl}/message/sendText`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'User-Agent': 'Embarcadero URI Client/1.0',
+                        apikey: 'sk_sushiamerica_legacy_key_999',
+                        'x-forwarded-for': '187.74.206.236'
+                    },
+                    body: JSON.stringify({
+                        instance: 'sushiamerica',
+                        number: '5511999999999',
+                        text: `Pedido #${idx + 1}`
+                    })
+                })
+            )
+        );
+
+        for (const res of responses) {
+            assert.equal(res.status, 404);
+            const body = await res.json();
+            assert.equal(body.code, 'INSTANCE_NOT_FOUND');
+        }
+        await new Promise((r) => setTimeout(r, 80));
+
+        const notFoundWarns = capturedWarns.filter((w) => w.includes('INSTANCE_NOT_FOUND') || w.includes('sushiamerica'));
+        assert.equal(notFoundWarns.length, 0, 'INSTANCE_NOT_FOUND from zombie ERP must be info, never console.warn');
+
+        const notFoundLogs = logs.filter((l) => l.table === 'system_logs' && l.payload?.diagnosis_code === 'INSTANCE_NOT_FOUND');
+        assert.equal(notFoundLogs.length, 1, 'Concurrent burst of 4 requests must record exactly 1 system_log');
+        assert.equal(notFoundLogs[0].level, 'info');
+        assert.equal(notFoundLogs[0].payload.instance_name, 'sushiamerica');
+        assert.equal(whatsappDispatches.length, 0, 'Non-existent instance must never waste support WhatsApp alerts');
+    } finally {
+        console.warn = originalWarn;
+    }
+});
+
+test('cold-start container restart hydrates recent system_logs cooldown (including progressive backoff) and suppresses post-deploy loop', async (t) => {
+    const deployNowMs = Date.parse('2026-12-15T22:27:41.917Z');
+    const { logs, whatsappDispatches, supabase, persistSystemLog, whatsappNotifier } = createDiagnosticMocks({
+        nowFn: () => deployNowMs,
+        systemLogRows: [
+            {
+                type: 'External API Diagnostic',
+                level: 'info',
+                created_at: '2026-12-15T18:00:00.000Z',
+                message: '[API Gateway] [ClientFault] [INSTANCE_NOT_FOUND] POST /message/sendText | Instância: sushiamerica | IP: 187.74.206.236 | Cliente: 1ms • Servidor: 120ms | Instância não encontrada no servidor.',
+                payload: { diagnosis_code: 'INSTANCE_NOT_FOUND', instance_name: 'sushiamerica', client_ip: '187.74.206.236' }
+            },
+            {
+                type: 'External API Diagnostic',
+                level: 'info',
+                created_at: '2026-12-15T21:14:26.894Z', // 1h13m before deploy (inside 4h streak-2 progressive window)
+                message: '[API Gateway] [ClientFault] [INSTANCE_NOT_FOUND] POST /message/sendText | Instância: sushiamerica | IP: 187.74.206.236 | Cliente: 1ms • Servidor: 161ms | Instância não encontrada no servidor.',
+                payload: { diagnosis_code: 'INSTANCE_NOT_FOUND', instance_name: 'sushiamerica', client_ip: '187.74.206.236' }
+            },
+            {
+                type: 'External API Diagnostic',
+                level: 'warn',
+                created_at: '2026-12-15T22:12:00.000Z', // 15m before deploy (inside 1h base cooldown)
+                message: `[API Gateway] [ClientFault] [INVALID_APIKEY] POST /message/sendText/${INST_CLIENT} | Instância: ${INST_CLIENT} | IP: 189.37.64.51 | Chave de API inválida para esta instância.`,
+                payload: { diagnosis_code: 'INVALID_APIKEY', instance_id: INST_CLIENT, instance_name: 'hbipizza2' }
+            }
+        ]
+    });
+
+    const restartedAudit = createExternalApiAudit({
+        supabase,
+        persistSystemLog,
+        whatsappNotifier,
+        nowFn: () => deployNowMs,
+        logCooldownMs: 60 * 60 * 1000
+    });
+
+    const app = express();
+    app.use(restartedAudit.auditMiddleware);
+    app.use(express.json());
+    app.use('/', createPublicRestRouter({ supabase, externalAudit: restartedAudit }));
+    app.use(restartedAudit.handleExternalApiError);
+
+    const { baseUrl } = await listen(t, app);
+    const originalWarn = console.warn;
+    const capturedWarns = [];
+    console.warn = (...a) => capturedWarns.push(a.join(' '));
+    try {
+        const r1 = await fetch(`${baseUrl}/message/sendText`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', apikey: 'sk_sushiamerica_old' },
+            body: JSON.stringify({ instance: 'sushiamerica', number: '5511999999999', text: 'pos-deploy' })
+        });
+        assert.equal(r1.status, 404);
+
+        const r2 = await fetch(`${baseUrl}/message/sendText/${INST_CLIENT}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', apikey: 'sk_wrong_after_deploy' },
+            body: JSON.stringify({ number: '5511999999999', text: 'pos-deploy 2' })
+        });
+        assert.equal(r2.status, 401);
+
+        await new Promise((r) => setTimeout(r, 80));
+
+        assert.equal(logs.length, 0, 'Cold-start after deploy must hydrate recent system_logs and suppress duplicate emissions');
+        assert.equal(capturedWarns.filter((w) => w.includes('[ClientFault]')).length, 0);
+        assert.equal(whatsappDispatches.length, 0);
+    } finally {
+        console.warn = originalWarn;
+    }
+});
+
+test('system-logger errorBuffer ignores external client polling faults while preserving genuine server warnings and errors', async () => {
+    const { errorBuffer } = await import('../src/system-logger.js');
+    const beforeIds = new Set(errorBuffer.map((e) => e.id));
+
+    console.warn('[API Gateway] [ClientFault] [INSTANCE_NOT_FOUND] POST /message/sendText | Instância: sushiamerica | IP: 187.74.206.236 | Cliente: 1ms • Servidor: 161ms | Instância não encontrada no servidor.');
+    console.warn('[API Gateway] [ClientFault] [INVALID_APIKEY] POST /message/sendText/711165fe | Instância: hbipizza2 | IP: 189.37.64.51 | Chave de API inválida.');
+    console.warn('[SessionManager] Alerta interno legítimo de teste para errorBuffer');
+
+    const added = errorBuffer.filter((e) => !beforeIds.has(e.id));
+    assert.equal(
+        added.some((e) => e.message.includes('[ClientFault]')),
+        false,
+        'External [ClientFault] polling messages must not pollute errorBuffer (/recent-errors)'
+    );
+    assert.equal(
+        added.some((e) => e.message.includes('Alerta interno legítimo de teste para errorBuffer')),
+        true,
+        'Legitimate internal server warnings must still be captured in errorBuffer'
+    );
+
+    // Clean up test entry from shared in-memory errorBuffer
+    for (let i = errorBuffer.length - 1; i >= 0; i--) {
+        if (!beforeIds.has(errorBuffer[i].id)) {
+            errorBuffer.splice(i, 1);
+        }
     }
 });

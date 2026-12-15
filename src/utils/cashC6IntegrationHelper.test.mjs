@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as XLSX from 'xlsx';
 import {
   resolveC6RelSyncDateWindow,
@@ -10,7 +13,10 @@ import {
   convertC6SyncPayloadToUploadedItems,
   mergeC6UploadedItemsIntoSessionFiles,
   extractC6ChargebacksFromSnapshots,
-  convertC6ChargebacksToSettlementResolutions
+  convertC6ChargebacksToSettlementResolutions,
+  validateC6ClientIdInput,
+  inspectC6PemUploadClientSide,
+  C6_CREDENTIAL_FIELD_GUIDES
 } from './cashC6IntegrationHelper.mjs';
 import { parseUploadedCashFile } from './cashFileParsers.mjs';
 
@@ -427,4 +433,143 @@ test('convertC6ChargebacksToSettlementResolutions vincula venda por NSU e gera a
   });
   assert.equal(preserved.matchedResolutions.length, 0);
   assert.equal(preserved.nextManualSettlementMap['sale:sess-1:1'].status, 'settled_manual');
+});
+
+test('validateC6ClientIdInput detecta autofill de e-mail do navegador, valida UUID padrão e aceita custom_id válido', () => {
+  const emptyRes = validateC6ClientIdInput('   ');
+  assert.equal(emptyRes.valid, false);
+  assert.equal(emptyRes.status, 'empty');
+  assert.equal(emptyRes.warningMessage, '');
+
+  const emailRes = validateC6ClientIdInput('usuario.teste@empresa.com.br');
+  assert.equal(emailRes.valid, false);
+  assert.equal(emailRes.status, 'looks_like_email');
+  assert.ok(emailRes.warningMessage.includes('e-mail'));
+  assert.ok(emailRes.warningMessage.includes('UUID'));
+
+  const uuidRes = validateC6ClientIdInput('  a1b2c3d4-e5f6-7890-abcd-ef1234567890  ');
+  assert.equal(uuidRes.valid, true);
+  assert.equal(uuidRes.status, 'looks_like_uuid');
+  assert.equal(uuidRes.warningMessage, '');
+
+  const customRes = validateC6ClientIdInput('c6_baas_client_prod_2026');
+  assert.equal(customRes.valid, true);
+  assert.equal(customRes.status, 'custom_id');
+  assert.ok(customRes.warningMessage.length > 10);
+
+  const tooShortRes = validateC6ClientIdInput('abc12');
+  assert.equal(tooShortRes.valid, false);
+
+  const withSpacesRes = validateC6ClientIdInput('codigo invalido com espacos');
+  assert.equal(withSpacesRes.valid, false);
+});
+
+test('inspectC6PemUploadClientSide bloqueia .pfx binário A1, detecta troca .crt vs .key e identifica dica sandbox', () => {
+  const fakePfxBinary = '\u0030\u0082\u0009\u00c5PKCS12_BINARY_A1_CERT_NOTA_FISCAL';
+  const pfxCertCheck = inspectC6PemUploadClientSide(fakePfxBinary, 'cert');
+  assert.equal(pfxCertCheck.ok, false);
+  assert.equal(pfxCertCheck.code, 'NOT_PEM_OR_PFX');
+  assert.ok(pfxCertCheck.message.includes('.pfx'));
+
+  const pfxKeyCheck = inspectC6PemUploadClientSide('texto comum sem cabecalho pem', 'key');
+  assert.equal(pfxKeyCheck.ok, false);
+  assert.equal(pfxKeyCheck.code, 'NOT_PEM_OR_PFX');
+
+  const sampleKeyPem = '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA000000000000\n-----END RSA PRIVATE KEY-----';
+  const samplePkcs8KeyPem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----';
+  const sampleCertPem = '-----BEGIN CERTIFICATE-----\nMIIDXTCCAkWgAwIBAgIJAL000000\n-----END CERTIFICATE-----';
+  const sampleSandboxCertPem =
+    'Bag Attributes\n  subject=CN=baas-api-sandbox.c6bank.info\n-----BEGIN CERTIFICATE-----\nMIIDXTCCAkWgAwIBAgIJAL000000\n-----END CERTIFICATE-----';
+
+  const swappedKeyInCert = inspectC6PemUploadClientSide(sampleKeyPem, 'cert');
+  assert.equal(swappedKeyInCert.ok, false);
+  assert.equal(swappedKeyInCert.code, 'SWAPPED_KEY_IN_CERT');
+  assert.ok(swappedKeyInCert.message.includes('Chave Privada'));
+
+  const swappedPkcs8InCert = inspectC6PemUploadClientSide(samplePkcs8KeyPem, 'cert');
+  assert.equal(swappedPkcs8InCert.ok, false);
+  assert.equal(swappedPkcs8InCert.code, 'SWAPPED_KEY_IN_CERT');
+
+  const swappedCertInKey = inspectC6PemUploadClientSide(sampleCertPem, 'key');
+  assert.equal(swappedCertInKey.ok, false);
+  assert.equal(swappedCertInKey.code, 'SWAPPED_CERT_IN_KEY');
+  assert.ok(swappedCertInKey.message.includes('Certificado Público'));
+
+  const validCert = inspectC6PemUploadClientSide(sampleCertPem, 'cert');
+  assert.equal(validCert.ok, true);
+  assert.equal(validCert.code, 'VALID_PEM');
+  assert.equal(validCert.detectedEnvironmentHint, null);
+
+  const validSandboxCert = inspectC6PemUploadClientSide(sampleSandboxCertPem, 'cert');
+  assert.equal(validSandboxCert.ok, true);
+  assert.equal(validSandboxCert.code, 'VALID_PEM');
+  assert.equal(validSandboxCert.detectedEnvironmentHint, 'sandbox');
+
+  const validKey = inspectC6PemUploadClientSide(samplePkcs8KeyPem, 'key');
+  assert.equal(validKey.ok, true);
+  assert.equal(validKey.code, 'VALID_PEM');
+});
+
+test('C6_CREDENTIAL_FIELD_GUIDES é congelado e fornece orientação completa em pt-BR para todas as 11 seções e campos', () => {
+  assert.equal(Object.isFrozen(C6_CREDENTIAL_FIELD_GUIDES), true);
+  const expectedKeys = [
+    'quickSteps',
+    'environment',
+    'oneClickToggle',
+    'clientId',
+    'clientSecret',
+    'mtlsPairOverview',
+    'publicCertCrt',
+    'privateKeyRsa',
+    'cnpj',
+    'accountId',
+    'paygoOptional'
+  ];
+
+  for (const key of expectedKeys) {
+    const entry = C6_CREDENTIAL_FIELD_GUIDES[key];
+    assert.ok(entry, `Guia ausente para chave "${key}"`);
+    assert.equal(Object.isFrozen(entry), true, `Guia "${key}" deve estar congelado com Object.freeze`);
+    assert.equal(typeof entry.whereToFind, 'string', `${key}.whereToFind deve ser string`);
+    assert.ok(entry.whereToFind.trim().length > 10, `${key}.whereToFind não pode ser vazio`);
+    assert.equal(typeof entry.howToFill, 'string', `${key}.howToFill deve ser string`);
+    assert.ok(entry.howToFill.trim().length > 10, `${key}.howToFill não pode ser vazio`);
+    assert.equal(typeof entry.formatExample, 'string', `${key}.formatExample deve ser string`);
+    assert.ok(entry.formatExample.trim().length > 3, `${key}.formatExample não pode ser vazio`);
+    assert.equal(typeof entry.importantNote, 'string', `${key}.importantNote deve ser string`);
+    assert.ok(entry.importantNote.trim().length > 10, `${key}.importantNote não pode ser vazio`);
+  }
+
+  assert.equal(Array.isArray(C6_CREDENTIAL_FIELD_GUIDES.quickSteps.steps), true);
+  assert.equal(C6_CREDENTIAL_FIELD_GUIDES.quickSteps.steps.length, 3);
+  assert.equal(Object.isFrozen(C6_CREDENTIAL_FIELD_GUIDES.quickSteps.steps), true);
+});
+
+test('CashC6RelModal.tsx aplica blindagem anti-autofill do Chrome e consome guias campo a campo sem type=password/email', () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const modalPath = path.resolve(__dirname, '../components/cash-reconciliation/CashC6RelModal.tsx');
+  const modalSource = fs.readFileSync(modalPath, 'utf8');
+
+  assert.equal(/type=["']password["']/.test(modalSource), false, 'Não deve usar type="password" vulnerável ao autofill do Chrome');
+  assert.equal(/type=\{[^}]*password[^}]*\}/.test(modalSource), false, 'Não deve alternar para type="password" dinâmico');
+  assert.equal(/type=["']email["']/.test(modalSource), false, 'Não deve usar type="email" na aba de credenciais técnicas');
+
+  for (const requiredAttr of [
+    'WebkitTextSecurity',
+    'c6_baas_oauth_client_uuid',
+    'c6_baas_oauth_secret_key',
+    'c6_paygo_bearer_token',
+    'c6_paygo_portal_login',
+    'c6_paygo_portal_secret',
+    'data-lpignore="true"',
+    'data-1p-ignore="true"',
+    'data-form-type="other"',
+    'validateC6ClientIdInput',
+    'inspectC6PemUploadClientSide',
+    'C6_CREDENTIAL_FIELD_GUIDES',
+    'Limpar e-mail preenchido pelo navegador',
+    'Como conseguir esses dados no C6 Bank?'
+  ]) {
+    assert.ok(modalSource.includes(requiredAttr), `CashC6RelModal.tsx deve conter "${requiredAttr}"`);
+  }
 });

@@ -11,7 +11,7 @@ import { DevLoggerModalShell } from './devlogger/DevLoggerModalShell';
 import { DevLoggerMetaModals } from './devlogger/DevLoggerMetaModals';
 import { DevLoggerGastrofoodTab } from './devlogger/DevLoggerGastrofoodTab';
 import { isDevHmrNoise } from '../utils/errorLogger';
-import { isTransientNetworkFetchMessage, shouldSuppressConsoleNetworkError, isSupabaseRetryScopeActive } from '../utils/devLoggerNetworkFilter';
+import { isTransientNetworkFetchMessage, shouldSuppressConsoleNetworkError, isSupabaseRetryScopeActive, isExternalClientPollingFaultNoise } from '../utils/devLoggerNetworkFilter';
 
 export default function DevLogger() {
   const navigate = useNavigate();
@@ -1550,6 +1550,7 @@ export default function DevLogger() {
 
     const isRoutineServerNoise = (msg?: string) => {
       if (!msg) return true;
+      if (isExternalClientPollingFaultNoise(msg)) return true;
       return (
         msg.includes('Connection Terminated') ||
         msg.includes('connection errored') ||
@@ -1605,6 +1606,7 @@ export default function DevLogger() {
                 type: log.level === 'warn' ? 'warn' : 'error',
                 message: log.message || 'Erro/Warning no Servidor Node.js',
                 source: `Servidor Node.js`,
+                timestamp: log.timestamp,
                 details: { timestamp: log.timestamp, level: log.level, id: log.id }
               });
             }
@@ -1636,6 +1638,7 @@ export default function DevLogger() {
                 type: data.level === 'warn' ? 'warn' : 'error',
                 message: data.message || 'Exceção/Falha no Servidor Node.js',
                 source: `Servidor Node.js`,
+                timestamp: data.timestamp,
                 details: { timestamp: data.timestamp, id: data.id, level: data.level }
               });
             }
@@ -1736,6 +1739,7 @@ export default function DevLogger() {
               data.errors.forEach((err: any) => {
                  const msg = err.message || '';
                  const isRoutineNoise = 
+                    isExternalClientPollingFaultNoise(msg) ||
                     msg.includes('gastrofood') ||
                     msg.includes('Gastrofood') ||
                     msg.includes('socket zumbi') ||
@@ -1816,6 +1820,7 @@ export default function DevLogger() {
                     type: err.level === 'warn' ? 'warn' : 'error',
                     message: msg || 'Erro/Aviso Interno no Servidor Node.js',
                     source: `Servidor Node.js`,
+                    timestamp: err.timestamp,
                     details: err
                  });
               });
