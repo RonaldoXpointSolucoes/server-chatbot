@@ -13,6 +13,12 @@ import {
   buildPasswordCandidates,
   isLikelyC6PayFileName
 } from './cashFilePasswordHelper.mjs';
+import {
+  isPaygoEdiText,
+  isPaygoEdiMatrix,
+  parsePaygoEdiContent,
+  parsePaygoEdiMatrix
+} from './cashC6IntegrationHelper.mjs';
 
 const XLSXLib = (XLSX?.read && XLSX?.SSF && XLSX?.utils) ? XLSX : (Reflect.get(XLSX, 'default') || XLSX);
 
@@ -1772,6 +1778,7 @@ function detectSpreadsheetKind(matrix) {
   if (flatHead.includes('ENTRADA EM DINHEIRO') && flatHead.includes('SAIDAS DINHEIRO')) {
     return 'rel_conferencia';
   }
+  if (isPaygoEdiMatrix(matrix)) return 'paygo_edi_c6pay';
   return 'unknown';
 }
 
@@ -1860,7 +1867,8 @@ const MATRIX_PARSER_BY_KIND = {
   pdv_descontos: (raw, fmt) => parsePdvDescontosMatrix(raw, fmt),
   rel_conferencia: (raw) => parseRelConferenciaMatrix(raw),
   adquirente_rede: (raw, fmt) => parseRedeMatrix(raw, fmt),
-  adquirente_c6pay: (raw, fmt) => parseC6PayMatrix(raw, fmt)
+  adquirente_c6pay: (raw, fmt) => parseC6PayMatrix(raw, fmt),
+  paygo_edi_c6pay: (_raw, fmt) => parsePaygoEdiMatrix(fmt)
 };
 
 /**
@@ -2117,6 +2125,10 @@ export async function parseUploadedCashFile({
 
     if (/MOVIMENTO FECHADO:/i.test(trimmed) || /\bMOV\.?\s*CAIXA\b/i.test(trimmed) || (/ENTRADAS NO TOTAL/i.test(trimmed) && /SAIDAS NO TOTAL/i.test(trimmed))) {
       return withAutoUnlockMeta(parseFechamentoTxt(trimmed), baseDiag);
+    }
+
+    if (isPaygoEdiText(trimmed, fileName)) {
+      return withAutoUnlockMeta(parsePaygoEdiContent(trimmed, { fileName }), baseDiag);
     }
 
     const csvMatrix = parseCsvToMatrix(trimmed);

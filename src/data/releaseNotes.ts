@@ -712,6 +712,97 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.8.4',
+    date: '2026-12-15',
+    summary:
+      'Conciliação de Recebimentos no Banco (OFX × Vendas PDV, Lotes D+1 e Radar de Chargebacks) & Botão C6-Rel mTLS / PayGo EDI em 1 Clique (App v8.8.4 / Server v8.5.6)',
+    notes: [
+      {
+        id: 'v8-8-4-bank-settlement-ofx-reconciliation',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title: 'Conciliação de Recebimentos no Banco (Liquidação OFX × Vendas PDV, Lotes D+1 & Radar de Chargebacks)',
+        description:
+          'Novo painel dedicado de auditoria financeira que cruza todas as vendas eletrônicas dos fechamentos de caixa (PIX D+0, Cartão Débito e Crédito D+1 útil, Rede e C6 Pay) contra os créditos reais do extrato bancário OFX. Agrupa automaticamente vendas de sexta/sábado/domingo e feriados no próximo dia útil bancário, desconta taxas MDR esperadas, identifica vendas em trânsito ou aguardando extrato OFX e ativa o Radar de Chargebacks, Estornos e Atrasos com resolução auditada.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Recebimentos Banco (OFX)',
+          purpose:
+            'Garantir que cada venda em PIX, Débito ou Crédito registrada no PDV realmente caiu na conta bancária da empresa (OFX), conciliando lotes D+1 útil, fins de semana, taxas de maquininha (Rede/C6 Pay) e alertando imediatamente qualquer chargeback, estorno ou repasse em atraso.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Na barra superior da tela (ao lado de Agenda e Trocar Caixa), clique no botão esmeralda "🏛️ Recebimentos Banco (OFX)"',
+            '3. Navegue pelas 4 abas: "Lotes por Data de Depósito", "Vendas Individuais", "Radar de Chargebacks & Atrasos" e "Extratos OFX"'
+          ],
+          howToTest: [
+            '1. Acesse Conferência Caixa (/conferencia-caixa) e clique em "🏛️ Recebimentos Banco (OFX)" no cabeçalho superior.',
+            '2. Selecione o período desejado (7d, 15d, 30d ou Mês) ou envie extratos OFX complementares dos dias seguintes (D+1/segunda-feira).',
+            '3. Confira os KPIs de Total Vendido × Depositado no Banco, abra um lote D+1 para ver as vendas de fim de semana agrupadas e audite eventuais alertas na aba de Chargebacks & Atrasos.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Barra Superior ➔ Recebimentos Banco (OFX)',
+            contextElements: [
+              '🏛️ C6-Rel | ⚙️',
+              '🎓 Treinamento',
+              '🗓️ Agenda',
+              '🕒 Trocar Caixa'
+            ],
+            targetButtonLabel: '🏛️ Recebimentos Banco (OFX) 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra superior direita da Conferência de Caixa, entre o botão "Agenda" e o seletor "Trocar Caixa"',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v8-8-4-c6-rel-one-click-mtls-paygo-edi',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title: 'Botão C6-Rel em 1 Clique (Integração Direta mTLS C6 Bank + Padrão EDI & Chargebacks PayGo)',
+        description:
+          'Novo botão dividido "C6-Rel | ⚙️" para captura automática em 1 clique do Extrato C6 Bank (OFX 336), PIX recebidos/devolvidos, vendas C6 Pay e Chargebacks via túnel seguro mTLS X.509 + OAuth2 no backend (v8.5.6), além de homologação guiada em 6 etapas (Sandbox/Produção) e importador nativo de arquivos financeiros no padrão EDI PayGo/C6 Pay (registros 0, 1/CV, 2/AJ chargeback e 9).',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Central C6-Rel (mTLS & EDI PayGo)',
+          purpose:
+            'Eliminar o download e upload manual diário de extratos e planilhas do C6 Bank, buscando diretamente via API oficial mTLS o extrato OFX, PIX, recebíveis C6 Pay (D+0 e D+1 útil) e alertas de chargeback em 1 clique — ou importando arquivos posicionais/CSV no layout EDI PayGo.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Na barra superior da tela (ou dentro da grade de Upload de Arquivos e na tela Recebimentos Banco), localize o botão "🏛️ C6-Rel | ⚙️"',
+            '3. Clique em "⚙️" para configurar/testar o certificado mTLS (.crt/.key + Client ID/Secret) ou importar arquivo EDI PayGo, e clique direto em "🏛️ C6-Rel" para capturar os relatórios em 1 clique'
+          ],
+          howToTest: [
+            '1. Em Conferência Caixa (/conferencia-caixa), clique na engrenagem "⚙️" ao lado do botão "C6-Rel".',
+            '2. Na aba "Credenciais & Homologação mTLS", informe o certificado X.509 (.crt/.key) e Client ID/Secret e clique em "Testar Conexão & Homologar 6 Etapas" (ou abra a aba "Arquivo EDI PayGo" para importar um lote EDI).',
+            '3. Com o ponto verde ativo no botão, clique diretamente em "🏛️ C6-Rel" para injetar automaticamente o Extrato OFX 336, vendas C6 Pay e eventuais chargebacks na conferência!'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Cabeçalho Superior & Área de Arquivos',
+            contextElements: [
+              'Checklist dos Relatórios (7+3)',
+              '🎓 Treinamento',
+              '🏛️ Recebimentos Banco (OFX)'
+            ],
+            targetButtonLabel: '🏛️ C6-Rel | ⚙️ 👆 Clique Aqui',
+            targetButtonPosition:
+              'Primeiro botão de ação à esquerda na barra superior da Conferência de Caixa (e no topo da área de Upload)',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      }
+    ]
+  },
+  {
     version: '8.8.3',
     date: '2026-12-14',
     summary:

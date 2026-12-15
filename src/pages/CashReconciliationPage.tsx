@@ -26,7 +26,9 @@ import {
   Microscope,
   MoreHorizontal,
   GraduationCap,
-  PlugZap
+  PlugZap,
+  Landmark,
+  Settings
 } from 'lucide-react';
 import { useChatStore } from '../store/chatStore';
 import { parseUploadedCashFile } from '../utils/cashFileParsers.mjs';
@@ -150,8 +152,22 @@ import { CashDashboardOverview } from '../components/cash-reconciliation/CashDas
 import { CashWhatsappSendModal } from '../components/cash-reconciliation/CashWhatsappSendModal';
 import { CashDeleteConfirmModal } from '../components/cash-reconciliation/CashDeleteConfirmModal';
 import { CashPdvApiModal } from '../components/cash-reconciliation/CashPdvApiModal';
+import { CashC6RelModal, CashC6RelModalTab } from '../components/cash-reconciliation/CashC6RelModal';
+import {
+  C6BankRedactedConfig,
+  C6RelSyncResponse,
+  fetchC6BankConfig,
+  isC6ReadyForOneClickSync,
+  syncC6BankReports
+} from '../services/cashC6BankService';
+import {
+  convertC6SyncPayloadToUploadedItems,
+  mergeC6UploadedItemsIntoSessionFiles,
+  resolveC6RelSyncDateWindow
+} from '../utils/cashC6IntegrationHelper.mjs';
 import { CashPendingAgendaBanner } from '../components/cash-reconciliation/CashPendingAgendaBanner';
 import { CashAgendaInitialDraft, CashPendingAgendaModal } from '../components/cash-reconciliation/CashPendingAgendaModal';
+import { CashBankSettlementView } from '../components/cash-reconciliation/CashBankSettlementView';
 import {
   CashAiAnalysis,
   CashManualInputs,
@@ -166,7 +182,7 @@ import {
   formatCents
 } from '../types/cashReconciliation';
 
-type CashViewMode = 'dashboard' | 'workspace';
+type CashViewMode = 'dashboard' | 'workspace' | 'settlements';
 type CashWorkspaceDisplayMode = 'summary' | 'detailed';
 
 interface WhatsappModalState {
@@ -250,6 +266,12 @@ export default function CashReconciliationPage() {
   const [trainingOpen, setTrainingOpen] = useState(false);
   const [pdvApiModalOpen, setPdvApiModalOpen] = useState(false);
   const [isPullingFromPdv, setIsPullingFromPdv] = useState(false);
+  const [c6Config, setC6Config] = useState<C6BankRedactedConfig | null>(null);
+  const [isSyncingC6, setIsSyncingC6] = useState(false);
+  const [c6ModalState, setC6ModalState] = useState<{
+    isOpen: boolean;
+    initialTab: CashC6RelModalTab;
+  }>({ isOpen: false, initialTab: 'credentials' });
   const [customCompanyCnpj, setCustomCompanyCnpj] = useState<string>('');
   const [pdvApiSourceMeta, setPdvApiSourceMeta] = useState<Record<string, unknown> | null>(null);
   const pdvApiSourceMetaRef = useRef<Record<string, unknown> | null>(null);
@@ -288,7 +310,26 @@ export default function CashReconciliationPage() {
   );
   useEffect(() => {
     setCustomCompanyCnpj('');
+    setC6Config(null);
   }, [tenantId]);
+
+  useEffect(() => {
+    if (!tenantId) return;
+    let cancelled = false;
+    void fetchC6BankConfig({ tenantId, apiKey: pdvApiConfig.key }).then((res) => {
+      if (!cancelled) {
+        setC6Config(res.config);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantId, pdvApiConfig.key]);
+
+  const c6ReadyForOneClick = useMemo(
+    () => isC6ReadyForOneClickSync(c6Config, tenantId),
+    [c6Config, tenantId]
+  );
   const [localSavedPasswords, setLocalSavedPasswords] = useState<SavedCashFilePassword[]>([]);
   const [localRoutineOverride, setLocalRoutineOverride] = useState<CompanyCashRoutineProfile | null>(null);
   const [openChecklistNonce, setOpenChecklistNonce] = useState<number>(0);
@@ -1869,6 +1910,141 @@ export default function CashReconciliationPage() {
     }
   };
 
+  const handleApplyC6SyncToWorkspace = async (syncRes: C6RelSyncResponse) => {
+    const reqTenantId = tenantId;
+    if (!reqTenantId) return;
+    if (isActiveSessionClosedRef.current) {
+      notifyToast(
+        'O caixa aberto na tela já está fechado e protegido. Clique em "Nova Conferência" para importar novos relatórios C6-Rel.',
+        'warning'
+      );
+      return;
+    }
+
+    const converted = convertC6SyncPayloadToUploadedItems(syncRes, { rulesConfig }) as {
+      uploadedItems: UploadedCashFileItem[];
+      stats: {
+        statementRows: number;
+        pixRows: number;
+        c6PayRows: number;
+        chargebacksCount: number;
+      };
+    };
+
+    const merged = mergeC6UploadedItemsIntoSessionFiles(
+      filesRef.current,
+      converted.uploadedItems
+    ) as {
+      files: UploadedCashFileItem[];
+      addedCount: number;
+      replacedCount: number;
+    };
+
+    setFiles(merged.files);
+    filesRef.current = merged.files;
+    if (viewModeRef.current === 'dashboard') {
+      setViewMode('workspace');
+    }
+
+    const validIncoming = converted.uploadedItems
+      .map((it) => it.parsed)
+      .filter((pf) => pf && pf.status === 'ok');
+    if (validIncoming.length > 0) {
+      void applyRoutineLearning(validIncoming, syncRes.startDate, reqTenantId).catch(() => {});
+    }
+
+    const cbNotice =
+      converted.stats.chargebacksCount > 0
+        ? ` • 🚨 ${converted.stats.chargebacksCount} Chargeback(s)/Estorno(s) detectado(s)!`
+        : '';
+    notifyToast(
+      `⚡ C6-Rel (${formatDateBr(syncRes.startDate)} → ${formatDateBr(syncRes.endDate)}): Extrato OFX (${converted.stats.statementRows} lanç., ${converted.stats.pixRows} PIX) + C6 Pay (${converted.stats.c6PayRows} vendas)${cbNotice}`,
+      converted.stats.chargebacksCount > 0 ? 'warning' : 'success'
+    );
+  };
+
+  const handleApplyC6EdiParsedToWorkspace = async (parsedFile: ParsedCashFileResult) => {
+    if (isActiveSessionClosedRef.current) {
+      notifyToast(
+        'O caixa atual está fechado. Abra um rascunho ou clique em "Nova Conferência" antes de importar o arquivo EDI.',
+        'warning'
+      );
+      return;
+    }
+    const incomingItem: UploadedCashFileItem = {
+      id: `c6edi_${Date.now()}`,
+      fileName: parsedFile.fileName,
+      fileSizeBytes: Number(parsedFile.fileSizeBytes || JSON.stringify(parsedFile.rows || []).length),
+      parsed: parsedFile
+    };
+    const merged = mergeC6UploadedItemsIntoSessionFiles(filesRef.current, [incomingItem]) as {
+      files: UploadedCashFileItem[];
+    };
+    setFiles(merged.files);
+    filesRef.current = merged.files;
+    if (viewModeRef.current === 'dashboard') {
+      setViewMode('workspace');
+    }
+    const cbCount = Array.isArray(parsedFile.summary?.ediChargebacks)
+      ? parsedFile.summary.ediChargebacks.length
+      : 0;
+    notifyToast(
+      `EDI PayGo/C6 Pay "${parsedFile.fileName}" adicionado ao caixa (${parsedFile.rows.length} vendas${cbCount > 0 ? ` e ${cbCount} chargeback(s)` : ''})!`,
+      cbCount > 0 ? 'warning' : 'success'
+    );
+  };
+
+  const handleTriggerC6Rel = async () => {
+    const reqTenantId = tenantId;
+    if (!reqTenantId || isSyncingC6) return;
+
+    if (isActiveSessionClosedRef.current && viewModeRef.current === 'workspace') {
+      notifyToast(
+        'Este caixa já está fechado. Inicie uma "Nova Conferência" ou abra um rascunho para capturar relatórios C6-Rel.',
+        'warning'
+      );
+      return;
+    }
+
+    if (!c6ReadyForOneClick) {
+      setC6ModalState({ isOpen: true, initialTab: 'credentials' });
+      notifyToast(
+        'Configure o Certificado mTLS e Client ID do C6 Bank para capturar os relatórios em 1 clique!',
+        'info'
+      );
+      return;
+    }
+
+    const refIso =
+      reconciliationResultRef.current?.referenceDate ||
+      activeDraftDate ||
+      getTodayLocalIsoDate();
+    const win = resolveC6RelSyncDateWindow(refIso) as { startDate: string; endDate: string };
+
+    setIsSyncingC6(true);
+    try {
+      const syncRes = await syncC6BankReports({
+        tenantId: reqTenantId,
+        startDate: win.startDate,
+        endDate: win.endDate,
+        apiKey: pdvApiConfig.key
+      });
+      if (activeTenantRef.current !== reqTenantId) return;
+      await handleApplyC6SyncToWorkspace(syncRes);
+    } catch (err: unknown) {
+      if (activeTenantRef.current !== reqTenantId) return;
+      const errMsg = extractCashErrorMessage(err, 'Erro ao capturar relatórios C6-Rel.');
+      notifyToast(errMsg, 'error');
+      if (errMsg.includes('Deploy Server') || errMsg.toLowerCase().includes('credencia')) {
+        setC6ModalState({ isOpen: true, initialTab: 'credentials' });
+      }
+    } finally {
+      if (activeTenantRef.current === reqTenantId) {
+        setIsSyncingC6(false);
+      }
+    }
+  };
+
   const handleSaveSession = async (markClosed = false) => {
     const reqTenantId = tenantId;
     if (!reqTenantId || !reconciliationResult) return;
@@ -2690,6 +2866,45 @@ export default function CashReconciliationPage() {
                 <span>API PDV</span>
               </button>
 
+              <div className="inline-flex items-center">
+                <button
+                  type="button"
+                  disabled={isSyncingC6}
+                  onClick={() => void handleTriggerC6Rel()}
+                  className={`px-3 py-2 min-h-[38px] rounded-l-xl border border-r-0 text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all disabled:opacity-50 ${
+                    c6ReadyForOneClick
+                      ? 'border-amber-500/50 bg-amber-500/12 hover:bg-amber-500/22 text-amber-900 dark:text-amber-200'
+                      : 'border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-slate-700 dark:text-[#e9edef] hover:border-amber-500/50'
+                  }`}
+                  title={
+                    c6ReadyForOneClick
+                      ? 'Capturar em 1 clique Extrato C6 Bank (OFX 336), PIX, C6 Pay e Chargebacks (D+0 + D+1 útil)'
+                      : 'Configurar mTLS C6 Bank ou importar arquivo EDI PayGo / Chargebacks'
+                  }
+                >
+                  {isSyncingC6 ? (
+                    <Loader2 size={14} className="animate-spin text-amber-500" />
+                  ) : (
+                    <Landmark size={14} className={c6ReadyForOneClick ? 'text-emerald-500' : 'text-amber-500'} />
+                  )}
+                  <span>C6-Rel</span>
+                  {c6ReadyForOneClick && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setC6ModalState({ isOpen: true, initialTab: 'credentials' })}
+                  aria-label="Configurar C6-Rel mTLS e EDI PayGo"
+                  title="Abrir Central C6-Rel (Homologação mTLS C6 Bank & Importação EDI PayGo / Chargebacks)"
+                  className={`px-2 py-2 min-h-[38px] rounded-r-xl border text-xs font-black flex items-center active:scale-95 transition-all ${
+                    c6ReadyForOneClick
+                      ? 'border-amber-500/50 bg-amber-500/8 hover:bg-amber-500/22 text-amber-800 dark:text-amber-200'
+                      : 'border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-slate-500 dark:text-[#aebac1] hover:border-amber-500/50'
+                  }`}
+                >
+                  <Settings size={13} />
+                </button>
+              </div>
+
               <button
                 type="button"
                 onClick={() => setTrainingOpen(true)}
@@ -2728,6 +2943,32 @@ export default function CashReconciliationPage() {
                     {agendaSummary.openCount}
                   </span>
                 )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setViewMode((prev) =>
+                    prev === 'settlements'
+                      ? reconciliationResult
+                        ? 'workspace'
+                        : 'dashboard'
+                      : 'settlements'
+                  )
+                }
+                className={`px-3 py-2 min-h-[38px] rounded-xl border text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all ${
+                  viewMode === 'settlements'
+                    ? 'border-[#00a884] bg-[#00a884] text-white shadow-sm'
+                    : 'border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200'
+                }`}
+                title="Auditoria de Recebimentos no Banco (OFX × Vendas PDV, Lotes D+1, Fins de Semana e Chargebacks)"
+              >
+                <Landmark
+                  size={14}
+                  className={viewMode === 'settlements' ? 'text-white shrink-0' : 'text-[#00a884] shrink-0'}
+                />
+                <span>Recebimentos Banco</span>
+                <span className="hidden sm:inline text-[10px] opacity-85 font-bold">(OFX)</span>
               </button>
 
               {sessions.length > 0 && (
@@ -3157,7 +3398,23 @@ export default function CashReconciliationPage() {
 
           return (
             <>
-              {viewMode === 'dashboard' ? (
+              {viewMode === 'settlements' ? (
+                <CashBankSettlementView
+                  tenantId={tenantId}
+                  companyName={reconciliationResult?.storeName || storeTenantName || undefined}
+                  companyCnpj={companyCnpj}
+                  pdvApiKey={pdvApiConfig.key}
+                  c6Config={c6Config}
+                  sessions={sessions}
+                  rulesConfig={rulesConfig as Record<string, unknown>}
+                  onBack={() => setViewMode(reconciliationResult ? 'workspace' : 'dashboard')}
+                  onOpenSession={(sid) => {
+                    void handleLoadSession(sid);
+                  }}
+                  onC6ConfigUpdated={(nextCfg) => setC6Config(nextCfg)}
+                  notifyToast={(msg, type) => notifyToast(msg, type || 'info')}
+                />
+              ) : viewMode === 'dashboard' ? (
                 <CashDashboardOverview
                   sessions={sessions}
                   historicalStats={historicalStats}
@@ -3242,6 +3499,8 @@ export default function CashReconciliationPage() {
                       companyCnpj={companyCnpj}
                       pdvApiEnabled={pdvApiConfig.enabled}
                       isPullingFromPdv={isPullingFromPdv}
+                      c6Configured={c6ReadyForOneClick}
+                      isSyncingC6={isSyncingC6}
                       onAddFiles={handleAddFiles}
                       onUnlockPasswordFile={handleUnlockPasswordFile}
                       onOpenPasswordModal={(id) => setPasswordModalFileId(id)}
@@ -3254,6 +3513,8 @@ export default function CashReconciliationPage() {
                       onAddRoutineBank={(bank) => void handleAddRoutineBank(bank)}
                       onOpenPdvApiModal={() => setPdvApiModalOpen(true)}
                       onPullPdvByCnpj={() => void handlePullPdvByCnpj()}
+                      onTriggerC6Rel={() => void handleTriggerC6Rel()}
+                      onOpenC6RelModal={() => setC6ModalState({ isOpen: true, initialTab: 'credentials' })}
                     />
                   </div>
 
@@ -3887,6 +4148,22 @@ export default function CashReconciliationPage() {
         }}
         onCnpjSaved={(cleanCnpj) => setCustomCompanyCnpj(cleanCnpj)}
         onLoadSessionFromApi={handleLoadSessionFromApi}
+      />
+
+      <CashC6RelModal
+        isOpen={c6ModalState.isOpen}
+        tenantId={tenantId}
+        tenantName={storeTenantName || 'Empresa Atual'}
+        companyCnpj={companyCnpj}
+        pdvApiKey={pdvApiConfig.key}
+        referenceDateIso={reconciliationResult?.referenceDate || activeDraftDate || ''}
+        initialTab={c6ModalState.initialTab}
+        initialConfig={c6Config}
+        rulesConfig={rulesConfig as Record<string, unknown>}
+        onClose={() => setC6ModalState((prev) => ({ ...prev, isOpen: false }))}
+        onConfigUpdated={(nextCfg) => setC6Config(nextCfg)}
+        onApplySyncResult={handleApplyC6SyncToWorkspace}
+        onApplyEdiParsedFile={handleApplyC6EdiParsedToWorkspace}
       />
     </div>
   );

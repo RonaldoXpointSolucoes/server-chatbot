@@ -30,6 +30,7 @@ import {
 } from '../../../src/utils/cashFormulaRules.mjs';
 import { extractSavedPasswordsFromRules } from '../../../src/utils/cashFilePasswordHelper.mjs';
 import { parseRoutineProfileFromRules } from '../../../src/utils/cashCompanyRoutineHelper.mjs';
+import { createC6BankRouter } from './c6-bank-routes.js';
 
 const MAX_UPLOAD_FILES = 15;
 const MAX_FILE_SIZE_BYTES = 30 * 1024 * 1024;
@@ -512,7 +513,7 @@ function parseOptionalDateFilter(rawDate, res) {
 /**
  * Factory para rotas da API de Conferência Caixa (com injeção de Supabase para testes HTTP reais).
  */
-export function createCashReconciliationRouter({ supabaseClient } = {}) {
+export function createCashReconciliationRouter({ supabaseClient, c6ClientOptions } = {}) {
   const router = express.Router();
   const dbClient = supabaseClient || defaultSupabase;
 
@@ -1167,6 +1168,8 @@ export function createCashReconciliationRouter({ supabaseClient } = {}) {
   };
 
   router.get(['/checklist', '/checklist/:cnpj', '/checklist/*'], handleChecklist);
+
+  router.use('/c6', createC6BankRouter({ dbClient, c6ClientOptions }));
 
   return router;
 }

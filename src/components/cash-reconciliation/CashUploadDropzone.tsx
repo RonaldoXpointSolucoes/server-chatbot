@@ -16,7 +16,8 @@ import {
   FolderOpen,
   PlugZap,
   Download,
-  Eye
+  Eye,
+  Settings
 } from 'lucide-react';
 
 import {
@@ -166,6 +167,8 @@ interface CashUploadDropzoneProps {
   companyCnpj?: string;
   pdvApiEnabled?: boolean;
   isPullingFromPdv?: boolean;
+  c6Configured?: boolean;
+  isSyncingC6?: boolean;
   onAddFiles: (fileList: FileList | File[]) => void;
   onUnlockPasswordFile: (fileId: string, password: string, saveFixed?: boolean) => Promise<boolean> | void;
   onOpenPasswordModal?: (fileId: string) => void;
@@ -175,6 +178,8 @@ interface CashUploadDropzoneProps {
   onAddRoutineBank?: (bank: { bankCode: string; bankLabel: string; acctLast4?: string }) => void;
   onOpenPdvApiModal?: () => void;
   onPullPdvByCnpj?: () => void;
+  onTriggerC6Rel?: () => void;
+  onOpenC6RelModal?: () => void;
 }
 
 export function CashUploadDropzone({
@@ -192,6 +197,8 @@ export function CashUploadDropzone({
   companyCnpj = '',
   pdvApiEnabled = false,
   isPullingFromPdv = false,
+  c6Configured = false,
+  isSyncingC6 = false,
   onAddFiles,
   onUnlockPasswordFile,
   onOpenPasswordModal,
@@ -200,7 +207,9 @@ export function CashUploadDropzone({
   onToggleRoutineReport,
   onAddRoutineBank,
   onOpenPdvApiModal,
-  onPullPdvByCnpj
+  onPullPdvByCnpj,
+  onTriggerC6Rel,
+  onOpenC6RelModal
 }: CashUploadDropzoneProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -363,7 +372,7 @@ export function CashUploadDropzone({
           ref={inputRef}
           type="file"
           multiple
-          accept=".xlsx,.xls,.csv,.ofx,.txt"
+          accept=".xlsx,.xls,.csv,.ofx,.txt,.edi,.json"
           className="hidden"
           onChange={(e) => {
             if (e.target.files?.length) {
@@ -435,6 +444,48 @@ export function CashUploadDropzone({
                   API PDV
                 </button>
               )}
+              {onTriggerC6Rel && (
+                <div className="inline-flex items-center shrink-0">
+                  <button
+                    type="button"
+                    disabled={isSyncingC6}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTriggerC6Rel();
+                    }}
+                    title={
+                      c6Configured
+                        ? 'Capturar em 1 clique Extrato C6 Bank (OFX), PIX, C6 Pay e Chargebacks (D+0 e D+1 útil)'
+                        : 'Configurar e capturar relatórios automáticos do C6 Bank (mTLS) e C6 Pay / PayGo EDI'
+                    }
+                    className={`px-3.5 py-2.5 min-h-[44px] border border-amber-500/45 bg-amber-500/12 hover:bg-amber-500/22 disabled:opacity-50 text-amber-900 dark:text-amber-200 text-xs font-black inline-flex items-center justify-center gap-1.5 active:scale-95 transition-all ${
+                      onOpenC6RelModal ? 'rounded-l-xl border-r-0' : 'rounded-xl'
+                    }`}
+                  >
+                    {isSyncingC6 ? (
+                      <Loader2 size={14} className="animate-spin text-amber-500" />
+                    ) : (
+                      <Landmark size={14} className={c6Configured ? 'text-emerald-500' : 'text-amber-500'} />
+                    )}
+                    <span>C6-Rel</span>
+                    {c6Configured && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />}
+                  </button>
+                  {onOpenC6RelModal && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenC6RelModal();
+                      }}
+                      title="Credenciais mTLS, Homologação C6 Bank e Importação EDI PayGo / Chargebacks"
+                      aria-label="Configurações C6-Rel"
+                      className="px-2.5 py-2.5 min-h-[44px] rounded-r-xl border border-amber-500/45 bg-amber-500/8 hover:bg-amber-500/22 text-amber-800 dark:text-amber-200 inline-flex items-center justify-center active:scale-95 transition-all"
+                    >
+                      <Settings size={13} />
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         ) : compactSummary ? (
@@ -494,6 +545,43 @@ export function CashUploadDropzone({
                   <PlugZap size={11} className={pdvApiEnabled ? 'text-emerald-500' : 'text-slate-400'} />
                   API PDV
                 </button>
+              )}
+              {onTriggerC6Rel && (
+                <div className="inline-flex items-center">
+                  <button
+                    type="button"
+                    disabled={isSyncingC6}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTriggerC6Rel();
+                    }}
+                    title="Capturar relatórios C6 Bank (OFX), PIX e C6 Pay em 1 clique"
+                    className={`px-2.5 py-1 min-h-[30px] border border-amber-500/40 bg-amber-500/12 hover:bg-amber-500/22 disabled:opacity-50 text-[11px] font-black text-amber-900 dark:text-amber-200 flex items-center gap-1 active:scale-95 transition-all ${
+                      onOpenC6RelModal ? 'rounded-l-lg border-r-0' : 'rounded-lg'
+                    }`}
+                  >
+                    {isSyncingC6 ? (
+                      <Loader2 size={11} className="animate-spin text-amber-500" />
+                    ) : (
+                      <Landmark size={11} className={c6Configured ? 'text-emerald-500' : 'text-amber-500'} />
+                    )}
+                    <span>C6-Rel</span>
+                  </button>
+                  {onOpenC6RelModal && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenC6RelModal();
+                      }}
+                      title="Configurar C6-Rel (mTLS / EDI PayGo)"
+                      aria-label="Configurar C6-Rel"
+                      className="px-1.5 py-1 min-h-[30px] rounded-r-lg border border-amber-500/40 bg-amber-500/8 hover:bg-amber-500/22 text-amber-800 dark:text-amber-200 flex items-center active:scale-95 transition-all"
+                    >
+                      <Settings size={11} />
+                    </button>
+                  )}
+                </div>
               )}
               <button
                 type="button"
@@ -591,6 +679,48 @@ export function CashUploadDropzone({
                   API PDV
                   {pdvApiEnabled && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />}
                 </button>
+              )}
+              {onTriggerC6Rel && (
+                <div className="inline-flex items-center">
+                  <button
+                    type="button"
+                    disabled={isSyncingC6}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTriggerC6Rel();
+                    }}
+                    title={
+                      c6Configured
+                        ? 'Capturar Extrato C6 Bank (OFX), PIX, C6 Pay e Chargebacks em 1 clique'
+                        : 'Configurar mTLS C6 Bank e capturar relatórios C6-Rel'
+                    }
+                    className={`px-3 py-2 min-h-[38px] border border-amber-500/45 bg-amber-500/12 hover:bg-amber-500/22 disabled:opacity-50 text-amber-900 dark:text-amber-200 text-xs font-black active:scale-95 transition-all flex items-center gap-1.5 ${
+                      onOpenC6RelModal ? 'rounded-l-xl border-r-0' : 'rounded-xl'
+                    }`}
+                  >
+                    {isSyncingC6 ? (
+                      <Loader2 size={13} className="animate-spin text-amber-500" />
+                    ) : (
+                      <Landmark size={13} className={c6Configured ? 'text-emerald-500' : 'text-amber-500'} />
+                    )}
+                    <span>C6-Rel</span>
+                    {c6Configured && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />}
+                  </button>
+                  {onOpenC6RelModal && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenC6RelModal();
+                      }}
+                      title="Credenciais mTLS, Homologação C6 Bank e Importação EDI PayGo / Chargebacks"
+                      aria-label="Configurações C6-Rel"
+                      className="px-2 py-2 min-h-[38px] rounded-r-xl border border-amber-500/45 bg-amber-500/8 hover:bg-amber-500/22 text-amber-800 dark:text-amber-200 active:scale-95 transition-all flex items-center"
+                    >
+                      <Settings size={13} />
+                    </button>
+                  )}
+                </div>
               )}
               <button
                 type="button"
