@@ -1247,7 +1247,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 		mediaConn = undefined
 		if (messageRetryManager) {
-			messageRetryManager.clear()
+			messageRetryManager.clearPendingPhoneRequests()
 		}
 	})
 

@@ -712,6 +712,66 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.8.6',
+    date: '2026-12-16',
+    summary:
+      'Blindagem de Entregabilidade WhatsApp/Baileys (Pre-Flight @lid / tctoken 463, Integridade Criptográfica Signal Retry Multi-Device, Resolução 8/9 Dígitos em Mídias e Feedback Real de Falha no Chat) (App v8.8.6 / Server v8.5.8)',
+    notes: [
+      {
+        id: 'v8-8-6-baileys-lid-tctoken-signal-retry-deliverability',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Blindagem Completa de Entregabilidade no Chat (Contatos @lid / Erro 463, Signal Retry Binário & Mídias 8/9 Dígitos)',
+        description:
+          'Elimina perdas silenciosas de mensagens em 1 check cinza: renova proativamente tokens de privacidade (tctoken) e sessões @lid antes do envio, restaura 100% dos bytes binários (Uint8Array) em reenvios criptográficos Signal (getMessage + MessageRetryManager multi-device), aplica resolução automática de 8/9 dígitos e reparo de DDI duplicado (5555) também em áudios/PDFs/imagens, e serializa envios concorrentes na fila segura por instância (Server v8.5.8).',
+        guide: {
+          moduleGroup: 'chat-composer',
+          moduleLabel: 'Chat ao Vivo • Motor de Entrega Garantida Baileys v7',
+          purpose:
+            'Garantir que toda mensagem de texto, áudio, imagem ou PDF enviada pelo Chat ao Vivo chegue efetivamente ao celular do destinatário (evoluindo para 2 checks de entrega), mesmo em contatos com privacidade @lid (erro 463/tctoken), trocas de aparelho multi-device (Signal Retry criptográfico) ou números cadastrados sem o 9º dígito / com DDI 5555 duplicado.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. Selecione qualquer conversa ativa na lista lateral (vinculada à caixa correspondente)',
+            '3. Na Barra Inferior de Digitação, escreva a mensagem ou anexe mídia/PDF/áudio e clique em "➤ Enviar Mensagem / Anexo"'
+          ],
+          howToTest: [
+            '1. Abra o Chat ao Vivo (/chat) e envie mensagens de texto e mídia (áudio, imagem ou PDF) para um contato real (inclusive conversas identificadas por @lid ou com variação de 8/9 dígitos).',
+            '2. Observe o status evoluir de relógio (enviando) para 1 check (aceito pelo servidor) e 2 checks (entregue no aparelho destinatário) sem travar em falso positivo.',
+            '3. Teste o envio para um número fixo/inexistente sem WhatsApp e verifique que o sistema bloqueia e exibe o alerta vermelho imediato com opção de reenvio.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Barra Inferior de Envio & Status de Entrega Real',
+            contextElements: [
+              '🔒 Caixa Vinculada da Conversa',
+              '📎 Anexar Mídia / PDF / Áudio',
+              '✓✓ Confirmação Real de Entrega'
+            ],
+            targetButtonLabel: '➤ Enviar Mensagem / Anexo 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra inferior direita da conversa aberta no Chat ao Vivo (/chat), ao lado do campo de digitação e anexos',
+            visualPreviewVariant: 'chat-header-pin'
+          },
+          quickAction: {
+            label: 'Abrir Chat ao Vivo',
+            route: '/chat'
+          }
+        }
+      },
+      {
+        id: 'v8-8-6-honest-nack-error-feedback-and-strict-inbox',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+        title:
+          'Alerta Imediato de Número Sem WhatsApp / Recusa da Meta (NACK) & Trava Estrita da Caixa da Conversa',
+        description:
+          'Números fixos/inexistentes sem conta WhatsApp ativa ou mensagens recusadas assincronamente pela Meta (NACK 463/479) agora exibem imediatamente alerta vermelho com o motivo exato na bolha e na lista lateral (liberando o botão de reenvio sem bloqueio de deduplicação), além de garantir que o envio saia sempre pela caixa vinculada à conversa selecionada.'
+      }
+    ]
+  },
+  {
     version: '8.8.5',
     date: '2026-12-15',
     summary:

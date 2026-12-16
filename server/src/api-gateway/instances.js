@@ -1,7 +1,7 @@
 import express from 'express';
 import sessionManager, { isSocketOpen, isInstanceAllowedForNode } from '../session-manager/index.js';
 import queueProcessor from '../session-manager/queue-processor.js';
-import { supabase, NODE_ID, resolveTargetJid, retryWithBackoff } from '../supabase.js';
+import { supabase, NODE_ID, resolveTargetJid, resolveAndValidateTargetJid, retryWithBackoff } from '../supabase.js';
 import { BoundedMap } from '../utils/boundedCache.js';
 import { activePairingAttempts, logAndNotifyConnectionEvent } from '../event-processor/connection-notifier.js';
 import { beginConnectionAttempt, getConnectionDiagnostics, connectDecision, shouldClearCredentials, connectionProgress, diagnosticLogDetails } from '../session-manager/connection-lifecycle.js';
@@ -552,13 +552,13 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                 }
 
                 try {
-                    const sendFn = sock.originalSendMessage || sock.sendMessage;
-                    const sent = await sendFn(targetJid, content);
+                    const sendFn = typeof sock.sendMessage === 'function' ? sock.sendMessage.bind(sock) : sock.originalSendMessage;
+                    const sent = await sendFn(targetJid, content, { skipDelay: true, skipResolveJid: true, maxAttempts: 1 });
                     
-                    // Se for edição de mensagem, sincroniza imediatamente na tabela messages do Supabase preservando original_text
+                    // Se for edição de mensagem, sincroniza imediatamente na tabela messages do Supabase preservando original_text e o status de entrega real
                     if (content.edit && content.edit.id && content.text) {
                         supabase.from('messages')
-                            .select('id, text_content, raw_payload')
+                            .select('id, text_content, raw_payload, status')
                             .eq('whatsapp_message_id', content.edit.id)
                             .maybeSingle()
                             .then(({ data: existingMsg }) => {
@@ -569,12 +569,16 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                                         is_edited: true,
                                         original_text: originalText,
                                         edited_text: content.text,
-                                        edited_at: new Date().toISOString()
+                                        edited_at: new Date().toISOString(),
+                                        ...(sent?.key?.id ? { last_edit_message_id: sent.key.id } : {})
                                     };
+                                    const preservedStatus = (existingMsg.status && existingMsg.status !== 'edited')
+                                        ? existingMsg.status
+                                        : 'SERVER_ACK';
                                     supabase.from('messages')
                                         .update({
                                             text_content: content.text,
-                                            status: 'edited',
+                                            status: preservedStatus,
                                             raw_payload: updatedPayload,
                                             updated_at: new Date().toISOString()
                                         })
@@ -618,11 +622,21 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                     body = content.caption || '';
                 }
 
-                // Normalização defensiva do JID para o Brasil (+55) com suporte a 8 e 9 dígitos (DDD 34, 31, etc)
-                let activeSock = isAllowedOnThisNode ? sessionManager.sessions.get(instanceId)?.sock : null;
+                // Normalização defensiva e validação de existência no WhatsApp (+55 8/9 dígitos, reparo 5555..., @lid e detecção de fixos sem WhatsApp)
+                const rawInvokeOptions = (args && args[2] && typeof args[2] === 'object') ? args[2] : {};
+                const quotedMsg = rawInvokeOptions.quoted || req.body?.quoted || invokeMeta?.quoted || undefined;
+                let activeSock = isAllowedOnThisNode ? (sessionManager.getSocket?.(instanceId) || sessionManager.sessions.get(instanceId)?.sock) : null;
                 let targetJid = jid;
                 if (targetJid && typeof targetJid === 'string' && !targetJid.endsWith('@g.us')) {
-                    targetJid = await resolveTargetJid(activeSock, jid, req.tenantId, { onWhatsAppTimeoutMs: 1500 });
+                    const resolvedTarget = await resolveAndValidateTargetJid(activeSock, jid, req.tenantId, { onWhatsAppTimeoutMs: 2000 });
+                    targetJid = resolvedTarget.jid;
+                    if (resolvedTarget.exists === false) {
+                        return res.status(422).json({
+                            error: 'Este número de telefone não possui conta ativa no WhatsApp.',
+                            code: 'WHATSAPP_NUMBER_NOT_REGISTERED',
+                            existsOnWhatsApp: false
+                        });
+                    }
                 }
 
                 const isAutomationSend = Boolean(
@@ -765,16 +779,25 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                     if (isSockConnected && messageType === 'text') {
                         let sentResult = null;
                         let lastFastErr = null;
-                        const sendFn = activeSock.originalSendMessage || activeSock.sendMessage;
+                        const sendFn = typeof activeSock.sendMessage === 'function'
+                            ? activeSock.sendMessage.bind(activeSock)
+                            : activeSock.originalSendMessage;
 
                         try {
                             const tSendStart = Date.now();
                             recordStructuredEvent({ event: 'BAILEYS_SEND_START', traceId, instanceId, direction: 'outbound', attempt: 1 });
 
-                            // Dispara com skipDelay e timeout de 12.0s (tentativa única) para cobrir handshakes Signal a frio sem estourar o timeout HTTP do cliente (20s)
+                            // Dispara via fila sequencial do SessionManager (sock.sendMessage) preservando options/quoted e pre-flight Signal/tctoken
+                            const baseSendOpts = {
+                                ...rawInvokeOptions,
+                                ...(quotedMsg ? { quoted: quotedMsg } : {}),
+                                skipDelay: true,
+                                skipResolveJid: true,
+                                maxAttempts: 1
+                            };
                             const fastSendOpts = isAutomationSend
-                                ? { skipDelay: true, isAutomation: true }
-                                : { skipDelay: true, isHuman: true, operatorName, operatorId };
+                                ? { ...baseSendOpts, isAutomation: true }
+                                : { ...baseSendOpts, isHuman: true, operatorName, operatorId };
                             const fastDispatch = preRegisterOutboundMessage({
                                 sock: activeSock,
                                 instanceId,
@@ -901,6 +924,7 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
                             options: {
                                 ...(clientMessageId ? { clientMessageId } : {}),
                                 ...(operatorName ? { operatorName, operatorId } : {}),
+                                ...(quotedMsg ? { quoted: quotedMsg } : {}),
                                 ...(isAutomationSend ? { isAutomation: true, senderType: 'automation' } : {})
                             },
                             priority: isAutomationSend ? 5 : 1
@@ -1941,22 +1965,38 @@ router.post('/instances/:instanceId/send-media-url', requireTenant, express.json
         }
 
         const finalResponseType = responseType === 'TUTORIAL' ? 'TUTORIAL' : 'STANDARD';
-        console.log(`[send-media-url] Queueing ${messageType} (${finalResponseType}) from URL: ${mediaUrl} to ${jid}`);
+        const isAutomationMediaUrl = Boolean(req.body?.isAutomation || req.body?.senderType === 'automation');
+        const quotedMediaUrl = req.body?.quoted && typeof req.body.quoted === 'object' ? req.body.quoted : undefined;
+        const activeUrlSock = isAllowedOnThisNode ? (sessionManager.getSocket?.(instanceId) || sessionManager.sessions.get(instanceId)?.sock) : null;
 
-        if (!req.body?.isAutomation && req.body?.senderType !== 'automation') {
+        let resolvedUrlTargetJid = String(jid).trim();
+        if (!resolvedUrlTargetJid.endsWith('@g.us')) {
+            const resolvedTarget = await resolveAndValidateTargetJid(activeUrlSock, resolvedUrlTargetJid, req.tenantId, { onWhatsAppTimeoutMs: 2500 });
+            resolvedUrlTargetJid = resolvedTarget.jid;
+            if (resolvedTarget.exists === false) {
+                return res.status(422).json({
+                    error: 'Este número de telefone não possui conta ativa no WhatsApp.',
+                    code: 'WHATSAPP_NUMBER_NOT_REGISTERED',
+                    existsOnWhatsApp: false
+                });
+            }
+        }
+
+        console.log(`[send-media-url] Queueing ${messageType} (${finalResponseType}) from URL: ${mediaUrl} to ${resolvedUrlTargetJid}`);
+
+        if (!isAutomationMediaUrl) {
             pauseAiImmediatelyForHumanOperator({
                 supabase,
                 AutomationWorker,
                 tenantId: req.tenantId,
                 instanceId,
-                jid: String(jid).trim(),
+                jid: resolvedUrlTargetJid,
                 reason: 'envio_operador_midia_url'
             }).catch(() => {});
         }
 
         // FAST-PATH DIRETO EM MEMÓRIA PARA MÍDIA VIA URL (Encaminhamentos e Respostas Rápidas < 300ms)
         // Para vídeos > 8MB ou de tamanho indeterminado, enfileira direto no QueueProcessor para streaming sem buffer duplo em RAM nem timeout HTTP.
-        const activeUrlSock = isAllowedOnThisNode ? (sessionManager.getSocket(instanceId) || sessionManager.sessions.get(instanceId)?.sock) : null;
         let skipFastPathForLargeVideo = false;
         if (messageType === 'video' && /^https?:\/\//i.test(String(mediaUrl)) && finalResponseType === 'STANDARD') {
             try {
@@ -1972,10 +2012,7 @@ router.post('/instances/:instanceId/send-media-url', requireTenant, express.json
 
         if (!skipFastPathForLargeVideo && activeUrlSock && isSocketOpen(activeUrlSock) && /^https?:\/\//i.test(String(mediaUrl)) && finalResponseType === 'STANDARD') {
             try {
-                let targetJid = String(jid).trim();
-                if (!targetJid.includes('@')) {
-                    targetJid = `${targetJid.replace(/\D/g, '')}@s.whatsapp.net`;
-                }
+                const targetJid = resolvedUrlTargetJid;
 
                 let mediaPayload = {};
                 let detectedMime = mimetype && mimetype !== 'application/octet-stream' ? mimetype : 'application/octet-stream';
@@ -2005,12 +2042,39 @@ router.post('/instances/:instanceId/send-media-url', requireTenant, express.json
                     }
                 }
 
-                const sendFn = activeUrlSock.originalSendMessage || activeUrlSock.sendMessage.bind(activeUrlSock);
+                const sendFn = typeof activeUrlSock.sendMessage === 'function'
+                    ? activeUrlSock.sendMessage.bind(activeUrlSock)
+                    : activeUrlSock.originalSendMessage;
+                const fastUrlOpts = preRegisterOutboundMessage({
+                    sock: activeUrlSock,
+                    instanceId,
+                    options: {
+                        skipDelay: true,
+                        skipResolveJid: true,
+                        maxAttempts: 1,
+                        sendTimeoutMs: 20000,
+                        ...(quotedMediaUrl ? { quoted: quotedMediaUrl } : {}),
+                        ...(isAutomationMediaUrl
+                            ? { isAutomation: true }
+                            : { isHuman: true, operatorName: req.body?.operatorName || null, operatorId: req.body?.operatorId || null })
+                    },
+                    content: mediaPayload,
+                    EventProcessor
+                });
+                if (EventProcessor && mediaUrl && fastUrlOpts.messageId) {
+                    if (!EventProcessor.pendingMediaCache) EventProcessor.pendingMediaCache = new Map();
+                    EventProcessor.pendingMediaCache.set(fastUrlOpts.messageId, mediaUrl);
+                    setTimeout(() => EventProcessor.pendingMediaCache && EventProcessor.pendingMediaCache.delete(fastUrlOpts.messageId), 60000).unref?.();
+                }
                 const fastUrlTimeoutMs = messageType === 'video' ? 45000 : 25000;
+                let fastUrlTimer = null;
                 const directRes = await Promise.race([
-                    sendFn(targetJid, mediaPayload),
-                    new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_MEDIA_URL')), fastUrlTimeoutMs))
-                ]);
+                    sendFn(targetJid, mediaPayload, fastUrlOpts.options),
+                    new Promise((_, reject) => {
+                        fastUrlTimer = setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_MEDIA_URL')), fastUrlTimeoutMs);
+                        fastUrlTimer?.unref?.();
+                    })
+                ]).finally(() => { if (fastUrlTimer) clearTimeout(fastUrlTimer); });
                 const realWaId = directRes?.key?.id || `FASTURL_${Date.now()}`;
 
                 Promise.resolve().then(async () => {
@@ -2020,7 +2084,7 @@ router.post('/instances/:instanceId/send-media-url', requireTenant, express.json
                         if (epClass && realWaId) {
                             if (!epClass.humanMessagesCache) epClass.humanMessagesCache = new Map();
                             epClass.humanMessagesCache.set(`${instanceId}_${realWaId}`, true);
-                            setTimeout(() => epClass.humanMessagesCache && epClass.humanMessagesCache.delete(`${instanceId}_${realWaId}`), 60000);
+                            setTimeout(() => epClass.humanMessagesCache && epClass.humanMessagesCache.delete(`${instanceId}_${realWaId}`), 60000).unref?.();
                         }
                         const msgPayload = directRes?.message || (
                             messageType === 'image' ? { imageMessage: { url: mediaUrl, mimetype: detectedMime, caption: caption || '' } } :
@@ -2097,7 +2161,7 @@ router.post('/instances/:instanceId/send-media-url', requireTenant, express.json
                 .insert({
                     instance_id: instanceId,
                     tenant_id: req.tenantId,
-                    chat_jid: jid,
+                    chat_jid: resolvedUrlTargetJid,
                     message_type: 'media',
                     body: caption || '',
                     media_url: mediaUrl,
@@ -2109,7 +2173,9 @@ router.post('/instances/:instanceId/send-media-url', requireTenant, express.json
                         ptt: Boolean(ptt),
                         ptv: Boolean(ptv),
                         viewOnce: Boolean(viewOnce),
-                        responseType: finalResponseType
+                        responseType: finalResponseType,
+                        ...(quotedMediaUrl ? { quoted: quotedMediaUrl } : {}),
+                        ...(isAutomationMediaUrl ? { isAutomation: true, senderType: 'automation' } : {})
                     },
                     status: 'pending',
                     priority: 1
@@ -2130,7 +2196,7 @@ router.post('/instances/:instanceId/send-media-url', requireTenant, express.json
             queued: true,
             result: {
                 key: {
-                    remoteJid: jid,
+                    remoteJid: resolvedUrlTargetJid,
                     fromMe: true,
                     id: `EDGE_${newOutbox.id.replace(/-/g, '')}`
                 },
@@ -2191,13 +2257,37 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
             return res.status(400).json({ error: 'Missing file, jid or messageType' });
         }
 
-        if (!req.body?.isAutomation && req.body?.senderType !== 'automation') {
+        const isAutomationUpload = Boolean(req.body?.isAutomation === true || req.body?.isAutomation === 'true' || req.body?.senderType === 'automation');
+        let quotedUpload = undefined;
+        if (req.body?.quoted) {
+            if (typeof req.body.quoted === 'object') {
+                quotedUpload = req.body.quoted;
+            } else if (typeof req.body.quoted === 'string') {
+                try { quotedUpload = JSON.parse(req.body.quoted); } catch {}
+            }
+        }
+
+        const activeSock = isAllowedOnThisNode ? (sessionManager.getSocket?.(instanceId) || sessionManager.sessions.get(instanceId)?.sock) : null;
+        let resolvedUploadTargetJid = String(jid).trim();
+        if (!resolvedUploadTargetJid.endsWith('@g.us')) {
+            const resolvedTarget = await resolveAndValidateTargetJid(activeSock, resolvedUploadTargetJid, tenantId, { onWhatsAppTimeoutMs: 2500 });
+            resolvedUploadTargetJid = resolvedTarget.jid;
+            if (resolvedTarget.exists === false) {
+                return res.status(422).json({
+                    error: 'Este número de telefone não possui conta ativa no WhatsApp.',
+                    code: 'WHATSAPP_NUMBER_NOT_REGISTERED',
+                    existsOnWhatsApp: false
+                });
+            }
+        }
+
+        if (!isAutomationUpload) {
             pauseAiImmediatelyForHumanOperator({
                 supabase,
                 AutomationWorker,
                 tenantId,
                 instanceId,
-                jid: String(jid).trim(),
+                jid: resolvedUploadTargetJid,
                 reason: 'envio_operador_midia'
             }).catch(() => {});
         }
@@ -2288,13 +2378,9 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
         const isViewOnce = Boolean(req.body.viewOnce === 'true' || req.body.viewOnce === true);
 
         // FAST-PATH PARA MÍDIA: Se o socket está aberto na memória deste nó, envia o buffer diretamente via Baileys em paralelo ao Storage!
-        const activeSock = sessionManager.getSocket(instanceId) || sessionManager.sessions.get(instanceId)?.sock;
         if (activeSock && isSocketOpen(activeSock)) {
             try {
-                let targetJid = String(jid).trim();
-                if (!targetJid.includes('@')) {
-                    targetJid = `${targetJid.replace(/\D/g, '')}@s.whatsapp.net`;
-                }
+                const targetJid = resolvedUploadTargetJid;
                 let mediaPayload = {};
                 if (messageType === 'image') {
                     mediaPayload = { image: file.buffer, caption: caption || '', mimetype: file.mimetype, ...(isViewOnce ? { viewOnce: true } : {}) };
@@ -2307,13 +2393,40 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
                     mediaPayload = { document: file.buffer, mimetype: file.mimetype || 'application/octet-stream', fileName: file.originalname || 'document', caption: caption || '' };
                 }
 
-                const sendFn = activeSock.originalSendMessage || activeSock.sendMessage.bind(activeSock);
+                const sendFn = typeof activeSock.sendMessage === 'function'
+                    ? activeSock.sendMessage.bind(activeSock)
+                    : activeSock.originalSendMessage;
+                const fastMediaOpts = preRegisterOutboundMessage({
+                    sock: activeSock,
+                    instanceId,
+                    options: {
+                        skipDelay: true,
+                        skipResolveJid: true,
+                        maxAttempts: 1,
+                        sendTimeoutMs: 20000,
+                        ...(quotedUpload ? { quoted: quotedUpload } : {}),
+                        ...(isAutomationUpload
+                            ? { isAutomation: true }
+                            : { isHuman: true, operatorName: req.body?.operatorName || null, operatorId: req.body?.operatorId || null })
+                    },
+                    content: mediaPayload,
+                    EventProcessor
+                });
+                if (EventProcessor && messageType === 'audio' && Buffer.isBuffer(file.buffer) && fastMediaOpts.messageId) {
+                    if (!EventProcessor.pendingAudioBufferCache) EventProcessor.pendingAudioBufferCache = new Map();
+                    EventProcessor.pendingAudioBufferCache.set(fastMediaOpts.messageId, { buffer: Buffer.from(file.buffer), mimeType: 'audio/ogg' });
+                    setTimeout(() => EventProcessor.pendingAudioBufferCache && EventProcessor.pendingAudioBufferCache.delete(fastMediaOpts.messageId), 60000).unref?.();
+                }
                 const fastMediaTimeoutMs = messageType === 'video' ? 45000 : 25000;
+                let fastMediaTimer = null;
                 const [directRes, mediaUrl] = await Promise.all([
                     Promise.race([
-                        sendFn(targetJid, mediaPayload),
-                        new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_MEDIA_SEND')), fastMediaTimeoutMs))
-                    ]),
+                        sendFn(targetJid, mediaPayload, fastMediaOpts.options),
+                        new Promise((_, reject) => {
+                            fastMediaTimer = setTimeout(() => reject(new Error('TIMEOUT_FASTPATH_MEDIA_SEND')), fastMediaTimeoutMs);
+                            fastMediaTimer?.unref?.();
+                        })
+                    ]).finally(() => { if (fastMediaTimer) clearTimeout(fastMediaTimer); }),
                     storageUploadPromise
                 ]);
                 const realWaId = directRes?.key?.id || `FAST_${Date.now()}`;
@@ -2326,16 +2439,16 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
                         if (epClass && realWaId) {
                             if (!epClass.humanMessagesCache) epClass.humanMessagesCache = new Map();
                             epClass.humanMessagesCache.set(`${instanceId}_${realWaId}`, true);
-                            setTimeout(() => epClass.humanMessagesCache && epClass.humanMessagesCache.delete(`${instanceId}_${realWaId}`), 60000);
+                            setTimeout(() => epClass.humanMessagesCache && epClass.humanMessagesCache.delete(`${instanceId}_${realWaId}`), 60000).unref?.();
                             if (mediaUrl) {
                                 if (!epClass.pendingMediaCache) epClass.pendingMediaCache = new Map();
                                 epClass.pendingMediaCache.set(realWaId, mediaUrl);
-                                setTimeout(() => epClass.pendingMediaCache && epClass.pendingMediaCache.delete(realWaId), 60000);
+                                setTimeout(() => epClass.pendingMediaCache && epClass.pendingMediaCache.delete(realWaId), 60000).unref?.();
                             }
                             if (audioBufCopy) {
                                 if (!epClass.pendingAudioBufferCache) epClass.pendingAudioBufferCache = new Map();
                                 epClass.pendingAudioBufferCache.set(realWaId, { buffer: audioBufCopy, mimeType: 'audio/ogg' });
-                                setTimeout(() => epClass.pendingAudioBufferCache && epClass.pendingAudioBufferCache.delete(realWaId), 60000);
+                                setTimeout(() => epClass.pendingAudioBufferCache && epClass.pendingAudioBufferCache.delete(realWaId), 60000).unref?.();
                             }
                         }
                         const msgPayload = directRes?.message || (
@@ -2414,7 +2527,7 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
                 .insert({
                     instance_id: instanceId,
                     tenant_id: tenantId,
-                    chat_jid: jid,
+                    chat_jid: resolvedUploadTargetJid,
                     message_type: 'media',
                     body: caption || '',
                     media_url: mediaUrl,
@@ -2425,7 +2538,9 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
                         ptt: isPttAudio,
                         ptv: isPtvVideo,
                         viewOnce: isViewOnce,
-                        responseType: 'STANDARD'
+                        responseType: 'STANDARD',
+                        ...(quotedUpload ? { quoted: quotedUpload } : {}),
+                        ...(isAutomationUpload ? { isAutomation: true, senderType: 'automation' } : {})
                     },
                     status: 'pending',
                     priority: 1
@@ -2446,7 +2561,7 @@ router.post('/instances/:instanceId/send-media', requireTenant, upload.single('m
             queued: true,
             result: {
                 key: {
-                    remoteJid: jid,
+                    remoteJid: resolvedUploadTargetJid,
                     fromMe: true,
                     id: `EDGE_${newOutbox.id.replace(/-/g, '')}`
                 },

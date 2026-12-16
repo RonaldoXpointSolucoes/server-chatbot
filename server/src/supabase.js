@@ -19,7 +19,7 @@ if (fs.existsSync(envServer)) {
 import { createClient } from '@supabase/supabase-js';
 import WebSocket from 'ws';
 import dns from 'dns';
-import { isSpecialWhatsappJid, parseBrPhone, selectBestOnWhatsAppResult } from './utils/brPhone.js';
+import { isSpecialWhatsappJid, isValidBrDdd, parseBrPhone, selectBestOnWhatsAppResult } from './utils/brPhone.js';
 import { isNonIdempotentMessageRestInsert } from './session-manager/outbound-dedup-guard.js';
 
 try {
@@ -404,88 +404,281 @@ export function clearResolvedJidCache() {
   resolvedJidCache.clear();
 }
 
-/**
- * Resolve e normaliza o JID real do destinatário WhatsApp para o Brasil (+55) em todos os DDDs (11..99).
- * Consulta o socket Baileys (onWhatsApp) como fonte primária para variação 8 vs 9 dígitos em qualquer estado,
- * usando 'contacts' e heurística regional apenas como fallback sem poluir o cache definitivo.
- */
-export async function resolveTargetJid(sock, jid, tenantId, options = {}) {
-  if (!jid || typeof jid !== 'string') return jid;
-  if (isSpecialWhatsappJid(jid)) return jid;
+const NON_USER_SPECIAL_SUFFIXES = ['@g.us', '@broadcast', '@newsletter'];
 
-  const tPrefix = `${tenantId || 'global'}_`;
-  const cacheKey = `${tPrefix}${jid}`;
-  const cached = resolvedJidCache.get(cacheKey);
-  if (cached && (Date.now() - cached.timestamp < JID_CACHE_TTL_MS)) {
-    return cached.result;
+function isNonUserSpecialJid(jid) {
+  if (!jid || typeof jid !== 'string') return false;
+  const lower = jid.trim().toLowerCase();
+  return lower.includes('@broadcast') || NON_USER_SPECIAL_SUFFIXES.some((s) => lower.endsWith(s));
+}
+
+function repairDuplicateBrDdi(rawDigits) {
+  if (!rawDigits || typeof rawDigits !== 'string') return null;
+  // Caso 1: 14 ou 15 dígitos com DDI 55 duplicado antes de número BR completo (ex: 555511987654321 -> 5511987654321)
+  const fullDupMatch = rawDigits.match(/^55(55([1-9]{2})9?\d{8})$/);
+  if (fullDupMatch && isValidBrDdd(Number(fullDupMatch[2]))) {
+    return { repairedPhone: fullDupMatch[1], skipBrRePrepend: false };
+  }
+  // Caso 2: 13 dígitos iniciados por 5555 onde o 5º dígito é 0 ou 1 (impossível ser assinante do DDD 55/RS; ex: 5555119247616 -> 55119247616)
+  const shortDupMatch = rawDigits.match(/^55(55(1[1-9])\d{7})$/);
+  if (shortDupMatch && isValidBrDdd(Number(shortDupMatch[2]))) {
+    return { repairedPhone: shortDupMatch[1], skipBrRePrepend: true };
+  }
+  return null;
+}
+
+async function lookupReversePhoneFromLid(sock, lidDigits) {
+  if (!sock || !lidDigits) return null;
+  try {
+    const getKeyFn = sock?.authState?.keys?.get;
+    if (typeof getKeyFn === 'function') {
+      const reverseKey = `${lidDigits}_reverse`;
+      const res = await getKeyFn.call(sock.authState.keys, 'lid-mapping', [reverseKey]);
+      const mapped = res?.[reverseKey];
+      if (mapped) {
+        const cleanPn = String(mapped).split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (cleanPn && cleanPn !== lidDigits && cleanPn.length >= 10 && cleanPn.length <= 15) {
+          return cleanPn;
+        }
+      }
+    }
+  } catch {}
+
+  try {
+    const getPnFn = sock?.signalRepository?.lidMapping?.getPNForLID;
+    if (typeof getPnFn === 'function') {
+      const pnJid = await getPnFn.call(sock.signalRepository.lidMapping, `${lidDigits}@lid`);
+      if (pnJid) {
+        const cleanPn = String(pnJid).split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (cleanPn && cleanPn !== lidDigits && cleanPn.length >= 10 && cleanPn.length <= 15) {
+          return cleanPn;
+        }
+      }
+    }
+  } catch {}
+
+  return null;
+}
+
+async function queryOnWhatsAppWithTimeout(sock, candidates, timeoutMs) {
+  if (!sock || typeof sock.onWhatsApp !== 'function') {
+    return { attempted: false, failed: false, results: null };
+  }
+  try {
+    const onWhatsAppPromise = sock.onWhatsApp(...candidates);
+    Promise.resolve(onWhatsAppPromise).catch(() => {});
+    let waTimer;
+    const timeoutPromise = new Promise((_, reject) => {
+      waTimer = setTimeout(() => reject(new Error('TIMEOUT_ONWHATSAPP')), timeoutMs);
+    });
+    const results = await Promise.race([onWhatsAppPromise, timeoutPromise]).finally(() => clearTimeout(waTimer));
+    return {
+      attempted: true,
+      failed: false,
+      results: Array.isArray(results) ? results : []
+    };
+  } catch {
+    return { attempted: true, failed: true, results: null };
+  }
+}
+
+function storeVerifiedJidCache(keys, jid) {
+  if (!jid) return;
+  const now = Date.now();
+  for (const k of keys) {
+    if (k) {
+      resolvedJidCache.set(k, { result: jid, timestamp: now });
+    }
+  }
+  while (resolvedJidCache.size > 5000) {
+    const oldestKey = resolvedJidCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    resolvedJidCache.delete(oldestKey);
+  }
+}
+
+/**
+ * Resolve, repara e valida a existência do destinatário no WhatsApp:
+ * - Repara DDI duplicado 5555... (ex: 5555119247616 -> 55119247616);
+ * - Preserva/traduz @lid nativo e converte LIDs de 14-16 dígitos disfarçados de @s.whatsapp.net em @lid;
+ * - Detecta números convencionais/fixos sem conta ativa no WhatsApp (exists: false), mantendo fail-open em erro de rede.
+ */
+export async function resolveAndValidateTargetJid(sock, rawTarget, tenantId, options = {}) {
+  if (!rawTarget || typeof rawTarget !== 'string') {
+    return { jid: rawTarget, exists: false, isLid: false };
   }
 
-  const parsed = parseBrPhone(jid);
-  if (!parsed || !parsed.clean) return jid;
-  if (parsed.preserveAsIs) return parsed.clean;
+  const trimmed = rawTarget.trim();
+  if (!trimmed) {
+    return { jid: rawTarget, exists: false, isLid: false };
+  }
+
+  if (isNonUserSpecialJid(trimmed)) {
+    return { jid: trimmed, exists: true, isLid: false };
+  }
+
+  const lower = trimmed.toLowerCase();
+  const onWhatsAppTimeoutMs = Math.min(Math.max(Number(options?.onWhatsAppTimeoutMs) || 2500, 300), 8000);
+
+  // 1) Suporte nativo a @lid (Click-to-WhatsApp Ads / privacidade de número da Meta)
+  if (lower.endsWith('@lid') || lower.includes('@lid')) {
+    const lidDigits = trimmed.split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (!lidDigits) {
+      return { jid: trimmed, exists: false, isLid: true };
+    }
+    if (!options?._depth) {
+      const mappedPn = await lookupReversePhoneFromLid(sock, lidDigits);
+      if (mappedPn) {
+        return resolveAndValidateTargetJid(sock, mappedPn, tenantId, { ...options, _depth: 1 });
+      }
+    }
+    return { jid: `${lidDigits}@lid`, exists: true, isLid: true };
+  }
+
+  // 2) Reparo de DDI duplicado 5555... (69 contatos em produção)
+  const rawUserDigits = trimmed.split('@')[0].split(':')[0].replace(/\D/g, '');
+  const dupRepair = repairDuplicateBrDdi(rawUserDigits);
+  const repairedPhone = dupRepair?.repairedPhone;
+
+  const tPrefix = `${tenantId || 'global'}_`;
+  const cacheKey = `${tPrefix}${repairedPhone || trimmed}`;
+
+  if (dupRepair?.skipBrRePrepend && repairedPhone) {
+    const cachedShort = resolvedJidCache.get(cacheKey);
+    if (cachedShort && (Date.now() - cachedShort.timestamp < JID_CACHE_TTL_MS)) {
+      return {
+        jid: cachedShort.result,
+        exists: true,
+        isLid: String(cachedShort.result).endsWith('@lid'),
+        repairedPhone
+      };
+    }
+    const check = await queryOnWhatsAppWithTimeout(sock, [repairedPhone], onWhatsAppTimeoutMs);
+    if (check.attempted && !check.failed) {
+      const verifiedJid = selectBestOnWhatsAppResult(check.results, [repairedPhone]);
+      if (verifiedJid) {
+        storeVerifiedJidCache([cacheKey, `${tPrefix}${trimmed}`], verifiedJid);
+        return {
+          jid: verifiedJid,
+          exists: true,
+          isLid: verifiedJid.endsWith('@lid'),
+          repairedPhone
+        };
+      }
+      return {
+        jid: `${repairedPhone}@s.whatsapp.net`,
+        exists: false,
+        isLid: false,
+        repairedPhone
+      };
+    }
+    return {
+      jid: `${repairedPhone}@s.whatsapp.net`,
+      exists: true,
+      isLid: false,
+      repairedPhone
+    };
+  }
+
+  const cached = resolvedJidCache.get(cacheKey);
+  if (cached && (Date.now() - cached.timestamp < JID_CACHE_TTL_MS)) {
+    return {
+      jid: cached.result,
+      exists: true,
+      isLid: String(cached.result).endsWith('@lid'),
+      ...(repairedPhone ? { repairedPhone } : {})
+    };
+  }
+
+  const parsed = parseBrPhone(repairedPhone || trimmed);
+  if (!parsed || !parsed.clean) {
+    return { jid: trimmed, exists: false, isLid: false };
+  }
+  if (parsed.preserveAsIs) {
+    const isLidTarget = parsed.clean.toLowerCase().endsWith('@lid');
+    return { jid: parsed.clean, exists: true, isLid: isLidTarget };
+  }
 
   const clean = parsed.clean;
   const normalizedCache = resolvedJidCache.get(`${tPrefix}${clean}`);
   if (normalizedCache && (Date.now() - normalizedCache.timestamp < JID_CACHE_TTL_MS)) {
-    return normalizedCache.result;
+    return {
+      jid: normalizedCache.result,
+      exists: true,
+      isLid: String(normalizedCache.result).endsWith('@lid'),
+      ...(repairedPhone ? { repairedPhone } : {})
+    };
   }
 
+  // 3) Detecção dos 208 LIDs disfarçados de <14-16_digitos>@s.whatsapp.net
+  if (!parsed.isBrazilian && clean.length >= 14 && clean.length <= 16) {
+    if (!options?._depth) {
+      const mappedPn = await lookupReversePhoneFromLid(sock, clean);
+      if (mappedPn) {
+        return resolveAndValidateTargetJid(sock, mappedPn, tenantId, { ...options, _depth: 1 });
+      }
+    }
+
+    const check = await queryOnWhatsAppWithTimeout(sock, [`${clean}@s.whatsapp.net`], onWhatsAppTimeoutMs);
+    if (check.attempted && !check.failed) {
+      const verifiedJid = selectBestOnWhatsAppResult(check.results, [clean]);
+      if (verifiedJid) {
+        storeVerifiedJidCache([cacheKey, `${tPrefix}${clean}`], verifiedJid);
+        return {
+          jid: verifiedJid,
+          exists: true,
+          isLid: verifiedJid.endsWith('@lid'),
+          ...(repairedPhone ? { repairedPhone } : {})
+        };
+      }
+      // onWhatsApp confirmou sem erro de rede que não existe como @s.whatsapp.net -> LID disfarçado!
+      return {
+        jid: `${clean}@lid`,
+        exists: true,
+        isLid: true
+      };
+    }
+
+    return {
+      jid: `${clean}@s.whatsapp.net`,
+      exists: true,
+      isLid: false,
+      ...(repairedPhone ? { repairedPhone } : {})
+    };
+  }
+
+  // 4) Telefones brasileiros (+55 em todos os DDDs 11..99: fixos, estritamente 9 dígitos e variação 8/9 dígitos)
   if (parsed.isBrazilian) {
     const { isLandline, phone8, phone9, candidates, fallbackPhone, hasEquivalent8And9 } = parsed;
+    const fallbackNumber = isLandline ? phone8 : (!hasEquivalent8And9 ? clean : fallbackPhone);
+    const fallbackJid = `${fallbackNumber}@s.whatsapp.net`;
 
-    const saveAndReturn = (finalJid) => {
-      if (finalJid) {
-        const now = Date.now();
-        resolvedJidCache.set(cacheKey, { result: finalJid, timestamp: now });
-        if (phone8) resolvedJidCache.set(`${tPrefix}${phone8}`, { result: finalJid, timestamp: now });
-        if (phone9) resolvedJidCache.set(`${tPrefix}${phone9}`, { result: finalJid, timestamp: now });
-        if (resolvedJidCache.size > 5000) {
-          const oldestKey = resolvedJidCache.keys().next().value;
-          resolvedJidCache.delete(oldestKey);
-        }
+    const check = await queryOnWhatsAppWithTimeout(sock, candidates, onWhatsAppTimeoutMs);
+    if (check.attempted && !check.failed) {
+      const verifiedJid = selectBestOnWhatsAppResult(check.results, candidates);
+      if (verifiedJid) {
+        storeVerifiedJidCache(
+          [cacheKey, `${tPrefix}${clean}`, phone8 ? `${tPrefix}${phone8}` : null, phone9 ? `${tPrefix}${phone9}` : null],
+          verifiedJid
+        );
+        return {
+          jid: verifiedJid,
+          exists: true,
+          isLid: verifiedJid.endsWith('@lid'),
+          ...(repairedPhone ? { repairedPhone } : {})
+        };
       }
-      return finalJid;
-    };
-
-    // A) Telefone fixo (iniciado por 2, 3, 4, 5 com 8 dígitos): nunca adiciona dígito 9.
-    if (isLandline) {
-      return saveAndReturn(`${phone8}@s.whatsapp.net`);
+      // onWhatsApp executou com sucesso e confirmou que nenhuma variante existe no WhatsApp
+      return {
+        jid: fallbackJid,
+        exists: false,
+        isLid: false,
+        ...(repairedPhone ? { repairedPhone } : {})
+      };
     }
 
-    // B) Faixa móvel nascida estritamente com 9 dígitos (91xxx..95xxx): não possui equivalente válido com 8 dígitos.
-    if (!hasEquivalent8And9) {
-      return saveAndReturn(`${clean}@s.whatsapp.net`);
-    }
-
-    // C) Fonte primária autoritativa: consulta direta no WhatsApp via onWhatsApp para TODOS os DDDs (11..99).
-    // Evita que DDD < 31 falhe silenciosamente em contas de 8 dígitos e impede que cache antigo em 'contacts'
-    // sobrescreva o JID real ativo no servidor do WhatsApp.
-    let onWhatsAppAttempted = false;
-    let onWhatsAppFailed = false;
-    const onWhatsAppTimeoutMs = Math.min(Math.max(Number(options?.onWhatsAppTimeoutMs) || 2500, 300), 8000);
-
-    if (sock && typeof sock.onWhatsApp === 'function') {
-      onWhatsAppAttempted = true;
-      try {
-        const onWhatsAppPromise = sock.onWhatsApp(...candidates);
-        Promise.resolve(onWhatsAppPromise).catch(() => {});
-        let waTimer;
-        const timeoutPromise = new Promise((_, reject) => {
-          waTimer = setTimeout(() => reject(new Error('TIMEOUT_ONWHATSAPP')), onWhatsAppTimeoutMs);
-        });
-        const results = await Promise.race([onWhatsAppPromise, timeoutPromise]).finally(() => clearTimeout(waTimer));
-        const verifiedJid = selectBestOnWhatsAppResult(results, candidates);
-        if (verifiedJid) {
-          return saveAndReturn(verifiedJid);
-        }
-      } catch (e) {
-        onWhatsAppFailed = true;
-      }
-    }
-
-    // D) Fallback secundário em 'contacts' apenas quando o socket está indisponível ou onWhatsApp falhou/expirou.
-    // Não grava no resolvedJidCache para permitir verificação oficial via onWhatsApp assim que o socket conectar.
-    if ((!onWhatsAppAttempted || onWhatsAppFailed) && tenantId) {
+    // Fail-open defensivo quando socket está offline ou onWhatsApp oscilou/expirou
+    if (hasEquivalent8And9 && tenantId) {
       try {
         const { data: contact } = await supabase
           .from('contacts')
@@ -498,21 +691,63 @@ export async function resolveTargetJid(sock, jid, tenantId, options = {}) {
         if (contact?.whatsapp_jid && contact.whatsapp_jid.includes('@s.whatsapp.net')) {
           const contactDigits = contact.whatsapp_jid.split('@')[0].split(':')[0].replace(/\D/g, '');
           if (candidates.includes(contactDigits)) {
-            return contact.whatsapp_jid;
+            return {
+              jid: contact.whatsapp_jid,
+              exists: true,
+              isLid: false,
+              ...(repairedPhone ? { repairedPhone } : {})
+            };
           }
         }
-      } catch (e) {
-        // Silenciado para prosseguir com heurística regional
-      }
+      } catch {}
     }
 
-    // E) Fallback heurístico regional sem poluir o cache definitivo.
-    return `${fallbackPhone}@s.whatsapp.net`;
+    return {
+      jid: fallbackJid,
+      exists: true,
+      isLid: false,
+      ...(repairedPhone ? { repairedPhone } : {})
+    };
   }
 
-  const finalJid = `${clean}@s.whatsapp.net`;
-  resolvedJidCache.set(cacheKey, { result: finalJid, timestamp: Date.now() });
-  return finalJid;
+  // 5) Outros telefones convencionais (internacionais 10-13 dígitos)
+  const fallbackIntlJid = `${clean}@s.whatsapp.net`;
+  const checkIntl = await queryOnWhatsAppWithTimeout(sock, [fallbackIntlJid], onWhatsAppTimeoutMs);
+  if (checkIntl.attempted && !checkIntl.failed) {
+    const verifiedJid = selectBestOnWhatsAppResult(checkIntl.results, [clean]);
+    if (verifiedJid) {
+      storeVerifiedJidCache([cacheKey, `${tPrefix}${clean}`], verifiedJid);
+      return {
+        jid: verifiedJid,
+        exists: true,
+        isLid: verifiedJid.endsWith('@lid'),
+        ...(repairedPhone ? { repairedPhone } : {})
+      };
+    }
+    return {
+      jid: fallbackIntlJid,
+      exists: false,
+      isLid: false,
+      ...(repairedPhone ? { repairedPhone } : {})
+    };
+  }
+
+  return {
+    jid: fallbackIntlJid,
+    exists: true,
+    isLid: false,
+    ...(repairedPhone ? { repairedPhone } : {})
+  };
+}
+
+/**
+ * Resolve e normaliza o JID real do destinatário WhatsApp para o Brasil (+55) em todos os DDDs (11..99).
+ * Mantém assinatura 100% retrocompatível retornando Promise<string>.
+ */
+export async function resolveTargetJid(sock, jid, tenantId, options = {}) {
+  if (!jid || typeof jid !== 'string') return jid;
+  const resolved = await resolveAndValidateTargetJid(sock, jid, tenantId, options);
+  return resolved?.jid || jid;
 }
 
 

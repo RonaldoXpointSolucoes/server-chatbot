@@ -1,5 +1,6 @@
 import { supabase, NODE_ID, retryWithBackoff, resolveTargetJid, nodeSupabaseCircuitBreaker, isTransientSupabaseError } from '../supabase.js';
 import outboundDedupGuard from '../session-manager/outbound-dedup-guard.js';
+import { reviveAuthData, sessionCaches } from '../session-manager/auth.js';
 import realtime from '../realtime-publisher/index.js';
 import qrcode from 'qrcode';
 import { downloadContentFromMessage, decryptPollVote, jidNormalizedUser } from '@whiskeysockets/baileys';
@@ -52,6 +53,8 @@ import {
     resolveBatchContactName,
     resolveStatusPriority,
     shouldAcceptStatusTransition,
+    isDefaultMediaPlaceholderText,
+    formatWhatsappNackReasonPtBr,
     parseWhatsAppTimestamp,
     isHistoricalUpsert,
     isRecentHumanOperatorMessage,
@@ -113,6 +116,11 @@ class EventProcessor {
         this.profilePicCache = new Map(); // Cache de fotos de perfil por JID (TTL 6h)
         this.statusUpdateQueue = new Map(); // Fila assíncrona para status atrasados
         this.aiSendRateLimiter = new Map(); // Rastreio de taxa de disparos automáticos por conversa para anti-spam
+        this.ack463RetryDelayMs = 2200; // Aguarda issuePrivacyTokens assíncrono do Baileys concluir antes do retry 463
+        this.ack463RetriedIds = new Set();
+        this.ack463IsRetryId = new Set();
+        this.ack463RetryParentMap = new Map();
+        this.editTargetMap = new Map();
         this.isFlushingStatus = false;
         this.statusFlushLock = createFlushLockGuard({
             watchdogLabel: 'EventProcessor/Watchdog',
@@ -252,17 +260,31 @@ class EventProcessor {
         }
     }
     
-    updatePendingStatus(msgId, newStatus) {
+    registerEditMessageAlias(editStanzaId, targetMsgId) {
+        if (!editStanzaId || !targetMsgId || editStanzaId === targetMsgId) return;
+        if (!this.editTargetMap) this.editTargetMap = new Map();
+        this.editTargetMap.set(editStanzaId, targetMsgId);
+        if (this.editTargetMap.size > 2000) {
+            const oldest = this.editTargetMap.keys().next().value;
+            if (oldest !== undefined) this.editTargetMap.delete(oldest);
+        }
+    }
+
+    updatePendingStatus(msgId, newStatus, extra = null) {
         if (!this.pendingStatuses) return false;
         const existing = this.pendingStatuses.get(msgId);
         if (!shouldAcceptStatusTransition(existing?.status, newStatus)) {
-            return false; // Block equal or regressive status updates (e.g. late SERVER_ACK after delivered)
+            return false; // Block equal or regressive status updates (e.g. late SERVER_ACK or error after delivered)
         }
-        this.pendingStatuses.set(msgId, { status: newStatus, timestamp: Date.now() });
+        this.pendingStatuses.set(msgId, {
+            status: newStatus,
+            ...(extra && typeof extra === 'object' ? extra : {}),
+            timestamp: Date.now()
+        });
         return true;
     }
 
-    queueStatusUpdate(tenantId, instanceId, messageId, status) {
+    queueStatusUpdate(tenantId, instanceId, messageId, status, extra = null) {
         if (resolveStatusPriority(status) < 0) return false;
         const queued = this.statusUpdateQueue.get(messageId);
         if (queued && !shouldAcceptStatusTransition(queued.status, status)) {
@@ -277,6 +299,7 @@ class EventProcessor {
             tenantId,
             instanceId,
             status,
+            ...(extra && typeof extra === 'object' ? extra : {}),
             timestamp: Date.now()
         });
         return true;
@@ -311,11 +334,14 @@ class EventProcessor {
             // Agrupa as atualizações pendentes por status para fazer bulk update (aplica do menor para o maior)
             const statusGroups = {
                 'SERVER_ACK': [],
+                'error': [],
                 'delivered': [],
                 'read': []
             };
+            const itemByMsgId = new Map();
 
             for (const item of toProcess) {
+                itemByMsgId.set(item.msgId, item);
                 if (statusGroups[item.status]) {
                     statusGroups[item.status].push(item.msgId);
                 }
@@ -332,29 +358,76 @@ class EventProcessor {
                          const chunk = ids.slice(i, i + 200);
                          
                          const { data: existing } = await supabase.from('messages')
-                             .select('id, whatsapp_message_id, status, tenant_id')
+                             .select('id, whatsapp_message_id, instance_id, direction, status, tenant_id, raw_payload')
                              .in('whatsapp_message_id', chunk);
 
                          if (existing && existing.length > 0) {
-                             const rowsToUpdate = existing.filter(e => shouldAcceptStatusTransition(e.status, status));
-                             const idsToUpdate = rowsToUpdate.map(e => e.id);
+                             // Filtra por (instance_id, whatsapp_message_id) independente de JID/@lid em contacts, ignorando espelhos inbound
+                             const outboundRows = existing.filter((e) => {
+                                 if (e.direction === 'inbound') return false;
+                                 const queuedItem = itemByMsgId.get(e.whatsapp_message_id);
+                                 if (queuedItem?.instanceId && e.instance_id && e.instance_id !== queuedItem.instanceId) {
+                                     return false;
+                                 }
+                                 return true;
+                             });
 
-                             if (idsToUpdate.length > 0) {
-                                 await supabase.from('messages').update({ status }).in('id', idsToUpdate);
-                                 for (const e of rowsToUpdate) {
-                                     const targetTenant = e.tenant_id || this.tenantId;
-                                     if (targetTenant) {
-                                         realtime.publishInboxEvent(targetTenant, 'message.update', {
-                                             id: e.id,
-                                             whatsapp_message_id: e.whatsapp_message_id,
-                                             status
-                                         }).catch(() => {});
+                             const rowsToUpdate = outboundRows.filter(e => shouldAcceptStatusTransition(e.status, status));
+
+                             if (rowsToUpdate.length > 0) {
+                                 if (status === 'error') {
+                                     for (const e of rowsToUpdate) {
+                                         const qItem = itemByMsgId.get(e.whatsapp_message_id);
+                                         const errorMeta = qItem?.errorMeta || {
+                                             delivery_error_code: '0',
+                                             error_message: formatWhatsappNackReasonPtBr('0'),
+                                             failed_at: new Date().toISOString()
+                                         };
+                                         const updatedRawPayload = {
+                                             ...(e.raw_payload && typeof e.raw_payload === 'object' ? e.raw_payload : {}),
+                                             ...errorMeta,
+                                             metadata: {
+                                                 ...((e.raw_payload?.metadata && typeof e.raw_payload.metadata === 'object') ? e.raw_payload.metadata : {}),
+                                                 ...errorMeta
+                                             }
+                                         };
+                                         await this._safeUpdateMessageWithMetadata(e.id, {
+                                             status: 'error',
+                                             raw_payload: updatedRawPayload,
+                                             updated_at: new Date().toISOString()
+                                         }, errorMeta);
+                                         const targetTenant = e.tenant_id || qItem?.tenantId || this.tenantId;
+                                         if (targetTenant) {
+                                             realtime.publishInboxEvent(targetTenant, 'message.update', {
+                                                 id: e.id,
+                                                 whatsapp_message_id: e.whatsapp_message_id,
+                                                 status: 'error',
+                                                 errorMessage: errorMeta.error_message,
+                                                 error_message: errorMeta.error_message,
+                                                 delivery_error_code: errorMeta.delivery_error_code,
+                                                 metadata: errorMeta,
+                                                 raw_payload: updatedRawPayload
+                                             }).catch(() => {});
+                                         }
+                                     }
+                                 } else {
+                                     const idsToUpdate = rowsToUpdate.map(e => e.id);
+                                     await supabase.from('messages').update({ status }).in('id', idsToUpdate);
+                                     for (const e of rowsToUpdate) {
+                                         const targetTenant = e.tenant_id || this.tenantId;
+                                         if (targetTenant) {
+                                             realtime.publishInboxEvent(targetTenant, 'message.update', {
+                                                 id: e.id,
+                                                 whatsapp_message_id: e.whatsapp_message_id,
+                                                 status
+                                             }).catch(() => {});
+                                         }
                                      }
                                  }
                              }
 
                              // Remove da fila as mensagens que foram encontradas no banco
-                             for (const e of existing) {
+                             for (const e of outboundRows) {
                                  this.statusUpdateQueue.delete(e.whatsapp_message_id);
                              }
                          }
@@ -431,28 +504,43 @@ class EventProcessor {
     async resolveLidToPhone(instanceId, jid, sock, allowDbQuery = true) {
         if (!jid || !jid.includes('@lid')) return null;
         
-        const cleanLid = jid.split('@')[0];
-        
+        const cleanLid = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
+        const isRealResolvedPhone = (candidate) => {
+            if (!candidate) return false;
+            const digits = String(candidate).split('@')[0].split(':')[0].replace(/\D/g, '');
+            if (!digits || digits === cleanLid) return false;
+            return digits.length >= 10 && digits.length <= 13;
+        };
+
         // 1. Try socket repository RAM
         if (sock?.signalRepository?.lidMapping) {
             try {
                 const resolvedPn = await sock.signalRepository.lidMapping.getPNForLID(jid);
-                if (resolvedPn && resolvedPn.includes('@s.whatsapp.net')) {
-                    return resolvedPn;
+                if (resolvedPn && resolvedPn.includes('@s.whatsapp.net') && isRealResolvedPhone(resolvedPn)) {
+                    const digits = resolvedPn.split('@')[0].split(':')[0].replace(/\D/g, '');
+                    return `${digits}@s.whatsapp.net`;
                 }
             } catch (err) {
                 console.error('[EventProcessor] Erro resolveLidToPhone (SignalRepository):', err);
             }
         }
         
-        // 2. Try memory cache RAM
+        // 2. Try memory cache RAM / sock.authState.keys
         try {
-            const { sessionCaches } = await import('../session-manager/auth.js');
+            if (typeof sock?.authState?.keys?.get === 'function') {
+                const keyMap = await sock.authState.keys.get('lid-mapping', [`${cleanLid}_reverse`]);
+                const mappedFromAuth = keyMap?.[`${cleanLid}_reverse`];
+                if (isRealResolvedPhone(mappedFromAuth)) {
+                    const digits = String(mappedFromAuth).split('@')[0].split(':')[0].replace(/\D/g, '');
+                    return `${digits}@s.whatsapp.net`;
+                }
+            }
             const memCache = sessionCaches.get(instanceId);
             if (memCache) {
                 const mappedPhone = memCache.get(`lid-mapping-${cleanLid}_reverse`);
-                if (mappedPhone) {
-                    return `${mappedPhone}@s.whatsapp.net`;
+                if (isRealResolvedPhone(mappedPhone)) {
+                    const digits = String(mappedPhone).split('@')[0].split(':')[0].replace(/\D/g, '');
+                    return `${digits}@s.whatsapp.net`;
                 }
             }
         } catch (e) {
@@ -468,22 +556,24 @@ class EventProcessor {
                 .select('key_data')
                 .eq('key_name', `lid-mapping-${cleanLid}_reverse`)
                 .limit(1);
-            if (dbKeys && dbKeys.length > 0 && dbKeys[0].key_data) {
-                return `${dbKeys[0].key_data}@s.whatsapp.net`;
+            if (dbKeys && dbKeys.length > 0 && isRealResolvedPhone(dbKeys[0].key_data)) {
+                const digits = String(dbKeys[0].key_data).split('@')[0].split(':')[0].replace(/\D/g, '');
+                return `${digits}@s.whatsapp.net`;
             }
         } catch (e) {
             // Silenciado
         }
         
-        // 4. Try global contacts query
+        // 4. Try global contacts query (somente se o phone gravado for um telefone real e NÃO o próprio LID!)
         try {
             const { data: dbContact } = await supabase
                 .from('contacts')
                 .select('phone')
-                .eq('whatsapp_jid', jid)
+                .eq('whatsapp_jid', `${cleanLid}@lid`)
                 .limit(1);
-            if (dbContact && dbContact.length > 0 && dbContact[0].phone) {
-                return `${dbContact[0].phone}@s.whatsapp.net`;
+            if (dbContact && dbContact.length > 0 && isRealResolvedPhone(dbContact[0].phone)) {
+                const digits = String(dbContact[0].phone).replace(/\D/g, '');
+                return `${digits}@s.whatsapp.net`;
             }
         } catch (e) {
             // Silenciado
@@ -583,6 +673,14 @@ class EventProcessor {
             }
 
             let jid = msg.key.remoteJid;
+            let originalLidJid = null;
+            if (jid && jid.includes('@lid')) {
+                const lidDigits = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
+                if (lidDigits) originalLidJid = `${lidDigits}@lid`;
+            } else if (msg.key.remoteJidAlt && msg.key.remoteJidAlt.includes('@lid')) {
+                const lidDigits = msg.key.remoteJidAlt.split('@')[0].split(':')[0].replace(/\D/g, '');
+                if (lidDigits) originalLidJid = `${lidDigits}@lid`;
+            }
 
             // [LID Sync Override]
             // Multi-device connections (WhatsApp Web/Desktop or linked phones) send outgoing 'fromMe' 
@@ -924,10 +1022,13 @@ class EventProcessor {
                     // Ou se possui explicitamente a propriedade "editedMessage"
                     if (p.type === 14 || p.type === 'MESSAGE_EDIT' || p.editedMessage || content.editedMessage) {
                         const targetMsgId = p.key?.id || msg.key?.id;
+                        if (msg.key?.id && targetMsgId && msg.key.id !== targetMsgId) {
+                            this.registerEditMessageAlias(msg.key.id, targetMsgId);
+                        }
                         if (targetMsgId) {
                              let newText = this.extractTextFromMessage({ message: p.editedMessage || content.editedMessage });
                              if (newText) {
-                                 // Busca a mensagem original no banco para preservar o texto original
+                                 // Busca a mensagem original no banco preservando original_text e o status de entrega real (sem congelar em 'edited')
                                  supabase.from('messages')
                                      .select('id, text_content, raw_payload, status')
                                      .eq('whatsapp_message_id', targetMsgId)
@@ -940,25 +1041,34 @@ class EventProcessor {
                                                  is_edited: true,
                                                  original_text: originalText,
                                                  edited_text: newText,
-                                                 edited_at: new Date().toISOString()
+                                                 edited_at: new Date().toISOString(),
+                                                 ...(msg.key?.id && msg.key.id !== targetMsgId ? { last_edit_message_id: msg.key.id } : {})
                                              };
+
+                                             const baseStatus = (existingMsg.status && existingMsg.status !== 'edited')
+                                                 ? existingMsg.status
+                                                 : 'SERVER_ACK';
+                                             const pendingSt = this.pendingStatuses?.get(targetMsgId)?.status || (msg.key?.id ? this.pendingStatuses?.get(msg.key.id)?.status : null);
+                                             const preservedStatus = (pendingSt && shouldAcceptStatusTransition(baseStatus, pendingSt))
+                                                 ? pendingSt
+                                                 : baseStatus;
 
                                              await supabase.from('messages')
                                                  .update({
                                                      text_content: newText,
-                                                     status: 'edited',
+                                                     status: preservedStatus,
                                                      raw_payload: updatedPayload,
                                                      updated_at: new Date().toISOString()
                                                  })
                                                  .eq('id', existingMsg.id);
 
-                                             console.log(`[EventProcessor] Mensagem editada atualizada com sucesso! ID: ${targetMsgId} | Texto Original: "${originalText}" -> Novo: "${newText}"`);
+                                             console.log(`[EventProcessor] Mensagem editada atualizada com sucesso! ID: ${targetMsgId} | Status: ${preservedStatus} | Texto Original: "${originalText}" -> Novo: "${newText}"`);
 
                                              realtime.publishInboxEvent(tenantId, 'message.update', {
                                                  id: existingMsg.id,
                                                  whatsapp_message_id: targetMsgId,
                                                  text_content: newText,
-                                                 status: 'edited',
+                                                 status: preservedStatus,
                                                  raw_payload: updatedPayload
                                              }).catch(() => {});
                                          }
@@ -1035,6 +1145,7 @@ class EventProcessor {
                     phone,
                     pushName: resolvedBatchPushName,
                     jid,
+                    originalLidJid,
                     timestamp: tsDate,
                     senderType,
                     direction,
@@ -1237,20 +1348,25 @@ class EventProcessor {
         
         try {
              this.batchFlushLock.setPhase(batchToken, 'contacts');
-             // 1. Processa e Dedulplica Contatos
+             // 1. Processa e Dedulplica Contatos (com preservação de @lid puro e auto-cura de LIDs disfarçados)
              const contactsMap = new Map();
              for(const b of batch) {
                  const key = `${b.tenantId}_${b.phone}`;
+                 const lidJidForEntry = b.originalLidJid || (b.jid && b.jid.endsWith('@lid') ? b.jid : null);
                  if(!contactsMap.has(key)) {
                      contactsMap.set(key, {
                          tenant_id: b.tenantId,
                          instance_id: b.instanceId,
                          phone: b.phone,
                          name: b.pushName,
-                         whatsapp_jid: b.jid
+                         whatsapp_jid: b.jid,
+                         original_lid_jid: lidJidForEntry
                      });
                  } else {
                      const existingEntry = contactsMap.get(key);
+                     if (!existingEntry.original_lid_jid && lidJidForEntry) {
+                         existingEntry.original_lid_jid = lidJidForEntry;
+                     }
                      const currentWeak = !existingEntry.name || existingEntry.name === b.phone || isPlaceholderContactName(existingEntry.name) || isPhoneOnlyContactName(existingEntry.name, b.phone);
                      const incomingStrong = b.pushName && b.pushName !== b.phone && !isPlaceholderContactName(b.pushName) && !isPhoneOnlyContactName(b.pushName, b.phone);
                      if (currentWeak && incomingStrong) {
@@ -1262,12 +1378,26 @@ class EventProcessor {
               // BULK UPSERT CONTACTS
               const contactsArray = Array.from(contactsMap.values());
               
-              // Busca variações com 8 e 9 dígitos para evitar duplicatas fantasma em TODOS os tenants do lote
+              // Busca variações com 8 e 9 dígitos + chaves LID legadas para permitir auto-cura de contatos corrompidos com LID
               const phonesToSeek = Array.from(new Set(contactsArray.flatMap(c => {
                   const phone = c.phone || (c.whatsapp_jid ? c.whatsapp_jid.split('@')[0] : null);
-                  return phone ? getBrPhoneVariations(phone) : [];
+                  const vars = phone ? getBrPhoneVariations(phone) : [];
+                  if (c.original_lid_jid) {
+                      const lidDigits = c.original_lid_jid.split('@')[0].replace(/\D/g, '');
+                      if (lidDigits) vars.push(lidDigits);
+                  }
+                  return vars;
               })));
-              const jidsToSeek = Array.from(new Set(contactsArray.map(c => c.whatsapp_jid).filter(Boolean)));
+              const jidsToSeek = Array.from(new Set(contactsArray.flatMap(c => {
+                  const list = [];
+                  if (c.whatsapp_jid) list.push(c.whatsapp_jid);
+                  if (c.original_lid_jid) {
+                      const lidDigits = c.original_lid_jid.split('@')[0].replace(/\D/g, '');
+                      list.push(c.original_lid_jid);
+                      if (lidDigits) list.push(`${lidDigits}@s.whatsapp.net`);
+                  }
+                  return list;
+              })));
               const tenantIdsToSeek = Array.from(new Set(contactsArray.map(c => c.tenant_id).filter(Boolean)));
               
               let existingMap = new Map();
@@ -1282,7 +1412,13 @@ class EventProcessor {
                       deferErr.isTransientDefer = true;
                       throw deferErr;
                   }
-                  const existingDbContacts = [...(phonesRes.data || []), ...(jidsRes.data || [])];
+                  const seenExistingIds = new Set();
+                  const existingDbContacts = [];
+                  for (const row of [...(phonesRes.data || []), ...(jidsRes.data || [])]) {
+                      if (row?.id && seenExistingIds.has(row.id)) continue;
+                      if (row?.id) seenExistingIds.add(row.id);
+                      existingDbContacts.push(row);
+                  }
                       
                   if (existingDbContacts.length > 0) {
                       for (const e of existingDbContacts) {
@@ -1304,6 +1440,11 @@ class EventProcessor {
                   }
               }
 
+              const isDisguisedLidDigits = (digitsStr) => {
+                  const d = String(digitsStr || '').replace(/\D/g, '');
+                  return d.length >= 14 && d.length <= 16;
+              };
+
               const uniqueContactsMap = new Map();
               for (const c of contactsArray) {
                   if (!c.phone && !c.whatsapp_jid) continue;
@@ -1311,16 +1452,57 @@ class EventProcessor {
                   if (!rawPhone) continue;
 
                   const currentTenant = c.tenant_id || '00000000-0000-0000-0000-000000000000';
-                  let ex = existingMap.get(`${currentTenant}_${rawPhone}`) || (c.whatsapp_jid ? existingMap.get(`${currentTenant}_${c.whatsapp_jid}`) : null);
-                  if (!ex) {
+                  const isIncomingPureLid = Boolean(c.whatsapp_jid && c.whatsapp_jid.endsWith('@lid'));
+                  const lidDigits = c.original_lid_jid ? c.original_lid_jid.split('@')[0].replace(/\D/g, '') : (isIncomingPureLid ? rawPhone.replace(/\D/g, '') : '');
+                  const lidJidCanonical = lidDigits ? `${lidDigits}@lid` : null;
+
+                  let exByPhone = existingMap.get(`${currentTenant}_${rawPhone}`) || (c.whatsapp_jid ? existingMap.get(`${currentTenant}_${c.whatsapp_jid}`) : null);
+                  if (!exByPhone && !isIncomingPureLid) {
                       const vars = getBrPhoneVariations(rawPhone);
                       for (const v of vars) {
-                          ex = existingMap.get(`${currentTenant}_${v}`);
-                          if (ex) break;
+                          exByPhone = existingMap.get(`${currentTenant}_${v}`);
+                          if (exByPhone) break;
                       }
                   }
 
-                  const targetPhone = ex?.phone || rawPhone;
+                  let exByLid = null;
+                  if (lidDigits) {
+                      exByLid =
+                          existingMap.get(`${currentTenant}_${lidDigits}`) ||
+                          existingMap.get(`${currentTenant}_${lidDigits}@lid`) ||
+                          existingMap.get(`${currentTenant}_${lidDigits}@s.whatsapp.net`) ||
+                          null;
+                  }
+
+                  // Auto-cura de contato existente que tinha LID de 14-16 dígitos gravado em phone/whatsapp_jid e agora descobriu telefone real
+                  let ex = exByPhone;
+                  let shouldHealLidContactToRealPhone = false;
+                  if (!isIncomingPureLid && !exByPhone && exByLid && !isDisguisedLidDigits(rawPhone)) {
+                      const oldWasLid =
+                          exByLid.phone === lidDigits ||
+                          isDisguisedLidDigits(exByLid.phone) ||
+                          String(exByLid.whatsapp_jid || '').endsWith('@lid') ||
+                          exByLid.whatsapp_jid === `${lidDigits}@s.whatsapp.net`;
+                      if (oldWasLid) {
+                          ex = exByLid;
+                          shouldHealLidContactToRealPhone = true;
+                      }
+                  } else if (isIncomingPureLid && !ex && exByLid) {
+                      ex = exByLid;
+                  }
+
+                  let targetPhone = rawPhone;
+                  if (ex?.phone) {
+                      if (shouldHealLidContactToRealPhone) {
+                          targetPhone = rawPhone;
+                      } else if (isIncomingPureLid && !isDisguisedLidDigits(ex.phone) && ex.phone !== lidDigits) {
+                          // Se o contato no banco já possuía telefone real conhecido, preserva o telefone real (Seção 6.C)
+                          targetPhone = ex.phone;
+                      } else {
+                          targetPhone = ex.phone;
+                      }
+                  }
+
                   const key = `${currentTenant}_${targetPhone}`;
 
                   if (!uniqueContactsMap.has(key)) {
@@ -1331,8 +1513,19 @@ class EventProcessor {
                       } else {
                           finalName = resolveBatchContactName(ex, c.name, targetPhone);
                       }
+
                       let finalJid = c.whatsapp_jid;
-                      if (!finalJid || finalJid.endsWith('@lid')) {
+                      if (isGroupContact) {
+                          finalJid = finalJid || `${targetPhone}@g.us`;
+                      } else if (isIncomingPureLid) {
+                          // Se já conhecíamos um telefone real no contato existente, preserva @s.whatsapp.net (Seção 6.C);
+                          // caso contrário (cliente @lid puro com número oculto pela Meta), mantém @lid sem fabricar @s.whatsapp.net falso!
+                          if (ex?.phone && !isDisguisedLidDigits(ex.phone) && ex.phone !== lidDigits) {
+                              finalJid = `${ex.phone}@s.whatsapp.net`;
+                          } else {
+                              finalJid = lidJidCanonical || `${targetPhone}@lid`;
+                          }
+                      } else if (!finalJid || finalJid.endsWith('@lid')) {
                           finalJid = `${targetPhone}@s.whatsapp.net`;
                       }
 
@@ -1340,6 +1533,11 @@ class EventProcessor {
                       const rawId = ex?.id || (c.id && typeof c.id === 'string' && !c.id.includes('_') && c.id.length > 20 ? c.id : null);
                       const strId = rawId ? String(rawId).trim() : '';
                       const contactId = (strId && strId !== 'null' && strId !== 'undefined' && validUuidRegex.test(strId)) ? strId : crypto.randomUUID();
+
+                      const existingMeta = (ex?.metadata && typeof ex.metadata === 'object') ? ex.metadata : null;
+                      const contactMetadata = lidJidCanonical
+                          ? { ...(existingMeta || {}), lid_jid: lidJidCanonical }
+                          : existingMeta;
 
                       uniqueContactsMap.set(key, {
                           id: contactId,
@@ -1349,6 +1547,8 @@ class EventProcessor {
                           whatsapp_jid: finalJid,
                           instance_id: c.instance_id || ex?.instance_id || null,
                           is_existing: Boolean(ex && ex.id),
+                          _healed_from_lid: shouldHealLidContactToRealPhone ? lidDigits : null,
+                          ...(contactMetadata && EventProcessor._contactsSupportsMetadata !== false ? { metadata: contactMetadata } : {}),
                           ...(ex ? {
                               custom_name: ex.custom_name || null,
                               company_ids: ex.company_ids || [],
@@ -1367,9 +1567,31 @@ class EventProcessor {
               const contactsToUpdate = [];
               const contactsToInsert = [];
 
+              const stripUnsupportedContactMetadata = (rows) => rows.map(({ metadata, ...rest }) => rest);
+              const isMissingMetadataColumnErr = (err) => Boolean(
+                  err && (
+                      err.code === 'PGRST204' ||
+                      String(err.message || '').includes("'metadata'") ||
+                      String(err.message || '').includes('column "metadata"')
+                  )
+              );
+
               for (const item of allContactsToProcess) {
-                  const { is_existing, ...contactPayload } = item;
+                  const { is_existing, _healed_from_lid, ...contactPayload } = item;
                   if (is_existing) {
+                      if (_healed_from_lid) {
+                          // Garante que não há outro contato no mesmo tenant com aquele phone antes de curar (evita 23505 unique constraint)
+                          const { data: colliding } = await supabase
+                              .from('contacts')
+                              .select('id')
+                              .eq('tenant_id', contactPayload.tenant_id)
+                              .eq('phone', contactPayload.phone)
+                              .neq('id', contactPayload.id)
+                              .limit(1);
+                          if (Array.isArray(colliding) && colliding.length > 0) {
+                              contactPayload.phone = _healed_from_lid;
+                          }
+                      }
                       contactsToUpdate.push(contactPayload);
                   } else {
                       contactsToInsert.push(contactPayload);
@@ -1380,22 +1602,42 @@ class EventProcessor {
 
               // 1. Atualizar contatos que já existem (onConflict por 'id' garante que NUNCA altera a primary key e evita erro 23503)
               if (contactsToUpdate.length > 0) {
-                  const { data: resUp, error: errUp } = await supabase.from('contacts')
-                      .upsert(contactsToUpdate, { onConflict: 'id' })
+                  let payloadUp = EventProcessor._contactsSupportsMetadata === false
+                      ? stripUnsupportedContactMetadata(contactsToUpdate)
+                      : contactsToUpdate;
+                  let { data: resUp, error: errUp } = await supabase.from('contacts')
+                      .upsert(payloadUp, { onConflict: 'id' })
                       .select('id, tenant_id, phone, whatsapp_jid');
+                  if (errUp && isMissingMetadataColumnErr(errUp)) {
+                      EventProcessor._contactsSupportsMetadata = false;
+                      payloadUp = stripUnsupportedContactMetadata(contactsToUpdate);
+                      ({ data: resUp, error: errUp } = await supabase.from('contacts')
+                          .upsert(payloadUp, { onConflict: 'id' })
+                          .select('id, tenant_id, phone, whatsapp_jid'));
+                  }
                   if (!errUp && resUp) {
                       upsertedContacts.push(...resUp);
                   } else {
                       // Se falhar em lote, preserva referências conhecidas
-                      upsertedContacts.push(...contactsToUpdate);
+                      upsertedContacts.push(...payloadUp);
                   }
               }
 
               // 2. Inserir novos contatos (onConflict por 'tenant_id, phone' cria ou ignora sem colidir)
               if (contactsToInsert.length > 0) {
-                  const { data: resIns, error: errIns } = await supabase.from('contacts')
-                      .upsert(contactsToInsert, { onConflict: 'tenant_id, phone', ignoreDuplicates: false })
+                  let payloadIns = EventProcessor._contactsSupportsMetadata === false
+                      ? stripUnsupportedContactMetadata(contactsToInsert)
+                      : contactsToInsert;
+                  let { data: resIns, error: errIns } = await supabase.from('contacts')
+                      .upsert(payloadIns, { onConflict: 'tenant_id, phone', ignoreDuplicates: false })
                       .select('id, tenant_id, phone, whatsapp_jid');
+                  if (errIns && isMissingMetadataColumnErr(errIns)) {
+                      EventProcessor._contactsSupportsMetadata = false;
+                      payloadIns = stripUnsupportedContactMetadata(contactsToInsert);
+                      ({ data: resIns, error: errIns } = await supabase.from('contacts')
+                          .upsert(payloadIns, { onConflict: 'tenant_id, phone', ignoreDuplicates: false })
+                          .select('id, tenant_id, phone, whatsapp_jid'));
+                  }
                   
                   if (!errIns && resIns) {
                       upsertedContacts.push(...resIns);
@@ -1478,6 +1720,12 @@ class EventProcessor {
                  const vars = getBrPhoneVariations(c.phone);
                  for (const v of vars) {
                      contactIdMap.set(`${c.tenant_id}_${v}`, c.id);
+                 }
+             }
+             for (const item of allContactsToProcess) {
+                 if (item._healed_from_lid && item.id) {
+                     contactIdMap.set(`${item.tenant_id}_${item._healed_from_lid}`, item.id);
+                     contactIdMap.set(`${item.tenant_id}_${item._healed_from_lid}@lid`, item.id);
                  }
              }
 
@@ -2090,9 +2338,30 @@ class EventProcessor {
              }));
              
              // 4. INSERE TODAS AS MENSAGENS NUM CHUTE SÓ (COM DEDUPLICAÇÃO INTRA-LOTE E PRÉ-FILTRAGEM DE IDEMPOTÊNCIA)
+             const mapRawProtoStatus = (rawSt) => {
+                 if (rawSt === 4 || rawSt === 5 || rawSt === 'READ' || rawSt === 'PLAYED') return 'read';
+                 if (rawSt === 3 || rawSt === 'DELIVERY_ACK') return 'delivered';
+                 if (rawSt === 0 || rawSt === 'ERROR') return 'error';
+                 if (rawSt === 2 || rawSt === 'SERVER_ACK') return 'SERVER_ACK';
+                 return null;
+             };
              const mappedMessages = activeBatch.map(b => {
-                 const pendingStatus = this.pendingStatuses?.get(b.rawMsg.key.id)?.status;
-                 const defaultStatus = b.direction === 'inbound' ? 'received' : 'SERVER_ACK';
+                 const pendingEntry = this.pendingStatuses?.get(b.rawMsg.key.id);
+                 const pendingStatus = pendingEntry?.status;
+                 let finalOutboundStatus = 'SERVER_ACK';
+                 if (b.direction !== 'inbound') {
+                     const rawProtoSt = mapRawProtoStatus(b.rawMsg?.status);
+                     if (rawProtoSt && shouldAcceptStatusTransition(finalOutboundStatus, rawProtoSt)) {
+                         finalOutboundStatus = rawProtoSt;
+                     }
+                     if (pendingStatus && shouldAcceptStatusTransition(finalOutboundStatus, pendingStatus)) {
+                         finalOutboundStatus = pendingStatus;
+                     }
+                 }
+                 const finalRowStatus = b.direction === 'inbound' ? 'received' : finalOutboundStatus;
+                 const enrichedRawPayload = (finalRowStatus === 'error' && pendingEntry?.errorMeta && b.rawMsg && typeof b.rawMsg === 'object')
+                     ? { ...b.rawMsg, ...pendingEntry.errorMeta, metadata: { ...(b.rawMsg.metadata || {}), ...pendingEntry.errorMeta } }
+                     : b.rawMsg;
                  
                  return {
                      tenant_id: b.tenantId,
@@ -2100,12 +2369,12 @@ class EventProcessor {
                      conversation_id: b.conversationId,
                      direction: b.direction,
                      message_type: b.msgType,
-                     status: pendingStatus || defaultStatus,
+                     status: finalRowStatus,
                      text_content: b.textMessage,
                      whatsapp_message_id: b.rawMsg.key.id,
                      sender_type: b.senderType,
                      timestamp: b.timestamp.toISOString(),
-                     raw_payload: b.rawMsg,
+                     raw_payload: enrichedRawPayload,
                      media_url: b.mediaUrl || null,
                      media_metadata: b.mediaMetadata || null
                  };
@@ -2318,7 +2587,7 @@ class EventProcessor {
                  }
                  
                  // Puxa a foto do perfil assincronamente com cache de 6h em RAM (evita roundtrips na Meta e no Supabase a cada mensagem)
-                 if(b.sock && b.jid && !b.jid.includes('@g.us')) {
+                 if(b.sock && typeof b.sock.profilePictureUrl === 'function' && b.jid && !b.jid.includes('@g.us')) {
                      const picKey = `${b.tenantId}_${b.jid}`;
                      const lastPicFetch = this.profilePicCache?.get(picKey) || 0;
                      if (!fetchedPictures.has(picKey) && (Date.now() - lastPicFetch > 6 * 60 * 60 * 1000)) {
@@ -3324,15 +3593,37 @@ class EventProcessor {
         return extractTypeFromMessage(msg);
     }
 
+    async _safeUpdateMessageWithMetadata(rowId, baseUpdatePayload, metadataObj) {
+        if (!rowId) return;
+        if (metadataObj && EventProcessor._messagesSupportsMetadata !== false) {
+            const { error } = await supabase
+                .from('messages')
+                .update({ ...baseUpdatePayload, metadata: metadataObj })
+                .eq('id', rowId);
+            if (!error) return;
+            if (
+                error.code === 'PGRST204' ||
+                String(error.message || '').includes("'metadata'") ||
+                String(error.message || '').includes('column "metadata"')
+            ) {
+                EventProcessor._messagesSupportsMetadata = false;
+            } else {
+                return;
+            }
+        }
+        await supabase.from('messages').update(baseUpdatePayload).eq('id', rowId);
+    }
+
     applyOutboundStatusUpdate(tenantId, instanceId, messageId, newStatus) {
         if (!messageId || !newStatus) return false;
+        const effectiveMsgId = this.editTargetMap?.get(messageId) || messageId;
         // Only advance forward; rejects delayed SERVER_ACK / duplicate receipts cleanly
-        if (!this.updatePendingStatus(messageId, newStatus)) {
+        if (!this.updatePendingStatus(effectiveMsgId, newStatus)) {
             return false;
         }
-        this.queueStatusUpdate(tenantId, instanceId, messageId, newStatus);
+        this.queueStatusUpdate(tenantId, instanceId, effectiveMsgId, newStatus);
         realtime.publishInboxEvent(tenantId, 'message.update', {
-            whatsapp_message_id: messageId,
+            whatsapp_message_id: effectiveMsgId,
             status: newStatus
         }).catch(() => {});
         return true;
@@ -3359,9 +3650,9 @@ class EventProcessor {
                     continue;
                 }
 
-                // Type mapeia para read, se não for, consideramos delivered.
+                // Type mapeia para read/played, se não for, consideramos delivered.
                 let newStatus = 'delivered';
-                if (update.receipt?.type === 'read' || update.receipt?.type === 'read-self') {
+                if (update.receipt?.type === 'read' || update.receipt?.type === 'read-self' || update.receipt?.type === 'played') {
                     newStatus = 'read';
                 }
 
@@ -3390,29 +3681,61 @@ class EventProcessor {
 
                 // WAMessageStatus enum: 
                 // 0 = ERROR, 2 = SERVER_ACK, 3 = DELIVERY_ACK, 4 = READ, 5 = PLAYED
+                const isNackError = update.status === 0 || update.status === 'ERROR' || Boolean(update.error);
+                if (isNackError) {
+                    const rawStubCode = Array.isArray(update.messageStubParameters) ? update.messageStubParameters[0] : null;
+                    const errCode = String(rawStubCode || update.error || '0').trim();
+                    const friendlyPtBrReason = formatWhatsappNackReasonPtBr(errCode);
+
+                    try {
+                        outboundDedupGuard?.invalidate?.({ instanceId, messageId: key.id });
+                    } catch {}
+
+                    recordStructuredEvent({
+                        event: 'BAILEYS_MESSAGE_NACK',
+                        instanceId,
+                        whatsappMessageId: key.id,
+                        direction: 'outbound',
+                        details: { errCode, remoteJid: key.remoteJid }
+                    });
+
+                    if (!this.ack463RetriedIds) this.ack463RetriedIds = new Set();
+                    if (!this.ack463IsRetryId) this.ack463IsRetryId = new Set();
+
+                    const alreadyRetried463 = this.ack463RetriedIds.has(key.id) || this.ack463IsRetryId.has(key.id);
+                    if (errCode === '463' && !alreadyRetried463) {
+                        this.ack463RetriedIds.add(key.id);
+                        setTimeout(() => this.ack463RetriedIds?.delete(key.id), 5 * 60 * 1000).unref?.();
+                        console.warn(`[EventProcessor] NACK 463 detectado para mensagem ${key.id} (JID: ${key.remoteJid}). Iniciando retry inteligente único...`);
+                        this.handleAckError463Retry(tenantId, instanceId, sock, key, friendlyPtBrReason)
+                            .then(async (recovered) => {
+                                if (!recovered) {
+                                    await this.markOutboundMessageAsError(tenantId, instanceId, key, '463', friendlyPtBrReason);
+                                }
+                            })
+                            .catch(async (retryErr) => {
+                                console.error(`[EventProcessor] Exceção no retry 463 para ${key.id}:`, retryErr?.message || retryErr);
+                                await this.markOutboundMessageAsError(tenantId, instanceId, key, '463', friendlyPtBrReason);
+                            });
+                    } else {
+                        console.warn(`[EventProcessor] NACK definitivo (${errCode}) para mensagem ${key.id} (JID: ${key.remoteJid}). Marcando status='error'.`);
+                        await this.markOutboundMessageAsError(tenantId, instanceId, key, errCode, friendlyPtBrReason);
+                    }
+                    continue;
+                }
+
                 let newStatus = null;
-                if (update.status === 2) newStatus = 'SERVER_ACK';
-                if (update.status === 3) newStatus = 'delivered';
-                if (update.status === 4 || update.status === 5) newStatus = 'read';
+                if (update.status === 2 || update.status === 'SERVER_ACK') newStatus = 'SERVER_ACK';
+                if (update.status === 3 || update.status === 'DELIVERY_ACK') newStatus = 'delivered';
+                if (update.status === 4 || update.status === 5 || update.status === 'READ' || update.status === 'PLAYED') newStatus = 'read';
 
                 if (newStatus) {
                     recordStructuredEvent({
                         event: 'BAILEYS_MESSAGE_RECEIPT', instanceId,
                         whatsappMessageId: key.id, direction: 'outbound',
-                        details: { status: newStatus, source: 'messages.update' }
+                        details: { status: newStatus, source: 'messages.update', remoteJid: key.remoteJid }
                     });
                     this.applyOutboundStatusUpdate(tenantId, instanceId, key.id, newStatus);
-                } else {
-                    const is463Error = (update.messageStubParameters && update.messageStubParameters[0] === '463') || (update.error === '463') || (update.error && String(update.error).includes('463'));
-                    if (is463Error && key?.id) {
-                        if (!this.ack463RetriedIds) this.ack463RetriedIds = new Set();
-                        if (!this.ack463RetriedIds.has(key.id)) {
-                            this.ack463RetriedIds.add(key.id);
-                            setTimeout(() => this.ack463RetriedIds.delete(key.id), 60000);
-                            console.warn(`[EventProcessor] ACK error 463 detectado para mensagem ${key.id} (JID: ${key.remoteJid}). Iniciando retry único...`);
-                            this.handleAckError463Retry(tenantId, instanceId, sock, key).catch(console.error);
-                        }
-                    }
                 }
             }
         } catch (e) {
@@ -3420,133 +3743,413 @@ class EventProcessor {
         }
     }
 
-    async handleAckError463Retry(tenantId, instanceId, sock, key) {
-        if (!key || !key.id || !key.remoteJid || key.remoteJid.endsWith('@g.us')) return;
-
-        const rawJid = key.remoteJid;
-        const phone = rawJid.split('@')[0].split(':')[0];
-
-        // Cooldown defensivo por telefone para evitar tempestade de expurgo de chaves
-        if (!this.ack463PhoneCooldown) this.ack463PhoneCooldown = new Map();
-        const now = Date.now();
-        const lastPurge = this.ack463PhoneCooldown.get(phone) || 0;
-        if (now - lastPurge < 30000) {
-            console.log(`[EventProcessor] Cooldown ativo para expurgo de sessão 463 do número ${phone}. Ignorando expurgo redundante.`);
-            return;
+    async markOutboundMessageAsError(tenantId, instanceId, key, errCode, friendlyPtBrReason) {
+        if (!key?.id) return false;
+        const targetWaId = this.editTargetMap?.get(key.id) || key.id;
+        const parentDbId = this.ack463RetryParentMap?.get(key.id) || null;
+        const existingPending = this.pendingStatuses?.get(targetWaId);
+        if (existingPending && !shouldAcceptStatusTransition(existingPending.status, 'error')) {
+            return false; // Nunca rebaixa mensagem já entregue ou lida
         }
-        this.ack463PhoneCooldown.set(phone, now);
 
-        console.log(`[EventProcessor] ACK 463 detectado para ${phone} (Msg ID: ${key.id}). Purgando sessão Signal obsoleta...`);
+        const failedAt = new Date().toISOString();
+        const errorMeta = {
+            delivery_error_code: String(errCode || '0'),
+            error_message: friendlyPtBrReason || formatWhatsappNackReasonPtBr(errCode),
+            failed_at: failedAt
+        };
 
-        // 1. Purga as chaves de sessão Signal com problema do memCache e do Supabase (wa_auth_keys)
-        if (sock && sock.authState && sock.authState.keys && typeof sock.authState.keys.set === 'function') {
-            const getBrPhoneVariations = (phoneStr) => {
-                if (!phoneStr) return [];
-                const clean = String(phoneStr).replace(/\D/g, '');
-                if (!clean) return [];
-                const res = [clean];
-                if (clean.startsWith('55') && clean.length === 13 && clean.charAt(4) === '9') {
-                    res.push(clean.substring(0, 4) + clean.substring(5));
-                } else if (clean.startsWith('55') && clean.length === 12) {
-                    res.push(clean.substring(0, 4) + '9' + clean.substring(4));
+        let dbMsg = null;
+        try {
+            let query = supabase
+                .from('messages')
+                .select('id, tenant_id, instance_id, whatsapp_message_id, direction, status, raw_payload')
+                .eq('whatsapp_message_id', targetWaId);
+            if (instanceId) query = query.eq('instance_id', instanceId);
+            const { data: rows } = await query.limit(5);
+            if (Array.isArray(rows) && rows.length > 0) {
+                dbMsg = rows.find((r) => r.direction !== 'inbound') || rows[0];
+            } else if (parentDbId) {
+                const { data: parentRow } = await supabase
+                    .from('messages')
+                    .select('id, tenant_id, instance_id, whatsapp_message_id, direction, status, raw_payload')
+                    .eq('id', parentDbId)
+                    .maybeSingle();
+                if (parentRow) dbMsg = parentRow;
+            }
+        } catch (lookupErr) {
+            console.warn(`[EventProcessor] Aviso ao buscar mensagem ${targetWaId} para marcar NACK:`, lookupErr?.message || lookupErr);
+        }
+
+        if (dbMsg) {
+            if (!shouldAcceptStatusTransition(dbMsg.status, 'error')) {
+                return false; // Proteção absoluta: nunca rebaixa delivered/read para error
+            }
+            this.updatePendingStatus(targetWaId, 'error', { errorMeta });
+            this.statusUpdateQueue.delete(targetWaId);
+
+            const updatedRawPayload = {
+                ...(dbMsg.raw_payload && typeof dbMsg.raw_payload === 'object' ? dbMsg.raw_payload : {}),
+                ...errorMeta,
+                metadata: {
+                    ...((dbMsg.raw_payload?.metadata && typeof dbMsg.raw_payload.metadata === 'object') ? dbMsg.raw_payload.metadata : {}),
+                    ...errorMeta
                 }
-                return Array.from(new Set(res));
             };
 
-            const vars = getBrPhoneVariations(phone);
-            const sessionPurgeObj = {};
-            sessionPurgeObj[rawJid] = null;
-            sessionPurgeObj[`${phone}@s.whatsapp.net`] = null;
-            sessionPurgeObj[`${phone}:0@s.whatsapp.net`] = null;
-            for (const v of vars) {
-                sessionPurgeObj[`${v}@s.whatsapp.net`] = null;
-                sessionPurgeObj[`${v}:0@s.whatsapp.net`] = null;
+            await this._safeUpdateMessageWithMetadata(dbMsg.id, {
+                status: 'error',
+                raw_payload: updatedRawPayload,
+                updated_at: failedAt
+            }, errorMeta);
+
+            const effectiveTenant = dbMsg.tenant_id || tenantId;
+            if (effectiveTenant) {
+                await realtime.publishInboxEvent(effectiveTenant, 'message.update', {
+                    id: dbMsg.id,
+                    whatsapp_message_id: dbMsg.whatsapp_message_id || targetWaId,
+                    status: 'error',
+                    errorMessage: errorMeta.error_message,
+                    error_message: errorMeta.error_message,
+                    delivery_error_code: errorMeta.delivery_error_code,
+                    metadata: errorMeta,
+                    raw_payload: updatedRawPayload
+                }).catch(() => {});
+            }
+            return true;
+        }
+
+        // Mensagem ainda na fila de inserção (race condition): registra em pendingStatuses + statusUpdateQueue e emite broadcast imediato
+        this.updatePendingStatus(targetWaId, 'error', { errorMeta });
+        this.queueStatusUpdate(tenantId, instanceId, targetWaId, 'error', { errorMeta });
+        if (tenantId) {
+            await realtime.publishInboxEvent(tenantId, 'message.update', {
+                whatsapp_message_id: targetWaId,
+                status: 'error',
+                errorMessage: errorMeta.error_message,
+                error_message: errorMeta.error_message,
+                delivery_error_code: errorMeta.delivery_error_code,
+                metadata: errorMeta
+            }).catch(() => {});
+        }
+        return true;
+    }
+
+    async _resolveLidAndPnForRetry(instanceId, sock, rawJid) {
+        const cleanUser = String(rawJid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        const isIncomingLid = String(rawJid || '').includes('@lid');
+        let lidDigits = isIncomingLid ? cleanUser : null;
+        let pnDigits = !isIncomingLid && cleanUser.length >= 10 && cleanUser.length <= 13 ? cleanUser : null;
+
+        if (isIncomingLid && lidDigits) {
+            const resolvedPnJid = await this.resolveLidToPhone(instanceId, `${lidDigits}@lid`, sock, true).catch(() => null);
+            if (resolvedPnJid) {
+                pnDigits = resolvedPnJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+            }
+        } else if (pnDigits) {
+            try {
+                if (typeof sock?.authState?.keys?.get === 'function') {
+                    const variants = getBrPhoneVariations(pnDigits);
+                    const mapRes = await sock.authState.keys.get('lid-mapping', variants);
+                    for (const v of variants) {
+                        if (mapRes?.[v]) {
+                            lidDigits = String(mapRes[v]).split('@')[0].split(':')[0].replace(/\D/g, '');
+                            if (lidDigits) break;
+                        }
+                    }
+                }
+            } catch {}
+            if (!lidDigits) {
+                const memCache = sessionCaches.get(instanceId);
+                if (memCache) {
+                    for (const v of getBrPhoneVariations(pnDigits)) {
+                        const mapped = memCache.get(`lid-mapping-${v}`);
+                        if (mapped) {
+                            lidDigits = String(mapped).split('@')[0].split(':')[0].replace(/\D/g, '');
+                            if (lidDigits) break;
+                        }
+                    }
+                }
+            }
+            if (!lidDigits && typeof sock?.signalRepository?.lidMapping?.getLIDForPN === 'function') {
+                try {
+                    const lidJid = await sock.signalRepository.lidMapping.getLIDForPN(`${pnDigits}@s.whatsapp.net`);
+                    if (lidJid) {
+                        lidDigits = String(lidJid).split('@')[0].split(':')[0].replace(/\D/g, '');
+                    }
+                } catch {}
+            }
+        }
+
+        return {
+            pnDigits,
+            pnJid: pnDigits ? `${pnDigits}@s.whatsapp.net` : null,
+            lidDigits,
+            lidJid: lidDigits ? `${lidDigits}@lid` : null
+        };
+    }
+
+    async handleAckError463Retry(tenantId, instanceId, sock, key) {
+        if (!key || !key.id || !key.remoteJid || key.remoteJid.endsWith('@g.us')) return false;
+
+        const rawJid = key.remoteJid;
+        let { pnDigits, pnJid, lidDigits, lidJid } = await this._resolveLidAndPnForRetry(instanceId, sock, rawJid);
+        const cooldownKey = lidDigits || pnDigits || rawJid.split('@')[0].split(':')[0];
+
+        // 1. Cooldown defensivo APENAS para expurgo de chaves Signal (NUNCA aborta o retry da mensagem!)
+        if (!this.ack463PhoneCooldown) this.ack463PhoneCooldown = new Map();
+        const now = Date.now();
+        const lastPurge = this.ack463PhoneCooldown.get(cooldownKey) || 0;
+        if (now - lastPurge >= 30000 && sock?.authState?.keys && typeof sock.authState.keys.set === 'function') {
+            this.ack463PhoneCooldown.set(cooldownKey, now);
+            const sessionPurgeObj = { [rawJid]: null };
+            if (pnDigits) {
+                for (const v of getBrPhoneVariations(pnDigits)) {
+                    sessionPurgeObj[`${v}@s.whatsapp.net`] = null;
+                    sessionPurgeObj[`${v}:0@s.whatsapp.net`] = null;
+                }
+            }
+            if (lidDigits) {
+                sessionPurgeObj[`${lidDigits}@lid`] = null;
+                sessionPurgeObj[`${lidDigits}:0@lid`] = null;
             }
             try {
                 await sock.authState.keys.set({ session: sessionPurgeObj });
-                console.log(`[EventProcessor] ACK 463: Chaves de sessão obsoletas para ${phone} foram purgadas do memCache e DB.`);
+                console.log(`[EventProcessor] ACK 463: Chaves de sessão Signal obsoletas purgadas para ${cooldownKey}.`);
             } catch (pErr) {
                 console.warn(`[EventProcessor] Aviso ao purgar chaves 463:`, pErr.message);
             }
         }
 
-        // 2. Localiza o texto da mensagem no banco (messages ou wa_outgoing_messages)
-        let bodyText = null;
-        let retrySendOptions = { isAutomation: true, skipDelay: true };
-        const isUuidKey = typeof key.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key.id);
+        // 2. Aguarda 2200ms para o issuePrivacyTokens assíncrono do Baileys concluir e gravar o tctoken + hidrata via onWhatsApp(pnJid)
+        const waitMs = Number.isFinite(Number(this.ack463RetryDelayMs)) ? Math.max(0, Number(this.ack463RetryDelayMs)) : 2200;
+        if (waitMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+
+        if (pnJid && typeof sock?.onWhatsApp === 'function') {
+            try {
+                let waTimer;
+                await Promise.race([
+                    sock.onWhatsApp(pnJid),
+                    new Promise((resolve) => { waTimer = setTimeout(resolve, 2500); })
+                ]).finally(() => clearTimeout(waTimer));
+                if (!lidJid) {
+                    const refreshed = await this._resolveLidAndPnForRetry(instanceId, sock, pnJid);
+                    if (refreshed.lidJid) {
+                        lidDigits = refreshed.lidDigits;
+                        lidJid = refreshed.lidJid;
+                    }
+                }
+            } catch {}
+        }
+
+        // 3. Localiza a mensagem original e reconstrói o payload REAL (texto ou mídia/áudio/PDF — JAMAIS envia "🎵 Áudio" / "📄 Documento"!)
+        const isUuidKey = typeof key.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key.id);
         let msgLookupQuery = supabase
             .from('messages')
-            .select('text_content, sender_type, raw_payload')
+            .select('id, tenant_id, message_type, text_content, media_url, media_metadata, sender_type, status, raw_payload')
             .eq('instance_id', instanceId);
         msgLookupQuery = isUuidKey
             ? msgLookupQuery.or(`whatsapp_message_id.eq.${key.id},id.eq.${key.id}`)
             : msgLookupQuery.eq('whatsapp_message_id', key.id);
         const { data: dbMsg } = await msgLookupQuery.maybeSingle();
 
-        if (dbMsg && dbMsg.text_content) {
-            bodyText = dbMsg.text_content;
-            if (dbMsg.sender_type === 'bot') {
-                retrySendOptions = {
-                    isBot: true,
-                    botName: dbMsg.raw_payload?.bot_name || 'Luna IA',
-                    botId: dbMsg.raw_payload?.bot_id || null,
-                    skipDelay: true
-                };
-            } else if (dbMsg.sender_type === 'human') {
-                retrySendOptions = {
-                    isHuman: true,
-                    operatorName: dbMsg.raw_payload?.operator_name || null,
-                    operatorId: dbMsg.raw_payload?.operator_id || null,
-                    skipDelay: true
-                };
+        if (dbMsg && !shouldAcceptStatusTransition(dbMsg.status, 'error')) {
+            // Se enquanto aguardávamos 2.2s a mensagem já foi confirmada como delivered/read, não reenvia
+            return true;
+        }
+
+        let retrySendOptions = { isAutomation: true, skipDelay: true, skipResolveJid: true, maxAttempts: 1 };
+        if (dbMsg?.sender_type === 'bot') {
+            retrySendOptions = {
+                isBot: true,
+                botName: dbMsg.raw_payload?.bot_name || 'Luna IA',
+                botId: dbMsg.raw_payload?.bot_id || null,
+                skipDelay: true,
+                skipResolveJid: true,
+                maxAttempts: 1
+            };
+        } else if (dbMsg?.sender_type === 'human') {
+            retrySendOptions = {
+                isHuman: true,
+                operatorName: dbMsg.raw_payload?.operator_name || null,
+                operatorId: dbMsg.raw_payload?.operator_id || null,
+                skipDelay: true,
+                skipResolveJid: true,
+                maxAttempts: 1
+            };
+        }
+
+        let protoMsg = null;
+        try {
+            const { default: sessionManager } = await import('../session-manager/index.js');
+            if (typeof sessionManager?.getMessage === 'function') {
+                protoMsg = await sessionManager.getMessage({ ...key, instanceId });
             }
-        } else {
-            const { data: outMsg } = await supabase
+        } catch {}
+        if (!protoMsg && dbMsg?.raw_payload?.message) {
+            protoMsg = reviveAuthData(dbMsg.raw_payload.message);
+        }
+
+        let outMsg = null;
+        if (!dbMsg) {
+            const cleanLookupPhone = pnDigits || lidDigits || rawJid.split('@')[0].split(':')[0];
+            const { data: foundOut } = await supabase
                 .from('wa_outgoing_messages')
-                .select('body, priority, options')
+                .select('message_type, body, media_url, priority, options')
                 .eq('instance_id', instanceId)
-                .or(`chat_jid.eq.${rawJid},chat_jid.like.%${phone}%`)
+                .or(`chat_jid.eq.${rawJid},chat_jid.like.%${cleanLookupPhone}%`)
                 .order('created_at', { ascending: false })
                 .limit(1)
                 .maybeSingle();
-            if (outMsg && outMsg.body) {
-                bodyText = outMsg.body;
-                if (outMsg.options?.isBot || outMsg.options?.senderType === 'bot') {
-                    retrySendOptions = {
-                        isBot: true,
-                        botName: outMsg.options?.botName || 'Luna IA',
-                        botId: outMsg.options?.botId || null,
-                        skipDelay: true
-                    };
+            outMsg = foundOut || null;
+            if (outMsg?.options?.isBot || outMsg?.options?.senderType === 'bot') {
+                retrySendOptions = {
+                    isBot: true,
+                    botName: outMsg.options?.botName || 'Luna IA',
+                    botId: outMsg.options?.botId || null,
+                    skipDelay: true,
+                    skipResolveJid: true,
+                    maxAttempts: 1
+                };
+            }
+        }
+
+        const msgType = dbMsg?.message_type ||
+            outMsg?.options?.messageType ||
+            (outMsg?.message_type && outMsg.message_type !== 'media' ? outMsg.message_type : null) ||
+            (protoMsg ? extractTypeFromMessage({ message: protoMsg }) : 'text');
+        const isMediaMessage = ['audio', 'image', 'video', 'document', 'sticker'].includes(msgType) ||
+            isDefaultMediaPlaceholderText(dbMsg?.text_content);
+
+        let retryPayload = null;
+        let canRelayProtoDirectly = false;
+
+        if (isMediaMessage) {
+            const cachedAudio = EventProcessor.pendingAudioBufferCache?.get(key.id);
+            const mediaUrl = dbMsg?.media_url || EventProcessor.pendingMediaCache?.get(key.id) || outMsg?.media_url || null;
+            const rawCaption = dbMsg?.text_content || outMsg?.body || '';
+            const safeCaption = isDefaultMediaPlaceholderText(rawCaption) ? '' : rawCaption;
+            const mime = dbMsg?.media_metadata?.mime_type || outMsg?.options?.mimetype || undefined;
+            const fileName = dbMsg?.media_metadata?.file_name || outMsg?.options?.fileName || 'documento';
+
+            if (msgType === 'audio' && (cachedAudio?.buffer || mediaUrl)) {
+                retryPayload = {
+                    audio: cachedAudio?.buffer ? cachedAudio.buffer : { url: mediaUrl },
+                    mimetype: mime || 'audio/ogg; codecs=opus',
+                    ptt: dbMsg?.media_metadata?.is_voice_note !== false
+                };
+            } else if (msgType === 'image' && mediaUrl) {
+                retryPayload = {
+                    image: { url: mediaUrl },
+                    caption: safeCaption,
+                    ...(mime ? { mimetype: mime } : {})
+                };
+            } else if (msgType === 'video' && mediaUrl) {
+                retryPayload = {
+                    video: { url: mediaUrl },
+                    caption: dbMsg?.raw_payload?.ptv ? undefined : safeCaption,
+                    ...(mime ? { mimetype: mime } : {}),
+                    ...(dbMsg?.raw_payload?.ptv ? { ptv: true } : {})
+                };
+            } else if ((msgType === 'document' || (mediaUrl && msgType !== 'sticker')) && mediaUrl) {
+                retryPayload = {
+                    document: { url: mediaUrl },
+                    fileName,
+                    caption: safeCaption,
+                    mimetype: mime || 'application/pdf'
+                };
+            } else if (protoMsg && typeof sock?.relayMessage === 'function') {
+                const mediaSub = protoMsg.audioMessage || protoMsg.imageMessage || protoMsg.videoMessage || protoMsg.documentMessage || protoMsg.stickerMessage || protoMsg.ptvMessage;
+                if (mediaSub && (mediaSub.url || mediaSub.directPath) && mediaSub.mediaKey) {
+                    canRelayProtoDirectly = true;
                 }
             }
-        }
-
-        if (!bodyText) {
-            console.warn(`[EventProcessor] ACK 463: Texto da mensagem ${key.id} não foi encontrado no banco para re-envio.`);
-            return;
-        }
-
-        // 3. Re-dispara o envio com resolução de JID renovada e sessão Signal recém-criada preservando senderType
-        const sendFn = sock.originalSendMessage || sock.sendMessage;
-        if (typeof sendFn === 'function') {
-            let targetJid = rawJid;
-            try {
-                const { preRegisterOutboundMessage } = await import('../session-manager/outbound-dispatch-registry.js');
-                targetJid = await resolveTargetJid(sock, rawJid, tenantId);
-                const retryPayload = { text: bodyText };
-                const retryDispatch = preRegisterOutboundMessage({
-                    sock,
-                    instanceId,
-                    options: retrySendOptions,
-                    content: retryPayload,
-                    EventProcessor
-                });
-                const retryRes = await sendFn(targetJid, retryPayload, retryDispatch.options);
-                console.log(`[EventProcessor] ACK 463: Re-envio concluído com SUCESSO para ${targetJid}! Novo ID:`, retryRes?.key?.id);
-            } catch (retryErr) {
-                console.error(`[EventProcessor] Falha no re-envio ACK 463 para ${targetJid || rawJid}:`, retryErr.message);
+        } else {
+            const candidateText = protoMsg?.conversation ||
+                protoMsg?.extendedTextMessage?.text ||
+                (!isDefaultMediaPlaceholderText(dbMsg?.text_content) ? dbMsg?.text_content : '') ||
+                (!isDefaultMediaPlaceholderText(outMsg?.body) ? outMsg?.body : '');
+            if (candidateText && String(candidateText).trim()) {
+                retryPayload = { text: String(candidateText) };
             }
+        }
+
+        if (!retryPayload && !canRelayProtoDirectly) {
+            console.warn(`[EventProcessor] ACK 463: Payload real da mensagem ${key.id} (tipo=${msgType}) não pôde ser reconstruído com segurança. Marcando erro.`);
+            return false;
+        }
+
+        // 4. Se a instância possuir lid-mapping para o contato, envia o retry para ${lid}@lid!
+        let targetJid = lidJid;
+        if (!targetJid) {
+            try {
+                targetJid = await resolveTargetJid(sock, pnJid || rawJid, tenantId);
+            } catch {
+                targetJid = pnJid || rawJid;
+            }
+        }
+
+        const sendFn = typeof sock?.sendMessage === 'function'
+            ? sock.sendMessage.bind(sock)
+            : sock?.originalSendMessage;
+
+        try {
+            const { preRegisterOutboundMessage } = await import('../session-manager/outbound-dispatch-registry.js');
+            const retryDispatch = preRegisterOutboundMessage({
+                sock,
+                instanceId,
+                options: retrySendOptions,
+                content: retryPayload || {},
+                EventProcessor
+            });
+
+            // Pré-registra ID do retry para impedir bolha duplicada no /chat e bloquear 2º retry caso tome novo 463
+            if (retryDispatch.messageId) {
+                this.ack463IsRetryId.add(retryDispatch.messageId);
+                setTimeout(() => this.ack463IsRetryId?.delete(retryDispatch.messageId), 5 * 60 * 1000).unref?.();
+                if (dbMsg?.id) {
+                    this.ack463RetryParentMap.set(retryDispatch.messageId, dbMsg.id);
+                    setTimeout(() => this.ack463RetryParentMap?.delete(retryDispatch.messageId), 5 * 60 * 1000).unref?.();
+                }
+                const safeInst = instanceId || 'null_instance';
+                this.processedMessagesCache.set(`${safeInst}_${retryDispatch.messageId}`, Date.now());
+            }
+
+            let newRetryWaId = retryDispatch.messageId;
+            if (canRelayProtoDirectly && !retryPayload) {
+                await sock.relayMessage(targetJid, protoMsg, { messageId: retryDispatch.messageId });
+            } else {
+                if (typeof sendFn !== 'function') return false;
+                const retryRes = await sendFn(targetJid, retryPayload, retryDispatch.options);
+                if (retryRes?.key?.id) {
+                    newRetryWaId = retryRes.key.id;
+                    this.ack463IsRetryId.add(newRetryWaId);
+                    if (dbMsg?.id) {
+                        this.ack463RetryParentMap.set(newRetryWaId, dbMsg.id);
+                    }
+                    const safeInst = instanceId || 'null_instance';
+                    this.processedMessagesCache.set(`${safeInst}_${newRetryWaId}`, Date.now());
+                }
+            }
+
+            if (dbMsg?.id && newRetryWaId) {
+                await supabase
+                    .from('messages')
+                    .update({
+                        whatsapp_message_id: newRetryWaId,
+                        status: 'SERVER_ACK',
+                        updated_at: new Date().toISOString()
+                    })
+                    .eq('id', dbMsg.id);
+            }
+
+            console.log(`[EventProcessor] ACK 463: Retry inteligente enviado com SUCESSO para ${targetJid}! Original: ${key.id} -> Novo ID: ${newRetryWaId}`);
+            return true;
+        } catch (retryErr) {
+            console.error(`[EventProcessor] Falha no re-envio ACK 463 para ${targetJid || rawJid}:`, retryErr?.message || retryErr);
+            return false;
         }
     }
 

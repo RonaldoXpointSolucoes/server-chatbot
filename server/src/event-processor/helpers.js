@@ -321,10 +321,54 @@ export function resolveBatchContactName(existingContact, incomingName, targetPho
     return sanitizeIncomingContactName(incomingName, targetPhone, blockedNames) || targetPhone;
 }
 
+const MEDIA_PLACEHOLDER_TEXTS = new Set([
+    '📸 Imagem / Foto',
+    '🎵 Áudio',
+    '🎥 Vídeo',
+    '🎥 Recado de Vídeo Redondo (PTV)',
+    '📄 Documento',
+    '🎫 Figurinha',
+    '📍 Localização',
+    '📎 Mensagem não suportada'
+]);
+
+export function isDefaultMediaPlaceholderText(text) {
+    if (typeof text !== 'string') return false;
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    return MEDIA_PLACEHOLDER_TEXTS.has(trimmed) || /^📄\s*Documento/i.test(trimmed);
+}
+
+export function formatWhatsappNackReasonPtBr(errCode) {
+    const code = String(errCode ?? '').trim();
+    switch (code) {
+        case '463':
+            return 'Não foi possível entregar esta mensagem (erro 463: token de privacidade do WhatsApp expirado/ausente ou restrição temporária para iniciar novas conversas).';
+        case '479':
+            return 'Mensagem rejeitada pelo WhatsApp (erro 479: falha de sessão criptográfica ou endereçamento do destinatário).';
+        case '475':
+            return 'Entrega recusada pelo WhatsApp (erro 475: destinatário inválido ou indisponível).';
+        case '420':
+        case '429':
+            return `Envio temporariamente limitado pelo WhatsApp (erro ${code}: limite de frequência atingido).`;
+        case '401':
+        case '403':
+            return `Envio não autorizado pelo WhatsApp para este destinatário (erro ${code}).`;
+        case '404':
+            return 'Destinatário não encontrado no WhatsApp (erro 404).';
+        default:
+            return `Falha na entrega reportada pelo WhatsApp (código ${code || 'desconhecido'}).`;
+    }
+}
+
 export const STATUS_PRIORITY = Object.freeze({
     pending: 0,
+    sending: 0,
     sent: 1,
     server_ack: 2,
+    edited: 2,
+    error: 2.5,
+    failed: 2.5,
     delivered: 3,
     delivery_ack: 3,
     read: 4,

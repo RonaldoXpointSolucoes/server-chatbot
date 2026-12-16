@@ -96,6 +96,8 @@ export function createOutboundDedupGuard({
     const sentByClientId = new BoundedMap(maxEntries);
     const recentFingerprints = new BoundedMap(maxEntries);
     const lastInboundByRecipient = new BoundedMap(maxEntries);
+    const sentKeysByInstanceMessageId = new BoundedMap(maxEntries);
+    const sentKeysByBareMessageId = new BoundedMap(maxEntries);
 
     function checkDuplicate({
         instanceId,
@@ -168,10 +170,22 @@ export function createOutboundDedupGuard({
     } = {}) {
         const now = nowFn();
         const normClientId = normalizeClientMessageId(clientMessageId);
+        const normInstance = instanceId ? String(instanceId).trim().toLowerCase() : '';
+        const resolvedWaIdRaw = whatsappMessageId || result?.key?.id || result?.messageId || null;
+        const resolvedWaMsgId = resolvedWaIdRaw ? String(resolvedWaIdRaw).trim() : null;
+        const normBody = String(body ?? '').trim();
+        const normMedia = String(mediaUrl ?? '').trim();
+        const fpKey = (instanceId && chatJid && (normBody || normMedia))
+            ? buildContentFingerprint({ instanceId, chatJid, messageType, body: normBody, mediaUrl: normMedia })
+            : null;
+
         const entry = {
             sentAt: now,
-            whatsappMessageId: whatsappMessageId || result?.key?.id || null,
+            instanceId: normInstance || null,
+            whatsappMessageId: resolvedWaMsgId,
             clientMessageId: normClientId,
+            idempotencyKey: normClientId,
+            contentKey: fpKey,
             result: result || null
         };
 
@@ -179,12 +193,105 @@ export function createOutboundDedupGuard({
             sentByClientId.set(normClientId, entry);
         }
 
-        const normBody = String(body ?? '').trim();
-        const normMedia = String(mediaUrl ?? '').trim();
-        if (instanceId && chatJid && (normBody || normMedia)) {
-            const fpKey = buildContentFingerprint({ instanceId, chatJid, messageType, body: normBody, mediaUrl: normMedia });
+        if (fpKey) {
             recentFingerprints.set(fpKey, entry);
         }
+
+        if (resolvedWaMsgId) {
+            const indexRecord = {
+                instanceId: normInstance || null,
+                messageId: resolvedWaMsgId,
+                idempotencyKey: normClientId || null,
+                contentKey: fpKey || null
+            };
+            if (normInstance) {
+                sentKeysByInstanceMessageId.set(`${normInstance}|${resolvedWaMsgId}`, indexRecord);
+            }
+            sentKeysByBareMessageId.set(resolvedWaMsgId, indexRecord);
+        }
+    }
+
+    function invalidate({
+        instanceId = null,
+        messageId = null,
+        clientMessageId = null
+    } = {}) {
+        const normInstance = instanceId ? String(instanceId).trim().toLowerCase() : '';
+        const normMsgId = messageId ? String(messageId).trim() : '';
+        const normClientId = normalizeClientMessageId(clientMessageId);
+        let removedCount = 0;
+
+        const removeIndexedRecord = (rec) => {
+            if (!rec) return;
+            if (rec.idempotencyKey) {
+                if (sentByClientId.delete(rec.idempotencyKey)) removedCount++;
+                inFlightByClientId.delete(rec.idempotencyKey);
+            }
+            if (rec.contentKey) {
+                if (recentFingerprints.delete(rec.contentKey)) removedCount++;
+            }
+            if (rec.messageId) {
+                if (rec.instanceId) {
+                    sentKeysByInstanceMessageId.delete(`${rec.instanceId}|${rec.messageId}`);
+                }
+                const bareRec = sentKeysByBareMessageId.get(rec.messageId);
+                if (bareRec && (!rec.instanceId || !bareRec.instanceId || bareRec.instanceId === rec.instanceId)) {
+                    sentKeysByBareMessageId.delete(rec.messageId);
+                }
+            }
+        };
+
+        if (normClientId) {
+            const existing = sentByClientId.get(normClientId);
+            if (sentByClientId.delete(normClientId)) removedCount++;
+            inFlightByClientId.delete(normClientId);
+            if (existing?.contentKey && recentFingerprints.delete(existing.contentKey)) {
+                removedCount++;
+            }
+            if (existing?.whatsappMessageId) {
+                if (existing.instanceId) {
+                    sentKeysByInstanceMessageId.delete(`${existing.instanceId}|${existing.whatsappMessageId}`);
+                }
+                if (normInstance) {
+                    sentKeysByInstanceMessageId.delete(`${normInstance}|${existing.whatsappMessageId}`);
+                }
+                const bareRec = sentKeysByBareMessageId.get(existing.whatsappMessageId);
+                if (bareRec && bareRec.idempotencyKey === normClientId) {
+                    sentKeysByBareMessageId.delete(existing.whatsappMessageId);
+                }
+            }
+        }
+
+        if (normMsgId) {
+            if (normInstance) {
+                const scopedKey = `${normInstance}|${normMsgId}`;
+                const scopedRec = sentKeysByInstanceMessageId.get(scopedKey);
+                if (scopedRec) {
+                    removeIndexedRecord(scopedRec);
+                    sentKeysByInstanceMessageId.delete(scopedKey);
+                }
+            }
+
+            const bareRec = sentKeysByBareMessageId.get(normMsgId);
+            if (bareRec && (!normInstance || !bareRec.instanceId || bareRec.instanceId === normInstance)) {
+                removeIndexedRecord(bareRec);
+                sentKeysByBareMessageId.delete(normMsgId);
+            }
+
+            for (const [k, v] of Array.from(sentByClientId.entries())) {
+                if (v?.whatsappMessageId === normMsgId && (!normInstance || !v.instanceId || v.instanceId === normInstance)) {
+                    if (sentByClientId.delete(k)) removedCount++;
+                    inFlightByClientId.delete(k);
+                }
+            }
+            for (const [k, v] of Array.from(recentFingerprints.entries())) {
+                if (v?.whatsappMessageId === normMsgId && (!normInstance || !v.instanceId || v.instanceId === normInstance)) {
+                    if (recentFingerprints.delete(k)) removedCount++;
+                }
+            }
+        }
+
+        return { invalidated: removedCount > 0, removedCount };
     }
 
     function recordInboundActivity(instanceId, chatJid) {
@@ -228,11 +335,20 @@ export function createOutboundDedupGuard({
         checkDuplicate,
         markSent,
         recordInboundActivity,
-        runWithClientIdempotency
+        runWithClientIdempotency,
+        invalidate
     };
 }
 
 export const outboundDedupGuard = createOutboundDedupGuard();
+
+/**
+ * Remove imediatamente do cache de deduplicação em RAM uma mensagem que sofreu NACK/erro,
+ * liberando o reenvio automático (ex: retry 463) ou manual pelo operador.
+ */
+export function invalidateOutboundDedup({ instanceId, messageId, clientMessageId } = {}) {
+    return outboundDedupGuard.invalidate({ instanceId, messageId, clientMessageId });
+}
 
 /**
  * Verifica no banco `wa_outgoing_messages` se esta mensagem já foi enviada recentemente,

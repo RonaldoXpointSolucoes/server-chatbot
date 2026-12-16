@@ -6,9 +6,10 @@ try {
 
 const instanceMutexStorage = new AsyncLocalStorage();
 
-import { makeWASocket, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, Browsers, getUrlInfo } from '@whiskeysockets/baileys';
+import { makeWASocket, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, Browsers, getUrlInfo, proto } from '@whiskeysockets/baileys';
 import { getCachedBaileysVersion as fetchResilientWaVersion, invalidateBaileysVersionCache } from './wa-version.js';
-import { useSupabaseAuthState, flushPendingWrites, sessionCaches, clearInstanceMemoryCache, clearRecipientSession } from './auth.js';
+import { useSupabaseAuthState, flushPendingWrites, sessionCaches, clearInstanceMemoryCache, clearRecipientSession, reviveAuthData } from './auth.js';
+import { BoundedMap } from '../utils/boundedCache.js';
 import eventProcessor, { EventProcessor } from '../event-processor/index.js';
 import { addLog } from '../system-logger.js';
 import pino from 'pino';
@@ -177,6 +178,407 @@ export function formatBaileysPinoLogPayload(parsed = {}) {
     return { level, serializedContext };
 }
 
+const KNOWN_PROTO_BYTES_FIELDS = new Set([
+    'mediaKey',
+    'fileEncSha256',
+    'fileSha256',
+    'jpegThumbnail',
+    'messageSecret',
+    'senderKeyHash',
+    'recipientKeyHash',
+    'waveform',
+    'scansSidecar',
+    'midQualityFileSha256',
+    'midQualityFileEncSha256',
+    'thumbnailSha256',
+    'thumbnailEncSha256',
+    'axolotlSenderKeyDistributionMessage',
+    'paddingBytes',
+    'callKey',
+    'encPayload',
+    'encIv',
+    'botMessageSecret',
+    'reportingToken'
+]);
+
+function normalizeProtoBinaryTree(val, propName = '') {
+    if (val === null || val === undefined || typeof val !== 'object') {
+        return val;
+    }
+    if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+        return val;
+    }
+    if (Array.isArray(val)) {
+        const len = val.length;
+        const arr = new Array(len);
+        for (let i = 0; i < len; i++) {
+            arr[i] = normalizeProtoBinaryTree(val[i]);
+        }
+        return arr;
+    }
+    if (val.type === 'Buffer' && (typeof val.data === 'string' || Array.isArray(val.data))) {
+        return typeof val.data === 'string' ? Buffer.from(val.data, 'base64') : Buffer.from(val.data);
+    }
+    const keys = Object.keys(val);
+    if (keys.length === 0) {
+        return KNOWN_PROTO_BYTES_FIELDS.has(propName) ? Buffer.alloc(0) : {};
+    }
+    if (keys.every((k) => /^\d+$/.test(k))) {
+        const sortedEntries = keys
+            .map((k) => [Number(k), val[k]])
+            .sort((a, b) => a[0] - b[0]);
+        if (sortedEntries.every(([idx, byteVal], pos) => idx === pos && typeof byteVal === 'number' && byteVal >= 0 && byteVal <= 255)) {
+            return Buffer.from(sortedEntries.map(([, byteVal]) => byteVal));
+        }
+    }
+    const out = {};
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        out[k] = normalizeProtoBinaryTree(val[k], k);
+    }
+    return out;
+}
+
+/**
+ * Restaura recursivamente campos binários (Uint8Array/Buffer) de payloads WAProto.Message
+ * desserializados do JSONB do Supabase antes de entregá-los ao `encodeWAMessage` do Baileys.
+ */
+export function reviveRawProtoMessage(rawMessage) {
+    if (rawMessage === null || rawMessage === undefined) {
+        return undefined;
+    }
+    const revived = reviveAuthData(rawMessage);
+    if (!revived || typeof revived !== 'object') {
+        return undefined;
+    }
+    const normalized = normalizeProtoBinaryTree(revived);
+    if (proto?.Message?.fromObject) {
+        try {
+            return proto.Message.fromObject(normalized);
+        } catch {
+            return normalized;
+        }
+    }
+    return normalized;
+}
+
+const BAILEYS_IGNORED_LOGS = [
+    'Timeout after',
+    'timed out waiting for message',
+    'conflict',
+    'replaced',
+    'Stream Errored (conflict)',
+    'Failed to fetch stream',
+    'handling notification',
+    'mmg.whatsapp.net',
+    'Precondition Required',
+    'no name present, ignoring presence update request',
+    'failed to sync state',
+    'failed to sync regular_',
+    'failed to sync critical_',
+    'invalid wire type',
+    'decodeSyncd',
+    'failed to find key',
+    'blocked on missing key',
+    'critical_unblock',
+    'Closing session:',
+    'Closing session in favor of incoming prekey bundle',
+    'url generation failed',
+    'USync fetch yielded no results',
+    'Own LID session created successfully',
+    'Decrypted message with closed session',
+    'Unhandled mex newsletter notification',
+    'Unhandled mex',
+    'mex newsletter',
+    'newsletter notification'
+];
+
+const CRITICAL_ACK_OR_RETRY_LOG_RE =
+    /error in ack|error 463|smax-invalid|device could not display|retry receipt|recv retry request|463 token recovery/i;
+
+export function isCriticalBaileysAckOrRetryLog(parsed = {}) {
+    if (!parsed || typeof parsed !== 'object') return false;
+    if (parsed.attrs && parsed.attrs.error !== undefined && parsed.attrs.error !== null && String(parsed.attrs.error) !== '') {
+        return true;
+    }
+    const msgText = String(parsed.msg || '');
+    return CRITICAL_ACK_OR_RETRY_LOG_RE.test(msgText);
+}
+
+export function shouldSuppressBaileysPinoLog(parsed = {}, rawErrorText = '') {
+    if (!parsed || typeof parsed !== 'object') return false;
+    if (isCriticalBaileysAckOrRetryLog(parsed)) {
+        return false;
+    }
+    if (parsed.msg && BAILEYS_IGNORED_LOGS.some((text) => parsed.msg.includes(text))) {
+        return true;
+    }
+    if (parsed.reasonNode && parsed.reasonNode.tag === 'conflict') {
+        return true;
+    }
+    if (rawErrorText && BAILEYS_IGNORED_LOGS.some((text) => rawErrorText.includes(text))) {
+        return true;
+    }
+    return false;
+}
+
+const LID_PREFLIGHT_COOLDOWN_MS = 15 * 60 * 1000;
+const TC_TOKEN_BUCKET_DURATION_SEC = 604800; // 7 dias
+const TC_TOKEN_NUM_BUCKETS = 4; // ~28 dias
+
+function isTcTokenTimestampExpired(timestamp, nowMs = Date.now()) {
+    if (timestamp === null || timestamp === undefined || timestamp === '') return true;
+    const ts = typeof timestamp === 'string' ? parseInt(timestamp, 10) : Number(timestamp);
+    if (!Number.isFinite(ts) || ts <= 0) return true;
+    const nowSec = Math.floor(nowMs / 1000);
+    const currentBucket = Math.floor(nowSec / TC_TOKEN_BUCKET_DURATION_SEC);
+    const cutoffBucket = currentBucket - (TC_TOKEN_NUM_BUCKETS - 1);
+    return ts < cutoffBucket * TC_TOKEN_BUCKET_DURATION_SEC;
+}
+
+function withPreFlightTimeout(promise, timeoutMs = 2500) {
+    let timer = null;
+    return Promise.race([
+        Promise.resolve(promise),
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('TIMEOUT_LID_PREFLIGHT')), timeoutMs);
+        })
+    ]).finally(() => {
+        if (timer) clearTimeout(timer);
+    });
+}
+
+function extractInlineTcTokenFromIqResult(iqResult) {
+    if (!iqResult || !Array.isArray(iqResult.content)) return null;
+    const tokensNode = iqResult.content.find((child) => child && child.tag === 'tokens');
+    if (!tokensNode || !Array.isArray(tokensNode.content)) return null;
+    for (const tokenNode of tokensNode.content) {
+        if (
+            tokenNode &&
+            tokenNode.tag === 'token' &&
+            tokenNode.attrs?.type === 'trusted_contact' &&
+            tokenNode.attrs?.t &&
+            (tokenNode.content instanceof Uint8Array || Buffer.isBuffer(tokenNode.content)) &&
+            tokenNode.content.length > 0
+        ) {
+            return {
+                token: Buffer.from(tokenNode.content),
+                timestamp: String(tokenNode.attrs.t)
+            };
+        }
+    }
+    return null;
+}
+
+/**
+ * Pre-Flight proativo e leve de privacidade LID / `tctoken` para envios 1:1.
+ * Hidrata `device-list` / sessões Signal e negocia `tctoken` ausente ou sem `timestamp` antes do envio,
+ * evitando rejeição silenciosa `463` da Meta na largada sem jamais abortar o envio principal em falhas/timeouts.
+ */
+export async function runProactiveLidPrivacyPreFlight({
+    instanceId,
+    targetJid,
+    content,
+    targetSock,
+    authKeys = null,
+    preFlightCache = null,
+    timeoutMs = 2500,
+    settleDelayMs = 600,
+    nowFn = () => Date.now(),
+    waitMsFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+} = {}) {
+    try {
+        if (!targetJid || typeof targetJid !== 'string') {
+            return { executed: false, skippedReason: 'invalid_jid' };
+        }
+        const trimmedJid = targetJid.trim();
+        if (
+            trimmedJid.endsWith('@g.us') ||
+            trimmedJid.endsWith('@broadcast') ||
+            trimmedJid.endsWith('@newsletter') ||
+            trimmedJid.endsWith('@bot') ||
+            trimmedJid === 'status@broadcast'
+        ) {
+            return { executed: false, skippedReason: 'non_1on1_jid' };
+        }
+        const isLidTarget = trimmedJid.endsWith('@lid');
+        const isPnTarget = trimmedJid.endsWith('@s.whatsapp.net') || trimmedJid.endsWith('@c.us');
+        if (!isLidTarget && !isPnTarget) {
+            return { executed: false, skippedReason: 'unsupported_jid_domain' };
+        }
+
+        if (content && typeof content === 'object') {
+            if (
+                content.react ||
+                content.reactionMessage ||
+                content.encReactionMessage ||
+                content.protocolMessage ||
+                content.pin ||
+                content.delete ||
+                content.disappearingMessagesInChat !== undefined
+            ) {
+                return { executed: false, skippedReason: 'control_or_reaction_message' };
+            }
+        }
+
+        const keys = authKeys || targetSock?.authState?.keys;
+        if (!keys || typeof keys.get !== 'function') {
+            return { executed: false, skippedReason: 'no_auth_keys' };
+        }
+
+        const bareDigits = trimmedJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (!bareDigits) {
+            return { executed: false, skippedReason: 'empty_user_digits' };
+        }
+
+        let lidDigits = null;
+        let phoneDigits = null;
+        let lidJid = null;
+        let pnJid = null;
+
+        if (isLidTarget) {
+            lidDigits = bareDigits;
+            lidJid = `${lidDigits}@lid`;
+            const reverseMap = await keys.get('lid-mapping', [`${lidDigits}_reverse`]).catch(() => ({}));
+            const mappedPhone = reverseMap?.[`${lidDigits}_reverse`];
+            if (mappedPhone) {
+                const cleanPn = String(mappedPhone).split('@')[0].split(':')[0].replace(/\D/g, '');
+                if (cleanPn) {
+                    phoneDigits = cleanPn;
+                    pnJid = `${phoneDigits}@s.whatsapp.net`;
+                }
+            }
+        } else {
+            phoneDigits = bareDigits;
+            pnJid = `${phoneDigits}@s.whatsapp.net`;
+            const forwardMap = await keys.get('lid-mapping', [phoneDigits]).catch(() => ({}));
+            const mappedLid = forwardMap?.[phoneDigits];
+            if (mappedLid) {
+                const cleanLid = String(mappedLid).split('@')[0].split(':')[0].replace(/\D/g, '');
+                if (cleanLid) {
+                    lidDigits = cleanLid;
+                    lidJid = `${lidDigits}@lid`;
+                }
+            }
+        }
+
+        if (!lidDigits || !lidJid) {
+            return { executed: false, skippedReason: 'no_lid_digits' };
+        }
+
+        const now = nowFn();
+        const instPrefix = String(instanceId || 'default');
+        const lidCacheKey = `${instPrefix}:${lidDigits}`;
+        const pnCacheKey = phoneDigits ? `${instPrefix}:${phoneDigits}` : null;
+
+        if (preFlightCache) {
+            const lastLidRun = preFlightCache.get(lidCacheKey) || 0;
+            const lastPnRun = pnCacheKey ? (preFlightCache.get(pnCacheKey) || 0) : 0;
+            const lastRunAt = Math.max(lastLidRun, lastPnRun);
+            if (lastRunAt > 0 && (now - lastRunAt) < LID_PREFLIGHT_COOLDOWN_MS) {
+                return { executed: false, skippedReason: 'cooldown' };
+            }
+        }
+
+        const tcLookupKeys = [lidJid, pnJid].filter(Boolean);
+        const tcMap = await keys.get('tctoken', tcLookupKeys).catch(() => ({}));
+        const tcEntry = (lidJid && tcMap?.[lidJid]) || (pnJid && tcMap?.[pnJid]) || null;
+        const hasTokenBytes = Boolean(
+            tcEntry?.token &&
+            (typeof tcEntry.token.length === 'number' ? tcEntry.token.length > 0 : tcEntry.token.byteLength > 0)
+        );
+        const hasValidTcToken = Boolean(
+            hasTokenBytes &&
+            tcEntry?.timestamp !== undefined &&
+            tcEntry?.timestamp !== null &&
+            String(tcEntry.timestamp).trim() !== '' &&
+            !isTcTokenTimestampExpired(tcEntry.timestamp, now)
+        );
+
+        const dlLookupKeys = [lidDigits, phoneDigits].filter(Boolean);
+        const dlMap = await keys.get('device-list', dlLookupKeys).catch(() => ({}));
+        const dlEntry = (lidDigits && dlMap?.[lidDigits]) || (phoneDigits && dlMap?.[phoneDigits]) || null;
+        const hasDeviceList = Array.isArray(dlEntry)
+            ? dlEntry.length > 0
+            : Boolean(dlEntry && typeof dlEntry === 'object' && Object.keys(dlEntry).length > 0);
+
+        if (hasValidTcToken && hasDeviceList) {
+            return { executed: false, skippedReason: 'healthy_keys' };
+        }
+
+        if (preFlightCache) {
+            preFlightCache.set(lidCacheKey, now);
+            if (pnCacheKey) {
+                preFlightCache.set(pnCacheKey, now);
+            }
+        }
+
+        if (pnJid && typeof targetSock?.onWhatsApp === 'function') {
+            await withPreFlightTimeout(targetSock.onWhatsApp(pnJid), timeoutMs).catch(() => {});
+        }
+
+        if (!hasDeviceList && typeof targetSock?.getUSyncDevices === 'function') {
+            const usyncTargets = [lidJid || pnJid].filter(Boolean);
+            if (usyncTargets.length > 0) {
+                await withPreFlightTimeout(targetSock.getUSyncDevices(usyncTargets, false, false), timeoutMs).catch(() => {});
+            }
+        }
+
+        if (typeof targetSock?.assertSessions === 'function') {
+            const sessionTargets = [lidJid, pnJid].filter(Boolean);
+            if (sessionTargets.length > 0) {
+                await withPreFlightTimeout(targetSock.assertSessions(sessionTargets, false), timeoutMs).catch(() => {});
+            }
+        }
+
+        let negotiatedTcToken = false;
+        if (!hasValidTcToken) {
+            negotiatedTcToken = true;
+            if (typeof targetSock?.issuePrivacyTokens === 'function') {
+                const issueToLid = Boolean(targetSock?.serverProps?.lidTrustedTokenIssueToLid);
+                const issueJid = issueToLid ? (lidJid || pnJid) : (pnJid || lidJid);
+                if (issueJid) {
+                    const nowSec = Math.floor(now / 1000);
+                    const iqResult = await withPreFlightTimeout(
+                        targetSock.issuePrivacyTokens([issueJid], nowSec),
+                        timeoutMs
+                    ).catch(() => null);
+                    const inlineToken = extractInlineTcTokenFromIqResult(iqResult);
+                    if (inlineToken && typeof keys.set === 'function') {
+                        const storageJid = lidJid || pnJid;
+                        await keys.set({
+                            tctoken: {
+                                [storageJid]: {
+                                    ...(tcEntry || {}),
+                                    token: inlineToken.token,
+                                    timestamp: inlineToken.timestamp,
+                                    senderTimestamp: nowSec
+                                }
+                            }
+                        }).catch(() => {});
+                    }
+                }
+            }
+            if (settleDelayMs > 0) {
+                await waitMsFn(settleDelayMs);
+            }
+        }
+
+        return {
+            executed: true,
+            hasValidTcToken,
+            hasDeviceList,
+            negotiatedTcToken
+        };
+    } catch (err) {
+        return {
+            executed: false,
+            skippedReason: 'preflight_exception',
+            error: err?.message || String(err)
+        };
+    }
+}
+
 class SessionManager {
     constructor() {
         this.sessions = new Map();
@@ -206,7 +608,8 @@ class SessionManager {
         this.connectionLocks = new Set();
         this.connectingSessions = new Set();
         this.syncedInstancePhones = new Map();
-        this.recentRawMessagesCache = new Map();
+        this.recentRawMessagesCache = new BoundedMap(6000);
+        this.lidPrivacyPreFlightCache = new BoundedMap(5000);
         this.appStateKeyRequestCooldowns = new Map();
         this.activeInitSlots = 0;
         this.maxConcurrentInits = 3;
@@ -236,43 +639,6 @@ class SessionManager {
 
                 try {
                     const parsed = JSON.parse(msg);
-                    
-                    // Filtra avisos nativos do Baileys que são inofensivos e poluem o terminal/logs.
-                    // Nunca silencia 'Buffer timeout reached' nem 'transaction failed, rolling back' para preservar diagnósticos de fila.
-                    const ignoredLogs = [
-                        'Timeout after',
-                        'timed out waiting for message',
-                        'conflict',
-                        'replaced',
-                        'Stream Errored (conflict)',
-                        'Failed to fetch stream',
-                        'handling notification',
-                        'mmg.whatsapp.net',
-                        'Precondition Required',
-                        'no name present, ignoring presence update request',
-                        'failed to sync state',
-                        'failed to sync regular_',
-                        'failed to sync critical_',
-                        'invalid wire type',
-                        'decodeSyncd',
-                        'failed to find key',
-                        'blocked on missing key',
-                        'critical_unblock',
-                        'Closing session:',
-                        'Closing session in favor of incoming prekey bundle',
-                        'url generation failed',
-                        'received error in ack',
-                        'error in ack',
-                        'device could not display the message',
-                        'USync fetch yielded no results',
-                        'Own LID session created successfully',
-                        'sent retry receipt',
-                        'Decrypted message with closed session',
-                        'Unhandled mex newsletter notification',
-                        'Unhandled mex',
-                        'mex newsletter',
-                        'newsletter notification'
-                    ];
                     const rateLimitedDecryptLogs = [
                         'failed to decrypt message',
                         'PreKeyError',
@@ -306,23 +672,21 @@ class SessionManager {
                         return; // Mantém 1 log a cada 60s por instância para não inundar stdout
                     }
 
-                    if (parsed.msg && ignoredLogs.some(text => parsed.msg.includes(text))) {
-                        return; // Ignora silenciosamente
+                    if (shouldSuppressBaileysPinoLog(parsed, rawErrorText)) {
+                        return; // Ignora ruídos inofensivos preservando 100% dos NACKs (attrs.error / error in ack) e retry receipts
                     }
 
-                    // Ignora erros de ACK de dispositivos secundários (479, 475)
-                    if (parsed.attrs && (parsed.attrs.error === '479' || parsed.attrs.error === '475' || parsed.attrs.class === 'message')) {
-                        if (parsed.msg && (parsed.msg.includes('ack') || parsed.msg.includes('error'))) {
-                            return;
+                    if (isCriticalBaileysAckOrRetryLog(parsed)) {
+                        const { serializedContext } = formatBaileysPinoLogPayload(parsed);
+                        const logLevel = parsed?.attrs?.error ? 'warn' : 'info';
+                        const traceLine = `[Baileys/ACK-Retry] ${parsed.msg || 'ack/retry'} ${serializedContext}`;
+                        if (logLevel === 'warn') {
+                            console.warn(traceLine);
+                        } else {
+                            console.info(traceLine);
                         }
-                    }
-
-                    if (parsed.reasonNode && parsed.reasonNode.tag === 'conflict') {
-                        return; // Ignora silenciosamente
-                    }
-
-                    if (rawErrorText && ignoredLogs.some(text => rawErrorText.includes(text))) {
-                        return; // Ignora silenciosamente tanto strings de stack quanto objetos serializados
+                        addLog(logLevel, traceLine);
+                        return;
                     }
 
                     if (parsed.msg && parsed.msg.includes('stream errored out')) {
@@ -1245,7 +1609,7 @@ class SessionManager {
                 browser: Browsers.ubuntu('Chrome'),
                 generateHighQualityLinkPreview: true,
                 syncFullHistory: false,
-                fireInitQueries: false,
+                fireInitQueries: true,
                 markOnlineOnConnect: true,
                 emitOwnEvents: true,
                 connectTimeoutMs: 90000,
@@ -1270,47 +1634,9 @@ class SessionManager {
                     }
                     return false;
                 },
-                getMessage: async (key) => {
-                    if (!key || !key.id) return undefined;
-                    const cacheKey = `${instanceId}_${key.id}`;
-                    const cachedMsg = this.recentRawMessagesCache.get(cacheKey);
-                    if (cachedMsg) {
-                        return cachedMsg;
-                    }
-                    try {
-                        // 1. Tenta buscar no wa_incoming_messages do Supabase
-                        const { data: incMsg } = await supabase
-                            .from('wa_incoming_messages')
-                            .select('raw_payload')
-                            .eq('instance_id', instanceId)
-                            .eq('message_id', key.id)
-                            .maybeSingle();
-
-                        if (incMsg?.raw_payload?.message) {
-                            this.recentRawMessagesCache.set(cacheKey, incMsg.raw_payload.message);
-                            console.log(`[SessionManager - Retry] Mensagem ${key.id} resgatada de wa_incoming_messages para responder ao retry do WhatsApp.`);
-                            return incMsg.raw_payload.message;
-                        }
-
-                        // 2. Fallback para a tabela messages
-                        const { data: dbMsg } = await supabase
-                            .from('messages')
-                            .select('raw_payload')
-                            .eq('instance_id', instanceId)
-                            .eq('whatsapp_message_id', key.id)
-                            .maybeSingle();
-
-                        if (dbMsg?.raw_payload?.message) {
-                            this.recentRawMessagesCache.set(cacheKey, dbMsg.raw_payload.message);
-                            console.log(`[SessionManager - Retry] Mensagem ${key.id} resgatada da tabela messages para responder ao retry do WhatsApp.`);
-                            return dbMsg.raw_payload.message;
-                        }
-                    } catch (err) {
-                        console.warn(`[SessionManager - Retry] Erro ao buscar mensagem em getMessage (${key.id}):`, err.message);
-                    }
-                    return undefined;
-                }
+                getMessage: async (key) => this.getMessage(instanceId, key)
             });
+            sock.getMessage = (key) => this.getMessage(instanceId, key);
 
             // Tratamento resiliente de oscilações e quedas no WebSocket (ECONNRESET, EPIPE, AggregateError, etc.)
             if (sock.ws) {
@@ -2217,11 +2543,12 @@ class SessionManager {
                 if (m?.messages && Array.isArray(m.messages)) {
                     for (const msg of m.messages) {
                         if (msg?.key?.id && msg?.message) {
-                            this.recentRawMessagesCache.set(`${instanceId}_${msg.key.id}`, msg.message);
-                            if (this.recentRawMessagesCache.size > 3000) {
-                                const firstKey = this.recentRawMessagesCache.keys().next().value;
-                                if (firstKey !== undefined) this.recentRawMessagesCache.delete(firstKey);
-                            }
+                            this.cacheRecentRawMessage(
+                                instanceId,
+                                msg.key.id,
+                                msg.key.remoteJid || null,
+                                msg.message
+                            );
                         }
                     }
                 }
@@ -2238,9 +2565,15 @@ class SessionManager {
                     const statusVal = item?.update?.status;
                     const stubParams = item?.update?.messageStubParameters;
                     const isStatusErr = statusVal === 0 || statusVal === 'ERROR';
+                    const isPrivacyOrTimelockAck = Array.isArray(stubParams) && stubParams.some(p => String(p) === '463' || String(p) === '420');
                     const isAckErr = Array.isArray(stubParams) && stubParams.some(p => p === '479' || p === '475' || String(p).startsWith('47'));
-                    
-                    if (isStatusErr || isAckErr) {
+
+                    if (isPrivacyOrTimelockAck) {
+                        const rawRemote = String(item?.key?.remoteJid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+                        if (rawRemote) {
+                            this.lidPrivacyPreFlightCache.delete(`${instanceId}:${rawRemote}`);
+                        }
+                    } else if (isStatusErr || isAckErr) {
                         const targetJid = item?.key?.remoteJid;
                         if (targetJid && !targetJid.endsWith('@newsletter') && targetJid !== 'status@broadcast') {
                             const errCode = stubParams ? stubParams.join(',') : (statusVal || 'ERROR');
@@ -2428,6 +2761,15 @@ class SessionManager {
                             }
                         };
                     }
+                    if (options?.quoted?.message && typeof options.quoted.message === 'object') {
+                        options = {
+                            ...options,
+                            quoted: {
+                                ...options.quoted,
+                                message: reviveRawProtoMessage(options.quoted.message) || options.quoted.message
+                            }
+                        };
+                    }
                 } catch (e) {
                     console.warn('[SessionManager] Erro ao normalizar URLs da mensagem:', e.message);
                 }
@@ -2478,9 +2820,14 @@ class SessionManager {
                                 ? Math.min(Math.max(Math.trunc(requestedAttempts), 1), 2)
                                 : 2; // Máximo 2 tentativas para falha rápida (<1.5s) e transição para outbox resiliente
                             const requestedSendTimeoutMs = Number(options?.sendTimeoutMs);
+                            const isVideoPayload = Boolean(content && typeof content === 'object' && content.video);
+                            const isMediaPayload = isVideoPayload || Boolean(
+                                content && typeof content === 'object' && (content.image || content.document || content.audio || content.sticker)
+                            );
+                            const defaultSendTimeoutMs = isVideoPayload ? 45000 : (isMediaPayload ? 25000 : 12000);
                             const sendTimeoutMs = Number.isFinite(requestedSendTimeoutMs)
-                                ? Math.min(Math.max(requestedSendTimeoutMs, 3000), 20000)
-                                : 12000;
+                                ? Math.min(Math.max(requestedSendTimeoutMs, 3000), 60000)
+                                : defaultSendTimeoutMs;
                             let lastError;
                             // Pré-gera messageId determinístico UMA ÚNICA VEZ fora do loop de retentativas para preservar idempotência no WhatsApp
                             const preDispatch = preRegisterOutboundMessage({
@@ -2568,9 +2915,26 @@ class SessionManager {
                                     }
                                     
                                     let targetJid = jid;
-                                    if (targetJid && typeof targetJid === 'string' && !targetJid.endsWith('@g.us') && !options?.skipResolveJid) {
+                                    if (
+                                        targetJid &&
+                                        typeof targetJid === 'string' &&
+                                        !targetJid.endsWith('@g.us') &&
+                                        !targetJid.endsWith('@newsletter') &&
+                                        !targetJid.endsWith('@broadcast') &&
+                                        !options?.skipResolveJid
+                                    ) {
                                         targetJid = await resolveTargetJid(activeSock || sock, jid, tenantId);
                                     }
+
+                                    // Pre-Flight proativo e leve de privacidade LID / tctoken (evita erro 463 na largada)
+                                    await runProactiveLidPrivacyPreFlight({
+                                        instanceId,
+                                        targetJid,
+                                        content,
+                                        targetSock: activeSock || sock,
+                                        authKeys: (activeSock || sock)?.authState?.keys || state?.keys,
+                                        preFlightCache: this.lidPrivacyPreFlightCache
+                                    });
 
                                     if (attempts > 0) {
                                         console.log(`[SessionManager - Antiban] Retentando envio para ${targetJid} via instância ${instanceId}. Tentativa ${attempts + 1}/${maxAttempts}`);
@@ -2634,11 +2998,12 @@ class SessionManager {
                                     // Auto-persiste e sincroniza imediatamente no EventProcessor
                                     try {
                                         if (result?.key?.id && result?.message) {
-                                            this.recentRawMessagesCache.set(`${instanceId}_${result.key.id}`, result.message);
-                                            if (this.recentRawMessagesCache.size > 3000) {
-                                                const firstKey = this.recentRawMessagesCache.keys().next().value;
-                                                if (firstKey !== undefined) this.recentRawMessagesCache.delete(firstKey);
-                                            }
+                                            this.cacheRecentRawMessage(
+                                                instanceId,
+                                                result.key.id,
+                                                result.key.remoteJid || targetJid,
+                                                result.message
+                                            );
                                         }
                                         if (result && result.key && result.key.id) {
                                             registerPostSendResult({
@@ -2798,6 +3163,115 @@ class SessionManager {
             }
             throw error;
         }
+    }
+
+    cacheRecentRawMessage(instanceId, msgId, remoteJid = null, rawMessage = null) {
+        if (!msgId || !rawMessage) return undefined;
+        const cleanMsgId = String(msgId).trim();
+        if (!cleanMsgId) return undefined;
+
+        const revived = reviveRawProtoMessage(rawMessage);
+        if (!revived) return undefined;
+
+        const cleanJid = remoteJid ? String(remoteJid).trim() : '';
+        if (instanceId) {
+            this.recentRawMessagesCache.set(`${instanceId}:${cleanMsgId}`, revived);
+            this.recentRawMessagesCache.set(`${instanceId}_${cleanMsgId}`, revived);
+            if (cleanJid) {
+                this.recentRawMessagesCache.set(`${instanceId}:${cleanJid}:${cleanMsgId}`, revived);
+            }
+        }
+        if (cleanJid) {
+            this.recentRawMessagesCache.set(`${cleanJid}:${cleanMsgId}`, revived);
+        }
+        return revived;
+    }
+
+    async getMessage(instanceIdOrKey, maybeKey = undefined) {
+        let instanceId = null;
+        let key = null;
+        if (typeof instanceIdOrKey === 'string') {
+            instanceId = instanceIdOrKey;
+            key = maybeKey;
+        } else if (instanceIdOrKey && typeof instanceIdOrKey === 'object') {
+            key = instanceIdOrKey;
+            instanceId = key.instanceId || key.instance_id || null;
+        }
+
+        if (!key || !key.id) return undefined;
+        const msgId = String(key.id).trim();
+        if (!msgId) return undefined;
+        const remoteJid = key.remoteJid ? String(key.remoteJid).trim() : '';
+
+        const candidateCacheKeys = [
+            instanceId ? `${instanceId}:${msgId}` : null,
+            instanceId ? `${instanceId}_${msgId}` : null,
+            instanceId && remoteJid ? `${instanceId}:${remoteJid}:${msgId}` : null,
+            remoteJid ? `${remoteJid}:${msgId}` : null
+        ].filter(Boolean);
+
+        for (const ck of candidateCacheKeys) {
+            const hit = this.recentRawMessagesCache.get(ck);
+            if (hit) {
+                return reviveRawProtoMessage(hit);
+            }
+        }
+
+        if (!instanceId) {
+            const suffix = `:${msgId}`;
+            for (const [k, v] of this.recentRawMessagesCache.entries()) {
+                if (typeof k === 'string' && k.endsWith(suffix) && v) {
+                    return reviveRawProtoMessage(v);
+                }
+            }
+        }
+
+        try {
+            // 1. Tenta buscar no wa_incoming_messages do Supabase
+            let incQuery = supabase
+                .from('wa_incoming_messages')
+                .select('raw_payload')
+                .eq('message_id', msgId);
+            if (instanceId) {
+                incQuery = incQuery.eq('instance_id', instanceId);
+            }
+            const { data: incMsg } = await incQuery.limit(1).maybeSingle();
+
+            if (incMsg?.raw_payload?.message) {
+                const revived = this.cacheRecentRawMessage(
+                    instanceId,
+                    msgId,
+                    remoteJid || incMsg.raw_payload?.key?.remoteJid || null,
+                    incMsg.raw_payload.message
+                );
+                console.log(`[SessionManager - Retry] Mensagem ${msgId} resgatada e restaurada (Uint8Array) de wa_incoming_messages para responder ao retry do WhatsApp.`);
+                return revived;
+            }
+
+            // 2. Fallback para a tabela messages
+            let msgQuery = supabase
+                .from('messages')
+                .select('raw_payload')
+                .eq('whatsapp_message_id', msgId);
+            if (instanceId) {
+                msgQuery = msgQuery.eq('instance_id', instanceId);
+            }
+            const { data: dbMsg } = await msgQuery.limit(1).maybeSingle();
+
+            if (dbMsg?.raw_payload?.message) {
+                const revived = this.cacheRecentRawMessage(
+                    instanceId,
+                    msgId,
+                    remoteJid || dbMsg.raw_payload?.key?.remoteJid || null,
+                    dbMsg.raw_payload.message
+                );
+                console.log(`[SessionManager - Retry] Mensagem ${msgId} resgatada e restaurada (Uint8Array) da tabela messages para responder ao retry do WhatsApp.`);
+                return revived;
+            }
+        } catch (err) {
+            console.warn(`[SessionManager - Retry] Erro ao buscar mensagem em getMessage (${msgId}):`, err.message);
+        }
+        return undefined;
     }
 
     getSocket(instanceId, requireAuthenticated = false) {
@@ -3074,7 +3548,7 @@ class SessionManager {
             if (!shouldBypassDirect && sock && isSocketOpen(sock) && meId && hasAuthCreds) {
                 directAttempted = true;
                 try {
-                    const sendFn = sock.originalSendMessage || sock.sendMessage;
+                    const sendFn = sock.sendMessage ? sock.sendMessage.bind(sock) : sock.originalSendMessage;
                     const cls = classifyOutboxMessage({ priority: effectivePriority, options: outboxOptions });
                     const directOptions = {
                         ...(options || {}),

@@ -1,5 +1,5 @@
 {
-  "version": "8.8.5",
-  "buildDate": "2026-12-15T23:16:09.650Z",
-  "summary": "Guia Passo a Passo Campo a Campo & Blindagem Anti-Autofill na Central C6-Rel + Eliminação do Falso Loop de Logs Externos no DevLogger (App v8.8.5 / Server v8.5.7)"
+  "version": "8.8.6",
+  "buildDate": "2026-12-16T16:45:10.624Z",
+  "summary": "Blindagem de Entregabilidade WhatsApp/Baileys (Pre-Flight @lid / tctoken 463, Integridade Criptográfica Signal Retry Multi-Device, Resolução 8/9 Dígitos em Mídias e Feedback Real de Falha no Chat) (App v8.8.6 / Server v8.5.8)"
 }

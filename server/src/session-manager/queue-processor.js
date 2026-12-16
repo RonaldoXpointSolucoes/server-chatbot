@@ -1,10 +1,12 @@
-import { supabase, NODE_ID, retryWithBackoff, resolveTargetJid, isTransientSupabaseError } from '../supabase.js';
+import { supabase, NODE_ID, retryWithBackoff, resolveTargetJid, resolveAndValidateTargetJid, isTransientSupabaseError } from '../supabase.js';
 import { buildWhatsAppMessage, resolveOutboxSendTimeoutMs } from './message-builder.js';
 import { classifyOutboxMessage, resolveOutboxMediaSpec } from './outbox-classifier.js';
 import { runOutgoingReconciliation } from './reconciler.js';
 import AutomationWorker from '../automation-worker/agent.js';
 import { pauseAiImmediatelyForHumanOperator } from '../automation-worker/human-pause.js';
 import { EventProcessor } from '../event-processor/index.js';
+import { shouldAcceptStatusTransition } from '../event-processor/helpers.js';
+import { getBrPhoneVariants } from '../utils/brPhone.js';
 import {
     registerDispatchCacheEntry,
     generateSafeMessageId,
@@ -66,19 +68,23 @@ class QueueProcessor {
     async cleanupExpiredMessages() {
         try {
             const tenMinutesAgo = new Date(Date.now() - OUTBOX_TTL_MS).toISOString();
+            const ttlErrorReason = 'Expirada por tempo limite de contingência (> 10min) - Envio tardio cancelado';
             const { data: expired, error } = await supabase
                 .from('wa_outgoing_messages')
                 .update({
                     status: 'failed',
-                    last_error: 'Expirada por tempo limite de contingência (> 10min) - Envio tardio cancelado'
+                    last_error: ttlErrorReason
                 })
                 .in('status', ['pending', 'processing'])
                 .lte('created_at', tenMinutesAgo)
                 .lte('scheduled_at', tenMinutesAgo)
-                .select('id, instance_id, chat_jid');
+                .select('id, tenant_id, instance_id, chat_jid, message_type, body, options, created_at');
 
             if (expired && expired.length > 0) {
                 console.log(`[QueueProcessor/TTL] ⏱️ Expiradas e canceladas ${expired.length} mensagens antigas (> 10min) da fila de outbox.`);
+                for (const expRow of expired) {
+                    await this.markOutboxFailureInMessages(expRow, ttlErrorReason, 'OUTBOX_TTL_EXPIRED');
+                }
             }
 
             // Limpeza preventiva de mensagens antigas finalizadas (> 7 dias) para manter a tabela leve
@@ -118,19 +124,27 @@ class QueueProcessor {
             const threeMinutesAgo = new Date(Date.now() - 3 * 60 * 1000).toISOString();
 
             // Mensagens presas em processing com mais de 10 minutos expiram imediatamente
-            await supabase
+            const orphanReason = 'Expirada em processamento órfão (> 10min)';
+            const { data: orphanExpired } = await supabase
                 .from('wa_outgoing_messages')
                 .update({
                     status: 'failed',
-                    last_error: 'Expirada em processamento órfão (> 10min)'
+                    last_error: orphanReason
                 })
                 .eq('status', 'processing')
-                .lte('created_at', tenMinutesAgo);
+                .lte('created_at', tenMinutesAgo)
+                .select('id, tenant_id, instance_id, chat_jid, message_type, body, options, created_at');
+
+            if (Array.isArray(orphanExpired) && orphanExpired.length > 0) {
+                for (const orphRow of orphanExpired) {
+                    await this.markOutboxFailureInMessages(orphRow, orphanReason, 'OUTBOX_ORPHAN_EXPIRED');
+                }
+            }
 
             // Mensagens recentes entre 3 e 10 minutos são recuperadas se attempts < 4
             const { data: stuckMsgs, error } = await supabase
                 .from('wa_outgoing_messages')
-                .select('id, attempts, last_error, created_at')
+                .select('id, tenant_id, instance_id, chat_jid, message_type, body, options, attempts, last_error, created_at')
                 .eq('status', 'processing')
                 .gt('created_at', tenMinutesAgo)
                 .lte('created_at', threeMinutesAgo)
@@ -142,15 +156,21 @@ class QueueProcessor {
             for (const s of stuckMsgs) {
                 const currentAttempts = s.attempts || 0;
                 const newStatus = currentAttempts >= 4 ? 'failed' : 'pending';
+                const stuckReason = currentAttempts >= 4
+                    ? (s.last_error || 'Limite de tentativas atingido (Presa em processing)')
+                    : 'Recuperado de processamento órfão por auto-cura';
                 await supabase
                     .from('wa_outgoing_messages')
                     .update({
                         status: newStatus,
                         scheduled_at: new Date().toISOString(),
-                        last_error: currentAttempts >= 4 ? (s.last_error || 'Limite de tentativas atingido (Presa em processing)') : 'Recuperado de processamento órfão por auto-cura'
+                        last_error: stuckReason
                     })
                     .eq('id', s.id)
                     .eq('status', 'processing');
+                if (newStatus === 'failed') {
+                    await this.markOutboxFailureInMessages(s, stuckReason, 'OUTBOX_MAX_ATTEMPTS');
+                }
             }
         } catch (e) {
             if (!isTransientSupabaseError(e)) {
@@ -333,14 +353,16 @@ class QueueProcessor {
                 // Contingência: validação defensiva de idade da mensagem (> 10 minutos é descartada imediatamente)
                 const msgAgeMs = Date.now() - new Date(msg.created_at).getTime();
                 if (msgAgeMs > OUTBOX_TTL_MS) {
+                    const expiredReason = 'Expirada por tempo limite de contingência de fila (> 10min)';
                     console.warn(`[QueueProcessor/TTL] Mensagem ${msg.id} expirou na fila (${Math.round(msgAgeMs / 1000)}s > 600s). Descartando envio para não entregar mensagem tardia.`);
                     await supabase
                         .from('wa_outgoing_messages')
                         .update({ 
                             status: 'failed',
-                            last_error: 'Expirada por tempo limite de contingência de fila (> 10min)'
+                            last_error: expiredReason
                         })
                         .eq('id', msg.id);
+                    await this.markOutboxFailureInMessages(msg, expiredReason, 'OUTBOX_TTL_EXPIRED');
                     continue;
                 }
 
@@ -441,14 +463,16 @@ class QueueProcessor {
                     const maxSocketWaitAttempts = 3;
                     
                     if (currentAttempts >= maxSocketWaitAttempts || msgAgeMs > (8 * 60 * 1000)) {
+                        const offlineReason = 'Instância do WhatsApp desconectada ou tempo de contingência de envio atingido.';
                         console.warn(`[QueueProcessor] [MSG_TRACE:OUTBOX_FAIL] Mensagem ${msg.id} atingiu limite de tentativas (${currentAttempts}/${maxSocketWaitAttempts}) ou tempo com socket offline da instância ${instanceId}. Marcando como failed.`);
                         await supabase
                             .from('wa_outgoing_messages')
                             .update({ 
                                 status: 'failed',
-                                last_error: 'Instância do WhatsApp desconectada ou tempo de contingência de envio atingido.'
+                                last_error: offlineReason
                             })
                             .eq('id', msg.id);
+                        await this.markOutboxFailureInMessages(msg, offlineReason, 'INSTANCE_DISCONNECTED');
                         break; // Sai do processamento desta instância no momento para não travar outras instâncias
                     }
 
@@ -476,8 +500,8 @@ class QueueProcessor {
                     await new Promise(resolve => setImmediate(resolve));
                 }
 
-                // 4. Dispara o envio real usando o Baileys originalSendMessage ou sendMessage
-                const sendFn = sock.originalSendMessage || sock.sendMessage;
+                // 4. Dispara o envio real usando a fila sequencial do SessionManager (sock.sendMessage) com fallback seguro
+                const sendFn = typeof sock.sendMessage === 'function' ? sock.sendMessage.bind(sock) : sock.originalSendMessage;
                 if (typeof sendFn !== 'function') {
                     throw new Error('Função de envio de mensagens indisponível no socket.');
                 }
@@ -486,7 +510,21 @@ class QueueProcessor {
                 const isGroup = targetJid.endsWith('@g.us');
                 if (!isGroup) {
                     try {
-                        targetJid = await resolveTargetJid(sock, targetJid, msg.tenant_id);
+                        const resolvedTarget = await resolveAndValidateTargetJid(sock, targetJid, msg.tenant_id);
+                        targetJid = resolvedTarget.jid;
+                        if (resolvedTarget.exists === false) {
+                            const notRegisteredReason = 'Este número de telefone não possui conta ativa no WhatsApp.';
+                            console.warn(`[QueueProcessor] Destinatário sem WhatsApp (${msg.chat_jid} -> ${targetJid}). Cancelando item ${msg.id} sem retentativa.`);
+                            await supabase
+                                .from('wa_outgoing_messages')
+                                .update({
+                                    status: 'failed',
+                                    last_error: notRegisteredReason
+                                })
+                                .eq('id', msg.id);
+                            await this.markOutboxFailureInMessages(msg, notRegisteredReason, 'WHATSAPP_NUMBER_NOT_REGISTERED');
+                            continue;
+                        }
                     } catch (err) {
                         console.warn(`[QueueProcessor] Erro na formatação do JID para ${targetJid}:`, err.message);
                     }
@@ -568,7 +606,10 @@ class QueueProcessor {
                         botName: outboxMeta.options?.botName,
                         botId: outboxMeta.options?.botId
                     } : {}),
+                    ...(msg.options?.quoted ? { quoted: msg.options.quoted } : {}),
                     skipDelay: true,
+                    skipResolveJid: true,
+                    maxAttempts: 1,
                     messageId: preMessageId
                 };
                 // Registra imediatamente ANTES do envio no Baileys para evitar race condition com echo/append
@@ -844,68 +885,9 @@ class QueueProcessor {
                         .eq('id', msg.id);
 
                     // PREVENÇÃO DE SUMIÇO DE MENSAGEM: Se a mensagem falhar definitivamente,
-                    // persiste na tabela 'messages' com status 'error' para ficar salva permanentemente no banco.
+                    // atualiza ou persiste na tabela 'messages' com status 'error' e publica broadcast Realtime imediato.
                     if (newStatus === 'failed') {
-                        try {
-                            const cleanPhone = String(msg.chat_jid).replace(/\D/g, '');
-                            const mockId = `EDGE_${msg.id.replace(/-/g, '')}`;
-                            
-                            // Localiza o contato e a conversa ativa
-                            const { data: contacts } = await supabase
-                                .from('contacts')
-                                .select('id')
-                                .eq('tenant_id', msg.tenant_id)
-                                .eq('phone', cleanPhone)
-                                .limit(1);
-
-                            let convId = null;
-                            if (contacts && contacts.length > 0) {
-                                const { data: convs } = await supabase
-                                    .from('conversations')
-                                    .select('id')
-                                    .eq('contact_id', contacts[0].id)
-                                    .eq('tenant_id', msg.tenant_id)
-                                    .order('updated_at', { ascending: false })
-                                    .limit(1);
-                                if (convs && convs.length > 0) {
-                                    convId = convs[0].id;
-                                }
-                            }
-
-                            if (convId) {
-                                await supabase.from('messages').upsert({
-                                    conversation_id: convId,
-                                    tenant_id: msg.tenant_id,
-                                    instance_id: instanceId,
-                                    direction: 'outbound',
-                                    message_type: msg.message_type || 'text',
-                                    text_content: msg.body,
-                                    sender_type: classifyOutboxMessage(msg).senderType,
-                                    status: 'error',
-                                    whatsapp_message_id: mockId,
-                                    raw_payload: {
-                                        error: errMsg,
-                                        outbox_id: msg.id,
-                                        failed_at: new Date().toISOString()
-                                    },
-                                    timestamp: msg.created_at || new Date().toISOString()
-                                }, { onConflict: 'whatsapp_message_id' });
-
-                                console.log(`[QueueProcessor] Mensagem ${msg.id} com falha definitiva persistida na tabela 'messages' da conversa ${convId}.`);
-
-                                // Notifica a interface em tempo real
-                                const { default: realtime } = await import('../realtime-publisher/index.js');
-                                if (realtime && typeof realtime.publishInboxEvent === 'function') {
-                                    realtime.publishInboxEvent(msg.tenant_id, 'message.update', {
-                                        whatsapp_message_id: mockId,
-                                        status: 'error',
-                                        errorMessage: errMsg
-                                    }).catch(() => {});
-                                }
-                            }
-                        } catch (persistErr) {
-                            console.warn('[QueueProcessor] Falha ao persistir mensagem com erro em messages:', persistErr.message);
-                        }
+                        await this.markOutboxFailureInMessages(msg, finalError, 'OUTBOX_SEND_FAILED');
                     }
                 } else {
                     if (err.message && (err.message.includes('fetch failed') || err.message.includes('timeout') || err.message.includes('Network'))) {
@@ -916,6 +898,184 @@ class QueueProcessor {
                     break;
                 }
             }
+        }
+    }
+
+    /**
+     * Propaga qualquer falha definitiva de wa_outgoing_messages para a tabela 'messages' (status = 'error')
+     * buscando por whatsapp_message_id / EDGE_... / client_message_id ou contato (8/9 dígitos e @lid),
+     * invalida o outboundDedupGuard e publica message.update com errorMessage para o operador ver na hora.
+     */
+    async markOutboxFailureInMessages(outboxRow, errorReason, errorCode = 'OUTBOX_FAILED') {
+        if (!outboxRow || !outboxRow.id) return;
+        const instanceId = outboxRow.instance_id || null;
+        const tenantId = outboxRow.tenant_id || null;
+        const reason = String(errorReason || outboxRow.last_error || 'Falha no envio da mensagem.');
+        const clientMessageId = normalizeClientMessageId(outboxRow.options?.clientMessageId);
+        const optWaId = outboxRow.options?.whatsapp_message_id || outboxRow.options?.messageId || null;
+        const mockId = `EDGE_${String(outboxRow.id).replace(/-/g, '')}`;
+
+        try {
+            outboundDedupGuard?.invalidate?.({
+                instanceId,
+                messageId: optWaId || mockId,
+                clientMessageId
+            });
+        } catch {}
+
+        const failedAt = new Date().toISOString();
+        const errorMeta = {
+            delivery_error_code: String(errorCode),
+            error_message: reason,
+            failed_at: failedAt,
+            outbox_id: outboxRow.id
+        };
+
+        try {
+            const candidateWaIds = Array.from(new Set([
+                mockId,
+                optWaId,
+                clientMessageId,
+                clientMessageId ? `optimistic-${clientMessageId}` : null
+            ].filter(Boolean)));
+
+            let existingMsg = null;
+            if (candidateWaIds.length > 0) {
+                let query = supabase
+                    .from('messages')
+                    .select('id, tenant_id, instance_id, whatsapp_message_id, status, raw_payload')
+                    .in('whatsapp_message_id', candidateWaIds);
+                if (instanceId) query = query.eq('instance_id', instanceId);
+                const { data: matchedRows } = await query.limit(5);
+                if (Array.isArray(matchedRows) && matchedRows.length > 0) {
+                    existingMsg = matchedRows[0];
+                }
+            }
+
+            const { default: realtime } = await import('../realtime-publisher/index.js');
+
+            if (existingMsg) {
+                if (!shouldAcceptStatusTransition(existingMsg.status, 'error')) {
+                    return;
+                }
+                const updatedPayload = {
+                    ...(existingMsg.raw_payload && typeof existingMsg.raw_payload === 'object' ? existingMsg.raw_payload : {}),
+                    error: reason,
+                    ...errorMeta,
+                    metadata: {
+                        ...((existingMsg.raw_payload?.metadata && typeof existingMsg.raw_payload.metadata === 'object') ? existingMsg.raw_payload.metadata : {}),
+                        ...errorMeta
+                    }
+                };
+
+                await supabase
+                    .from('messages')
+                    .update({
+                        status: 'error',
+                        raw_payload: updatedPayload,
+                        updated_at: failedAt
+                    })
+                    .eq('id', existingMsg.id);
+
+                const targetTenant = existingMsg.tenant_id || tenantId;
+                if (targetTenant && realtime && typeof realtime.publishInboxEvent === 'function') {
+                    await realtime.publishInboxEvent(targetTenant, 'message.update', {
+                        id: existingMsg.id,
+                        mock_id: mockId,
+                        whatsapp_message_id: existingMsg.whatsapp_message_id || mockId,
+                        ...(clientMessageId ? { client_message_id: clientMessageId } : {}),
+                        status: 'error',
+                        errorMessage: reason,
+                        error_message: reason,
+                        delivery_error_code: String(errorCode),
+                        metadata: errorMeta,
+                        raw_payload: updatedPayload
+                    }).catch(() => {});
+                }
+                return;
+            }
+
+            // Se ainda não havia linha em 'messages', localiza contato (suportando 8/9 dígitos e @lid) e conversa para persistir a falha
+            if (tenantId && outboxRow.chat_jid) {
+                const phoneVariants = getBrPhoneVariants(outboxRow.chat_jid);
+                const rawDigits = String(outboxRow.chat_jid).split('@')[0].split(':')[0].replace(/\D/g, '');
+                if (rawDigits && !phoneVariants.includes(rawDigits)) phoneVariants.push(rawDigits);
+
+                let contactId = null;
+                const { data: jidContacts } = await supabase
+                    .from('contacts')
+                    .select('id')
+                    .eq('tenant_id', tenantId)
+                    .eq('whatsapp_jid', outboxRow.chat_jid)
+                    .limit(1);
+                if (Array.isArray(jidContacts) && jidContacts.length > 0) {
+                    contactId = jidContacts[0].id;
+                } else if (phoneVariants.length > 0) {
+                    const { data: phoneContacts } = await supabase
+                        .from('contacts')
+                        .select('id')
+                        .eq('tenant_id', tenantId)
+                        .in('phone', phoneVariants)
+                        .limit(1);
+                    if (Array.isArray(phoneContacts) && phoneContacts.length > 0) {
+                        contactId = phoneContacts[0].id;
+                    }
+                }
+
+                let convId = null;
+                if (contactId) {
+                    const { data: convs } = await supabase
+                        .from('conversations')
+                        .select('id, instance_id')
+                        .eq('contact_id', contactId)
+                        .eq('tenant_id', tenantId)
+                        .order('updated_at', { ascending: false })
+                        .limit(5);
+                    if (Array.isArray(convs) && convs.length > 0) {
+                        const exactInstConv = instanceId ? convs.find((c) => c.instance_id === instanceId) : null;
+                        convId = (exactInstConv || convs[0]).id;
+                    }
+                }
+
+                const finalWaId = optWaId || mockId;
+                const rawPayload = {
+                    error: reason,
+                    ...errorMeta,
+                    metadata: errorMeta
+                };
+
+                if (convId) {
+                    await supabase.from('messages').upsert({
+                        conversation_id: convId,
+                        tenant_id: tenantId,
+                        instance_id: instanceId,
+                        direction: 'outbound',
+                        message_type: outboxRow.message_type || 'text',
+                        text_content: outboxRow.body || '',
+                        sender_type: classifyOutboxMessage(outboxRow).senderType,
+                        status: 'error',
+                        whatsapp_message_id: finalWaId,
+                        raw_payload: rawPayload,
+                        timestamp: outboxRow.created_at || failedAt
+                    }, { onConflict: 'whatsapp_message_id' });
+                }
+
+                if (realtime && typeof realtime.publishInboxEvent === 'function') {
+                    await realtime.publishInboxEvent(tenantId, 'message.update', {
+                        mock_id: mockId,
+                        whatsapp_message_id: finalWaId,
+                        ...(clientMessageId ? { client_message_id: clientMessageId } : {}),
+                        status: 'error',
+                        errorMessage: reason,
+                        error_message: reason,
+                        delivery_error_code: String(errorCode),
+                        metadata: errorMeta,
+                        raw_payload: rawPayload
+                    }).catch(() => {});
+                }
+            }
+        } catch (persistErr) {
+            console.warn('[QueueProcessor] Falha ao propagar erro de outbox para messages:', persistErr?.message || persistErr);
         }
     }
 }

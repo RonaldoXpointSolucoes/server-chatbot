@@ -288,6 +288,8 @@ export type MessageType = {
   taskCompleted?: boolean;
   created_by_name?: string;
   mediaMetadata?: any;
+  metadata?: any;
+  raw_payload?: any;
   uploadProgress?: number;
   errorMessage?: string;
   retryMediaKey?: string;
@@ -697,19 +699,111 @@ export const getOrFetchApiKey = async (instanceId: string | null | undefined): P
   return '';
 };
 
-export const getContactJid = (contact: { whatsapp_jid?: string | null; phone?: string | null; id?: string | null } | null | undefined): string => {
+export const isWhatsAppNumberNotRegisteredError = (errOrRes: any): boolean => {
+  if (!errOrRes || typeof errOrRes !== 'object') return false;
+  const status = Number(
+    errOrRes.status ??
+    errOrRes.httpStatus ??
+    errOrRes.diagnostic?.status ??
+    0
+  );
+  const code = String(
+    errOrRes.code ||
+    errOrRes.errorCode ||
+    errOrRes.diagnostic?.code ||
+    ''
+  ).trim();
+  if (code === 'WHATSAPP_NUMBER_NOT_REGISTERED') return true;
+  if (errOrRes.existsOnWhatsApp === false) return true;
+  if (status === 422) return true;
+  const combinedText = `${errOrRes.message || ''} ${errOrRes.error || ''} ${errOrRes.diagnostic?.reason || ''}`;
+  return /WHATSAPP_NUMBER_NOT_REGISTERED|n[aã]o possui conta ativa no WhatsApp|Status(?:\s+HTTP)?:\s*422|\bHTTP\s+422\b/i.test(combinedText);
+};
+
+export const getContactJid = (
+  contact: {
+    whatsapp_jid?: string | null;
+    phone?: string | null;
+    id?: string | null;
+    metadata?: any;
+    lid_jid?: string | null;
+  } | null | undefined
+): string => {
   if (!contact) return '';
-  if (contact.whatsapp_jid && (contact.whatsapp_jid.includes('@s.whatsapp.net') || contact.whatsapp_jid.includes('@g.us'))) {
-    return contact.whatsapp_jid;
+
+  const repairDupBr55 = (digits: string): string => {
+    const dup = digits.match(/^55(55[1-9]{2}9?\d{8})$/);
+    return dup ? dup[1] : digits;
+  };
+  const isValidBr55 = (digits: string): boolean => /^55[1-9]{2}9?\d{8}$/.test(digits);
+  const normalizeLid = (val: any): string => {
+    if (typeof val !== 'string') return '';
+    const trimmed = val.trim();
+    if (!trimmed) return '';
+    const lidDigits = trimmed.split('@')[0].split(':')[0].replace(/\D/g, '');
+    return lidDigits ? `${lidDigits}@lid` : '';
+  };
+  const isUuidStr = (val: string): boolean =>
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val);
+
+  const rawJid = typeof contact.whatsapp_jid === 'string' ? contact.whatsapp_jid.trim() : '';
+  const lidFromMeta = normalizeLid(contact.metadata?.lid_jid || contact.lid_jid);
+  const rawPhone = typeof contact.phone === 'string' ? contact.phone.trim() : '';
+
+  if (rawJid.endsWith('@g.us')) {
+    return rawJid;
   }
-  const raw = contact.phone || contact.id || '';
-  const digits = raw.replace(/\D/g, '');
-  if (!digits) return '';
-  if (digits.endsWith('s.whatsapp.net') || digits.endsWith('g.us')) return digits;
-  if (digits.length === 10 || digits.length === 11) {
-    return `55${digits}@s.whatsapp.net`;
+  if (rawJid.endsWith('@lid')) {
+    return normalizeLid(rawJid) || rawJid;
   }
-  return `${digits}@s.whatsapp.net`;
+
+  if (rawPhone.endsWith('@g.us')) {
+    return rawPhone;
+  }
+  if (rawPhone.endsWith('@lid')) {
+    return normalizeLid(rawPhone) || rawPhone;
+  }
+
+  const rawPhoneDigits = rawPhone.startsWith('NO_PHONE_')
+    ? ''
+    : repairDupBr55(rawPhone.split('@')[0].split(':')[0].replace(/\D/g, ''));
+  const isPhoneMissingOrUnresolvedLid =
+    !rawPhoneDigits || (rawPhoneDigits.length >= 14 && !isValidBr55(rawPhoneDigits));
+
+  if (rawJid.includes('@s.whatsapp.net')) {
+    const jidDigits = repairDupBr55(rawJid.split('@')[0].split(':')[0].replace(/\D/g, ''));
+    if (lidFromMeta && isPhoneMissingOrUnresolvedLid && jidDigits.length >= 14 && !isValidBr55(jidDigits)) {
+      return lidFromMeta;
+    }
+    if (jidDigits) {
+      return `${jidDigits}@s.whatsapp.net`;
+    }
+  }
+
+  if (lidFromMeta && isPhoneMissingOrUnresolvedLid) {
+    return lidFromMeta;
+  }
+
+  if (rawPhoneDigits) {
+    if (rawPhoneDigits.length === 10 || rawPhoneDigits.length === 11) {
+      return `55${rawPhoneDigits}@s.whatsapp.net`;
+    }
+    return `${rawPhoneDigits}@s.whatsapp.net`;
+  }
+
+  const rawId = typeof contact.id === 'string' ? String(getRealContactId(contact.id)).trim() : '';
+  if (!rawId || isUuidStr(rawId) || rawId.startsWith('NO_PHONE_') || rawId.startsWith('temp_') || rawId.startsWith('temp-')) {
+    return lidFromMeta || '';
+  }
+  if (rawId.endsWith('@g.us')) return rawId;
+  if (rawId.endsWith('@lid')) return normalizeLid(rawId) || rawId;
+
+  const idDigits = repairDupBr55(rawId.split('@')[0].split(':')[0].replace(/\D/g, ''));
+  if (!idDigits) return '';
+  if (idDigits.length === 10 || idDigits.length === 11) {
+    return `55${idDigits}@s.whatsapp.net`;
+  }
+  return `${idDigits}@s.whatsapp.net`;
 };
 
 export const resolveInstanceUuid = async (tenantId: string, rawIdentifier: string | any | null | undefined): Promise<string | null> => {
@@ -804,23 +898,58 @@ export const resolveStrictOutboundInstance = (
   contact: any,
   connectedInstanceName: string | null | undefined
 ): { expectedInstance: string | null; finalTargetInstance: string | null } => {
-  const fromContactId = getInstanceIdFromContact(contactId);
-  const validFromContactId = fromContactId && fromContactId !== 'default' && fromContactId !== 'all' ? fromContactId : null;
+  const extractSafeCompositeInstance = (rawId: any): string | null => {
+    if (typeof rawId !== 'string' || !rawId.includes('_')) return null;
+    const trimmed = rawId.trim();
+    if (trimmed.startsWith('temp_') || trimmed.startsWith('temp-')) {
+      const parts = trimmed.split('_');
+      if (parts.length < 3) return null;
+      const suffix = parts.slice(2).join('_').trim();
+      return suffix && suffix !== 'default' && suffix !== 'all' ? suffix : null;
+    }
+    const inst = getInstanceIdFromContact(trimmed);
+    return inst && inst !== 'default' && inst !== 'all' ? inst : null;
+  };
+
+  let tenantRawInstances: any[] = [];
+  try {
+    tenantRawInstances = typeof useChatStore?.getState === 'function'
+      ? (useChatStore.getState()?.rawInstances || [])
+      : [];
+  } catch {
+    tenantRawInstances = [];
+  }
+  const validTenantTokens = buildTenantInstanceTokenSet(tenantRawInstances);
+
+  const sanitizeValidTenantInstance = (candidate: any): string | null => {
+    if (typeof candidate !== 'string') return null;
+    const clean = candidate.trim();
+    if (!clean || clean === 'default' || clean === 'all' || clean === 'undefined' || clean === 'null') {
+      return null;
+    }
+    if (
+      validTenantTokens.size > 0 &&
+      !isInstanceOwnedByTenantTokens(clean, validTenantTokens, (name: string) => instanceCache.getId(name))
+    ) {
+      return null;
+    }
+    return clean;
+  };
+
+  const validFromContactId = sanitizeValidTenantInstance(extractSafeCompositeInstance(contactId));
   const validInstanceName = instanceName && instanceName !== 'default' && instanceName !== 'all' ? instanceName : null;
   const validActiveFilter = activeChannelFilter && activeChannelFilter !== 'default' && activeChannelFilter !== 'all' ? activeChannelFilter : null;
 
-  const exactContactComposite = contact && (contact.id === contactId || (contact.conv_id && contact.conv_id === contactId))
-    ? getInstanceIdFromContact(contact.id)
-    : null;
-  const validExactComposite = exactContactComposite && exactContactComposite !== 'default' && exactContactComposite !== 'all'
-    ? exactContactComposite
-    : null;
+  const validContactInstance = sanitizeValidTenantInstance(contact?.instance_id);
+  const validContactComposite = sanitizeValidTenantInstance(extractSafeCompositeInstance(contact?.id));
+  const boundConversationInstance = validContactInstance || validContactComposite || null;
 
-  const validContactInstance = contact?.instance_id && contact.instance_id !== 'default' && contact.instance_id !== 'all'
-    ? contact.instance_id
-    : null;
-
-  const expectedInstance = validFromContactId || validInstanceName || validActiveFilter || validExactComposite || validContactInstance || null;
+  const expectedInstance =
+    validFromContactId ||
+    boundConversationInstance ||
+    validInstanceName ||
+    validActiveFilter ||
+    null;
   const finalTargetInstance = expectedInstance || connectedInstanceName || null;
 
   return { expectedInstance, finalTargetInstance };
@@ -1037,7 +1166,7 @@ interface ChatState {
   // Local state updaters
   addMessageLocally: (contactId: string, msg: MessageType, options?: any) => void;
   removeMessageLocally: (contactId: string, messageId: string) => void;
-  updateMessageStatusLocally: (identifier: { whatsapp_id?: string; mock_id?: string; id?: string; text?: string }, newStatus: string, newWhatsappId?: string) => void;
+  updateMessageStatusLocally: (identifier: { whatsapp_id?: string; mock_id?: string; id?: string; text?: string }, newStatus: string, newWhatsappId?: string, errorMessage?: string) => void;
   updateMessageLocally: (identifier: { whatsapp_id?: string; mock_id?: string; id?: string }, updates: Partial<MessageType>) => void;
   scheduleStatusReconciliation: (contactId: string, waId: string, text: string) => void;
   upsertContactLocally: (contact: ContactRow) => void;
@@ -4009,6 +4138,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       if (res && (res.result?.key?.id || res.key?.id)) {
         const officialMsgId = res.result?.key?.id || res.key?.id;
+        const isQueuedFastPath = Boolean(res.queued || res.enqueued || String(officialMsgId || '').startsWith('EDGE_'));
         set((s) => ({
           contacts: s.contacts.map(c => {
             if (isContactMatchingTarget(c, contactId, resolvedInstanceId)) {
@@ -4018,7 +4148,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                   ...m,
                   id: m.id === pseudoId ? officialMsgId : m.id,
                   whatsapp_id: officialMsgId,
-                  status: 'sent'
+                  status: isQueuedFastPath ? 'pending' : 'sent'
                 } : m)
               };
             }
@@ -4029,13 +4159,55 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // Reconciliação reativa (<2.5s) para garantir transição imediata caso o receipt venha rápido
         get().scheduleStatusReconciliation(contactId, officialMsgId, finalMessageText);
 
-        return { success: true, messageId: officialMsgId };
+        return { success: true, messageId: officialMsgId, enqueued: isQueuedFastPath };
+      }
+
+      // Se o backend retornar erro definitivo de destinatário sem WhatsApp (HTTP 422 / WHATSAPP_NUMBER_NOT_REGISTERED),
+      // NUNCA enfileira no Outbox e marca imediatamente a bolha como erro visível ao operador!
+      if (isWhatsAppNumberNotRegisteredError(sendError) || isWhatsAppNumberNotRegisteredError(res)) {
+        const notRegisteredMsg = 'Este número não possui conta ativa no WhatsApp.';
+        recentOutgoingHumanMessages.delete(dedupKey);
+        set((s) => ({
+          contacts: s.contacts.map(c => {
+            if (isContactMatchingTarget(c, contactId, resolvedInstanceId)) {
+              return {
+                ...c,
+                messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
+                  ...m,
+                  status: 'error',
+                  errorMessage: notRegisteredMsg,
+                  metadata: {
+                    ...(m.metadata || {}),
+                    error_message: notRegisteredMsg,
+                    delivery_error_code: 'WHATSAPP_NUMBER_NOT_REGISTERED'
+                  },
+                  payload: {
+                    ...(m.payload || {}),
+                    error_message: notRegisteredMsg,
+                    delivery_error_code: 'WHATSAPP_NUMBER_NOT_REGISTERED'
+                  }
+                } : m)
+              };
+            }
+            return c;
+          })
+        }));
+        window.dispatchEvent(new CustomEvent('toast', {
+          detail: { message: notRegisteredMsg, type: 'error', duration: 7000 }
+        }));
+        return {
+          success: false,
+          status: 'error',
+          code: 'WHATSAPP_NUMBER_NOT_REGISTERED',
+          errorMessage: notRegisteredMsg
+        };
       }
 
       // Se o envio direto pela API HTTP falhou (Timeout, Falha de Rede ou Servidor Ocupado 5xx),
       // ativamos o Fallback Resiliente Idempotente via Outbox Queue do Supabase usando `id: clientMessageId`:
       const errHttpStatus = Number(sendError?.diagnostic?.status || 0);
       const isDefinitiveClientErr =
+        isWhatsAppNumberNotRegisteredError(sendError) ||
         sendError?.diagnostic?.code === 'INSTANCE_DISCONNECTED' ||
         (errHttpStatus >= 400 && errHttpStatus < 500 && errHttpStatus !== 408 && errHttpStatus !== 429);
       const isRecoverableViaOutbox = Boolean(sendError) && !isDefinitiveClientErr && (
@@ -4128,7 +4300,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               }, { onConflict: 'whatsapp_message_id' });
             }
 
-            // Atualiza a mensagem na UI com ID oficial (se já enviado no servidor) ou ID do outbox
+            // Atualiza a mensagem na UI com ID oficial (se já enviado no servidor) ou ID do outbox (mantendo 'pending' até confirmação real)
             set((s) => ({
               contacts: s.contacts.map(c => {
                 if (isContactMatchingTarget(c, contactId, resolvedInstanceId)) {
@@ -4138,7 +4310,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                       ...m,
                       id: resolvedMsgId,
                       whatsapp_id: resolvedMsgId,
-                      status: 'sent'
+                      status: alreadySentWaId ? 'sent' : 'pending'
                     } : m)
                   };
                 }
@@ -4259,14 +4431,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
 
       const { sendContactMessage } = await import('../services/whatsappEngine');
-      await sendContactMessage(state.tenantInfo?.id || '', resolvedInstanceId, targetJid, contactName, contactPhone, apiKey);
+      const contactRes = await sendContactMessage(state.tenantInfo?.id || '', resolvedInstanceId, targetJid, contactName, contactPhone, apiKey);
+      const contactWaId = contactRes?.result?.key?.id || contactRes?.key?.id;
+      const isContactQueued = Boolean(contactRes?.queued || String(contactWaId || '').startsWith('EDGE_'));
 
       set((s) => ({
         contacts: s.contacts.map(c => {
           if (isContactMatchingTarget(c, contactId, resolvedInstanceId)) {
             return {
               ...c,
-              messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? { ...m, status: 'sent' } : m)
+              messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
+                ...m,
+                ...(contactWaId ? { id: contactWaId, whatsapp_id: contactWaId } : {}),
+                status: isContactQueued ? 'pending' : 'sent'
+              } : m)
             };
           }
           return c;
@@ -4276,6 +4454,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
       window.dispatchEvent(new CustomEvent('toast', { detail: { message: `Contato "${contactName}" compartilhado com sucesso!`, type: 'success' } }));
     } catch (err: any) {
       console.error('[shareContactMessage] Erro:', err);
+      if (isWhatsAppNumberNotRegisteredError(err)) {
+        const notRegisteredMsg = 'Este número não possui conta ativa no WhatsApp.';
+        set((s) => ({
+          contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId) ? {
+            ...c,
+            messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
+              ...m,
+              status: 'error',
+              errorMessage: notRegisteredMsg,
+              metadata: { ...(m.metadata || {}), error_message: notRegisteredMsg }
+            } : m)
+          } : c)
+        }));
+        window.dispatchEvent(new CustomEvent('toast', { detail: { message: notRegisteredMsg, type: 'error', duration: 7000 } }));
+        return;
+      }
       state.removeMessageLocally(contactId, pseudoId);
       if (err.message !== 'whatsapp_offline') {
         window.dispatchEvent(new CustomEvent('toast', { detail: { message: `Falha ao compartilhar contato: ${err.message}`, type: 'error' } }));
@@ -4801,12 +4995,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
         });
         urlDispatchData = await res.json().catch(() => ({}));
         if (!res.ok) {
-          throw new Error(urlDispatchData.error || `HTTP ${res.status}`);
+          const urlHttpErr: any = new Error(urlDispatchData.error || `HTTP ${res.status}`);
+          urlHttpErr.status = res.status;
+          urlHttpErr.code = urlDispatchData.code;
+          urlHttpErr.existsOnWhatsApp = urlDispatchData.existsOnWhatsApp;
+          throw urlHttpErr;
         }
       } catch (err) {
         urlDispatchErr = err;
       } finally {
         clearTimeout(timer);
+      }
+
+      if (isWhatsAppNumberNotRegisteredError(urlDispatchErr) || isWhatsAppNumberNotRegisteredError(urlDispatchData)) {
+        const nrErr: any = new Error('Este número não possui conta ativa no WhatsApp.');
+        nrErr.status = 422;
+        nrErr.code = 'WHATSAPP_NUMBER_NOT_REGISTERED';
+        throw nrErr;
       }
 
       if (urlDispatchData && (urlDispatchData.media_url || urlDispatchData.result?.key?.id)) {
@@ -4817,6 +5022,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           officialMsgId: mediaMsgId,
           isQueued
         });
+        if (mediaMsgId) {
+          get().scheduleStatusReconciliation(contactId, mediaMsgId, finalCaption);
+        }
         return;
       }
 
@@ -4901,19 +5109,50 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (res.status === 413) {
           throw new Error('Arquivo excedeu o limite máximo suportado pelo servidor (HTTP 413).');
         }
-        throw new Error(data.error || `Erro ao processar mídia no servidor (HTTP ${res.status})`);
+        const mediaHttpErr: any = new Error(data.error || `Erro ao processar mídia no servidor (HTTP ${res.status})`);
+        mediaHttpErr.status = res.status;
+        mediaHttpErr.code = data.code;
+        mediaHttpErr.existsOnWhatsApp = data.existsOnWhatsApp;
+        throw mediaHttpErr;
       }
 
       console.log('[uploadAndSendMedia] Resposta do server:', data);
 
       if (data.media_url || (data.result?.key?.id)) {
+        const officialMediaId = data.result?.key?.id;
         promoteOptimisticSuccess({
           mediaUrl: data.media_url,
-          officialMsgId: data.result?.key?.id,
-          isQueued: String(data.result?.key?.id || '').startsWith('EDGE_')
+          officialMsgId: officialMediaId,
+          isQueued: Boolean(data.queued || String(officialMediaId || '').startsWith('EDGE_'))
         });
+        if (officialMediaId) {
+          get().scheduleStatusReconciliation(contactId, officialMediaId, finalCaption);
+        }
       }
     } catch (err: any) {
+      if (isWhatsAppNumberNotRegisteredError(err)) {
+        const notRegisteredMsg = 'Este número não possui conta ativa no WhatsApp.';
+        set((s) => ({
+          contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId, resolvedInstanceId || preferredInst) ? {
+            ...c,
+            messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
+              ...m,
+              status: 'error',
+              uploadProgress: undefined,
+              errorMessage: notRegisteredMsg,
+              metadata: {
+                ...(m.metadata || {}),
+                error_message: notRegisteredMsg,
+                delivery_error_code: 'WHATSAPP_NUMBER_NOT_REGISTERED'
+              },
+              retryMediaKey: pseudoId
+            } : m)
+          } : c)
+        }));
+        window.dispatchEvent(new CustomEvent('toast', { detail: { message: notRegisteredMsg, type: 'error', duration: 7000 } }));
+        return;
+      }
+
       let fallbackFailure: any = null;
       const errClassification = classifyUploadFailure(err, { isOffline: isOfflineBrowser() });
 
@@ -4947,21 +5186,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
         console.error('[uploadAndSendMedia] Falha crítica:', finalErr);
       }
 
-      // Não apaga a bolha de vídeo/mídia da tela: marca como failed com ação de reenvio em 1 toque
+      // Não apaga a bolha de vídeo/mídia da tela: marca como error com ação de reenvio em 1 toque
+      const resolvedMediaErrMsg = isWhatsAppNumberNotRegisteredError(finalErr)
+        ? 'Este número não possui conta ativa no WhatsApp.'
+        : finalClassification.userMessage;
       set((s) => ({
         contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId, resolvedInstanceId || preferredInst) ? {
           ...c,
           messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
             ...m,
-            status: 'failed',
+            status: 'error',
             uploadProgress: undefined,
-            errorMessage: finalClassification.userMessage,
+            errorMessage: resolvedMediaErrMsg,
+            metadata: { ...(m.metadata || {}), error_message: resolvedMediaErrMsg },
             retryMediaKey: pseudoId
           } : m)
         } : c)
       }));
 
-      window.dispatchEvent(new CustomEvent('toast', { detail: { message: finalClassification.userMessage, type: 'error', duration: 7000 } }));
+      window.dispatchEvent(new CustomEvent('toast', { detail: { message: resolvedMediaErrMsg, type: 'error', duration: 7000 } }));
     }
   },
 
@@ -5095,13 +5338,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
           const finalText = withSignature(rawText || 'Mensagem encaminhada');
           const res = await sendTextMessage(state.tenantInfo.id, resolvedInstanceId, targetJid, finalText, apiKey);
           const msgWaId = res?.result?.key?.id || res?.key?.id || `FWD_${Date.now()}`;
+          const isFwdQueued = Boolean(res?.queued || String(msgWaId || '').startsWith('EDGE_'));
           if (existingContactOnSendingBox) {
             state.addMessageLocally(existingContactOnSendingBox.id, {
               id: msgWaId,
               whatsapp_id: msgWaId,
               text: finalText,
               sender: 'human',
-              status: 'sent',
+              status: isFwdQueued ? 'pending' : 'sent',
               timestamp: new Date()
             });
           }
@@ -5257,6 +5501,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
 
         if (existingContactOnSendingBox) {
+          const isFwdMediaQueued = String(deliveredWaId || '').startsWith('EDGE_');
           state.addMessageLocally(existingContactOnSendingBox.id, {
             id: deliveredWaId || `FWD_${Date.now()}`,
             whatsapp_id: deliveredWaId || undefined,
@@ -5264,7 +5509,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             sender: 'human',
             mediaType: resolvedMediaType,
             mediaUrl: deliveredUrl,
-            status: 'sent',
+            status: isFwdMediaQueued ? 'pending' : 'sent',
             timestamp: new Date()
           });
         }
@@ -5441,17 +5686,45 @@ export const useChatStore = create<ChatState>((set, get) => ({
         });
         clearTimeout(mediaTimeout);
 
-        data = await res.json();
+        data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          throw new Error(data.error || 'Erro ao processar mídia via URL no motor');
+          const urlMediaErr: any = new Error(data.error || `Erro ao processar mídia via URL no motor (HTTP ${res.status})`);
+          urlMediaErr.status = res.status;
+          urlMediaErr.code = data.code;
+          urlMediaErr.existsOnWhatsApp = data.existsOnWhatsApp;
+          throw urlMediaErr;
         }
       } catch (fErr: any) {
         clearTimeout(mediaTimeout);
         mediaError = fErr;
       }
 
+      if (isWhatsAppNumberNotRegisteredError(mediaError) || isWhatsAppNumberNotRegisteredError(data)) {
+        const notRegisteredMsg = 'Este número não possui conta ativa no WhatsApp.';
+        set((s) => ({
+          contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId, resolvedInstanceId || preferredInst) ? {
+            ...c,
+            messages: c.messages.map(m => (m.id === pseudoId || m.pseudoId === pseudoId) ? {
+              ...m,
+              status: 'error',
+              errorMessage: notRegisteredMsg,
+              metadata: {
+                ...(m.metadata || {}),
+                error_message: notRegisteredMsg,
+                delivery_error_code: 'WHATSAPP_NUMBER_NOT_REGISTERED'
+              }
+            } : m)
+          } : c)
+        }));
+        window.dispatchEvent(new CustomEvent('toast', {
+          detail: { message: notRegisteredMsg, type: 'error', duration: 7000 }
+        }));
+        return;
+      }
+
       if (data && (data.media_url || (data.result?.key?.id))) {
         const officialMsgId = data.result?.key?.id;
+        const isQueued = Boolean(data.queued || String(officialMsgId || '').startsWith('EDGE_'));
         set((s) => ({
           contacts: s.contacts.map(c => isContactMatchingTarget(c, contactId, resolvedInstanceId || preferredInst) ? {
             ...c,
@@ -5461,10 +5734,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
               pseudoId: pseudoId,
               ...(data.media_url && { mediaUrl: data.media_url }),
               ...(officialMsgId && { whatsapp_id: officialMsgId }),
-              status: 'sent'
+              status: isQueued ? 'pending' : 'sent'
             } : m)
           } : c)
         }));
+        if (officialMsgId) {
+          get().scheduleStatusReconciliation(contactId, officialMsgId, finalCaption);
+        }
         return;
       }
 
@@ -5710,10 +5986,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }));
   },
 
-  updateMessageStatusLocally: (identifier, newStatus, newWhatsappId) => {
+  updateMessageStatusLocally: (identifier, newStatus, newWhatsappId, errorMessage) => {
     if (!newStatus) return;
-    const targetStatus = String(newStatus).toLowerCase();
     const normalizedTargetText = identifier.text ? normalizeMessageTextForComparison(identifier.text) : '';
+    const incomingErrorMessage = typeof errorMessage === 'string' && errorMessage.trim()
+      ? errorMessage.trim()
+      : undefined;
 
     set((state) => {
       let anyChanged = false;
@@ -5745,7 +6023,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
 
           if (isMatch) {
-            // Evita regressão de status (ex: não regredir de read/delivered para SERVER_ACK/sent)
+            // Evita regressão de status (ex: não regredir de read/delivered para SERVER_ACK/sent ou error)
             const finalStatus = pickHigherMessageStatus(m.status, newStatus) || m.status;
             const resolvedId = (!isValidUuid(m.id) && isValidUuid(identifier.id))
               ? identifier.id!
@@ -5754,14 +6032,30 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 : m.id);
             const resolvedWhatsappId = newWhatsappId || identifier.whatsapp_id || m.whatsapp_id;
 
-            if (m.status !== finalStatus || m.id !== resolvedId || m.whatsapp_id !== resolvedWhatsappId) {
+            const isFinalError = finalStatus === 'error' || finalStatus === 'failed';
+            const wasError = m.status === 'error' || m.status === 'failed';
+            const resolvedErrorMsg = isFinalError
+              ? (incomingErrorMessage || m.errorMessage)
+              : (wasError ? undefined : m.errorMessage);
+            const nextMetadata = isFinalError && resolvedErrorMsg
+              ? { ...(m.metadata || {}), error_message: resolvedErrorMsg }
+              : m.metadata;
+
+            if (
+              m.status !== finalStatus ||
+              m.id !== resolvedId ||
+              m.whatsapp_id !== resolvedWhatsappId ||
+              m.errorMessage !== resolvedErrorMsg
+            ) {
               contactChanged = true;
               anyChanged = true;
               return {
                 ...m,
                 id: resolvedId,
                 whatsapp_id: resolvedWhatsappId,
-                status: finalStatus
+                status: finalStatus,
+                errorMessage: resolvedErrorMsg,
+                ...(nextMetadata ? { metadata: nextMetadata } : {})
               };
             }
           }
@@ -5802,10 +6096,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
             const safeStatus = updates.status !== undefined
               ? (pickHigherMessageStatus(m.status, updates.status) || m.status)
               : m.status;
+            const isSafeError = safeStatus === 'error' || safeStatus === 'failed';
+            const candidateErrorMsg =
+              updates.errorMessage ||
+              updates.metadata?.error_message ||
+              updates.payload?.error_message ||
+              updates.payload?.metadata?.error_message;
+            const resolvedErrorMessage = isSafeError
+              ? (candidateErrorMsg || m.errorMessage)
+              : ((m.status === 'error' || m.status === 'failed') ? undefined : m.errorMessage);
+            const resolvedMetadata = (updates.metadata || (isSafeError && resolvedErrorMessage))
+              ? {
+                  ...(m.metadata || {}),
+                  ...(updates.metadata || {}),
+                  ...(isSafeError && resolvedErrorMessage ? { error_message: resolvedErrorMessage } : {})
+                }
+              : m.metadata;
+
             return {
               ...m,
               ...updates,
               status: safeStatus,
+              errorMessage: resolvedErrorMessage,
+              ...(resolvedMetadata ? { metadata: resolvedMetadata } : {}),
               id: updates.id || (!isValidUuid(m.id) && isValidUuid(identifier.id) ? identifier.id! : m.id),
               whatsapp_id: updates.whatsapp_id || m.whatsapp_id || identifier.whatsapp_id,
               mediaUrl: updates.mediaUrl !== undefined ? updates.mediaUrl : m.mediaUrl,
@@ -5841,7 +6154,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
           if (msg && shouldReconcileMessageStatus(msg.status)) {
             const cleanText = (text || '').trim();
-            let query = supabase.from('messages').select('id, whatsapp_message_id, status');
+            let query = supabase.from('messages').select('id, whatsapp_message_id, status, raw_payload');
             if (waId && !waId.startsWith('EDGE_')) {
               query = isValidUuid(msg.id)
                 ? query.or(`whatsapp_message_id.eq.${waId},id.eq.${msg.id}`)
@@ -5858,10 +6171,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 (waId && waId.startsWith('EDGE_') && dm.status !== 'pending')
               );
               if (matched && matched.status && matched.status !== msg.status) {
+                const reconciledErrorMsg =
+                  matched.raw_payload?.error_message ||
+                  matched.raw_payload?.metadata?.error_message ||
+                  undefined;
                 get().updateMessageStatusLocally(
                   { whatsapp_id: matched.whatsapp_message_id, id: matched.id, mock_id: waId, text: cleanText },
                   matched.status,
-                  matched.whatsapp_message_id
+                  matched.whatsapp_message_id,
+                  reconciledErrorMsg
                 );
               }
             }
@@ -7385,19 +7703,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
           emittedIds.add(compositeId);
 
           const rawMsgs = conv ? (msgsByConv.get(conv.id) || []) : [];
-          const mappedMessages: MessageType[] = rawMsgs.map((m: any) => ({
-            id: m.id || Math.random().toString(),
-            whatsapp_id: m.whatsapp_message_id,
-            text: m.text_content,
-            sender: m.sender_type,
-            timestamp: new Date(m.timestamp),
-            mediaUrl: m.media_url,
-            mediaType: m.message_type,
-            mediaMetadata: m.media_metadata || undefined,
-            status: m.status,
-            transcription: m.transcription,
-            payload: m.raw_payload || m.payload
-          })).sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
+          const mappedMessages: MessageType[] = rawMsgs.map((m: any) => {
+            const dbErrMsg = m.metadata?.error_message || m.raw_payload?.error_message || m.raw_payload?.metadata?.error_message || undefined;
+            return {
+              id: m.id || Math.random().toString(),
+              whatsapp_id: m.whatsapp_message_id,
+              text: m.text_content,
+              sender: m.sender_type,
+              timestamp: new Date(m.timestamp),
+              mediaUrl: m.media_url,
+              mediaType: m.message_type,
+              mediaMetadata: m.media_metadata || undefined,
+              status: m.status,
+              errorMessage: dbErrMsg,
+              ...(m.metadata || dbErrMsg ? { metadata: { ...(m.metadata || {}), ...(dbErrMsg ? { error_message: dbErrMsg } : {}) } } : {}),
+              transcription: m.transcription,
+              payload: m.raw_payload || m.payload
+            };
+          }).sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
 
           const mappedLabels = Array.isArray(conv?.conversation_labels)
             ? conv.conversation_labels.map((cl: any) => cl?.tenant_labels || cl).filter((l: any) => l && l.name)
@@ -8759,6 +9082,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           const mappedMsgs = messagesArray.map(m => {
             const advanced = parseAdvancedMsgMetadata(m);
             const realTimestamp = new Date(m.timestamp);
+            const hydratedErrMsg = m.metadata?.error_message || m.raw_payload?.error_message || m.raw_payload?.metadata?.error_message || undefined;
 
             return {
               id: m.id,
@@ -8769,6 +9093,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
               mediaType: advanced.mediaType,
               mediaMetadata: m.media_metadata || undefined,
               status: m.status,
+              errorMessage: hydratedErrMsg,
+              ...(m.metadata || hydratedErrMsg ? { metadata: { ...(m.metadata || {}), ...(hydratedErrMsg ? { error_message: hydratedErrMsg } : {}) } } : {}),
               timestamp: realTimestamp,
               quoted: advanced.quoted,
               buttons: advanced.buttons,
@@ -10249,27 +10575,51 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const data = payload?.payload;
         if (!data) return;
         console.log('[Realtime Broadcast] message.update recebido:', data);
+        const resolvedErrorMsg =
+          data.errorMessage ||
+          data.error_message ||
+          data.metadata?.error_message ||
+          data.raw_payload?.error_message ||
+          data.message?.metadata?.error_message ||
+          data.message?.raw_payload?.error_message ||
+          undefined;
+        const resolvedMockId =
+          data.mock_id ||
+          (data.outbox_id ? `EDGE_${String(data.outbox_id).replace(/-/g, '')}` : undefined) ||
+          (data.client_message_id ? `EDGE_${String(data.client_message_id).replace(/-/g, '')}` : undefined);
+
         if (data.status) {
           get().updateMessageStatusLocally(
             {
               whatsapp_id: data.whatsapp_message_id,
-              mock_id: data.mock_id,
+              mock_id: resolvedMockId,
               id: data.id,
               text: data.text_content
             },
             data.status,
-            data.whatsapp_message_id
+            data.whatsapp_message_id,
+            resolvedErrorMsg
           );
         }
-        if (data.media_url || data.media_metadata || data.transcription || data.text_content !== undefined || data.raw_payload || data.message) {
+        if (
+          data.media_url ||
+          data.media_metadata ||
+          data.transcription ||
+          data.text_content !== undefined ||
+          data.raw_payload ||
+          data.metadata ||
+          data.message ||
+          resolvedErrorMsg
+        ) {
           const nextTranscription = data.transcription ?? data.message?.transcription;
           const nextMediaMetadata = data.media_metadata ?? data.message?.media_metadata;
           const nextPayload = data.raw_payload ?? data.message?.raw_payload;
+          const isFailureStatus = data.status === 'error' || data.status === 'failed' || data.status === 'ERROR' || data.status === 'FAILED';
           get().updateMessageLocally(
             {
               whatsapp_id: data.whatsapp_message_id,
               id: data.id,
-              mock_id: data.mock_id
+              mock_id: resolvedMockId
             },
             {
               ...(data.media_url ? { mediaUrl: data.media_url } : {}),
@@ -10277,7 +10627,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
               ...(nextTranscription ? { transcription: nextTranscription } : {}),
               ...(data.text_content !== undefined ? { text: data.text_content } : {}),
               ...(data.status ? { status: data.status } : {}),
-              ...(nextPayload ? { payload: nextPayload } : {})
+              ...(nextPayload ? { payload: nextPayload } : {}),
+              ...(resolvedErrorMsg ? { errorMessage: resolvedErrorMsg } : {}),
+              ...((data.metadata || (isFailureStatus && resolvedErrorMsg))
+                ? {
+                    metadata: {
+                      ...(data.metadata || {}),
+                      ...(resolvedErrorMsg ? { error_message: resolvedErrorMsg } : {})
+                    }
+                  }
+                : {})
             }
           );
         }
@@ -10298,6 +10657,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'messages', filter: `tenant_id=eq.${tenantId}` }, (payload) => {
         const updated = payload.new as any;
         if (!updated) return;
+        const walErrMsg =
+          updated.error_message ||
+          updated.metadata?.error_message ||
+          updated.raw_payload?.error_message ||
+          updated.raw_payload?.metadata?.error_message ||
+          undefined;
         get().updateMessageLocally(
           {
             id: updated.id,
@@ -10309,7 +10674,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
             transcription: updated.transcription || undefined,
             status: updated.status || undefined,
             text: updated.text_content || undefined,
-            payload: updated.raw_payload || undefined
+            payload: updated.raw_payload || undefined,
+            ...(walErrMsg ? { errorMessage: walErrMsg } : {}),
+            ...((updated.metadata || walErrMsg)
+              ? { metadata: { ...(updated.metadata || {}), ...(walErrMsg ? { error_message: walErrMsg } : {}) } }
+              : {})
           }
         );
       })
@@ -10797,6 +11166,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'messages', filter: `tenant_id=eq.${tenantId}` }, async (payload) => {
         const m = payload.new as any;
 
+        const walStatusError =
+          m.error_message ||
+          m.metadata?.error_message ||
+          m.raw_payload?.error_message ||
+          m.raw_payload?.metadata?.error_message ||
+          undefined;
+
         // Disparo imediato via método dedicado de atualização de status (funciona mesmo com payload parcial do Postgres WAL)
         if (m.status) {
           get().updateMessageStatusLocally(
@@ -10806,7 +11182,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
               text: m.text_content
             },
             m.status,
-            m.whatsapp_message_id
+            m.whatsapp_message_id,
+            walStatusError
           );
         }
 
@@ -10844,13 +11221,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
             }
             if (msgIndex !== -1) {
               const newMessages = [...updatedContacts[i].messages];
+              const existingMsg = newMessages[msgIndex];
               const advanced = parseAdvancedMsgMetadata(m);
+              const mergedStatus = m.status
+                ? (pickHigherMessageStatus(existingMsg.status, m.status) || existingMsg.status)
+                : existingMsg.status;
+              const isMergedErr = mergedStatus === 'error' || mergedStatus === 'failed';
+              const nextErrMsg = isMergedErr
+                ? (walStatusError || existingMsg.errorMessage)
+                : ((existingMsg.status === 'error' || existingMsg.status === 'failed') ? undefined : existingMsg.errorMessage);
               newMessages[msgIndex] = {
-                ...newMessages[msgIndex],
+                ...existingMsg,
                 id: m.id,
-                whatsapp_id: m.whatsapp_message_id || newMessages[msgIndex].whatsapp_id,
-                status: m.status || newMessages[msgIndex].status,
-                raw_payload: m.raw_payload || newMessages[msgIndex].raw_payload,
+                whatsapp_id: m.whatsapp_message_id || existingMsg.whatsapp_id,
+                status: mergedStatus,
+                errorMessage: nextErrMsg,
+                ...((m.metadata || (isMergedErr && nextErrMsg))
+                  ? { metadata: { ...(existingMsg.metadata || {}), ...(m.metadata || {}), ...(isMergedErr && nextErrMsg ? { error_message: nextErrMsg } : {}) } }
+                  : {}),
+                raw_payload: m.raw_payload || existingMsg.raw_payload,
                 ...(m.text_content !== undefined && { text: advanced.text || m.text_content }),
                 ...(m.media_url !== undefined && { media_url: m.media_url }),
                 ...(advanced.mediaType !== undefined && { mediaType: advanced.mediaType }),

@@ -9597,8 +9597,21 @@ export default function ChatDashboard() {
                       ) : (
                         <p className="text-[13px] text-gray-500 dark:text-[#8696a0] truncate flex-1 pr-2 flex items-center">
                           {isMe && (
-                            <span className="inline-flex mr-1 align-middle text-[#00a884] dark:text-[#53bdeb] shrink-0">
-                              {lastMsg.status === 'read' || lastMsg.status === 'READ' || lastMsg.status === 'PLAYED' || lastMsg.status === 'played' ? (
+                            <span
+                              className="inline-flex mr-1 align-middle text-[#00a884] dark:text-[#53bdeb] shrink-0"
+                              title={
+                                lastMsg.status === 'error' || lastMsg.status === 'failed' || lastMsg.status === 'ERROR' || lastMsg.status === 'FAILED'
+                                  ? (lastMsg.errorMessage || lastMsg.metadata?.error_message || 'Falha no envio da mensagem ao WhatsApp')
+                                  : lastMsg.status === 'pending' || lastMsg.status === 'sending' || lastMsg.status === 'PENDING'
+                                    ? 'Mensagem pendente na fila de envio...'
+                                    : undefined
+                              }
+                            >
+                              {lastMsg.status === 'error' || lastMsg.status === 'failed' || lastMsg.status === 'ERROR' || lastMsg.status === 'FAILED' ? (
+                                <AlertCircle size={14} className="text-rose-500 shrink-0" />
+                              ) : lastMsg.status === 'pending' || lastMsg.status === 'sending' || lastMsg.status === 'PENDING' ? (
+                                <Clock size={13} className="text-[#8696a0] shrink-0" />
+                              ) : lastMsg.status === 'read' || lastMsg.status === 'READ' || lastMsg.status === 'PLAYED' || lastMsg.status === 'played' ? (
                                 <CheckCheck size={15} className="text-[#00a884] dark:text-[#53bdeb]" />
                               ) : lastMsg.status === 'delivered' || lastMsg.status === 'DELIVERY_ACK' ? (
                                 <CheckCheck size={15} className="text-[#8696a0]" />

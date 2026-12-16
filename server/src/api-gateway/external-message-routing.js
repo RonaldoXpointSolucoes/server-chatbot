@@ -11,6 +11,8 @@ const DEFAULT_ALPHA_URL = 'https://wh1ss8sy848ufj6zh8t492y7.69.62.92.212.sslip.i
 export { ALPHA_INSTANCES, DEFAULT_ALPHA_URL };
 
 const DEFAULT_PROD_URL = 'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io';
+export const DEFAULT_INTERNAL_FORWARD_TIMEOUT_MS = 14000;
+const DEFINITIVE_CLIENT_HTTP_STATUSES = new Set([400, 401, 403, 409, 413, 422]);
 
 export function externalMessageOwner(instanceId, nodeId, alphaUrl = DEFAULT_ALPHA_URL) {
     if (!ALPHA_INSTANCES.has(instanceId) || String(nodeId).includes('alpha')) return null;
@@ -44,7 +46,7 @@ export async function forwardInternalInstanceRequest(req, res, instanceId, optio
 
     if (!targetOrigin) return false;
 
-    const timeoutMs = options.timeoutMs || 6500;
+    const timeoutMs = options.timeoutMs || DEFAULT_INTERNAL_FORWARD_TIMEOUT_MS;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -69,7 +71,7 @@ export async function forwardInternalInstanceRequest(req, res, instanceId, optio
             redirect: 'follow'
         });
 
-        if (response.ok || options.forwardAllStatuses) {
+        if (response.ok || DEFINITIVE_CLIENT_HTTP_STATUSES.has(response.status) || options.forwardAllStatuses) {
             const payload = await response.text();
             res.status(response.status);
             res.setHeader('Content-Type', response.headers.get('content-type') || 'application/json');
@@ -81,7 +83,7 @@ export async function forwardInternalInstanceRequest(req, res, instanceId, optio
         console.log(`[InternalRouting] Worker proprietário (${targetOrigin}) retornou HTTP ${response.status} para instância ${instanceId}. Aplicando fallback Outbox local.`);
         return false;
     } catch (err) {
-        console.log(`[InternalRouting] Falha ao encaminhar requisição da instância ${instanceId} para ${targetOrigin} (${err?.message || err?.name}). Aplicando fallback Outbox local.`);
+        console.log(`[InternalRouting] Falha ao encaminhar requisição da instância ${instanceId} para ${targetOrigin} (${err?.message || err?.name}; timeout=${timeoutMs}ms). Aplicando fallback Outbox local.`);
         return false;
     } finally {
         clearTimeout(timer);
@@ -140,7 +142,7 @@ export async function forwardInternalMultipartRequest(req, res, instanceId, file
             redirect: 'follow'
         });
 
-        if (response.ok) {
+        if (response.ok || DEFINITIVE_CLIENT_HTTP_STATUSES.has(response.status) || options.forwardAllStatuses) {
             const payload = await response.text();
             res.status(response.status);
             res.setHeader('Content-Type', response.headers.get('content-type') || 'application/json');

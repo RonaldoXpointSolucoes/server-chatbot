@@ -71,7 +71,9 @@ export class MessageRetryManager {
 			const separatorIndex = key.lastIndexOf(MESSAGE_KEY_SEPARATOR)
 			if (separatorIndex > -1) {
 				const messageId = key.slice(separatorIndex + MESSAGE_KEY_SEPARATOR.length)
-				this.messageKeyIndex.delete(messageId)
+				if (this.messageKeyIndex.get(messageId) === key) {
+					this.messageKeyIndex.delete(messageId)
+				}
 			}
 		}
 	})
@@ -131,7 +133,13 @@ export class MessageRetryManager {
 	getRecentMessage(to: string, id: string): RecentMessage | undefined {
 		const key: RecentMessageKey = { to, id }
 		const keyStr = this.keyToString(key)
-		return this.recentMessagesMap.get(keyStr)
+		const direct = this.recentMessagesMap.get(keyStr)
+		if (direct) {
+			return direct
+		}
+
+		const indexedKey = this.messageKeyIndex.get(id)
+		return indexedKey ? this.recentMessagesMap.get(indexedKey) : undefined
 	}
 
 	/**
@@ -240,10 +248,9 @@ export class MessageRetryManager {
 	 */
 	markRetrySuccess(messageId: string): void {
 		this.statistics.successfulRetries++
-		// Clean up retry counter for successful message
+		// Clean up retry counter for successful message while preserving recentMessagesMap for multi-device retries
 		this.retryCounters.delete(messageId)
 		this.cancelPendingPhoneRequest(messageId)
-		this.removeRecentMessage(messageId)
 	}
 
 	/**
@@ -284,15 +291,19 @@ export class MessageRetryManager {
 		}
 	}
 
+	clearPendingPhoneRequests(): void {
+		for (const messageId of Object.keys(this.pendingPhoneRequests)) {
+			this.cancelPendingPhoneRequest(messageId)
+		}
+	}
+
 	clear(): void {
 		this.recentMessagesMap.clear()
 		this.messageKeyIndex.clear()
 		this.sessionRecreateHistory.clear()
 		this.retryCounters.clear()
 		this.baseKeys.clear()
-		for (const messageId of Object.keys(this.pendingPhoneRequests)) {
-			this.cancelPendingPhoneRequest(messageId)
-		}
+		this.clearPendingPhoneRequests()
 
 		this.statistics = {
 			totalRetries: 0,
