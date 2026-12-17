@@ -36,6 +36,7 @@ import autoRagTrainer from './automation-worker/auto-rag-trainer.js';
 import AutomationWorker from './automation-worker/agent.js';
 import { startWaCallsListener } from './wacalls-listener.js';
 import { buildInboxKnowledgeMigrationSql } from './db/inboxKnowledgeMigrationsSql.js';
+import { buildCashErpMigrationSql } from '../../src/utils/cashErpSchema.mjs';
 import { startWaCallsProcess } from './wacalls-process.js';
 import { dispatchWebhookTriggers } from './event-processor/index.js';
 import voucherEngine from './voucher-engine/index.js';
@@ -1057,6 +1058,8 @@ async function runMigrations() {
             ON public.knowledge_chunks USING gin (to_tsvector('portuguese', coalesce(content, '')));
 
           ${buildInboxKnowledgeMigrationSql()}
+
+          ${buildCashErpMigrationSql()}
 
           NOTIFY pgrst, 'reload schema';
         `;

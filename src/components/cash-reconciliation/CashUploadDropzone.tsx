@@ -169,6 +169,7 @@ interface CashUploadDropzoneProps {
   isPullingFromPdv?: boolean;
   c6Configured?: boolean;
   isSyncingC6?: boolean;
+  showIntegrationButtonsInBar?: boolean;
   onAddFiles: (fileList: FileList | File[]) => void;
   onUnlockPasswordFile: (fileId: string, password: string, saveFixed?: boolean) => Promise<boolean> | void;
   onOpenPasswordModal?: (fileId: string) => void;
@@ -199,6 +200,7 @@ export function CashUploadDropzone({
   isPullingFromPdv = false,
   c6Configured = false,
   isSyncingC6 = false,
+  showIntegrationButtonsInBar = true,
   onAddFiles,
   onUnlockPasswordFile,
   onOpenPasswordModal,
@@ -430,7 +432,7 @@ export function CashUploadDropzone({
                   Buscar PDV (CNPJ)
                 </button>
               )}
-              {onOpenPdvApiModal && (
+              {showIntegrationButtonsInBar && onOpenPdvApiModal && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -444,7 +446,7 @@ export function CashUploadDropzone({
                   API PDV
                 </button>
               )}
-              {onTriggerC6Rel && (
+              {showIntegrationButtonsInBar && onTriggerC6Rel && (
                 <div className="inline-flex items-center shrink-0">
                   <button
                     type="button"
@@ -532,7 +534,7 @@ export function CashUploadDropzone({
                   Buscar PDV
                 </button>
               )}
-              {onOpenPdvApiModal && (
+              {showIntegrationButtonsInBar && onOpenPdvApiModal && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -546,7 +548,7 @@ export function CashUploadDropzone({
                   API PDV
                 </button>
               )}
-              {onTriggerC6Rel && (
+              {showIntegrationButtonsInBar && onTriggerC6Rel && (
                 <div className="inline-flex items-center">
                   <button
                     type="button"
@@ -665,7 +667,7 @@ export function CashUploadDropzone({
                   Buscar PDV (CNPJ)
                 </button>
               )}
-              {onOpenPdvApiModal && (
+              {showIntegrationButtonsInBar && onOpenPdvApiModal && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -680,7 +682,7 @@ export function CashUploadDropzone({
                   {pdvApiEnabled && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />}
                 </button>
               )}
-              {onTriggerC6Rel && (
+              {showIntegrationButtonsInBar && onTriggerC6Rel && (
                 <div className="inline-flex items-center">
                   <button
                     type="button"

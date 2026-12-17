@@ -1,5 +1,5 @@
 {
-  "version": "8.8.6",
-  "buildDate": "2026-12-16T16:45:10.624Z",
-  "summary": "Blindagem de Entregabilidade WhatsApp/Baileys (Pre-Flight @lid / tctoken 463, Integridade Criptográfica Signal Retry Multi-Device, Resolução 8/9 Dígitos em Mídias e Feedback Real de Falha no Chat) (App v8.8.6 / Server v8.5.8)"
+  "version": "8.8.7",
+  "buildDate": "2026-12-17T13:24:22.694Z",
+  "summary": "Expansão ERP API & Painel Gerencial (NF-e XML Anti-Duplicidade & Conversão, Catálogo Unificado PDV, Estoque Semanal/CMV c/ Detector de Outliers, Folha/GFD/DARF/Ponto PDF & Painel CMO + Menu Suspenso Limpo) (App v8.8.7 / Server v8.5.9)"
 }

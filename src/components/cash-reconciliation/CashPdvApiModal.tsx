@@ -76,13 +76,40 @@ const PDV_7_REPORTS_SPEC = [
 ];
 
 const HTTP_STATUS_TABLE = [
-  { code: '200 OK', color: 'text-emerald-500', meaning: 'Rascunho existente atualizado/mesclado (ou ?dry_run=true validado sem gravar).' },
-  { code: '201 Created', color: 'text-emerald-400', meaning: 'Novo Rascunho criado automaticamente (inclui rascunho paralelo quando já havia caixa fechado).' },
+  { code: '200 OK', color: 'text-emerald-500', meaning: 'Rascunho existente atualizado/mesclado, duplicata NF-e/arquivo ignorada com segurança, ou ?dry_run=true validado sem gravar.' },
+  { code: '201 Created', color: 'text-emerald-400', meaning: 'Novo Rascunho, NF-e, snapshot de estoque ou documento contábil criado automaticamente.' },
   { code: '400 Bad Request', color: 'text-amber-500', meaning: 'CNPJ/data inválidos (`INVALID_CNPJ` / `INVALID_REFERENCE_DATE`) ou nenhum arquivo (`NO_FILES_PROVIDED`).' },
-  { code: '401 Unauthorized', color: 'text-rose-500', meaning: 'Header `x-api-key` ausente ou chave inválida para o CNPJ.' },
-  { code: '403 Forbidden', color: 'text-rose-400', meaning: 'API desativada na empresa ou tentativa de usar chave de outra loja (`FORBIDDEN_TENANT_MISMATCH`).' },
+  { code: '401 Unauthorized', color: 'text-rose-500', meaning: 'Header `x-api-key` ou JWT ausente/inválido para o CNPJ.' },
+  { code: '403 Forbidden', color: 'text-rose-400', meaning: 'API desativada na empresa ou tentativa de usar chave/JWT de outra loja (`FORBIDDEN_TENANT_MISMATCH`).' },
   { code: '404 Not Found', color: 'text-amber-400', meaning: 'Nenhuma empresa cadastrada no ChatBoot possui esse CNPJ salvo.' },
   { code: '422 Unprocessable', color: 'text-rose-500', meaning: 'Todos os arquivos falharam na leitura (corrompidos ou com senha pendente).' }
+];
+
+const ERP_API_MODULES_SPEC = [
+  {
+    title: 'Compras NF-e (XML)',
+    accent: 'text-amber-600 dark:text-amber-300 border-amber-500/30 bg-amber-500/10',
+    routes: 'POST /nfe/ingest • GET /nfe/:cnpj',
+    detail: 'Recebe XMLs em lote, extrai IPI/ST/FCP-ST/CFOP 5910/Duplicatas, bloqueia duplicidade estrita por chNFe (44 dígitos) e alimenta a fila manual.'
+  },
+  {
+    title: 'Catálogo PDV & De-Para',
+    accent: 'text-emerald-700 dark:text-emerald-300 border-emerald-500/30 bg-emerald-500/10',
+    routes: 'POST /products/sync-from-pdv • GET/POST /products/:cnpj • POST /products/mappings',
+    detail: 'Popula catálogo dos itens vendidos no PDV (PRODUTO vs M. PRIMA, unidades inteiras/fracionadas) e salva regras permanentes de conversão por fornecedor.'
+  },
+  {
+    title: 'Estoque Semanal & CMV',
+    accent: 'text-cyan-700 dark:text-cyan-300 border-cyan-500/30 bg-cyan-500/10',
+    routes: 'POST /inventory/ingest • GET /inventory/:cnpj',
+    detail: 'Processa planilhas .xlsx semanais (CMV / Lista de Compras), isola outliers de preço distorcido e calcula CMV Bruto vs Ajustado contra o faturamento.'
+  },
+  {
+    title: 'DP, Folha & Painel CMO',
+    accent: 'text-indigo-700 dark:text-indigo-300 border-indigo-500/30 bg-indigo-500/10',
+    routes: 'POST/GET /accounting/* • GET/PATCH /employees/:cnpj • GET /cmo/:cnpj',
+    detail: 'Extrai PDFs (GFD FGTS, DARF INSS/IRRF, Holerites), CSV/XLSX de ponto/vales, cruza VALE FUNC. do PDV e apura CMO % + Prime Cost.'
+  }
 ];
 
 export function CashPdvApiModal({
@@ -637,6 +664,48 @@ export function CashPdvApiModal({
                     </p>
                   </div>
                 </div>
+
+                {/* Endpoints da Expansão ERP (NF-e, Catálogo, Estoque/CMV & DP/CMO) */}
+                <div className="pt-2 border-t border-slate-200/70 dark:border-[#2a3942] space-y-2">
+                  <p className="text-[10.5px] font-black uppercase tracking-wider text-slate-500 dark:text-[#8696a0]">
+                    Endpoints da Expansão ERP (NF-e XML, Catálogo PDV, Estoque/CMV &amp; DP/CMO)
+                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {[
+                      { id: 'nfe_ingest', tag: 'POST • Enviar NF-e XML', color: 'text-amber-600 dark:text-amber-300', url: endpoints.nfeIngestUrl },
+                      { id: 'nfe_list', tag: 'GET • Listar NF-es & Fila', color: 'text-amber-600 dark:text-amber-300', url: endpoints.nfeByCnpjUrl },
+                      { id: 'products_sync', tag: 'POST • Sincronizar PDV', color: 'text-emerald-600 dark:text-emerald-300', url: endpoints.productsSyncUrl },
+                      { id: 'products_crud', tag: 'GET/POST • Catálogo Produtos', color: 'text-emerald-600 dark:text-emerald-300', url: endpoints.productsUrl },
+                      { id: 'products_mappings', tag: 'POST • Vincular & Regra', color: 'text-emerald-600 dark:text-emerald-300', url: endpoints.productsMappingsUrl },
+                      { id: 'inventory_ingest', tag: 'POST • Enviar CMV (.xlsx)', color: 'text-cyan-600 dark:text-cyan-300', url: endpoints.inventoryIngestUrl },
+                      { id: 'inventory_list', tag: 'GET • Snapshots & Outliers', color: 'text-cyan-600 dark:text-cyan-300', url: endpoints.inventoryByCnpjUrl },
+                      { id: 'accounting_ingest', tag: 'POST • Enviar DP/Folha', color: 'text-indigo-600 dark:text-indigo-300', url: endpoints.accountingIngestUrl },
+                      { id: 'accounting_list', tag: 'GET • Docs Contábeis', color: 'text-indigo-600 dark:text-indigo-300', url: endpoints.accountingByCnpjUrl },
+                      { id: 'employees_list', tag: 'GET/PATCH • Colaboradores', color: 'text-indigo-600 dark:text-indigo-300', url: endpoints.employeesUrl },
+                      { id: 'cmo_panel', tag: 'GET • Painel CMO & Prime Cost', color: 'text-indigo-600 dark:text-indigo-300', url: endpoints.cmoUrl }
+                    ].map((ep) => (
+                      <div
+                        key={ep.id}
+                        className="rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-slate-50/75 dark:bg-[#111b21]/80 p-2.5 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`text-[10px] font-black uppercase ${ep.color}`}>{ep.tag}</span>
+                          <button
+                            type="button"
+                            onClick={() => void copyText(ep.id, ep.url)}
+                            className="text-[10px] font-bold text-slate-500 hover:text-[#00a884] inline-flex items-center gap-1 shrink-0"
+                          >
+                            {copiedId === ep.id ? <Check size={10} className="text-emerald-500" /> : <Copy size={10} />}
+                            {copiedId === ep.id ? 'Copiado' : 'Copiar'}
+                          </button>
+                        </div>
+                        <p className="font-mono text-[10px] text-slate-600 dark:text-[#aebac1] break-all">
+                          {ep.url}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               </div>
 
               {/* Validador ao Vivo 24/7 (Sandbox Dry-Run) */}
@@ -850,6 +919,35 @@ export function CashPdvApiModal({
                       </div>
                     ))}
                   </div>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-black uppercase tracking-wider text-amber-600 dark:text-amber-300">
+                    Módulos da Expansão ERP Disponíveis na Mesma API
+                  </h3>
+                  <span className="text-[10.5px] font-semibold text-slate-500 dark:text-[#8696a0]">
+                    Aceita <code className="font-mono">x-api-key</code> ou <code className="font-mono">Bearer &lt;JWT&gt;</code> + <code className="font-mono">x-tenant-id</code>
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {ERP_API_MODULES_SPEC.map((mod) => (
+                    <div key={mod.title} className="rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-slate-50/75 dark:bg-[#111b21]/80 p-3 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-black text-slate-900 dark:text-white">{mod.title}</span>
+                        <span className={`px-2 py-0.5 rounded-full border text-[9.5px] font-mono font-bold ${mod.accent}`}>
+                          REST 24/7
+                        </span>
+                      </div>
+                      <p className="font-mono text-[10.5px] font-bold text-[#008f6f] dark:text-[#00e5a8] break-all">
+                        {mod.routes}
+                      </p>
+                      <p className="text-[11px] text-slate-600 dark:text-[#aebac1] leading-relaxed">
+                        {mod.detail}
+                      </p>
+                    </div>
+                  ))}
                 </div>
               </div>
 

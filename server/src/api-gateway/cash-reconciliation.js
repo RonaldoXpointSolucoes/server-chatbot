@@ -31,6 +31,7 @@ import {
 import { extractSavedPasswordsFromRules } from '../../../src/utils/cashFilePasswordHelper.mjs';
 import { parseRoutineProfileFromRules } from '../../../src/utils/cashCompanyRoutineHelper.mjs';
 import { createC6BankRouter } from './c6-bank-routes.js';
+import { createCashErpRouter } from './cash-erp-routes.js';
 
 const MAX_UPLOAD_FILES = 15;
 const MAX_FILE_SIZE_BYTES = 30 * 1024 * 1024;
@@ -1170,6 +1171,7 @@ export function createCashReconciliationRouter({ supabaseClient, c6ClientOptions
   router.get(['/checklist', '/checklist/:cnpj', '/checklist/*'], handleChecklist);
 
   router.use('/c6', createC6BankRouter({ dbClient, c6ClientOptions }));
+  router.use('/', createCashErpRouter({ dbClient }));
 
   return router;
 }

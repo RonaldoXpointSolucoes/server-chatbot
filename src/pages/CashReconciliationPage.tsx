@@ -6,29 +6,19 @@ import {
   PanelLeftOpen,
   Save,
   CheckCheck,
-  PlusCircle,
   Copy,
   Database,
   History,
   FileCheck2,
   ArrowLeft,
-  MessageCircle,
-  FileText,
-  Trash2,
   Loader2,
   Cloud,
   AlertCircle,
   RefreshCw,
   Calendar,
-  CalendarClock,
   ChevronDown,
   Zap,
-  Microscope,
-  MoreHorizontal,
-  GraduationCap,
-  PlugZap,
-  Landmark,
-  Settings
+  Microscope
 } from 'lucide-react';
 import { useChatStore } from '../store/chatStore';
 import { parseUploadedCashFile } from '../utils/cashFileParsers.mjs';
@@ -128,6 +118,7 @@ import {
   mergeSavedFilePasswordLists
 } from '../utils/cashFilePasswordHelper.mjs';
 import { CashUploadDropzone, UploadedCashFileItem } from '../components/cash-reconciliation/CashUploadDropzone';
+import { CashHeaderActionsMenu } from '../components/cash-reconciliation/CashHeaderActionsMenu';
 import { CashPasswordPromptModal } from '../components/cash-reconciliation/CashPasswordPromptModal';
 import { CashHealthDashboard } from '../components/cash-reconciliation/CashHealthDashboard';
 import { CashGeneralDiffModal, GeneralDiffTabKey } from '../components/cash-reconciliation/CashGeneralDiffModal';
@@ -168,6 +159,7 @@ import {
 import { CashPendingAgendaBanner } from '../components/cash-reconciliation/CashPendingAgendaBanner';
 import { CashAgendaInitialDraft, CashPendingAgendaModal } from '../components/cash-reconciliation/CashPendingAgendaModal';
 import { CashBankSettlementView } from '../components/cash-reconciliation/CashBankSettlementView';
+import { CashErpManagementView } from '../components/cash-reconciliation/CashErpManagementView';
 import {
   CashAiAnalysis,
   CashManualInputs,
@@ -182,7 +174,7 @@ import {
   formatCents
 } from '../types/cashReconciliation';
 
-type CashViewMode = 'dashboard' | 'workspace' | 'settlements';
+type CashViewMode = 'dashboard' | 'workspace' | 'settlements' | 'erp';
 type CashWorkspaceDisplayMode = 'summary' | 'detailed';
 
 interface WhatsappModalState {
@@ -261,8 +253,6 @@ export default function CashReconciliationPage() {
   const [isLoadingBiSessions, setIsLoadingBiSessions] = useState(false);
   const [biSessionsError, setBiSessionsError] = useState<string | null>(null);
   const biSessionsLoadedRef = useRef(false);
-  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
-  const moreActionsRef = useRef<HTMLDivElement>(null);
   const [trainingOpen, setTrainingOpen] = useState(false);
   const [pdvApiModalOpen, setPdvApiModalOpen] = useState(false);
   const [isPullingFromPdv, setIsPullingFromPdv] = useState(false);
@@ -566,7 +556,6 @@ export default function CashReconciliationPage() {
       nextMode
     ) as CashWorkspaceDisplayMode;
     setWorkspaceDisplayMode(normalized);
-    setMoreActionsOpen(false);
   }, []);
 
   const openDetailedAt = useCallback(
@@ -645,24 +634,6 @@ export default function CashReconciliationPage() {
       mergeTrainingProgressBadge(prev, stats.completedCount, stats.totalCount)
     );
   }, [tenantId, currentUserEmail, trainingOpen]);
-
-  useEffect(() => {
-    if (!moreActionsOpen || typeof document === 'undefined') return;
-    const handlePointerDown = (e: MouseEvent) => {
-      if (moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
-        setMoreActionsOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMoreActionsOpen(false);
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [moreActionsOpen]);
 
   const routineProfileRef = useRef<CompanyCashRoutineProfile>(routineProfile);
   routineProfileRef.current = routineProfile;
@@ -2778,13 +2749,13 @@ export default function CashReconciliationPage() {
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-5">
         {/* Header */}
         <div className="space-y-2.5">
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 shrink-0 max-w-full">
               {outlet.setShowMainSidebar && (
                 <button
                   type="button"
                   onClick={() => outlet.setShowMainSidebar?.(!outlet.showMainSidebar)}
-                  className={`px-2.5 py-2 min-h-[38px] rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 active:scale-95 transition-all shrink-0 ${
+                  className={`px-2.5 py-2 min-h-[40px] rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 active:scale-95 transition-all shrink-0 ${
                     outlet.showMainSidebar
                       ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
                       : 'bg-white dark:bg-[#202c33] border-slate-200 dark:border-[#2a3942] text-slate-700 dark:text-[#e9edef] hover:border-[#00a884]'
@@ -2798,30 +2769,32 @@ export default function CashReconciliationPage() {
               <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-[#00a884] to-emerald-600 text-white flex items-center justify-center shadow-md shrink-0">
                 <Scale size={20} />
               </div>
-              <div className="min-w-0">
+              <div className="shrink-0 max-w-full">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="text-lg sm:text-xl font-black tracking-tight whitespace-nowrap">Conferência Caixa</h1>
+                  <h1 className="text-lg sm:text-xl font-black tracking-tight whitespace-nowrap shrink-0">
+                    Conferência Caixa
+                  </h1>
                   {!reconciliationResult && activeDraftDate && viewMode === 'workspace' && (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#00a884]/15 border border-[#00a884]/40 text-xs font-black text-[#008f6f] dark:text-[#00e5a8] whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#00a884]/15 border border-[#00a884]/40 text-xs font-black text-[#008f6f] dark:text-[#00e5a8] whitespace-nowrap shrink-0">
                       <Calendar size={12} />
                       Rascunho: {formatDateHeaderBadge(activeDraftDate, activeDraftDate)}
                     </span>
                   )}
                 </div>
                 {(viewMode === 'dashboard' || !reconciliationResult) && (
-                  <p className="text-xs text-slate-500 dark:text-[#8696a0] truncate">
+                  <p className="text-xs text-slate-500 dark:text-[#8696a0] max-w-[calc(100vw-9.5rem)] sm:max-w-md leading-snug">
                     Conciliação automática PDV × Bancos × Maquininhas com Fórmula 1 e Auditor IA
                   </p>
                 )}
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2 ml-auto">
               {viewMode === 'workspace' && (
                 <div
                   role="group"
                   aria-label="Modo de visualização da conferência"
-                  className="inline-flex items-center p-1 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 shadow-xs"
+                  className="inline-flex items-center p-1 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 shadow-sm shrink-0"
                 >
                   <button
                     type="button"
@@ -2852,128 +2825,9 @@ export default function CashReconciliationPage() {
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={() => setPdvApiModalOpen(true)}
-                className={`px-3 py-2 min-h-[38px] rounded-xl border text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all ${
-                  pdvApiConfig.enabled
-                    ? 'border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
-                    : 'border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-slate-600 dark:text-[#aebac1] hover:border-[#00a884]'
-                }`}
-                title="Configurar API PDV por CNPJ, gerar chave e baixar documentação para o desenvolvedor"
-              >
-                <PlugZap size={14} className={pdvApiConfig.enabled ? 'text-emerald-500' : 'text-slate-400'} />
-                <span>API PDV</span>
-              </button>
-
-              <div className="inline-flex items-center">
-                <button
-                  type="button"
-                  disabled={isSyncingC6}
-                  onClick={() => void handleTriggerC6Rel()}
-                  className={`px-3 py-2 min-h-[38px] rounded-l-xl border border-r-0 text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all disabled:opacity-50 ${
-                    c6ReadyForOneClick
-                      ? 'border-amber-500/50 bg-amber-500/12 hover:bg-amber-500/22 text-amber-900 dark:text-amber-200'
-                      : 'border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-slate-700 dark:text-[#e9edef] hover:border-amber-500/50'
-                  }`}
-                  title={
-                    c6ReadyForOneClick
-                      ? 'Capturar em 1 clique Extrato C6 Bank (OFX 336), PIX, C6 Pay e Chargebacks (D+0 + D+1 útil)'
-                      : 'Configurar mTLS C6 Bank ou importar arquivo EDI PayGo / Chargebacks'
-                  }
-                >
-                  {isSyncingC6 ? (
-                    <Loader2 size={14} className="animate-spin text-amber-500" />
-                  ) : (
-                    <Landmark size={14} className={c6ReadyForOneClick ? 'text-emerald-500' : 'text-amber-500'} />
-                  )}
-                  <span>C6-Rel</span>
-                  {c6ReadyForOneClick && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setC6ModalState({ isOpen: true, initialTab: 'credentials' })}
-                  aria-label="Configurar C6-Rel mTLS e EDI PayGo"
-                  title="Abrir Central C6-Rel (Homologação mTLS C6 Bank & Importação EDI PayGo / Chargebacks)"
-                  className={`px-2 py-2 min-h-[38px] rounded-r-xl border text-xs font-black flex items-center active:scale-95 transition-all ${
-                    c6ReadyForOneClick
-                      ? 'border-amber-500/50 bg-amber-500/8 hover:bg-amber-500/22 text-amber-800 dark:text-amber-200'
-                      : 'border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-slate-500 dark:text-[#aebac1] hover:border-amber-500/50'
-                  }`}
-                >
-                  <Settings size={13} />
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setTrainingOpen(true)}
-                className="px-3 py-2 min-h-[38px] rounded-xl border border-amber-500/45 bg-amber-500/12 hover:bg-amber-500/22 text-amber-800 dark:text-amber-200 text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all"
-                title="Abrir Academia Interativa de Treinamento (Primeiros Passos, Básico, Médio e Avançado)"
-              >
-                <GraduationCap size={15} className="text-amber-500 shrink-0" />
-                <span>Treinamento</span>
-                <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-[10px] font-black tabular-nums">
-                  {trainingProgressBadge.completed}/{trainingProgressBadge.total}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setAgendaModalState({ isOpen: true })}
-                className={`px-3 py-2 min-h-[38px] rounded-xl border text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all ${
-                  agendaSummary.urgency === 'urgent'
-                    ? 'border-amber-500/70 bg-amber-500/15 text-amber-700 dark:text-amber-300 animate-pulse'
-                    : agendaSummary.openCount > 0
-                      ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
-                      : 'border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#202c33] text-slate-600 dark:text-[#aebac1] hover:border-[#00a884]'
-                }`}
-                title="Abrir Agenda Cross-Dias de Clientes em Espera e Notas Fiscais Pendentes"
-              >
-                <CalendarClock size={14} />
-                Agenda
-                {agendaSummary.openCount > 0 && (
-                  <span
-                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-black tabular-nums ${
-                      agendaSummary.urgency === 'urgent'
-                        ? 'bg-rose-600 text-white'
-                        : 'bg-cyan-600 text-white'
-                    }`}
-                  >
-                    {agendaSummary.openCount}
-                  </span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setViewMode((prev) =>
-                    prev === 'settlements'
-                      ? reconciliationResult
-                        ? 'workspace'
-                        : 'dashboard'
-                      : 'settlements'
-                  )
-                }
-                className={`px-3 py-2 min-h-[38px] rounded-xl border text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all ${
-                  viewMode === 'settlements'
-                    ? 'border-[#00a884] bg-[#00a884] text-white shadow-sm'
-                    : 'border-emerald-500/45 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200'
-                }`}
-                title="Auditoria de Recebimentos no Banco (OFX × Vendas PDV, Lotes D+1, Fins de Semana e Chargebacks)"
-              >
-                <Landmark
-                  size={14}
-                  className={viewMode === 'settlements' ? 'text-white shrink-0' : 'text-[#00a884] shrink-0'}
-                />
-                <span>Recebimentos Banco</span>
-                <span className="hidden sm:inline text-[10px] opacity-85 font-bold">(OFX)</span>
-              </button>
-
               {sessions.length > 0 && (
                 <div
-                  className={`relative inline-flex items-center gap-1.5 bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] rounded-xl px-3 py-2 min-h-[38px] text-xs font-bold text-slate-700 dark:text-[#e9edef] transition-all shrink-0 ${
+                  className={`relative inline-flex items-center gap-1.5 bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] rounded-xl px-3 py-2 min-h-[44px] sm:min-h-[40px] text-xs font-bold text-slate-700 dark:text-[#e9edef] transition-all shrink-0 ${
                     isActionLocked ? 'opacity-50 pointer-events-none' : ''
                   }`}
                   title="Trocar para outro fechamento ou rascunho salvo"
@@ -3012,11 +2866,66 @@ export default function CashReconciliationPage() {
                 </div>
               )}
 
+              <CashHeaderActionsMenu
+                viewMode={viewMode}
+                hasReconciliationResult={Boolean(reconciliationResult)}
+                hasSavedSession={Boolean(activeSessionId)}
+                isSaving={isSaving}
+                isActionLocked={isActionLocked}
+                isSyncingC6={isSyncingC6}
+                isRecalculating={isRecalculating}
+                isSendingWhatsapp={isSendingWhatsapp}
+                isExportingPdf={isExportingPdf}
+                isDeletingSession={isDeletingSession}
+                pdvApiEnabled={pdvApiConfig.enabled}
+                c6ReadyForOneClick={c6ReadyForOneClick}
+                trainingProgress={trainingProgressBadge}
+                agendaSummary={{
+                  openCount: agendaSummary.openCount,
+                  urgency: agendaSummary.urgency
+                }}
+                closeSignal={`${workspaceDisplayMode}:${viewMode}`}
+                onOpenPdvApiModal={() => setPdvApiModalOpen(true)}
+                onTriggerC6Rel={() => void handleTriggerC6Rel()}
+                onOpenC6RelSettings={() => setC6ModalState({ isOpen: true, initialTab: 'credentials' })}
+                onOpenTraining={() => setTrainingOpen(true)}
+                onOpenAgenda={() => setAgendaModalState({ isOpen: true })}
+                onToggleBankSettlements={() =>
+                  setViewMode((prev) =>
+                    prev === 'settlements'
+                      ? reconciliationResult
+                        ? 'workspace'
+                        : 'dashboard'
+                      : 'settlements'
+                  )
+                }
+                onToggleErpView={() =>
+                  setViewMode((prev) =>
+                    prev === 'erp'
+                      ? reconciliationResult
+                        ? 'workspace'
+                        : 'dashboard'
+                      : 'erp'
+                  )
+                }
+                onRecalculate={() => void handleRecalculateCash()}
+                onSendWhatsapp={() => void handleTriggerWhatsappSend(activeSessionRow)}
+                onExportPdf={() => void handleExportPdf(activeSessionRow)}
+                onNewConference={() => {
+                  handleResetNew();
+                  setViewMode('workspace');
+                }}
+                onDeleteSession={() => {
+                  const target = buildWorkspaceSessionRow();
+                  if (target) setDeleteTargetSession(target);
+                }}
+              />
+
               {viewMode === 'workspace' && (
                 <button
                   type="button"
                   onClick={() => setViewMode('dashboard')}
-                  className="px-3 py-2 min-h-[38px] rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                  className="px-3 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all shrink-0"
                   title="Voltar ao Painel Executivo"
                 >
                   <ArrowLeft size={14} />
@@ -3027,221 +2936,87 @@ export default function CashReconciliationPage() {
             </div>
           </div>
 
-          {viewMode === 'workspace' && (
+          {viewMode === 'workspace' && reconciliationResult && (
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
               <div className="flex flex-wrap items-center gap-2">
-                {reconciliationResult && (
-                  <>
-                    <span
-                      className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold ${
-                        !activeSessionId
-                          ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                          : !isActiveSessionClosed
-                            ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
-                            : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                      }`}
-                      title={
-                        !activeSessionId
-                          ? 'Este rascunho já está protegido localmente e será enviado automaticamente para a nuvem'
-                          : !isActiveSessionClosed
-                            ? 'Sessão em rascunho sincronizada automaticamente no banco de dados'
-                            : 'Conferência fechada no banco de dados (ajustes também são salvos automaticamente)'
-                      }
-                    >
-                      {!activeSessionId
-                        ? 'Rascunho Local'
-                        : !isActiveSessionClosed
-                          ? 'Rascunho na Nuvem'
-                          : 'Fechado'}
-                    </span>
-                    {autoSaveState.status === 'error' ? (
-                      <button
-                        type="button"
-                        onClick={() => void runBackgroundCloudSync()}
-                        title={autoSaveState.errorMessage || 'Falha ao enviar para a nuvem (dados protegidos localmente). Clique para tentar novamente.'}
-                        className="px-2.5 py-1 rounded-xl border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-[11px] font-bold flex items-center gap-1.5 transition-all"
-                      >
-                        <AlertCircle size={12} />
-                        <span>Salvo Local • Reenviar</span>
-                        <RefreshCw size={11} />
-                      </button>
-                    ) : autoSaveState.status === 'saving' || autoSaveState.status === 'pending' ? (
-                      <span
-                        className="px-2.5 py-1 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold flex items-center gap-1.5"
-                        title="Suas alterações já estão gravadas localmente e sendo sincronizadas na nuvem automaticamente"
-                      >
-                        <Loader2 size={12} className="animate-spin" />
-                        Salvando automático...
-                      </span>
-                    ) : autoSaveState.status === 'local_only' ? (
-                      <span
-                        className="px-2.5 py-1 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold flex items-center gap-1.5"
-                        title="Auto-save ativo no armazenamento local"
-                      >
-                        <Cloud size={12} />
-                        Salvo local
-                      </span>
-                    ) : autoSaveState.status === 'saved' ? (
-                      <span
-                        className="px-2.5 py-1 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold flex items-center gap-1.5"
-                        title="Sincronização automática ativa no navegador e na nuvem"
-                      >
-                        <Cloud size={12} />
-                        Salvo automático{formatCreatedTimeHm(autoSaveState.lastSavedAt) ? ` às ${formatCreatedTimeHm(autoSaveState.lastSavedAt)}` : ''}
-                      </span>
-                    ) : null}
-                  </>
-                )}
+                <span
+                  className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold ${
+                    !activeSessionId
+                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                      : !isActiveSessionClosed
+                        ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  }`}
+                  title={
+                    !activeSessionId
+                      ? 'Este rascunho já está protegido localmente e será enviado automaticamente para a nuvem'
+                      : !isActiveSessionClosed
+                        ? 'Sessão em rascunho sincronizada automaticamente no banco de dados'
+                        : 'Conferência fechada no banco de dados (ajustes também são salvos automaticamente)'
+                  }
+                >
+                  {!activeSessionId
+                    ? 'Rascunho Local'
+                    : !isActiveSessionClosed
+                      ? 'Rascunho na Nuvem'
+                      : 'Fechado'}
+                </span>
+                {autoSaveState.status === 'error' ? (
+                  <button
+                    type="button"
+                    onClick={() => void runBackgroundCloudSync()}
+                    title={autoSaveState.errorMessage || 'Falha ao enviar para a nuvem (dados protegidos localmente). Clique para tentar novamente.'}
+                    className="px-2.5 py-1 rounded-xl border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-[11px] font-bold flex items-center gap-1.5 transition-all"
+                  >
+                    <AlertCircle size={12} />
+                    <span>Salvo Local • Reenviar</span>
+                    <RefreshCw size={11} />
+                  </button>
+                ) : autoSaveState.status === 'saving' || autoSaveState.status === 'pending' ? (
+                  <span
+                    className="px-2.5 py-1 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold flex items-center gap-1.5"
+                    title="Suas alterações já estão gravadas localmente e sendo sincronizadas na nuvem automaticamente"
+                  >
+                    <Loader2 size={12} className="animate-spin" />
+                    Salvando automático...
+                  </span>
+                ) : autoSaveState.status === 'local_only' ? (
+                  <span
+                    className="px-2.5 py-1 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-bold flex items-center gap-1.5"
+                    title="Auto-save ativo no armazenamento local"
+                  >
+                    <Cloud size={12} />
+                    Salvo local
+                  </span>
+                ) : autoSaveState.status === 'saved' ? (
+                  <span
+                    className="px-2.5 py-1 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold flex items-center gap-1.5"
+                    title="Sincronização automática ativa no navegador e na nuvem"
+                  >
+                    <Cloud size={12} />
+                    Salvo automático{formatCreatedTimeHm(autoSaveState.lastSavedAt) ? ` às ${formatCreatedTimeHm(autoSaveState.lastSavedAt)}` : ''}
+                  </span>
+                ) : null}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {reconciliationResult ? (
-                  <>
-                    <button
-                      type="button"
-                      disabled={isRecalculating || isSaving}
-                      onClick={() => void handleRecalculateCash()}
-                      title="Recalcular e reclassificar tudo com o motor e regras mais recentes usando os arquivos já carregados (sem precisar reenviar)"
-                      className="px-3 py-2 min-h-[38px] rounded-xl border border-cyan-500/40 bg-cyan-500/12 hover:bg-cyan-500/22 disabled:opacity-50 text-cyan-800 dark:text-cyan-200 text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all"
-                    >
-                      <RefreshCw size={14} className={isRecalculating ? 'animate-spin' : ''} />
-                      {isRecalculating ? 'Recalculando...' : 'Recalcular'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isSaving}
-                      onClick={() => void handleSaveSession(false)}
-                      title="Salvar rascunho no banco de dados (Supabase)"
-                      className="px-3 py-2 min-h-[38px] rounded-xl bg-slate-800 dark:bg-[#2a3942] hover:opacity-90 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
-                    >
-                      <Save size={14} /> Salvar Rascunho
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isSaving}
-                      onClick={() => void handleSaveSession(true)}
-                      className="px-3.5 py-2 min-h-[38px] rounded-xl bg-[#00a884] hover:bg-[#008f6f] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
-                    >
-                      <CheckCheck size={14} /> Fechar Caixa
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isActionLocked || isSaving}
-                      onClick={() => void handleTriggerWhatsappSend(activeSessionRow)}
-                      title={savedWhatsappPhone ? 'Enviar resumo em 1 clique via FoodNext' : 'Informar número e enviar resumo via FoodNext'}
-                      className="px-3 py-2 min-h-[38px] rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
-                    >
-                      {isSendingWhatsapp ? <Loader2 size={14} className="animate-spin" /> : <MessageCircle size={14} />}
-                      WhatsApp
-                    </button>
-
-                    {workspaceDisplayMode === 'detailed' ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            handleResetNew();
-                            setViewMode('workspace');
-                          }}
-                          className="px-3 py-2 min-h-[38px] rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
-                        >
-                          <PlusCircle size={14} /> Nova Conferência
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isActionLocked}
-                          onClick={() => void handleExportPdf(activeSessionRow)}
-                          title="Gerar e imprimir relatório executivo A4 em PDF"
-                          className="px-3 py-2 min-h-[38px] rounded-xl border border-indigo-500/30 bg-indigo-500/10 hover:bg-indigo-500/20 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
-                        >
-                          {isExportingPdf ? <Loader2 size={14} className="animate-spin" /> : <FileText size={14} />}
-                          PDF
-                        </button>
-                        {activeSessionId && (
-                          <button
-                            type="button"
-                            disabled={isDeletingSession || isSaving || isActionLocked}
-                            onClick={() => {
-                              const target = buildWorkspaceSessionRow();
-                              if (target) setDeleteTargetSession(target);
-                            }}
-                            title="Excluir este fechamento"
-                            className="px-3 py-2 min-h-[38px] rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-50 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
-                          >
-                            <Trash2 size={14} /> Excluir
-                          </button>
-                        )}
-                      </>
-                    ) : (
-                      <div ref={moreActionsRef} className="relative">
-                        <button
-                          type="button"
-                          aria-expanded={moreActionsOpen}
-                          onClick={() => setMoreActionsOpen((v) => !v)}
-                          className="px-2.5 py-2 min-h-[38px] rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] text-xs font-bold text-slate-700 dark:text-[#e9edef] flex items-center gap-1 active:scale-95 transition-all"
-                          title="Mais ações (Nova Conferência, PDF, Excluir)"
-                        >
-                          <MoreHorizontal size={15} />
-                          <span className="hidden sm:inline">Mais</span>
-                        </button>
-                        {moreActionsOpen && (
-                          <div className="absolute right-0 mt-1.5 w-52 rounded-2xl border border-slate-200 dark:border-[#2a3942] bg-white/95 dark:bg-[#202c33]/95 backdrop-blur-xl shadow-xl p-1.5 space-y-1 z-30">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setMoreActionsOpen(false);
-                                handleResetNew();
-                                setViewMode('workspace');
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-[#2a3942] text-xs font-bold text-slate-700 dark:text-[#e9edef] flex items-center gap-2 transition-colors"
-                            >
-                              <PlusCircle size={14} className="text-[#00a884]" />
-                              Nova Conferência
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isActionLocked}
-                              onClick={() => {
-                                setMoreActionsOpen(false);
-                                void handleExportPdf(activeSessionRow);
-                              }}
-                              className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-[#2a3942] disabled:opacity-50 text-xs font-bold text-indigo-700 dark:text-indigo-300 flex items-center gap-2 transition-colors"
-                            >
-                              {isExportingPdf ? <Loader2 size={14} className="animate-spin" /> : <FileText size={14} />}
-                              Exportar PDF Executivo
-                            </button>
-                            {activeSessionId && (
-                              <button
-                                type="button"
-                                disabled={isDeletingSession || isSaving || isActionLocked}
-                                onClick={() => {
-                                  setMoreActionsOpen(false);
-                                  const target = buildWorkspaceSessionRow();
-                                  if (target) setDeleteTargetSession(target);
-                                }}
-                                className="w-full text-left px-3 py-2 rounded-xl hover:bg-rose-500/10 disabled:opacity-50 text-xs font-bold text-rose-600 dark:text-rose-400 flex items-center gap-2 transition-colors"
-                              >
-                                <Trash2 size={14} />
-                                Excluir Fechamento
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleResetNew();
-                      setViewMode('workspace');
-                    }}
-                    className="px-3 py-2 min-h-[38px] rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884] text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
-                  >
-                    <PlusCircle size={14} /> Nova Conferência
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => void handleSaveSession(false)}
+                  title="Salvar rascunho no banco de dados (Supabase)"
+                  className="px-3 py-2 min-h-[38px] rounded-xl bg-slate-800 dark:bg-[#2a3942] hover:opacity-90 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 active:scale-95 transition-all"
+                >
+                  <Save size={14} /> Salvar Rascunho
+                </button>
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => void handleSaveSession(true)}
+                  className="px-3.5 py-2 min-h-[38px] rounded-xl bg-[#00a884] hover:bg-[#008f6f] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
+                >
+                  <CheckCheck size={14} /> Fechar Caixa
+                </button>
               </div>
             </div>
           )}
@@ -3398,7 +3173,18 @@ export default function CashReconciliationPage() {
 
           return (
             <>
-              {viewMode === 'settlements' ? (
+              {viewMode === 'erp' ? (
+                <CashErpManagementView
+                  tenantId={tenantId}
+                  companyName={reconciliationResult?.storeName || storeTenantName || undefined}
+                  companyCnpj={companyCnpj}
+                  pdvApiKey={pdvApiConfig.key}
+                  sessions={sessions}
+                  onBack={() => setViewMode(reconciliationResult ? 'workspace' : 'dashboard')}
+                  onOpenPdvApiModal={() => setPdvApiModalOpen(true)}
+                  notifyToast={(msg, type) => notifyToast(msg, type || 'info')}
+                />
+              ) : viewMode === 'settlements' ? (
                 <CashBankSettlementView
                   tenantId={tenantId}
                   companyName={reconciliationResult?.storeName || storeTenantName || undefined}
@@ -3501,6 +3287,7 @@ export default function CashReconciliationPage() {
                       isPullingFromPdv={isPullingFromPdv}
                       c6Configured={c6ReadyForOneClick}
                       isSyncingC6={isSyncingC6}
+                      showIntegrationButtonsInBar={false}
                       onAddFiles={handleAddFiles}
                       onUnlockPasswordFile={handleUnlockPasswordFile}
                       onOpenPasswordModal={(id) => setPasswordModalFileId(id)}

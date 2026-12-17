@@ -712,6 +712,67 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.8.7',
+    date: '2026-12-17',
+    summary:
+      'Expansão ERP API & Painel Gerencial (NF-e XML Anti-Duplicidade & Conversão, Catálogo Unificado PDV, Estoque Semanal/CMV c/ Detector de Outliers, Folha/GFD/DARF/Ponto PDF & Painel CMO + Menu Suspenso Limpo) (App v8.8.7 / Server v8.5.9)',
+    notes: [
+      {
+        id: 'v8-8-7-erp-nfe-inventory-cmv-hr-cmo',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Novo Módulo ERP: Compras NF-e XML, Catálogo Unificado PDV, Estoque/CMV e DP/Colaboradores & Painel CMO',
+        description:
+          'Central gerencial em 4 abas + novos endpoints REST 24/7 na API PDV (Server v8.5.9): ingestão automática de XML NF-e com trava anti-duplicidade pela chave de 44 dígitos (chNFe), bonificações CFOP 5910, conversão de embalagem (ex.: 1 CX = 5 KG / 12 UN) e fila de associação manual com aprendizado de regra por fornecedor; catálogo unificado sincronizado dos itens vendidos do PDV (unidades inteiras e fracionadas); leitura semanal de planilhas CMV/Compras com detector de anomalias unitárias; ingestão de PDFs contábeis (GFD FGTS, DARF INSS/IRRF, Holerites com desduplicação de 2 vias) + ponto/vales/férias alimentando o Cadastro de Colaboradores e cálculo executivo de CMO % e Prime Cost.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Compras, Estoque, DP & Painel CMO',
+          purpose:
+            'Unificar na mesma plataforma a conciliação financeira com o controle real de Compras (NF-e XML sem duplicidade), Estoque & CMV (com alerta de erros de preço na planilha), Folha/DP (GFD, DARF, Holerites e Vales do Caixa PDV) e indicador executivo de CMO % + Prime Cost sobre o faturamento.',
+          whereToAccess: [
+            '1. Menu Lateral ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. No canto superior direito do cabeçalho, clique no menu suspenso "⚙️ Ações" (ou "Abrir Menu / Ações")',
+            '3. Clique em "Compras, Estoque & CMO" na seção Conciliação & Integrações Auto',
+            '4. Alterne entre as 4 abas: Compras NF-e & Fila Manual | Estoque, Catálogo PDV & CMV | Folha, DP & Colaboradores | Painel CMO & Prime Cost'
+          ],
+          howToTest: [
+            '1. Na aba "Estoque, Catálogo PDV & CMV", clique em "Sincronizar Produtos do PDV" para popular o catálogo com base nos itens vendidos dos caixas e envie sua planilha semanal de CMV/Compras.',
+            '2. Na aba "Compras NF-e & Fila Manual", importe um XML NF-e (ex.: Ambev, Aurora ou Ultragaz), veja o bloqueio automático ao reenviar o mesmo XML e vincule um item pendente ajustando o fator de conversão para salvar a regra do fornecedor.',
+            '3. Na aba "Folha, DP & Colaboradores", envie GFD FGTS, DARF ou Holerites em PDF, confira os colaboradores populados (com correlação automática de VALE FUNC. do PDV) e visualize o CMO % + Prime Cost na aba "Painel CMO & Prime Cost".'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência Caixa (/conferencia-caixa) ➔ Menu Suspenso ➔ Compras, Estoque & CMO',
+            contextElements: [
+              'Recebimentos Banco (OFX)',
+              'API PDV (Docs 24/7)',
+              'C6-Rel'
+            ],
+            targetButtonLabel: '📦 Compras, Estoque & CMO 👆 Clique Aqui',
+            targetButtonPosition:
+              'Primeiro grupo do menu suspenso de Ações no topo direito da Conferência de Caixa',
+            visualPreviewVariant: 'hub-catalog-gastrofood'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa (Menu ERP)',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v8-8-7-pdv-api-docs-and-clean-header-dropdown',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+        title:
+          'Documentação API PDV/ERP Atualizada (Postman v2.1, cURL, C#, Node, Python, PHP) & Cabeçalho Limpo em Menu Suspenso',
+        description:
+          'Atualiza o modal API PDV e a Collection Postman com todos os novos endpoints (/nfe/ingest, /nfe/:cnpj, /products/*, /inventory/*, /accounting/*, /employees/:cnpj e /cmo/:cnpj) autenticados por CNPJ + x-api-key ou JWT, e agrupa os 11 atalhos operacionais da Conferência de Caixa em menu suspenso responsivo sem sobreposição de título.'
+      }
+    ]
+  },
+  {
     version: '8.8.6',
     date: '2026-12-16',
     summary:
