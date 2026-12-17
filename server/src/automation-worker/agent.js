@@ -123,6 +123,9 @@ import {
   evaluateResponseAttribution,
   ConversationTurnCoordinator
 } from './turn-coordinator.js';
+import {
+  auditRagGroundingAndHallucination
+} from '../api-gateway/rag-provenance.js';
 import { generateSafeMessageId } from '../session-manager/outbound-dispatch-registry.js';
 
 const tenantStorage = new AsyncLocalStorage();
@@ -3335,9 +3338,18 @@ class AutomationWorker {
                 const ragPriceGuard = domainCaps.allowTotemProTools
                     ? "\n⚠️ DIRETRIZ COMERCIAL RAG + API AO VIVO: Use OBRIGATORIAMENTE os fatos técnicos, compatibilidades de equipamentos, materiais, prazos logísticos, regras fiscais e argumentos de vendas abaixo (extraídos do atendimento humano real da equipe). Apenas valores monetários em R$, fretes e checkout PIX/Cartão devem vir validados ao vivo pelas ferramentas do Totem Pro neste turno.\n"
                     : "\n⚠️ PRIORIDADE DA BASE RAG: Priorize sempre os fatos, políticas e respostas consolidadas pelos atendentes humanos abaixo ao montar sua resposta.\n";
+                const antiHallucinationGuard =
+                    "🛡️ PROTOCOLO ANTI-ALUCINAÇÃO & FIDELIDADE ESTRITA AO RAG (OBRIGATÓRIO):\n" +
+                    "- Afirme números específicos (quantidade máxima de parcelas como 10x ou 12x, prazos em dias/horas, dimensões em mm/cm, duração de garantia, condições de frete/desconto) SOMENTE se estiverem EXPLICITAMENTE escritos nas [Fontes] abaixo, nas configurações oficiais da empresa ou no retorno de uma ferramenta executada neste turno.\n" +
+                    "- É TERMINANTEMENTE PROIBIDO extrapolar ou inventar condições comerciais não listadas (ex.: nunca invente parcelamento maior do que o documentado nem prometa frete grátis sem respaldo oficial). Se o cliente perguntar um detalhe específico que não conste nas fontes nem nas ferramentas, responda apenas o que está confirmado e informe que validará esse detalhe específico.\n";
                 contextText = "\n\n### CONTEXTO DA BASE DE CONHECIMENTO (RAG HÍBRIDO 3.0 — CONSENSO HUMANO) ###\nConsulte e aplique com máxima assertividade as diretrizes e respostas validadas abaixo:" +
                               ragPriceGuard +
+                              antiHallucinationGuard +
                               semanticMatches.map((m, i) => `[Fonte ${i + 1}: ${m.document_name}${m.section ? ` > ${m.section}` : ''}]\n${m.content}`).join("\n---\n");
+            } else {
+                contextText =
+                    "\n\n### AVISO DE ASSERTIVIDADE (SEM TRECHO ESPECÍFICO NA BASE RAG PARA ESTA PERGUNTA) ###\n" +
+                    "Nenhum fragmento específico da Base RAG correspondeu diretamente a esta pergunta. Use apenas os dados confirmados nas configurações oficiais da empresa e nas ferramentas ao vivo disponíveis; JAMAIS invente números de parcelamento, prazos de garantia, frete grátis, medidas técnicas ou políticas internas por suposição.\n";
             }
 
             // 1b. Busca correções de raciocínio / comportamento da IA
@@ -6393,6 +6405,7 @@ class AutomationWorker {
             };
 
             // Executa com Function Calling Loop (role: 'model' + role: 'user' para functionResponse)
+            let ragHallucinationRetryCount = 0;
             while (keepLooping && loopCount < MAX_LOOPS) {
                 loopCount++;
                 try {
@@ -6470,6 +6483,28 @@ class AutomationWorker {
                                     parts: [{
                                         text: `[BLOQUEIO DE SEGURANÇA DO SISTEMA — TRAVA FAIL-CLOSED DE PREÇO E PIX (Tentativa ${totemFirewallRetryCount}/2)]: Sua resposta anterior foi interceptada por conter: ${violationSummary}\nREGRAS INEGOCIÁVEIS:\n1) Se precisa citar QUALQUER valor em R$, CHAME AGORA 'Consultar_catalogo_totem', 'Gerar_configuracao_totem' ou 'Criar_carrinho_pronto_totem' ao vivo e use APENAS os números exatos retornados pela ferramenta.\n2) NUNCA divulgue chave PIX estática (UUID, CNPJ, Cora, e-mail) — código PIX só via 'Criar_pedido_totem' ou 'Consultar_pedido_totem'. Mas citar "PIX: R$ X,XX" com valor validado pela API é permitido.\n3) NUNCA mande o cliente entrar no site para conferir se o preço está certo! Em vez disso, dê a resposta validada por aqui ou gere o carrinho pronto / orçamento PDF.\n4) Lembre: "Apenas Gabinete" é só furação CNC grátis (+R$0, sem tela). "Gabinete + Kit" vai DESMONTADO por padrão (+R$ 999 se quiser montado de fábrica).`
                                     }]
+                                });
+                                continue;
+                            }
+                        }
+                        if (finalResponseText && ragHallucinationRetryCount < 1 && loopCount < MAX_LOOPS) {
+                            const ragAuditCheck = auditRagGroundingAndHallucination({
+                                semanticMatches,
+                                responseText: finalResponseText,
+                                queryText: expandedQueryText || textMessage,
+                                toolExecutionHistory,
+                                companySettings
+                            });
+                            if (ragAuditCheck.hasContradiction && ragAuditCheck.correctionDirective) {
+                                ragHallucinationRetryCount += 1;
+                                console.warn(`[RagAntiHallucination] Extrapolação/contradição interceptada antes do envio (conversa ${conversationId}):`, JSON.stringify(ragAuditCheck.violations));
+                                conversationContents.push({
+                                    role: 'model',
+                                    parts: candidateParts.length > 0 ? candidateParts : [{ text: finalResponseText }]
+                                });
+                                conversationContents.push({
+                                    role: 'user',
+                                    parts: [{ text: ragAuditCheck.correctionDirective }]
                                 });
                                 continue;
                             }
@@ -6765,6 +6800,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 queryText: expandedQueryText || textMessage,
                 responseText: finalResponseText,
                 toolExecutionHistory,
+                companySettings,
                 usedImageVision,
                 usedAudioTranscript,
                 usedMemoryHistory: history.length > 0 || activeSessionMsgs.length > 0,
@@ -7046,6 +7082,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     response_source: attribution.response_source,
                     rag_sources: attribution.rag_sources,
                     tools_used: attribution.tools_used,
+                    grounding_audit: attribution.grounding_audit,
                     multimodal_context: attribution.multimodal_context,
                     retrieved_chunks_count: attribution.retrieved_chunks_count,
                     grounded_chunks_count: attribution.grounded_chunks_count

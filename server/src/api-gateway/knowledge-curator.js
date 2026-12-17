@@ -834,6 +834,7 @@ export async function commitCuratedDocument({
     source = 'curated_rag_v2',
     behaviorProfile = null,
     extraMetadata = null,
+    chunkMetadataBuilder = null,
     yieldMs = 15,
     existingChunks = null,
     onProgress = null
@@ -922,6 +923,10 @@ export async function commitCuratedDocument({
         const output = await transformer(ch.embeddingText || ch.content, { pooling: 'mean', normalize: true });
         const embeddingVector = Array.from(output.data);
 
+        const customChunkMeta = typeof chunkMetadataBuilder === 'function'
+            ? (chunkMetadataBuilder(ch, i) || {})
+            : {};
+
         dbChunks.push({
             document_id: docId,
             tenant_id: tenantId,
@@ -931,6 +936,7 @@ export async function commitCuratedDocument({
             embedding: embeddingVector,
             chunk_index: dbChunks.length,
             metadata: {
+                ...customChunkMeta,
                 document_name: finalName,
                 section_title: ch.sectionTitle,
                 category: ch.category,
@@ -938,7 +944,7 @@ export async function commitCuratedDocument({
                 word_count: ch.wordCount,
                 char_count: ch.charCount,
                 instance_id: safeInstanceId,
-                rag_version: '2.0',
+                rag_version: '3.0',
                 source
             }
         });

@@ -461,15 +461,18 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		}
 
 		if (jidsRequiringFetch.length) {
-			// LID if mapped, otherwise original
-			const wireJids = [
-				...jidsRequiringFetch.filter(jid => !!isLidUser(jid) || !!isHostedLidUser(jid)),
-				...(
-					(await signalRepository.lidMapping.getLIDsForPNs(
-						jidsRequiringFetch.filter(jid => !!isPnUser(jid) || !!isHostedPnUser(jid))
-					)) || []
-				).map(a => a.lid)
-			]
+			// LID if mapped, otherwise original (never drop unmapped PN JIDs such as primary :0 devices)
+			const lidJids = jidsRequiringFetch.filter(jid => !!isLidUser(jid) || !!isHostedLidUser(jid))
+			const pnJids = jidsRequiringFetch.filter(jid => !!isPnUser(jid) || !!isHostedPnUser(jid))
+			const mappedPairs = pnJids.length > 0 ? (await signalRepository.lidMapping.getLIDsForPNs(pnJids)) || [] : []
+			const pnToLidMap = new Map<string, string>()
+			for (const pair of mappedPairs) {
+				if (pair?.pn && pair?.lid) {
+					pnToLidMap.set(pair.pn, pair.lid)
+				}
+			}
+			const resolvedPnOrFallbackJids = pnJids.map(pnJid => pnToLidMap.get(pnJid) || pnJid)
+			const wireJids = [...new Set([...lidJids, ...resolvedPnOrFallbackJids])]
 
 			logger.debug({ jidsRequiringFetch, wireJids }, 'fetching sessions')
 			const result = await query({
@@ -552,59 +555,96 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		const meLid = authState.creds.me?.lid
 		const meLidUser = meLid ? jidDecode(meLid)?.user : null
 
-		const encryptionPromises = (patchedMessages as any).map(
-			async ({ recipientJid: jid, message: patchedMessage }: any) => {
-				try {
-					if (!jid) return null
+		const encryptSingleRecipient = async ({ recipientJid: jid, message: patchedMessage }: any): Promise<BinaryNode | null> => {
+			if (!jid) return null
 
-					let msgToEncrypt = patchedMessage
+			let msgToEncrypt = patchedMessage
 
-					if (dsmMessage) {
-						const { user: targetUser } = jidDecode(jid)!
-						const { user: ownPnUser } = jidDecode(meId)!
-						const ownLidUser = meLidUser
+			if (dsmMessage) {
+				const { user: targetUser } = jidDecode(jid)!
+				const { user: ownPnUser } = jidDecode(meId)!
+				const ownLidUser = meLidUser
 
-						const isOwnUser = targetUser === ownPnUser || (ownLidUser && targetUser === ownLidUser)
-						const isExactSenderDevice = jid === meId || (meLid && jid === meLid)
+				const isOwnUser = targetUser === ownPnUser || (ownLidUser && targetUser === ownLidUser)
+				const isExactSenderDevice = jid === meId || (meLid && jid === meLid)
 
-						if (isOwnUser && !isExactSenderDevice) {
-							msgToEncrypt = dsmMessage
-							logger.debug({ jid, targetUser }, 'Using DSM for own device')
-						}
-					}
-
-					const bytes = encodeWAMessage(msgToEncrypt)
-					const mutexKey = jid
-
-					const node = await encryptionMutex.mutex(mutexKey, async () => {
-						const { type, ciphertext } = await signalRepository.encryptMessage({ jid, data: bytes })
-
-						if (type === 'pkmsg') {
-							shouldIncludeDeviceIdentity = true
-						}
-
-						return {
-							tag: 'to',
-							attrs: { jid },
-							content: [
-								{
-									tag: 'enc',
-									attrs: { v: '2', type, ...(extraAttrs || {}) },
-									content: ciphertext
-								}
-							]
-						}
-					})
-
-					return node
-				} catch (err) {
-					logger.error({ jid, err }, 'Failed to encrypt for recipient')
-					return null
+				if (isOwnUser && !isExactSenderDevice) {
+					msgToEncrypt = dsmMessage
+					logger.debug({ jid, targetUser }, 'Using DSM for own device')
 				}
 			}
+
+			const bytes = encodeWAMessage(msgToEncrypt)
+			const mutexKey = jid
+
+			return await encryptionMutex.mutex(mutexKey, async () => {
+				const { type, ciphertext } = await signalRepository.encryptMessage({ jid, data: bytes })
+
+				if (type === 'pkmsg') {
+					shouldIncludeDeviceIdentity = true
+				}
+
+				return {
+					tag: 'to',
+					attrs: { jid },
+					content: [
+						{
+							tag: 'enc',
+							attrs: { v: '2', type, ...(extraAttrs || {}) },
+							content: ciphertext
+						}
+					]
+				}
+			})
+		}
+
+		const failedItems: Array<{ item: any; err: unknown }> = []
+		const firstPassNodes = await Promise.all(
+			(patchedMessages as any[]).map(async (item: any) => {
+				try {
+					return await encryptSingleRecipient(item)
+				} catch (err) {
+					if (item?.recipientJid) {
+						failedItems.push({ item, err })
+					}
+					return null
+				}
+			})
 		)
 
-		const nodes = (await Promise.all(encryptionPromises)).filter(node => node !== null) as BinaryNode[]
+		const recoveredNodes: BinaryNode[] = []
+		if (failedItems.length > 0) {
+			const failedJids = failedItems.map(f => f.item.recipientJid as string).filter(Boolean)
+			logger.warn({ failedJids }, 'Retrying failed recipient encryptions with forced session refresh')
+			try {
+				await assertSessions(failedJids, true)
+				const retried = await Promise.all(
+					failedItems.map(async ({ item, err: firstErr }) => {
+						try {
+							return await encryptSingleRecipient(item)
+						} catch (retryErr) {
+							logger.error(
+								{ jid: item.recipientJid, err: retryErr || firstErr },
+								'Failed to encrypt for recipient after forced session refresh'
+							)
+							return null
+						}
+					})
+				)
+				for (const node of retried) {
+					if (node) recoveredNodes.push(node)
+				}
+			} catch (refreshErr) {
+				for (const { item, err } of failedItems) {
+					logger.error({ jid: item.recipientJid, err: refreshErr || err }, 'Failed to refresh session for recipient')
+				}
+			}
+		}
+
+		const nodes = [
+			...firstPassNodes.filter((node): node is BinaryNode => node !== null),
+			...recoveredNodes
+		]
 
 		if (recipientJids.length > 0 && nodes.length === 0) {
 			throw new Boom('All encryptions failed', { statusCode: 500 })
@@ -852,8 +892,25 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 								: jidEncode(jidDecode(meId)?.user!, 's.whatsapp.net', undefined)
 
 						// Enumerate devices for sender and target with consistent addressing
-						const sessionDevices = await getUSyncDevices([senderIdentity, jid], true, false)
+						const sessionDevices = await getUSyncDevices([senderIdentity, jid], useUserDevicesCache, false)
 						devices.push(...sessionDevices)
+
+						// Guarantee primary :0 devices for both target recipient and sender own phone (DSM sync)
+						const targetUserServer = isLid ? 'lid' : 's.whatsapp.net'
+						const targetPrimaryJid = jidEncode(user, targetUserServer, 0)
+						const hasTargetPrimary = devices.some(d => d.user === user && (d.device === 0 || !d.device))
+						if (!hasTargetPrimary && targetPrimaryJid !== meId && targetPrimaryJid !== meLid) {
+							devices.push({ user, device: 0, jid: targetPrimaryJid })
+						}
+						if (user !== ownUser) {
+							const ownUserServer = isLid && meLid ? 'lid' : 's.whatsapp.net'
+							const ownUserForAddressing = isLid && meLid ? jidDecode(meLid)!.user : jidDecode(meId)!.user
+							const ownPrimaryJid = jidEncode(ownUserForAddressing, ownUserServer, 0)
+							const hasOwnPrimary = devices.some(d => d.user === ownUserForAddressing && (d.device === 0 || !d.device))
+							if (!hasOwnPrimary && ownPrimaryJid !== meId && ownPrimaryJid !== meLid) {
+								devices.push({ user: ownUserForAddressing, device: 0, jid: ownPrimaryJid })
+							}
+						}
 
 						logger.debug(
 							{
@@ -900,10 +957,20 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					createParticipantNodes(meRecipients, meMsg || message, extraAttrs),
 					createParticipantNodes(otherRecipients, message, extraAttrs, meMsg)
 				])
+				if (!isRetryResend && otherRecipients.length > 0 && otherNodes.length === 0) {
+					throw new Boom('Target recipient encryption failed across all recipient devices', { statusCode: 500 })
+				}
+
 				participants.push(...meNodes)
 				participants.push(...otherNodes)
 
-				if (meRecipients.length > 0 || otherRecipients.length > 0) {
+				const encryptedParticipantJids = [...meNodes, ...otherNodes]
+					.map(n => n?.attrs?.jid)
+					.filter((v): v is string => Boolean(v))
+
+				if (encryptedParticipantJids.length > 0) {
+					extraAttrs['phash'] = generateParticipantHashV2(encryptedParticipantJids)
+				} else if (meRecipients.length > 0 || otherRecipients.length > 0) {
 					extraAttrs['phash'] = generateParticipantHashV2([...meRecipients, ...otherRecipients])
 				}
 

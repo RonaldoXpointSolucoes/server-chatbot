@@ -9,6 +9,11 @@ import {
     fetchAllTenantChunks
 } from '../api-gateway/knowledge-curator.js';
 import {
+    matchChunkToConversationOrigins,
+    extractOperatorNameFromRow,
+    cleanOperatorSignaturePrefix
+} from '../api-gateway/rag-provenance.js';
+import {
     transcribeAndPersistAudioMessage,
     resolveMessageTextForAi,
     resolveSpeakerRoleFromMessageRow,
@@ -16,7 +21,8 @@ import {
 } from './audio-transcriber.js';
 import {
     analyzeAndPersistImageMessage,
-    checkConversationAiActiveForAutoVision
+    checkConversationAiActiveForAutoVision,
+    isInboxAiEnabledForAutoVision
 } from './image-analyzer.js';
 import {
     analyzeAndPersistDocumentMessage
@@ -66,7 +72,7 @@ export class AutoRagTrainer {
 
         const timer = setTimeout(() => {
             this.pendingTimers.delete(key);
-            this.trainFromResolvedConversation(tenantId, conversationId).catch((err) => {
+            this.trainFromResolvedConversation(tenantId, conversationId, { onlyWhenInboxAiOn: true }).catch((err) => {
                 console.warn(`[AutoRagTrainer] Falha no aprendizado pós-áudio/humano (${conversationId}):`, err?.message || err);
             });
         }, delayMs);
@@ -314,6 +320,18 @@ export class AutoRagTrainer {
             ]);
             const conversationInstanceId = convMeta?.instance_id || null;
 
+            // Evita picos de CPU (ONNX) e custo Gemini em background automático em caixas onde a IA está desligada (ex: Ronaldo-Web)
+            if (deps.onlyWhenInboxAiOn && conversationInstanceId && !deps.supabase) {
+                const inboxAiOn = await isInboxAiEnabledForAutoVision({
+                    supabase,
+                    tenantId,
+                    instanceId: conversationInstanceId
+                });
+                if (!inboxAiOn) {
+                    return { insertedCount: 0, skippedReason: 'inbox_ai_disabled' };
+                }
+            }
+
             if (messages) messages.reverse();
 
             if (msgErr || !messages || messages.length === 0) {
@@ -493,6 +511,10 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                     }
 
                     const enrichedContent = `[${autoDocName} > Aprendizado Validado]\n${cleanFact}`;
+                    if (!embedFn) {
+                        // Cede o Event Loop (20ms) antes de cada inferência ONNX em CPU para manter envios Baileys em tempo real
+                        await new Promise((r) => setTimeout(r, 20));
+                    }
                     const embeddingVector = embedFn
                         ? await embedFn(enrichedContent)
                         : Array.from((await transformer(enrichedContent, { pooling: 'mean', normalize: true })).data);
@@ -525,6 +547,23 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                         continue;
                     }
 
+                    const lineageConversation = {
+                        conversation_id: conversationId,
+                        instance_id: conversationInstanceId,
+                        contact_id: contactData?.id || conversationData?.contact_id || null,
+                        contact_name: contactData?.custom_name || contactData?.name || contactData?.push_name || contactData?.phone || null,
+                        contact_phone: contactData?.phone || null,
+                        turns: (messages || []).map((m) => ({
+                            id: m.id,
+                            role: m.sender_type === 'human' || m.sender_type === 'agent' ? 'human' : (m.sender_type === 'client' ? 'client' : 'ai_context'),
+                            authority: m.sender_type === 'human' || m.sender_type === 'agent' ? 'human_sovereign' : (m.sender_type === 'client' ? 'client' : 'ai_subordinate'),
+                            operatorName: extractOperatorNameFromRow(m),
+                            text: cleanOperatorSignaturePrefix(resolveMessageTextForAi(m) || m.text_content || m.transcription || ''),
+                            timestamp: m.timestamp
+                        }))
+                    };
+                    const factOrigins = matchChunkToConversationOrigins(cleanFact, [lineageConversation], { maxOrigins: 2 });
+
                     const { error: chunkErr } = await supabase.from('knowledge_chunks').insert({
                         document_id: docId,
                         tenant_id: tenantId,
@@ -540,8 +579,9 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                             source: 'auto-rag-trainer',
                             instance_id: conversationInstanceId,
                             conversation_id: conversationId,
+                            ...(factOrigins.length > 0 ? { origin_references: factOrigins } : {}),
                             trained_at: new Date().toISOString(),
-                            rag_version: '2.0'
+                            rag_version: '3.0'
                         }
                     });
 

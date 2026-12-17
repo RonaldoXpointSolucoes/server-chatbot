@@ -16,8 +16,32 @@ import outboundDedupGuard, {
     checkDatabaseOutboundDuplicate,
     normalizeClientMessageId
 } from './outbound-dedup-guard.js';
+import { recordStructuredEvent } from '../diagnostics/telemetry.js';
 
-const OUTBOX_TTL_MS = 10 * 60 * 1000; // TTL estrito de 10 minutos: mensagens mais antigas são descartadas da fila
+export const OUTBOX_TTL_MS = 20 * 60 * 1000; // TTL estrito de 20 minutos (< 30min): impede acúmulo de horas/dias na fila
+export const MAX_OUTBOX_BACKLOG_PER_INSTANCE = 80; // Teto estrito por instância: impede centenas de mensagens enfileiradas
+export const MAX_SOCKET_WAIT_ATTEMPTS = 12; // Resiliência controlada a reconexões breves dentro da janela de 20 minutos
+export const MAX_SEND_ATTEMPTS = 5; // Retentativas inteligentes de envio dentro da janela de 20 minutos
+
+export function computeOutboxRetryDelayMs({
+    attempts = 0,
+    isOperator = false,
+    isCryptoErr = false,
+    isSocketWait = false
+} = {}) {
+    const safeAttempts = Math.max(0, Number(attempts) || 0);
+    if (isCryptoErr) {
+        return Math.min(Math.round(1000 * Math.pow(1.6, safeAttempts)), 8000);
+    }
+    if (isSocketWait) {
+        return isOperator
+            ? Math.min(Math.round(1500 * Math.pow(1.45, safeAttempts)), 20000)
+            : Math.min(Math.round(3000 * Math.pow(1.45, safeAttempts)), 30000);
+    }
+    return isOperator
+        ? Math.min(Math.round(1500 * Math.pow(1.5, safeAttempts)), 15000)
+        : Math.min(Math.round(3500 * Math.pow(1.5, safeAttempts)), 25000);
+}
 
 class QueueProcessor {
     constructor() {
@@ -25,6 +49,63 @@ class QueueProcessor {
         this.pendingTriggers = new Set();
         this.running = false;
         this.timer = null;
+        this.socketStallAlertAt = new Map();
+    }
+
+    async logOutboxIssueToDevLogger({
+        tenantId = null,
+        instanceId = null,
+        outboxId = null,
+        chatJid = null,
+        level = 'error',
+        errorCode = 'OUTBOX_FAILED',
+        reason = 'Falha no envio da fila WhatsApp',
+        attempts = 0,
+        ageSeconds = null,
+        supabaseClient = supabase
+    } = {}) {
+        const nowIso = new Date().toISOString();
+        const resolvedTenant = tenantId || '00000000-0000-0000-0000-000000000000';
+        const logMsg = `[Outbox Baileys • ${errorCode}] ${reason}${chatJid ? ` (Destino: ${chatJid})` : ''}`;
+
+        try {
+            recordStructuredEvent({
+                event: level === 'warn' ? 'OUTBOX_QUEUE_WARNING' : 'OUTBOX_DELIVERY_FAILURE',
+                instanceId,
+                direction: 'outbound',
+                details: {
+                    outboxId,
+                    chatJid,
+                    errorCode,
+                    reason,
+                    attempts,
+                    ageSeconds
+                }
+            });
+        } catch {}
+
+        try {
+            await supabaseClient.from('system_logs').insert([{
+                type: 'WhatsApp Outbox',
+                level,
+                message: logMsg,
+                payload: {
+                    source: 'wa_outbox_queue_processor',
+                    instance_id: instanceId,
+                    outbox_id: outboxId,
+                    chat_jid: chatJid,
+                    error_code: errorCode,
+                    reason,
+                    attempts,
+                    age_seconds: ageSeconds,
+                    ttl_minutes: Math.round(OUTBOX_TTL_MS / 60000),
+                    node_id: NODE_ID
+                },
+                company_id: resolvedTenant,
+                tenant_id: resolvedTenant,
+                created_at: nowIso
+            }]);
+        } catch {}
     }
 
     registerDispatchCache(instanceId, whatsappMessageId, classification, epClass = EventProcessor) {
@@ -40,9 +121,9 @@ class QueueProcessor {
     start() {
         if (this.running) return;
         this.running = true;
-        console.log(`[QueueProcessor] Iniciado processador de filas de outbox para o NODE_ID: ${NODE_ID} (TTL: 10min)`);
+        console.log(`[QueueProcessor] Iniciado processador de filas de outbox para o NODE_ID: ${NODE_ID} (TTL estrito: 20min | Cap: ${MAX_OUTBOX_BACKLOG_PER_INSTANCE}/instância)`);
         
-        // Limpeza de contingência inicial: expira mensagens com mais de 10 minutos
+        // Limpeza de contingência inicial: expira mensagens com mais de 20 minutos e aplica teto anti-acúmulo
         this.cleanupExpiredMessages().catch(() => {});
 
         // Auto-recuperação inicial de mensagens presas
@@ -51,41 +132,45 @@ class QueueProcessor {
         // Inicia o loop de processamento
         this.loop();
 
-        // Limpeza periódica de contingência (TTL 10min) e reconciliação a cada 45 segundos
+        // Limpeza periódica de contingência (TTL 20min) e reconciliação a cada 35 segundos
         setInterval(() => {
             if (this.running) {
                 this.cleanupExpiredMessages().catch(() => {});
                 this.reconcileStuckProcessingMessages().catch(() => {});
                 runOutgoingReconciliation().catch(() => {});
             }
-        }, 45000);
+        }, 35000);
     }
 
     /**
-     * Limpa e expira automaticamente mensagens acumuladas na fila há mais de 10 minutos.
-     * Impede loops, acúmulo infinito e envio tardio fora de contexto aos clientes.
+     * Limpa e expira automaticamente mensagens acumuladas na fila há mais de 20 minutos (< 30min)
+     * e impede acúmulo de centenas de itens por instância.
      */
     async cleanupExpiredMessages() {
         try {
-            const tenMinutesAgo = new Date(Date.now() - OUTBOX_TTL_MS).toISOString();
-            const ttlErrorReason = 'Expirada por tempo limite de contingência (> 10min) - Envio tardio cancelado';
-            const { data: expired, error } = await supabase
+            const ttlCutoffIso = new Date(Date.now() - OUTBOX_TTL_MS).toISOString();
+            const ttlMinutes = Math.round(OUTBOX_TTL_MS / 60000);
+            const ttlErrorReason = `Expirada por tempo limite máximo de fila (> ${ttlMinutes}min) - Envio tardio cancelado`;
+            const { data: expired } = await supabase
                 .from('wa_outgoing_messages')
                 .update({
                     status: 'failed',
                     last_error: ttlErrorReason
                 })
                 .in('status', ['pending', 'processing'])
-                .lte('created_at', tenMinutesAgo)
-                .lte('scheduled_at', tenMinutesAgo)
-                .select('id, tenant_id, instance_id, chat_jid, message_type, body, options, created_at');
+                .lte('created_at', ttlCutoffIso)
+                .lte('scheduled_at', ttlCutoffIso)
+                .select('id, tenant_id, instance_id, chat_jid, message_type, body, options, attempts, created_at');
 
             if (expired && expired.length > 0) {
-                console.log(`[QueueProcessor/TTL] ⏱️ Expiradas e canceladas ${expired.length} mensagens antigas (> 10min) da fila de outbox.`);
+                console.warn(`[QueueProcessor/TTL] ⏱️ Expiradas e canceladas ${expired.length} mensagens antigas (> ${ttlMinutes}min) da fila de outbox.`);
                 for (const expRow of expired) {
                     await this.markOutboxFailureInMessages(expRow, ttlErrorReason, 'OUTBOX_TTL_EXPIRED');
                 }
             }
+
+            // Proteção Anti-Acúmulo: impede que qualquer instância empilhe centenas de mensagens pendentes
+            await this.enforceBacklogCapPerInstance().catch(() => {});
 
             // Limpeza preventiva de mensagens antigas finalizadas (> 7 dias) para manter a tabela leve
             const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -114,17 +199,65 @@ class QueueProcessor {
         }
     }
 
+    async enforceBacklogCapPerInstance(supabaseClient = supabase) {
+        const ttlCutoffIso = new Date(Date.now() - OUTBOX_TTL_MS).toISOString();
+        const { data: pendingRows, error } = await supabaseClient
+            .from('wa_outgoing_messages')
+            .select('id, tenant_id, instance_id, chat_jid, message_type, body, options, priority, attempts, created_at')
+            .eq('status', 'pending')
+            .gt('created_at', ttlCutoffIso)
+            .order('priority', { ascending: true })
+            .order('created_at', { ascending: false })
+            .limit(600);
+
+        if (error || !Array.isArray(pendingRows) || pendingRows.length <= MAX_OUTBOX_BACKLOG_PER_INSTANCE) {
+            return 0;
+        }
+
+        const byInstance = new Map();
+        for (const row of pendingRows) {
+            if (!row.instance_id) continue;
+            const list = byInstance.get(row.instance_id) || [];
+            list.push(row);
+            byInstance.set(row.instance_id, list);
+        }
+
+        let prunedTotal = 0;
+        for (const [instId, rows] of byInstance.entries()) {
+            if (rows.length <= MAX_OUTBOX_BACKLOG_PER_INSTANCE) continue;
+            const overflowRows = rows.slice(MAX_OUTBOX_BACKLOG_PER_INSTANCE);
+            const overflowIds = overflowRows.map((r) => r.id);
+            const overflowReason = `Fila da instância excedeu o limite de segurança (${MAX_OUTBOX_BACKLOG_PER_INSTANCE} itens). Mensagem mais antiga cancelada para impedir represamento.`;
+            await supabaseClient
+                .from('wa_outgoing_messages')
+                .update({
+                    status: 'failed',
+                    last_error: overflowReason
+                })
+                .in('id', overflowIds)
+                .eq('status', 'pending');
+
+            for (const ovRow of overflowRows) {
+                prunedTotal++;
+                await this.markOutboxFailureInMessages(ovRow, overflowReason, 'OUTBOX_BACKLOG_OVERFLOW');
+            }
+            console.error(`[QueueProcessor/BacklogCap] 🚨 Instância ${instId} excedeu ${MAX_OUTBOX_BACKLOG_PER_INSTANCE} itens pendentes. ${overflowRows.length} mensagens antigas canceladas e reportadas ao DevLogger.`);
+        }
+        return prunedTotal;
+    }
+
     /**
      * Auto-cura para mensagens que ficaram presas em status 'processing'
      * (ex: após reboot do servidor ou falha silenciosa de processo anterior)
      */
     async reconcileStuckProcessingMessages() {
         try {
-            const tenMinutesAgo = new Date(Date.now() - OUTBOX_TTL_MS).toISOString();
-            const threeMinutesAgo = new Date(Date.now() - 3 * 60 * 1000).toISOString();
+            const ttlCutoffIso = new Date(Date.now() - OUTBOX_TTL_MS).toISOString();
+            const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+            const ttlMinutes = Math.round(OUTBOX_TTL_MS / 60000);
 
-            // Mensagens presas em processing com mais de 10 minutos expiram imediatamente
-            const orphanReason = 'Expirada em processamento órfão (> 10min)';
+            // Mensagens presas em processing com mais de 20 minutos expiram imediatamente
+            const orphanReason = `Expirada em processamento órfão (> ${ttlMinutes}min)`;
             const { data: orphanExpired } = await supabase
                 .from('wa_outgoing_messages')
                 .update({
@@ -132,8 +265,8 @@ class QueueProcessor {
                     last_error: orphanReason
                 })
                 .eq('status', 'processing')
-                .lte('created_at', tenMinutesAgo)
-                .select('id, tenant_id, instance_id, chat_jid, message_type, body, options, created_at');
+                .lte('created_at', ttlCutoffIso)
+                .select('id, tenant_id, instance_id, chat_jid, message_type, body, options, attempts, created_at');
 
             if (Array.isArray(orphanExpired) && orphanExpired.length > 0) {
                 for (const orphRow of orphanExpired) {
@@ -141,13 +274,13 @@ class QueueProcessor {
                 }
             }
 
-            // Mensagens recentes entre 3 e 10 minutos são recuperadas se attempts < 4
+            // Mensagens recentes entre 2 e 20 minutos são recuperadas se attempts < MAX_SEND_ATTEMPTS
             const { data: stuckMsgs, error } = await supabase
                 .from('wa_outgoing_messages')
                 .select('id, tenant_id, instance_id, chat_jid, message_type, body, options, attempts, last_error, created_at')
                 .eq('status', 'processing')
-                .gt('created_at', tenMinutesAgo)
-                .lte('created_at', threeMinutesAgo)
+                .gt('created_at', ttlCutoffIso)
+                .lte('created_at', twoMinutesAgo)
                 .limit(50);
 
             if (error || !stuckMsgs || stuckMsgs.length === 0) return;
@@ -155,8 +288,8 @@ class QueueProcessor {
             console.log(`[QueueProcessor/SelfHealing] 🩹 Auto-recuperando ${stuckMsgs.length} mensagens presas em status 'processing'...`);
             for (const s of stuckMsgs) {
                 const currentAttempts = s.attempts || 0;
-                const newStatus = currentAttempts >= 4 ? 'failed' : 'pending';
-                const stuckReason = currentAttempts >= 4
+                const newStatus = currentAttempts >= MAX_SEND_ATTEMPTS ? 'failed' : 'pending';
+                const stuckReason = currentAttempts >= MAX_SEND_ATTEMPTS
                     ? (s.last_error || 'Limite de tentativas atingido (Presa em processing)')
                     : 'Recuperado de processamento órfão por auto-cura';
                 await supabase
@@ -296,8 +429,8 @@ class QueueProcessor {
             }
         }
 
-        // Agenda a próxima execução com intervalo adaptativo suave (1.8s se havia trabalho ativo, 2.5s em repouso)
-        const nextDelay = hadPendingWork ? 1800 : 2500;
+        // Agenda a próxima execução com intervalo adaptativo ágil (900ms se havia trabalho ativo, 2.0s em repouso)
+        const nextDelay = hadPendingWork ? 900 : 2000;
         this.timer = setTimeout(() => this.loop(), nextDelay);
     }
 
@@ -350,11 +483,12 @@ class QueueProcessor {
 
                 msg = messages[0];
 
-                // Contingência: validação defensiva de idade da mensagem (> 10 minutos é descartada imediatamente)
+                // Contingência: validação defensiva de idade da mensagem (> 20 minutos é descartada imediatamente)
                 const msgAgeMs = Date.now() - new Date(msg.created_at).getTime();
+                const ttlMinutes = Math.round(OUTBOX_TTL_MS / 60000);
                 if (msgAgeMs > OUTBOX_TTL_MS) {
-                    const expiredReason = 'Expirada por tempo limite de contingência de fila (> 10min)';
-                    console.warn(`[QueueProcessor/TTL] Mensagem ${msg.id} expirou na fila (${Math.round(msgAgeMs / 1000)}s > 600s). Descartando envio para não entregar mensagem tardia.`);
+                    const expiredReason = `Expirada por tempo limite máximo de fila (> ${ttlMinutes}min)`;
+                    console.warn(`[QueueProcessor/TTL] Mensagem ${msg.id} expirou na fila (${Math.round(msgAgeMs / 1000)}s > ${Math.round(OUTBOX_TTL_MS / 1000)}s). Descartando envio para não entregar mensagem tardia.`);
                     await supabase
                         .from('wa_outgoing_messages')
                         .update({ 
@@ -460,11 +594,10 @@ class QueueProcessor {
 
                 if (!sock || !isSocketReady || !meId) {
                     const currentAttempts = (msg.attempts || 0);
-                    const maxSocketWaitAttempts = 3;
                     
-                    if (currentAttempts >= maxSocketWaitAttempts || msgAgeMs > (8 * 60 * 1000)) {
-                        const offlineReason = 'Instância do WhatsApp desconectada ou tempo de contingência de envio atingido.';
-                        console.warn(`[QueueProcessor] [MSG_TRACE:OUTBOX_FAIL] Mensagem ${msg.id} atingiu limite de tentativas (${currentAttempts}/${maxSocketWaitAttempts}) ou tempo com socket offline da instância ${instanceId}. Marcando como failed.`);
+                    if (currentAttempts >= MAX_SOCKET_WAIT_ATTEMPTS || msgAgeMs >= OUTBOX_TTL_MS) {
+                        const offlineReason = `Instância do WhatsApp desconectada após ${currentAttempts + 1} tentativas (${Math.round(msgAgeMs / 1000)}s em fila).`;
+                        console.warn(`[QueueProcessor] [MSG_TRACE:OUTBOX_FAIL] Mensagem ${msg.id} atingiu limite de espera de socket (${currentAttempts}/${MAX_SOCKET_WAIT_ATTEMPTS}) na instância ${instanceId}. Marcando como failed.`);
                         await supabase
                             .from('wa_outgoing_messages')
                             .update({ 
@@ -476,8 +609,29 @@ class QueueProcessor {
                         break; // Sai do processamento desta instância no momento para não travar outras instâncias
                     }
 
-                    const retryDelayMs = isOperator ? Math.min(800 * Math.pow(1.3, currentAttempts), 2500) : Math.min(3000 * Math.pow(1.3, currentAttempts), 15000);
-                    console.log(`[QueueProcessor] [MSG_TRACE:OUTBOX_RETRY] Socket da instância ${instanceId} indisponível/reconectando (tentativa ${currentAttempts}/${maxSocketWaitAttempts}). Reagendando mensagem ${msg.id} em ${Math.round(retryDelayMs / 1000)}s...`);
+                    const retryDelayMs = computeOutboxRetryDelayMs({
+                        attempts: currentAttempts,
+                        isOperator,
+                        isSocketWait: true
+                    });
+                    if (currentAttempts >= 2) {
+                        const lastStallLog = this.socketStallAlertAt.get(instanceId) || 0;
+                        if (Date.now() - lastStallLog > 3 * 60 * 1000) {
+                            this.socketStallAlertAt.set(instanceId, Date.now());
+                            this.logOutboxIssueToDevLogger({
+                                tenantId,
+                                instanceId,
+                                outboxId: msg.id,
+                                chatJid: msg.chat_jid,
+                                level: 'warn',
+                                errorCode: 'OUTBOX_SOCKET_RECONNECTING',
+                                reason: `Mensagem aguardando reconexão do socket WhatsApp (tentativa ${currentAttempts + 1}/${MAX_SOCKET_WAIT_ATTEMPTS}, próximo retry em ${Math.round(retryDelayMs / 1000)}s).`,
+                                attempts: currentAttempts + 1,
+                                ageSeconds: Math.round(msgAgeMs / 1000)
+                            }).catch(() => {});
+                        }
+                    }
+                    console.log(`[QueueProcessor] [MSG_TRACE:OUTBOX_RETRY] Socket da instância ${instanceId} indisponível/reconectando (tentativa ${currentAttempts + 1}/${MAX_SOCKET_WAIT_ATTEMPTS}). Reagendando mensagem ${msg.id} em ${Math.round(retryDelayMs / 1000)}s...`);
                     await supabase
                         .from('wa_outgoing_messages')
                         .update({ 
@@ -852,12 +1006,17 @@ class QueueProcessor {
                     }
 
                     const newAttempts = (msg.attempts || 0) + 1;
-                    const maxAttempts = 3;
+                    const maxAttempts = isTransient ? (MAX_SEND_ATTEMPTS + 1) : MAX_SEND_ATTEMPTS;
                     const isExpired = (Date.now() - new Date(msg.created_at).getTime()) > OUTBOX_TTL_MS;
                     const newStatus = (newAttempts >= maxAttempts || isExpired) ? 'failed' : 'pending';
                     const outboxMeta = classifyOutboxMessage(msg);
                     const isOperator = outboxMeta.isOperator;
-                    const retryDelayMs = isOperator ? (isCryptoErr ? 1000 : 1500) : 4000;
+                    const retryDelayMs = computeOutboxRetryDelayMs({
+                        attempts: newAttempts,
+                        isOperator,
+                        isCryptoErr,
+                        isSocketWait: false
+                    });
 
                     try {
                         const { default: sManager } = await import('./index.js');
@@ -870,8 +1029,9 @@ class QueueProcessor {
                         }).catch(()=>{});
                     } catch (logErr) {}
 
+                    const ttlMinutes = Math.round(OUTBOX_TTL_MS / 60000);
                     const finalError = isExpired 
-                        ? `Expirada por tempo limite de contingência (> 10min): ${errMsg || 'Tentativa cancelada'}`
+                        ? `Expirada por tempo limite máximo de fila (> ${ttlMinutes}min): ${errMsg || 'Tentativa cancelada'}`
                         : (errMsg || 'Erro de conexão/envio');
 
                     await supabase
@@ -924,6 +1084,22 @@ class QueueProcessor {
         } catch {}
 
         const failedAt = new Date().toISOString();
+        const ageSeconds = outboxRow.created_at
+            ? Math.max(0, Math.round((Date.now() - new Date(outboxRow.created_at).getTime()) / 1000))
+            : null;
+
+        await this.logOutboxIssueToDevLogger({
+            tenantId,
+            instanceId,
+            outboxId: outboxRow.id,
+            chatJid: outboxRow.chat_jid,
+            level: 'error',
+            errorCode,
+            reason,
+            attempts: outboxRow.attempts || 0,
+            ageSeconds
+        });
+
         const errorMeta = {
             delivery_error_code: String(errorCode),
             error_message: reason,

@@ -3,7 +3,7 @@ import outboundDedupGuard from '../session-manager/outbound-dedup-guard.js';
 import { reviveAuthData, sessionCaches } from '../session-manager/auth.js';
 import realtime from '../realtime-publisher/index.js';
 import qrcode from 'qrcode';
-import { downloadContentFromMessage, decryptPollVote, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { downloadContentFromMessage, decryptPollVote, jidNormalizedUser, areJidsSameUser } from '@whiskeysockets/baileys';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -3629,6 +3629,22 @@ class EventProcessor {
         return true;
     }
 
+    _isOwnSessionJid(sock, candidateJid) {
+        if (!candidateJid || typeof candidateJid !== 'string') return false;
+        const meCandidates = [
+            sock?.user?.id,
+            sock?.user?.lid,
+            sock?.authState?.creds?.me?.id,
+            sock?.authState?.creds?.me?.lid
+        ].filter(Boolean);
+        for (const meJid of meCandidates) {
+            try {
+                if (areJidsSameUser(candidateJid, meJid)) return true;
+            } catch {}
+        }
+        return false;
+    }
+
     async handleMessageReceiptUpdate(tenantId, instanceId, sock, updates) {
         if (!updates || updates.length === 0) return;
         tenantId = await this.resolveInstanceTenantId(instanceId, tenantId);
@@ -3641,6 +3657,7 @@ class EventProcessor {
                 if (!update.key || !update.key.id) continue;
                 
                 const jid = update.key.remoteJid;
+                const receiptType = update.receipt?.type;
                 
                 if (jid && this.isBroadcast(jid)) {
                     continue;
@@ -3650,16 +3667,28 @@ class EventProcessor {
                     continue;
                 }
 
+                // read-self / sender são recibos internos de sincronização dos nossos próprios aparelhos (DSM/companion),
+                // nunca confirmação de entrega/leitura do cliente destinatário.
+                if (receiptType === 'read-self' || receiptType === 'sender' || receiptType === 'retry') {
+                    continue;
+                }
+
+                const receiptActor = update.receipt?.userJid || update.key.participant || jid;
+                if (receiptActor && this._isOwnSessionJid(sock, receiptActor)) {
+                    this.applyOutboundStatusUpdate(tenantId, instanceId, update.key.id, 'SERVER_ACK');
+                    continue;
+                }
+
                 // Type mapeia para read/played, se não for, consideramos delivered.
                 let newStatus = 'delivered';
-                if (update.receipt?.type === 'read' || update.receipt?.type === 'read-self' || update.receipt?.type === 'played') {
+                if (receiptType === 'read' || receiptType === 'played') {
                     newStatus = 'read';
                 }
 
                 recordStructuredEvent({
                     event: 'BAILEYS_MESSAGE_RECEIPT', instanceId,
                     whatsappMessageId: update.key.id, direction: 'outbound',
-                    details: { status: newStatus, source: 'message-receipt.update' }
+                    details: { status: newStatus, source: 'message-receipt.update', remoteJid: jid }
                 });
 
                 this.applyOutboundStatusUpdate(tenantId, instanceId, update.key.id, newStatus);
@@ -3678,6 +3707,11 @@ class EventProcessor {
             for (const item of updates) {
                 const { key, update } = item;
                 if (!key || !key.id || update.status === undefined || update.status === null) continue;
+
+                // Ignora atualizações de leitura de mensagens INBOUND (ex: read-self de mensagem recebida do cliente)
+                if (key.fromMe === false) {
+                    continue;
+                }
 
                 // WAMessageStatus enum: 
                 // 0 = ERROR, 2 = SERVER_ACK, 3 = DELIVERY_ACK, 4 = READ, 5 = PLAYED
@@ -3729,6 +3763,15 @@ class EventProcessor {
                 if (update.status === 3 || update.status === 'DELIVERY_ACK') newStatus = 'delivered';
                 if (update.status === 4 || update.status === 5 || update.status === 'READ' || update.status === 'PLAYED') newStatus = 'read';
 
+                // Se o recibo partiu de um dispositivo próprio (companion/celular próprio via DSM), limita a SERVER_ACK (✓)
+                // para jamais exibir falso entregue (✓✓) antes do destinatário real receber no aparelho dele.
+                const isOwnParticipantOrRemote =
+                    (key.participant && this._isOwnSessionJid(sock, key.participant)) ||
+                    (key.remoteJid && this._isOwnSessionJid(sock, key.remoteJid));
+                if (isOwnParticipantOrRemote && (newStatus === 'delivered' || newStatus === 'read')) {
+                    newStatus = 'SERVER_ACK';
+                }
+
                 if (newStatus) {
                     recordStructuredEvent({
                         event: 'BAILEYS_MESSAGE_RECEIPT', instanceId,
@@ -3753,11 +3796,35 @@ class EventProcessor {
         }
 
         const failedAt = new Date().toISOString();
+        const resolvedReason = friendlyPtBrReason || formatWhatsappNackReasonPtBr(errCode);
         const errorMeta = {
             delivery_error_code: String(errCode || '0'),
-            error_message: friendlyPtBrReason || formatWhatsappNackReasonPtBr(errCode),
+            error_message: resolvedReason,
             failed_at: failedAt
         };
+
+        try {
+            const sysLogsTable = supabase?.from?.('system_logs');
+            if (typeof sysLogsTable?.insert === 'function') {
+                Promise.resolve(sysLogsTable.insert([{
+                    type: 'WhatsApp Outbox',
+                    level: 'error',
+                    message: `[Baileys NACK ${errCode}] Falha de entrega no WhatsApp (${key?.remoteJid || 'destino'}): ${resolvedReason}`,
+                    payload: {
+                        source: 'event_processor_nack',
+                        instance_id: instanceId,
+                        whatsapp_message_id: targetWaId,
+                        remote_jid: key?.remoteJid || null,
+                        delivery_error_code: String(errCode || '0'),
+                        reason: resolvedReason,
+                        node_id: NODE_ID
+                    },
+                    company_id: tenantId || '00000000-0000-0000-0000-000000000000',
+                    tenant_id: tenantId || '00000000-0000-0000-0000-000000000000',
+                    created_at: failedAt
+                }])).catch(() => {});
+            }
+        } catch {}
 
         let dbMsg = null;
         try {

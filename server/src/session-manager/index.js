@@ -2745,13 +2745,18 @@ class SessionManager {
                         content.caption = normalizeUrlsInText(content.caption);
                     }
                     if (content && typeof content.text === 'string' && (!options || !options.getUrlInfo)) {
+                        const hasExplicitHttpUrl = /https?:\/\/[^\s<>"]+/i.test(content.text);
                         options = {
                             ...(options || {}),
                             getUrlInfo: async (textUrl) => {
+                                // Evita scraping HTTP bloqueante de até 2.5s em extensões (.command) ou esquemas customizados (xpoint-rustdesk://)
+                                if (!hasExplicitHttpUrl || typeof textUrl !== 'string' || !/^https?:\/\//i.test(textUrl.trim())) {
+                                    return undefined;
+                                }
                                 try {
                                     const rawInfo = await getUrlInfo(textUrl, {
                                         thumbnailWidth: 192,
-                                        fetchOpts: { timeout: 2500 },
+                                        fetchOpts: { timeout: 850 },
                                         logger: this.logger
                                     });
                                     return ensureResilientUrlInfo(textUrl, rawInfo);
@@ -2800,11 +2805,11 @@ class SessionManager {
                         // Ignoramos erros de mensagens anteriores para continuar a fila resiliente
                     }
 
-                    // Plano de contingência: se a mensagem ficou retida na fila por mais de 10 minutos, cancela
-                    if (Date.now() - queueEnqueueTime > 10 * 60 * 1000) {
+                    // Plano de contingência: se a mensagem ficou retida na fila em memória por mais de 20 minutos (< 30min), cancela
+                    if (Date.now() - queueEnqueueTime > 20 * 60 * 1000) {
                         resolveQueue();
-                        console.warn(`[SessionManager] Mensagem para ${jid} expirou na fila em memória (> 10min). Descartando envio para não entregar tardiamente.`);
-                        return reject(new Error('Mensagem expirada por tempo limite na fila em memória (> 10min)'));
+                        console.warn(`[SessionManager] Mensagem para ${jid} expirou na fila em memória (> 20min). Descartando envio para não entregar tardiamente.`);
+                        return reject(new Error('Mensagem expirada por tempo limite na fila em memória (> 20min)'));
                     }
                     
                     // Delay inteligente: Envio imediato para mensagens diretas/humanas ou micro-delay para fila

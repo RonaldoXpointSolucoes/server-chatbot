@@ -1,3 +1,8 @@
+import {
+    auditRagGroundingAndHallucination,
+    stripChunkHeaderPrefix
+} from '../api-gateway/rag-provenance.js';
+
 const DEFAULT_ASSISTANT_NAME = 'Luna';
 
 const PT_BR_ATTRIBUTION_STOPWORDS = new Set([
@@ -265,6 +270,7 @@ export function evaluateResponseAttribution({
     queryText = '',
     responseText = '',
     toolExecutionHistory = [],
+    companySettings = {},
     usedImageVision = false,
     usedAudioTranscript = false,
     usedMemoryHistory = false,
@@ -284,6 +290,12 @@ export function evaluateResponseAttribution({
             ),
             retrieved_chunks_count: Array.isArray(semanticMatches) ? semanticMatches.length : 0,
             grounded_chunks_count: 0,
+            grounding_audit: {
+                isGrounded: true,
+                hasContradiction: false,
+                confidence: 'ai_only',
+                violations: []
+            },
             multimodal_context: {
                 used_image_vision: Boolean(usedImageVision),
                 used_audio_transcript: Boolean(usedAudioTranscript),
@@ -305,35 +317,53 @@ export function evaluateResponseAttribution({
     );
 
     const evaluatedMatches = (Array.isArray(semanticMatches) ? semanticMatches : []).map((m) => {
-        const chunkTokens = tokenizeForAttribution(`${m.document_name || ''} ${m.section || ''} ${m.content || ''}`);
+        const cleanBody = stripChunkHeaderPrefix(m.content || '');
+        const chunkTokens = tokenizeForAttribution(`${m.document_name || ''} ${m.section || ''} ${cleanBody}`);
         const chunkTokenSet = new Set(chunkTokens);
         let sharedWithQuery = 0;
         let sharedWithReply = 0;
+        const matchedTerms = [];
 
         for (const tk of queryTokens) {
             if (chunkTokenSet.has(tk)) sharedWithQuery++;
         }
         for (const tk of replyTokens) {
-            if (chunkTokenSet.has(tk)) sharedWithReply++;
+            if (chunkTokenSet.has(tk)) {
+                sharedWithReply++;
+                if (matchedTerms.length < 10) matchedTerms.push(tk);
+            }
         }
 
         const vectorSim = Number(m.vector_similarity || 0);
+        const compositeSim = Number(m.similarity || vectorSim || 0);
         const lexicalScore = Number(m.lexical_score || 0);
         const rrfScore = Number(m.rrf_score || 0);
         const isRelevant =
             vectorSim >= 0.42 ||
+            compositeSim >= 0.45 ||
             lexicalScore >= 0.05 ||
             sharedWithReply >= 3 ||
             (sharedWithQuery >= 2 && sharedWithReply >= 1) ||
             (rrfScore >= 0.045 && sharedWithReply >= 2);
 
+        const rawOrigins = Array.isArray(m.metadata?.origin_references)
+            ? m.metadata.origin_references.slice(0, 3)
+            : [];
+
         return {
+            chunk_id: m.id || null,
+            document_id: m.document_id || null,
+            instance_id: m.instance_id || m.metadata?.instance_id || null,
             document_name: String(m.document_name || 'Base de Conhecimento').trim(),
-            section: String(m.section || '').trim(),
+            section: String(m.section || m.metadata?.section_title || '').trim(),
             source: String(m.metadata?.source || 'rag').trim(),
-            similarity: Number(vectorSim.toFixed(2)),
+            similarity: Number((compositeSim > 0 ? compositeSim : vectorSim).toFixed(2)),
+            vector_similarity: Number(vectorSim.toFixed(2)),
             lexical_score: Number(lexicalScore.toFixed(3)),
             shared_reply_tokens: sharedWithReply,
+            matched_terms: matchedTerms,
+            chunk_excerpt: cleanBody.slice(0, 520),
+            origin_references: rawOrigins,
             isRelevant
         };
     });
@@ -359,12 +389,26 @@ export function evaluateResponseAttribution({
         responseSource = 'IA + Sistema';
     }
 
+    const auditResult = auditRagGroundingAndHallucination({
+        semanticMatches,
+        responseText,
+        queryText,
+        toolExecutionHistory,
+        companySettings
+    });
+
     return {
         response_source: responseSource,
         rag_sources: groundedSources,
         tools_used: toolsUsed,
         retrieved_chunks_count: evaluatedMatches.length,
         grounded_chunks_count: groundedSources.length,
+        grounding_audit: {
+            isGrounded: auditResult.isGrounded,
+            hasContradiction: auditResult.hasContradiction,
+            confidence: hasRag ? (auditResult.hasContradiction ? 'warning' : 'high') : auditResult.confidence,
+            violations: auditResult.violations
+        },
         multimodal_context: {
             used_image_vision: Boolean(usedImageVision),
             used_audio_transcript: Boolean(usedAudioTranscript),

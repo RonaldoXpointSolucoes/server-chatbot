@@ -33,6 +33,9 @@ import {
     computeNextWeeklyRagSyncIso
 } from '../automation-worker/weekly-rag-sync-scheduler.js';
 import {
+    resolveChunkProvenanceLive
+} from './rag-provenance.js';
+import {
     invalidateInboxBehaviorCache as defaultInvalidateBehaviorCache
 } from '../automation-worker/inbox-behavior-cache.js';
 import {
@@ -2079,6 +2082,54 @@ router.post('/gemini-proxy', async (req, res) => {
         const safeMsg = redactGeminiSecrets(e.message || 'Erro no proxy Gemini');
         console.info('[GeminiProxy API] Contingência:', safeMsg);
         return res.status(200).json({ error: { message: safeMsg }, contingency: true });
+    }
+});
+
+router.post('/provenance/resolve', async (req, res) => {
+    try {
+        const tenantId = req.headers['x-tenant-id'] || req.body?.tenantId || req.query?.tenantId;
+        if (!isValidUuid(tenantId)) {
+            return res.status(400).json({ ok: false, error: 'tenantId inválido para consulta de proveniência RAG.' });
+        }
+
+        const resolved = await resolveChunkProvenanceLive({
+            supabase,
+            tenantId,
+            instanceId: req.body?.instanceId || null,
+            chunkId: req.body?.chunkId || null,
+            documentId: req.body?.documentId || null,
+            documentName: req.body?.documentName || '',
+            section: req.body?.section || '',
+            chunkExcerpt: req.body?.chunkExcerpt || '',
+            messageText: req.body?.messageText || ''
+        });
+
+        return res.json({ ok: true, ...resolved });
+    } catch (err) {
+        console.error('[Knowledge API] Erro em /provenance/resolve:', err);
+        return res.status(500).json({ ok: false, error: err?.message || 'Erro ao resolver proveniência RAG.' });
+    }
+});
+
+router.get('/chunks/:chunkId/provenance', async (req, res) => {
+    try {
+        const tenantId = req.headers['x-tenant-id'] || req.query?.tenantId;
+        const { chunkId } = req.params;
+        if (!isValidUuid(tenantId)) {
+            return res.status(400).json({ ok: false, error: 'tenantId inválido.' });
+        }
+
+        const resolved = await resolveChunkProvenanceLive({
+            supabase,
+            tenantId,
+            instanceId: req.query?.instanceId || null,
+            chunkId
+        });
+
+        return res.json({ ok: true, ...resolved });
+    } catch (err) {
+        console.error('[Knowledge API] Erro em GET /chunks/:chunkId/provenance:', err);
+        return res.status(500).json({ ok: false, error: err?.message || 'Erro ao consultar proveniência do chunk RAG.' });
     }
 });
 

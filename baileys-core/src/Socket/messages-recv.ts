@@ -1507,12 +1507,12 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	const handleReceipt = async (node: BinaryNode) => {
 		const { attrs, content } = node
-		const isLid = attrs.from!.includes('lid')
-		const isNodeFromMe = areJidsSameUser(
-			attrs.participant || attrs.from,
-			isLid ? authState.creds.me?.lid : authState.creds.me?.id
+		const receiptActor = attrs.participant || attrs.from
+		const isNodeFromMe = Boolean(
+			areJidsSameUser(receiptActor, authState.creds.me?.id) ||
+				(authState.creds.me?.lid && areJidsSameUser(receiptActor, authState.creds.me?.lid))
 		)
-		const remoteJid = !isNodeFromMe || isJidGroup(attrs.from) ? attrs.from : attrs.recipient
+		const remoteJid = !isNodeFromMe || isJidGroup(attrs.from) ? attrs.from : (attrs.recipient || attrs.from)
 		const fromMe = !attrs.recipient || ((attrs.type === 'retry' || attrs.type === 'sender') && isNodeFromMe)
 
 		const key: proto.IMessageKey = {
@@ -1531,7 +1531,24 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		try {
 			await Promise.all([
 				receiptMutex.mutex(async () => {
-					const status = getStatusFromReceiptType(attrs.type)
+					let status = getStatusFromReceiptType(attrs.type)
+					const isSelfChat = Boolean(
+						remoteJid &&
+							(areJidsSameUser(remoteJid, authState.creds.me?.id) ||
+								(authState.creds.me?.lid && areJidsSameUser(remoteJid, authState.creds.me?.lid)))
+					)
+					if (isNodeFromMe && !isJidGroup(remoteJid) && !isJidStatusBroadcast(remoteJid!)) {
+						if (attrs.type === 'read-self') {
+							status = undefined
+						} else if (!attrs.recipient || !isSelfChat) {
+							if (
+								status === proto.WebMessageInfo.Status.DELIVERY_ACK ||
+								status === proto.WebMessageInfo.Status.READ
+							) {
+								status = proto.WebMessageInfo.Status.SERVER_ACK
+							}
+						}
+					}
 					if (
 						typeof status !== 'undefined' &&
 						// basically, we only want to know when a message from us has been delivered to/read by the other person

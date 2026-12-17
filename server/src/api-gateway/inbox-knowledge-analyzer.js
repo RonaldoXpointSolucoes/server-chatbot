@@ -11,6 +11,7 @@ import {
     reconcileAndDeduplicateInboxRag,
     isValidUuid
 } from './knowledge-curator.js';
+import { matchChunkToConversationOrigins } from './rag-provenance.js';
 
 export const ALLOWED_AUTHOR_SENDER_TYPES = new Set(['client', 'human', 'agent']);
 export const AI_CONTEXT_SENDER_TYPES = new Set(['bot', 'automation']);
@@ -1542,6 +1543,43 @@ export async function runInboxDeepAnalysisJob({
             ? `Global (${companyName})`
             : `Caixa: ${inboxName}`;
 
+        // Enriquece as conversas selecionadas com metadados do contato para linhagem auditável nos chunks (sem expor PII no texto do chunk)
+        let enrichedLineageConversations = grouped.conversations.map(c => ({
+            ...c,
+            instance_id: instanceId
+        }));
+        try {
+            const convIds = grouped.conversations
+                .map(c => c.conversation_id)
+                .filter(id => isValidUuid(id))
+                .slice(0, 200);
+            if (convIds.length > 0 && typeof supabase.from === 'function') {
+                const convQuery = supabase
+                    .from('conversations')
+                    .select('id, instance_id, contact_id, contact:contacts(id, name, custom_name, push_name, phone)')
+                    .eq('tenant_id', tenantId);
+                if (convQuery && typeof convQuery.in === 'function') {
+                    const { data: convRows } = await convQuery.in('id', convIds);
+                    if (Array.isArray(convRows) && convRows.length > 0) {
+                        const convContactMap = new Map();
+                        for (const cr of convRows) {
+                            const ct = Array.isArray(cr.contact) ? cr.contact[0] : cr.contact;
+                            convContactMap.set(cr.id, {
+                                instance_id: cr.instance_id || instanceId,
+                                contact_id: cr.contact_id || ct?.id || null,
+                                contact_name: ct?.custom_name || ct?.name || ct?.push_name || ct?.phone || null,
+                                contact_phone: ct?.phone || null
+                            });
+                        }
+                        enrichedLineageConversations = enrichedLineageConversations.map(c => ({
+                            ...c,
+                            ...(convContactMap.get(c.conversation_id) || {})
+                        }));
+                    }
+                }
+            }
+        } catch (_) {}
+
         let lastProgressReportPct = 90;
         const commitRes = await commitCuratedDocument({
             supabase,
@@ -1565,6 +1603,14 @@ export async function runInboxDeepAnalysisJob({
                 last_run_id: runId,
                 last_window_end: windowEnd,
                 behavior_profile: behaviorProfile
+            },
+            chunkMetadataBuilder: (ch) => {
+                const origins = matchChunkToConversationOrigins(
+                    ch.content,
+                    enrichedLineageConversations,
+                    { existingChunks: existingTenantChunks, maxOrigins: 3 }
+                );
+                return origins.length > 0 ? { origin_references: origins } : {};
             },
             yieldMs: 0,
             existingChunks: existingTenantChunks,
