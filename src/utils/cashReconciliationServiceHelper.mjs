@@ -40,10 +40,29 @@ function compactParsedFileForClosingPeriod(file, referenceDate, periodDiag) {
   }
 
   const nextDayAfterEnd = addDaysIso(targetEnd, 1);
+  const baseSummary = { ...(file.summary || {}) };
+  const origStart = String(baseSummary.originalPeriodStart || file.periodStart || '').trim();
+  const origEnd = String(baseSummary.originalPeriodEnd || file.periodEnd || '').trim();
+  const origTotalRows = Number(baseSummary.originalTotalRows ?? baseRows.length);
+  const isSingleDayC6Virada =
+    file.fileType === 'adquirente_c6pay' &&
+    baseSummary.isSingleDayVirada !== false &&
+    ISO_DATE_RE.test(origStart) &&
+    origStart === origEnd;
+
+  const resolveCompactRowDate = (r) => {
+    const dt = String(r?.dateStr || '');
+    if (!ISO_DATE_RE.test(dt)) return '';
+    if (isSingleDayC6Virada && dt !== origStart && Number(r?.secondsOfDay || 0) >= 6 * 3600) {
+      return origStart;
+    }
+    return dt;
+  };
+
   let hasDatedRows = false;
   let hasOutOfRange = false;
   for (const r of baseRows) {
-    const dt = String(r?.dateStr || '');
+    const dt = resolveCompactRowDate(r);
     if (!ISO_DATE_RE.test(dt)) continue;
     hasDatedRows = true;
     if (dt < targetStart || dt > nextDayAfterEnd) {
@@ -54,28 +73,26 @@ function compactParsedFileForClosingPeriod(file, referenceDate, periodDiag) {
 
   const normalizedRows = hasDatedRows && hasOutOfRange
     ? baseRows.filter((r) => {
-        const dt = String(r?.dateStr || '');
+        const dt = resolveCompactRowDate(r);
         if (!ISO_DATE_RE.test(dt)) return true;
         return dt >= targetStart && dt <= nextDayAfterEnd;
       })
     : baseRows;
 
-  const baseSummary = { ...(file.summary || {}) };
-  const origStart = String(baseSummary.originalPeriodStart || file.periodStart || '');
-  const origEnd = String(baseSummary.originalPeriodEnd || file.periodEnd || '');
-  const origTotalRows = Number(baseSummary.originalTotalRows ?? baseRows.length);
   if (hasDatedRows && hasOutOfRange && origStart && origEnd && (origStart !== targetStart || origEnd !== targetEnd)) {
     baseSummary.originalPeriodStart = origStart;
     baseSummary.originalPeriodEnd = origEnd;
     baseSummary.originalTotalRows = origTotalRows;
   }
 
+  const shouldUpdatePeriodToTarget = hasDatedRows && hasOutOfRange && normalizedRows.length > 0;
+
   return {
     fileName: file.fileName,
     fileType: file.fileType,
     status: file.status,
-    periodStart: hasDatedRows && hasOutOfRange ? targetStart : (file.periodStart || ''),
-    periodEnd: hasDatedRows && hasOutOfRange ? targetEnd : (file.periodEnd || ''),
+    periodStart: shouldUpdatePeriodToTarget ? targetStart : (origStart || file.periodStart || ''),
+    periodEnd: shouldUpdatePeriodToTarget ? targetEnd : (origEnd || file.periodEnd || ''),
     warnings: file.warnings || [],
     rows: normalizedRows,
     summary: baseSummary

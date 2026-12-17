@@ -22,7 +22,10 @@ import {
   Receipt,
   Table2,
   RotateCcw,
-  ShoppingBag
+  ShoppingBag,
+  CreditCard,
+  FileSpreadsheet,
+  Tag
 } from 'lucide-react';
 import {
   CashAiAnalysis,
@@ -105,6 +108,11 @@ import {
 import { CashBlindCloseReportCard } from './CashBlindCloseReportCard';
 import { CashOutflowOriginModal } from './CashOutflowOriginModal';
 import { buildSessionOwnerIntelligence } from '../../utils/cashExecutiveBiHelper.mjs';
+import { describeItemReportProvenance } from '../../utils/cashItemProvenanceHelper.mjs';
+import type {
+  DetectedPosTerminalSummary,
+  PosTerminalNicknameEntry
+} from '../../utils/cashPosTerminalHelper.mjs';
 
 export type CashWorkbenchTabKey =
   | 'espelho'
@@ -144,6 +152,11 @@ interface CashReconciliationWorkbenchProps {
   onAlwaysIgnoreOfxOrigin?: (item: { id?: string; description?: string; source?: string }) => Promise<void> | void;
   onReclassifySystemItem: (systemId: string, targetCategory: CashSystemCategoryTarget | null) => void;
   onReclassifySystemItems?: (systemIds: string[], targetCategory: CashSystemCategoryTarget) => void;
+  onInspectInRawReport?: (item: CashReconciliationItem) => void;
+  onEditPosNickname?: (terminalCode?: string, acquirer?: string) => void;
+  posNicknames?: Record<string, PosTerminalNicknameEntry>;
+  detectedPosTerminals?: DetectedPosTerminalSummary[];
+  onDeletePosNickname?: (code: string, ruleId?: string) => Promise<void> | void;
   agendaItems?: CashPendingAgendaItem[];
   crossDaySuggestions?: CrossDayAgendaSuggestion[];
   onOpenScheduleAgenda?: (draft?: CashAgendaInitialDraft) => void;
@@ -206,6 +219,11 @@ export function CashReconciliationWorkbench({
   onAlwaysIgnoreOfxOrigin,
   onReclassifySystemItem,
   onReclassifySystemItems,
+  onInspectInRawReport,
+  onEditPosNickname,
+  posNicknames = {},
+  detectedPosTerminals = [],
+  onDeletePosNickname,
   agendaItems = [],
   crossDaySuggestions = [],
   onOpenScheduleAgenda,
@@ -1221,6 +1239,8 @@ export function CashReconciliationWorkbench({
             onScheduleAgendaFromItem={onScheduleAgendaFromItem}
             onSettleCrossDayAgendaMatch={onSettleCrossDayAgendaMatch}
             onInspectOperation={(it) => setInspectedOp({ item: it, paired: pairedByItemId.get(it.id) || [] })}
+            onInspectInRawReport={onInspectInRawReport}
+            onEditPosNickname={onEditPosNickname}
           />
         )}
 
@@ -1314,6 +1334,8 @@ export function CashReconciliationWorkbench({
                     onInspectOperation={(item) =>
                       setInspectedOp({ item, paired: pairedByItemId.get(item.id) || [] })
                     }
+                    onInspectInRawReport={onInspectInRawReport}
+                    onEditPosNickname={onEditPosNickname}
                   />
                 ))}
               </div>
@@ -1463,6 +1485,21 @@ export function CashReconciliationWorkbench({
                       <p className="text-[11px] text-slate-500 dark:text-[#8696a0]">
                         {formatDateBr(it.dateStr)} {it.timeStr} • Operador: {it.operatorName || 'Não informado'} • Terminal: {it.terminalName || '-'}
                       </p>
+                      {(() => {
+                        const prov = describeItemReportProvenance(it, result.referenceDate);
+                        if (!prov.shortFileLabel && !prov.rowBadgeText && !prov.uniqueDocRef) return null;
+                        return (
+                          <p className="text-[10px] text-slate-500 dark:text-[#8696a0] mt-0.5 flex flex-wrap items-center gap-1.5">
+                            {prov.shortFileLabel && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#111b21] border border-slate-200 dark:border-[#2a3942] font-semibold">
+                                📄 {prov.shortFileLabel}
+                              </span>
+                            )}
+                            {prov.rowBadgeText && <span className="font-mono font-bold">{prov.rowBadgeText}</span>}
+                            {prov.uniqueDocRef && <span className="font-mono">{prov.uniqueDocRef}</span>}
+                          </p>
+                        );
+                      })()}
                       {it.metadata?.operationalAlerts?.length ? (
                         <div className="flex flex-wrap gap-1 mt-1">
                           {it.metadata.operationalAlerts.map((al, alIdx) => (
@@ -1478,6 +1515,15 @@ export function CashReconciliationWorkbench({
                       ) : null}
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                      {onInspectInRawReport && (
+                        <button
+                          type="button"
+                          onClick={() => onInspectInRawReport(it)}
+                          className="self-start sm:self-center px-3 py-1.5 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 text-[11px] font-black inline-flex items-center gap-1 transition-all"
+                        >
+                          <FileSpreadsheet size={12} /> Relatório
+                        </button>
+                      )}
                       {(() => {
                         const existingAgenda = findExistingWaitingAgendaItem(agendaItems, {
                           kind: 'payment_awaiting',
@@ -1581,6 +1627,7 @@ export function CashReconciliationWorkbench({
                     String(it.source || '').toLowerCase() === 'ofx'
                       ? transferHint.suggestedPattern || extractOfxOriginPattern(it.description)
                       : '';
+                  const prov = describeItemReportProvenance(it, result.referenceDate);
 
                   return (
                     <div key={it.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -1599,9 +1646,41 @@ export function CashReconciliationWorkbench({
                             <CashOriginStatusPill origin="bank_unmatched" compact />
                           )}
                         </div>
-                        <p className="text-[11px] text-slate-500 dark:text-[#8696a0]">
-                          {formatDateBr(it.dateStr)} {it.timeStr} • Ref: {it.referenceCode || '-'} • Terminal: {it.terminalName || '-'}
-                        </p>
+                        <div className="text-[11px] text-slate-500 dark:text-[#8696a0] flex flex-wrap items-center gap-1.5 mt-0.5">
+                          <span>{formatDateBr(it.dateStr)} {it.timeStr} • Ref: {it.referenceCode || '-'}</span>
+                          {prov.terminalCode && onEditPosNickname ? (
+                            <button
+                              type="button"
+                              onClick={() => onEditPosNickname(prov.terminalCode, it.source)}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] font-black text-cyan-700 dark:text-cyan-300"
+                              title="Clique para associar este código PDC a uma maquininha (POS 01, POS 02...)"
+                            >
+                              <Tag size={10} /> {prov.terminalBadgeText || `PDC ${prov.terminalCode}`}
+                            </button>
+                          ) : (
+                            <span>• Terminal: {prov.terminalBadgeText || it.terminalName || '-'}</span>
+                          )}
+                          {prov.shortFileLabel && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#111b21] border border-slate-200 dark:border-[#2a3942] text-[10px] font-semibold text-slate-700 dark:text-[#d1d7db]">
+                              📄 {prov.shortFileLabel} {prov.rowBadgeText ? `• ${prov.rowBadgeText}` : ''}
+                            </span>
+                          )}
+                          {prov.financialDetailText && <span className="text-[10px]">{prov.financialDetailText}</span>}
+                        </div>
+                        {(prov.wrongPeriodFileWarning || prov.rawDateNotice) && (
+                          <div className="flex flex-wrap gap-1.5 mt-1">
+                            {prov.wrongPeriodFileWarning && (
+                              <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-[10px] font-black text-rose-700 dark:text-rose-300">
+                                ⚠ {prov.wrongPeriodFileWarning}
+                              </span>
+                            )}
+                            {prov.rawDateNotice && (
+                              <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-bold text-amber-800 dark:text-amber-300">
+                                ⏰ {prov.rawDateNotice}
+                              </span>
+                            )}
+                          </div>
+                        )}
                         {transferHint.isLikelyTransfer && transferHint.reasons.length > 0 && (
                           <p className="text-[10.5px] text-amber-700 dark:text-amber-300/90 mt-0.5">
                             Indício: {transferHint.reasons.join(' • ')}
@@ -1609,6 +1688,15 @@ export function CashReconciliationWorkbench({
                         )}
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                        {onInspectInRawReport && (
+                          <button
+                            type="button"
+                            onClick={() => onInspectInRawReport(it)}
+                            className="self-start sm:self-center px-3 py-1.5 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 text-[11px] font-black inline-flex items-center gap-1 transition-all"
+                          >
+                            <FileSpreadsheet size={12} /> Ver no Relatório
+                          </button>
+                        )}
                         {crossDayMatch && onSettleCrossDayAgendaMatch && (
                           <button
                             type="button"
@@ -2134,6 +2222,15 @@ export function CashReconciliationWorkbench({
             )}
 
             {/* Gerenciador de Regras da Fórmula 1 */}
+            {(detectedPosTerminals.length > 0 || Object.keys(posNicknames).length > 0 || onEditPosNickname) && (
+              <SavedPosTerminalsCard
+                detectedTerminals={detectedPosTerminals}
+                posNicknames={posNicknames}
+                onEditPosNickname={onEditPosNickname}
+                onDeletePosNickname={onDeletePosNickname}
+              />
+            )}
+
             {savedPasswords.length > 0 && (
               <SavedFilePasswordsCard
                 savedPasswords={savedPasswords}
@@ -2295,6 +2392,8 @@ export function CashReconciliationWorkbench({
             onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOrigin}
             onReclassifySystemItem={onReclassifySystemItem}
             onReclassifySystemItems={onReclassifySystemItems}
+            onInspectInRawReport={onInspectInRawReport}
+            onEditPosNickname={onEditPosNickname}
             onClose={() => setExpandedMirrorKey(null)}
           />
         );
@@ -2321,6 +2420,8 @@ export function CashReconciliationWorkbench({
         onReclassifySystemItem={onReclassifySystemItem}
         onScheduleAgendaFromItem={onScheduleAgendaFromItem}
         onOpenAgendaItem={onOpenAgendaItem}
+        onInspectInRawReport={onInspectInRawReport}
+        onEditPosNickname={onEditPosNickname}
         onClose={() => setInspectedOp(null)}
       />
     </div>
@@ -2383,6 +2484,138 @@ function SavedFilePasswordsCard({
           );
         })}
       </div>
+    </div>
+  );
+}
+
+function SavedPosTerminalsCard({
+  detectedTerminals,
+  posNicknames,
+  onEditPosNickname,
+  onDeletePosNickname
+}: {
+  detectedTerminals: DetectedPosTerminalSummary[];
+  posNicknames: Record<string, PosTerminalNicknameEntry>;
+  onEditPosNickname?: (terminalCode?: string, acquirer?: string) => void;
+  onDeletePosNickname?: (code: string, ruleId?: string) => Promise<void> | void;
+}) {
+  const savedEntries = Object.values(posNicknames || {});
+  const detectedCodes = new Set(detectedTerminals.map((t) => t.code));
+  const extraSavedOnly = savedEntries.filter((e) => !detectedCodes.has(e.code));
+
+  return (
+    <div className="rounded-2xl border border-cyan-500/25 bg-cyan-500/[0.04] p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h4 className="text-xs font-black uppercase tracking-wider text-cyan-700 dark:text-cyan-300 flex items-center gap-1.5">
+            <CreditCard size={13} />
+            Maquininhas Memorizadas (PDC ➔ POS) ({savedEntries.length} apelido(s) • {detectedTerminals.length} detectada(s) no caixa)
+          </h4>
+          <p className="text-[11px] text-slate-500 dark:text-[#8696a0] mt-0.5">
+            Associe códigos PDC da C6 Pay / Rede a nomes fáceis (ex.: POS 01, POS 02, POS Totem) para identificar rapidamente onde passou cada transação.
+          </p>
+        </div>
+        {onEditPosNickname && (
+          <button
+            type="button"
+            onClick={() => onEditPosNickname(detectedTerminals[0]?.code || '', detectedTerminals[0]?.acquirer || 'c6pay')}
+            className="px-3 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-700 text-white text-[11px] font-black inline-flex items-center gap-1.5 transition-colors"
+          >
+            <Tag size={12} /> Identificar Maquininha
+          </button>
+        )}
+      </div>
+
+      {detectedTerminals.length === 0 && extraSavedOnly.length === 0 ? (
+        <p className="text-[11px] text-slate-500 dark:text-[#8696a0] py-2">
+          Nenhuma maquininha PDC detectada nos arquivos carregados ainda. Clique em &quot;Identificar Maquininha&quot; para pré-cadastrar um PDC.
+        </p>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
+          {detectedTerminals.map((term) => {
+            const saved = posNicknames[term.code];
+            return (
+              <div
+                key={`det_${term.code}`}
+                className="rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white/80 dark:bg-[#111b21] px-3 py-2.5 flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/30 text-[10.5px] font-mono font-black text-cyan-700 dark:text-cyan-300">
+                      {term.acquirer === 'rede' ? 'Terminal' : 'PDC'} {term.code}
+                    </span>
+                    <span className="font-black text-slate-900 dark:text-white truncate">
+                      {saved?.nickname ? `➔ ${saved.nickname}` : 'Sem apelido'}
+                    </span>
+                  </div>
+                  <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0] mt-0.5 tabular-nums">
+                    {term.acquirerLabel} • {term.txCount} venda(s) • {formatCents(term.totalAmountCents)}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {onEditPosNickname && (
+                    <button
+                      type="button"
+                      onClick={() => onEditPosNickname(term.code, term.acquirer)}
+                      className="px-2 py-1 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/25 text-cyan-700 dark:text-cyan-300 text-[10.5px] font-bold"
+                    >
+                      {saved ? 'Editar' : 'Nomear'}
+                    </button>
+                  )}
+                  {saved && onDeletePosNickname && (
+                    <button
+                      type="button"
+                      onClick={() => onDeletePosNickname(term.code, saved.ruleId)}
+                      className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/10"
+                      title="Remover apelido salvo"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
+          {extraSavedOnly.map((saved) => (
+            <div
+              key={`saved_${saved.code}`}
+              className="rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white/80 dark:bg-[#111b21] px-3 py-2.5 flex items-center justify-between gap-2"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#202c33] text-[10.5px] font-mono font-black text-slate-700 dark:text-[#d1d7db]">
+                    {saved.acquirer === 'rede' ? 'Terminal' : 'PDC'} {saved.code}
+                  </span>
+                  <span className="font-black text-slate-900 dark:text-white truncate">➔ {saved.nickname}</span>
+                </div>
+                <p className="text-[10px] text-slate-400 mt-0.5">Memorizada para próximos caixas</p>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                {onEditPosNickname && (
+                  <button
+                    type="button"
+                    onClick={() => onEditPosNickname(saved.code, saved.acquirer)}
+                    className="px-2 py-1 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/25 text-cyan-700 dark:text-cyan-300 text-[10.5px] font-bold"
+                  >
+                    Editar
+                  </button>
+                )}
+                {onDeletePosNickname && (
+                  <button
+                    type="button"
+                    onClick={() => onDeletePosNickname(saved.code, saved.ruleId)}
+                    className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/10"
+                    title="Remover apelido salvo"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

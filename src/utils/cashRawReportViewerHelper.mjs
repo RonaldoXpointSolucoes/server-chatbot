@@ -3,6 +3,12 @@
  * Regra de Ouro: Jamais muta `parsed.rows` ou `parsed.summary` e jamais mistura ajustes/reclassificações de outros arquivos.
  */
 
+import {
+  formatPosTerminalDisplay,
+  normalizePosTerminalCode,
+  resolvePosNicknameFromMap
+} from './cashPosTerminalHelper.mjs';
+
 export const RAW_REPORT_TYPE_TITLES = {
   pdv_vendas: 'PDV Vendas (Recebimentos)',
   pdv_itens_vendidos: 'PDV Itens Vendidos',
@@ -182,6 +188,10 @@ function buildTabularPdvVendas(baseMeta, rows, opts) {
 
   const tableRows = sorted.map((r, idx) => ({
     id: `pdv_v_${r.rowIndex || idx}_${r.numero || ''}_${r.timeStr || ''}`,
+    rawRowIndex: Number(r.rowIndex ?? idx + 1),
+    rawRef: String(r.numero || ''),
+    rawAmountCents: Number(r.amountCents || 0),
+    rawTimeStr: String(r.timeStr || ''),
     tone: Number(r.amountCents || 0) === 0 ? 'warning' : 'default',
     cells: [
       { key: 'rowIndex', text: String(r.rowIndex ?? idx + 1) },
@@ -324,6 +334,10 @@ function buildTabularPdvItensVendidos(baseMeta, rows, opts) {
 
     return {
       id: `pdv_it_${idx}_${r.code || ''}_${r.orderNumber || ''}`,
+      rawRowIndex: Number(r.rowIndex ?? idx + 1),
+      rawRef: String(r.orderNumber || r.code || ''),
+      rawAmountCents: Number(r.totalCents || 0),
+      rawTimeStr: String(r.timeStr || ''),
       tone: r.isAggregateRow ? 'muted' : Number(r.totalCents || 0) === 0 ? 'warning' : 'default',
       cells: [
         { key: 'dateTime', text: r.timeStr || '-', subText: formatIsoDateBr(r.dateStr) },
@@ -429,6 +443,10 @@ function buildTabularPdvCancelamentos(baseMeta, rows, opts) {
 
   const tableRows = sorted.map((r, idx) => ({
     id: `pdv_canc_${idx}_${r.code || ''}_${r.timeStr || ''}`,
+    rawRowIndex: Number(r.rowIndex ?? idx + 1),
+    rawRef: String(r.orderNumber || r.code || ''),
+    rawAmountCents: Number(r.totalCents || 0),
+    rawTimeStr: String(r.timeStr || ''),
     tone: 'danger',
     cells: [
       { key: 'dateTime', text: r.timeStr || '-', subText: formatIsoDateBr(r.dateStr) },
@@ -509,6 +527,10 @@ function buildTabularPdvDescontos(baseMeta, rows, opts) {
 
   const tableRows = sorted.map((r, idx) => ({
     id: `pdv_disc_${idx}_${r.orderNumber || ''}_${r.timeStr || ''}`,
+    rawRowIndex: Number(r.rowIndex ?? idx + 1),
+    rawRef: String(r.orderNumber || ''),
+    rawAmountCents: Number(r.discountCents || 0),
+    rawTimeStr: String(r.timeStr || ''),
     tone: 'default',
     cells: [
       { key: 'dateTime', text: r.timeStr || '-', subText: formatIsoDateBr(r.dateStr) },
@@ -610,30 +632,60 @@ function buildTabularAcquirer(baseMeta, rows, opts) {
     { key: 'net', label: 'Valor Líquido', align: 'right' }
   ];
 
-  const tableRows = sorted.map((r, idx) => ({
-    id: `acq_${r.rowIndex || idx}_${r.nsu || r.transactionId || ''}_${r.timeStr || ''}`,
-    tone: r.isApproved ? 'default' : 'danger',
-    cells: [
-      { key: 'rowIndex', text: String(r.rowIndex ?? idx + 1) },
-      { key: 'dateTime', text: r.timeStr || '-', subText: formatIsoDateBr(r.dateStr) },
-      {
-        key: 'status',
-        text: r.statusRaw || (r.isApproved ? 'APROVADA' : 'NÃO APROVADA'),
-        badgeTone: r.isApproved ? 'emerald' : 'rose'
-      },
-      { key: 'modality', text: String(r.subType || r.category || '-').toUpperCase() },
-      { key: 'bandeira', text: r.bandeira || '-' },
-      {
-        key: 'nsu',
-        text: r.nsu || '-',
-        subText: r.transactionId || r.idPdc || ''
-      },
-      { key: 'terminal', text: r.terminalCode || '-' },
-      { key: 'gross', text: formatBrlFromCents(r.amountCents), amountCents: Number(r.amountCents || 0) },
-      { key: 'fee', text: formatBrlFromCents(r.feeCents) },
-      { key: 'net', text: formatBrlFromCents(r.netCents), amountCents: Number(r.netCents || 0) }
-    ]
-  }));
+  const tableRows = sorted.map((r, idx) => {
+    const cleanPdc = normalizePosTerminalCode(r.idPdc || r.terminalCode || '');
+    const cleanSerial = normalizePosTerminalCode(r.terminalCode || '');
+    const acquirer = baseMeta.fileType === 'adquirente_rede' ? 'rede' : 'c6pay';
+    const nickname = resolvePosNicknameFromMap(opts.posNicknames, cleanPdc || cleanSerial);
+    const terminalDisplay =
+      nickname && (cleanPdc || cleanSerial)
+        ? formatPosTerminalDisplay({
+            code: cleanPdc || cleanSerial,
+            nickname,
+            acquirer
+          })
+        : cleanSerial && cleanPdc && cleanSerial !== cleanPdc
+          ? `${cleanSerial} • PDC ${cleanPdc}`
+          : cleanPdc
+            ? (acquirer === 'c6pay' ? `PDC ${cleanPdc}` : cleanPdc)
+            : cleanSerial || '-';
+
+    return {
+      id: `acq_${r.rowIndex || idx}_${r.nsu || r.transactionId || ''}_${r.timeStr || ''}`,
+      rawRowIndex: Number(r.rowIndex ?? idx + 1),
+      rawRef: String(r.nsu || r.transactionId || ''),
+      rawAmountCents: Number(r.amountCents || 0),
+      rawTimeStr: String(r.timeStr || ''),
+      rawTerminalCode: cleanPdc || cleanSerial,
+      rawAcquirer: acquirer,
+      tone: r.isApproved ? 'default' : 'danger',
+      cells: [
+        { key: 'rowIndex', text: String(r.rowIndex ?? idx + 1) },
+        { key: 'dateTime', text: r.timeStr || '-', subText: formatIsoDateBr(r.dateStr) },
+        {
+          key: 'status',
+          text: r.statusRaw || (r.isApproved ? 'APROVADA' : 'NÃO APROVADA'),
+          badgeTone: r.isApproved ? 'emerald' : 'rose'
+        },
+        { key: 'modality', text: String(r.subType || r.category || '-').toUpperCase() },
+        { key: 'bandeira', text: r.bandeira || '-' },
+        {
+          key: 'nsu',
+          text: r.nsu || '-',
+          subText: r.transactionId || (cleanPdc ? `PDC ${cleanPdc}` : '')
+        },
+        {
+          key: 'terminal',
+          text: terminalDisplay,
+          subText: nickname && cleanSerial && cleanPdc && cleanSerial !== cleanPdc ? `Série: ${cleanSerial}` : '',
+          badgeTone: nickname ? 'emerald' : undefined
+        },
+        { key: 'gross', text: formatBrlFromCents(r.amountCents), amountCents: Number(r.amountCents || 0) },
+        { key: 'fee', text: formatBrlFromCents(r.feeCents) },
+        { key: 'net', text: formatBrlFromCents(r.netCents), amountCents: Number(r.netCents || 0) }
+      ]
+    };
+  });
 
   return {
     ...baseMeta,
@@ -758,6 +810,10 @@ function buildTabularOfxOrBank(baseMeta, rows, summary, opts) {
     const lbl = classLabel(r.ofxClass, r.isCredit ?? isCred);
     return {
       id: `ofx_${idx}_${r.fitid || r.refnum || ''}_${r.dateStr || ''}`,
+      rawRowIndex: Number(r.rowIndex ?? idx + 1),
+      rawRef: String(r.fitid || r.refnum || ''),
+      rawAmountCents: amt,
+      rawTimeStr: String(r.timeStr || ''),
       tone: isCred ? 'default' : 'muted',
       cells: [
         { key: 'dateTime', text: formatIsoDateBr(r.dateStr) || '-', subText: r.timeStr || '' },
@@ -1303,7 +1359,8 @@ export function buildRawReportViewModel(fileItem = {}, options = {}) {
     dateFilter: String(options?.dateFilter || '').trim(),
     activeFilterFacet: String(options?.activeFilterFacet || '').trim(),
     activeFilterValue: String(options?.activeFilterValue || '').trim(),
-    sortBy: String(options?.sortBy || 'original').trim()
+    sortBy: String(options?.sortBy || 'original').trim(),
+    posNicknames: options?.posNicknames && typeof options.posNicknames === 'object' ? options.posNicknames : {}
   };
 
   const headerChips = [];
@@ -1361,4 +1418,35 @@ export function buildRawReportViewModel(fileItem = {}, options = {}) {
     kpis: [{ id: 'count', label: 'Registros Lidos', valueText: String(rows.length) }],
     sections: []
   };
+}
+
+/**
+ * Verifica de forma determinística se uma linha tabular do relatório real corresponde
+ * ao lançamento apontado pelo botão "Ver no Relatório" (priorizando nº linha + valor exato).
+ */
+export function isRawReportRowHighlighted(tableRow, highlightTarget) {
+  if (!tableRow || !highlightTarget) return false;
+  const rowAmt = Math.round(Number(tableRow.rawAmountCents ?? 0));
+  const targetAmt = Math.round(Number(highlightTarget.amountCents ?? 0));
+  const sameAmount = Math.abs(rowAmt - targetAmt) <= 1;
+
+  const targetRowIdx = Number(highlightTarget.sourceRowIndex || 0);
+  const rowIdx = Number(tableRow.rawRowIndex || 0);
+  if (targetRowIdx > 0 && rowIdx > 0 && targetRowIdx === rowIdx && sameAmount) {
+    return true;
+  }
+
+  const targetRef = String(highlightTarget.nsu || highlightTarget.referenceCode || '').trim();
+  const rowRef = String(tableRow.rawRef || '').trim();
+  if (targetRef && targetRef !== '-' && rowRef && rowRef === targetRef && sameAmount) {
+    return true;
+  }
+
+  const targetTime = String(highlightTarget.timeStr || '').trim();
+  const rowTime = String(tableRow.rawTimeStr || '').trim();
+  if (sameAmount && targetTime && rowTime && targetTime === rowTime) {
+    return true;
+  }
+
+  return false;
 }

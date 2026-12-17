@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Copy,
   CreditCard,
+  Crosshair,
   Eye,
   FileSpreadsheet,
   FileText,
@@ -18,10 +19,12 @@ import {
   Search,
   ShieldCheck,
   Table2,
+  Tag,
   X
 } from 'lucide-react';
 import { formatCents } from '../../types/cashReconciliation';
-import { buildRawReportViewModel } from '../../utils/cashRawReportViewerHelper.mjs';
+import { buildRawReportViewModel, isRawReportRowHighlighted } from '../../utils/cashRawReportViewerHelper.mjs';
+import type { RawReportHighlightTarget } from '../../utils/cashItemProvenanceHelper.mjs';
 import type { UploadedCashFileItem } from './CashUploadDropzone';
 
 interface RawReportKpi {
@@ -43,6 +46,12 @@ interface RawReportTableCell {
 interface RawReportTableRow {
   id: string;
   tone?: 'default' | 'muted' | 'warning' | 'danger' | 'success';
+  rawRowIndex?: number;
+  rawRef?: string;
+  rawAmountCents?: number;
+  rawTimeStr?: string;
+  rawTerminalCode?: string;
+  rawAcquirer?: string;
   cells: RawReportTableCell[];
 }
 
@@ -203,13 +212,21 @@ interface CashRawReportViewerModalProps {
   selectedFileId: string | null;
   onSelectFileId: (fileId: string) => void;
   onClose: () => void;
+  highlightTarget?: RawReportHighlightTarget | null;
+  posNicknames?: Record<string, string>;
+  onOpenPosNicknameModal?: (terminalCode?: string, acquirer?: string) => void;
+  onClearHighlight?: () => void;
 }
 
 export function CashRawReportViewerModal({
   files,
   selectedFileId,
   onSelectFileId,
-  onClose
+  onClose,
+  highlightTarget = null,
+  posNicknames,
+  onOpenPosNicknameModal,
+  onClearHighlight
 }: CashRawReportViewerModalProps) {
   const inspectableFiles = useMemo(
     () => files.filter((f) => f?.parsed?.status === 'ok'),
@@ -231,6 +248,8 @@ export function CashRawReportViewerModal({
   const [sortBy, setSortBy] = useState('original');
   const [txtDisplayMode, setTxtDisplayMode] = useState<'structured' | 'raw_tape'>('structured');
   const [copiedTape, setCopiedTape] = useState(false);
+  const [isolateHighlightedOnly, setIsolateHighlightedOnly] = useState(false);
+  const highlightedRowRef = useRef<HTMLTableRowElement | null>(null);
 
   useEffect(() => {
     setSearchQuery('');
@@ -240,7 +259,8 @@ export function CashRawReportViewerModal({
     setSortBy('original');
     setTxtDisplayMode('structured');
     setCopiedTape(false);
-  }, [selectedFileId]);
+    setIsolateHighlightedOnly(false);
+  }, [selectedFileId, highlightTarget]);
 
   useEffect(() => {
     if (!selectedFileId) return;
@@ -258,9 +278,50 @@ export function CashRawReportViewerModal({
       dateFilter,
       activeFilterFacet,
       activeFilterValue,
-      sortBy
+      sortBy,
+      posNicknames
     }) as RawReportViewModel;
-  }, [activeFile, searchQuery, dateFilter, activeFilterFacet, activeFilterValue, sortBy]);
+  }, [activeFile, searchQuery, dateFilter, activeFilterFacet, activeFilterValue, sortBy, posNicknames]);
+
+  const isHighlightActiveInCurrentFile = useMemo(
+    () =>
+      Boolean(
+        highlightTarget &&
+          activeFile &&
+          (highlightTarget.fileId === activeFile.id ||
+            (!highlightTarget.fileId && highlightTarget.fileName === activeFile.fileName))
+      ),
+    [highlightTarget, activeFile]
+  );
+
+  const highlightedRowIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!isHighlightActiveInCurrentFile || !highlightTarget || vm?.kind !== 'tabular') {
+      return ids;
+    }
+    for (const row of vm.tableRows || []) {
+      if (isRawReportRowHighlighted(row, highlightTarget)) {
+        ids.add(row.id);
+      }
+    }
+    return ids;
+  }, [isHighlightActiveInCurrentFile, highlightTarget, vm]);
+
+  const displayedTableRows = useMemo(() => {
+    const allRows = vm?.tableRows || [];
+    if (isolateHighlightedOnly && isHighlightActiveInCurrentFile && highlightedRowIds.size > 0) {
+      return allRows.filter((row) => highlightedRowIds.has(row.id));
+    }
+    return allRows;
+  }, [vm, isolateHighlightedOnly, isHighlightActiveInCurrentFile, highlightedRowIds]);
+
+  useEffect(() => {
+    if (!isHighlightActiveInCurrentFile || highlightedRowIds.size === 0) return;
+    const timer = window.setTimeout(() => {
+      highlightedRowRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [isHighlightActiveInCurrentFile, highlightedRowIds.size, selectedFileId, isolateHighlightedOnly]);
 
   if (!selectedFileId || !activeFile || !vm || typeof document === 'undefined') {
     return null;
@@ -285,7 +346,7 @@ export function CashRawReportViewerModal({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[140] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-150"
+      className="fixed inset-0 z-[10020] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-150"
       onClick={onClose}
     >
       <div
@@ -319,7 +380,17 @@ export function CashRawReportViewerModal({
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+              {onOpenPosNicknameModal && (
+                <button
+                  type="button"
+                  onClick={() => onOpenPosNicknameModal(highlightTarget?.idPdc || undefined)}
+                  className="px-2.5 py-1.5 rounded-xl border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 text-[11px] font-black text-cyan-700 dark:text-cyan-300 inline-flex items-center gap-1.5 transition-colors"
+                  title="Associar códigos PDC/Terminal às maquininhas físicas (POS 01, POS 02...)"
+                >
+                  <Tag size={13} /> Maquininhas PDC
+                </button>
+              )}
               {inspectableFiles.length > 1 && (
                 <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-100 dark:bg-[#202c33] p-0.5">
                   <button
@@ -391,6 +462,92 @@ export function CashRawReportViewerModal({
 
         {/* CORPO ROLÁVEL */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
+          {/* SPOTLIGHT DO LANÇAMENTO APONTADO VIA "VER NO RELATÓRIO" */}
+          {highlightTarget && (
+            <div className="rounded-2xl border-2 border-amber-400/70 bg-gradient-to-r from-amber-500/15 via-amber-500/10 to-cyan-500/10 px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3 shadow-sm">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10.5px] font-black uppercase tracking-wider">
+                    <Crosshair size={12} /> Lançamento Apontado neste Relatório
+                  </span>
+                  {highlightTarget.provenance?.rowBadgeText && (
+                    <span className="px-2 py-0.5 rounded-lg bg-white/80 dark:bg-[#111b21] border border-amber-500/40 text-amber-800 dark:text-amber-300 font-black tabular-nums">
+                      {highlightTarget.provenance.rowBadgeText}
+                    </span>
+                  )}
+                  {highlightTarget.amountCents !== undefined && (
+                    <span className="px-2 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-800 dark:text-emerald-300 font-black tabular-nums">
+                      {formatCents(Math.abs(highlightTarget.amountCents))}
+                    </span>
+                  )}
+                  {highlightTarget.provenance?.uniqueDocRef && (
+                    <span className="px-2 py-0.5 rounded-lg bg-slate-900/10 dark:bg-[#202c33] text-slate-800 dark:text-[#e9edef] font-mono text-[11px] font-bold">
+                      {highlightTarget.provenance.uniqueDocRef}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-700 dark:text-[#d1d7db] font-medium">
+                  {highlightTarget.provenance?.terminalBadgeText && (
+                    <span className="font-bold text-cyan-700 dark:text-cyan-300 mr-2">
+                      {highlightTarget.provenance.terminalBadgeText}
+                    </span>
+                  )}
+                  {highlightTarget.timeStr && <span className="mr-2">Hora: <strong>{highlightTarget.timeStr}</strong></span>}
+                  {highlightTarget.provenance?.rawDateNotice && (
+                    <span className="text-amber-700 dark:text-amber-300 font-bold mr-2">
+                      • {highlightTarget.provenance.rawDateNotice}
+                    </span>
+                  )}
+                  {highlightTarget.provenance?.financialDetailText && (
+                    <span className="text-slate-600 dark:text-[#aebac1]">
+                      • {highlightTarget.provenance.financialDetailText}
+                    </span>
+                  )}
+                </p>
+                {!isHighlightActiveInCurrentFile && (
+                  <p className="text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                    Você está navegando em outro arquivo; a linha apontada pertence a "{highlightTarget.fileName}".
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {highlightTarget.idPdc && onOpenPosNicknameModal && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenPosNicknameModal(highlightTarget.idPdc)}
+                    className="px-2.5 py-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-800 dark:text-cyan-200 text-[11px] font-black inline-flex items-center gap-1 transition-colors"
+                  >
+                    <Tag size={12} /> Nomear PDC {highlightTarget.idPdc}
+                  </button>
+                )}
+                {isHighlightActiveInCurrentFile && highlightedRowIds.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setIsolateHighlightedOnly((prev) => !prev)}
+                    className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-black inline-flex items-center gap-1 transition-colors ${
+                      isolateHighlightedOnly
+                        ? 'border-amber-500 bg-amber-500 text-slate-950'
+                        : 'border-amber-500/40 bg-white/80 dark:bg-[#111b21] text-amber-800 dark:text-amber-300 hover:bg-amber-500/20'
+                    }`}
+                  >
+                    <Eye size={12} />
+                    {isolateHighlightedOnly ? 'Mostrar todas as linhas' : 'Isolar só esta linha'}
+                  </button>
+                )}
+                {onClearHighlight && (
+                  <button
+                    type="button"
+                    onClick={onClearHighlight}
+                    className="px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-[#2a3942] bg-white/80 dark:bg-[#111b21] hover:border-rose-500/40 text-slate-700 dark:text-[#aebac1] text-[11px] font-bold inline-flex items-center gap-1 transition-colors"
+                  >
+                    <X size={12} /> Limpar destaque
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* ALERTAS ORIGINAIS DO PARSER SE HOUVER */}
           {vm.warnings.length > 0 && (
             <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
@@ -634,9 +791,14 @@ export function CashRawReportViewerModal({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-[#202c33]">
-                      {(vm.tableRows || []).map((row) => {
-                        const rowBg =
-                          row.tone === 'danger'
+                      {displayedTableRows.map((row, rowArrayIdx) => {
+                        const isHighlighted = highlightedRowIds.has(row.id);
+                        const isFirstHighlighted =
+                          isHighlighted &&
+                          displayedTableRows.findIndex((candidate) => highlightedRowIds.has(candidate.id)) === rowArrayIdx;
+                        const rowBg = isHighlighted
+                          ? 'bg-amber-500/20 dark:bg-amber-500/15 ring-2 ring-inset ring-amber-400 shadow-inner'
+                          : row.tone === 'danger'
                             ? 'bg-rose-500/5 hover:bg-rose-500/10'
                             : row.tone === 'warning'
                               ? 'bg-amber-500/5 hover:bg-amber-500/10'
@@ -644,8 +806,12 @@ export function CashRawReportViewerModal({
                                 ? 'bg-slate-50/70 dark:bg-[#111b21]/50 opacity-85 hover:opacity-100'
                                 : 'hover:bg-slate-50 dark:hover:bg-[#202c33]/50';
                         return (
-                          <tr key={row.id} className={`transition-colors ${rowBg}`}>
-                            {row.cells.map((cell) => {
+                          <tr
+                            key={row.id}
+                            ref={isFirstHighlighted ? highlightedRowRef : undefined}
+                            className={`transition-colors ${rowBg}`}
+                          >
+                            {row.cells.map((cell, cellIdx) => {
                               const colDef = (vm.columns || []).find((c) => c.key === cell.key);
                               const alignCls =
                                 colDef?.align === 'right'
@@ -661,6 +827,11 @@ export function CashRawReportViewerModal({
                                   : 'text-slate-800 dark:text-[#e9edef]';
                               return (
                                 <td key={cell.key} className={`px-3 py-2 align-top ${alignCls}`}>
+                                  {cellIdx === 0 && isHighlighted && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[9.5px] font-black uppercase tracking-wide mb-1 mr-1.5">
+                                      👈 LINHA DE ORIGEM
+                                    </span>
+                                  )}
                                   {cell.badgeTone ? (
                                     <span className={cellBadgeClass(cell.badgeTone)}>{cell.text}</span>
                                   ) : (
@@ -670,6 +841,16 @@ export function CashRawReportViewerModal({
                                     <span className="block text-[10.5px] font-normal text-slate-500 dark:text-[#8696a0] mt-0.5">
                                       {cell.subText}
                                     </span>
+                                  )}
+                                  {cell.key === 'terminal' && row.rawTerminalCode && onOpenPosNicknameModal && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenPosNicknameModal(row.rawTerminalCode, row.rawAcquirer)}
+                                      className="mt-1 inline-flex items-center gap-1 text-[10px] font-black text-cyan-700 dark:text-cyan-300 hover:underline"
+                                      title={`Configurar apelido POS para PDC ${row.rawTerminalCode}`}
+                                    >
+                                      <Tag size={10} /> Nomear PDC
+                                    </button>
                                   )}
                                 </td>
                               );

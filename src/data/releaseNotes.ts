@@ -712,6 +712,140 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.8.9',
+    date: '2026-12-17',
+    summary:
+      'Conferencia de Caixa: Rastreio Linha a Linha (Ver no Relatorio), Apelidos de Maquininhas (PDC para POS) e Blindagem C6 Pay D-1 pos-21h (v8.8.9)',
+    notes: [
+      {
+        id: 'v8-8-9-raw-report-provenance-spotlight',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Rastreabilidade Completa ("Ver no Relatório") com Destaque Exato da Linha de Origem',
+        description:
+          'Cada lançamento (Sobras, Faltas, Sugestões, Conciliados, Resumo de Urgência, Modal de Detalhes e Mesa Lado a Lado) mostra o arquivo exato, número da linha (#47), NSU/FITID, composição bruto/taxa/líquido e alertas de período original ou virada UTC pós-21h. O botão "📄 Relatório" abre o Visualizador de Relatórios Reais já posicionado e destacando a linha exata.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Rastreio de Origem no Relatório Real',
+          purpose:
+            'Permitir que qualquer diferença, sobra no banco ou lançamento de maquininha seja auditada em 1 clique diretamente na linha original do arquivo importado, eliminando dúvidas entre relatórios parecidos.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conferência de Caixa (/conferencia-caixa)',
+            '2. Carregue ou abra um caixa salvo e observe qualquer card em Sobras no Banco, Faltas no PDV, Sugestões ou Tabela Lado a Lado',
+            '3. Clique no botão ciano "📄 Relatório" (ou "Ver no Relatório Real" dentro dos detalhes da operação)',
+            '4. O visualizador abrirá automaticamente no arquivo e linha certos com destaque âmbar "👈 LINHA DE ORIGEM" e opção "Isolar só esta linha"'
+          ],
+          howToTest: [
+            '1. Abra um fechamento na Conferência de Caixa (/conferencia-caixa) que contenha lançamentos de C6 Pay, Rede ou OFX.',
+            '2. Clique em "📄 Relatório" em qualquer lançamento da lista de Sobras no Banco, Faltam no PDV ou Conciliados.',
+            '3. Confirme que o visualizador abre diretamente o arquivo exato, rola até a linha marcada com "👈 LINHA DE ORIGEM" e permite clicar em "Isolar só esta linha".'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência de Caixa (/conferencia-caixa) ➔ Sobras / Tabela Lado a Lado',
+            contextElements: [
+              'PDC / Maquininha',
+              'Linha #47 • NSU',
+              'Ignorar / Vincular'
+            ],
+            targetButtonLabel: '📄 Relatório 👆 Clique Aqui',
+            targetButtonPosition:
+              'Coluna de Ações nos itens de Sobras no Banco, Faltas no PDV, Resumo de Urgência e Modal de Detalhes',
+            visualPreviewVariant: 'hub-catalog-gastrofood'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v8-8-9-persistent-pdc-pos-nicknames',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+        title:
+          'Identificação Persistente de Maquininhas (PDC ➔ POS 01, POS 02, POS Totem...)',
+        description:
+          'Permite nomear códigos PDC da C6 Pay e terminais Rede como POS 01, POS 02 ou POS Totem em 1 clique. Os apelidos ficam salvos por empresa na nuvem (Supabase) e navegador, exibindo o formato padronizado POS 01 (PDC 6553598) em toda a conciliação e na aba Fórmula 1.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Identificação de Maquininhas POS',
+          purpose:
+            'Facilitar a identificação instantânea da maquininha física onde cada venda foi passada, sem precisar decorar os códigos numéricos de PDC nos relatórios da C6 Pay e Rede.',
+          whereToAccess: [
+            '1. Na Conferência de Caixa (/conferencia-caixa), clique em qualquer chip azul "PDC 6553598" ou no botão "🏷️ Maquininhas PDC" na barra de status',
+            '2. Alternativa: Acesse a aba "Fórmula 1" no Modo Detalhado e localize o card "Maquininhas Memorizadas (PDC ➔ POS)"',
+            '3. Escolha um atalho rápido ("POS 01", "POS 02", "POS Totem") ou digite o nome desejado e clique em Salvar'
+          ],
+          howToTest: [
+            '1. Abra um fechamento na Conferência de Caixa com relatório da C6 Pay ou Rede carregado.',
+            '2. Clique no botão "🏷️ Maquininhas PDC" ou direto sobre um código "PDC ..." na listagem.',
+            '3. Salve um apelido (ex.: "POS 01") e verifique a atualização automática nas tabelas, sugestões e Visualizador de Relatórios.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência de Caixa (/conferencia-caixa) ➔ Barra & Aba Fórmula 1',
+            contextElements: [
+              'Salvar Rascunho',
+              'Fechar Caixa',
+              'Aba Fórmula 1'
+            ],
+            targetButtonLabel: '🏷️ Maquininhas PDC 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra de ações superior direita do Workspace, chips PDC nas tabelas e seção Maquininhas Memorizadas na Fórmula 1',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa (Maquininhas POS)',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v8-8-9-c6pay-utc-compaction-shield',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title:
+          'Blindagem contra Vazamento C6 Pay D-1 pós-21h (Corte UTC) ao Compactar e Recarregar Caixas',
+        description:
+          'Corrige falha em que um arquivo C6 Pay de D-1 (ex.: 15/12) anexado por engano no caixa de D (16/12) tinha suas linhas pós-21h BRT (carimbadas como 16/12 em UTC) preservadas com periodStart sobrescrito na nuvem, gerando falsas sobras ao recarregar. Agora a compactação alinha a virada via originalPeriodStart antes de filtrar e o motor valida cruzamento por NSU+valor contra a sessão D-1.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Blindagem de Virada UTC C6 Pay',
+          purpose:
+            'Impedir falsos positivos de sobra no cartão causados por vendas pós-21h00 BRT do dia anterior carimbadas com a data seguinte pela maquininha C6 Pay e recuperáveis em 1 clique pelo botão Recalcular.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conferência de Caixa (/conferencia-caixa)',
+            '2. Carregue o caixa desejado em "Trocar Caixa" e clique no botão "Recalcular" na barra de ações'
+          ],
+          howToTest: [
+            '1. Selecione um fechamento que possua relatório C6 Pay do dia anterior com vendas após 21:00.',
+            '2. Clique em "🔄 Recalcular" no topo ou em "Menu & Ações".',
+            '3. Confirme que as transações pós-21h do dia anterior são movidas automaticamente para Outras Datas e zeram o falso positivo de sobra.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência de Caixa (/conferencia-caixa) ➔ Barra Superior',
+            contextElements: [
+              'Trocar Caixa',
+              'Salvar Rascunho',
+              'Fechar Caixa'
+            ],
+            targetButtonLabel: '🔄 Recalcular 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra de ações / Menu & Ações no cabeçalho da Conferência de Caixa',
+            visualPreviewVariant: 'chat-history-sync'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa (Recalcular)',
+            route: '/conferencia-caixa'
+          }
+        }
+      }
+    ]
+  },
+  {
     version: '8.8.8',
     date: '2026-12-17',
     summary:

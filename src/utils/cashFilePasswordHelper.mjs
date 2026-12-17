@@ -3,6 +3,8 @@
  * de senhas fixas de planilhas Excel protegidas (ex.: Relatorio-Vendas-C6Pay_Detalhado).
  */
 
+import { POS_NICKNAME_RULE_PREFIX } from './cashPosTerminalHelper.mjs';
+
 export const FILE_PASSWORD_RULE_PREFIX = 'file_password:';
 
 export function buildSavedPasswordStorageKey(tenantId) {
@@ -106,8 +108,13 @@ export function isFilePasswordRule(rule) {
 export function isInternalCashSettingRule(rule) {
   if (!rule) return false;
   if (isFilePasswordRule(rule)) return true;
+  if (String(rule.rule_type || '').trim() === 'terminal_affinity') return true;
   const pattern = String(rule.pattern || '').trim();
-  return INTERNAL_ENGINE_SETTING_PATTERNS.has(pattern) || pattern.startsWith('pdv_api:');
+  return (
+    INTERNAL_ENGINE_SETTING_PATTERNS.has(pattern) ||
+    pattern.startsWith('pdv_api:') ||
+    pattern.startsWith(POS_NICKNAME_RULE_PREFIX)
+  );
 }
 
 export function filterVisibleFormulaRules(rules = []) {

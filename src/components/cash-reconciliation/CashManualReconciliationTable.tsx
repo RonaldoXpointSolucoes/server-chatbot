@@ -6,11 +6,13 @@ import {
   Check,
   CheckCircle2,
   EyeOff,
+  FileSpreadsheet,
   HelpCircle,
   Link2,
   Search,
   ShoppingBag,
   Sparkles,
+  Tag,
   X
 } from 'lucide-react';
 import {
@@ -29,6 +31,7 @@ import {
   sortItemsByTargetMatch
 } from '../../utils/cashReconciliationServiceHelper.mjs';
 import { extractOfxOriginPattern } from '../../utils/cashFormulaRules.mjs';
+import { describeItemReportProvenance } from '../../utils/cashItemProvenanceHelper.mjs';
 import {
   BankOfxLogoBadge,
   C6PayLogoBadge,
@@ -62,6 +65,8 @@ export interface CashManualReconciliationTableProps {
   onIgnoreItem: (side: 'system' | 'real', id: string) => void;
   onAlwaysIgnoreOfxOrigin?: (item: CashReconciliationItem) => void;
   onInspectOperation?: (item: CashReconciliationItem) => void;
+  onInspectInRawReport?: (item: CashReconciliationItem) => void;
+  onEditPosNickname?: (terminalCode: string, acquirer?: string) => void;
   onScheduleAgendaFromItem?: (item: CashReconciliationItem) => void;
   onSettleCrossDayAgendaMatch?: (agendaItem: CashPendingAgendaItem, bankItem: CashReconciliationItem) => void;
   defaultIncludeCashPool?: boolean;
@@ -73,7 +78,15 @@ function matchesSearch(it: CashReconciliationItem, qLower: string): boolean {
   if (!qLower) return true;
   const brVal = (Number(it.amountCents || 0) / 100).toFixed(2).replace('.', ',');
   const dotVal = (Number(it.amountCents || 0) / 100).toFixed(2);
-  const debtorText = [it.metadata?.debtorName, ...(it.metadata?.debtorCandidates || [])]
+  const debtorText = [
+    it.metadata?.debtorName,
+    ...(it.metadata?.debtorCandidates || []),
+    it.metadata?.sourceFileName,
+    it.metadata?.nsu,
+    it.metadata?.terminalCode,
+    it.metadata?.terminalNickname,
+    it.metadata?.idPdc
+  ]
     .filter(Boolean)
     .join(' ');
   return `${it.description || ''} ${debtorText} ${it.referenceCode || ''} ${it.operatorName || ''} ${it.terminalName || ''} ${it.source || ''} ${it.category || ''} ${it.timeStr || ''} ${brVal} ${dotVal}`
@@ -91,6 +104,8 @@ export function CashManualReconciliationTable({
   onIgnoreItem,
   onAlwaysIgnoreOfxOrigin,
   onInspectOperation,
+  onInspectInRawReport,
+  onEditPosNickname,
   onScheduleAgendaFromItem,
   onSettleCrossDayAgendaMatch,
   defaultIncludeCashPool = false,
@@ -451,6 +466,7 @@ export function CashManualReconciliationTable({
                 <tbody className="divide-y divide-slate-100 dark:divide-[#2a3942]/70">
                   {filteredSystemRows.map(({ item: it, matchRank }) => {
                     const isSelected = selectedSysIds.includes(it.id);
+                    const prov = describeItemReportProvenance(it, currentReferenceDate);
                     const catMeta = CATEGORY_BADGE[it.category] || {
                       label: String(it.category || '').toUpperCase(),
                       cls: 'bg-slate-200 text-slate-700 border-slate-300'
@@ -529,6 +545,25 @@ export function CashManualReconciliationTable({
                             {formatDateBrShort(it.dateStr)} {it.timeStr}
                             {it.operatorName ? ` • ${it.operatorName}` : ''}
                           </p>
+                          {(prov.shortFileLabel || prov.rowBadgeText || prov.uniqueDocRef) && (
+                            <p className="text-[10px] text-slate-500 dark:text-[#8696a0] mt-0.5 flex flex-wrap items-center gap-1.5">
+                              {prov.shortFileLabel && (
+                                <span className="px-1.5 py-0.2 rounded bg-slate-100 dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] font-semibold">
+                                  📄 {prov.shortFileLabel}
+                                </span>
+                              )}
+                              {prov.rowBadgeText && (
+                                <span className="font-mono font-bold text-slate-600 dark:text-[#aebac1]">
+                                  {prov.rowBadgeText}
+                                </span>
+                              )}
+                              {prov.uniqueDocRef && (
+                                <span className="font-mono text-slate-500 dark:text-[#8696a0]">
+                                  {prov.uniqueDocRef}
+                                </span>
+                              )}
+                            </p>
+                          )}
                           {it.metadata?.operationalAlerts?.length ? (
                             <div className="flex flex-wrap gap-1 mt-1">
                               {it.metadata.operationalAlerts.map((al, alIdx) => (
@@ -551,6 +586,20 @@ export function CashManualReconciliationTable({
                           onClick={(e) => e.stopPropagation()}
                         >
                           <div className="inline-flex items-center gap-1 flex-wrap justify-end">
+                            {onInspectInRawReport && (
+                              <button
+                                type="button"
+                                onClick={() => onInspectInRawReport(it)}
+                                className="px-2 py-1 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-[10.5px] font-black text-cyan-700 dark:text-cyan-300 inline-flex items-center gap-1 transition-colors"
+                                title={
+                                  prov.fileName
+                                    ? `Abrir e destacar em "${prov.fileName}"${prov.rowBadgeText ? ` (${prov.rowBadgeText})` : ''}`
+                                    : 'Localizar lançamento no relatório original importado'
+                                }
+                              >
+                                <FileSpreadsheet size={11} /> Relatório
+                              </button>
+                            )}
                             {onInspectOperation && (
                               <button
                                 type="button"
@@ -707,12 +756,78 @@ export function CashManualReconciliationTable({
                             </span>
                           )}
                         </td>
-                        <td className="py-2.5 px-2.5 align-middle min-w-[150px]">
-                          <p className="font-bold text-slate-800 dark:text-[#e9edef] leading-snug break-words">{it.description}</p>
-                          <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0]">
-                            {formatDateBrShort(it.dateStr)} {it.timeStr}
-                            {it.terminalName ? ` • ${it.terminalName}` : ''}
-                          </p>
+                        <td className="py-2.5 px-2.5 align-middle min-w-[175px]">
+                          {(() => {
+                            const prov = describeItemReportProvenance(it, currentReferenceDate);
+                            return (
+                              <>
+                                <p className="font-bold text-slate-800 dark:text-[#e9edef] leading-snug break-words">{it.description}</p>
+                                <div className="text-[10.5px] text-slate-500 dark:text-[#8696a0] flex flex-wrap items-center gap-1.5 mt-0.5">
+                                  <span>
+                                    {formatDateBrShort(it.dateStr)} {it.timeStr}
+                                  </span>
+                                  {prov.terminalCode && onEditPosNickname ? (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onEditPosNickname(prov.terminalCode, it.source);
+                                      }}
+                                      title="Clique para apelidar ou editar esta maquininha (ex: POS 01, POS 02)"
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-black transition-colors ${
+                                        prov.terminalNickname
+                                          ? 'bg-cyan-500/15 border-cyan-500/35 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/25'
+                                          : 'bg-slate-100 dark:bg-[#202c33] border-slate-300 dark:border-[#3b4a54] text-slate-600 dark:text-[#aebac1] hover:border-cyan-500/50 hover:text-cyan-600'
+                                      }`}
+                                    >
+                                      <Tag size={10} />
+                                      {prov.terminalBadgeText || `PDC ${prov.terminalCode}`}
+                                    </button>
+                                  ) : (prov.terminalBadgeText || it.terminalName) ? (
+                                    <span>• {prov.terminalBadgeText || it.terminalName}</span>
+                                  ) : null}
+                                </div>
+                                {(prov.shortFileLabel || prov.rowBadgeText || prov.uniqueDocRef || prov.financialDetailText) && (
+                                  <div className="text-[10px] text-slate-500 dark:text-[#8696a0] flex flex-wrap items-center gap-1.5 mt-1">
+                                    {prov.shortFileLabel && (
+                                      <span className="px-1.5 py-0.2 rounded bg-slate-100 dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] font-semibold text-slate-700 dark:text-[#d1d7db]">
+                                        📄 {prov.shortFileLabel}
+                                      </span>
+                                    )}
+                                    {prov.rowBadgeText && (
+                                      <span className="font-mono font-black text-indigo-700 dark:text-indigo-300">
+                                        {prov.rowBadgeText}
+                                      </span>
+                                    )}
+                                    {prov.uniqueDocRef && (
+                                      <span className="font-mono text-slate-600 dark:text-[#aebac1]">
+                                        {prov.uniqueDocRef}
+                                      </span>
+                                    )}
+                                    {prov.financialDetailText && (
+                                      <span className="text-slate-500 dark:text-[#8696a0]">
+                                        {prov.financialDetailText}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                {(prov.wrongPeriodFileWarning || prov.rawDateNotice) && (
+                                  <div className="flex flex-wrap gap-1 mt-1">
+                                    {prov.wrongPeriodFileWarning && (
+                                      <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-[9.5px] font-black text-rose-700 dark:text-rose-300">
+                                        ⚠ {prov.wrongPeriodFileWarning}
+                                      </span>
+                                    )}
+                                    {prov.rawDateNotice && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[9.5px] font-bold text-amber-800 dark:text-amber-300">
+                                        ⏰ {prov.rawDateNotice}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
                         </td>
                         <td className="py-2.5 px-2.5 align-middle whitespace-nowrap">
                           <CashItemSourceBadges item={it} sideOverride="real" compact />
@@ -722,6 +837,23 @@ export function CashManualReconciliationTable({
                           onClick={(e) => e.stopPropagation()}
                         >
                           <div className="inline-flex items-center gap-1 flex-wrap justify-end">
+                            {onInspectInRawReport && (() => {
+                              const prov = describeItemReportProvenance(it, currentReferenceDate);
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => onInspectInRawReport(it)}
+                                  className="px-2 py-1 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-[10.5px] font-black text-cyan-700 dark:text-cyan-300 inline-flex items-center gap-1 transition-colors"
+                                  title={
+                                    prov.fileName
+                                      ? `Abrir e destacar em "${prov.fileName}"${prov.rowBadgeText ? ` (${prov.rowBadgeText})` : ''}`
+                                      : 'Ver este lançamento dentro do relatório original'
+                                  }
+                                >
+                                  <FileSpreadsheet size={11} /> Relatório
+                                </button>
+                              );
+                            })()}
                             {crossDayMatchByRealId.has(it.id) && onSettleCrossDayAgendaMatch && (() => {
                               const match = crossDayMatchByRealId.get(it.id)!;
                               return (

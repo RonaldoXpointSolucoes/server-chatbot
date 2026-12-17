@@ -57,6 +57,8 @@ interface CashGeneralDiffModalProps {
   onRejectCrossDaySuggestion?: (suggestionId: string) => void;
   onUndoLastResolution?: () => void;
   onOpenMirrorCategory?: (mirrorKey: string) => void;
+  onInspectInRawReport?: (item: CashReconciliationItem) => void;
+  onEditPosNickname?: (terminalCode: string, acquirer?: string) => void;
   onClose: () => void;
 }
 
@@ -87,6 +89,8 @@ export function CashGeneralDiffModal({
   onRejectCrossDaySuggestion,
   onUndoLastResolution,
   onOpenMirrorCategory,
+  onInspectInRawReport,
+  onEditPosNickname,
   onClose
 }: CashGeneralDiffModalProps) {
   const summary = useMemo(() => buildGeneralDiffSummary(result), [result]) as ReturnType<typeof buildGeneralDiffSummary> & {
@@ -454,6 +458,8 @@ export function CashGeneralDiffModal({
                   onScheduleAgendaFromItem={onScheduleAgendaFromItem}
                   onSettleCrossDayAgendaMatch={onSettleCrossDayAgendaMatch}
                   onInspectOperation={(it) => setInspectedOp({ item: it, paired: pairedByItemId.get(it.id) || [] })}
+                  onInspectInRawReport={onInspectInRawReport}
+                  onEditPosNickname={onEditPosNickname}
                 />
               </div>
             )}
@@ -509,6 +515,8 @@ export function CashGeneralDiffModal({
                         onInspectOperation={(item) =>
                           setInspectedOp({ item, paired: pairedByItemId.get(item.id) || [] })
                         }
+                        onInspectInRawReport={onInspectInRawReport}
+                        onEditPosNickname={onEditPosNickname}
                       />
                     ))}
                   </div>
@@ -642,6 +650,8 @@ export function CashGeneralDiffModal({
         agendaItems={agendaItems}
         onReclassifySystemItem={onReclassifySystemItem}
         onScheduleAgendaFromItem={onScheduleAgendaFromItem}
+        onInspectInRawReport={onInspectInRawReport}
+        onEditPosNickname={onEditPosNickname}
         onClose={() => setInspectedOp(null)}
       />
     </div>

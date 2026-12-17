@@ -6,11 +6,13 @@ import {
   ArrowRight,
   CheckCircle2,
   EyeOff,
+  FileSpreadsheet,
   FileWarning,
   Link2,
   RotateCcw,
   ShieldAlert,
   Sparkles,
+  Tag,
   Target,
   Undo2,
   Wallet,
@@ -35,6 +37,7 @@ import {
 import { CashManualReconciliationTable } from './CashManualReconciliationTable';
 import { CashOperationDetailModal, CashSystemCategoryTarget } from './CashOperationDetailModal';
 import { CashSuggestionCard } from './CashSuggestionCard';
+import { describeItemReportProvenance } from '../../utils/cashItemProvenanceHelper.mjs';
 import {
   CrossDayAgendaSuggestion,
   CrossDayAgendaSuggestionCard
@@ -67,6 +70,8 @@ interface CashHealthRoadmapModalProps {
   onUndoLastResolution?: () => void;
   onOpenMirrorCategory?: (mirrorKey: string) => void;
   onOpenChecklist?: () => void;
+  onInspectInRawReport?: (item: CashReconciliationItem) => void;
+  onEditPosNickname?: (terminalCode: string, acquirer?: string) => void;
   onClose: () => void;
 }
 
@@ -109,6 +114,8 @@ export function CashHealthRoadmapModal({
   onUndoLastResolution,
   onOpenMirrorCategory,
   onOpenChecklist,
+  onInspectInRawReport,
+  onEditPosNickname,
   onClose
 }: CashHealthRoadmapModalProps) {
   const plan = useMemo(() => buildCashHealthActionPlan(result), [result]) as {
@@ -570,6 +577,8 @@ export function CashHealthRoadmapModal({
                         onInspectOperation={(item) =>
                           setInspectedOp({ item, paired: pairedByItemId.get(item.id) || [] })
                         }
+                        onInspectInRawReport={onInspectInRawReport}
+                        onEditPosNickname={onEditPosNickname}
                       />
                     ))}
                   </div>
@@ -725,25 +734,65 @@ export function CashHealthRoadmapModal({
                               <span className="truncate text-slate-700 dark:text-[#d1d7db]">
                                 <strong>PDV:</strong> {sys.timeStr || '-'} • {sys.description}
                               </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setInspectedOp({ item: sys, paired: pairedByItemId.get(sys.id) || [] })
-                                }
-                                className="font-black text-rose-600 dark:text-rose-400 hover:underline tabular-nums shrink-0"
-                                title="Ver itens do pedido PDV"
-                              >
-                                {formatCents(sys.amountCents)}
-                              </button>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {onInspectInRawReport && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onInspectInRawReport(sys)}
+                                    className="px-1.5 py-0.5 rounded bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 text-[10px] font-black inline-flex items-center gap-1"
+                                    title="Ver venda no relatório original"
+                                  >
+                                    <FileSpreadsheet size={10} />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setInspectedOp({ item: sys, paired: pairedByItemId.get(sys.id) || [] })
+                                  }
+                                  className="font-black text-rose-600 dark:text-rose-400 hover:underline tabular-nums shrink-0"
+                                  title="Ver itens do pedido PDV"
+                                >
+                                  {formatCents(sys.amountCents)}
+                                </button>
+                              </div>
                             </div>
-                            <div className="flex items-center justify-between gap-2 bg-white/80 dark:bg-[#111b21]/80 rounded-xl px-2.5 py-1.5 border border-slate-200/70 dark:border-[#2a3942]">
-                              <span className="truncate text-slate-700 dark:text-[#d1d7db]">
-                                <strong>Banco:</strong> {real.timeStr || '-'} • {real.description}
-                              </span>
-                              <strong className="text-indigo-600 dark:text-indigo-400 tabular-nums shrink-0">
-                                {formatCents(real.amountCents)}
-                              </strong>
-                            </div>
+                            {(() => {
+                              const rProv = describeItemReportProvenance(real, result.referenceDate);
+                              return (
+                                <div className="flex items-center justify-between gap-2 bg-white/80 dark:bg-[#111b21]/80 rounded-xl px-2.5 py-1.5 border border-slate-200/70 dark:border-[#2a3942]">
+                                  <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+                                    <span className="truncate text-slate-700 dark:text-[#d1d7db]">
+                                      <strong>Banco:</strong> {real.timeStr || '-'} • {real.description}
+                                    </span>
+                                    {rProv.terminalCode && onEditPosNickname && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onEditPosNickname(rProv.terminalCode, real.source)}
+                                        className="px-1.5 py-0.2 rounded bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 text-[10px] font-black inline-flex items-center gap-1"
+                                      >
+                                        <Tag size={9} /> {rProv.terminalBadgeText || `PDC ${rProv.terminalCode}`}
+                                      </button>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {onInspectInRawReport && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onInspectInRawReport(real)}
+                                        className="px-1.5 py-0.5 rounded bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 text-[10px] font-black inline-flex items-center gap-1"
+                                        title="Ver lançamento no relatório original"
+                                      >
+                                        <FileSpreadsheet size={10} /> Relatório
+                                      </button>
+                                    )}
+                                    <strong className="text-indigo-600 dark:text-indigo-400 tabular-nums shrink-0">
+                                      {formatCents(real.amountCents)}
+                                    </strong>
+                                  </div>
+                                </div>
+                              );
+                            })()}
                           </div>
 
                           <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
@@ -803,6 +852,8 @@ export function CashHealthRoadmapModal({
                   onInspectOperation={(item) =>
                     setInspectedOp({ item, paired: pairedByItemId.get(item.id) || [] })
                   }
+                  onInspectInRawReport={onInspectInRawReport}
+                  onEditPosNickname={onEditPosNickname}
                 />
               </div>
             </div>
@@ -910,6 +961,8 @@ export function CashHealthRoadmapModal({
             : undefined
         }
         onScheduleAgendaFromItem={onScheduleAgendaFromItem}
+        onInspectInRawReport={onInspectInRawReport}
+        onEditPosNickname={onEditPosNickname}
         onClose={() => setInspectedOp(null)}
       />
     </div>

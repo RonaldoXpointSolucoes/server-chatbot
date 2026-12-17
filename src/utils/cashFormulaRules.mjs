@@ -3,6 +3,7 @@
  */
 
 import { FILE_PASSWORD_RULE_PREFIX, formatSavedPasswordLabel } from './cashFilePasswordHelper.mjs';
+import { normalizePosTerminalCode, POS_NICKNAME_RULE_PREFIX } from './cashPosTerminalHelper.mjs';
 
 export const DEFAULT_FORMULA_CONFIG = Object.freeze({
   amountToleranceCents: 1,
@@ -29,7 +30,8 @@ export const DEFAULT_FORMULA_CONFIG = Object.freeze({
     'C6 PAY'
   ],
   adminRules: [],
-  savedFilePasswords: []
+  savedFilePasswords: [],
+  terminalNicknames: {}
 });
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -52,7 +54,8 @@ export function mergeCompanyFormulaRules(customRules = []) {
     nonPdvOfxKeywords: [...DEFAULT_FORMULA_CONFIG.nonPdvOfxKeywords],
     settlementOfxKeywords: [...DEFAULT_FORMULA_CONFIG.settlementOfxKeywords],
     adminRules: [...DEFAULT_FORMULA_CONFIG.adminRules],
-    savedFilePasswords: [...DEFAULT_FORMULA_CONFIG.savedFilePasswords]
+    savedFilePasswords: [...DEFAULT_FORMULA_CONFIG.savedFilePasswords],
+    terminalNicknames: { ...(DEFAULT_FORMULA_CONFIG.terminalNicknames || {}) }
   };
 
   if (!Array.isArray(customRules)) return config;
@@ -77,6 +80,14 @@ export function mergeCompanyFormulaRules(customRules = []) {
         if (!config.settlementOfxKeywords.includes(upper)) config.settlementOfxKeywords.push(upper);
       } else {
         if (!config.nonPdvOfxKeywords.includes(upper)) config.nonPdvOfxKeywords.push(upper);
+      }
+    } else if (type === 'terminal_affinity' && targetValue) {
+      const cleanRaw = pattern.startsWith(POS_NICKNAME_RULE_PREFIX)
+        ? pattern.slice(POS_NICKNAME_RULE_PREFIX.length)
+        : pattern;
+      const cleanCode = normalizePosTerminalCode(cleanRaw);
+      if (cleanCode) {
+        config.terminalNicknames[cleanCode] = String(targetValue).trim();
       }
     } else if (type === 'engine_setting' && targetValue) {
       if (pattern.startsWith(FILE_PASSWORD_RULE_PREFIX)) {

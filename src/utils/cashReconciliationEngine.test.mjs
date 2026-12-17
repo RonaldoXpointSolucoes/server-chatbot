@@ -2660,3 +2660,235 @@ test('resolução de saída/vale (erro operacional, pago via banco e estorno par
   assert.equal(partialRes.cashDrawerSummary.expectedTotalCents, 7500);
 });
 
+test('blindagem C6 Pay 16/12 vs 15/12: relatório compactado de 15/12 com virada UTC (R$ 58, R$ 61, R$ 30) não gera falsos positivos e aplica POS/proveniência', () => {
+  // Cenário real auditado no caixa de 16/12/2026:
+  // - Relatório PDV do dia 16/12 (até 22:00)
+  // - FILE[7]: C6 Pay de 16/12 com venda legítima do dia 16/12 (R$ 45,00)
+  // - FILE[10]: C6 Pay de 15/12 anexado por engano no dia 16/12, cujo resumo já havia sido compactado
+  //   com periodStart/End = '2026-12-16', porém summary.originalPeriodStart = '2026-12-15'
+  //   e 3 vendas da noite de 15/12 carimbadas no dia 16/12 pós-21h (R$ 58, R$ 61, R$ 30).
+  const pdv16 = {
+    sourceFileId: 'f_pdv_16',
+    fileName: 'PlanilhaRecebimento.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-12-16',
+    periodEnd: '2026-12-16',
+    warnings: [],
+    summary: {},
+    rows: [
+      {
+        rowIndex: 2,
+        pedido: '280100',
+        origin: 'MESA 010',
+        dateStr: '2026-12-16',
+        timeStr: '12:30:00',
+        secondsOfDay: 12 * 3600 + 30 * 60,
+        formaPagto: 'CREDITO',
+        administradora: 'C6PAY',
+        category: 'cartao',
+        subType: 'credito',
+        amountCents: 4500,
+        operator: 'MARCELA'
+      }
+    ]
+  };
+
+  const c6PayDia16 = {
+    sourceFileId: 'f_c6_16',
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    fileType: 'adquirente_c6pay',
+    status: 'ok',
+    periodStart: '2026-12-16',
+    periodEnd: '2026-12-16',
+    warnings: [],
+    summary: {
+      originalPeriodStart: '2026-12-16',
+      originalPeriodEnd: '2026-12-16',
+      isSingleDayVirada: true
+    },
+    rows: [
+      {
+        rowIndex: 10,
+        dateStr: '2026-12-16',
+        timeStr: '12:30:05',
+        secondsOfDay: 12 * 3600 + 30 * 60 + 5,
+        isApproved: true,
+        statusRaw: 'Aprovada',
+        category: 'cartao',
+        subType: 'CREDITO',
+        bandeira: 'VISA',
+        nsu: '900001',
+        idPdc: '6553598',
+        terminalCode: '6553598',
+        amountCents: 4500,
+        feeCents: 90,
+        netCents: 4410
+      }
+    ]
+  };
+
+  const c6PayDia15Compactado = {
+    sourceFileId: 'f_c6_15_leaked',
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado (1).xlsx',
+    fileType: 'adquirente_c6pay',
+    status: 'ok',
+    // Simula exatamente o payload legado salvo antes da correção de compactação:
+    periodStart: '2026-12-16',
+    periodEnd: '2026-12-16',
+    warnings: [],
+    summary: {
+      originalPeriodStart: '2026-12-15',
+      originalPeriodEnd: '2026-12-15',
+      isSingleDayVirada: true
+    },
+    rows: [
+      {
+        rowIndex: 47,
+        dateStr: '2026-12-16',
+        timeStr: '22:25:59',
+        secondsOfDay: 22 * 3600 + 25 * 60 + 59,
+        isApproved: true,
+        statusRaw: 'Aprovada',
+        category: 'cartao',
+        subType: 'CREDITO',
+        bandeira: 'MASTERCARD',
+        nsu: '516445172',
+        idPdc: '6553598',
+        terminalCode: '6553598',
+        amountCents: 5800,
+        feeCents: 110,
+        netCents: 5690
+      },
+      {
+        rowIndex: 48,
+        dateStr: '2026-12-16',
+        timeStr: '22:26:37',
+        secondsOfDay: 22 * 3600 + 26 * 60 + 37,
+        isApproved: true,
+        statusRaw: 'Aprovada',
+        category: 'cartao',
+        subType: 'DEBITO',
+        bandeira: 'MASTERCARD',
+        nsu: '516303438',
+        idPdc: '6553598',
+        terminalCode: '6553598',
+        amountCents: 6100,
+        feeCents: 80,
+        netCents: 6020
+      },
+      {
+        rowIndex: 49,
+        dateStr: '2026-12-16',
+        timeStr: '22:36:24',
+        secondsOfDay: 22 * 3600 + 36 * 60 + 24,
+        isApproved: true,
+        statusRaw: 'Aprovada',
+        category: 'cartao',
+        subType: 'CREDITO',
+        bandeira: 'VISA',
+        nsu: '349328132',
+        idPdc: '6553606',
+        terminalCode: '6553606',
+        amountCents: 3000,
+        feeCents: 55,
+        netCents: 2945
+      }
+    ]
+  };
+
+  const rulesCfg = mergeCompanyFormulaRules([
+    {
+      id: 'rule_pos_1',
+      rule_type: 'terminal_affinity',
+      pattern: 'pos_nickname:6553598',
+      target_value: 'POS 01 Totem',
+      is_active: true
+    }
+  ]);
+
+  const res = runCashReconciliation({
+    parsedFiles: [pdv16, c6PayDia16, c6PayDia15Compactado],
+    rulesConfig: rulesCfg
+  });
+
+  // Zero falsos positivos em extraInBank (+R$ 149,00 eliminado na raiz!)
+  assert.equal(res.extraInBank.length, 0);
+  assert.equal(res.missingInBank.length, 0);
+  assert.equal(res.matchedPairs.length, 1);
+
+  const matchedReal = res.matchedPairs[0].realItems[0];
+  assert.equal(matchedReal.terminalName, 'POS 01 Totem (PDC 6553598)');
+  assert.equal(matchedReal.metadata.sourceFileId, 'f_c6_16');
+  assert.equal(matchedReal.metadata.sourceRowIndex, 10);
+  assert.equal(matchedReal.metadata.nsu, '900001');
+  assert.equal(matchedReal.metadata.terminalNickname, 'POS 01 Totem');
+
+  // As 3 transações do dia 15/12 foram movidas para outOfPeriodItems mantendo proveniência original
+  assert.equal(res.outOfPeriodItems.filter((x) => x.source === 'c6pay').length, 3);
+  assert.ok(res.outOfPeriodItems.every((x) => x.metadata.sourceFileId === 'f_c6_15_leaked'));
+
+  // 2) Segundo escudo: arquivo multi-dia C6 Pay anexado no dia 16/12 cujo NSU já foi conciliado na sessão anterior D-1 (15/12)
+  const c6MultiDayLeak = {
+    sourceFileId: 'f_c6_multi',
+    fileName: 'Relatorio-Vendas-C6Pay_Multi.xlsx',
+    fileType: 'adquirente_c6pay',
+    status: 'ok',
+    periodStart: '2026-12-15',
+    periodEnd: '2026-12-16',
+    warnings: [],
+    summary: {
+      isSingleDayVirada: false
+    },
+    rows: [
+      ...c6PayDia16.rows,
+      {
+        rowIndex: 99,
+        dateStr: '2026-12-16',
+        timeStr: '22:25:59',
+        secondsOfDay: 22 * 3600 + 25 * 60 + 59,
+        isApproved: true,
+        statusRaw: 'Aprovada',
+        category: 'cartao',
+        subType: 'CREDITO',
+        bandeira: 'MASTERCARD',
+        nsu: '516445172',
+        idPdc: '6553598',
+        amountCents: 5800,
+        feeCents: 110,
+        netCents: 5690
+      }
+    ]
+  };
+
+  const resCrossSession = runCashReconciliation({
+    parsedFiles: [pdv16, c6MultiDayLeak],
+    rulesConfig: rulesCfg,
+    previousSessions: [
+      {
+        id: 'sess_15',
+        reference_date: '2026-12-15',
+        parsed_files_json: [c6PayDia15Compactado]
+      }
+    ]
+  });
+
+  assert.equal(
+    resCrossSession.extraInBank.length,
+    0,
+    'NSU 516445172 já pertencente a D-1 (2026-12-15) não pode sobrar no banco do dia 16/12'
+  );
+  assert.ok(
+    resCrossSession.detectedUtcCutoffTerminals.includes('6553598'),
+    'PDC 6553598 deve ser marcado em detectedUtcCutoffTerminals'
+  );
+  assert.ok(
+    resCrossSession.outOfPeriodItems.some((x) => x.referenceCode === '516445172'),
+    'NSU 516445172 deve ir para outOfPeriodItems pelo escudo cruzado D-1'
+  );
+  assert.ok(
+    resCrossSession.periodDiagnostics.validationWarnings.some((w) => w.code === 'c6pay_utc_cutoff_isolated'),
+    'Deve gerar aviso c6pay_utc_cutoff_isolated ao isolar NSU de D-1'
+  );
+});
+

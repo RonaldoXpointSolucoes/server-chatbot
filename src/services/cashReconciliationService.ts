@@ -21,6 +21,14 @@ import {
   upsertSavedFilePasswordInStorage
 } from '../utils/cashFilePasswordHelper.mjs';
 import {
+  POS_NICKNAME_RULE_PREFIX,
+  buildPosNicknameRulePattern,
+  formatPosTerminalDisplay,
+  normalizePosTerminalCode,
+  removePosNicknameFromStorage,
+  upsertPosNicknameInStorage
+} from '../utils/cashPosTerminalHelper.mjs';
+import {
   COMPANY_ROUTINE_RULE_PATTERN,
   createEmptyRoutineProfile,
   loadRoutineProfileFromStorage,
@@ -650,6 +658,7 @@ async function upsertEngineSettingRule(
   params: {
     pattern: string;
     targetValue: string;
+    ruleType?: CashRuleRow['rule_type'];
     notes?: string;
     label?: string;
     throwOnError?: boolean;
@@ -657,6 +666,7 @@ async function upsertEngineSettingRule(
 ): Promise<{ rule: CashRuleRow | null; schemaMissing: boolean }> {
   const cleanTenantId = String(tenantId || '').trim();
   const cleanPattern = String(params.pattern || '').trim();
+  const effectiveRuleType: CashRuleRow['rule_type'] = params.ruleType || 'engine_setting';
   if (!cleanTenantId || !cleanPattern || params.targetValue === '') {
     return { rule: null, schemaMissing: false };
   }
@@ -671,7 +681,7 @@ async function upsertEngineSettingRule(
           .from('cash_reconciliation_rules')
           .select('*')
           .eq('tenant_id', cleanTenantId)
-          .eq('rule_type', 'engine_setting')
+          .eq('rule_type', effectiveRuleType)
           .eq('pattern', cleanPattern)
           .order('created_at', { ascending: false })
           .limit(1)
@@ -718,7 +728,7 @@ async function upsertEngineSettingRule(
           .from('cash_reconciliation_rules')
           .insert({
             tenant_id: cleanTenantId,
-            rule_type: 'engine_setting',
+            rule_type: effectiveRuleType,
             pattern: cleanPattern,
             target_value: params.targetValue,
             source_origin: 'user',
@@ -857,6 +867,85 @@ export async function deleteCashSavedFilePassword(
   );
   if (error && !isMissingCashTableError(error)) {
     throw new Error(extractCashErrorMessage(error, 'Erro ao remover senha fixa salva.'));
+  }
+}
+
+export async function upsertCashPosTerminalNickname(
+  tenantId: string,
+  params: { code: string; nickname: string; acquirer?: string }
+): Promise<{ rule: CashRuleRow | null; schemaMissing: boolean; code: string; nickname: string }> {
+  const cleanCode = normalizePosTerminalCode(params.code);
+  const cleanNickname = String(params.nickname || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  if (!tenantId || !cleanCode || !cleanNickname) {
+    return { rule: null, schemaMissing: false, code: cleanCode, nickname: cleanNickname };
+  }
+
+  const acquirer = params.acquirer === 'rede' ? 'rede' : 'c6pay';
+  const pattern = buildPosNicknameRulePattern(cleanCode);
+  const displayNotes = `${acquirer === 'rede' ? 'REDE' : 'C6 PAY'} • ${formatPosTerminalDisplay({
+    code: cleanCode,
+    nickname: cleanNickname,
+    acquirer
+  })}`;
+  const storage = getBrowserStorage();
+  if (storage) {
+    upsertPosNicknameInStorage(storage, tenantId, {
+      code: cleanCode,
+      nickname: cleanNickname,
+      acquirer
+    });
+  }
+
+  const res = await upsertEngineSettingRule(tenantId, {
+    ruleType: 'terminal_affinity',
+    pattern,
+    targetValue: cleanNickname,
+    notes: displayNotes,
+    label: 'apelido da maquininha (PDC/POS)'
+  });
+
+  if (res.rule?.id && storage) {
+    upsertPosNicknameInStorage(storage, tenantId, {
+      code: cleanCode,
+      nickname: cleanNickname,
+      acquirer,
+      ruleId: res.rule.id,
+      updatedAt: res.rule.updated_at || res.rule.created_at
+    });
+  }
+
+  return { ...res, code: cleanCode, nickname: cleanNickname };
+}
+
+export async function deleteCashPosTerminalNickname(
+  tenantId: string,
+  code: string,
+  ruleId?: string
+): Promise<void> {
+  const cleanCode = normalizePosTerminalCode(code);
+  if (!tenantId || !cleanCode) return;
+  const storage = getBrowserStorage();
+  if (storage) {
+    removePosNicknameFromStorage(storage, tenantId, cleanCode);
+  }
+  if (ruleId) {
+    await deleteCashFormulaRule(tenantId, ruleId);
+    return;
+  }
+  const fullPattern = `${POS_NICKNAME_RULE_PREFIX}${cleanCode}`;
+  const { error } = await runWithTenantClient(
+    (client) =>
+      client
+        .from('cash_reconciliation_rules')
+        .delete()
+        .eq('tenant_id', tenantId)
+        .eq('rule_type', 'terminal_affinity')
+        .eq('pattern', fullPattern)
+        .select('id'),
+    { fallbackOnEmptyArray: true }
+  );
+  if (error && !isMissingCashTableError(error)) {
+    throw new Error(extractCashErrorMessage(error, 'Erro ao remover apelido da maquininha.'));
   }
 }
 

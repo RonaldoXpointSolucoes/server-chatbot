@@ -2,6 +2,11 @@ import { classifyOfxCredit, DEFAULT_FORMULA_CONFIG, normalizeAsciiUpper } from '
 import { addDaysIso } from './cashFileParsers.mjs';
 import { assessCashReportCompleteness } from './cashReportCompleteness.mjs';
 import {
+  formatPosTerminalDisplay,
+  normalizePosTerminalCode,
+  resolvePosNicknameFromMap
+} from './cashPosTerminalHelper.mjs';
+import {
   buildOutflowItemKey,
   findOutflowResolution,
   normalizeOutflowKeyLabel
@@ -1430,6 +1435,7 @@ function isolateC6PayUtcCutoffLeaks({
   provenUtcTerminals,
   profileUtcTerminals,
   c6PayFiles,
+  previousSessions = [],
   periodSpec,
   utcCutoffSec = 21 * 3600,
   outOfPeriodItems,
@@ -1447,22 +1453,70 @@ function isolateC6PayUtcCutoffLeaks({
   }
 
   const targetDate = periodSpec.targetStartDate;
+  const previousDate = addDaysIso(targetDate, -1);
+  const previousDayNsuKeys = new Set();
+  if (previousDate && Array.isArray(previousSessions) && previousSessions.length > 0) {
+    for (const sess of previousSessions) {
+      if (!sess) continue;
+      const sessRefDate = String(sess.reference_date || sess.referenceDate || '').slice(0, 10);
+      if (sessRefDate !== previousDate) continue;
+      const snap = Array.isArray(sess.reconciled_summary?.parsedFilesSnapshot)
+        ? sess.reconciled_summary.parsedFilesSnapshot
+        : Array.isArray(sess.parsedFilesSnapshot)
+          ? sess.parsedFilesSnapshot
+          : Array.isArray(sess.parsed_files_json)
+            ? sess.parsed_files_json
+            : [];
+      for (const pf of snap) {
+        if (!pf || pf.fileType !== 'adquirente_c6pay') continue;
+        for (const r of pf.rows || []) {
+          if (!r || r.isApproved === false) continue;
+          const amt = Math.round(Number(r.amountCents || 0));
+          const nsu = String(r.nsu || '').trim();
+          if (amt <= 0 || !nsu || nsu === '-') continue;
+          const pdc = normalizePosTerminalCode(r.idPdc || r.terminalCode || '');
+          previousDayNsuKeys.add(`${nsu}|${pdc}|${amt}`);
+          previousDayNsuKeys.add(`${nsu}||${amt}`);
+        }
+      }
+    }
+  }
+
   const hasFutureRowsInC6Export = (c6PayFiles || []).some((f) =>
     (f.rows || []).some((r) => r?.dateStr && r.dateStr > periodSpec.targetEndDate)
   );
 
+  const idsToIsolate = new Set();
+  const isolatedTerminals = new Set();
   const byTerminal = new Map();
+
   for (const item of realItems) {
-    if (item.source !== 'c6pay' || item.dateStr !== targetDate || !item.metadata?.isMultiDaySource) continue;
-    const idPdc = String(item.metadata?.idPdc || '').trim();
-    if (!idPdc) continue;
+    if (item.source !== 'c6pay' || item.dateStr !== targetDate) continue;
+    const idPdc = normalizePosTerminalCode(item.metadata?.idPdc || item.metadata?.terminalCode || '');
+    const isAfterCutoff = (item.secondsOfDay || 0) >= utcCutoffSec;
+
+    if (!usedReal.has(item.id) && !ignoredIds.has(item.id) && isAfterCutoff && previousDayNsuKeys.size > 0) {
+      const itemNsu = String(item.metadata?.nsu || item.referenceCode || '').trim();
+      const itemAmt = Math.round(Number(item.amountCents || 0));
+      if (
+        itemNsu &&
+        itemNsu !== '-' &&
+        (previousDayNsuKeys.has(`${itemNsu}|${idPdc}|${itemAmt}`) ||
+          previousDayNsuKeys.has(`${itemNsu}||${itemAmt}`))
+      ) {
+        idsToIsolate.add(item.id);
+        if (idPdc) isolatedTerminals.add(idPdc);
+        continue;
+      }
+    }
+
+    if (!item.metadata?.isMultiDaySource || !idPdc) continue;
 
     const bucket = byTerminal.get(idPdc) || {
       matchedBeforeCutoff: 0,
       matchedAfterCutoff: 0,
       unmatchedAfterItems: []
     };
-    const isAfterCutoff = (item.secondsOfDay || 0) >= utcCutoffSec;
     if (usedReal.has(item.id)) {
       if (isAfterCutoff) bucket.matchedAfterCutoff += 1;
       else bucket.matchedBeforeCutoff += 1;
@@ -1471,9 +1525,6 @@ function isolateC6PayUtcCutoffLeaks({
     }
     byTerminal.set(idPdc, bucket);
   }
-
-  const idsToIsolate = new Set();
-  const isolatedTerminals = new Set();
 
   for (const [idPdc, bucket] of byTerminal.entries()) {
     if (bucket.matchedAfterCutoff > 0 || bucket.unmatchedAfterItems.length === 0) continue;
@@ -2679,6 +2730,7 @@ export function runCashReconciliation({
   previousSessionContext = null
 }) {
   const cfg = { ...DEFAULT_FORMULA_CONFIG, ...(rulesConfig || {}) };
+  const terminalNicknames = cfg.terminalNicknames || {};
   const tol = Number.isFinite(cfg.amountToleranceCents) ? cfg.amountToleranceCents : 1;
   const rawInputs = buildNormalizedInputs(parsedFiles);
   const {
@@ -2815,7 +2867,13 @@ export function runCashReconciliation({
           recebidoEmBranco: Boolean(row.recebidoEmBranco),
           changeCents: row.changeCents || 0,
           descontoCasaCents: row.descontoCasaCents || 0,
-          isPendingSettlement
+          isPendingSettlement,
+          sourceFileId: pdvFile?.sourceFileId || '',
+          sourceFileName: pdvFile?.fileName || 'vendas_do_dia.xlsx',
+          sourceFileType: pdvFile?.fileType || 'pdv_vendas',
+          sourceRowIndex: Number(row.rowIndex ?? (idx + 1)),
+          rawDateStr: row.dateStr || '',
+          rawTimeStr: row.timeStr || ''
         }
       });
     }
@@ -2949,7 +3007,15 @@ export function runCashReconciliation({
           bankKey,
           bankCode,
           bankLabel,
-          acctLast4
+          acctLast4,
+          sourceFileId: f?.sourceFileId || '',
+          sourceFileName: f?.fileName || 'extrato_ofx',
+          sourceFileType: f?.fileType || 'extrato_ofx',
+          sourceRowIndex: Number(row.rowIndex ?? fileStat.totalRows),
+          rawDateStr: row.dateStr || '',
+          rawTimeStr: row.timeStr || '',
+          sourceOriginalPeriodStart: fileStat.originalPeriodStart || '',
+          sourceOriginalPeriodEnd: fileStat.originalPeriodEnd || ''
         }
       };
       const rowHasTime = row.hasTime !== undefined ? Boolean(row.hasTime) : Boolean(row.timeStr);
@@ -2996,6 +3062,8 @@ export function runCashReconciliation({
     sourcePeriodStats.push(fileStat);
     for (const row of (f.rows || [])) {
       fileStat.totalRows += 1;
+      const cleanRedeCode = normalizePosTerminalCode(row.terminalCode || row.idPdc || '');
+      const redeNickname = resolvePosNicknameFromMap(terminalNicknames, cleanRedeCode);
       const item = {
         id: nextId('real_rede', ['rede', row.nsu || row.transactionId, row.dateStr, row.timeStr, row.amountCents, row.subType]),
         side: 'real',
@@ -3010,9 +3078,29 @@ export function runCashReconciliation({
         secondsOfDay: row.secondsOfDay,
         referenceCode: row.nsu || row.transactionId || '',
         description: `Rede ${row.subType?.toUpperCase() || ''} ${row.bandeira || ''}`.trim(),
-        terminalName: row.terminalCode || 'POS Rede',
+        terminalName: formatPosTerminalDisplay({
+          code: cleanRedeCode,
+          nickname: redeNickname,
+          acquirer: 'rede',
+          fallback: row.terminalCode || 'POS Rede'
+        }),
         operatorName: '',
-        metadata: { statusRaw: row.statusRaw, bandeira: row.bandeira }
+        metadata: {
+          statusRaw: row.statusRaw,
+          bandeira: row.bandeira,
+          nsu: row.nsu || '',
+          transactionId: row.transactionId || '',
+          terminalCode: cleanRedeCode,
+          terminalNickname: redeNickname,
+          sourceFileId: f?.sourceFileId || '',
+          sourceFileName: f?.fileName || 'Relatório Rede',
+          sourceFileType: 'adquirente_rede',
+          sourceRowIndex: Number(row.rowIndex ?? fileStat.totalRows),
+          rawDateStr: row.dateStr || '',
+          rawTimeStr: row.timeStr || '',
+          sourceOriginalPeriodStart: fileStat.originalPeriodStart || '',
+          sourceOriginalPeriodEnd: fileStat.originalPeriodEnd || ''
+        }
       };
       const dateClass = classifyRealIngestionDate(row.dateStr, row.secondsOfDay, periodSpec, rolloverWindowSec, 'rede');
       if (dateClass === 'out_of_period') {
@@ -3065,9 +3153,11 @@ export function runCashReconciliation({
     const fileStat = createSourcePeriodStat(f, 'adquirente_c6pay');
     sourcePeriodStats.push(fileStat);
     const c6pHasGranularTimes = (f.rows || []).some((r) => (r?.secondsOfDay || 0) > 0);
+    const origC6Start = String(f.summary?.originalPeriodStart || f.periodStart || '').trim();
+    const origC6End = String(f.summary?.originalPeriodEnd || f.periodEnd || '').trim();
     const reportSingleDay =
-      f.summary?.isSingleDayVirada !== false && f.periodStart && f.periodStart === f.periodEnd
-        ? f.periodStart
+      f.summary?.isSingleDayVirada !== false && origC6Start && origC6Start === origC6End
+        ? origC6Start
         : '';
     for (const row of (f.rows || [])) {
       fileStat.totalRows += 1;
@@ -3076,6 +3166,8 @@ export function runCashReconciliation({
         reportSingleDay && row.dateStr && row.dateStr !== reportSingleDay && row.secondsOfDay >= 6 * 3600
           ? reportSingleDay
           : row.dateStr;
+      const cleanPdc = normalizePosTerminalCode(row.idPdc || row.terminalCode || '');
+      const pdcNickname = resolvePosNicknameFromMap(terminalNicknames, cleanPdc);
       const item = {
         id: nextId('real_c6p', ['c6pay', row.nsu || row.idPdc, effectiveDateStr, row.timeStr, row.amountCents, row.subType]),
         side: 'real',
@@ -3090,13 +3182,28 @@ export function runCashReconciliation({
         secondsOfDay: row.secondsOfDay,
         referenceCode: row.nsu || row.idPdc || '',
         description: `C6 Pay ${row.subType?.toUpperCase() || ''} ${row.bandeira || ''}`.trim(),
-        terminalName: row.idPdc ? `PDC ${row.idPdc}` : 'Maquininha C6 Pay',
+        terminalName: formatPosTerminalDisplay({
+          code: cleanPdc,
+          nickname: pdcNickname,
+          acquirer: 'c6pay',
+          fallback: 'Maquininha C6 Pay'
+        }),
         operatorName: '',
         metadata: {
           statusRaw: row.statusRaw,
           bandeira: row.bandeira,
           idPdc: row.idPdc,
-          rawDateStr: row.dateStr,
+          nsu: row.nsu || '',
+          terminalCode: cleanPdc,
+          terminalNickname: pdcNickname,
+          sourceFileId: f?.sourceFileId || '',
+          sourceFileName: f?.fileName || 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+          sourceFileType: 'adquirente_c6pay',
+          sourceRowIndex: Number(row.rowIndex ?? fileStat.totalRows),
+          rawDateStr: row.dateStr || '',
+          rawTimeStr: row.timeStr || '',
+          sourceOriginalPeriodStart: fileStat.originalPeriodStart || '',
+          sourceOriginalPeriodEnd: fileStat.originalPeriodEnd || '',
           isMultiDaySource: !reportSingleDay
         }
       };
@@ -3618,6 +3725,7 @@ export function runCashReconciliation({
     provenUtcTerminals: new Set(typeof provenUtcTermList !== 'undefined' ? provenUtcTermList : []),
     profileUtcTerminals,
     c6PayFiles,
+    previousSessions,
     periodSpec,
     utcCutoffSec: 21 * 3600,
     outOfPeriodItems,

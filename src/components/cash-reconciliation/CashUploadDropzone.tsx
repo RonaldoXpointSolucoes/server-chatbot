@@ -181,6 +181,8 @@ interface CashUploadDropzoneProps {
   onPullPdvByCnpj?: () => void;
   onTriggerC6Rel?: () => void;
   onOpenC6RelModal?: () => void;
+  posNicknames?: Record<string, string>;
+  onOpenPosNicknameModal?: (terminalCode?: string, acquirer?: string) => void;
 }
 
 export function CashUploadDropzone({
@@ -211,7 +213,9 @@ export function CashUploadDropzone({
   onOpenPdvApiModal,
   onPullPdvByCnpj,
   onTriggerC6Rel,
-  onOpenC6RelModal
+  onOpenC6RelModal,
+  posNicknames,
+  onOpenPosNicknameModal
 }: CashUploadDropzoneProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -922,6 +926,8 @@ export function CashUploadDropzone({
         files={files}
         selectedFileId={inspectedFileId}
         onSelectFileId={setInspectedFileId}
+        posNicknames={posNicknames}
+        onOpenPosNicknameModal={onOpenPosNicknameModal}
         onClose={() => setInspectedFileId(null)}
       />
     </div>

@@ -743,6 +743,7 @@ export interface ParsedCashFileResult {
   summary: Record<string, unknown>;
   diagnostics?: Record<string, unknown>;
   fileSizeBytes?: number;
+  sourceFileId?: string;
 }
 
 export type CashOutflowResolutionAction =

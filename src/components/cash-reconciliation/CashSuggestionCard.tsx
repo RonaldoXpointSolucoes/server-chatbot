@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRightLeft, Ban, CheckCircle2, Clock, EyeOff, ShoppingBag, Sparkles, Truck, XCircle } from 'lucide-react';
+import { ArrowRightLeft, Ban, CheckCircle2, Clock, EyeOff, FileSpreadsheet, ShoppingBag, Sparkles, Tag, Truck, XCircle } from 'lucide-react';
 import {
   CashReconciliationItem,
   CashSuggestion,
@@ -11,6 +11,7 @@ import {
   PdvSourceBadge
 } from './CashSourceBadge';
 import { extractOfxOriginPattern } from '../../utils/cashFormulaRules.mjs';
+import { describeItemReportProvenance } from '../../utils/cashItemProvenanceHelper.mjs';
 
 export type CashSystemCategoryTarget = 'dinheiro' | 'cartao' | 'pix' | 'pendente';
 
@@ -23,6 +24,8 @@ interface CashSuggestionCardProps {
   onAlwaysIgnoreOfxOrigin?: (item: CashReconciliationItem) => void;
   onReclassifySystemItems?: (systemIds: string[], targetCategory: CashSystemCategoryTarget) => void;
   onInspectOperation?: (item: CashReconciliationItem) => void;
+  onInspectInRawReport?: (item: CashReconciliationItem) => void;
+  onEditPosNickname?: (terminalCode: string, acquirer?: string) => void;
 }
 
 const TARGET_LABEL: Record<CashSystemCategoryTarget, string> = {
@@ -40,7 +43,9 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
   onIgnoreRealItemsAsNonPdv,
   onAlwaysIgnoreOfxOrigin,
   onReclassifySystemItems,
-  onInspectOperation
+  onInspectOperation,
+  onInspectInRawReport,
+  onEditPosNickname
 }) => {
   const realIds = (suggestion.realIds?.length
     ? suggestion.realIds
@@ -262,22 +267,61 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
                   Recebimento real apurado (ainda sem venda vinculada no PDV)
                 </p>
                 <div className="space-y-1">
-                  {(suggestion.realItems || []).map((r) => (
-                    <div
-                      key={r.id}
-                      className="rounded-lg bg-slate-50/90 dark:bg-[#111b21] border border-slate-200/60 dark:border-[#2a3942]/80 px-2 py-1.5 flex flex-wrap items-center justify-between gap-1.5"
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                        <CashItemSourceBadges item={r} sideOverride="real" compact />
-                        <span className="text-slate-700 dark:text-[#e9edef] font-semibold">
-                          {r.timeStr || '-'} • {r.description}
-                        </span>
+                  {(suggestion.realItems || []).map((r) => {
+                    const rProv = describeItemReportProvenance(r);
+                    return (
+                      <div
+                        key={r.id}
+                        className="rounded-lg bg-slate-50/90 dark:bg-[#111b21] border border-slate-200/60 dark:border-[#2a3942]/80 px-2 py-1.5 space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <CashItemSourceBadges item={r} sideOverride="real" compact />
+                            <span className="text-slate-700 dark:text-[#e9edef] font-semibold">
+                              {r.timeStr || '-'} • {r.description}
+                            </span>
+                          </div>
+                          <strong className="tabular-nums text-indigo-700 dark:text-indigo-300 shrink-0">
+                            {formatCents(r.amountCents)}
+                          </strong>
+                        </div>
+                        {(rProv.shortFileLabel || rProv.terminalCode || onInspectInRawReport) && (
+                          <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {rProv.shortFileLabel && (
+                                <span className="px-1.5 py-0.2 rounded bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] text-slate-600 dark:text-[#aebac1]">
+                                  📄 {rProv.shortFileLabel} {rProv.rowBadgeText ? `• ${rProv.rowBadgeText}` : ''}
+                                </span>
+                              )}
+                              {rProv.terminalCode && onEditPosNickname && (
+                                <button
+                                  type="button"
+                                  onClick={() => onEditPosNickname(rProv.terminalCode, r.source)}
+                                  className="px-1.5 py-0.2 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-800 dark:text-cyan-200 font-black inline-flex items-center gap-1"
+                                >
+                                  <Tag size={9} /> {rProv.terminalBadgeText || `PDC ${rProv.terminalCode}`}
+                                </button>
+                              )}
+                              {rProv.wrongPeriodFileWarning && (
+                                <span className="px-1.5 py-0.2 rounded bg-rose-500/15 border border-rose-500/35 text-rose-700 dark:text-rose-300 font-black">
+                                  ⚠ {rProv.wrongPeriodFileWarning}
+                                </span>
+                              )}
+                            </div>
+                            {onInspectInRawReport && (
+                              <button
+                                type="button"
+                                onClick={() => onInspectInRawReport(r)}
+                                className="px-1.5 py-0.5 rounded bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 font-black inline-flex items-center gap-1"
+                              >
+                                <FileSpreadsheet size={10} /> Relatório
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      <strong className="tabular-nums text-indigo-700 dark:text-indigo-300 shrink-0">
-                        {formatCents(r.amountCents)}
-                      </strong>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </>
             )}

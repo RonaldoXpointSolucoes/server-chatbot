@@ -1901,4 +1901,72 @@ test('normalizeDrawerDiagnosisReason e formatDrawerDiagnosisReason convertem obj
   );
 });
 
+test('buildSessionPersistencePayload compacta C6 Pay single-day de D-1 (15/12) sem vazar linhas pós-21h carimbadas em D (16/12) nem sobrescrever periodStart', () => {
+  const c6PayDia15 = {
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    fileType: 'adquirente_c6pay',
+    status: 'ok',
+    periodStart: '2026-12-15',
+    periodEnd: '2026-12-15',
+    warnings: [],
+    summary: {
+      originalPeriodStart: '2026-12-15',
+      originalPeriodEnd: '2026-12-15',
+      isSingleDayVirada: true
+    },
+    rows: [
+      {
+        rowIndex: 2,
+        dateStr: '2026-12-15',
+        timeStr: '12:15:00',
+        secondsOfDay: 12 * 3600 + 15 * 60,
+        isApproved: true,
+        amountCents: 3500,
+        nsu: '100001'
+      },
+      {
+        rowIndex: 47,
+        dateStr: '2026-12-16',
+        timeStr: '22:25:59',
+        secondsOfDay: 22 * 3600 + 25 * 60 + 59,
+        isApproved: true,
+        amountCents: 5800,
+        nsu: '516445172',
+        idPdc: '6553598'
+      },
+      {
+        rowIndex: 48,
+        dateStr: '2026-12-16',
+        timeStr: '22:26:37',
+        secondsOfDay: 22 * 3600 + 26 * 60 + 37,
+        isApproved: true,
+        amountCents: 6100,
+        nsu: '516303438',
+        idPdc: '6553598'
+      }
+    ]
+  };
+
+  const bundle = buildSessionPersistencePayload({
+    tenantId: 'tenant-123',
+    userEmail: 'ronaldo@xpoint.com',
+    parsedFiles: [c6PayDia15],
+    result: {
+      referenceDate: '2026-12-16',
+      periodDiagnostics: {
+        targetStartDate: '2026-12-16',
+        targetEndDate: '2026-12-16'
+      },
+      status: 'balanced',
+      healthScore: 100
+    },
+    manualInputs: {}
+  });
+
+  const savedFile = bundle.sessionPayload.reconciled_summary.parsedFilesSnapshot[0];
+  assert.equal(savedFile.rows.length, 0, 'Nenhuma linha da C6 Pay de 15/12 deve vazar para o fechamento de 16/12');
+  assert.equal(savedFile.periodStart, '2026-12-15', 'periodStart original (15/12) deve ser preservado');
+  assert.equal(savedFile.periodEnd, '2026-12-15', 'periodEnd original (15/12) deve ser preservado');
+});
+
 

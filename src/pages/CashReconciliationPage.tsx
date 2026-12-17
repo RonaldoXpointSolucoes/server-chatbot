@@ -94,7 +94,9 @@ import {
   sendCashSummaryViaFoodNext,
   CashPdvApiConfig,
   PdvApiIngestSessionRecord,
-  fetchCashSessionsByCnpj
+  fetchCashSessionsByCnpj,
+  upsertCashPosTerminalNickname,
+  deleteCashPosTerminalNickname
 } from '../services/cashReconciliationService';
 import {
   extractCompanyCnpj,
@@ -117,6 +119,21 @@ import {
   loadSavedFilePasswordsFromStorage,
   mergeSavedFilePasswordLists
 } from '../utils/cashFilePasswordHelper.mjs';
+import {
+  collectDetectedPosTerminals,
+  extractPosNicknamesFromRules,
+  loadPosNicknamesFromStorage,
+  mergePosNicknameMaps,
+  toPosNicknameLookupMap,
+  type DetectedPosTerminalSummary,
+  type PosTerminalNicknameEntry
+} from '../utils/cashPosTerminalHelper.mjs';
+import {
+  resolveRawReportInspectionTarget,
+  type RawReportHighlightTarget
+} from '../utils/cashItemProvenanceHelper.mjs';
+import { CashRawReportViewerModal } from '../components/cash-reconciliation/CashRawReportViewerModal';
+import { CashPosNicknameModal } from '../components/cash-reconciliation/CashPosNicknameModal';
 import { CashUploadDropzone, UploadedCashFileItem } from '../components/cash-reconciliation/CashUploadDropzone';
 import { CashHeaderActionsMenu } from '../components/cash-reconciliation/CashHeaderActionsMenu';
 import { CashPasswordPromptModal } from '../components/cash-reconciliation/CashPasswordPromptModal';
@@ -321,6 +338,16 @@ export default function CashReconciliationPage() {
     [c6Config, tenantId]
   );
   const [localSavedPasswords, setLocalSavedPasswords] = useState<SavedCashFilePassword[]>([]);
+  const [localPosNicknames, setLocalPosNicknames] = useState<Record<string, PosTerminalNicknameEntry>>({});
+  const [rawReportInspection, setRawReportInspection] = useState<{
+    fileId: string;
+    highlightTarget: RawReportHighlightTarget | null;
+  } | null>(null);
+  const [posNicknameModalState, setPosNicknameModalState] = useState<{
+    isOpen: boolean;
+    code?: string;
+    acquirer?: 'c6pay' | 'rede';
+  }>({ isOpen: false });
   const [localRoutineOverride, setLocalRoutineOverride] = useState<CompanyCashRoutineProfile | null>(null);
   const [openChecklistNonce, setOpenChecklistNonce] = useState<number>(0);
   const dropzoneContainerRef = useRef<HTMLDivElement>(null);
@@ -399,7 +426,28 @@ export default function CashReconciliationPage() {
   const lastCloudFreshnessCheckRef = useRef<number>(0);
   const applyLoadedSessionRef = useRef<((session: CashSessionRow) => void) | null>(null);
 
-  const rulesConfig = useMemo(() => mergeCompanyFormulaRules(rules), [rules]);
+  const posNicknamesMap = useMemo<Record<string, PosTerminalNicknameEntry>>(
+    () =>
+      mergePosNicknameMaps(
+        extractPosNicknamesFromRules(rules).map,
+        localPosNicknames
+      ) as Record<string, PosTerminalNicknameEntry>,
+    [rules, localPosNicknames]
+  );
+  const posNicknamesLookup = useMemo<Record<string, string>>(
+    () => toPosNicknameLookupMap(posNicknamesMap) as Record<string, string>,
+    [posNicknamesMap]
+  );
+  const rulesConfig = useMemo(() => {
+    const base = mergeCompanyFormulaRules(rules);
+    return {
+      ...base,
+      terminalNicknames: {
+        ...(base.terminalNicknames || {}),
+        ...posNicknamesLookup
+      }
+    };
+  }, [rules, posNicknamesLookup]);
   const savedFilePasswords = useMemo(
     () => mergeSavedFilePasswordLists(localSavedPasswords, extractSavedPasswordsFromRules(rules)) as SavedCashFilePassword[],
     [localSavedPasswords, rules]
@@ -439,8 +487,18 @@ export default function CashReconciliationPage() {
   }, [tenantId, hydratedTenantId, agendaSummary.overdueCount, agendaSummary.dueTodayCount, agendaSummary.totalOverdueOrTodayCents]);
 
   const validParsedFiles = useMemo<ParsedCashFileResult[]>(
-    () => files.map((f) => f.parsed).filter((p) => p && p.status === 'ok'),
+    () =>
+      files.flatMap((f) =>
+        f?.parsed && f.parsed.status === 'ok'
+          ? [{ ...f.parsed, sourceFileId: f.id }]
+          : []
+      ),
     [files]
+  );
+
+  const detectedPosTerminals = useMemo<DetectedPosTerminalSummary[]>(
+    () => collectDetectedPosTerminals(validParsedFiles, posNicknamesMap) as DetectedPosTerminalSummary[],
+    [validParsedFiles, posNicknamesMap]
   );
 
   const reconciliationResult = useMemo<CashReconciliationResult | null>(() => {
@@ -571,6 +629,109 @@ export default function CashReconciliationPage() {
 
   const handleTrainingProgressChange = useCallback((completed: number, total: number) => {
     setTrainingProgressBadge((prev) => mergeTrainingProgressBadge(prev, completed, total));
+  }, []);
+
+  const handleInspectItemInRawReport = useCallback((item: CashReconciliationItem) => {
+    const target = resolveRawReportInspectionTarget(
+      filesRef.current as unknown as Array<Record<string, unknown>>,
+      item as unknown as Record<string, unknown>,
+      reconciliationResultRef.current?.referenceDate || ''
+    );
+    if (target?.fileId) {
+      setRawReportInspection({
+        fileId: target.fileId,
+        highlightTarget: target
+      });
+      return;
+    }
+    const fallbackFile = filesRef.current.find((f) => f?.parsed?.status === 'ok');
+    if (fallbackFile) {
+      setRawReportInspection({
+        fileId: fallbackFile.id,
+        highlightTarget: target || null
+      });
+      notifyToast('Arquivo exato não foi encontrado pelo ID; abrindo relatório carregado mais próximo.', 'info');
+      return;
+    }
+    notifyToast('Nenhum relatório importado disponível para inspecionar este item.', 'warning');
+  }, []);
+
+  const handleOpenPosNicknameModal = useCallback((code?: string, acquirerRaw?: string) => {
+    const normalizedAcq: 'c6pay' | 'rede' = String(acquirerRaw || '').toLowerCase().includes('rede')
+      ? 'rede'
+      : 'c6pay';
+    setPosNicknameModalState({
+      isOpen: true,
+      code: code || '',
+      acquirer: normalizedAcq
+    });
+  }, []);
+
+  const handleSavePosNickname = useCallback(
+    async ({ code, nickname, acquirer }: { code: string; nickname: string; acquirer: 'c6pay' | 'rede' }) => {
+      const reqTenantId = activeTenantRef.current;
+      if (!reqTenantId) return;
+      const saved = await upsertCashPosTerminalNickname(reqTenantId, { code, nickname, acquirer });
+      if (activeTenantRef.current !== reqTenantId) return;
+      if (typeof window !== 'undefined') {
+        setLocalPosNicknames(
+          loadPosNicknamesFromStorage(window.localStorage, reqTenantId) as Record<string, PosTerminalNicknameEntry>
+        );
+      } else {
+        setLocalPosNicknames((prev) => ({
+          ...prev,
+          [saved.code]: {
+            code: saved.code,
+            nickname: saved.nickname,
+            acquirer,
+            pattern: `pos_nickname:${saved.code}`,
+            ruleId: saved.rule?.id
+          }
+        }));
+      }
+      if (saved.rule) {
+        const savedRule = saved.rule;
+        setRules((prev) => {
+          const idx = prev.findIndex((r) => r.id === savedRule.id || r.pattern === savedRule.pattern);
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = savedRule;
+            return next;
+          }
+          return [savedRule, ...prev];
+        });
+      }
+      notifyToast(`Maquininha PDC ${saved.code} identificada como "${saved.nickname}"!`, 'success');
+    },
+    []
+  );
+
+  const handleDeletePosNickname = useCallback(async (code: string, ruleId?: string) => {
+    const reqTenantId = activeTenantRef.current;
+    if (!reqTenantId) return;
+    await deleteCashPosTerminalNickname(reqTenantId, code, ruleId);
+    if (activeTenantRef.current !== reqTenantId) return;
+    if (typeof window !== 'undefined') {
+      setLocalPosNicknames(
+        loadPosNicknamesFromStorage(window.localStorage, reqTenantId) as Record<string, PosTerminalNicknameEntry>
+      );
+    } else {
+      setLocalPosNicknames((prev) => {
+        const next = { ...prev };
+        delete next[code];
+        return next;
+      });
+    }
+    setRules((prev) =>
+      prev.filter((r) => {
+        if (ruleId && r.id === ruleId) return false;
+        if (r.rule_type === 'terminal_affinity' && (r.pattern === code || r.pattern === `pos_nickname:${code}`)) {
+          return false;
+        }
+        return true;
+      })
+    );
+    notifyToast(`Apelido da maquininha ${code} removido.`, 'info');
   }, []);
 
   const handleNavigateFromTraining = useCallback(
@@ -936,6 +1097,9 @@ export default function CashReconciliationPage() {
 
     if (!tenantId || typeof window === 'undefined') {
       setLocalSavedPasswords([]);
+      setLocalPosNicknames({});
+      setRawReportInspection(null);
+      setPosNicknameModalState({ isOpen: false });
       setFiles([]);
       setActiveSessionId(null);
       setManualInputs({});
@@ -947,6 +1111,9 @@ export default function CashReconciliationPage() {
     }
 
     setLocalSavedPasswords(loadSavedFilePasswordsFromStorage(window.localStorage, tenantId) as SavedCashFilePassword[]);
+    setLocalPosNicknames(
+      loadPosNicknamesFromStorage(window.localStorage, tenantId) as Record<string, PosTerminalNicknameEntry>
+    );
 
     const draft = loadActiveCashDraftFromStorage(window.localStorage, tenantId);
     if (draft && Array.isArray(draft.files) && draft.files.length > 0) {
@@ -3000,6 +3167,16 @@ export default function CashReconciliationPage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {(detectedPosTerminals.length > 0 || Object.keys(posNicknamesMap).length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenPosNicknameModal(detectedPosTerminals[0]?.code || '')}
+                    title="Identificar maquininhas por código PDC (ex.: POS 01, POS 02)"
+                    className="px-3 py-2 min-h-[38px] rounded-xl border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 text-xs font-black flex items-center gap-1.5 active:scale-95 transition-all"
+                  >
+                    🏷️ Maquininhas PDC ({detectedPosTerminals.length || Object.keys(posNicknamesMap).length})
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={isSaving}
@@ -3302,6 +3479,8 @@ export default function CashReconciliationPage() {
                       onPullPdvByCnpj={() => void handlePullPdvByCnpj()}
                       onTriggerC6Rel={() => void handleTriggerC6Rel()}
                       onOpenC6RelModal={() => setC6ModalState({ isOpen: true, initialTab: 'credentials' })}
+                      posNicknames={posNicknamesLookup}
+                      onOpenPosNicknameModal={handleOpenPosNicknameModal}
                     />
                   </div>
 
@@ -3565,6 +3744,8 @@ export default function CashReconciliationPage() {
                                 onOpenDetailedAt={openDetailedAt}
                                 onCloseCash={() => void handleSaveSession(true)}
                                 onSendWhatsapp={() => void handleTriggerWhatsappSend(activeSessionRow)}
+                                onInspectInRawReport={handleInspectItemInRawReport}
+                                onEditPosNickname={handleOpenPosNicknameModal}
                               />
                             ) : (
                               <CashReconciliationWorkbench
@@ -3595,6 +3776,11 @@ export default function CashReconciliationPage() {
                                 onAlwaysIgnoreOfxOrigin={onAlwaysIgnoreOfxOriginAction}
                                 onReclassifySystemItem={onReclassifySystemItemAction}
                                 onReclassifySystemItems={onReclassifySystemItemsAction}
+                                onInspectInRawReport={handleInspectItemInRawReport}
+                                onEditPosNickname={handleOpenPosNicknameModal}
+                                posNicknames={posNicknamesMap}
+                                detectedPosTerminals={detectedPosTerminals}
+                                onDeletePosNickname={handleDeletePosNickname}
                                 agendaItems={agendaItems}
                                 crossDaySuggestions={crossDayAgendaSuggestions}
                                 onOpenScheduleAgenda={(draft) => {
@@ -3708,6 +3894,8 @@ export default function CashReconciliationPage() {
                                 onRejectCrossDaySuggestion={handleRejectCrossDaySuggestion}
                                 onUndoLastResolution={onUndoLastResolutionAction}
                                 onOpenMirrorCategory={(mirrorKey) => openDetailedAt('espelho', mirrorKey)}
+                                onInspectInRawReport={handleInspectItemInRawReport}
+                                onEditPosNickname={handleOpenPosNicknameModal}
                                 onClose={() => setGeneralDiffTab(null)}
                               />
                             )}
@@ -3755,6 +3943,8 @@ export default function CashReconciliationPage() {
                                   setOpenChecklistNonce((n) => n + 1);
                                   dropzoneContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                                 }}
+                                onInspectInRawReport={handleInspectItemInRawReport}
+                                onEditPosNickname={handleOpenPosNicknameModal}
                                 onClose={() => setHealthRoadmapOpen(false)}
                               />
                             )}
@@ -3951,6 +4141,32 @@ export default function CashReconciliationPage() {
         onConfigUpdated={(nextCfg) => setC6Config(nextCfg)}
         onApplySyncResult={handleApplyC6SyncToWorkspace}
         onApplyEdiParsedFile={handleApplyC6EdiParsedToWorkspace}
+      />
+
+      <CashRawReportViewerModal
+        files={files}
+        selectedFileId={rawReportInspection?.fileId || null}
+        highlightTarget={rawReportInspection?.highlightTarget || null}
+        posNicknames={posNicknamesLookup}
+        onSelectFileId={(fid) =>
+          setRawReportInspection((prev) => (prev ? { ...prev, fileId: fid } : { fileId: fid, highlightTarget: null }))
+        }
+        onClearHighlight={() =>
+          setRawReportInspection((prev) => (prev ? { ...prev, highlightTarget: null } : null))
+        }
+        onOpenPosNicknameModal={handleOpenPosNicknameModal}
+        onClose={() => setRawReportInspection(null)}
+      />
+
+      <CashPosNicknameModal
+        isOpen={posNicknameModalState.isOpen}
+        initialCode={posNicknameModalState.code}
+        initialAcquirer={posNicknameModalState.acquirer}
+        detectedTerminals={detectedPosTerminals}
+        posNicknames={posNicknamesMap}
+        onSaveNickname={handleSavePosNickname}
+        onDeleteNickname={handleDeletePosNickname}
+        onClose={() => setPosNicknameModalState({ isOpen: false })}
       />
     </div>
   );

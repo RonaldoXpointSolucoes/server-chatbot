@@ -13,8 +13,10 @@ import {
   ArrowRightLeft,
   RotateCcw,
   CalendarClock,
+  FileSpreadsheet,
   Smartphone,
-  Monitor
+  Monitor,
+  Tag
 } from 'lucide-react';
 import {
   CashOrderItemDetail,
@@ -33,6 +35,7 @@ import {
   resolvePdvOrderModuleMeta
 } from '../../utils/cashOperationItemsHelper.mjs';
 import { findExistingWaitingAgendaItem } from '../../utils/cashPendingAgendaHelper.mjs';
+import { describeItemReportProvenance } from '../../utils/cashItemProvenanceHelper.mjs';
 import { PdvModuleBadge } from './CashSourceBadge';
 
 export type CashSystemCategoryTarget = 'dinheiro' | 'cartao' | 'pix' | 'pendente';
@@ -52,6 +55,8 @@ interface CashOperationDetailModalProps {
   onReclassifySystemItem?: (systemId: string, targetCategory: CashSystemCategoryTarget | null) => void;
   onScheduleAgendaFromItem?: (item: CashReconciliationItem) => void;
   onOpenAgendaItem?: (itemId: string, quickSettle?: boolean) => void;
+  onInspectInRawReport?: (item: CashReconciliationItem) => void;
+  onEditPosNickname?: (terminalCode: string, acquirer?: string) => void;
   onClose: () => void;
 }
 
@@ -63,6 +68,8 @@ export function CashOperationDetailModal({
   onReclassifySystemItem,
   onScheduleAgendaFromItem,
   onOpenAgendaItem,
+  onInspectInRawReport,
+  onEditPosNickname,
   onClose
 }: CashOperationDetailModalProps) {
   useEffect(() => {
@@ -436,6 +443,82 @@ export function CashOperationDetailModal({
             </div>
           )}
 
+          {/* Origem exata no Relatório Original (Arquivo, Linha, NSU, PDC) */}
+          {(() => {
+            const opProv = describeItemReportProvenance(operationItem, result.referenceDate);
+            if (!opProv.fileName && !opProv.terminalCode && !opProv.uniqueDocRef && !opProv.rawDateNotice && !opProv.wrongPeriodFileWarning) {
+              return null;
+            }
+            return (
+              <div className="rounded-2xl border border-cyan-500/25 bg-cyan-500/5 p-4 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] font-black uppercase tracking-wider text-cyan-800 dark:text-cyan-300 flex items-center gap-1.5">
+                    <FileSpreadsheet size={13} /> Rastreio no Relatório Real Original
+                  </p>
+                  {onInspectInRawReport && (
+                    <button
+                      type="button"
+                      onClick={() => onInspectInRawReport(operationItem)}
+                      className="px-2.5 py-1 rounded-xl bg-cyan-500 hover:bg-cyan-600 text-slate-950 text-[11px] font-black inline-flex items-center gap-1.5 shadow-sm transition-colors"
+                    >
+                      <FileSpreadsheet size={12} /> Ver no Relatório Real
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {opProv.fileName && (
+                    <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] font-bold text-slate-800 dark:text-[#e9edef]">
+                      📄 {opProv.fileName}
+                    </span>
+                  )}
+                  {opProv.rowBadgeText && (
+                    <span className="px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-500/35 text-amber-800 dark:text-amber-300 font-mono font-black">
+                      {opProv.rowBadgeText}
+                    </span>
+                  )}
+                  {opProv.uniqueDocRef && (
+                    <span className="px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] font-mono text-slate-700 dark:text-[#d1d7db]">
+                      {opProv.uniqueDocRef}
+                    </span>
+                  )}
+                  {opProv.terminalCode && onEditPosNickname ? (
+                    <button
+                      type="button"
+                      onClick={() => onEditPosNickname(opProv.terminalCode, operationItem.source)}
+                      className="px-2 py-0.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-800 dark:text-cyan-200 font-black inline-flex items-center gap-1 transition-colors"
+                      title="Associar este código PDC/Terminal a uma maquininha física (POS 01, POS 02...)"
+                    >
+                      <Tag size={11} /> {opProv.terminalBadgeText || `Nomear PDC ${opProv.terminalCode}`}
+                    </button>
+                  ) : opProv.terminalBadgeText ? (
+                    <span className="px-2 py-0.5 rounded-lg bg-cyan-500/10 border border-cyan-500/25 text-cyan-800 dark:text-cyan-300 font-bold">
+                      {opProv.terminalBadgeText}
+                    </span>
+                  ) : null}
+                  {opProv.financialDetailText && (
+                    <span className="text-[10.5px] text-slate-600 dark:text-[#aebac1]">
+                      • {opProv.financialDetailText}
+                    </span>
+                  )}
+                </div>
+                {(opProv.wrongPeriodFileWarning || opProv.rawDateNotice) && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {opProv.wrongPeriodFileWarning && (
+                      <span className="px-2 py-0.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-[10.5px] font-black text-rose-700 dark:text-rose-300">
+                        ⚠ {opProv.wrongPeriodFileWarning}
+                      </span>
+                    )}
+                    {opProv.rawDateNotice && (
+                      <span className="px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-500/35 text-[10.5px] font-bold text-amber-800 dark:text-amber-200">
+                        ⏰ {opProv.rawDateNotice}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Pagamentos Banco/Adquirente vinculados */}
           {realAnchors.length > 0 && (
             <div className="rounded-2xl border border-emerald-500/25 bg-emerald-500/5 p-4 space-y-2.5">
@@ -443,28 +526,62 @@ export function CashOperationDetailModal({
                 <CreditCard size={13} /> Liquidação Real Vinculada ({realAnchors.length})
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {realAnchors.map((r) => (
-                  <div
-                    key={r.id}
-                    className="rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] p-3 flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-bold text-slate-900 dark:text-white truncate">{r.description}</p>
-                      <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0]">
-                        {r.source.toUpperCase()} • {formatDateBr(r.dateStr)} {r.timeStr}
-                        {r.referenceCode ? ` • NSU/Ref: ${r.referenceCode}` : ''}
-                      </p>
-                    </div>
-                    <div className="text-right tabular-nums shrink-0">
-                      <p className="font-black text-emerald-600 dark:text-emerald-400">{formatCents(r.amountCents)}</p>
-                      {Number(r.feeCents || 0) > 0 && (
-                        <p className="text-[10px] text-rose-500 whitespace-nowrap">
-                          Taxa: -{formatCents(r.feeCents)} • Líq: {formatCents(r.netAmountCents ?? r.amountCents)}
-                        </p>
+                {realAnchors.map((r) => {
+                  const rProv = describeItemReportProvenance(r, result.referenceDate);
+                  return (
+                    <div
+                      key={r.id}
+                      className="rounded-xl bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] p-3 flex flex-col gap-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-bold text-slate-900 dark:text-white truncate">{r.description}</p>
+                          <p className="text-[10.5px] text-slate-500 dark:text-[#8696a0]">
+                            {r.source.toUpperCase()} • {formatDateBr(r.dateStr)} {r.timeStr}
+                            {r.referenceCode ? ` • NSU/Ref: ${r.referenceCode}` : ''}
+                          </p>
+                        </div>
+                        <div className="text-right tabular-nums shrink-0">
+                          <p className="font-black text-emerald-600 dark:text-emerald-400">{formatCents(r.amountCents)}</p>
+                          {Number(r.feeCents || 0) > 0 && (
+                            <p className="text-[10px] text-rose-500 whitespace-nowrap">
+                              Taxa: -{formatCents(r.feeCents)} • Líq: {formatCents(r.netAmountCents ?? r.amountCents)}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      {(rProv.shortFileLabel || rProv.terminalCode || onInspectInRawReport) && (
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1.5 border-t border-slate-100 dark:border-[#2a3942] text-[10px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {rProv.shortFileLabel && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#111b21] font-semibold text-slate-700 dark:text-[#d1d7db]">
+                                📄 {rProv.shortFileLabel} {rProv.rowBadgeText ? `• ${rProv.rowBadgeText}` : ''}
+                              </span>
+                            )}
+                            {rProv.terminalCode && onEditPosNickname && (
+                              <button
+                                type="button"
+                                onClick={() => onEditPosNickname(rProv.terminalCode, r.source)}
+                                className="px-1.5 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-800 dark:text-cyan-200 font-black inline-flex items-center gap-1"
+                              >
+                                <Tag size={10} /> {rProv.terminalBadgeText || `PDC ${rProv.terminalCode}`}
+                              </button>
+                            )}
+                          </div>
+                          {onInspectInRawReport && (
+                            <button
+                              type="button"
+                              onClick={() => onInspectInRawReport(r)}
+                              className="px-2 py-0.5 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 font-black inline-flex items-center gap-1"
+                            >
+                              <FileSpreadsheet size={10} /> Ver no Relatório
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

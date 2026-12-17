@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseUploadedCashFile } from './cashFileParsers.mjs';
-import { buildRawReportViewModel } from './cashRawReportViewerHelper.mjs';
+import { buildRawReportViewModel, isRawReportRowHighlighted } from './cashRawReportViewerHelper.mjs';
 
 test('parseUploadedCashFile preserva PRODUTOS VENDIDOS, complementos e rawText na fita fechamento_txt e rawText em fechamento_resumo_txt', async () => {
   const movTxt = `INICIO.: 28/11/2026 07:35:13
@@ -293,4 +293,97 @@ test('buildRawReportViewModel organiza seções reais de rel_conferencia, fecham
   assert.equal(vmCego.rawText, 'FECHAMENTO DE CAIXA - 12.12.2026');
   assert.ok(vmCego.sections.some((s) => s.id === 'cego_cascade'));
   assert.ok(vmCego.sections.some((s) => s.id === 'cego_controle'));
+});
+
+test('buildRawReportViewModel formata apelidos POS (PDC) na coluna Maquininha e isRawReportRowHighlighted destaca linha exata', () => {
+  const c6Item = {
+    id: 'f_c6_15',
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    fileSizeBytes: 29696,
+    parsed: {
+      fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+      fileType: 'adquirente_c6pay',
+      status: 'ok',
+      periodStart: '2026-12-15',
+      periodEnd: '2026-12-15',
+      warnings: [],
+      rows: [
+        {
+          rowIndex: 47,
+          dateStr: '2026-12-16',
+          timeStr: '22:25:59',
+          statusRaw: 'Aprovada',
+          isApproved: true,
+          subType: 'CREDITO',
+          category: 'cartao',
+          bandeira: 'MASTERCARD',
+          nsu: '516445172',
+          idPdc: '6553598',
+          terminalCode: '6553598',
+          amountCents: 5800,
+          feeCents: 110,
+          netCents: 5690
+        },
+        {
+          rowIndex: 48,
+          dateStr: '2026-12-16',
+          timeStr: '22:26:37',
+          statusRaw: 'Aprovada',
+          isApproved: true,
+          subType: 'DEBITO',
+          category: 'cartao',
+          bandeira: 'MASTERCARD',
+          nsu: '516303438',
+          idPdc: '6553598',
+          terminalCode: '6553598',
+          amountCents: 6100,
+          feeCents: 80,
+          netCents: 6020
+        },
+        {
+          rowIndex: 49,
+          dateStr: '2026-12-16',
+          timeStr: '22:36:24',
+          statusRaw: 'Aprovada',
+          isApproved: true,
+          subType: 'CREDITO',
+          category: 'cartao',
+          bandeira: 'VISA',
+          nsu: '349328132',
+          idPdc: '6553606',
+          terminalCode: '6553606',
+          amountCents: 3000,
+          feeCents: 55,
+          netCents: 2945
+        }
+      ],
+      summary: {}
+    }
+  };
+
+  const vm = buildRawReportViewModel(c6Item, {
+    posNicknames: {
+      '6553598': 'POS 01 Totem'
+    }
+  });
+  assert.equal(vm.kind, 'tabular');
+  assert.equal(vm.tableRows.length, 3);
+
+  const row47 = vm.tableRows[0];
+  const row48 = vm.tableRows[1];
+  const row49 = vm.tableRows[2];
+  assert.equal(row47.rawRowIndex, 47);
+  assert.equal(row47.rawTerminalCode, '6553598');
+  assert.equal(row47.cells.find((c) => c.key === 'terminal').text, 'POS 01 Totem (PDC 6553598)');
+  assert.equal(row49.cells.find((c) => c.key === 'terminal').text, 'PDC 6553606');
+
+  const target = {
+    sourceRowIndex: 48,
+    amountCents: 6100,
+    nsu: '516303438',
+    timeStr: '22:26:37'
+  };
+  assert.equal(isRawReportRowHighlighted(row47, target), false);
+  assert.equal(isRawReportRowHighlighted(row48, target), true);
+  assert.equal(isRawReportRowHighlighted(row49, target), false);
 });

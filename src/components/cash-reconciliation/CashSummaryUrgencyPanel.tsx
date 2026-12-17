@@ -9,6 +9,7 @@ import {
   Clock,
   EyeOff,
   FileSearch,
+  FileSpreadsheet,
   Landmark,
   Loader2,
   MessageCircle,
@@ -16,6 +17,7 @@ import {
   ShieldCheck,
   Sparkles,
   Table2,
+  Tag,
   Upload,
   XCircle
 } from 'lucide-react';
@@ -62,6 +64,7 @@ import {
   CrossDayAgendaSuggestionCard
 } from './CrossDayAgendaSuggestionCard';
 import type { MirrorExpressValidationData } from './CashMirrorExpressPanel';
+import { describeItemReportProvenance } from '../../utils/cashItemProvenanceHelper.mjs';
 
 interface CashSummaryUrgencyPanelProps {
   result: CashReconciliationResult;
@@ -93,6 +96,8 @@ interface CashSummaryUrgencyPanelProps {
   onOpenDetailedAt: (tab?: CashWorkbenchTabKey, mirrorKey?: string | null) => void;
   onCloseCash?: () => void;
   onSendWhatsapp?: () => void;
+  onInspectInRawReport?: (item: CashReconciliationItem) => void;
+  onEditPosNickname?: (terminalCode: string, acquirer?: string) => void;
 }
 
 function formatSignedCurrency(cents: number): string {
@@ -161,7 +166,9 @@ export function CashSummaryUrgencyPanel({
   onOpenHealthRoadmap,
   onOpenDetailedAt,
   onCloseCash,
-  onSendWhatsapp
+  onSendWhatsapp,
+  onInspectInRawReport,
+  onEditPosNickname
 }: CashSummaryUrgencyPanelProps) {
   const [savingAlwaysRuleId, setSavingAlwaysRuleId] = useState<string | null>(null);
   const [inspectedOp, setInspectedOp] = useState<{
@@ -690,6 +697,8 @@ export function CashSummaryUrgencyPanel({
                     onInspectOperation={(item) =>
                       setInspectedOp({ item, paired: pairedByItemId.get(item.id) || [] })
                     }
+                    onInspectInRawReport={onInspectInRawReport}
+                    onEditPosNickname={onEditPosNickname}
                   />
                 ))}
               </div>
@@ -752,23 +761,41 @@ export function CashSummaryUrgencyPanel({
                     </div>
                     <div className="space-y-1.5">
                       {missingPreview.map((item) => (
-                        <button
+                        <div
                           key={item.id}
-                          type="button"
-                          onClick={() => setInspectedOp({ item, paired: pairedByItemId.get(item.id) || [] })}
-                          className="w-full text-left rounded-xl border border-rose-500/20 bg-white/80 dark:bg-[#111b21]/80 hover:border-rose-500/50 px-3 py-2 flex items-center justify-between gap-2 text-xs transition-all"
+                          className="rounded-xl border border-rose-500/20 bg-white/80 dark:bg-[#111b21]/80 hover:border-rose-500/50 px-3 py-2 flex items-center justify-between gap-2 text-xs transition-all"
                         >
-                          <div className="min-w-0 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setInspectedOp({ item, paired: pairedByItemId.get(item.id) || [] })}
+                            className="min-w-0 flex-1 text-left flex items-center gap-2"
+                          >
                             <CashItemSourceBadges item={item} compact />
                             <span className="font-semibold text-slate-700 dark:text-[#d1d7db] truncate">
                               {item.timeStr ? `${item.timeStr} • ` : ''}
                               {item.description}
                             </span>
+                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {onInspectInRawReport && (
+                              <button
+                                type="button"
+                                onClick={() => onInspectInRawReport(item)}
+                                title="Localizar venda no relatório original"
+                                className="px-1.5 py-1 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 text-[10px] font-black inline-flex items-center gap-1"
+                              >
+                                <FileSpreadsheet size={10} /> Relatório
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setInspectedOp({ item, paired: pairedByItemId.get(item.id) || [] })}
+                              className="font-black text-rose-600 dark:text-rose-400 tabular-nums shrink-0"
+                            >
+                              {formatCents(item.amountCents)}
+                            </button>
                           </div>
-                          <span className="font-black text-rose-600 dark:text-rose-400 tabular-nums shrink-0">
-                            {formatCents(item.amountCents)}
-                          </span>
-                        </button>
+                        </div>
                       ))}
                     </div>
                   </div>
@@ -792,34 +819,81 @@ export function CashSummaryUrgencyPanel({
                       )}
                     </div>
                     <div className="space-y-1.5">
-                      {extraPreview.map((item) => (
-                        <div
-                          key={item.id}
-                          className="rounded-xl border border-indigo-500/20 bg-white/80 dark:bg-[#111b21]/80 px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                        >
-                          <div className="min-w-0 flex items-center gap-2">
-                            <CashItemSourceBadges item={item} compact />
-                            <span className="font-semibold text-slate-700 dark:text-[#d1d7db] truncate">
-                              {item.timeStr ? `${item.timeStr} • ` : ''}
-                              {item.description}
-                            </span>
+                      {extraPreview.map((item) => {
+                        const prov = describeItemReportProvenance(item, result.referenceDate);
+                        return (
+                          <div
+                            key={item.id}
+                            className="rounded-xl border border-indigo-500/20 bg-white/80 dark:bg-[#111b21]/80 px-3 py-2 space-y-1.5 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                                <CashItemSourceBadges item={item} compact />
+                                <span className="font-semibold text-slate-700 dark:text-[#d1d7db] truncate">
+                                  {item.timeStr ? `${item.timeStr} • ` : ''}
+                                  {item.description}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="font-black text-indigo-600 dark:text-indigo-300 tabular-nums">
+                                  {formatCents(item.amountCents)}
+                                </span>
+                                {onInspectInRawReport && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onInspectInRawReport(item)}
+                                    title={prov.fileName ? `Ver em "${prov.fileName}"${prov.rowBadgeText ? ` (${prov.rowBadgeText})` : ''}` : 'Ver no relatório original'}
+                                    className="px-2 py-1 rounded-lg bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-[10px] font-black text-cyan-700 dark:text-cyan-300 inline-flex items-center gap-1 active:scale-95 transition-all"
+                                  >
+                                    <FileSpreadsheet size={11} />
+                                    Relatório
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => onIgnoreItem('real', item.id)}
+                                  title="Marcar recebimento como Não-PDV (transferência/avulso) e desconsiderar"
+                                  className="px-2 py-1 rounded-lg border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#202c33] hover:border-amber-500 text-[10px] font-bold text-slate-600 dark:text-[#aebac1] hover:text-amber-600 dark:hover:text-amber-300 inline-flex items-center gap-1 active:scale-95 transition-all"
+                                >
+                                  <EyeOff size={11} />
+                                  Não é PDV
+                                </button>
+                              </div>
+                            </div>
+                            {(prov.shortFileLabel || prov.terminalCode || prov.wrongPeriodFileWarning || prov.rawDateNotice) && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                {prov.terminalCode && onEditPosNickname && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onEditPosNickname(prov.terminalCode, item.source)}
+                                    className="px-1.5 py-0.5 rounded bg-cyan-500/12 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 font-black inline-flex items-center gap-1"
+                                  >
+                                    <Tag size={9} /> {prov.terminalBadgeText || `PDC ${prov.terminalCode}`}
+                                  </button>
+                                )}
+                                {prov.shortFileLabel && (
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] text-slate-600 dark:text-[#aebac1]">
+                                    📄 {prov.shortFileLabel} {prov.rowBadgeText ? `• ${prov.rowBadgeText}` : ''}
+                                  </span>
+                                )}
+                                {prov.uniqueDocRef && (
+                                  <span className="font-mono text-slate-500 dark:text-[#8696a0]">{prov.uniqueDocRef}</span>
+                                )}
+                                {prov.wrongPeriodFileWarning && (
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-rose-700 dark:text-rose-300 font-black">
+                                    ⚠ {prov.wrongPeriodFileWarning}
+                                  </span>
+                                )}
+                                {prov.rawDateNotice && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-800 dark:text-amber-300 font-bold">
+                                    ⏰ {prov.rawDateNotice}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            <span className="font-black text-indigo-600 dark:text-indigo-300 tabular-nums">
-                              {formatCents(item.amountCents)}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => onIgnoreItem('real', item.id)}
-                              title="Marcar recebimento como Não-PDV (transferência/avulso) e desconsiderar"
-                              className="px-2 py-1 rounded-lg border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#202c33] hover:border-amber-500 text-[10px] font-bold text-slate-600 dark:text-[#aebac1] hover:text-amber-600 dark:hover:text-amber-300 inline-flex items-center gap-1 active:scale-95 transition-all"
-                            >
-                              <EyeOff size={11} />
-                              Não é PDV
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -860,6 +934,8 @@ export function CashSummaryUrgencyPanel({
         onReclassifySystemItem={onReclassifySystemItem}
         onScheduleAgendaFromItem={onScheduleAgendaFromItem}
         onOpenAgendaItem={onOpenAgendaItem}
+        onInspectInRawReport={onInspectInRawReport}
+        onEditPosNickname={onEditPosNickname}
         onClose={() => setInspectedOp(null)}
       />
     </div>
