@@ -406,6 +406,19 @@ export function clearResolvedJidCache() {
 
 const NON_USER_SPECIAL_SUFFIXES = ['@g.us', '@broadcast', '@newsletter'];
 
+function isObviouslyInvalidTargetDigits(digits) {
+  if (!digits || typeof digits !== 'string') return true;
+  if (digits.length < 7 || digits.length > 16) return true;
+  if (/^(\d)\1+$/.test(digits)) return true;
+  if (/^550{6,}$/.test(digits)) return true;
+  if (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) {
+    const dddStr = digits.slice(2, 4);
+    const subscriber = digits.slice(4);
+    if (dddStr === '00' || /^0+$/.test(subscriber)) return true;
+  }
+  return false;
+}
+
 function isNonUserSpecialJid(jid) {
   if (!jid || typeof jid !== 'string') return false;
   const lower = jid.trim().toLowerCase();
@@ -600,6 +613,14 @@ export async function resolveAndValidateTargetJid(sock, rawTarget, tenantId, opt
   }
 
   const clean = parsed.clean;
+  if (isObviouslyInvalidTargetDigits(clean)) {
+    return {
+      jid: `${clean}@s.whatsapp.net`,
+      exists: false,
+      isLid: false,
+      ...(repairedPhone ? { repairedPhone } : {})
+    };
+  }
   const normalizedCache = resolvedJidCache.get(`${tPrefix}${clean}`);
   if (normalizedCache && (Date.now() - normalizedCache.timestamp < JID_CACHE_TTL_MS)) {
     return {

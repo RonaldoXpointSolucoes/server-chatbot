@@ -3387,13 +3387,14 @@ class AutomationWorker {
             // na sessão ativa (ex: enviados antes desta atualização), enriquece até 2 itens recentes para memória completa.
             // Leitura visual de imagens só ocorre quando a caixa está com IA ON E a conversa específica está com IA ativa.
             if (activeSessionMsgs.length > 0 && tenantId && conversationId) {
+                const fallbackJidPhone = jid ? String(jid).split('@')[0].split(':')[0].replace(/\D/g, '') : null;
                 const sessionVisionAccess = await checkConversationAiActiveForAutoVision({
                     supabase,
                     tenantId,
                     instanceId: safeInboxInstanceId,
                     conversationId,
                     contactId: contactInfo?.id || contactId || null,
-                    phone: contactInfo?.phone || phone || null,
+                    phone: contactInfo?.phone || fallbackJidPhone || null,
                     jid,
                     companyData,
                     contactData: contactInfo || null
@@ -3413,7 +3414,7 @@ class AutomationWorker {
                                 instanceId: safeInboxInstanceId,
                                 conversationId,
                                 contactId: contactInfo?.id || contactId || null,
-                                phone: contactInfo?.phone || phone || null,
+                                phone: contactInfo?.phone || fallbackJidPhone || null,
                                 jid,
                                 messageId: sm.id,
                                 mediaUrl: sm.media_url,
@@ -3441,7 +3442,7 @@ class AutomationWorker {
                                 instanceId: safeInboxInstanceId,
                                 conversationId,
                                 contactId: contactInfo?.id || contactId || null,
-                                phone: contactInfo?.phone || phone || null,
+                                phone: contactInfo?.phone || fallbackJidPhone || null,
                                 jid,
                                 messageId: sm.id,
                                 mediaUrl: sm.media_url,
@@ -4616,8 +4617,8 @@ class AutomationWorker {
                                 functionResult = { erro: "O CEP fornecido é inválido. Deve conter exatamente 8 algarismos." };
                             } else {
                                 let cepSuccess = false;
+                                const cepUrl = companySettings.cep_json_url || CEP_DEFAULT_URL;
                                 try {
-                                    const cepUrl = companySettings.cep_json_url || CEP_DEFAULT_URL;
                                     const cepToken = companySettings.cep_json_token || GASTROFOOD_DEFAULT_TOKEN;
                                     const cepPayloadTemplate = companySettings.cep_json_payload || DEFAULT_CEP_PAYLOAD;
 

@@ -5,6 +5,37 @@ import sessionManager from '../session-manager/index.js';
 const APP_PUBLIC_URL = process.env.PUBLIC_APP_URL || process.env.VITE_APP_URL || ((process.env.APP_ENV || '').toLowerCase() === 'alpha' ? 'https://chat-boot-staging.vercel.app' : 'https://chat-boot-theta.vercel.app');
 
 /**
+ * Resolve a sessão ativa do SessionManager sem depender de `getSession()` legado,
+ * expondo `.sock` e `.socket` de forma compatível com chamadas diretas ao Baileys.
+ */
+export function resolveLiveSessionFromManager(manager, instanceId) {
+  if (!manager || !instanceId) return null;
+
+  const fromLegacy = typeof manager.getSession === 'function' ? manager.getSession(instanceId) : null;
+  const fromMap = manager.sessions && typeof manager.sessions.get === 'function' ? manager.sessions.get(instanceId) : null;
+  const raw = fromLegacy || fromMap || null;
+  const fromSocketGetter = typeof manager.getSocket === 'function' ? manager.getSocket(instanceId, false) : null;
+  const activeSock = raw?.sock || raw?.socket || fromSocketGetter || null;
+
+  if (!raw && !activeSock) return null;
+
+  const wsOpen = Boolean(
+    activeSock?.ws?.isOpen ||
+    activeSock?.ws?.readyState === 1 ||
+    activeSock?.ws?.socket?.readyState === 1 ||
+    activeSock?.user?.id
+  );
+  const resolvedStatus = raw?.status || (wsOpen ? 'connected' : 'disconnected');
+
+  return {
+    ...(raw || {}),
+    sock: activeSock,
+    socket: activeSock,
+    status: resolvedStatus
+  };
+}
+
+/**
  * Motor de Gestão de Vouchers Digitais Corporativos (Multi-Tenant v2)
  * State Machine: CRIADO -> VISUALIZADO -> RESERVADO -> RESGATADO (ou CANCELADO/EXPIRADO)
  */
@@ -218,8 +249,9 @@ class VoucherEngine {
 
     // 1. Tenta socket conectado em memória dentro do mesmo tenant
     for (const instId of priorityIds) {
-      const liveSess = sessionManager.getSession(instId);
-      if (liveSess && liveSess.tenantId === tenantId && liveSess.status === 'connected' && liveSess.socket) {
+      const liveSess = resolveLiveSessionFromManager(sessionManager, instId);
+      const liveSocket = liveSess?.sock || liveSess?.socket;
+      if (liveSess && liveSess.tenantId === tenantId && liveSess.status === 'connected' && liveSocket) {
         return {
           instanceId: instId,
           instanceInfo: tenantInstanceMap.get(instId),
@@ -236,7 +268,7 @@ class VoucherEngine {
         return {
           instanceId: instId,
           instanceInfo: dbInst,
-          liveSession: sessionManager.getSession(instId) || null,
+          liveSession: resolveLiveSessionFromManager(sessionManager, instId),
           storeProfile
         };
       }
@@ -260,16 +292,17 @@ class VoucherEngine {
     const resolved = await this.resolveTenantWhatsAppInstance(tenantId, preferredInstanceId, campanhaInstanceId);
     const { instanceId, liveSession, storeProfile } = resolved;
     let targetJid = `${digits}@s.whatsapp.net`;
+    const activeSocket = liveSession?.sock || liveSession?.socket;
 
-    if (liveSession?.socket) {
+    if (activeSocket) {
       try {
-        if (typeof liveSession.socket.onWhatsApp === 'function') {
-          const waCheck = await liveSession.socket.onWhatsApp(digits);
+        if (typeof activeSocket.onWhatsApp === 'function') {
+          const waCheck = await activeSocket.onWhatsApp(digits);
           if (Array.isArray(waCheck) && waCheck[0]?.exists && waCheck[0]?.jid) {
             targetJid = waCheck[0].jid;
           }
         }
-        const sendResult = await liveSession.socket.sendMessage(targetJid, { text: messageText }, { isAutomation: true, skipDelay: true });
+        const sendResult = await activeSocket.sendMessage(targetJid, { text: messageText }, { isAutomation: true, skipDelay: true });
         return {
           mode: 'direct',
           messageId: sendResult?.key?.id || null,

@@ -303,10 +303,10 @@ export class AutoRagTrainer {
 
             console.log(`[AutoRagTrainer] Iniciando análise de auto-aprendizado multimodal para chat: ${conversationId}`);
 
-            // 1. Busca a caixa da conversa + mensagens completas (incluindo transcription, media_url e media_metadata)
+            // 1. Busca a caixa/contato da conversa + mensagens completas (incluindo transcription, media_url e media_metadata)
             const [{ data: convMeta }, { data: messages, error: msgErr }] = await Promise.all([
                 supabase.from('conversations')
-                    .select('instance_id')
+                    .select('instance_id, contact_id')
                     .eq('tenant_id', tenantId)
                     .eq('id', conversationId)
                     .maybeSingle(),
@@ -319,6 +319,21 @@ export class AutoRagTrainer {
                     .limit(45)
             ]);
             const conversationInstanceId = convMeta?.instance_id || null;
+            const conversationData = convMeta || null;
+            let contactData = null;
+            if (convMeta?.contact_id) {
+                try {
+                    const { data: loadedContact } = await supabase
+                        .from('contacts')
+                        .select('id, name, custom_name, push_name, phone')
+                        .eq('tenant_id', tenantId)
+                        .eq('id', convMeta.contact_id)
+                        .maybeSingle();
+                    contactData = loadedContact || null;
+                } catch {
+                    contactData = null;
+                }
+            }
 
             // Evita picos de CPU (ONNX) e custo Gemini em background automático em caixas onde a IA está desligada (ex: Ronaldo-Web)
             if (deps.onlyWhenInboxAiOn && conversationInstanceId && !deps.supabase) {
@@ -361,7 +376,9 @@ export class AutoRagTrainer {
                 messages,
                 transcribeFn,
                 analyzeImageFn,
-                analyzeDocumentFn
+                analyzeDocumentFn,
+                conversationData,
+                contactData
             });
 
             // 3. Formata diálogo limpo aproveitando áudios transcritos e análises visuais de imagens

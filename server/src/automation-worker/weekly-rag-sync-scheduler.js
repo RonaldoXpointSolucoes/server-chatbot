@@ -4,6 +4,13 @@ import { invalidateInboxBehaviorCache as defaultInvalidateBehaviorCache } from '
 
 export const DEFAULT_WEEKLY_INTERVAL_DAYS = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const NIL_UUID = '00000000-0000-0000-0000-000000000000';
+
+function isValidNonNilUuid(value) {
+    const clean = String(value || '').trim();
+    return Boolean(clean && clean !== NIL_UUID && UUID_REGEX.test(clean));
+}
 
 export function computeNextWeeklyRagSyncIso(
     fromIso = new Date().toISOString(),
@@ -16,7 +23,7 @@ export function computeNextWeeklyRagSyncIso(
 }
 
 export function isInstanceDueForWeeklyRagSync(instance, nowMs = Date.now()) {
-    if (!instance || !instance.id || !instance.tenant_id) return false;
+    if (!instance || !isValidNonNilUuid(instance.id) || !isValidNonNilUuid(instance.tenant_id)) return false;
     if (instance.auto_rag_sync_enabled === false) return false;
 
     const hasPreviousRagHistory = Boolean(

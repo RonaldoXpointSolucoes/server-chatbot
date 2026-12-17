@@ -1,5 +1,5 @@
 import express from 'express';
-import { supabase as defaultSupabase, resolveTargetJid as defaultResolveTargetJid, NODE_ID } from '../supabase.js';
+import { supabase as defaultSupabase, resolveTargetJid as defaultResolveTargetJid, resolveAndValidateTargetJid as defaultResolveAndValidateTargetJid, NODE_ID } from '../supabase.js';
 import defaultSessionManager, { isInstanceAllowedForNode, isSocketOpen as defaultIsSocketOpen } from '../session-manager/index.js';
 import defaultQueueProcessor from '../session-manager/queue-processor.js';
 import { buildWhatsAppMessage } from '../session-manager/message-builder.js';
@@ -39,6 +39,7 @@ export function createPublicRestRouter({
     sessionManager = defaultSessionManager,
     queueProcessor = defaultQueueProcessor,
     resolveTargetJid = defaultResolveTargetJid,
+    resolveAndValidateTargetJid = null,
     nodeId = NODE_ID,
     isInstanceAllowed = isInstanceAllowedForNode,
     alphaUrl = process.env.BAILEYS_ALPHA_API_URL || process.env.ALPHA_API_URL,
@@ -50,6 +51,23 @@ const router = express.Router();
 const routeExternalMessage = createExternalMessageRouting({ nodeId, isInstanceAllowed, alphaUrl });
 const audit = externalAudit || createExternalApiAudit({ supabase, sessionManager, persistSystemLog });
 const clientReportRateLimit = new BoundedMap(2000);
+const resolveExternalTarget = async (sockArg, targetNumber, tenantId) => {
+    const validator = resolveAndValidateTargetJid || (resolveTargetJid === defaultResolveTargetJid ? defaultResolveAndValidateTargetJid : null);
+    if (typeof validator === 'function') {
+        const resTarget = await validator(sockArg, String(targetNumber), tenantId, { onWhatsAppTimeoutMs: 2500 });
+        return {
+            jid: resTarget?.jid || String(targetNumber),
+            exists: resTarget?.exists !== false
+        };
+    }
+    const jid = await resolveTargetJid(sockArg, String(targetNumber), tenantId);
+    return { jid, exists: true };
+};
+const buildUnregisteredTargetPayload = () => ({
+    error: 'Este número de telefone não possui conta ativa no WhatsApp.',
+    code: 'WHATSAPP_NUMBER_NOT_REGISTERED',
+    existsOnWhatsApp: false
+});
 const queueContactNameSyncFromAutomation = ({ tenantId, instanceId, phone, text, displayName }) => {
     if (!tenantId || !phone || !text || typeof supabase?.from !== 'function') return;
     syncContactNameIfMissing({
@@ -654,9 +672,13 @@ router.post([
         const isHealthy = isHealthySocket(sock, isSocketOpenFn);
 
         if (!isHealthy) {
+            const offlineTarget = await resolveExternalTarget(null, number, tenant_id);
+            if (!offlineTarget.exists) {
+                return res.status(422).json(buildUnregisteredTargetPayload());
+            }
             console.log(`[API Gateway] [sendText] 🔄 Socket em reconexão na RAM para ${id} ("${display_name}"). Enfileirando no outbox resiliente (wa_outgoing_messages)...`);
             try {
-                const targetJid = await resolveTargetJid(null, number, tenant_id);
+                const targetJid = offlineTarget.jid;
                 const queued = await sessionManager.enqueueMessage(id, {
                     targetJid,
                     type: 'text',
@@ -692,7 +714,11 @@ router.post([
             });
         }
         
-        const remoteJid = await resolveTargetJid(sock, number, tenant_id);
+        const validatedTarget = await resolveExternalTarget(sock, number, tenant_id);
+        if (!validatedTarget.exists) {
+            return res.status(422).json(buildUnregisteredTargetPayload());
+        }
+        const remoteJid = validatedTarget.jid;
         const msgResult = await sock.sendMessage(remoteJid, { text }, API_FAST_SEND_OPTIONS);
 
         await markAutomationSent(id, msgResult);
@@ -732,6 +758,15 @@ router.post([
             errMessage.includes('ETIMEDOUT') ||
             errMessage.includes('ECONNRESET') ||
             [1006, 408, 428, 500, 503, 515].includes(statusCodeNum);
+
+        const isDefinitiveTargetError =
+            /WHATSAPP_NUMBER_NOT_REGISTERED|bad[- ]?request|no registered WhatsApp devices/i.test(errMessage) ||
+            statusCodeNum === 400 ||
+            statusCodeNum === 422;
+
+        if (isDefinitiveTargetError) {
+            return res.status(422).json(buildUnregisteredTargetPayload());
+        }
 
         // Sempre que id, number e text existirem, preserva o envio no outbox resiliente em vez de perder a mensagem com erro 500
         if ((isConnClosed || !e?.isDefinitive) && id && number && text) {
@@ -1012,7 +1047,11 @@ async function handleSendMedia(req, res, forcedMediatype = null) {
         }
 
         const isHealthy = isHealthySocket(sock, isSocketOpenFn);
-        const remoteJid = await resolveTargetJid(isHealthy ? sock : null, number, tenant_id);
+        const validatedMediaTarget = await resolveExternalTarget(isHealthy ? sock : null, number, tenant_id);
+        if (!validatedMediaTarget.exists) {
+            return res.status(422).json(buildUnregisteredTargetPayload());
+        }
+        const remoteJid = validatedMediaTarget.jid;
 
         if (!isHealthy) {
             console.log(`[API Gateway] [sendMedia] 🔄 Socket em reconexão na RAM para ${id} ("${display_name}"). Enfileirando mídia no outbox resiliente...`);
@@ -1202,7 +1241,11 @@ router.post(['/message/sendLocation', '/message/sendLocation/:instance'], requir
             });
         }
 
-        const remoteJid = await resolveTargetJid(sock, number, tenant_id);
+        const validatedLocTarget = await resolveExternalTarget(sock, number, tenant_id);
+        if (!validatedLocTarget.exists) {
+            return res.status(422).json(buildUnregisteredTargetPayload());
+        }
+        const remoteJid = validatedLocTarget.jid;
         const msgResult = await sock.sendMessage(remoteJid, {
             location: { degreesLatitude: latitude, degreesLongitude: longitude, name, address }
         }, API_FAST_SEND_OPTIONS);
@@ -1283,7 +1326,11 @@ router.post(['/message/sendContact', '/message/sendContact/:instance'], requireA
             });
         }
 
-        const remoteJid = await resolveTargetJid(sock, number, tenant_id);
+        const validatedContactTarget = await resolveExternalTarget(sock, number, tenant_id);
+        if (!validatedContactTarget.exists) {
+            return res.status(422).json(buildUnregisteredTargetPayload());
+        }
+        const remoteJid = validatedContactTarget.jid;
         
         // Formatar o vCard no padrão WhatsApp
         const formattedNumber = String(contactNumber).replace(/\D/g, '');
@@ -1378,7 +1425,11 @@ router.post(['/message/sendReaction', '/message/sendReaction/:instance'], requir
             });
         }
 
-        const remoteJid = await resolveTargetJid(sock, number, tenant_id);
+        const validatedReactTarget = await resolveExternalTarget(sock, number, tenant_id);
+        if (!validatedReactTarget.exists) {
+            return res.status(422).json(buildUnregisteredTargetPayload());
+        }
+        const remoteJid = validatedReactTarget.jid;
         
         const msgResult = await sock.sendMessage(remoteJid, {
             react: {

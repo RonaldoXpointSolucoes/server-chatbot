@@ -70,6 +70,122 @@ import {
 import { USyncQuery, USyncUser } from '../WAUSync'
 import { makeNewsletterSocket } from './newsletter'
 
+export interface ShouldEnsureTargetPrimaryDeviceParams {
+	devices: Array<{ user?: string; device?: number; jid: string }>
+	targetUser: string
+	targetPrimaryJid: string
+	meId?: string
+	meLid?: string
+	usedUsyncLookup?: boolean
+}
+
+/**
+ * Garante inclusão do dispositivo primário :0 do destinatário apenas quando há evidência
+ * de conta/dispositivo existente no USync (nunca injeta :0 fantasma em número inexistente).
+ */
+export function shouldEnsureTargetPrimaryDevice({
+	devices,
+	targetUser,
+	targetPrimaryJid,
+	meId,
+	meLid,
+	usedUsyncLookup = true
+}: ShouldEnsureTargetPrimaryDeviceParams): boolean {
+	if (!targetUser || !targetPrimaryJid || targetPrimaryJid === meId || targetPrimaryJid === meLid) {
+		return false
+	}
+
+	const hasTargetPrimary = devices.some(d => d.user === targetUser && (d.device === 0 || !d.device))
+	if (hasTargetPrimary) {
+		return false
+	}
+
+	if (!usedUsyncLookup) {
+		return true
+	}
+
+	const mePnUser = meId ? jidDecode(meId)?.user : null
+	const meLidUser = meLid ? jidDecode(meLid)?.user : null
+	return devices.some(
+		d =>
+			d.user === targetUser ||
+			(Boolean(d.user) && d.user !== mePnUser && d.user !== meLidUser)
+	)
+}
+
+export function isBadRequestEncryptError(err: unknown): boolean {
+	const errObj = err as { message?: string; data?: unknown; statusCode?: unknown; output?: { statusCode?: unknown; payload?: { message?: string } } } | null
+	const msg = String(errObj?.message || errObj?.output?.payload?.message || errObj?.data || '')
+	const status = Number(errObj?.output?.statusCode || errObj?.statusCode || errObj?.data || 0)
+	return status === 400 || /\bbad[- ]?request\b/i.test(msg)
+}
+
+export interface AssertSessionsIsolationParams<TResult = BinaryNode> {
+	wireJids: string[]
+	force?: boolean
+	logger?: { warn?: (obj: unknown, msg?: string) => void }
+	runQuery: (batchJids: string[]) => Promise<TResult>
+	injectSessions: (result: TResult) => Promise<void>
+}
+
+/**
+ * Executa consulta IQ `encrypt` em lote e isola JIDs rejeitados com `bad-request`
+ * para que um único dispositivo inválido não provoque rollback da transação Signal inteira.
+ */
+export async function executeAssertSessionsQueryWithIsolation<TResult = BinaryNode>({
+	wireJids,
+	logger,
+	runQuery,
+	injectSessions
+}: AssertSessionsIsolationParams<TResult>): Promise<boolean> {
+	if (!wireJids || wireJids.length === 0) {
+		return false
+	}
+
+	try {
+		const result = await runQuery(wireJids)
+		await injectSessions(result)
+		return true
+	} catch (err) {
+		if (!isBadRequestEncryptError(err)) {
+			throw err
+		}
+
+		if (wireJids.length === 1) {
+			logger?.warn?.(
+				{ jid: wireJids[0], err: (err as Error)?.message || err },
+				'assertSessions skipped invalid JID on bad-request without rolling back transaction'
+			)
+			return false
+		}
+
+		logger?.warn?.(
+			{ count: wireJids.length, err: (err as Error)?.message || err },
+			'assertSessions batch received bad-request; isolating per JID'
+		)
+
+		let didFetchAny = false
+		for (const singleJid of wireJids) {
+			try {
+				const singleResult = await runQuery([singleJid])
+				await injectSessions(singleResult)
+				didFetchAny = true
+			} catch (singleErr) {
+				if (isBadRequestEncryptError(singleErr)) {
+					logger?.warn?.(
+						{ jid: singleJid, err: (singleErr as Error)?.message || singleErr },
+						'assertSessions dropped bad-request JID during isolation'
+					)
+					continue
+				}
+				throw singleErr
+			}
+		}
+
+		return didFetchAny
+	}
+}
+
 export const makeMessagesSocket = (config: SocketConfig) => {
 	const {
 		logger,
@@ -475,27 +591,34 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			const wireJids = [...new Set([...lidJids, ...resolvedPnOrFallbackJids])]
 
 			logger.debug({ jidsRequiringFetch, wireJids }, 'fetching sessions')
-			const result = await query({
-				tag: 'iq',
-				attrs: {
-					xmlns: 'encrypt',
-					type: 'get',
-					to: S_WHATSAPP_NET
-				},
-				content: [
-					{
-						tag: 'key',
-						attrs: {},
-						content: wireJids.map(jid => {
-							const attrs: { [key: string]: string } = { jid }
-							if (force) attrs.reason = 'identity'
-							return { tag: 'user', attrs }
-						})
-					}
-				]
+			const runEncryptQuery = (batchJids: string[]) =>
+				query({
+					tag: 'iq',
+					attrs: {
+						xmlns: 'encrypt',
+						type: 'get',
+						to: S_WHATSAPP_NET
+					},
+					content: [
+						{
+							tag: 'key',
+							attrs: {},
+							content: batchJids.map(jid => {
+								const attrs: { [key: string]: string } = { jid }
+								if (force) attrs.reason = 'identity'
+								return { tag: 'user', attrs }
+							})
+						}
+					]
+				})
+
+			didFetchNewSession = await executeAssertSessionsQueryWithIsolation({
+				wireJids,
+				force,
+				logger,
+				runQuery: runEncryptQuery,
+				injectSessions: result => parseAndInjectE2ESessions(result, signalRepository)
 			})
-			await parseAndInjectE2ESessions(result, signalRepository)
-			didFetchNewSession = true
 		}
 
 		return didFetchNewSession
@@ -895,11 +1018,19 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 						const sessionDevices = await getUSyncDevices([senderIdentity, jid], useUserDevicesCache, false)
 						devices.push(...sessionDevices)
 
-						// Guarantee primary :0 devices for both target recipient and sender own phone (DSM sync)
+						// Guarantee primary :0 devices for both target recipient (when registered in USync) and sender own phone (DSM sync)
 						const targetUserServer = isLid ? 'lid' : 's.whatsapp.net'
 						const targetPrimaryJid = jidEncode(user, targetUserServer, 0)
-						const hasTargetPrimary = devices.some(d => d.user === user && (d.device === 0 || !d.device))
-						if (!hasTargetPrimary && targetPrimaryJid !== meId && targetPrimaryJid !== meLid) {
+						if (
+							shouldEnsureTargetPrimaryDevice({
+								devices,
+								targetUser: user,
+								targetPrimaryJid,
+								meId,
+								meLid,
+								usedUsyncLookup: true
+							})
+						) {
 							devices.push({ user, device: 0, jid: targetPrimaryJid })
 						}
 						if (user !== ownUser) {

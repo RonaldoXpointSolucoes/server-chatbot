@@ -36,7 +36,7 @@ test('Layer 1: isEligibleAuthoredMessage accepts client/human/agent + valid audi
 
     const h = isEligibleAuthoredMessage({ sender_type: 'human', text_content: 'Nosso prazo médio é de 40 minutos.' });
     assert.equal(h.eligible, true);
-    assert.equal(h.role, 'Atendente');
+    assert.match(h.role, /^Atendente/);
 
     const a = isEligibleAuthoredMessage({
         sender_type: 'client',

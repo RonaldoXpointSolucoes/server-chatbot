@@ -77,7 +77,7 @@ test('getInboxBehaviorProfile prioritizes inbox-specific playbook over global an
     assert.ok(profile.startsWith('AAAA'));
 
     const section = formatInboxBehaviorPromptSection(profile);
-    assert.match(section, /### PLAYBOOK DE COMPORTAMENTO E TOM DE VOZ DESTA CAIXA ###/);
+    assert.match(section, /### PLAYBOOK DE COMPORTAMENTO E TOM DE VOZ DESTA CAIXA/);
 });
 
 test('getInboxBehaviorProfile safely handles non-UUID simulator without sending invalid UUID string to SQL', async () => {

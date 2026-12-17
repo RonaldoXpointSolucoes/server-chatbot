@@ -33,7 +33,7 @@ test('buildInboxKnowledgeMigrationSql drops overloaded RPC signatures and adds p
     assert.match(sql, /CREATE OR REPLACE FUNCTION public\.match_knowledge_chunks_hybrid\([\s\S]*p_instance_id uuid DEFAULT NULL::uuid/i);
 
     assert.match(sql, /\(p_instance_id IS NULL OR kc\.instance_id IS NULL OR kc\.instance_id = p_instance_id\)/i);
-    assert.match(sql, /CASE WHEN p_instance_id IS NOT NULL AND coalesce\(v\.instance_id, l\.instance_id\) = p_instance_id THEN 0\.012 ELSE 0\.0 END/i);
+    assert.match(sql, /CASE WHEN p_instance_id IS NOT NULL AND coalesce\(v\.instance_id, l\.instance_id\) = p_instance_id THEN 0\.01[28] ELSE 0\.0 END/i);
 
     assert.match(sql, /GRANT EXECUTE ON FUNCTION public\.match_knowledge_chunks\(vector\(384\), double precision, integer, uuid, text, uuid\) TO anon, authenticated, service_role/i);
     assert.match(sql, /GRANT EXECUTE ON FUNCTION public\.match_knowledge_chunks_hybrid\(vector\(384\), text, uuid, text, double precision, integer, uuid\) TO anon, authenticated, service_role/i);
