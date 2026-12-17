@@ -8,10 +8,12 @@ import {
     tokenJaccardSimilarity,
     commitCuratedDocument,
     fetchAllTenantChunks,
+    reconcileAndDeduplicateInboxRag,
     isValidUuid
 } from './knowledge-curator.js';
 
 export const ALLOWED_AUTHOR_SENDER_TYPES = new Set(['client', 'human', 'agent']);
+export const AI_CONTEXT_SENDER_TYPES = new Set(['bot', 'automation']);
 export const ACTIVE_RUN_STATUSES = ['queued', 'collecting', 'filtering', 'synthesizing', 'vectorizing'];
 export const ORPHAN_RUN_TIMEOUT_MS = 20 * 60 * 1000;
 export const MAX_MAP_BATCHES = 10;
@@ -64,22 +66,54 @@ export function computeAnalysisWindow({ mode = 'incremental', lastKnowledgeAnaly
 }
 
 /**
- * Camada 1: Filtra apenas mensagens de autoria real (cliente ou atendente humano) e aproveita transcrições de áudio.
+ * Camada 1: Filtra mensagens de autoria real (cliente e atendente humano com prioridade soberana),
+ * aproveita transcrições de áudio, análises de imagem e PDFs/documentos, e opcionalmente inclui turnos
+ * substantivos da IA apenas como contexto subordinado para detectar correções humanas.
  */
-export function isEligibleAuthoredMessage(msg) {
-    if (!msg || typeof msg !== 'object') return { eligible: false, text: '', role: null };
+export function isEligibleAuthoredMessage(msg, options = {}) {
+    if (!msg || typeof msg !== 'object') {
+        return { eligible: false, text: '', role: null, authority: null, operatorName: null };
+    }
+    const includeAiContext = options?.includeAiContext === true;
     const senderType = String(msg.sender_type || '').toLowerCase().trim();
-    if (!ALLOWED_AUTHOR_SENDER_TYPES.has(senderType)) {
-        return { eligible: false, text: '', role: null };
+    const isPrimaryAuthor = ALLOWED_AUTHOR_SENDER_TYPES.has(senderType);
+    const isAiContextAuthor = includeAiContext && AI_CONTEXT_SENDER_TYPES.has(senderType);
+
+    if (!isPrimaryAuthor && !isAiContextAuthor) {
+        return { eligible: false, text: '', role: null, authority: null, operatorName: null };
     }
 
-    const role = senderType === 'client' ? 'Cliente' : 'Atendente';
+    const authority = senderType === 'client'
+        ? 'client'
+        : isPrimaryAuthor
+            ? 'human_sovereign'
+            : 'ai_subordinate';
+
+    const role = senderType === 'client'
+        ? 'Cliente'
+        : isPrimaryAuthor
+            ? 'Atendente Humano'
+            : 'Agente IA (Contexto Subordinado)';
+
     const msgType = String(msg.message_type || '').toLowerCase().trim();
     const rawTranscription = typeof msg.transcription === 'string' ? msg.transcription.trim() : '';
     const rawText = typeof msg.text_content === 'string' ? msg.text_content.trim() : '';
     const rawImageAnalysis = typeof msg.media_metadata?.image_analysis === 'string'
         ? msg.media_metadata.image_analysis.trim()
         : '';
+    const rawDocAnalysis = typeof msg.media_metadata?.document_analysis === 'string'
+        ? msg.media_metadata.document_analysis.trim()
+        : (typeof msg.media_metadata?.extracted_text === 'string' ? msg.media_metadata.extracted_text.trim().slice(0, 1200) : '');
+
+    let operatorName = null;
+    if (authority === 'human_sovereign') {
+        const sigMatch = rawText.match(/^\*([^*\n]{2,50}):\*/);
+        if (sigMatch && sigMatch[1]) {
+            operatorName = sigMatch[1].trim();
+        } else if (typeof msg.media_metadata?.operator_name === 'string' && msg.media_metadata.operator_name.trim()) {
+            operatorName = msg.media_metadata.operator_name.trim();
+        }
+    }
 
     let text = '';
     if (msgType === 'audio') {
@@ -97,12 +131,27 @@ export function isEligibleAuthoredMessage(msg) {
         } else {
             text = cleanCaption;
         }
+    } else if (msgType === 'document' || rawDocAnalysis.length >= 10) {
+        const isDocPlaceholder = /^[\[(]?\s*(?:📄\uFE0F?|📎\uFE0F?)?\s*(?:documento|pdf|arquivo)\s*[\])]?$/iu.test(rawText);
+        const cleanCaption = rawText && !isDocPlaceholder ? rawText : '';
+        if (rawDocAnalysis.length >= 10) {
+            text = cleanCaption ? `${cleanCaption}\n[Documento analisado]: ${rawDocAnalysis}` : `[Documento analisado]: ${rawDocAnalysis}`;
+        } else {
+            text = cleanCaption;
+        }
     } else {
         text = rawText || rawTranscription || (rawImageAnalysis ? `[Imagem analisada]: ${rawImageAnalysis}` : '');
     }
 
-    if (!text) return { eligible: false, text: '', role: null };
-    return { eligible: true, text, role };
+    if (!text) return { eligible: false, text: '', role: null, authority: null, operatorName: null };
+
+    if (authority === 'ai_subordinate') {
+        if (text.length < 25 || /seja bem-vindo\(a\)|nosso atendimento digital funciona 24h|1️⃣\s*consultar valores/i.test(text)) {
+            return { eligible: false, text: '', role: null, authority: null, operatorName: null };
+        }
+    }
+
+    return { eligible: true, text, role, authority, operatorName };
 }
 
 /**
@@ -145,8 +194,21 @@ function isLowEntropyPhaticTurn(text = '') {
     return false;
 }
 
+function isHumanTurn(turn) {
+    if (!turn) return false;
+    if (turn.authority === 'human_sovereign') return true;
+    if (turn.authority === 'ai_subordinate' || turn.authority === 'client') return false;
+    return turn.role === 'Atendente' || turn.role === 'Atendente Humano';
+}
+
+function isAiSubordinateTurn(turn) {
+    if (!turn) return false;
+    return turn.authority === 'ai_subordinate' || String(turn.role || '').startsWith('Agente IA');
+}
+
 /**
- * Camada 3: Agrupa por conversa, descarta turnos fáticos e elimina diálogos sem substância humana/técnica.
+ * Camada 3: Agrupa por conversa, descarta turnos fáticos, detecta intervenções humanas sobre a IA
+ * e garante que conversas apenas com bot nunca definam verdade sem participação humana/cliente real.
  */
 export function groupAndFilterConversations(messages = []) {
     const seenConvIds = new Set();
@@ -165,31 +227,53 @@ export function groupAndFilterConversations(messages = []) {
         }
         grouped.get(convId).push({
             role: msg.role,
+            authority: msg.authority || (msg.role === 'Cliente' ? 'client' : 'human_sovereign'),
+            operatorName: msg.operatorName || null,
             text: msg.text,
             timestamp: msg.timestamp || ''
         });
     }
 
     const conversations = [];
+    let humanOverrideConversations = 0;
 
     for (const [conversationId, turns] of grouped.entries()) {
         turns.sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
 
-        const hasSubstantiveOperatorReply = turns.some(
-            t => t.role === 'Atendente' && t.text.length >= 20
+        const hasSubstantiveHumanReply = turns.some(
+            t => isHumanTurn(t) && t.text.length >= 20
         );
         const hasSubstantiveClientQuestion = turns.some(
             t => t.role === 'Cliente' && t.text.length >= 18 && (t.text.includes('?') || QUESTION_WORD_PATTERN.test(t.text))
         );
 
-        if (!hasSubstantiveOperatorReply && !hasSubstantiveClientQuestion) {
+        if (!hasSubstantiveHumanReply && !hasSubstantiveClientQuestion) {
             continue;
         }
 
+        const effectiveTurns = hasSubstantiveHumanReply
+            ? turns
+            : turns.filter(t => !isAiSubordinateTurn(t));
+
+        if (effectiveTurns.length === 0) continue;
+
+        let sawAiBeforeHuman = false;
+        let hasHumanOverride = false;
+        for (const t of effectiveTurns) {
+            if (isAiSubordinateTurn(t)) sawAiBeforeHuman = true;
+            if (sawAiBeforeHuman && isHumanTurn(t) && t.text.length >= 18) {
+                hasHumanOverride = true;
+                break;
+            }
+        }
+        if (hasHumanOverride) humanOverrideConversations++;
+
         conversations.push({
             conversationId,
-            lastTimestamp: turns[turns.length - 1]?.timestamp || '',
-            turns
+            lastTimestamp: effectiveTurns[effectiveTurns.length - 1]?.timestamp || '',
+            hasHumanReply: hasSubstantiveHumanReply,
+            hasHumanOverride,
+            turns: effectiveTurns
         });
     }
 
@@ -200,10 +284,119 @@ export function groupAndFilterConversations(messages = []) {
         stats: {
             totalConversations: seenConvIds.size,
             keptSubstantiveConversations: conversations.length,
+            humanOverrideConversations,
             droppedLowEntropyTurns,
             droppedEmptyConversations
         }
     };
+}
+
+const QUESTION_CLUSTER_STOPWORDS = new Set([
+    'como', 'qual', 'quais', 'quanto', 'onde', 'quando', 'esse', 'essa', 'este', 'esta',
+    'nesse', 'nessa', 'para', 'voces', 'voce', 'tem', 'pode', 'poderia', 'queria', 'gostaria',
+    'saber', 'sobre', 'funciona', 'fazer', 'favor', 'bom', 'boa', 'dia', 'tarde', 'noite', 'ola'
+]);
+
+function extractQuestionIntentTokens(questionText = '') {
+    return normalizeForComparison(questionText)
+        .split(' ')
+        .filter(tok => tok.length >= 4 && !QUESTION_CLUSTER_STOPWORDS.has(tok));
+}
+
+/**
+ * Agrupa perguntas equivalentes respondidas por diferentes atendentes humanos (ou em diferentes atendimentos),
+ * permitindo à IA sintetizar a melhor resposta unificada e preservar variações legítimas de contexto.
+ */
+export function buildMultiAgentQuestionClusters(conversations = [], maxClusters = 22) {
+    const qaPairs = [];
+
+    for (const conv of (conversations || [])) {
+        const turns = conv?.turns || [];
+        for (let i = 0; i < turns.length; i++) {
+            const t = turns[i];
+            if (t.role !== 'Cliente') continue;
+            const isQuestion = t.text.includes('?') || QUESTION_WORD_PATTERN.test(t.text);
+            if (!isQuestion || t.text.length < 14) continue;
+
+            const humanFollowUps = [];
+            let replyOperator = null;
+            let replyTimestamp = '';
+            for (let j = i + 1; j < Math.min(turns.length, i + 5); j++) {
+                const nxt = turns[j];
+                if (nxt.role === 'Cliente' && (nxt.text.includes('?') || nxt.text.length > 35)) break;
+                if (isHumanTurn(nxt) && nxt.text.length >= 18) {
+                    humanFollowUps.push(nxt.text);
+                    if (!replyOperator && nxt.operatorName) replyOperator = nxt.operatorName;
+                    replyTimestamp = nxt.timestamp || replyTimestamp;
+                }
+            }
+
+            if (humanFollowUps.length === 0) continue;
+            const combinedAnswer = humanFollowUps.join(' ').slice(0, 700);
+            const intentTokens = extractQuestionIntentTokens(t.text);
+            if (intentTokens.length < 2) continue;
+
+            qaPairs.push({
+                question: t.text.slice(0, 260),
+                intentTokens,
+                answer: combinedAnswer,
+                operatorName: replyOperator || 'Atendente Humano',
+                timestamp: replyTimestamp || conv.lastTimestamp || '',
+                conversationId: conv.conversationId
+            });
+        }
+    }
+
+    const clusters = [];
+    for (const pair of qaPairs) {
+        let matchedCluster = null;
+        for (const cl of clusters) {
+            const jac = tokenJaccardSimilarity(pair.question, cl.canonicalQuestion);
+            const sharedTokens = pair.intentTokens.filter(tok => cl.intentTokenSet.has(tok));
+            const overlapRatio = sharedTokens.length / Math.min(pair.intentTokens.length, cl.intentTokenSet.size || 1);
+            if (jac >= 0.34 || (sharedTokens.length >= 2 && overlapRatio >= 0.55)) {
+                matchedCluster = cl;
+                break;
+            }
+        }
+
+        if (!matchedCluster) {
+            clusters.push({
+                canonicalQuestion: pair.question,
+                intentTokenSet: new Set(pair.intentTokens),
+                answers: [{
+                    operatorName: pair.operatorName,
+                    answer: pair.answer,
+                    timestamp: pair.timestamp,
+                    conversationId: pair.conversationId
+                }]
+            });
+        } else {
+            const isExactSameAnswer = matchedCluster.answers.some(
+                a => tokenJaccardSimilarity(a.answer, pair.answer) >= 0.92
+            );
+            if (!isExactSameAnswer && matchedCluster.answers.length < 6) {
+                matchedCluster.answers.push({
+                    operatorName: pair.operatorName,
+                    answer: pair.answer,
+                    timestamp: pair.timestamp,
+                    conversationId: pair.conversationId
+                });
+                for (const tok of pair.intentTokens) matchedCluster.intentTokenSet.add(tok);
+            }
+        }
+    }
+
+    return clusters
+        .filter(cl => cl.answers.length >= 2)
+        .map(cl => ({
+            canonicalQuestion: cl.canonicalQuestion,
+            distinctOperatorsCount: new Set(cl.answers.map(a => a.operatorName)).size,
+            latestTimestamp: cl.answers.map(a => a.timestamp).sort().slice(-1)[0] || '',
+            answers: cl.answers.sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)))
+        }))
+        .sort((a, b) => (b.answers.length - a.answers.length) || String(b.latestTimestamp).localeCompare(String(a.latestTimestamp)))
+        .slice(0, maxClusters);
 }
 
 /**
@@ -224,7 +417,7 @@ export function collectRepeatedCompanyTokens(conversations = []) {
     conversations.forEach((conv, idx) => {
         const convKey = conv.conversationId || `idx-${idx}`;
         for (const turn of (conv.turns || [])) {
-            if (turn.role !== 'Atendente') continue;
+            if (!isHumanTurn(turn)) continue;
             const text = String(turn.text || '');
 
             const digits14 = text.match(/\b\d{14}\b|\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g) || [];
@@ -258,7 +451,7 @@ export function scoreAndPackMapBatches(conversations = [], options = {}) {
 
     for (const conv of conversations) {
         for (const turn of conv.turns) {
-            if (turn.role !== 'Atendente') continue;
+            if (!isHumanTurn(turn)) continue;
             totalOperatorTurns++;
             const norm = normalizeForComparison(turn.text);
             if (!norm) continue;
@@ -274,7 +467,7 @@ export function scoreAndPackMapBatches(conversations = [], options = {}) {
         const operatorSignatures = [];
 
         for (const turn of conv.turns) {
-            if (turn.role === 'Atendente') {
+            if (isHumanTurn(turn)) {
                 operatorChars += turn.text.length;
                 const norm = normalizeForComparison(turn.text);
                 if (norm) {
@@ -286,14 +479,15 @@ export function scoreAndPackMapBatches(conversations = [], options = {}) {
 
         const primarySig = operatorSignatures[0] || `conv-${index}`;
         const depthScore = Math.min(conv.turns.length, 10) * 2;
-        const densityScore = Math.min(operatorChars / 80, 12);
+        const densityScore = Math.min(operatorChars / 80, 14);
+        const humanPriorityBonus = conv.hasHumanOverride ? 35 : (conv.hasHumanReply ? 20 : 0);
         const recencyMs = conv.lastTimestamp ? Date.parse(conv.lastTimestamp) || 0 : 0;
 
         return {
             conv,
             primarySig,
             recencyMs,
-            score: freqWeight + depthScore + densityScore
+            score: freqWeight + depthScore + densityScore + humanPriorityBonus
         };
     });
 
@@ -361,8 +555,18 @@ export function scoreAndPackMapBatches(conversations = [], options = {}) {
 
 function formatConversationForLlm(conv) {
     const dateTag = conv.lastTimestamp ? String(conv.lastTimestamp).slice(0, 10) : 'histórico';
-    const lines = conv.turns.map(t => `${t.role}: ${t.text}`);
-    return `--- Conversa (${dateTag}) ---\n${lines.join('\n')}`;
+    const overrideTag = conv.hasHumanOverride ? ' • [INTERVENÇÃO/CORREÇÃO HUMANA]' : '';
+    const lines = conv.turns.map(t => {
+        if (isHumanTurn(t)) {
+            const opTag = t.operatorName ? ` (${t.operatorName})` : '';
+            return `Atendente Humano${opTag} [FONTE SOBERANA]: ${t.text}`;
+        }
+        if (isAiSubordinateTurn(t)) {
+            return `Agente IA [APENAS CONTEXTO SUBORDINADO]: ${t.text}`;
+        }
+        return `Cliente: ${t.text}`;
+    });
+    return `--- Conversa (${dateTag}${overrideTag}) ---\n${lines.join('\n')}`;
 }
 
 function buildCompanyWhitelist(companySettings = {}, repeatedCompanyTokens = new Set()) {
@@ -722,6 +926,7 @@ export async function collectEligibleInboxMessages({
     windowStart = null,
     windowEnd,
     pageSize = 2000,
+    includeAiContext = false,
     onProgress = null
 }) {
     const seenIds = new Set();
@@ -729,8 +934,12 @@ export async function collectEligibleInboxMessages({
     const discardedSamples = [];
     let rawMessagesRead = 0;
     let droppedProtocolNoise = 0;
+    let primaryHumanOrClientCount = 0;
     let lastTs = null;
     let lastId = null;
+    const allowedSenderTypes = includeAiContext
+        ? [...ALLOWED_AUTHOR_SENDER_TYPES, ...AI_CONTEXT_SENDER_TYPES]
+        : [...ALLOWED_AUTHOR_SENDER_TYPES];
 
     while (true) {
         let query = supabase
@@ -738,7 +947,7 @@ export async function collectEligibleInboxMessages({
             .select('id, conversation_id, sender_type, message_type, text_content, transcription, media_metadata, timestamp')
             .eq('tenant_id', tenantId)
             .eq('instance_id', instanceId)
-            .in('sender_type', [...ALLOWED_AUTHOR_SENDER_TYPES])
+            .in('sender_type', allowedSenderTypes)
             .lte('timestamp', windowEnd)
             .order('timestamp', { ascending: true })
             .order('id', { ascending: true })
@@ -763,7 +972,7 @@ export async function collectEligibleInboxMessages({
             lastTs = row.timestamp;
             lastId = row.id;
 
-            const layer1 = isEligibleAuthoredMessage(row);
+            const layer1 = isEligibleAuthoredMessage(row, { includeAiContext });
             if (!layer1.eligible) continue;
 
             const layer2 = cleanProtocolAndNoise(layer1.text);
@@ -778,17 +987,27 @@ export async function collectEligibleInboxMessages({
                 continue;
             }
 
+            if (layer1.authority !== 'ai_subordinate') {
+                primaryHumanOrClientCount++;
+            }
+
             eligibleMessages.push({
                 id: row.id,
                 conversation_id: row.conversation_id,
                 role: layer1.role,
+                authority: layer1.authority,
+                operatorName: layer1.operatorName,
                 text: layer2.cleaned,
                 timestamp: row.timestamp
             });
         }
 
         if (onProgress) {
-            await onProgress({ rawMessagesRead, keptAuthoredMessages: eligibleMessages.length, droppedProtocolNoise });
+            await onProgress({
+                rawMessagesRead,
+                keptAuthoredMessages: primaryHumanOrClientCount,
+                droppedProtocolNoise
+            });
         }
 
         if (rows.length < pageSize) break;
@@ -796,7 +1015,7 @@ export async function collectEligibleInboxMessages({
 
     return {
         rawMessagesRead,
-        keptAuthoredMessages: eligibleMessages.length,
+        keptAuthoredMessages: includeAiContext ? primaryHumanOrClientCount : eligibleMessages.length,
         droppedProtocolNoise,
         discardedSamples,
         eligibleMessages
@@ -816,27 +1035,33 @@ export async function extractMapBatchWithGemini({
     totalBatches = 1
 }) {
     const batchDialogue = (batch || []).map(c => c.formattedText || '').join('\n\n');
-    const truncatedDialogue = batchDialogue.length > 42000 ? batchDialogue.slice(0, 42000) : batchDialogue;
+    const truncatedDialogue = batchDialogue.length > 44000 ? batchDialogue.slice(0, 44000) : batchDialogue;
     const hasMenuErp = Boolean(companySettings?.link_cardapio);
+    const isCommercialInbox = /comercial|vendas|totem|x-?point/i.test(`${inboxName} ${companyName}`);
 
-    const prompt = `Você é um Arquiteto Sênior de Atendimento, Vendas e Curadoria de Base de Conhecimento (RAG).
-Analise o lote ${batchIndex + 1}/${totalBatches} de conversas reais entre Cliente e Atendente Humano da empresa "${companyName}" na caixa de entrada "${inboxName}".
+    const prompt = `Você é um Arquiteto Sênior de Engenharia de RAG 3.0, Atendimento Consultivo e Curadoria de Base de Conhecimento.
+Analise o lote ${batchIndex + 1}/${totalBatches} de conversas reais da empresa "${companyName}" na caixa de entrada "${inboxName}".
 
-OBJETIVO:
-Entender profundamente como esta caixa específica atende, qual é o comportamento/tom de voz real do atendente nesta caixa e extrair APENAS conhecimento duradouro e útil para a IA atender e vender melhor.
+HIERARQUIA DE AUTORIDADE (REGRA DE OURO INEGOCIÁVEL):
+1. "Atendente Humano [FONTE SOBERANA]" possui PRIORIDADE MÁXIMA (100% da verdade operacional, técnica e comercial).
+2. "Agente IA [APENAS CONTEXTO SUBORDINADO]" serve apenas para compreender o contexto do diálogo ou identificar respostas da IA que um Atendente Humano corrigiu depois. JAMAIS adote uma afirmação do Agente IA se um Atendente Humano respondeu diferente!
+3. CONSENSO ENTRE MÚLTIPLOS AGENTES HUMANOS: Se diferentes atendentes humanos responderam à mesma pergunta:
+   - Caso digam a mesma regra com palavras diferentes: sintetize e concatene a MELHOR resposta combinada, mais completa, polida e assertiva;
+   - Caso as respostas mudem conforme o cenário/contexto (ex.: Apenas Gabinete vs Kit Completo, Windows vs Android, CPF vs CNPJ, Retirada vs Transportadora): preserve as variações explicitando "Quando [Contexto A]: ... | Quando [Contexto B]: ...".
+4. DETECÇÃO DE CORREÇÕES ("superseded_facts"): Sempre que um humano corrigir um erro anterior, regra antiga ou fala equivocada da IA, registre em "superseded_facts" para que a base RAG antiga seja corrigida e limpa!
 
-REGRAS CRÍTICAS DE FILTRAGEM (OBRIGATÓRIO):
-1. PROIBIDO incluir saudações vazias, casos individuais pontuais ("entreguei no portão azul do cliente X"), dados pessoais (nome/CPF/endereço de cliente) ou gírias/erros ortográficos sem correção.
-2. ${hasMenuErp ? 'PROIBIDO extrair nomes ou preços de pratos/produtos de cardápio (o cardápio oficial vem em tempo real do ERP).' : 'Evite listas voláteis ou preços promocionais passageiros.'}
-3. PROIBIDO copiar diálogos brutos: sintetize cada insight em regra ou orientação clara em Português do Brasil.
-4. Preserve apenas políticas da empresa (ex.: formas de pagamento aceitas, CNPJ/PIX oficial da loja se confirmado pelos atendentes, prazos, garantia, suporte, contorno de objeções).
+REGRAS CRÍTICAS DE HIGIENE E ANTI-RUÍDO:
+1. PROIBIDO incluir saudações vazias, casos pontuais irrepetíveis, dados pessoais de clientes (CPF/endereço residencial/nome de cliente) ou gírias sem polimento.
+2. ${hasMenuErp ? 'PROIBIDO extrair nomes ou preços de pratos/produtos de cardápio (o cardápio oficial vem em tempo real do ERP).' : isCommercialInbox ? 'Para produtos de catálogo dinâmico (ex: Totem Pro), extraia especificações técnicas, compatibilidades, medidas CNC, prazos, diferenças de modelos/kits e técnicas de fechamento, mas NÃO fixe preços estáticos em R$ nem mande o cliente "entrar na etapa 1 do site para conferir preço".' : 'Evite listas voláteis ou preços promocionais passageiros.'}
+3. PROIBIDO copiar diálogos brutos: sintetize cada aprendizado como instrução ou resposta oficial autocontida em Português do Brasil.
 
 RETORNE EXCLUSIVAMENTE JSON VÁLIDO NO FORMATO:
 {
-  "behavior_signals": ["diretrizes reais de tom de voz, postura, empatia e estilo de condução desta caixa"],
-  "business_rules": ["regras operacionais, pagamentos, entrega, prazos, compatibilidades ou políticas duradouras"],
-  "faq_solutions": [{"question": "pergunta generalizada do cliente", "answer": "resposta oficial reescrita de forma clara e polida"}],
-  "sales_objections": ["objeção recorrente do cliente e como o atendente contornou para fechar/ajudar"],
+  "behavior_signals": ["diretrizes reais de tom de voz, condução consultiva e fechamento humano desta caixa (sem repetir boas-vindas no meio da conversa e sem empurrar o cliente desnecessariamente para outro atendente quando souber responder)"],
+  "business_rules": ["regras técnicas, compatibilidades de equipamentos, políticas operacionais, prazos, fiscal e condições duradouras validadas por humanos"],
+  "faq_solutions": [{"question": "pergunta canônica do cliente", "answer": "melhor resposta sintetizada combinando o conhecimento dos atendentes humanos (incluindo distinção de contexto quando aplicável)"}],
+  "sales_objections": ["objeção recorrente do cliente + argumento consultivo campeão usado pelos humanos para converter"],
+  "superseded_facts": [{"wrong_or_outdated": "informação antiga/errada que não deve mais existir no RAG", "corrected_truth": "regra correta atualizada pelo humano"}],
   "rejected_items": ["exemplos breves de ruídos descartados neste lote"]
 }
 
@@ -849,16 +1074,20 @@ ${truncatedDialogue}`;
         business_rules: Array.isArray(parsed?.business_rules) ? parsed.business_rules : [],
         faq_solutions: Array.isArray(parsed?.faq_solutions) ? parsed.faq_solutions : [],
         sales_objections: Array.isArray(parsed?.sales_objections) ? parsed.sales_objections : [],
+        superseded_facts: Array.isArray(parsed?.superseded_facts) ? parsed.superseded_facts : [],
         rejected_items: Array.isArray(parsed?.rejected_items) ? parsed.rejected_items : []
     };
 }
 
 /**
- * Camada 7 (Reduce & Reescrita): Consolida todos os lotes Map em Markdown estratégico de elite (+ merge incremental).
+ * Camada 7 (Reduce, Consenso Multi-Agente & Auto-Correção RAG 3.0):
+ * Consolida todos os lotes Map + clusters de perguntas com múltiplas respostas humanas,
+ * corrige informações obsoletas na base anterior e gera Markdown atômico de alta performance.
  */
 export async function reduceSynthesizedKnowledgeWithGemini({
     callLlmText,
     mapResults = [],
+    multiAgentClusters = [],
     existingDocMarkdown = '',
     mode = 'incremental',
     targetScope = 'inbox',
@@ -870,7 +1099,8 @@ export async function reduceSynthesizedKnowledgeWithGemini({
         behavior_signals: [],
         business_rules: [],
         faq_solutions: [],
-        sales_objections: []
+        sales_objections: [],
+        superseded_facts: []
     };
 
     for (const item of mapResults) {
@@ -879,53 +1109,63 @@ export async function reduceSynthesizedKnowledgeWithGemini({
         consolidated.business_rules.push(...(item.business_rules || []));
         consolidated.faq_solutions.push(...(item.faq_solutions || []));
         consolidated.sales_objections.push(...(item.sales_objections || []));
+        consolidated.superseded_facts.push(...(item.superseded_facts || []));
     }
 
     const existingBlock = (mode === 'incremental' && existingDocMarkdown && existingDocMarkdown.trim().length > 20)
-        ? `\nDOCUMENTO VIVO ANTERIOR DA CAIXA "${inboxName}" (MODO INCREMENTAL — PRESERVE O QUE CONTINUA VÁLIDO, EVOLUA/ATUALIZE REGRAS NOVAS SEM DUPLICAR):\n"""\n${existingDocMarkdown.slice(0, 18000)}\n"""\n`
+        ? `\nDOCUMENTO RAG ANTERIOR DA CAIXA "${inboxName}" (MODO INCREMENTAL AUTO-CORRETIVO — PRESERVE O QUE CONTINUA VÁLIDO, SUBSTITUA/ATUALIZE IMEDIATAMENTE QUALQUER REGRA ANTIGA QUE ESTEJA ERRADA OU SUPERADA PELOS NOVOS DADOS HUMANOS E DESDUPLIQUE TÓPICOS REPETIDOS):\n"""\n${existingDocMarkdown.slice(0, 45000)}\n"""\n`
+        : '';
+
+    const clustersBlock = Array.isArray(multiAgentClusters) && multiAgentClusters.length > 0
+        ? `\nCLUSTERS DE PERGUNTAS COM MÚLTIPLAS RESPOSTAS DE ATENDENTES HUMANOS (SINTETIZE A MELHOR RESPOSTA COMBINADA E PRESERVE VARIAÇÕES DE CONTEXTO QUANDO APLICÁVEL):\n${JSON.stringify(multiAgentClusters.slice(0, 15), null, 2).slice(0, 12000)}\n`
         : '';
 
     const officialConfigLines = [];
     const bizCat = String(companySettings?.selectedCategory || '').trim().toLowerCase();
     const isFoodCompany = !bizCat || bizCat === 'gastronomia';
+    const isCommercialInbox = /comercial|vendas|totem|x-?point/i.test(`${inboxName} ${companyName}`);
     if (isFoodCompany && companySettings?.link_cardapio) officialConfigLines.push(`- Link Oficial do Cardápio (Fonte da Verdade): ${companySettings.link_cardapio}`);
     if (companySettings?.cnpj) officialConfigLines.push(`- CNPJ Oficial da Empresa: ${companySettings.cnpj}`);
     if (companySettings?.endereco) officialConfigLines.push(`- Endereço Comercial Oficial: ${companySettings.endereco}`);
     if (companySettings?.horario_funcionamento) officialConfigLines.push(`- Horário Oficial: ${companySettings.horario_funcionamento}`);
 
     const scopeInstruction = targetScope === 'global'
-        ? `Base RAG GLOBAL de toda a empresa "${companyName}" (consolidando aprendizados reais coletados da caixa "${inboxName}" para todas as caixas da empresa)`
-        : `Playbook & Base RAG definitiva da caixa de entrada "${inboxName}" da empresa "${companyName}"`;
+        ? `Base RAG 3.0 GLOBAL de toda a empresa "${companyName}" (consolidando aprendizados humanos da caixa "${inboxName}" para todas as caixas)`
+        : `Playbook & Base RAG 3.0 definitiva da caixa "${inboxName}" da empresa "${companyName}"`;
 
-    const prompt = `Você é um Engenheiro de Conhecimento Sênior criando a ${scopeInstruction}.
+    const prompt = `Você é um Engenheiro Principal de RAG 3.0 construindo a ${scopeInstruction}.
 ${officialConfigLines.length > 0 ? `\nCONFIGURAÇÕES OFICIAIS DA EMPRESA (SOBERANAS CONTRA CONTRADIÇÕES):\n${officialConfigLines.join('\n')}\n` : ''}
 ${existingBlock}
-NOVOS DADOS DESTILADOS DO HISTÓRICO REAL:
-${JSON.stringify(consolidated, null, 2).slice(0, 28000)}
+${clustersBlock}
+NOVOS DADOS DESTILADOS DO ATENDIMENTO HUMANO REAL:
+${JSON.stringify(consolidated, null, 2).slice(0, 30000)}
 
-TAREFA OBRIGATÓRIA DE TRANSFORMAÇÃO & REESCRITA:
-1. Reescreva tudo com Português impecável, estratégico e direto para orientar a IA a atender e vender melhor ${targetScope === 'global' ? `globalmente em toda a empresa "${companyName}"` : `nesta caixa específica ("${inboxName}")`}.
-2. Elimine contradições internas, remova qualquer dado pessoal de cliente (CPF/nome/endereço de entrega) e não invente itens ou preços de cardápio.
-3. Organize EXATAMENTE nas 4 seções Markdown abaixo (use frases completas e auto-suficientes por bullet):
+DIRETRIZES DE EXCELÊNCIA RAG 3.0 (OBRIGATÓRIAS):
+1. AUTORIDADE HUMANA & CONSENSO: Priorize 100% as orientações dos atendentes humanos mais precisas e recentes. Quando múltiplos agentes humanos responderam à mesma dúvida, concatene o melhor de cada explicação em uma única resposta padrão ouro. Se respostas semelhantes divergirem por dependerem de contextos distintos (ex: Gabinete Avulso vs Kit Completo, Windows vs Android, PF vs PJ), mantenha as condições explícitas no mesmo tópico ou em bullets adjacentes claros.
+2. AUTO-CORREÇÃO & ZERO DUPLICIDADE: Se o documento anterior continha alguma informação errada, incompleta, link genérico obsoleto ou contradição listada em "superseded_facts", CORRIJA-A e elimine a versão antiga. Jamais deixe dois bullets repetindo o mesmo fato com palavras diferentes.
+3. ${isCommercialInbox ? 'EXCELÊNCIA COMERCIAL: Na seção de comportamento, instrua postura consultiva de fechamento (sem repetir boas-vindas no meio de conversas em andamento, sem mandar o cliente entrar no site apenas para conferir se o preço está certo e sem transferir prematuramente vendas que a própria IA resolve com precisão técnica). Preserve 100% das especificações técnicas (modelos de impressoras, monitores, furação VESA/CNC, MDF, prazos de despacho e regras comerciais), sem fixar chaves PIX estáticas.' : 'Não invente preços de cardápio ERP nem mantenha dados pessoais (CPF/endereços de clientes).'}
+4. CHUNKS ATÔMICOS AUTOSSUFICIENTES: Cada bullet (\`- **Tópico / Pergunta:** Resposta completa...\`) deve ser 100% compreensível isoladamente para busca híbrida vetorial + lexical.
+5. Organize EXATAMENTE nas seções Markdown abaixo:
 
 # 1. Identidade, Comportamento & Tom de Voz da Caixa
-- (Postura, estilo de escrita, nível de formalidade, empatia e forma como esta caixa conduz o cliente)
+- (Postura consultiva, clareza técnica, empatia, condução ativa para fechamento sem repetir saudações em conversa em andamento)
 
-# 2. Regras Operacionais, Políticas & Pagamentos
-- (Pagamentos, PIX oficial se aplicável, prazos, garantia, condições comerciais e regras claras)
+# 2. Regras Operacionais, Especificações Técnicas & Políticas
+- (**Tema Claro:** Regra técnica, compatibilidade, material, prazo logístico ou política comercial validada pelos humanos)
 
-# 3. Perguntas Frequentes (FAQ) & Soluções Validadas
-- (Pergunta do cliente + resposta oficial completa em cada bullet)
+# 3. Perguntas Frequentes (FAQ) & Melhores Respostas Consolidadas
+- (**Pergunta: [Dúvida real do cliente]?** Resposta ouro unificada a partir dos melhores atendimentos humanos, detalhando variações de cenário se houver)
 
-# 4. Playbook de Vendas & Contorno de Objeções
-- (Como responder objeções, converter interessados e gerar segurança na compra)
+# 4. Playbook de Vendas, Diferenciais & Contorno de Objeções
+- (**Objeção / Cenário Comercial:** Estratégia prática de resposta e fechamento validada pela equipe humana)
 
-Responda APENAS com o Markdown final limpo, sem introduções fora dos títulos.`;
+Responda APENAS com o Markdown final limpo, sem textos fora das seções.`;
 
     const markdown = await callLlmText(prompt);
     return {
         markdown,
-        behaviorSummary: extractBehaviorProfileSummary(markdown)
+        behaviorSummary: extractBehaviorProfileSummary(markdown),
+        supersededFacts: consolidated.superseded_facts
     };
 }
 
@@ -1007,13 +1247,22 @@ export async function runInboxDeepAnalysisJob({
     const companyName = company?.name || 'Empresa';
     const companySettings = company?.settings || {};
 
+    const triggerOrigin = run?.stats?.trigger || 'manual';
     const stats = {
         targetScope,
+        trigger: triggerOrigin,
+        ragVersion: '3.0',
         rawMessagesRead: 0,
         keptAuthoredMessages: 0,
         droppedProtocolNoise: 0,
         totalConversations: 0,
         keptSubstantiveConversations: 0,
+        humanOverrideConversations: 0,
+        multiAgentConsensusClusters: 0,
+        supersededFactsDetected: 0,
+        supersededChunksRemoved: 0,
+        duplicateChunksRemoved: 0,
+        legacyDocsPurged: 0,
         droppedLowEntropyTurns: 0,
         droppedEmptyConversations: 0,
         deduplicatedPatternsCount: 0,
@@ -1045,6 +1294,7 @@ export async function runInboxDeepAnalysisJob({
             instanceId,
             windowStart,
             windowEnd,
+            includeAiContext: true,
             onProgress: async (p) => {
                 stats.rawMessagesRead = p.rawMessagesRead;
                 stats.keptAuthoredMessages = p.keptAuthoredMessages;
@@ -1092,8 +1342,12 @@ export async function runInboxDeepAnalysisJob({
         const grouped = groupAndFilterConversations(collected.eligibleMessages);
         stats.totalConversations = grouped.stats.totalConversations;
         stats.keptSubstantiveConversations = grouped.stats.keptSubstantiveConversations;
+        stats.humanOverrideConversations = grouped.stats.humanOverrideConversations || 0;
         stats.droppedLowEntropyTurns = grouped.stats.droppedLowEntropyTurns;
         stats.droppedEmptyConversations = grouped.stats.droppedEmptyConversations;
+
+        const multiAgentClusters = buildMultiAgentQuestionClusters(grouped.conversations);
+        stats.multiAgentConsensusClusters = multiAgentClusters.length;
 
         if (grouped.conversations.length === 0) {
             await supabase
@@ -1205,6 +1459,7 @@ export async function runInboxDeepAnalysisJob({
         const synthesized = await reduceSynthesizedKnowledgeWithGemini({
             callLlmText,
             mapResults,
+            multiAgentClusters,
             existingDocMarkdown,
             mode: effectiveMode,
             targetScope,
@@ -1212,6 +1467,7 @@ export async function runInboxDeepAnalysisJob({
             companyName,
             companySettings
         });
+        stats.supersededFactsDetected = Array.isArray(synthesized.supersededFacts) ? synthesized.supersededFacts.length : 0;
 
         // Estágio 8: Carregamento de índice de hashes existentes para proteção anti-duplicidade
         await updateRunRecord(supabase, runId, {
@@ -1333,16 +1589,49 @@ export async function runInboxDeepAnalysisJob({
         stats.finalChunksCount = commitRes.insertedChunks;
         stats.skippedDuplicateChunks = commitRes.skippedDuplicates;
 
-        // Somente avança watermark após commit 100% pronto!
-        await supabase
+        // Estágio 10B: Reconciliação Auto-Corretiva & Desduplicação (substitui chunks errados/obsoletos e limpa zumbis)
+        try {
+            const reconcileSummary = await reconcileAndDeduplicateInboxRag({
+                supabase,
+                tenantId,
+                instanceId: commitInstanceId,
+                authoritativeDocId: commitRes.document.id,
+                supersededFacts: synthesized.supersededFacts || []
+            });
+            stats.supersededChunksRemoved = reconcileSummary.supersededChunksRemoved || 0;
+            stats.duplicateChunksRemoved = reconcileSummary.duplicateChunksRemoved || 0;
+            stats.legacyDocsPurged = reconcileSummary.legacyDocsPurged || 0;
+        } catch (recErr) {
+            console.warn(`[InboxAnalyzer] Aviso não-bloqueante na reconciliação/desduplicação RAG 3.0:`, recErr?.message || recErr);
+        }
+
+        // Somente avança watermark após commit 100% pronto! Também agenda próxima execução semanal (+7 dias).
+        const intervalDays = Math.max(1, Number(instance?.auto_rag_sync_interval_days || 7));
+        const nextWeeklyIso = new Date(Date.parse(windowEnd) + intervalDays * 24 * 60 * 60 * 1000).toISOString();
+        const fullWatermarkPatch = {
+            last_knowledge_analyzed_at: windowEnd,
+            last_knowledge_document_id: commitRes.document.id,
+            last_knowledge_run_id: runId,
+            auto_rag_sync_scope: targetScope,
+            next_auto_rag_sync_at: nextWeeklyIso,
+            ...(triggerOrigin === 'weekly_auto_scheduler' ? { last_auto_rag_sync_at: windowEnd } : {})
+        };
+        const { error: wmErr } = await supabase
             .from('whatsapp_instances')
-            .update({
-                last_knowledge_analyzed_at: windowEnd,
-                last_knowledge_document_id: commitRes.document.id,
-                last_knowledge_run_id: runId
-            })
+            .update(fullWatermarkPatch)
             .eq('id', instanceId)
             .eq('tenant_id', tenantId);
+        if (wmErr && /column/i.test(String(wmErr.message || ''))) {
+            await supabase
+                .from('whatsapp_instances')
+                .update({
+                    last_knowledge_analyzed_at: windowEnd,
+                    last_knowledge_document_id: commitRes.document.id,
+                    last_knowledge_run_id: runId
+                })
+                .eq('id', instanceId)
+                .eq('tenant_id', tenantId);
+        }
 
         if (typeof deps.invalidateCache === 'function') {
             deps.invalidateCache(tenantId, commitInstanceId === null ? undefined : instanceId);
@@ -1384,6 +1673,7 @@ export async function startInboxDeepAnalysis({
     instanceId,
     mode = 'incremental',
     targetScope = 'inbox',
+    trigger = 'manual',
     nowIso = new Date().toISOString(),
     deps = {}
 }) {
@@ -1393,12 +1683,23 @@ export async function startInboxDeepAnalysis({
         throw err;
     }
 
-    const { data: instance, error: instErr } = await supabase
+    let { data: instance, error: instErr } = await supabase
         .from('whatsapp_instances')
-        .select('id, tenant_id, display_name, status, phone_number, last_knowledge_analyzed_at, last_knowledge_document_id, last_knowledge_run_id')
+        .select('id, tenant_id, display_name, status, phone_number, last_knowledge_analyzed_at, last_knowledge_document_id, last_knowledge_run_id, auto_rag_sync_enabled, auto_rag_sync_scope, auto_rag_sync_interval_days, last_auto_rag_sync_at, next_auto_rag_sync_at')
         .eq('id', instanceId)
         .eq('tenant_id', tenantId)
         .maybeSingle();
+
+    if (instErr && /column/i.test(String(instErr.message || ''))) {
+        const fallbackInst = await supabase
+            .from('whatsapp_instances')
+            .select('id, tenant_id, display_name, status, phone_number, last_knowledge_analyzed_at, last_knowledge_document_id, last_knowledge_run_id')
+            .eq('id', instanceId)
+            .eq('tenant_id', tenantId)
+            .maybeSingle();
+        instance = fallbackInst.data;
+        instErr = fallbackInst.error;
+    }
 
     if (instErr) throw instErr;
     if (!instance) {
@@ -1463,7 +1764,7 @@ export async function startInboxDeepAnalysis({
             current_step_label: safeTargetScope === 'global'
                 ? 'Preparando varredura do histórico para aplicação Global no RAG da empresa...'
                 : 'Preparando varredura incremental do histórico da caixa...',
-            stats: { targetScope: safeTargetScope }
+            stats: { targetScope: safeTargetScope, trigger }
         }])
         .select('*')
         .single();
@@ -1505,12 +1806,23 @@ export async function getInboxAnalysisStatus({ supabase, tenantId, instanceId })
         throw err;
     }
 
-    const { data: instance, error: instErr } = await supabase
+    let { data: instance, error: instErr } = await supabase
         .from('whatsapp_instances')
-        .select('id, tenant_id, display_name, status, phone_number, last_knowledge_analyzed_at, last_knowledge_document_id, last_knowledge_run_id')
+        .select('id, tenant_id, display_name, status, phone_number, last_knowledge_analyzed_at, last_knowledge_document_id, last_knowledge_run_id, auto_rag_sync_enabled, auto_rag_sync_scope, auto_rag_sync_interval_days, last_auto_rag_sync_at, next_auto_rag_sync_at')
         .eq('id', instanceId)
         .eq('tenant_id', tenantId)
         .maybeSingle();
+
+    if (instErr && /column/i.test(String(instErr.message || ''))) {
+        const fallbackInst = await supabase
+            .from('whatsapp_instances')
+            .select('id, tenant_id, display_name, status, phone_number, last_knowledge_analyzed_at, last_knowledge_document_id, last_knowledge_run_id')
+            .eq('id', instanceId)
+            .eq('tenant_id', tenantId)
+            .maybeSingle();
+        instance = fallbackInst.data;
+        instErr = fallbackInst.error;
+    }
 
     if (instErr) throw instErr;
     if (!instance) {
@@ -1570,13 +1882,27 @@ export async function getInboxAnalysisStatus({ supabase, tenantId, instanceId })
     const activeRun = runsList.find(r => ACTIVE_RUN_STATUSES.includes(r.status)) || null;
     const lastCompletedRun = runsList.find(r => r.status === 'completed' || r.status === 'no_new_data') || null;
 
+    const intervalDays = Math.max(1, Number(instance?.auto_rag_sync_interval_days || 7));
+    const scheduleEnabled = instance?.auto_rag_sync_enabled !== false;
+    const refSyncIso = instance?.last_auto_rag_sync_at || instance?.last_knowledge_analyzed_at || null;
+    const computedNextIso = instance?.next_auto_rag_sync_at || (
+        refSyncIso ? new Date(Date.parse(refSyncIso) + intervalDays * 24 * 60 * 60 * 1000).toISOString() : null
+    );
+
     return {
         instance,
         pendingEligibleCount: Number(pendingEligibleCount || 0),
         activeRun,
         lastCompletedRun,
         linkedDocument: linkedDocument || null,
-        recentRuns: runsList
+        recentRuns: runsList,
+        schedule: {
+            enabled: scheduleEnabled,
+            scope: instance?.auto_rag_sync_scope === 'global' ? 'global' : (linkedDocument && linkedDocument.instance_id === null ? 'global' : 'inbox'),
+            intervalDays,
+            lastAutoSyncAt: instance?.last_auto_rag_sync_at || null,
+            nextAutoSyncAt: computedNextIso
+        }
     };
 }
 

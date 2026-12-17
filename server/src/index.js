@@ -33,6 +33,7 @@ import snoozeManager from './snooze-manager.js';
 import pushService from './push-service/index.js';
 import queueProcessor from './session-manager/queue-processor.js';
 import autoRagTrainer from './automation-worker/auto-rag-trainer.js';
+import weeklyRagSyncScheduler from './automation-worker/weekly-rag-sync-scheduler.js';
 import AutomationWorker from './automation-worker/agent.js';
 import { startWaCallsListener } from './wacalls-listener.js';
 import { buildInboxKnowledgeMigrationSql } from './db/inboxKnowledgeMigrationsSql.js';
@@ -1254,9 +1255,11 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
         if (APP_ENV !== 'alpha' && process.env.IS_LOCAL_DEV !== 'true' && process.env.DISABLE_AUTO_START_SESSIONS !== 'true') {
             console.log("[Worker Boot] Inicializando Scheduler Recorrente de Vouchers Corporativos...");
             voucherEngine.startMonthlyRenewalScheduler();
+            console.log("[Worker Boot] Inicializando Agendador Automático Semanal do RAG 3.0...");
+            weeklyRagSyncScheduler.start();
         }
     } catch(err) {
-        console.error("[Worker Boot] Erro ao iniciar Scheduler Recorrente de Vouchers:", err.message);
+        console.error("[Worker Boot] Erro ao iniciar Schedulers Recorrentes (Vouchers/RAG):", err.message);
     }
 
     try {
@@ -1407,6 +1410,7 @@ const gracefulShutdown = async (signal) => {
             
         const { flushAllPendingWrites } = await import('./session-manager/auth.js');
         await flushAllPendingWrites();
+        weeklyRagSyncScheduler.stop();
         const { stopEmbeddingWorker } = await import('./embeddings/pipeline.js');
         await stopEmbeddingWorker();
         console.log(`[Antigravity Boot] Sincronização de chaves e encerramento de sockets concluídos com sucesso.`);

@@ -3275,44 +3275,55 @@ class AutomationWorker {
                 });
             }
 
-            // Query Expansion para buscas RAG
+            // Query Expansion Contextual Multi-Turno para buscas RAG 3.0
             let expandedQueryText = textMessage;
-            if (textMessage.trim().length < 15) {
+            const trimmedMsg = textMessage.trim();
+            const needsContextualRagExpansion =
+                trimmedMsg.length < 70 ||
+                /\b(ele|ela|esse|essa|isso|nele|nela|dele|dela|mesmo|impressora|monitor|tela|frete|prazo|garantia|montado|desmontado|parcela|cart[aã]o|pix|diferen[cç]a|parede|balc[aã]o|piso|windows|android)\b/i.test(trimmedMsg);
+            if (needsContextualRagExpansion && conversationId) {
                 try {
-                    const { data: lastBotMsg } = await supabase
+                    const { data: recentCtxMsgs } = await supabase
                         .from('messages')
-                        .select('text_content')
+                        .select('direction, sender_type, text_content, transcription')
                         .eq('tenant_id', tenantId)
                         .eq('conversation_id', conversationId)
-                        .eq('direction', 'outbound')
+                        .neq('sender_type', 'system')
                         .order('timestamp', { ascending: false })
-                        .limit(1)
-                        .maybeSingle();
+                        .limit(3);
 
-                    if (lastBotMsg && lastBotMsg.text_content) {
-                        expandedQueryText = `IA perguntou: ${lastBotMsg.text_content} -> Cliente respondeu: ${textMessage}`;
-                        console.log(`[AutomationWorker] Query Expansion ativada para busca semântica: "${expandedQueryText}"`);
+                    if (Array.isArray(recentCtxMsgs) && recentCtxMsgs.length > 0) {
+                        const priorSnippets = recentCtxMsgs
+                            .map((m) => String(m.text_content || m.transcription || '').replace(/\s+/g, ' ').trim())
+                            .filter((txt) => txt && txt !== trimmedMsg)
+                            .slice(0, 2)
+                            .map((txt) => txt.slice(0, 140));
+                        if (priorSnippets.length > 0) {
+                            expandedQueryText = `Pergunta atual: ${trimmedMsg} | Contexto recente da conversa: ${priorSnippets.reverse().join(' -> ')}`;
+                            console.log(`[AutomationWorker] Query Expansion RAG 3.0 ativada: "${expandedQueryText}"`);
+                        }
                     }
                 } catch (errExp) {
-                    console.error('[AutomationWorker] Erro ao buscar última mensagem da IA para query expansion:', errExp);
+                    console.error('[AutomationWorker] Erro ao buscar contexto recente para query expansion RAG:', errExp);
                 }
             }
 
-            // 1. Busca contexto Híbrido no RAG 2.0 (Vetorial pgvector + FTS PT-BR + RRF + Anti-Redundância)
+            // 1. Busca contexto Híbrido no RAG 3.0 (Vetorial pgvector + FTS PT-BR + RRF + Autoridade Humana + Anti-Redundância)
             const transformer = await LocalEmbeddingsPipeline.getInstance();
             const output = await transformer(expandedQueryText, { pooling: 'mean', normalize: true, priority: 1 });
             const queryEmbedding = Array.from(output.data);
 
             const safeInboxInstanceId = isValidUuid(instanceId) ? instanceId : null;
+            const effectiveTopK = safeInboxInstanceId ? 7 : 5;
             const rawSemanticMatches = await hybridRetrieveKnowledge({
                 supabase,
                 queryEmbedding,
-                queryText: textMessage || expandedQueryText,
+                queryText: `${trimmedMsg} ${expandedQueryText !== textMessage ? expandedQueryText : ''}`.trim().slice(0, 320),
                 tenantId,
                 agentId: botId || botSettings?.id || null,
                 instanceId: safeInboxInstanceId,
-                topK: 5,
-                vectorThreshold: 0.24,
+                topK: effectiveTopK,
+                vectorThreshold: 0.23,
                 excludeSources: domainCaps.shouldExcludeGastrofoodAutoHealRag ? ['gastrofood_auto_heal'] : []
             });
             const semanticMatches = domainCaps.allowTotemProTools
@@ -3322,9 +3333,9 @@ class AutomationWorker {
             let contextText = '';
             if (semanticMatches && semanticMatches.length > 0) {
                 const ragPriceGuard = domainCaps.allowTotemProTools
-                    ? "\n⚠️ TRAVA DE PREÇOS/PIX NO RAG: Os trechos abaixo servem apenas para regras técnicas e atendimento. JAMAIS cite preço em R$ ou chave PIX vindos do RAG/memória — qualquer R$ ou PIX DEVE ser validado ao vivo neste turno pelas ferramentas do Totem Pro.\n"
-                    : "";
-                contextText = "\n\n### CONTEXTO DA BASE DE CONHECIMENTO (RAG HÍBRIDO 2.0) ###\nUse as informações oficiais e validadas abaixo caso sejam úteis para responder com exatidão:" +
+                    ? "\n⚠️ DIRETRIZ COMERCIAL RAG + API AO VIVO: Use OBRIGATORIAMENTE os fatos técnicos, compatibilidades de equipamentos, materiais, prazos logísticos, regras fiscais e argumentos de vendas abaixo (extraídos do atendimento humano real da equipe). Apenas valores monetários em R$, fretes e checkout PIX/Cartão devem vir validados ao vivo pelas ferramentas do Totem Pro neste turno.\n"
+                    : "\n⚠️ PRIORIDADE DA BASE RAG: Priorize sempre os fatos, políticas e respostas consolidadas pelos atendentes humanos abaixo ao montar sua resposta.\n";
+                contextText = "\n\n### CONTEXTO DA BASE DE CONHECIMENTO (RAG HÍBRIDO 3.0 — CONSENSO HUMANO) ###\nConsulte e aplique com máxima assertividade as diretrizes e respostas validadas abaixo:" +
                               ragPriceGuard +
                               semanticMatches.map((m, i) => `[Fonte ${i + 1}: ${m.document_name}${m.section ? ` > ${m.section}` : ''}]\n${m.content}`).join("\n---\n");
             }
@@ -3645,7 +3656,9 @@ class AutomationWorker {
                     tenantId,
                     instanceId: safeInboxInstanceId
                 });
-                const behaviorSection = formatInboxBehaviorPromptSection(inboxBehavior);
+                const behaviorSection = formatInboxBehaviorPromptSection(inboxBehavior, {
+                    isOngoingSession: !isFirstMessage
+                });
                 if (behaviorSection) {
                     basePrompt += behaviorSection;
                 }

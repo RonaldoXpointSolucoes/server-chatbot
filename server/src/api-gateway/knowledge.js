@@ -29,7 +29,12 @@ import {
     getInboxAnalysisRun as defaultGetInboxAnalysisRun,
     extractBehaviorProfileSummary
 } from './inbox-knowledge-analyzer.js';
-import { invalidateInboxBehaviorCache as defaultInvalidateBehaviorCache } from '../automation-worker/inbox-behavior-cache.js';
+import {
+    computeNextWeeklyRagSyncIso
+} from '../automation-worker/weekly-rag-sync-scheduler.js';
+import {
+    invalidateInboxBehaviorCache as defaultInvalidateBehaviorCache
+} from '../automation-worker/inbox-behavior-cache.js';
 import {
     encryptGeminiKey,
     decryptGeminiKey,
@@ -721,6 +726,61 @@ router.post('/inbox-analyze/:instanceId/start', async (req, res) => {
         }
 
         return res.status(202).json({ ok: true, run: result.run });
+    } catch (e) {
+        return res.status(e.statusCode || 500).json({ error: e.message });
+    }
+});
+
+router.patch('/inbox-analyze/:instanceId/schedule', async (req, res) => {
+    try {
+        const tenant_id = req.headers['x-tenant-id'] || req.body?.tenant_id;
+        const instanceId = req.params.instanceId;
+        if (!tenant_id) return res.status(400).json({ error: 'x-tenant-id required' });
+        if (!isValidUuid(tenant_id) || !isValidUuid(instanceId)) {
+            return res.status(400).json({ error: 'tenantId e instanceId válidos (UUID) são obrigatórios.' });
+        }
+
+        const enabled = req.body?.enabled !== false;
+        const targetScope = req.body?.targetScope === 'global' ? 'global' : 'inbox';
+        const intervalDays = Math.max(1, Math.min(30, Number(req.body?.intervalDays) || 7));
+
+        const { data: inst, error: seekErr } = await supabase
+            .from('whatsapp_instances')
+            .select('id, last_knowledge_analyzed_at, last_auto_rag_sync_at, next_auto_rag_sync_at')
+            .eq('id', instanceId)
+            .eq('tenant_id', tenant_id)
+            .maybeSingle();
+
+        if (seekErr && !/column/i.test(String(seekErr.message || ''))) throw seekErr;
+        if (!inst && !seekErr) return res.status(404).json({ error: 'Caixa de entrada não encontrada.' });
+
+        const refBaseIso = inst?.last_knowledge_analyzed_at || new Date().toISOString();
+        const candidateNextIso = computeNextWeeklyRagSyncIso(refBaseIso, intervalDays);
+        const nextAutoSyncAt = enabled ? candidateNextIso : null;
+
+        const { error: updErr } = await supabase
+            .from('whatsapp_instances')
+            .update({
+                auto_rag_sync_enabled: enabled,
+                auto_rag_sync_scope: targetScope,
+                auto_rag_sync_interval_days: intervalDays,
+                next_auto_rag_sync_at: nextAutoSyncAt
+            })
+            .eq('id', instanceId)
+            .eq('tenant_id', tenant_id);
+
+        if (updErr) throw updErr;
+
+        return res.json({
+            ok: true,
+            schedule: {
+                enabled,
+                scope: targetScope,
+                intervalDays,
+                lastAutoSyncAt: inst?.last_auto_rag_sync_at || null,
+                nextAutoSyncAt
+            }
+        });
     } catch (e) {
         return res.status(e.statusCode || 500).json({ error: e.message });
     }

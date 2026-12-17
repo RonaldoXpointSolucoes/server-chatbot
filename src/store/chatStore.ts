@@ -1181,7 +1181,7 @@ interface ChatState {
   editHumanMessage: (contactId: string, messageId: string, newText: string, instanceName: string) => Promise<void>;
   deleteHumanMessage: (contactId: string, messageId: string, instanceName: string) => Promise<void>;
   forwardMessage: (target: string | any | any[], message: MessageType, instanceName: string) => Promise<void>;
-  sendMediaFromUrl: (contactId: string, mediaUrl: string, mediaType: 'image' | 'video' | 'audio' | 'document', instanceName: string, caption?: string, fileName?: string, responseType?: CannedResponseType) => Promise<void>;
+  sendMediaFromUrl: (contactId: string, mediaUrl: string, mediaType: 'image' | 'video' | 'audio' | 'document', instanceName: string, caption?: string, fileName?: string, responseType?: CannedResponseType, isPtt?: boolean) => Promise<void>;
   uploadAndSendMedia: (
     contactId: string,
     file: File,
@@ -5539,55 +5539,61 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  sendMediaFromUrl: async (contactId, mediaUrl, mediaType, instanceName, caption, fileName, responseType) => {
+  sendMediaFromUrl: async (contactId, mediaUrl, mediaType, instanceName, caption, fileName, responseType, isPtt) => {
     const state = get();
     const preferredInst = getInstanceIdFromContact(contactId) || instanceName || state.activeChannelFilter;
     const contact = findContactByIdAndInstance(state.contacts, contactId, preferredInst);
     if (!contact || !state.tenantInfo) return;
 
-    // Injeção Mágica de Assinatura Síncrona na mídia para evitar atrasos na UI
-    let finalCaption = caption?.trim() ? caption.trim() : '';
+    const effectiveIsPtt = Boolean(
+      isPtt ?? (mediaType === 'audio' && /\bptt\b|scheduled_ptt/i.test(`${fileName || ''} ${mediaUrl || ''}`))
+    );
 
-    try {
-      const currentUserEmail = localStorage.getItem('current_user_email') || sessionStorage.getItem('current_user_email');
-      if (currentUserEmail) {
-        let agent = state.agents.find(a => a.email && a.email.toLowerCase() === currentUserEmail.toLowerCase());
-        let useSignature = false;
-        let signature = '';
+    // Injeção Mágica de Assinatura Síncrona na mídia para evitar atrasos na UI (exceto em notas de voz PTT)
+    let finalCaption = effectiveIsPtt ? '' : (caption?.trim() ? caption.trim() : '');
 
-        if (agent) {
-          useSignature = !!agent.use_signature;
-          signature = agent.signature || '';
-        } else {
-          // Fallback síncrono do cache no localStorage
-          useSignature = localStorage.getItem('current_user_use_signature') === 'true';
-          signature = localStorage.getItem('current_user_signature') || '';
+    if (!effectiveIsPtt) {
+      try {
+        const currentUserEmail = localStorage.getItem('current_user_email') || sessionStorage.getItem('current_user_email');
+        if (currentUserEmail) {
+          let agent = state.agents.find(a => a.email && a.email.toLowerCase() === currentUserEmail.toLowerCase());
+          let useSignature = false;
+          let signature = '';
+
+          if (agent) {
+            useSignature = !!agent.use_signature;
+            signature = agent.signature || '';
+          } else {
+            // Fallback síncrono do cache no localStorage
+            useSignature = localStorage.getItem('current_user_use_signature') === 'true';
+            signature = localStorage.getItem('current_user_signature') || '';
+          }
+
+          if (useSignature && signature.trim().length > 0) {
+            finalCaption = finalCaption ? `*${signature}*\n\n${finalCaption}` : `*${signature}*`;
+          }
+
+          // Se o agente não está mapeado no cache local de forma alguma,
+          // disparamos uma query em background para popular o localStorage para futuros envios.
+          if (!agent && !signature && state.tenantInfo) {
+            supabase.from('tenant_users')
+              .select('use_signature, signature')
+              .eq('email', currentUserEmail)
+              .eq('tenant_id', state.tenantInfo.id)
+              .limit(1)
+              .maybeSingle()
+              .then(({ data: agentData }) => {
+                if (agentData) {
+                  localStorage.setItem('current_user_signature', agentData.signature || '');
+                  localStorage.setItem('current_user_use_signature', String(!!agentData.use_signature));
+                }
+              })
+              .catch(e => console.warn('[sendMediaFromUrl] Falha ao recuperar assinatura em background:', e));
+          }
         }
-
-        if (useSignature && signature.trim().length > 0) {
-          finalCaption = finalCaption ? `*${signature}*\n\n${finalCaption}` : `*${signature}*`;
-        }
-
-        // Se o agente não está mapeado no cache local de forma alguma,
-        // disparamos uma query em background para popular o localStorage para futuros envios.
-        if (!agent && !signature && state.tenantInfo) {
-          supabase.from('tenant_users')
-            .select('use_signature, signature')
-            .eq('email', currentUserEmail)
-            .eq('tenant_id', state.tenantInfo.id)
-            .limit(1)
-            .maybeSingle()
-            .then(({ data: agentData }) => {
-              if (agentData) {
-                localStorage.setItem('current_user_signature', agentData.signature || '');
-                localStorage.setItem('current_user_use_signature', String(!!agentData.use_signature));
-              }
-            })
-            .catch(e => console.warn('[sendMediaFromUrl] Falha ao recuperar assinatura em background:', e));
-        }
+      } catch (e) {
+        console.warn("Erro ao injetar assinatura síncrona na midia por URL:", e);
       }
-    } catch (e) {
-      console.warn("Erro ao injetar assinatura síncrona na midia por URL:", e);
     }
 
     // 1) Otimistic render - Criamos a bolha de mensagem simulando carregamento
@@ -5649,7 +5655,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       let mimetype = 'application/octet-stream';
       if (mediaType === 'video') mimetype = 'video/mp4';
       else if (mediaType === 'image') mimetype = 'image/jpeg';
-      else if (mediaType === 'audio') mimetype = 'audio/ogg';
+      else if (mediaType === 'audio') {
+        const lowerRef = `${fileName || ''} ${mediaUrl || ''}`.toLowerCase();
+        if (lowerRef.includes('.mp3')) mimetype = 'audio/mpeg';
+        else if (lowerRef.includes('.wav')) mimetype = 'audio/wav';
+        else if (lowerRef.includes('.m4a') || lowerRef.includes('.mp4')) mimetype = 'audio/mp4';
+        else if (lowerRef.includes('.aac')) mimetype = 'audio/aac';
+        else mimetype = 'audio/ogg; codecs=opus';
+      }
       else if (mediaType === 'document') mimetype = 'application/pdf';
 
       // Preserva o nome do arquivo original se enviado, higienizando-o de caracteres especiais
@@ -5657,7 +5670,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         ? fileName.replace(/[^a-zA-Z0-9.\-_]/g, '_')
         : `canned_media_${Date.now()}`;
 
-      console.log(`[sendMediaFromUrl] Disparando webhook para URL: ${mediaUrl} com nome: ${cleanFileName} e responseType: ${responseType || 'STANDARD'}`);
+      console.log(`[sendMediaFromUrl] Disparando webhook para URL: ${mediaUrl} com nome: ${cleanFileName}, ptt: ${effectiveIsPtt} e responseType: ${responseType || 'STANDARD'}`);
 
       let data: any = null;
       let mediaError: any = null;
@@ -5679,7 +5692,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             caption: finalCaption,
             mediaUrl: mediaUrl,
             fileName: cleanFileName,
-            ptt: false,
+            ptt: effectiveIsPtt,
             responseType: responseType || 'STANDARD'
           }),
           signal: controller.signal
@@ -5756,10 +5769,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
               tenant_id: state.tenantInfo.id,
               instance_id: resolvedInstanceId,
               chat_jid: jid,
-              message_type: mediaType,
+              message_type: 'media',
               body: finalCaption,
               media_url: mediaUrl,
-              options: { clientMessageId: urlMediaClientMsgId },
+              options: {
+                clientMessageId: urlMediaClientMsgId,
+                messageType: mediaType,
+                mimetype,
+                fileName: cleanFileName,
+                ptt: effectiveIsPtt
+              },
               status: 'pending',
               priority: 1
             }, { onConflict: 'id', ignoreDuplicates: true });

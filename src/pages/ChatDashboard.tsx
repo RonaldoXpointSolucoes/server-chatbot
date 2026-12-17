@@ -15279,7 +15279,7 @@ export default function ChatDashboard() {
         </div>
       )}
 
-      {tenantInfo?.id && (() => {
+      {tenantInfo?.id && isScheduleMessageModalOpen && (() => {
         const targetContactForSchedule = scheduleContactOverride || activeChat;
         return (
           <ScheduleMessageModal

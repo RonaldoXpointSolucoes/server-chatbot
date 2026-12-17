@@ -1,14 +1,14 @@
 export const INBOX_ANALYSIS_STAGES = [
-    { stage: 1, title: 'Recorte de Autoria & Canal', desc: 'Filtra somente mensagens cliente/atendente humano (ignora bot e sistema)' },
+    { stage: 1, title: 'Autoridade Humana & Multimodal', desc: 'Prioriza atendente humano soberano, lê PDFs/áudios/fotos e subordina contexto IA' },
     { stage: 2, title: 'Higiene de Protocolo', desc: 'Remove assinaturas *Nome:*, reações e mídias sem conteúdo' },
-    { stage: 3, title: 'Entropia & Micro-Conversas', desc: 'Descarta cumprimentos fáticos e conversas vazias' },
-    { stage: 4, title: 'Deduplicação & Recorrência', desc: 'Ranqueia padrões frequentes e recentes (até 10 lotes)' },
+    { stage: 3, title: 'Entropia & Intervenções', desc: 'Descarta ruído fático e prioriza correções humanas sobre a IA' },
+    { stage: 4, title: 'Clusters Multi-Agente', desc: 'Agrupa perguntas iguais respondidas por vários humanos para consenso' },
     { stage: 5, title: 'Escudo LGPD Corporativo', desc: 'Mascara CPFs/endereços de clientes preservando dados oficiais da loja' },
-    { stage: 6, title: 'Extração Semântica Map', desc: 'Gemini 2.5 Flash destila tom de voz, regras, FAQs e vendas' },
-    { stage: 7, title: 'Reescrita & Síntese Reduce', desc: 'Consolida contradições e reescreve em Markdown estratégico' },
-    { stage: 8, title: 'Anti-Conflito ERP & RAG', desc: 'Protege cardápio ERP e evita duplicidade com documentos existentes' },
+    { stage: 6, title: 'Extração Semântica Map', desc: 'Destila tom humano, regras técnicas, FAQs, objeções e erros superados' },
+    { stage: 7, title: 'Consenso & Síntese Reduce', desc: 'Une a melhor resposta humana, preserva contextos distintos e corrige erros antigos' },
+    { stage: 8, title: 'Anti-Conflito ERP & RAG', desc: 'Protege preços dinâmicos ao vivo e evita duplicidade com documentos ativos' },
     { stage: 9, title: 'Auditoria Pós-LLM', desc: 'Segunda barreira determinística contra lixo residual e PII' },
-    { stage: 10, title: 'Merge & Vetorização 384-d', desc: 'Grava na base isolada da caixa e avança checkpoint temporal' }
+    { stage: 10, title: 'Auto-Cura & Vetorização 384-d', desc: 'Substitui chunks obsoletos, desduplica vetores e agenda ciclo semanal' }
 ];
 
 const ACTIVE_STATUS_SET = new Set(['queued', 'collecting', 'scanning', 'filtering', 'synthesizing', 'vectorizing']);
@@ -168,6 +168,11 @@ export function normalizeRunStats(raw = null) {
     const droppedProtocolNoise = Number(s.droppedProtocolNoise || 0);
     const droppedLowEntropyTurns = Number(s.droppedLowEntropyTurns || 0);
     const postLlmRejectedItems = Number(s.postLlmRejectedItems || 0);
+    const deduplicatedAgainstExistingRag = Number(s.deduplicatedAgainstExistingRag || 0);
+    const skippedDuplicateChunks = Number(s.skippedDuplicateChunks || 0);
+    const supersededChunksRemoved = Number(s.supersededChunksRemoved || 0);
+    const duplicateChunksRemoved = Number(s.duplicateChunksRemoved || 0);
+    const legacyDocsPurged = Number(s.legacyDocsPurged || 0);
 
     return {
         rawMessagesRead: Number(s.rawMessagesRead || 0),
@@ -175,6 +180,12 @@ export function normalizeRunStats(raw = null) {
         droppedProtocolNoise,
         totalConversations: Number(s.totalConversations || 0),
         keptSubstantiveConversations: Number(s.keptSubstantiveConversations || 0),
+        humanOverrideConversations: Number(s.humanOverrideConversations || 0),
+        multiAgentConsensusClusters: Number(s.multiAgentConsensusClusters || 0),
+        supersededFactsDetected: Number(s.supersededFactsDetected || 0),
+        supersededChunksRemoved,
+        duplicateChunksRemoved,
+        legacyDocsPurged,
         droppedLowEntropyTurns,
         droppedEmptyConversations: Number(s.droppedEmptyConversations || 0),
         deduplicatedPatternsCount: Number(s.deduplicatedPatternsCount || 0),
@@ -183,10 +194,66 @@ export function normalizeRunStats(raw = null) {
         mapBatchesTotal: Number(s.mapBatchesTotal || 0),
         mapBatchesCompleted: Number(s.mapBatchesCompleted || 0),
         mapExtractedFactsCount: Number(s.mapExtractedFactsCount || 0),
-        deduplicatedAgainstExistingRag: Number(s.deduplicatedAgainstExistingRag || 0),
+        deduplicatedAgainstExistingRag,
         postLlmRejectedItems,
         finalChunksCount: Number(s.finalChunksCount || 0),
-        skippedDuplicateChunks: Number(s.skippedDuplicateChunks || 0),
-        totalNoiseBlocked: droppedProtocolNoise + droppedLowEntropyTurns + postLlmRejectedItems
+        skippedDuplicateChunks,
+        totalNoiseBlocked: droppedProtocolNoise + droppedLowEntropyTurns + postLlmRejectedItems,
+        totalAutoHealedAndDeduplicated:
+            supersededChunksRemoved +
+            duplicateChunksRemoved +
+            deduplicatedAgainstExistingRag +
+            skippedDuplicateChunks +
+            legacyDocsPurged
+    };
+}
+
+export function formatWeeklyScheduleSummary(schedule = null, timeZone = 'America/Sao_Paulo') {
+    const enabled = schedule ? schedule.enabled !== false : true;
+    const scope = schedule?.scope === 'global' ? 'global' : 'inbox';
+    const intervalDays = Math.max(1, Number(schedule?.intervalDays || 7));
+
+    const formatIso = (iso) => {
+        if (!iso) return null;
+        const dt = new Date(iso);
+        if (Number.isNaN(dt.getTime())) return null;
+        return new Intl.DateTimeFormat('pt-BR', {
+            timeZone,
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit'
+        }).format(dt).replace(', ', ' às ');
+    };
+
+    const nextFormatted = formatIso(schedule?.nextAutoSyncAt);
+    const lastFormatted = formatIso(schedule?.lastAutoSyncAt);
+
+    if (!enabled) {
+        return {
+            enabled: false,
+            scope,
+            intervalDays,
+            statusText: 'Automação Semanal Pausada',
+            nextSyncText: 'A base só será atualizada quando você clicar manualmente.',
+            lastAutoSyncText: lastFormatted ? `Última execução automática: ${lastFormatted}` : null
+        };
+    }
+
+    const nextMs = schedule?.nextAutoSyncAt ? Date.parse(schedule.nextAutoSyncAt) : NaN;
+    const isDueSoon = Number.isFinite(nextMs) && nextMs <= Date.now();
+
+    return {
+        enabled: true,
+        scope,
+        intervalDays,
+        statusText: `Atualização Automática Semanal Ativa (a cada ${intervalDays} dias)`,
+        nextSyncText: isDueSoon
+            ? 'Ciclo semanal elegível — será processado automaticamente pelo agendador de background.'
+            : nextFormatted
+                ? `Próxima sincronização automática prevista: ${nextFormatted}`
+                : 'Agendada automaticamente a cada 7 dias após a análise.',
+        lastAutoSyncText: lastFormatted ? `Última sincronização automática: ${lastFormatted}` : null
     };
 }

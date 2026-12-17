@@ -19,7 +19,12 @@ export function buildInboxKnowledgeMigrationSql() {
           ALTER TABLE IF EXISTS public.whatsapp_instances
             ADD COLUMN IF NOT EXISTS last_knowledge_analyzed_at timestamp with time zone NULL,
             ADD COLUMN IF NOT EXISTS last_knowledge_document_id uuid NULL,
-            ADD COLUMN IF NOT EXISTS last_knowledge_run_id uuid NULL;
+            ADD COLUMN IF NOT EXISTS last_knowledge_run_id uuid NULL,
+            ADD COLUMN IF NOT EXISTS auto_rag_sync_enabled boolean NOT NULL DEFAULT true,
+            ADD COLUMN IF NOT EXISTS auto_rag_sync_scope text NOT NULL DEFAULT 'inbox',
+            ADD COLUMN IF NOT EXISTS auto_rag_sync_interval_days integer NOT NULL DEFAULT 7,
+            ADD COLUMN IF NOT EXISTS last_auto_rag_sync_at timestamp with time zone NULL,
+            ADD COLUMN IF NOT EXISTS next_auto_rag_sync_at timestamp with time zone NULL;
 
           CREATE TABLE IF NOT EXISTS public.inbox_knowledge_runs (
             id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -80,10 +85,18 @@ export function buildInboxKnowledgeMigrationSql() {
           )
           LANGUAGE plpgsql
           AS $$
+          DECLARE
+            v_has_ready_docs boolean := false;
           BEGIN
             PERFORM set_config('hnsw.iterative_scan', 'relaxed_order', true);
-            PERFORM set_config('hnsw.ef_search', '64', true);
-            PERFORM set_config('hnsw.max_scan_tuples', '5000', true);
+            PERFORM set_config('hnsw.ef_search', '96', true);
+            PERFORM set_config('hnsw.max_scan_tuples', '8000', true);
+
+            SELECT EXISTS (
+              SELECT 1 FROM public.knowledge_documents d
+              WHERE d.tenant_id = p_tenant_id AND d.status = 'ready'
+            ) INTO v_has_ready_docs;
+
             RETURN QUERY
             WITH top_k AS (
               SELECT
@@ -96,11 +109,14 @@ export function buildInboxKnowledgeMigrationSql() {
               FROM public.knowledge_chunks kc
               INNER JOIN public.knowledge_documents kd ON kd.id = kc.document_id
               WHERE kc.tenant_id = p_tenant_id
-                AND kd.status IN ('ready', 'processed')
+                AND (
+                  kd.status = 'ready'
+                  OR (kd.status = 'processed' AND (NOT v_has_ready_docs OR kd.name <> 'Auto-Aprendizado Dinâmico (Conversas)'))
+                )
                 AND (p_agent_id IS NULL OR kc.agent_id IS NULL OR kc.agent_id = p_agent_id)
                 AND (p_instance_id IS NULL OR kc.instance_id IS NULL OR kc.instance_id = p_instance_id)
               ORDER BY kc.embedding <=> query_embedding ASC
-              LIMIT GREATEST(match_count * 2, 24)
+              LIMIT GREATEST(match_count * 3, 36)
             )
             SELECT
               top_k.id,
@@ -148,10 +164,16 @@ export function buildInboxKnowledgeMigrationSql() {
             v_plain text;
             v_terms text[];
             v_or_tsq tsquery;
+            v_has_ready_docs boolean := false;
           BEGIN
             PERFORM set_config('hnsw.iterative_scan', 'relaxed_order', true);
-            PERFORM set_config('hnsw.ef_search', '64', true);
-            PERFORM set_config('hnsw.max_scan_tuples', '5000', true);
+            PERFORM set_config('hnsw.ef_search', '96', true);
+            PERFORM set_config('hnsw.max_scan_tuples', '8000', true);
+
+            SELECT EXISTS (
+              SELECT 1 FROM public.knowledge_documents d
+              WHERE d.tenant_id = p_tenant_id AND d.status = 'ready'
+            ) INTO v_has_ready_docs;
 
             v_trimmed_query := left(coalesce(query_text, ''), 240);
             v_plain := coalesce(plainto_tsquery('portuguese', v_trimmed_query)::text, '');
@@ -184,11 +206,14 @@ export function buildInboxKnowledgeMigrationSql() {
               FROM public.knowledge_chunks kc
               INNER JOIN public.knowledge_documents kd ON kd.id = kc.document_id
               WHERE kc.tenant_id = p_tenant_id
-                AND kd.status IN ('ready', 'processed')
+                AND (
+                  kd.status = 'ready'
+                  OR (kd.status = 'processed' AND (NOT v_has_ready_docs OR kd.name <> 'Auto-Aprendizado Dinâmico (Conversas)'))
+                )
                 AND (p_agent_id IS NULL OR kc.agent_id IS NULL OR kc.agent_id = p_agent_id)
                 AND (p_instance_id IS NULL OR kc.instance_id IS NULL OR kc.instance_id = p_instance_id)
               ORDER BY kc.embedding <=> query_embedding ASC
-              LIMIT GREATEST(match_count * 2, 24)
+              LIMIT GREATEST(match_count * 3, 36)
             ),
             vector_hits AS (
               SELECT
@@ -209,12 +234,15 @@ export function buildInboxKnowledgeMigrationSql() {
               FROM public.knowledge_chunks kc
               INNER JOIN public.knowledge_documents kd ON kd.id = kc.document_id
               WHERE kc.tenant_id = p_tenant_id
-                AND kd.status IN ('ready', 'processed')
+                AND (
+                  kd.status = 'ready'
+                  OR (kd.status = 'processed' AND (NOT v_has_ready_docs OR kd.name <> 'Auto-Aprendizado Dinâmico (Conversas)'))
+                )
                 AND (p_agent_id IS NULL OR kc.agent_id IS NULL OR kc.agent_id = p_agent_id)
                 AND (p_instance_id IS NULL OR kc.instance_id IS NULL OR kc.instance_id = p_instance_id)
                 AND v_or_tsq IS NOT NULL
                 AND to_tsvector('portuguese', coalesce(kc.content, '')) @@ v_or_tsq
-              LIMIT 200
+              LIMIT 240
             ),
             lexical_hits AS (
               SELECT
@@ -222,7 +250,7 @@ export function buildInboxKnowledgeMigrationSql() {
                 row_number() OVER (ORDER BY lc.l_rank_raw DESC) AS l_rank
               FROM lexical_candidates lc
               ORDER BY lc.l_rank_raw DESC
-              LIMIT GREATEST(match_count * 2, 24)
+              LIMIT GREATEST(match_count * 3, 36)
             ),
             combined AS (
               SELECT
@@ -237,8 +265,9 @@ export function buildInboxKnowledgeMigrationSql() {
                 (
                   coalesce(1.0 / (40.0 + v.v_rank), 0.0) +
                   coalesce(1.25 / (40.0 + l.l_rank), 0.0) +
-                  (coalesce(v.v_sim, 0.0) * 0.04) +
-                  (CASE WHEN p_instance_id IS NOT NULL AND coalesce(v.instance_id, l.instance_id) = p_instance_id THEN 0.012 ELSE 0.0 END)
+                  (coalesce(v.v_sim, 0.0) * 0.045) +
+                  (CASE WHEN p_instance_id IS NOT NULL AND coalesce(v.instance_id, l.instance_id) = p_instance_id THEN 0.018 ELSE 0.0 END) +
+                  (CASE WHEN coalesce(v.metadata->>'source', l.metadata->>'source', '') IN ('inbox_deep_analyzer', 'totem_pro_catalog_sync', 'corrections_system') THEN 0.014 ELSE 0.0 END)
                 )::double precision AS rrf_score
               FROM vector_hits v
               FULL OUTER JOIN lexical_hits l ON v.id = l.id

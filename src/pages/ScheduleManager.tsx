@@ -30,6 +30,7 @@ import {
 import { supabase } from '../services/supabase';
 import { ScheduleMessageModal, ScheduledMessageRow } from '../components/modals/ScheduleMessageModal';
 import { formatScheduledShortPtBr, formatScheduledCountdownPtBr } from '../utils/scheduledMessagesUtils.mjs';
+import { formatScheduledItemPreview } from '../utils/scheduledAudioUtils.mjs';
 import { 
   format, 
   isToday, 
@@ -699,8 +700,16 @@ export function ScheduleManager() {
                     📅 {formatScheduledShortPtBr(item.scheduled_at)}
                   </div>
                   <p className="text-[11px] text-slate-300 line-clamp-2 leading-snug">
-                    “{item.message_text}”
+                    {formatScheduledItemPreview(item)}
                   </p>
+                  {item.media_url && String(item.media_type).toLowerCase() === 'audio' && (
+                    <audio
+                      controls
+                      preload="none"
+                      src={item.media_url}
+                      className="h-7 w-full mt-1"
+                    />
+                  )}
                   <div className="flex items-center justify-end gap-1.5 pt-1">
                     <button
                       type="button"

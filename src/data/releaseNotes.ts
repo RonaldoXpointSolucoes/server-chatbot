@@ -712,6 +712,121 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.8.8',
+    date: '2026-12-17',
+    summary:
+      'Motor RAG 3.0 Soberania Humana & Automação Semanal 7d (Consenso Multi-Agentes, Auto-Correção de Erros/Duplicidades e Expansão Contextual na Caixa Comercial) + Agendamento de Voz PTT & Texto + Áudio (App v8.8.8 / Server v8.6.0)',
+    notes: [
+      {
+        id: 'v8-8-8-rag-v3-human-sovereignty-consensus-weekly-sync',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Motor RAG 3.0: Soberania do Agente Humano, Consenso entre Atendentes, Auto-Correção/Desduplicação e Sincronização Semanal Automática (7d)',
+        description:
+          'Revoluciona o botão "Sincronizar Conversas no RAG" (Server v8.6.0): prioriza soberanamente as respostas de agentes humanos (+35 pts quando corrigem a IA) e absorve PDFs/áudios/fotos; agrupa perguntas equivalentes respondidas por diferentes atendentes para sintetizar a resposta padrão-ouro preservando variações de contexto (ex.: Apenas Gabinete vs. Kit Completo); identifica fatos antigos corrigidos (superseded_facts), remove chunks contraditórios ou duplicados por hash/cosseno vetorial dentro da caixa e agenda atualização incremental automática a cada 7 dias.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Base de Conhecimento IA • RAG 3.0 por Caixa & Automação Semanal',
+          purpose:
+            'Transformar o atendimento real dos seus consultores humanos na fonte soberana de verdade da IA de cada caixa (como a Comercial X-Point), unificando as melhores respostas da equipe, limpando informações antigas ou duplicadas do banco vetorial e mantendo a base atualizada automaticamente toda semana.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) ➔ Seção "Todas as conversas"',
+            '2. Passe o mouse sobre a caixa desejada (ex.: Comercial X-Point) e clique no menu de 3 pontinhos (⋮)',
+            '3. Clique na opção "🧠 Sincronizar Conversas no RAG"',
+            '4. No painel aberto, escolha o escopo (Isolado desta Caixa ou Global), confira o card "Semanal Ativo (7d)" e clique em "Sincronizar Novas Conversas"'
+          ],
+          howToTest: [
+            '1. No Chat ao Vivo (/chat), abra o menu (⋮) da caixa Comercial X-Point e clique em "Sincronizar Conversas no RAG".',
+            '2. Verifique o card "Atualização Automática Semanal Ativa (a cada 7 dias)" e teste alternar o botão "Semanal Ativo (7d)" caso deseje pausar ou reativar.',
+            '3. Inicie uma sincronização e acompanhe em tempo real os contadores de "Humano Soberano", "Consenso Agentes", "Erros/Duplic. Limpos" e "Vetores RAG 3.0" até 100%.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Menu da Caixa (⋮) ➔ Sincronizar Conversas no RAG',
+            contextElements: [
+              '🤖 Ativar Robô I.A nesta Caixa',
+              '▶️ Despausar Clientes desta Caixa',
+              '🔕 Silenciar Notificações'
+            ],
+            targetButtonLabel: '🧠 Sincronizar Conversas no RAG 👆 Clique Aqui',
+            targetButtonPosition:
+              'Menu suspenso (⋮) ao lado do nome da caixa de WhatsApp na coluna lateral esquerda do Chat ao Vivo',
+            visualPreviewVariant: 'chat-history-sync'
+          },
+          quickAction: {
+            label: 'Abrir Chat ao Vivo (Menu das Caixas)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v8-8-8-scheduled-voice-ptt-and-text-plus-audio',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Agendamento de Nota de Voz Gravada (PTT Nativo Ogg Opus) e Disparo Coordenado Texto + Áudio',
+        description:
+          'Permite gravar áudio direto pelo microfone ou anexar mídia no modal de Agendamento com remux automático WebM Opus para RFC 7845 Ogg Opus (nota de voz nativa PTT no WhatsApp), além de suportar agendamento combinado de Texto + Áudio em sequência natural.',
+        guide: {
+          moduleGroup: 'chat-composer',
+          moduleLabel: 'Chat ao Vivo & Agenda • Agendamento de Voz PTT e Texto + Áudio',
+          purpose:
+            'Permitir que os operadores deixem notas de voz humanizadas (PTT nativo com ondas sonoras no WhatsApp) ou combinações de mensagem escrita + áudio agendadas para envio automático na data e hora exatas.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) e abra a conversa do cliente',
+            '2. Acima do campo inferior de digitação, clique na aba "📅 Agendar"',
+            '3. No modal de Agendamento, grave uma nota de voz no botão de microfone (com ou sem texto complementar) e confirme a data/horário'
+          ],
+          howToTest: [
+            '1. Abra uma conversa de teste no Chat ao Vivo (/chat) e clique em "📅 Agendar".',
+            '2. Digite um texto curto, grave um áudio de 3 segundos pelo microfone integrado, ouça a prévia e agende para 1 minuto à frente.',
+            '3. Acompanhe o disparo automático entregando o texto e a nota de voz PTT nativa no WhatsApp do contato.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Barra Inferior ➔ Aba Agendar',
+            contextElements: [
+              '💬 WhatsApp',
+              '✏️ Anotação CRM',
+              '🎙️ Gravar Nota de Voz PTT'
+            ],
+            targetButtonLabel: '📅 Agendar 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra seletora logo acima do campo de digitação na parte inferior da conversa aberta',
+            visualPreviewVariant: 'chat-ptv-video'
+          },
+          quickAction: {
+            label: 'Abrir Conversas para Agendar',
+            route: '/chat',
+            chatAction: 'highlight-composer'
+          }
+        }
+      },
+      {
+        id: 'v8-8-8-commercial-rag-multiturn-and-hnsw-sql-boost',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-300/30',
+        title:
+          'Expansão Contextual Multi-Turno na Caixa Comercial (topK = 7), Neutralização Segura de Preços Históricos e Turbo Vetorial SQL',
+        description:
+          'Enriquece perguntas curtas de continuação com o histórico recente da conversa antes da busca RAG, neutraliza cifras históricas fixas e links etapa=1 em trechos técnicos do Playbook comercial para preservar 100% do conhecimento técnico junto aos preços ao vivo da API Totem Pro, e eleva o índice HNSW (ef_search = 96) ignorando rascunhos legados não curados.'
+      },
+      {
+        id: 'v8-8-8-schedule-modal-session-and-ptt-signature-guard',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title:
+          'Blindagem de Sessão do Modal de Agendamento contra Re-Renders e Envio PTT Limpo sem Assinatura Textual',
+        description:
+          'Impede que atualizações em tempo real do painel limpem o texto digitado ou o áudio gravado enquanto o modal de agendamento estiver aberto e garante envio de notas de voz PTT com mimetype audio/ogg; codecs=opus sem injetar legenda de assinatura.'
+      }
+    ]
+  },
+  {
     version: '8.8.7',
     date: '2026-12-17',
     summary:

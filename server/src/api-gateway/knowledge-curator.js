@@ -448,15 +448,23 @@ export async function fetchAllTenantChunks(supabase, tenantId, includeEmbeddings
     let readyDocIds = null;
     if (options.onlyReadyDocs !== false) {
         try {
-            const { data: readyDocs } = await supabase
+            let docsQuery = supabase
                 .from('knowledge_documents')
                 .select('id, name, status')
-                .eq('tenant_id', tenantId);
+                .eq('tenant_id', tenantId)
+                .eq('status', 'ready');
+            if (typeof docsQuery.order === 'function') {
+                docsQuery = docsQuery.order('created_at', { ascending: false });
+            }
+            if (typeof docsQuery.limit === 'function') {
+                docsQuery = docsQuery.limit(400);
+            }
+            const { data: readyDocs } = await docsQuery;
             if (Array.isArray(readyDocs) && readyDocs.length > 0) {
                 const activeIds = readyDocs
-                    .filter(d => d && d.id && d.name !== 'Auto-Aprendizado Dinâmico (Conversas)' && (d.status === 'ready' || !d.status))
+                    .filter(d => d && d.id && (options.includeAutoLearnedDocs === true || d.name !== 'Auto-Aprendizado Dinâmico (Conversas)') && (d.status === 'ready' || !d.status))
                     .map(d => d.id);
-                if (activeIds.length > 0 && activeIds.length <= 200) {
+                if (activeIds.length > 0 && activeIds.length <= 400) {
                     readyDocIds = activeIds;
                 }
             }
@@ -1414,6 +1422,261 @@ export async function sanitizeTenantKnowledgeBase({ supabase, transformer, tenan
     };
 }
 
+/**
+ * RAG 3.0 Self-Healing Reconciler & Deduplicator:
+ * - Substitui/remove fragmentos antigos ou contraditórios em "Auto-Aprendizado Dinâmico (Conversas)"
+ *   da mesma caixa quando o Playbook curado por consenso humano traz a versão atualizada;
+ * - Desduplica vetores redundantes no escopo compatível (sem nunca tocar em outras caixas);
+ * - Higieniza lotes seguros de documentos legados zumbis (status = 'processed').
+ */
+export async function reconcileAndDeduplicateInboxRag({
+    supabase,
+    tenantId,
+    instanceId = null,
+    authoritativeDocId = null,
+    supersededFacts = [],
+    maxLegacyPurgeDocs = 60
+}) {
+    if (!supabase || !isValidUuid(tenantId)) {
+        return {
+            supersededChunksRemoved: 0,
+            contradictedChunksRemoved: 0,
+            duplicateChunksRemoved: 0,
+            legacyDocsPurged: 0
+        };
+    }
+
+    const safeInstanceId = normalizeUuidOrNull(instanceId);
+    let supersededChunksRemoved = 0;
+    let contradictedChunksRemoved = 0;
+    let duplicateChunksRemoved = 0;
+    let legacyDocsPurged = 0;
+
+    // 1. Limpeza segura e limitada de documentos zumbis legados (status = 'processed' do antigo auto-trainer)
+    try {
+        let legacyQuery = supabase
+            .from('knowledge_documents')
+            .select('id, name, instance_id, status, metadata')
+            .eq('tenant_id', tenantId)
+            .eq('status', 'processed')
+            .eq('name', 'Auto-Aprendizado Dinâmico (Conversas)');
+        if (typeof legacyQuery.limit === 'function') {
+            legacyQuery = legacyQuery.limit(maxLegacyPurgeDocs);
+        }
+        const { data: legacyDocs } = await legacyQuery;
+        const scopedLegacyDocs = (legacyDocs || []).filter(d => {
+            if (!d?.id) return false;
+            if (!safeInstanceId) return !d.instance_id;
+            return !d.instance_id || d.instance_id === safeInstanceId;
+        });
+
+        if (scopedLegacyDocs.length > 0) {
+            const legacyIds = scopedLegacyDocs.map(d => d.id);
+            for (let i = 0; i < legacyIds.length; i += 50) {
+                const slice = legacyIds.slice(i, i + 50);
+                if (typeof supabase.from('knowledge_chunks').delete().in === 'function') {
+                    await supabase.from('knowledge_chunks').delete().in('document_id', slice).eq('tenant_id', tenantId);
+                    await supabase.from('knowledge_documents').delete().in('id', slice).eq('tenant_id', tenantId);
+                } else {
+                    for (const lid of slice) {
+                        await supabase.from('knowledge_chunks').delete().eq('document_id', lid).eq('tenant_id', tenantId);
+                        await supabase.from('knowledge_documents').delete().eq('id', lid).eq('tenant_id', tenantId);
+                    }
+                }
+                legacyDocsPurged += slice.length;
+            }
+        }
+    } catch (legErr) {
+        console.warn('[RagReconciler] Aviso ao limpar documentos legados processed:', legErr?.message || legErr);
+    }
+
+    // 2. Carrega documentos ativos ('ready') do tenant para identificar fontes auto-aprendidas no mesmo escopo
+    let readyDocsQuery = supabase
+        .from('knowledge_documents')
+        .select('id, name, instance_id, status, metadata')
+        .eq('tenant_id', tenantId)
+        .eq('status', 'ready');
+    if (typeof readyDocsQuery.limit === 'function') {
+        readyDocsQuery = readyDocsQuery.limit(400);
+    }
+    const { data: readyDocs } = await readyDocsQuery;
+    const activeDocs = (readyDocs || []).filter(d => {
+        if (!d?.id) return false;
+        if (!safeInstanceId) return !d.instance_id;
+        return d.instance_id === safeInstanceId;
+    });
+
+    if (activeDocs.length === 0) {
+        return {
+            supersededChunksRemoved,
+            contradictedChunksRemoved,
+            duplicateChunksRemoved,
+            legacyDocsPurged
+        };
+    }
+
+    // Busca chunks dos documentos deste escopo específico
+    const docIds = activeDocs.map(d => d.id);
+    let scopedChunks = [];
+    let chQuery = supabase
+        .from('knowledge_chunks')
+        .select('id, document_id, instance_id, chunk_index, content, metadata, embedding')
+        .eq('tenant_id', tenantId);
+    if (typeof chQuery.in === 'function') {
+        chQuery = chQuery.in('document_id', docIds);
+    }
+    const { data: loadedChunks } = await chQuery;
+    scopedChunks = (loadedChunks || []).filter(c => {
+        if (!docIds.includes(c.document_id)) return false;
+        if (!safeInstanceId) return !c.instance_id;
+        return c.instance_id === safeInstanceId;
+    });
+
+    const authChunks = authoritativeDocId
+        ? scopedChunks
+            .filter(c => c.document_id === authoritativeDocId)
+            .map(c => ({
+                ...c,
+                _body: String(c.content || '').replace(/^\[[^\]]+\]\s*/g, '').trim(),
+                _hash: computeNormalizedHash(String(c.content || '').replace(/^\[[^\]]+\]\s*/g, '').trim()),
+                _vec: parsePgVector(c.embedding)
+            }))
+        : [];
+
+    const authHashes = new Set(authChunks.map(c => c._hash));
+
+    // Prepara padrões de fatos obsoletos / corrigidos pelos humanos
+    const contradictionMatchers = (Array.isArray(supersededFacts) ? supersededFacts : [])
+        .map(item => {
+            const rawWrong = typeof item === 'string'
+                ? item
+                : String(item?.wrong_or_outdated || item?.outdated || '').trim();
+            if (!rawWrong || rawWrong.length < 8) return null;
+            const tokens = normalizeForComparison(rawWrong)
+                .split(' ')
+                .filter(t => t.length >= 3);
+            return tokens.length >= 2 ? { rawWrong, tokens } : null;
+        })
+        .filter(Boolean);
+
+    const seenHashesInScope = new Set(authHashes);
+    const seenVecsInScope = authChunks.map(c => c._vec).filter(Boolean);
+    const chunksToDelete = [];
+    const survivingByDoc = new Map();
+
+    for (const d of activeDocs) {
+        survivingByDoc.set(d.id, 0);
+    }
+    for (const ac of authChunks) {
+        survivingByDoc.set(ac.document_id, (survivingByDoc.get(ac.document_id) || 0) + 1);
+    }
+
+    const mutableDocs = activeDocs.filter(d => d.id !== authoritativeDocId);
+    for (const d of mutableDocs) {
+        const isAutoTrainerDoc =
+            d.name === 'Auto-Aprendizado Dinâmico (Conversas)' ||
+            d.metadata?.source === 'auto-rag-trainer';
+        const dChunks = scopedChunks.filter(c => c.document_id === d.id);
+
+        for (const c of dChunks) {
+            const body = String(c.content || '').replace(/^\[[^\]]+\]\s*/g, '').trim();
+            const cHash = computeNormalizedHash(body);
+            const cVec = parsePgVector(c.embedding);
+            const normBody = normalizeForComparison(body);
+
+            // A. Duplicata exata
+            if (seenHashesInScope.has(cHash)) {
+                chunksToDelete.push(c.id);
+                duplicateChunksRemoved++;
+                continue;
+            }
+
+            // B. Fato explicitamente contradito / corrigido pelos atendentes humanos
+            const isContradicted = contradictionMatchers.some(m => {
+                const hitCount = m.tokens.filter(t => normBody.includes(t)).length;
+                return (hitCount >= 3 && hitCount / m.tokens.length >= 0.5) ||
+                    tokenJaccardSimilarity(body, m.rawWrong) >= 0.36;
+            });
+            if (isContradicted && isAutoTrainerDoc) {
+                chunksToDelete.push(c.id);
+                contradictedChunksRemoved++;
+                supersededChunksRemoved++;
+                continue;
+            }
+
+            // C. Superado semanticamente pelo novo Playbook curado (auto-rag-trainer sobre o mesmo tópico)
+            if (isAutoTrainerDoc && authChunks.length > 0) {
+                const supersededByPlaybook = authChunks.some(ac => {
+                    const vecSim = cVec && ac._vec ? cosineSimilarityVec(cVec, ac._vec) : 0;
+                    const jacSim = tokenJaccardSimilarity(body, ac._body);
+                    return vecSim >= 0.85 || jacSim >= 0.55;
+                });
+                if (supersededByPlaybook) {
+                    chunksToDelete.push(c.id);
+                    supersededChunksRemoved++;
+                    continue;
+                }
+            }
+
+            // D. Quase-duplicata vetorial (>= 0.92) dentro do mesmo escopo
+            const isNearDupe = cVec && seenVecsInScope.slice(0, 250).some(prev => cosineSimilarityVec(cVec, prev) >= 0.92);
+            if (isNearDupe) {
+                chunksToDelete.push(c.id);
+                duplicateChunksRemoved++;
+                continue;
+            }
+
+            seenHashesInScope.add(cHash);
+            if (cVec && seenVecsInScope.length < 300) seenVecsInScope.push(cVec);
+            survivingByDoc.set(d.id, (survivingByDoc.get(d.id) || 0) + 1);
+        }
+    }
+
+    if (chunksToDelete.length > 0) {
+        for (let i = 0; i < chunksToDelete.length; i += 100) {
+            const batchIds = chunksToDelete.slice(i, i + 100);
+            if (typeof supabase.from('knowledge_chunks').delete().in === 'function') {
+                await supabase.from('knowledge_chunks').delete().in('id', batchIds).eq('tenant_id', tenantId);
+            } else {
+                for (const cid of batchIds) {
+                    await supabase.from('knowledge_chunks').delete().eq('id', cid).eq('tenant_id', tenantId);
+                }
+            }
+        }
+    }
+
+    // Atualiza contagem ou remove documentos auto-rag-trainer que ficaram vazios após reconciliação
+    for (const d of mutableDocs) {
+        const surviving = survivingByDoc.get(d.id) || 0;
+        const isAutoTrainerDoc =
+            d.name === 'Auto-Aprendizado Dinâmico (Conversas)' ||
+            d.metadata?.source === 'auto-rag-trainer';
+        if (surviving === 0 && isAutoTrainerDoc) {
+            await supabase.from('knowledge_documents').delete().eq('id', d.id).eq('tenant_id', tenantId);
+        } else if (Number(d.metadata?.chunks_total ?? -1) !== surviving) {
+            await supabase
+                .from('knowledge_documents')
+                .update({
+                    metadata: {
+                        ...(d.metadata || {}),
+                        chunks_total: surviving,
+                        chunks_processed: surviving,
+                        reconciled_at: new Date().toISOString()
+                    }
+                })
+                .eq('id', d.id)
+                .eq('tenant_id', tenantId);
+        }
+    }
+
+    return {
+        supersededChunksRemoved,
+        contradictedChunksRemoved,
+        duplicateChunksRemoved,
+        legacyDocsPurged
+    };
+}
+
 const HYBRID_FTS_STOPWORDS = new Set([
     'para', 'com', 'uma', 'uns', 'umas', 'dos', 'das', 'por', 'que', 'isso',
     'esse', 'essa', 'este', 'esta', 'como', 'qual', 'quais', 'onde', 'quando',
@@ -1737,10 +2000,18 @@ export async function hybridRetrieveKnowledge({
             : 0;
         const phraseBonus = c.exact_phrase_hit ? 0.18 : 0;
         const isCurrentInboxChunk = Boolean(safeInstanceId && c.instance_id === safeInstanceId);
-        const inboxPriorityBonus = isCurrentInboxChunk ? 0.06 : 0;
+        const inboxPriorityBonus = isCurrentInboxChunk ? 0.065 : 0;
         const chunkSource = String(c.metadata?.source || '').trim();
         const isCanonicalSyncedCatalog = chunkSource === 'totem_pro_catalog_sync' || Boolean(c.metadata?.canonical);
-        const canonicalBonus = isCanonicalSyncedCatalog ? 0.14 : 0;
+        const isCuratedHumanPlaybook = chunkSource === 'inbox_deep_analyzer';
+        const isHumanCorrectionRule = chunkSource === 'corrections_system';
+        const canonicalBonus = isCanonicalSyncedCatalog
+            ? 0.14
+            : isHumanCorrectionRule
+                ? 0.09
+                : isCuratedHumanPlaybook
+                    ? 0.075
+                    : 0;
         const effLex = Math.max(Math.min(1, c.lexical_score), tokenCov * 0.85);
         const hasVec = c.vector_similarity > 0;
         const hasLex = effLex >= 0.2;
@@ -1771,15 +2042,17 @@ export async function hybridRetrieveKnowledge({
         return bInb - aInb;
     });
 
-    // Filter out near-duplicate chunks from top-K so distinct facts win
+    // Filter out near-duplicate chunks from top-K so distinct facts win (preserving distinct context variants!)
     const diverseSelected = [];
     for (const cand of scored) {
         if (diverseSelected.length >= topK) break;
         const normCand = String(cand.content || '').replace(/^\[[^\]]+\]\s*/g, '');
+        const hasContextMarker = /\b(cen[aá]rio|contexto|quando\s+|op[cç][aã]o\s+[ab12]|apenas\s+gabinete|kit\s+completo)\b/i.test(normCand);
         const isTooSimilarToPicked = diverseSelected.some(picked => {
             const normPicked = String(picked.content || '').replace(/^\[[^\]]+\]\s*/g, '');
-            return computeNormalizedHash(normCand) === computeNormalizedHash(normPicked) ||
-                   tokenJaccardSimilarity(normCand, normPicked) >= 0.72;
+            if (computeNormalizedHash(normCand) === computeNormalizedHash(normPicked)) return true;
+            const jac = tokenJaccardSimilarity(normCand, normPicked);
+            return hasContextMarker ? jac >= 0.84 : jac >= 0.72;
         });
         if (!isTooSimilarToPicked) {
             diverseSelected.push(cand);

@@ -94,6 +94,11 @@ function createRoutesSupabaseMock() {
                             state.chunkUpdates.push(q.payload);
                             return Promise.resolve({ data: matched, error: null }).then(resolve, reject);
                         }
+                        if (table === 'whatsapp_instances') {
+                            const matched = applyFilter(state.instances);
+                            for (const item of matched) Object.assign(item, q.payload);
+                            return Promise.resolve({ data: matched, error: null }).then(resolve, reject);
+                        }
                     }
                     return Promise.resolve({ data: execSelect(), error: null }).then(resolve, reject);
                 }
@@ -182,6 +187,18 @@ test('Knowledge routes handle inbox-analyze status, start (400/409/202), and run
         assert.equal(okJson.run.id, RUN_ID);
         assert.equal(okJson.run.mode, 'full');
         assert.equal(okJson.run.targetScope, 'global');
+
+        const schedRes = await fetch(`${baseUrl}/inbox-analyze/${INSTANCE_ID}/schedule`, {
+            method: 'PATCH',
+            headers: { 'x-tenant-id': TENANT_ID, 'content-type': 'application/json' },
+            body: JSON.stringify({ enabled: true, targetScope: 'inbox', intervalDays: 7 })
+        });
+        assert.equal(schedRes.status, 200);
+        const schedJson = await schedRes.json();
+        assert.equal(schedJson.ok, true);
+        assert.equal(schedJson.schedule.enabled, true);
+        assert.equal(schedJson.schedule.intervalDays, 7);
+        assert.equal(supabase._state.instances[0].auto_rag_sync_enabled, true);
     });
 });
 

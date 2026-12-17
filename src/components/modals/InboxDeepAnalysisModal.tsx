@@ -4,13 +4,14 @@ import { useNavigate } from 'react-router-dom';
 import {
   X, BrainCircuit, Sparkles, ShieldCheck, Clock, RefreshCw, Play, RotateCcw,
   CheckCircle2, AlertTriangle, Loader2, Trash2, Globe, Lock, ExternalLink,
-  Layers, FileText, Filter
+  Layers, FileText, Filter, CalendarClock
 } from 'lucide-react';
 import { useChatStore } from '../../store/chatStore';
 import { supabase } from '../../services/supabase';
 import {
   INBOX_ANALYSIS_STAGES,
   formatInboxCheckpointSummary,
+  formatWeeklyScheduleSummary,
   normalizeRunStats,
   isActiveRunStatus,
   computeLiveRunTelemetry,
@@ -55,12 +56,24 @@ interface InboxStatusResponse {
     display_name?: string;
     last_knowledge_analyzed_at?: string | null;
     last_knowledge_document_id?: string | null;
+    auto_rag_sync_enabled?: boolean;
+    auto_rag_sync_scope?: 'inbox' | 'global' | string | null;
+    auto_rag_sync_interval_days?: number | null;
+    last_auto_rag_sync_at?: string | null;
+    next_auto_rag_sync_at?: string | null;
   } | null;
   pendingEligibleCount?: number;
   activeRun?: InboxRunRecord | null;
   lastCompletedRun?: InboxRunRecord | null;
   recentRuns?: InboxRunRecord[];
   linkedDocument?: LinkedInboxDoc | null;
+  schedule?: {
+    enabled: boolean;
+    scope: 'inbox' | 'global';
+    intervalDays: number;
+    lastAutoSyncAt?: string | null;
+    nextAutoSyncAt?: string | null;
+  } | null;
 }
 
 function getErrMessage(err: unknown, fallback: string): string {
@@ -106,6 +119,7 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
   const [stageEnteredAtMs, setStageEnteredAtMs] = useState<number>(() => Date.now());
   const [unsticking, setUnsticking] = useState(false);
+  const [togglingWeeklySchedule, setTogglingWeeklySchedule] = useState(false);
   const lastTrackedStageKeyRef = useRef<string>('');
 
   const loadStatus = useCallback(async () => {
@@ -356,6 +370,62 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
     }
   };
 
+  const weeklySummary = useMemo(
+    () =>
+      formatWeeklyScheduleSummary(
+        statusData?.schedule || {
+          enabled: statusData?.instance?.auto_rag_sync_enabled !== false,
+          scope: (statusData?.instance?.auto_rag_sync_scope as 'inbox' | 'global') || targetScope,
+          intervalDays: statusData?.instance?.auto_rag_sync_interval_days || 7,
+          lastAutoSyncAt: statusData?.instance?.last_auto_rag_sync_at || null,
+          nextAutoSyncAt: statusData?.instance?.next_auto_rag_sync_at || null
+        }
+      ),
+    [statusData?.schedule, statusData?.instance, targetScope]
+  );
+
+  const handleToggleWeeklySchedule = async (nextEnabled: boolean) => {
+    if (!tenantId || !instanceId || togglingWeeklySchedule) return;
+    setTogglingWeeklySchedule(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`${ENGINE_URL}/api/v1/knowledge/inbox-analyze/${instanceId}/schedule`, {
+        method: 'PATCH',
+        headers: {
+          'x-tenant-id': tenantId,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          enabled: nextEnabled,
+          targetScope,
+          intervalDays: 7
+        })
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        schedule?: InboxStatusResponse['schedule'];
+        error?: string;
+      };
+      if (!res.ok) throw new Error(json?.error || 'Falha ao atualizar automação semanal.');
+      setStatusData((prev) =>
+        prev
+          ? {
+              ...prev,
+              schedule: json.schedule || {
+                enabled: nextEnabled,
+                scope: targetScope,
+                intervalDays: 7
+              }
+            }
+          : prev
+      );
+    } catch (err: unknown) {
+      setErrorMsg(getErrMessage(err, 'Não foi possível salvar o agendamento semanal automático.'));
+    } finally {
+      setTogglingWeeklySchedule(false);
+    }
+  };
+
   const checkpoint = useMemo(() => formatInboxCheckpointSummary({
     lastKnowledgeAnalyzedAt: statusData?.instance?.last_knowledge_analyzed_at || null,
     pendingEligibleCount: statusData?.pendingEligibleCount || 0
@@ -445,7 +515,7 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
                 )}
               </div>
               <p className="text-xs text-slate-400 truncate mt-0.5">
-                Empresa: <strong className="text-slate-200">{resolvedCompanyName}</strong> • Funil Anti-Ruído 10x + Playbook Comportamental RAG 2.0
+                Empresa: <strong className="text-slate-200">{resolvedCompanyName}</strong> • RAG 3.0 (Autoridade Humana Soberana + Consenso Multi-Agente + Auto-Correção Semanal)
               </p>
             </div>
           </div>
@@ -466,6 +536,53 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
               <span className="leading-relaxed">{errorMsg}</span>
             </div>
           )}
+
+          {/* Card de Automação Semanal RAG 3.0 */}
+          <div className="rounded-2xl bg-gradient-to-r from-emerald-950/45 via-[#182229]/90 to-indigo-950/40 border border-emerald-500/25 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="p-2.5 rounded-xl bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 shrink-0">
+                <CalendarClock size={18} />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="text-xs sm:text-sm font-black text-white">
+                    {weeklySummary.statusText}
+                  </h4>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    Prioridade Humana + Desduplicação Auto-Corretiva
+                  </span>
+                </div>
+                <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">
+                  {weeklySummary.nextSyncText}
+                </p>
+                {weeklySummary.lastAutoSyncText && (
+                  <p className="text-[11px] text-slate-400 mt-0.5">{weeklySummary.lastAutoSyncText}</p>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleToggleWeeklySchedule(!weeklySummary.enabled)}
+              disabled={togglingWeeklySchedule || loadingStatus}
+              className={`self-start sm:self-center shrink-0 px-3.5 py-2 rounded-xl border text-xs font-black flex items-center gap-2 transition-all cursor-pointer disabled:opacity-50 ${
+                weeklySummary.enabled
+                  ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30'
+                  : 'bg-white/5 border-white/15 text-slate-300 hover:bg-white/10'
+              }`}
+              title="Ativar ou pausar sincronização automática semanal desta caixa"
+            >
+              {togglingWeeklySchedule ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <span
+                  className={`w-2.5 h-2.5 rounded-full ${
+                    weeklySummary.enabled ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-slate-500'
+                  }`}
+                />
+              )}
+              <span>{weeklySummary.enabled ? 'Semanal Ativo (7d)' : 'Ativar Semanal'}</span>
+            </button>
+          </div>
 
           {/* Passo 1: Pergunta explícita de Escopo (Exclusivo desta Caixa vs Global da Empresa) */}
           {modalStep === 'choose_scope' ? (
@@ -760,15 +877,21 @@ export const InboxDeepAnalysisModal: React.FC<InboxDeepAnalysisModalProps> = ({
                 </div>
               )}
 
-              {/* Telemetry Grid */}
+              {/* Telemetry Grid RAG 3.0 */}
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                 {[
                   { label: 'Msgs Lidas', value: stats.rawMessagesRead.toLocaleString('pt-BR'), color: 'text-slate-200' },
-                  { label: 'Cliente/Humano', value: stats.keptAuthoredMessages.toLocaleString('pt-BR'), color: 'text-emerald-400' },
-                  { label: 'Lixo Barrado', value: stats.totalNoiseBlocked.toLocaleString('pt-BR'), color: 'text-amber-400' },
-                  { label: 'LGPD Mascarada', value: stats.maskedPiiCount.toLocaleString('pt-BR'), color: 'text-cyan-400' },
-                  { label: 'Lotes IA Map', value: `${stats.mapBatchesCompleted}/${stats.mapBatchesTotal || 0}`, color: 'text-indigo-400' },
-                  { label: 'Vetores Gravados', value: stats.finalChunksCount.toLocaleString('pt-BR'), color: 'text-violet-400' }
+                  {
+                    label: 'Humano Soberano',
+                    value: stats.humanOverrideConversations > 0
+                      ? `${stats.keptAuthoredMessages.toLocaleString('pt-BR')} (${stats.humanOverrideConversations} corr.)`
+                      : stats.keptAuthoredMessages.toLocaleString('pt-BR'),
+                    color: 'text-emerald-400'
+                  },
+                  { label: 'Consenso Agentes', value: stats.multiAgentConsensusClusters.toLocaleString('pt-BR'), color: 'text-sky-400' },
+                  { label: 'Erros/Duplic. Limpos', value: stats.totalAutoHealedAndDeduplicated.toLocaleString('pt-BR'), color: 'text-cyan-400' },
+                  { label: 'Lixo/LGPD Barrado', value: (stats.totalNoiseBlocked + stats.maskedPiiCount).toLocaleString('pt-BR'), color: 'text-amber-400' },
+                  { label: 'Vetores RAG 3.0', value: stats.finalChunksCount.toLocaleString('pt-BR'), color: 'text-violet-400' }
                 ].map((metric) => (
                   <div key={metric.label} className="rounded-xl bg-black/30 border border-white/5 px-3 py-2.5">
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">{metric.label}</div>

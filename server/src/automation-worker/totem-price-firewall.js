@@ -411,9 +411,39 @@ const OBNOXIOUS_RAG_PATTERNS = [
 
 export function sanitizeTotemRagChunksForPrompt(chunks = []) {
   if (!Array.isArray(chunks)) return [];
-  return chunks.filter((chunk) => {
-    const content = String(chunk?.content || '');
-    if (!content.trim()) return false;
-    return !OBNOXIOUS_RAG_PATTERNS.some((re) => re.test(content));
-  });
+  const out = [];
+  for (const chunk of chunks) {
+    const rawContent = String(chunk?.content || '');
+    if (!rawContent.trim()) continue;
+    if (OBNOXIOUS_RAG_PATTERNS.some((re) => re.test(rawContent))) {
+      continue;
+    }
+
+    const isCanonicalCatalog =
+      chunk?.metadata?.source === 'totem_pro_catalog_sync' ||
+      chunk?.metadata?.canonical === true;
+
+    if (isCanonicalCatalog) {
+      out.push(chunk);
+      continue;
+    }
+
+    // Preserva 100% do conhecimento técnico/comercial humano neutralizando preços estáticos históricos
+    // e links genéricos da etapa=1 para jamais conflitar com o TotemPriceFirewall ao vivo.
+    const sanitizedContent = rawContent
+      .replace(
+        /https?:\/\/totem\.xpointsolucoes\.com\.br\/monte-seu-totem\?[^\s)\]]*etapa=1[^\s)\]]*/gi,
+        'https://totem.xpointsolucoes.com.br'
+      )
+      .replace(
+        /R\$\s*\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\b\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?\s*reais\b/gi,
+        '[valor consultado ao vivo na API Totem Pro]'
+      );
+
+    out.push({
+      ...chunk,
+      content: sanitizedContent
+    });
+  }
+  return out;
 }

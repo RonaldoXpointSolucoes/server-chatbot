@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { useChatStore } from '../store/chatStore';
 import { supabase } from '../services/supabase';
 import { sendTextMessage } from '../services/whatsappEngine';
+import { isPttVoiceSchedule } from '../utils/scheduledAudioUtils.mjs';
 
 export function useScheduleMonitor() {
   const notifiedSet = useRef<Set<string>>(new Set());
@@ -52,21 +53,39 @@ export function useScheduleMonitor() {
                 (claimed.contact_phone && c.phone?.replace(/\D/g, '') === String(claimed.contact_phone).replace(/\D/g, ''))
             );
 
+            const hasMedia = Boolean(claimed.media_url && claimed.media_type);
+            const rawMediaType = hasMedia ? String(claimed.media_type).trim().toLowerCase() : null;
+            const normalizedMediaType = (rawMediaType === 'ptt' ? 'audio' : rawMediaType) as 'image' | 'video' | 'audio' | 'document' | null;
+            const isVoicePtt = hasMedia && isPttVoiceSchedule({
+              mediaType: claimed.media_type,
+              mediaName: claimed.media_name,
+              mediaUrl: claimed.media_url
+            });
+            const cleanText = String(claimed.message_text || '').trim();
+            const targetInstHint = claimed.instance_name || claimed.instance_id || store.activeChannelFilter || store.connectedInstanceName || '';
+
             if (matchingContact) {
-              if (claimed.media_url && claimed.media_type) {
+              if (hasMedia && normalizedMediaType) {
+                // Se for nota de voz PTT E também houver texto na mesma linha (ex: item editado),
+                // envia o texto antes para que o WhatsApp não descarte o texto (AudioMessage não exibe caption).
+                if (isVoicePtt && cleanText.length > 0) {
+                  await store.sendHumanMessage(matchingContact.id, cleanText, targetInstHint);
+                }
                 await store.sendMediaFromUrl(
                   matchingContact.id,
                   claimed.media_url,
-                  claimed.media_type,
-                  claimed.instance_name || claimed.instance_id || store.activeChannelFilter || store.connectedInstanceName || '',
-                  claimed.message_text,
-                  claimed.media_name || 'Anexo agendado'
+                  normalizedMediaType,
+                  targetInstHint,
+                  isVoicePtt ? '' : cleanText,
+                  claimed.media_name || (isVoicePtt ? 'scheduled_ptt_audio.ogg' : 'Anexo agendado'),
+                  undefined,
+                  isVoicePtt
                 );
-              } else {
+              } else if (cleanText.length > 0) {
                 await store.sendHumanMessage(
                   matchingContact.id,
-                  claimed.message_text,
-                  claimed.instance_name || claimed.instance_id || store.activeChannelFilter || store.connectedInstanceName || ''
+                  cleanText,
+                  targetInstHint
                 );
               }
             } else {
@@ -85,33 +104,47 @@ export function useScheduleMonitor() {
                 throw new Error('Nenhuma caixa de entrada WhatsApp conectada para realizar o disparo agendado.');
               }
 
-              try {
-                await sendTextMessage(
-                  tenantId,
-                  resolvedInstanceId,
-                  claimed.chat_jid,
-                  claimed.message_text,
-                  '',
-                  12000
-                );
-              } catch {
-                const dispatchNow = new Date().toISOString();
-                const hasMedia = Boolean(claimed.media_url);
-                const normalizedMediaType = claimed.media_type ? String(claimed.media_type).trim().toLowerCase() : null;
-                const { error: outErr } = await supabase
+              const dispatchNow = new Date().toISOString();
+
+              if (hasMedia && normalizedMediaType) {
+                // Caso haja texto junto de nota de voz PTT para contato fora do cache local
+                if (isVoicePtt && cleanText.length > 0) {
+                  try {
+                    await sendTextMessage(tenantId, resolvedInstanceId, claimed.chat_jid, cleanText, '', 12000);
+                  } catch {
+                    await supabase.from('wa_outgoing_messages').insert([{
+                      tenant_id: tenantId,
+                      instance_id: resolvedInstanceId,
+                      chat_jid: claimed.chat_jid,
+                      message_type: 'text',
+                      body: cleanText,
+                      media_url: null,
+                      response_type: 'STANDARD',
+                      options: { scheduledMessageId: `${claimed.id}_text` },
+                      status: 'pending',
+                      priority: 5,
+                      attempts: 0,
+                      scheduled_at: dispatchNow,
+                      created_at: dispatchNow
+                    }]);
+                  }
+                }
+
+                const { error: mediaOutErr } = await supabase
                   .from('wa_outgoing_messages')
                   .insert([{
                     tenant_id: tenantId,
                     instance_id: resolvedInstanceId,
                     chat_jid: claimed.chat_jid,
-                    message_type: hasMedia ? 'media' : 'text',
-                    body: claimed.message_text ?? '',
-                    media_url: claimed.media_url || null,
+                    message_type: 'media',
+                    body: isVoicePtt ? '' : cleanText,
+                    media_url: claimed.media_url,
                     response_type: 'STANDARD',
                     options: {
                       scheduledMessageId: claimed.id,
-                      ...(hasMedia && normalizedMediaType ? { messageType: normalizedMediaType } : {}),
-                      ...(hasMedia && claimed.media_name ? { fileName: claimed.media_name } : {})
+                      messageType: normalizedMediaType,
+                      ...(isVoicePtt ? { ptt: true, mimetype: 'audio/ogg; codecs=opus' } : {}),
+                      ...(claimed.media_name ? { fileName: claimed.media_name } : {})
                     },
                     status: 'pending',
                     priority: 5,
@@ -119,7 +152,39 @@ export function useScheduleMonitor() {
                     scheduled_at: dispatchNow,
                     created_at: dispatchNow
                   }]);
-                if (outErr) throw outErr;
+                if (mediaOutErr) throw mediaOutErr;
+              } else {
+                try {
+                  await sendTextMessage(
+                    tenantId,
+                    resolvedInstanceId,
+                    claimed.chat_jid,
+                    cleanText,
+                    '',
+                    12000
+                  );
+                } catch {
+                  const { error: outErr } = await supabase
+                    .from('wa_outgoing_messages')
+                    .insert([{
+                      tenant_id: tenantId,
+                      instance_id: resolvedInstanceId,
+                      chat_jid: claimed.chat_jid,
+                      message_type: 'text',
+                      body: cleanText,
+                      media_url: null,
+                      response_type: 'STANDARD',
+                      options: {
+                        scheduledMessageId: claimed.id
+                      },
+                      status: 'pending',
+                      priority: 5,
+                      attempts: 0,
+                      scheduled_at: dispatchNow,
+                      created_at: dispatchNow
+                    }]);
+                  if (outErr) throw outErr;
+                }
               }
             }
 

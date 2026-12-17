@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
     INBOX_ANALYSIS_STAGES,
     formatInboxCheckpointSummary,
+    formatWeeklyScheduleSummary,
     normalizeRunStats,
     isActiveRunStatus,
     computeLiveRunTelemetry,
@@ -91,4 +92,23 @@ test('computeLiveRunTelemetry interpolates 84% stage progression and exposes sub
     assert.equal(t2.displayPct, 96);
     assert.equal(t2.displayStage, 10);
     assert.equal(t2.isStalledWarning, true);
+
+    const rag3Stats = normalizeRunStats({
+        humanOverrideConversations: 4,
+        multiAgentConsensusClusters: 6,
+        supersededChunksRemoved: 3,
+        duplicateChunksRemoved: 5,
+        legacyDocsPurged: 2
+    });
+    assert.equal(rag3Stats.multiAgentConsensusClusters, 6);
+    assert.equal(rag3Stats.totalAutoHealedAndDeduplicated, 10);
+
+    const sched = formatWeeklyScheduleSummary({
+        enabled: true,
+        scope: 'inbox',
+        intervalDays: 7,
+        nextAutoSyncAt: '2099-12-24T15:00:00.000Z'
+    });
+    assert.equal(sched.enabled, true);
+    assert.match(sched.statusText, /7 dias/i);
 });

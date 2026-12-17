@@ -84,13 +84,17 @@ export function invalidateInboxBehaviorCache(tenantId, instanceId = null) {
 /**
  * Formata o bloco compacto a ser injetado no System Prompt do AutomationWorker.
  */
-export function formatInboxBehaviorPromptSection(behaviorProfile) {
+export function formatInboxBehaviorPromptSection(behaviorProfile, options = {}) {
     if (!behaviorProfile || typeof behaviorProfile !== 'string' || !behaviorProfile.trim()) {
         return '';
     }
+    const continuityGuard = options?.isOngoingSession
+        ? `\n⚠️ NOTA DE SESSÃO EM ANDAMENTO: Aplique a postura consultiva e técnica abaixo SEM repetir cumprimentos de abertura ("Bom dia", "Seja bem-vindo") e SEM transferir vendas/dúvidas técnicas que você já consegue responder usando a Base RAG e as ferramentas ao vivo.\n`
+        : '';
     return (
-        `\n\n### PLAYBOOK DE COMPORTAMENTO E TOM DE VOZ DESTA CAIXA ###\n` +
-        `Adapte sua postura, abordagem e estilo de atendimento às diretrizes reais consolidadas para este canal:\n` +
-        `${behaviorProfile.trim()}\n`
+        `\n\n### PLAYBOOK DE COMPORTAMENTO E TOM DE VOZ DESTA CAIXA (AUTORIDADE HUMANA) ###\n` +
+        `Adapte sua postura, abordagem consultiva e estilo de atendimento às diretrizes reais consolidadas pelos atendentes humanos deste canal:` +
+        continuityGuard +
+        `\n${behaviorProfile.trim()}\n`
     );
 }

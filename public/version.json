@@ -1,5 +1,5 @@
 {
-  "version": "8.8.7",
-  "buildDate": "2026-12-17T13:24:22.694Z",
-  "summary": "Expansão ERP API & Painel Gerencial (NF-e XML Anti-Duplicidade & Conversão, Catálogo Unificado PDV, Estoque Semanal/CMV c/ Detector de Outliers, Folha/GFD/DARF/Ponto PDF & Painel CMO + Menu Suspenso Limpo) (App v8.8.7 / Server v8.5.9)"
+  "version": "8.8.8",
+  "buildDate": "2026-12-17T16:46:07.042Z",
+  "summary": "Motor RAG 3.0 Soberania Humana & Automação Semanal 7d (Consenso Multi-Agentes, Auto-Correção de Erros/Duplicidades e Expansão Contextual na Caixa Comercial) + Agendamento de Voz PTT & Texto + Áudio (App v8.8.8 / Server v8.6.0)"
 }
