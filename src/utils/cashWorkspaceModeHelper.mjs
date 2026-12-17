@@ -45,14 +45,15 @@ export function saveCashWorkspaceDisplayMode(storage, mode) {
 
 /**
  * Define se a barra de arquivos deve aparecer em formato compacto (1 linha discreta)
- * no Modo Resumido, expandindo automaticamente se houver pendência/erro.
+ * no Modo Resumido, mantendo-se recolhida mesmo quando há avisos de data ou duplicidade
+ * (que ficam visíveis em chips discretos clicáveis).
  * @param {{
  *   displayMode: 'summary' | 'detailed';
  *   filesCount: number;
  *   isChecklistComplete: boolean;
  *   pendingActionCount: number;
- *   wrongDayAlertCount: number;
- *   duplicateAlertCount: number;
+ *   wrongDayAlertCount?: number;
+ *   duplicateAlertCount?: number;
  * }} params
  * @returns {boolean}
  */
@@ -60,16 +61,12 @@ export function shouldUseCompactUploadBar({
   displayMode,
   filesCount,
   isChecklistComplete,
-  pendingActionCount = 0,
-  wrongDayAlertCount = 0,
-  duplicateAlertCount = 0
+  pendingActionCount = 0
 }) {
   if (displayMode !== 'summary') return false;
   if (Number(filesCount || 0) <= 0) return false;
   if (!isChecklistComplete) return false;
   if (Number(pendingActionCount || 0) > 0) return false;
-  if (Number(wrongDayAlertCount || 0) > 0) return false;
-  if (Number(duplicateAlertCount || 0) > 0) return false;
   return true;
 }
 

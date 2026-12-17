@@ -50,7 +50,7 @@ test('loadCashWorkspaceDisplayMode e saveCashWorkspaceDisplayMode sempre restaur
   assert.equal(saveCashWorkspaceDisplayMode(undefined, 'detailed'), 'detailed');
 });
 
-test('shouldUseCompactUploadBar compacta barra de arquivos no Modo Resumido apenas quando 100% íntegro', () => {
+test('shouldUseCompactUploadBar mantém barra compacta no Modo Resumido mesmo com alertas discretos de data', () => {
   assert.equal(
     shouldUseCompactUploadBar({
       displayMode: 'summary',
@@ -96,7 +96,7 @@ test('shouldUseCompactUploadBar compacta barra de arquivos no Modo Resumido apen
       wrongDayAlertCount: 1,
       duplicateAlertCount: 0
     }),
-    false
+    true
   );
 });
 

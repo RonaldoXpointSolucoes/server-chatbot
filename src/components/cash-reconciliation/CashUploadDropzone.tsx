@@ -33,6 +33,16 @@ import {
 import { formatDateBr } from '../../utils/cashReconciliationServiceHelper.mjs';
 import { CashReportCompletenessBanner } from './CashReportCompletenessBanner';
 import { CashRawReportViewerModal } from './CashRawReportViewerModal';
+import {
+  BankOfxLogoBadge,
+  C6PayLogoBadge,
+  PdvSourceBadge,
+  RedeLogoBadge
+} from './CashSourceBadge';
+import {
+  resolveUploadedFileInstitutionMeta,
+  sortUploadedCashFilesBankFirst
+} from '../../utils/cashFileUploadGuardHelper.mjs';
 
 function formatParsedFileSubtitle(parsed: Partial<ParsedCashFileResult>, stat?: CashSourcePeriodStat): string {
   if (parsed.status !== 'ok') {
@@ -163,6 +173,7 @@ interface CashUploadDropzoneProps {
   quarantinedSystemFiles?: CashQuarantinedSystemFile[];
   duplicateFiles?: CashDuplicateFileInfo[];
   openChecklistNonce?: number;
+  sessionResetSignal?: string | number;
   compactSummary?: boolean;
   companyCnpj?: string;
   pdvApiEnabled?: boolean;
@@ -196,6 +207,7 @@ export function CashUploadDropzone({
   quarantinedSystemFiles = [],
   duplicateFiles = [],
   openChecklistNonce = 0,
+  sessionResetSignal,
   compactSummary = false,
   companyCnpj = '',
   pdvApiEnabled = false,
@@ -222,8 +234,20 @@ export function CashUploadDropzone({
   const [passwordMap, setPasswordMap] = useState<Record<string, string>>({});
   const [isFilesMenuOpen, setIsFilesMenuOpen] = useState<boolean>(false);
   const [inspectedFileId, setInspectedFileId] = useState<string | null>(null);
-  const prevWrongDayCountRef = useRef<number>(0);
-  const prevDuplicateCountRef = useRef<number>(0);
+
+  const orderedFiles = useMemo(() => sortUploadedCashFilesBankFirst(files), [files]);
+  const bankFiles = useMemo(
+    () => orderedFiles.filter((it) => resolveUploadedFileInstitutionMeta(it).group === 'bank'),
+    [orderedFiles]
+  );
+  const pdvFiles = useMemo(
+    () => orderedFiles.filter((it) => resolveUploadedFileInstitutionMeta(it).group === 'pdv'),
+    [orderedFiles]
+  );
+  const otherFiles = useMemo(
+    () => orderedFiles.filter((it) => resolveUploadedFileInstitutionMeta(it).group === 'unknown'),
+    [orderedFiles]
+  );
 
   const wrongDayFileReasonMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -295,24 +319,8 @@ export function CashUploadDropzone({
   );
 
   useEffect(() => {
-    if (pendingActionCount > 0) {
-      setIsFilesMenuOpen(true);
-    }
-  }, [pendingActionCount]);
-
-  useEffect(() => {
-    if (wrongDayAlertCount > prevWrongDayCountRef.current) {
-      setIsFilesMenuOpen(true);
-    }
-    prevWrongDayCountRef.current = wrongDayAlertCount;
-  }, [wrongDayAlertCount]);
-
-  useEffect(() => {
-    if (duplicateAlertCount > prevDuplicateCountRef.current) {
-      setIsFilesMenuOpen(true);
-    }
-    prevDuplicateCountRef.current = duplicateAlertCount;
-  }, [duplicateAlertCount]);
+    setIsFilesMenuOpen(false);
+  }, [sessionResetSignal]);
 
   useEffect(() => {
     if (openChecklistNonce > 0) {
@@ -505,10 +513,33 @@ export function CashUploadDropzone({
               <span className="font-bold text-slate-700 dark:text-[#e9edef]">
                 {files.length} arquivo(s) carregado(s)
               </span>
+              {(bankFiles.length > 0 || pdvFiles.length > 0) && (
+                <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-[#111b21] border border-slate-200 dark:border-[#2a3942] text-[10.5px] font-bold text-slate-600 dark:text-[#aebac1]">
+                  🏦 {bankFiles.length} Banco/Maq. • 🖥️ {pdvFiles.length} PDV
+                </span>
+              )}
               {reportCompleteness && (
                 <span className="px-2 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-500/25 text-[10.5px] font-bold text-emerald-700 dark:text-emerald-300">
                   Checklist {reportCompleteness.totalPresent}/{reportCompleteness.totalExpected} ({reportCompleteness.percent}%)
                 </span>
+              )}
+              {(wrongDayAlertCount > 0 || pendingActionCount > 0) && !isFilesMenuOpen && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsFilesMenuOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/12 hover:bg-amber-500/22 border border-amber-500/30 text-[10.5px] font-bold text-amber-800 dark:text-amber-300 active:scale-95 transition-all"
+                  title="Clique para abrir os arquivos e conferir detalhes"
+                >
+                  <AlertTriangle size={11} className="text-amber-500 shrink-0" />
+                  <span>
+                    {pendingActionCount > 0
+                      ? `${pendingActionCount} senha/ação`
+                      : `${wrongDayAlertCount} outra data`}
+                  </span>
+                </button>
               )}
             </div>
             <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
@@ -613,6 +644,14 @@ export function CashUploadDropzone({
                 <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-[#e9edef]">
                   {files.length} arquivo(s) no fechamento
                 </span>
+                {(bankFiles.length > 0 || pdvFiles.length > 0) && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-100 dark:bg-[#111b21] border border-slate-200 dark:border-[#2a3942] text-[10.5px] font-bold text-slate-600 dark:text-[#aebac1]">
+                    <Landmark size={11} className="text-cyan-600 dark:text-cyan-400 shrink-0" />
+                    <span>{bankFiles.length} Banco/Maq.</span>
+                    <span className="opacity-45">•</span>
+                    <span>{pdvFiles.length} PDV</span>
+                  </span>
+                )}
                 {reportCompleteness && (
                   <span
                     className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${
@@ -625,21 +664,51 @@ export function CashUploadDropzone({
                   </span>
                 )}
                 {pendingActionCount > 0 && (
-                  <span className="px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-[10.5px] font-bold text-rose-700 dark:text-rose-300">
-                    {pendingActionCount} requer ação/senha
-                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const firstPwd = files.find((f) => f.parsed?.status === 'password_required');
+                      if (firstPwd && onOpenPasswordModal) {
+                        onOpenPasswordModal(firstPwd.id);
+                      } else {
+                        setIsFilesMenuOpen(true);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/12 hover:bg-amber-500/20 border border-amber-500/30 text-[10.5px] font-bold text-amber-800 dark:text-amber-200 transition-colors"
+                    title="Clique para informar a senha ou gerenciar o arquivo"
+                  >
+                    <Lock size={11} className="text-amber-500 shrink-0" />
+                    <span>{pendingActionCount} requer ação/senha • abrir</span>
+                  </button>
                 )}
                 {wrongDayAlertCount > 0 && (
-                  <span className="animate-cash-wrong-day-blink inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-rose-600/20 border border-rose-500 text-[10.5px] font-black text-rose-700 dark:text-rose-200">
-                    <AlertTriangle size={11} className="animate-cash-wrong-day-badge text-rose-500 dark:text-rose-300" />
-                    Relatório de data errada ({wrongDayAlertCount})
-                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setIsFilesMenuOpen((v) => !v);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100/90 dark:bg-[#111b21] hover:bg-amber-500/12 border border-amber-500/35 text-[10.5px] font-bold text-amber-700 dark:text-amber-300 transition-colors"
+                    title="Clique para abrir a lista e visualizar os relatórios de outra data"
+                  >
+                    <AlertTriangle size={11} className="text-amber-500 shrink-0" />
+                    <span>{wrongDayAlertCount} relatório(s) de outra data • ver</span>
+                  </button>
                 )}
                 {duplicateAlertCount > 0 && (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500 text-[10.5px] font-black text-amber-800 dark:text-amber-200">
-                    <AlertTriangle size={11} className="text-amber-500 dark:text-amber-300" />
-                    Arquivo duplicado ignorado ({duplicateAlertCount})
-                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setIsFilesMenuOpen((v) => !v);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100/90 dark:bg-[#111b21] hover:bg-amber-500/12 border border-amber-500/35 text-[10.5px] font-bold text-amber-700 dark:text-amber-300 transition-colors"
+                    title="Clique para visualizar"
+                  >
+                    <AlertTriangle size={11} className="text-amber-500 shrink-0" />
+                    <span>{duplicateAlertCount} duplicado(s) ignorado(s)</span>
+                  </button>
                 )}
               </div>
             </div>
@@ -759,166 +828,253 @@ export function CashUploadDropzone({
             />
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-            {files.map((item) => {
-            const parsed = item.parsed || {};
-            const meta = FILE_TYPE_META[parsed.fileType || 'unknown'] || FILE_TYPE_META.unknown;
-            const isPwd = parsed.status === 'password_required';
-            const isErr = parsed.status === 'error';
-            const duplicateReason = duplicateReasonByItemId.get(item.id);
-            const wrongDayReason = duplicateReason ? undefined : wrongDayFileReasonMap.get(item.fileName);
-            const fileStat = duplicateReason
-              ? undefined
-              : statByFileNameType.get(`${item.fileName}::${parsed.fileType || 'unknown'}`);
-            const canInspect = parsed.status === 'ok';
+          {(() => {
+            const renderFileCard = (item: UploadedCashFileItem) => {
+              const parsed = item.parsed || {};
+              const meta = FILE_TYPE_META[parsed.fileType || 'unknown'] || FILE_TYPE_META.unknown;
+              const instMeta = resolveUploadedFileInstitutionMeta(item);
+              const isPwd = parsed.status === 'password_required';
+              const isErr = parsed.status === 'error';
+              const duplicateReason = duplicateReasonByItemId.get(item.id);
+              const wrongDayReason = duplicateReason ? undefined : wrongDayFileReasonMap.get(item.fileName);
+              const fileStat = duplicateReason
+                ? undefined
+                : statByFileNameType.get(`${item.fileName}::${parsed.fileType || 'unknown'}`);
+              const canInspect = parsed.status === 'ok';
 
-            return (
-              <div
-                key={item.id}
-                role={canInspect ? 'button' : undefined}
-                tabIndex={canInspect ? 0 : undefined}
-                onClick={canInspect ? () => setInspectedFileId(item.id) : undefined}
-                onKeyDown={
-                  canInspect
-                    ? (e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setInspectedFileId(item.id);
+              return (
+                <div
+                  key={item.id}
+                  role={canInspect ? 'button' : undefined}
+                  tabIndex={canInspect ? 0 : undefined}
+                  onClick={canInspect ? () => setInspectedFileId(item.id) : undefined}
+                  onKeyDown={
+                    canInspect
+                      ? (e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setInspectedFileId(item.id);
+                          }
                         }
-                      }
-                    : undefined
-                }
-                title={canInspect ? `Clique para abrir o relatório real: ${item.fileName}` : undefined}
-                className={`group/filecard rounded-xl border backdrop-blur-md p-3 shadow-sm flex flex-col gap-2 transition-all ${
-                  canInspect ? 'cursor-pointer hover:border-[#00a884] hover:shadow-md' : ''
-                } ${
-                  wrongDayReason
-                    ? 'animate-cash-wrong-day-blink border-rose-500 bg-rose-500/15 dark:bg-rose-950/30'
-                    : duplicateReason
-                      ? 'border-amber-500 bg-amber-500/10 dark:bg-amber-950/25'
-                      : 'border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-bold ${meta.colorClass}`}>
-                        {meta.icon}
-                        {meta.label}
-                      </span>
-                      {duplicateReason && (
-                        <span className="px-1.5 py-0.5 rounded-md bg-amber-600 text-white text-[9.5px] font-black uppercase">
-                          Duplicado (Ignorado)
-                        </span>
-                      )}
-                      {wrongDayReason && (
-                        <span className="animate-cash-wrong-day-badge px-1.5 py-0.5 rounded-md bg-rose-600 text-white text-[9.5px] font-black uppercase">
-                          Data errada
-                        </span>
-                      )}
-                      {parsed.status === 'ok' && !wrongDayReason && !duplicateReason && (
-                        <CheckCircle2 size={14} className="text-emerald-500 shrink-0" />
-                      )}
-                      {parsed.status === 'ok' && Boolean(parsed.summary?.autoUnlocked) && (
-                        <span
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/20 text-[10px] font-bold text-emerald-600 dark:text-emerald-400"
-                          title="Planilha desbloqueada automaticamente com a senha fixa salva da empresa"
-                        >
-                          <KeyRound size={10} />
-                          Auto-desbloqueada
-                        </span>
-                      )}
-                      {isPwd && <Lock size={14} className="text-amber-500 shrink-0" />}
-                      {isErr && <AlertTriangle size={14} className="text-rose-500 shrink-0" />}
-                      {canInspect && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-[#111b21] border border-slate-200/80 dark:border-[#2a3942] group-hover/filecard:border-[#00a884]/50 group-hover/filecard:text-[#00a884] text-[10px] font-bold text-slate-600 dark:text-[#aebac1] transition-colors">
-                          <Eye size={10} />
-                          Ver Relatório
-                        </span>
-                      )}
+                      : undefined
+                  }
+                  title={canInspect ? `Clique para abrir o relatório real: ${item.fileName}` : undefined}
+                  className={`group/filecard rounded-xl border backdrop-blur-md p-3 shadow-sm flex flex-col gap-2 transition-all ${
+                    canInspect ? 'cursor-pointer hover:border-[#00a884] hover:shadow-md' : ''
+                  } ${
+                    wrongDayReason
+                      ? 'border-amber-500/50 bg-amber-500/[0.06] dark:bg-amber-950/20'
+                      : duplicateReason
+                        ? 'border-amber-500/50 bg-amber-500/10 dark:bg-amber-950/25'
+                        : 'border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {instMeta.badgeKind === 'ofx' && (
+                          <>
+                            <BankOfxLogoBadge bankLabel={instMeta.bankLabel} compact />
+                            <span className="px-1.5 py-0.5 rounded-md bg-cyan-500/10 border border-cyan-500/25 text-[10px] font-bold text-cyan-700 dark:text-cyan-300 tabular-nums">
+                              {instMeta.acctLast4 ? `OFX ••••${instMeta.acctLast4}` : instMeta.typeShortLabel}
+                            </span>
+                          </>
+                        )}
+                        {instMeta.badgeKind === 'c6pay' && (
+                          <>
+                            <C6PayLogoBadge compact />
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-purple-500/10 border border-purple-500/25 text-[10px] font-bold text-purple-700 dark:text-purple-300">
+                              <Landmark size={10} /> Banco/Maq.
+                            </span>
+                          </>
+                        )}
+                        {instMeta.badgeKind === 'rede' && (
+                          <>
+                            <RedeLogoBadge compact />
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-orange-500/10 border border-orange-500/25 text-[10px] font-bold text-orange-700 dark:text-orange-300">
+                              <Landmark size={10} /> Banco/Maq.
+                            </span>
+                          </>
+                        )}
+                        {instMeta.badgeKind === 'pdv' && (
+                          <>
+                            <PdvSourceBadge compact tone="neutral" />
+                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-bold ${meta.colorClass}`}>
+                              {meta.icon}
+                              {meta.label}
+                            </span>
+                          </>
+                        )}
+                        {instMeta.badgeKind === 'unknown' && (
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-bold ${meta.colorClass}`}>
+                            {meta.icon}
+                            {meta.label}
+                          </span>
+                        )}
+
+                        {duplicateReason && (
+                          <span className="px-1.5 py-0.5 rounded-md bg-amber-600 text-white text-[9.5px] font-black uppercase">
+                            Duplicado (Ignorado)
+                          </span>
+                        )}
+                        {wrongDayReason && (
+                          <span className="px-1.5 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/40 text-amber-800 dark:text-amber-200 text-[9.5px] font-black uppercase">
+                            Outra Data
+                          </span>
+                        )}
+                        {parsed.status === 'ok' && !wrongDayReason && !duplicateReason && (
+                          <CheckCircle2 size={14} className="text-emerald-500 shrink-0" />
+                        )}
+                        {parsed.status === 'ok' && Boolean(parsed.summary?.autoUnlocked) && (
+                          <span
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/20 text-[10px] font-bold text-emerald-600 dark:text-emerald-400"
+                            title="Planilha desbloqueada automaticamente com a senha fixa salva da empresa"
+                          >
+                            <KeyRound size={10} />
+                            Auto-desbloqueada
+                          </span>
+                        )}
+                        {isPwd && <Lock size={14} className="text-amber-500 shrink-0" />}
+                        {isErr && <AlertTriangle size={14} className="text-rose-500 shrink-0" />}
+                        {canInspect && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-[#111b21] border border-slate-200/80 dark:border-[#2a3942] group-hover/filecard:border-[#00a884]/50 group-hover/filecard:text-[#00a884] text-[10px] font-bold text-slate-600 dark:text-[#aebac1] transition-colors">
+                            <Eye size={10} />
+                            Ver Relatório
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs font-semibold text-slate-800 dark:text-[#e9edef] truncate mt-1.5" title={item.fileName}>
+                        {item.fileName}
+                      </p>
+                      <p className={`text-[11px] mt-0.5 ${
+                        wrongDayReason
+                          ? 'font-bold text-amber-700 dark:text-amber-300'
+                          : duplicateReason
+                            ? 'font-bold text-amber-800 dark:text-amber-300'
+                            : 'text-slate-500 dark:text-[#8696a0]'
+                      }`}>
+                        {duplicateReason || wrongDayReason || formatParsedFileSubtitle(parsed, fileStat)}
+                      </p>
                     </div>
-                    <p className="text-xs font-semibold text-slate-800 dark:text-[#e9edef] truncate mt-1.5" title={item.fileName}>
-                      {item.fileName}
-                    </p>
-                    <p className={`text-[11px] mt-0.5 ${
-                      wrongDayReason
-                        ? 'font-bold text-rose-700 dark:text-rose-300'
-                        : duplicateReason
-                          ? 'font-bold text-amber-800 dark:text-amber-300'
-                          : 'text-slate-500 dark:text-[#8696a0]'
-                    }`}>
-                      {duplicateReason || wrongDayReason || formatParsedFileSubtitle(parsed, fileStat)}
-                    </p>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveFile(item.id);
+                      }}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 transition-colors shrink-0"
+                      title="Remover arquivo"
+                    >
+                      <X size={14} />
+                    </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRemoveFile(item.id);
-                    }}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 transition-colors shrink-0"
-                    title="Remover arquivo"
-                  >
-                    <X size={14} />
-                  </button>
-                </div>
+                  {parsed.warnings?.length > 0 && (
+                    <div className="space-y-1">
+                      {parsed.warnings.slice(0, 2).map((w, wIdx) => (
+                        <p
+                          key={wIdx}
+                          className="text-[10.5px] text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2 py-1"
+                        >
+                          {String(w).replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g, '$3/$2/$1')}
+                        </p>
+                      ))}
+                    </div>
+                  )}
 
-                {parsed.warnings?.length > 0 && (
-                  <div className="space-y-1">
-                    {parsed.warnings.slice(0, 2).map((w, wIdx) => (
-                      <p
-                        key={wIdx}
-                        className="text-[10.5px] text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2 py-1"
-                      >
-                        {String(w).replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g, '$3/$2/$1')}
-                      </p>
-                    ))}
+                  {isPwd && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center gap-1.5">
+                        <div className="relative flex-1">
+                          <KeyRound size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-amber-500" />
+                          <input
+                            type="password"
+                            value={passwordMap[item.id] || ''}
+                            onChange={(e) => setPasswordMap(prev => ({ ...prev, [item.id]: e.target.value }))}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                onUnlockPasswordFile(item.id, passwordMap[item.id] || '', true);
+                              }
+                            }}
+                            placeholder="Digite a senha fixa do Excel..."
+                            className="w-full pl-7 pr-2 py-1.5 text-xs rounded-lg border border-amber-500/30 bg-amber-500/5 text-slate-800 dark:text-[#e9edef] focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onUnlockPasswordFile(item.id, passwordMap[item.id] || '', true)}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold active:scale-95 transition-all"
+                        >
+                          Abrir
+                        </button>
+                        {onOpenPasswordModal && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenPasswordModal(item.id)}
+                            className="px-2 py-1.5 rounded-lg border border-amber-500/30 text-amber-600 dark:text-amber-300 text-[11px] font-bold hover:bg-amber-500/10 transition-colors"
+                            title="Abrir tela assistida de senha"
+                          >
+                            Tela
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            };
+
+            return (
+              <div className="space-y-4">
+                {bankFiles.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 px-0.5">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-black uppercase tracking-wider text-cyan-700 dark:text-cyan-300">
+                        <Landmark size={13} />
+                        Relatórios Bancários & Maquininhas ({bankFiles.length})
+                      </span>
+                      <span className="text-[10.5px] text-slate-500 dark:text-[#8696a0]">
+                        Extratos OFX, C6 Pay e Rede
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {bankFiles.map(renderFileCard)}
+                    </div>
                   </div>
                 )}
 
-                {isPwd && (
-                  <div className="space-y-1.5 pt-1">
-                    <div className="flex items-center gap-1.5">
-                      <div className="relative flex-1">
-                        <KeyRound size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-amber-500" />
-                        <input
-                          type="password"
-                          value={passwordMap[item.id] || ''}
-                          onChange={(e) => setPasswordMap(prev => ({ ...prev, [item.id]: e.target.value }))}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              onUnlockPasswordFile(item.id, passwordMap[item.id] || '', true);
-                            }
-                          }}
-                          placeholder="Digite a senha fixa do Excel..."
-                          className="w-full pl-7 pr-2 py-1.5 text-xs rounded-lg border border-amber-500/30 bg-amber-500/5 text-slate-800 dark:text-[#e9edef] focus:outline-none focus:ring-2 focus:ring-amber-500/30"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => onUnlockPasswordFile(item.id, passwordMap[item.id] || '', true)}
-                        className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold active:scale-95 transition-all"
-                      >
-                        Abrir
-                      </button>
-                      {onOpenPasswordModal && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenPasswordModal(item.id)}
-                          className="px-2 py-1.5 rounded-lg border border-amber-500/30 text-amber-600 dark:text-amber-300 text-[11px] font-bold hover:bg-amber-500/10 transition-colors"
-                          title="Abrir tela assistida de senha"
-                        >
-                          Tela
-                        </button>
-                      )}
+                {pdvFiles.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 px-0.5">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-black uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+                        <FileSpreadsheet size={13} />
+                        Relatórios do Sistema PDV ({pdvFiles.length})
+                      </span>
+                      <span className="text-[10.5px] text-slate-500 dark:text-[#8696a0]">
+                        DataDivas • Conferência & Fitas TXT
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {pdvFiles.map(renderFileCard)}
+                    </div>
+                  </div>
+                )}
+
+                {otherFiles.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-1.5 px-0.5 text-[11px] font-black uppercase tracking-wider text-amber-600 dark:text-amber-300">
+                      <AlertTriangle size={13} />
+                      Outros / Não Reconhecidos ({otherFiles.length})
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {otherFiles.map(renderFileCard)}
                     </div>
                   </div>
                 )}
               </div>
             );
-          })}
-          </div>
+          })()}
         </div>
       )}
 

@@ -304,12 +304,13 @@ export function assessCashReportCompleteness(parsedFiles = [], companyProfile = 
 }
 
 /**
- * Resolve se o painel de Alertas de Auditoria deve estar expandido, permitindo
- * recolher ("Ocultar Detalhes") mesmo quando houver erro crítico ativo.
+ * Resolve se o painel de Alertas de Auditoria deve estar expandido.
+ * Inicia sempre recolhido por padrão (mesmo com alertas) para manter a tela limpa e discreta,
+ * expandindo apenas quando o usuário clicar explicitamente para inspecionar os detalhes.
  */
-export function resolveAuditWarningsExpandState(hasCriticalError, userOverride = null) {
+export function resolveAuditWarningsExpandState(_hasCriticalError, userOverride = null) {
   if (typeof userOverride === 'boolean') return userOverride;
-  return Boolean(hasCriticalError);
+  return false;
 }
 
 /**

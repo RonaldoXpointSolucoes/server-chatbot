@@ -712,6 +712,136 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.9.0',
+    date: '2026-12-17',
+    summary:
+      'Conferencia de Caixa: Icones de Bancos no Topo, Recusa Imediata de Duplicados e Menus Internos Recolhidos (v8.9.0)',
+    notes: [
+      {
+        id: 'v8-9-0-bank-icons-and-priority-ordering',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+        title:
+          'Ícones Oficiais dos Bancos e Relatórios Bancários/Maquininhas Exibidos Primeiro',
+        description:
+          'Reorganiza os cards de arquivos e a barra rápida do Visualizador de Relatórios para exibir sempre os Relatórios Bancários & Maquininhas (C6 Bank, Itaú, C6 Pay, Rede com seus ícones oficiais e número final da conta) no topo, seguidos pelos relatórios do Sistema PDV.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Organização de Arquivos (Banco Primeiro)',
+          purpose:
+            'Facilitar a identificação visual imediata de quais relatórios pertencem ao Banco/Maquininha e quais pertencem ao sistema PDV, posicionando os arquivos bancários sempre em primeiro lugar.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conferência de Caixa (/conferencia-caixa)',
+            '2. Na barra de arquivos carregados, clique no botão "Gerenciar Arquivos & Checklist"',
+            '3. Veja primeiro o grupo "Relatórios Bancários & Maquininhas" com os selos oficiais (C6 Bank, C6 Pay, Rede, Itaú) e logo abaixo "Relatórios do Sistema PDV"'
+          ],
+          howToTest: [
+            '1. Abra um fechamento na Conferência de Caixa (/conferencia-caixa) e clique em "Gerenciar Arquivos & Checklist".',
+            '2. Confirme que C6 Bank OFX, C6 Pay e Rede aparecem antes dos 7 relatórios DataDivas do PDV.',
+            '3. Clique em "Ver Relatório" em qualquer card e confirme a mesma ordem com ícones bancários na barra superior do visualizador.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência de Caixa (/conferencia-caixa) ➔ Arquivos Carregados',
+            contextElements: [
+              '🏦 Relatórios Bancários & Maquininhas',
+              'C6 Bank OFX • C6 Pay • Rede',
+              '🖥️ Relatórios do Sistema PDV'
+            ],
+            targetButtonLabel: 'Gerenciar Arquivos & Checklist 👆 Clique Aqui',
+            targetButtonPosition:
+              'Lado direito da barra de importação de arquivos no topo da Conferência de Caixa',
+            visualPreviewVariant: 'hub-catalog-gastrofood'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v8-9-0-reject-duplicate-reports-on-upload',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Recusa Automática de Relatórios Duplicados na Importação',
+        description:
+          'Bloqueia imediatamente na entrada qualquer tentativa de importar um relatório repetido (mesmo arquivo com sufixo (1), reenvio após compactação na nuvem, subconjunto 100% contido em outro OFX/maquininha do mesmo banco ou arquivo PDV idêntico), evitando múltiplos cards duplicados na tela e preservando somente o exemplar único.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Proteção Anti-Duplicidade no Upload',
+          purpose:
+            'Impedir que arquivos repetidos se acumulem na tela do fechamento ou gerem ruído na conferência quando o mesmo relatório é arrastado novamente.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conferência de Caixa (/conferencia-caixa)',
+            '2. Botão "+ Adicionar Arquivos" na barra superior de arquivos'
+          ],
+          howToTest: [
+            '1. Em um caixa já carregado, clique em "+ Adicionar Arquivos" e selecione novamente um arquivo que já esteja na lista (ex.: Relatorio-Vendas-C6Pay_Detalhado.xlsx ou Extrato OFX já coberto).',
+            '2. Confirme que o sistema recusa o arquivo na hora, exibe o aviso "Relatório duplicado recusado" e não cria um segundo card.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência de Caixa (/conferencia-caixa) ➔ Barra de Arquivos',
+            contextElements: [
+              '10 arquivo(s) no fechamento',
+              'Checklist 10/10',
+              'Buscar PDV (CNPJ)'
+            ],
+            targetButtonLabel: '+ Adicionar Arquivos 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra de upload de arquivos logo acima do resumo da conferência',
+            visualPreviewVariant: 'chat-history-sync'
+          },
+          quickAction: {
+            label: 'Testar Upload na Conferência',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v8-9-0-collapsed-internal-menus-and-discreet-alerts',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title:
+          'Menus Internos Sempre Fechados ao Abrir o Caixa com Avisos Discretos Clicáveis',
+        description:
+          'Ao entrar ou trocar de fechamento, a gaveta de Arquivos & Checklist e o painel de Observações de Auditoria agora iniciam sempre recolhidos (fechados), substituindo blocos vermelhos piscantes por pílulas discretas e clicáveis para você abrir detalhes apenas quando desejar.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa • Abertura Limpa & Avisos Discretos',
+          purpose:
+            'Entregar uma abertura de tela limpa e focada nos números do caixa, sem abrir automaticamente gavetas de arquivos ou caixas extensas de alertas a menos que o usuário clique para inspecionar.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conferência de Caixa (/conferencia-caixa)',
+            '2. Ao abrir qualquer fechamento salvo, observe os menus de Arquivos e Auditoria já recolhidos com avisos discretos clicáveis'
+          ],
+          howToTest: [
+            '1. Abra um fechamento na Conferência de Caixa que possua alguma observação de auditoria ou arquivo de outra data.',
+            '2. Confirme que a lista de arquivos e os detalhes de auditoria permanecem fechados na abertura, mostrando apenas avisos discretos ("ver" / "Ver Detalhes") que abrem ao clicar.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência de Caixa (/conferencia-caixa) ➔ Barra Recolhida',
+            contextElements: [
+              '🏦 Bancos • 🖥️ PDV',
+              'X observação(ões) de auditoria',
+              'Gerenciar Arquivos & Checklist'
+            ],
+            targetButtonLabel: 'Ver Detalhes 👆 Clique Aqui',
+            targetButtonPosition:
+              'Faixa discreta logo abaixo da barra de upload e botão Gerenciar Arquivos',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Conferência Limpa',
+            route: '/conferencia-caixa'
+          }
+        }
+      }
+    ]
+  },
+  {
     version: '8.8.9',
     date: '2026-12-17',
     summary:

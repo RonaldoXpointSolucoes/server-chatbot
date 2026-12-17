@@ -25,6 +25,16 @@ import {
 import { formatCents } from '../../types/cashReconciliation';
 import { buildRawReportViewModel, isRawReportRowHighlighted } from '../../utils/cashRawReportViewerHelper.mjs';
 import type { RawReportHighlightTarget } from '../../utils/cashItemProvenanceHelper.mjs';
+import {
+  resolveUploadedFileInstitutionMeta,
+  sortUploadedCashFilesBankFirst
+} from '../../utils/cashFileUploadGuardHelper.mjs';
+import {
+  BankOfxLogoBadge,
+  C6PayLogoBadge,
+  PdvSourceBadge,
+  RedeLogoBadge
+} from './CashSourceBadge';
 import type { UploadedCashFileItem } from './CashUploadDropzone';
 
 interface RawReportKpi {
@@ -229,7 +239,7 @@ export function CashRawReportViewerModal({
   onClearHighlight
 }: CashRawReportViewerModalProps) {
   const inspectableFiles = useMemo(
-    () => files.filter((f) => f?.parsed?.status === 'ok'),
+    () => sortUploadedCashFilesBankFirst(files.filter((f) => f?.parsed?.status === 'ok')),
     [files]
   );
 
@@ -432,6 +442,7 @@ export function CashRawReportViewerModal({
               {inspectableFiles.map((fileItem) => {
                 const fType = fileItem.parsed?.fileType || 'unknown';
                 const fMeta = REPORT_BADGE_META[fType] || REPORT_BADGE_META.unknown;
+                const instMeta = resolveUploadedFileInstitutionMeta(fileItem);
                 const isSelected = fileItem.id === activeFile.id;
                 const rowCount = Array.isArray(fileItem.parsed?.rows) ? fileItem.parsed.rows.length : 0;
                 return (
@@ -446,8 +457,23 @@ export function CashRawReportViewerModal({
                         : 'border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#202c33]/75 text-slate-600 dark:text-[#aebac1] hover:border-slate-400'
                     }`}
                   >
-                    {fMeta.icon}
-                    <span>{fMeta.shortLabel}</span>
+                    {instMeta.badgeKind === 'ofx' ? (
+                      <BankOfxLogoBadge bankLabel={instMeta.bankLabel} compact />
+                    ) : instMeta.badgeKind === 'c6pay' ? (
+                      <C6PayLogoBadge compact />
+                    ) : instMeta.badgeKind === 'rede' ? (
+                      <RedeLogoBadge compact />
+                    ) : instMeta.badgeKind === 'pdv' ? (
+                      <>
+                        <PdvSourceBadge compact tone="neutral" />
+                        <span>{fMeta.shortLabel}</span>
+                      </>
+                    ) : (
+                      <>
+                        {fMeta.icon}
+                        <span>{fMeta.shortLabel}</span>
+                      </>
+                    )}
                     {rowCount > 0 && (
                       <span className="px-1.5 py-0.2 rounded-full bg-white/80 dark:bg-[#111b21] text-[10px] font-black tabular-nums">
                         {rowCount}

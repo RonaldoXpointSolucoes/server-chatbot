@@ -208,14 +208,13 @@ test('runCashReconciliation propaga companyRoutineProfile para result.reportComp
   assert.ok(result.reportCompleteness.warnings.some((w) => /Banco Ita[uú]/i.test(w)));
 });
 
-test('resolveAuditWarningsExpandState permite recolher com "Ocultar Detalhes" mesmo havendo erro crítico ativo', () => {
-  // Sem erro: recolhido por padrão, usuário pode expandir
+test('resolveAuditWarningsExpandState inicia sempre recolhido por padrão e só expande sob clique explícito', () => {
+  // Sem erro ou com erro crítico: sempre começa recolhido para não poluir a tela na abertura
   assert.equal(resolveAuditWarningsExpandState(false, null), false);
   assert.equal(resolveAuditWarningsExpandState(false, true), true);
 
-  // Com erro crítico: expandido por padrão (userOverride === null), MAS recolhe se usuário clicou Ocultar (false)
-  assert.equal(resolveAuditWarningsExpandState(true, null), true);
-  assert.equal(resolveAuditWarningsExpandState(true, false), false, 'Clique em Ocultar Detalhes deve recolher mesmo com erro crítico');
+  assert.equal(resolveAuditWarningsExpandState(true, null), false, 'Mesmo com erro crítico deve iniciar fechado e discreto até o usuário clicar');
+  assert.equal(resolveAuditWarningsExpandState(true, false), false);
   assert.equal(resolveAuditWarningsExpandState(true, true), true);
 
   // Mudança de assinatura de erros reseta override para null apenas quando os erros mudarem

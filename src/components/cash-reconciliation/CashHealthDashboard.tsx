@@ -543,6 +543,10 @@ export function CashHealthDashboard({
   const criticalSig = criticalErrors.map((w) => `${w.code}:${w.title}`).join('|');
 
   useEffect(() => {
+    setValidationExpandOverride(null);
+  }, [result.referenceDate]);
+
+  useEffect(() => {
     setValidationExpandOverride((prev) =>
       resolveNextAuditWarningsUserOverride(prevCriticalSigRef.current, criticalSig, prev)
     );
@@ -561,33 +565,59 @@ export function CashHealthDashboard({
     <div className="space-y-4">
       {validationWarnings.length > 0 && (
         <div
-          className={`rounded-2xl border px-3.5 py-2.5 text-xs transition-all ${
-            hasWrongDayAlert
-              ? 'animate-cash-wrong-day-blink border-rose-500 bg-rose-500/15 text-rose-900 dark:text-rose-100'
-              : hasCriticalValidationError
-                ? 'border-rose-500/35 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+          className={`rounded-2xl border px-3.5 py-2 text-xs transition-all ${
+            isValidationExpanded
+              ? hasWrongDayAlert || hasCriticalValidationError
+                ? 'border-rose-500/35 bg-rose-500/10 text-rose-900 dark:text-rose-100'
                 : validationWarnings.some((w) => w.severity === 'warning')
                   ? 'border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200'
                   : 'border-cyan-500/35 bg-cyan-500/10 text-cyan-900 dark:text-cyan-200'
+              : 'border-slate-200/80 dark:border-[#2a3942] bg-white/75 dark:bg-[#202c33]/75 text-slate-700 dark:text-[#d1d7db] hover:border-amber-500/40'
           }`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div
+            role="button"
+            tabIndex={0}
+            aria-expanded={isValidationExpanded}
+            onClick={() => setValidationExpandOverride(!isValidationExpanded)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setValidationExpandOverride(!isValidationExpanded);
+              }
+            }}
+            className="flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none"
+          >
             <div className="flex items-center gap-2 min-w-0 flex-1 flex-wrap">
-              <AlertTriangle size={15} className={`shrink-0 ${hasWrongDayAlert ? 'animate-cash-wrong-day-badge text-rose-500 dark:text-rose-300' : ''}`} />
+              <AlertTriangle
+                size={14}
+                className={`shrink-0 ${
+                  hasWrongDayAlert || hasCriticalValidationError
+                    ? 'text-amber-500'
+                    : validationWarnings.some((w) => w.severity === 'warning')
+                      ? 'text-amber-500'
+                      : 'text-cyan-500'
+                }`}
+              />
               {hasWrongDayAlert && (
-                <span className="animate-cash-wrong-day-badge px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-black uppercase tracking-wider shrink-0">
-                  Data errada
+                <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-800 dark:text-amber-200 text-[10px] font-bold uppercase tracking-wide shrink-0">
+                  Data diferente
                 </span>
               )}
-              <span className="font-black">
-                {validationWarnings.length} alerta(s) de auditoria:
+              <span className="font-bold">
+                {validationWarnings.length} observação(ões) de auditoria
               </span>
-              <span className="truncate opacity-90">
-                {validationWarnings.map((w) => w.title).join(' • ')}
-              </span>
+              {!isValidationExpanded && (
+                <span className="text-[11px] opacity-75 truncate">
+                  • clique para ver detalhes
+                </span>
+              )}
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              {hasRoutineOrFileIssue && onOpenChecklist && (
+            <div
+              className="flex items-center gap-1.5 shrink-0"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {hasRoutineOrFileIssue && onOpenChecklist && isValidationExpanded && (
                 <button
                   type="button"
                   onClick={onOpenChecklist}
@@ -600,7 +630,7 @@ export function CashHealthDashboard({
                 type="button"
                 aria-expanded={isValidationExpanded}
                 onClick={() => setValidationExpandOverride(!isValidationExpanded)}
-                className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-[#111b21]/80 border border-current/20 text-[11px] font-bold flex items-center gap-1 shrink-0 active:scale-95 transition-all"
+                className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-[#111b21]/80 border border-slate-200 dark:border-[#2a3942] hover:border-[#00a884]/50 text-[11px] font-bold flex items-center gap-1 shrink-0 active:scale-95 transition-all"
               >
                 <span>{isValidationExpanded ? 'Ocultar Detalhes' : 'Ver Detalhes'}</span>
                 {isValidationExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}

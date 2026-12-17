@@ -129,6 +129,10 @@ import {
   type PosTerminalNicknameEntry
 } from '../utils/cashPosTerminalHelper.mjs';
 import {
+  filterIncomingCashFilesAgainstExisting,
+  sanitizeDuplicateUploadedCashFiles
+} from '../utils/cashFileUploadGuardHelper.mjs';
+import {
   resolveRawReportInspectionTarget,
   type RawReportHighlightTarget
 } from '../utils/cashItemProvenanceHelper.mjs';
@@ -1117,9 +1121,10 @@ export default function CashReconciliationPage() {
 
     const draft = loadActiveCashDraftFromStorage(window.localStorage, tenantId);
     if (draft && Array.isArray(draft.files) && draft.files.length > 0) {
+      const cleanedDraftFiles = sanitizeDuplicateUploadedCashFiles(draft.files).files;
       baseCloudUpdatedAtRef.current = draft.baseCloudUpdatedAt || null;
       localDraftEditedAtRef.current = draft.updatedAt || null;
-      setFiles(draft.files);
+      setFiles(cleanedDraftFiles);
       setActiveSessionId(draft.activeSessionId || null);
       setManualInputs(draft.manualInputs || {});
       setManualResolutions(draft.manualResolutions || []);
@@ -1389,7 +1394,11 @@ export default function CashReconciliationPage() {
       }
     }
 
-    setFiles(effectiveFiles);
+    const dedupLoaded = sanitizeDuplicateUploadedCashFiles(effectiveFiles);
+    const cleanedEffectiveFiles = dedupLoaded.files;
+
+    setFiles(cleanedEffectiveFiles);
+    filesRef.current = cleanedEffectiveFiles;
     setManualInputs(effectiveInputs);
     setManualResolutions(effectiveResolutions);
     setAiAnalysis(effectiveAi);
@@ -1685,38 +1694,24 @@ export default function CashReconciliationPage() {
 
       if (activeTenantRef.current !== reqTenantId) return;
 
-      const seenKeysBeforeAdd = new Set<string>();
-      for (const existing of filesRef.current) {
-        seenKeysBeforeAdd.add(buildCashFileDedupKey(existing));
-      }
-      const deduplicatedNames: string[] = [];
-      for (const item of parsedItems) {
-        const dedupKey = buildCashFileDedupKey(item);
-        if (!dedupKey.startsWith('singleton:') && seenKeysBeforeAdd.has(dedupKey)) {
-          deduplicatedNames.push(item.fileName);
-        }
-        seenKeysBeforeAdd.add(dedupKey);
-      }
+      const filterRes = filterIncomingCashFilesAgainstExisting(filesRef.current, parsedItems);
+      setFiles(filterRes.nextFiles);
+      filesRef.current = filterRes.nextFiles;
 
-      setFiles((prev) => {
-        const byDedupKey = new Map<string, UploadedCashFileItem>();
-        for (const existing of prev) {
-          byDedupKey.set(buildCashFileDedupKey(existing), existing);
-        }
-        for (const item of parsedItems) {
-          byDedupKey.set(buildCashFileDedupKey(item), item);
-        }
-        return Array.from(byDedupKey.values());
-      });
-
-      if (deduplicatedNames.length > 0) {
+      if (filterRes.rejectedDuplicates.length > 0) {
+        const dupNames = filterRes.rejectedDuplicates.map((d) => d.fileName).join(', ');
         notifyToast(
-          `${deduplicatedNames.length} arquivo(s) duplicado(s) identificado(s) e consolidado(s) sem duplicar valores: ${deduplicatedNames.join(', ')}`,
+          `🚫 Relatório duplicado recusado (${filterRes.rejectedDuplicates.length}): ${dupNames} já está(ão) importado(s) neste fechamento.`,
+          'warning'
+        );
+      } else if (filterRes.replacedCount > 0) {
+        notifyToast(
+          `${filterRes.replacedCount} relatório(s) atualizado(s) com versão mais completa sem duplicar valores.`,
           'info'
         );
       }
 
-      const okParsed = parsedItems.map(it => it.parsed).filter(p => p && p.status === 'ok');
+      const okParsed = filterRes.acceptedItems.map((it) => it.parsed).filter((p) => p && p.status === 'ok');
       if (okParsed.length > 0) {
         const inferredDate = okParsed.map(p => p.periodStart || p.periodEnd).find(Boolean) || '';
         void applyRoutineLearning(okParsed, inferredDate, reqTenantId).catch((learnErr) => {
@@ -1724,18 +1719,21 @@ export default function CashReconciliationPage() {
         });
       }
 
-      const firstLocked = parsedItems.find(it => it.parsed?.status === 'password_required');
+      const firstLocked = filterRes.acceptedItems.find((it) => it.parsed?.status === 'password_required');
       if (firstLocked) {
         setPasswordModalFileId(firstLocked.id);
       }
-      const failedCount = parsedItems.filter(it => it.parsed?.status === 'error').length;
+      const failedCount = filterRes.acceptedItems.filter((it) => it.parsed?.status === 'error').length;
       if (failedCount > 0) {
-        const firstErr = parsedItems.find(it => it.parsed?.status === 'error');
+        const firstErr = filterRes.acceptedItems.find((it) => it.parsed?.status === 'error');
         notifyToast(firstErr?.parsed?.errorMessage || 'Alguns arquivos não foram reconhecidos.', 'error');
       }
-      if (autoUnlockedCount > 0) {
+      const acceptedUnlockedCount = filterRes.acceptedItems.filter(
+        (it) => it.parsed?.status === 'ok' && Boolean(it.parsed?.summary?.autoUnlocked)
+      ).length;
+      if (acceptedUnlockedCount > 0) {
         notifyToast(
-          `${autoUnlockedCount} planilha(s) protegida(s) aberta(s) automaticamente com a senha fixa salva!`,
+          `${acceptedUnlockedCount} planilha(s) protegida(s) aberta(s) automaticamente com a senha fixa salva!`,
           'success'
         );
       }
@@ -1835,20 +1833,26 @@ export default function CashReconciliationPage() {
         }
       }
 
-      let nextRemainingLockedId: string | null = null;
-      setFiles(prev => {
-        const updatedFiles = prev.map(f => (unlockedPeers.has(f.id) ? { ...f, parsed: unlockedPeers.get(f.id)! } : f));
-        const byDedupKey = new Map<string, UploadedCashFileItem>();
-        for (const item of updatedFiles) {
-          byDedupKey.set(buildCashFileDedupKey(item), item);
-        }
-        const nextFiles = Array.from(byDedupKey.values());
-        nextRemainingLockedId = nextFiles.find(f => f.parsed?.status === 'password_required')?.id || null;
-        return nextFiles;
-      });
+      const unlockedItems = filesRef.current
+        .filter((f) => unlockedPeers.has(f.id))
+        .map((f) => ({ ...f, parsed: unlockedPeers.get(f.id)! }));
+      const remainingBase = filesRef.current.filter((f) => !unlockedPeers.has(f.id));
+      const unlockFilter = filterIncomingCashFilesAgainstExisting(remainingBase, unlockedItems);
+
+      setFiles(unlockFilter.nextFiles);
+      filesRef.current = unlockFilter.nextFiles;
+      const nextRemainingLockedId =
+        unlockFilter.nextFiles.find((f) => f.parsed?.status === 'password_required')?.id || null;
       setPasswordModalFileId(nextRemainingLockedId);
 
-      const unlockedList = Array.from(unlockedPeers.values());
+      if (unlockFilter.rejectedDuplicates.length > 0) {
+        notifyToast(
+          `🚫 Arquivo duplicado recusado após desbloqueio: ${unlockFilter.rejectedDuplicates.map((d) => d.fileName).join(', ')} já existia na conferência.`,
+          'warning'
+        );
+      }
+
+      const unlockedList = unlockFilter.acceptedItems.map((it) => it.parsed).filter(Boolean);
       const inferredDate = unlockedList.map(p => p.periodStart || p.periodEnd).find(Boolean) || '';
       void applyRoutineLearning(unlockedList, inferredDate, reqTenantId).catch((learnErr) => {
         console.warn('[Conferência Caixa] Falha ao atualizar rotina após desbloqueio:', learnErr);
@@ -2115,11 +2119,20 @@ export default function CashReconciliationPage() {
       fileSizeBytes: Number(parsedFile.fileSizeBytes || JSON.stringify(parsedFile.rows || []).length),
       parsed: parsedFile
     };
+    const dupCheck = filterIncomingCashFilesAgainstExisting(filesRef.current, [incomingItem]);
+    if (dupCheck.rejectedDuplicates.length > 0) {
+      notifyToast(
+        `🚫 Relatório EDI duplicado recusado: "${parsedFile.fileName}" já está importado neste fechamento.`,
+        'warning'
+      );
+      return;
+    }
     const merged = mergeC6UploadedItemsIntoSessionFiles(filesRef.current, [incomingItem]) as {
       files: UploadedCashFileItem[];
     };
-    setFiles(merged.files);
-    filesRef.current = merged.files;
+    const nextEdiFiles = sanitizeDuplicateUploadedCashFiles(merged.files).files;
+    setFiles(nextEdiFiles);
+    filesRef.current = nextEdiFiles;
     if (viewModeRef.current === 'dashboard') {
       setViewMode('workspace');
     }
@@ -3458,6 +3471,7 @@ export default function CashReconciliationPage() {
                       quarantinedSystemFiles={reconciliationResult?.periodDiagnostics?.quarantinedSystemFiles}
                       duplicateFiles={reconciliationResult?.periodDiagnostics?.duplicateFiles}
                       openChecklistNonce={openChecklistNonce}
+                      sessionResetSignal={`${tenantId}:${activeSessionId || 'new'}:${workbenchResetKey}`}
                       compactSummary={isCompactUploadBar}
                       companyCnpj={companyCnpj}
                       pdvApiEnabled={pdvApiConfig.enabled}
