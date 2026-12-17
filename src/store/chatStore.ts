@@ -7705,13 +7705,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
           if (isAllowedInstance(dbC.instance_id)) {
             targetConvs.push(null);
           }
+        } else if (scope !== 'messages' && selectedFilters.length > 0) {
+          // Multi-seleção de caixas: permite encontrar contatos da agenda mesmo que ainda não tenham conversa aberta nas caixas filtradas
+          targetConvs.push(null);
         }
 
         for (const conv of targetConvs) {
           const realConvInst = conv?.instance_id || null;
           const fallbackSingleInst = (hasSpecificSingleFilter && activeFilter)
             ? (instanceCache.getId(activeFilter) || activeFilter)
-            : (dbC.instance_id && dbC.instance_id !== 'all' ? dbC.instance_id : null);
+            : (selectedFilters.length > 0
+                ? (instanceCache.getId(selectedFilters[0]) || selectedFilters[0])
+                : (dbC.instance_id && dbC.instance_id !== 'all' ? dbC.instance_id : null));
           const resolvedInstId = realConvInst || fallbackSingleInst;
 
           if (!isValidSearchContact(dbC, Boolean(conv))) continue;
@@ -10619,6 +10624,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
             data.whatsapp_message_id,
             resolvedErrorMsg
           );
+          if (data.status === 'error' || data.status === 'failed' || data.status === 'ERROR' || data.status === 'FAILED') {
+            useDevStore.getState().addLog({
+              type: 'error',
+              source: 'Baileys Outbox',
+              message: `[Falha de Envio WhatsApp${data.delivery_error_code ? ` • ${data.delivery_error_code}` : ''}] ${resolvedErrorMsg || 'Não foi possível entregar a mensagem no WhatsApp.'}`,
+              details: {
+                whatsapp_message_id: data.whatsapp_message_id,
+                mock_id: resolvedMockId,
+                chat_jid: data.chat_jid,
+                delivery_error_code: data.delivery_error_code || data.metadata?.delivery_error_code,
+                reason: resolvedErrorMsg
+              }
+            });
+          }
         }
         if (
           data.media_url ||

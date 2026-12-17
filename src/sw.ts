@@ -105,7 +105,12 @@ registerRoute(
   })
 );
 
-// Permite que o cliente dite a ativação via botão "Atualizar"
+// Ativa novas versões do Service Worker imediatamente sem reter navegadores em builds obsoletas
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+
+// Permite que o cliente também force SKIP_WAITING via botão "Atualizar"
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();

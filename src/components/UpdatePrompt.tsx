@@ -181,14 +181,14 @@ const AnnotatedScreenPrint: React.FC<{
 export function UpdatePrompt() {
   const navigate = useNavigate();
   const location = useLocation();
-  const currentRunningVersion = import.meta.env.PACKAGE_VERSION || '8.1.3';
+  const currentRunningVersion = import.meta.env.PACKAGE_VERSION || APP_RELEASES[0]?.version || '8.9.1';
   const rawBuildDate = import.meta.env.PACKAGE_BUILD_DATE || import.meta.env.VITE_PACKAGE_BUILD_DATE;
   const tenantInfo = useChatStore(state => state.tenantInfo);
   const activeChannelFilter = useChatStore(state => state.activeChannelFilter);
   const connectedInstanceName = useChatStore(state => state.connectedInstanceName);
 
   const [installedVersion, setInstalledVersion] = useState<string>(() => {
-    return localStorage.getItem('chatboot_installed_version') || '8.1.2';
+    return localStorage.getItem('chatboot_installed_version') || APP_RELEASES[1]?.version || currentRunningVersion;
   });
   const [targetVersion, setTargetVersion] = useState<string>(APP_RELEASES[0]?.version || currentRunningVersion);
   const [releaseNotes, setReleaseNotes] = useState<ReleaseNoteItem[]>(APP_RELEASES[0]?.notes || []);
@@ -314,7 +314,7 @@ export function UpdatePrompt() {
       const delta = getDeltaReleaseNotes(currentStored, resolvedTarget);
 
       // Se a versão anterior for igual à atual, mostra a versão imediatamente anterior do catálogo para clareza visual
-      const fallbackPrevious = APP_RELEASES[1]?.version || '8.1.2';
+      const fallbackPrevious = APP_RELEASES[1]?.version || currentRunningVersion;
       setInstalledVersion(delta.fromVersion === delta.targetVersion ? fallbackPrevious : delta.fromVersion);
       setTargetVersion(delta.targetVersion);
       setReleaseNotes(delta.notes.length > 0 ? delta.notes : APP_RELEASES[0].notes);

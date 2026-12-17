@@ -401,12 +401,12 @@ export function CashDashboardOverview({
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
         {/* KPI 1: Saúde Média & Taxa de Batimento */}
         <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 backdrop-blur-md p-4 shadow-sm flex flex-col justify-between gap-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5 truncate">
+          <div className="flex items-start justify-between gap-1.5">
+            <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5 leading-snug min-w-0">
               <Activity size={13} className="text-[#00a884] shrink-0" />
-              Saúde Média & Batimento
+              <span>Saúde Média &amp; Batimento</span>
             </span>
-            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10.5px] font-black tabular-nums whitespace-nowrap">
+            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10.5px] font-black tabular-nums whitespace-nowrap shrink-0">
               {historicalStats.balancedRatePct}% bateu
             </span>
           </div>
@@ -428,14 +428,14 @@ export function CashDashboardOverview({
 
         {/* KPI 2: Saldo Líquido (Faltas vs Sobras) */}
         <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 backdrop-blur-md p-4 shadow-sm flex flex-col justify-between gap-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5 truncate">
+          <div className="flex items-start justify-between gap-1.5">
+            <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5 leading-snug min-w-0">
               {netBalanceCents < 0 ? (
                 <TrendingDown size={13} className="text-rose-500 shrink-0" />
               ) : (
                 <TrendingUp size={13} className="text-indigo-500 shrink-0" />
               )}
-              Saldo Líquido (Faltas × Sobras)
+              <span>Saldo Líquido (Faltas × Sobras)</span>
             </span>
           </div>
           <p
@@ -461,10 +461,10 @@ export function CashDashboardOverview({
 
         {/* KPI 3: Total Conciliado */}
         <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 backdrop-blur-md p-4 shadow-sm flex flex-col justify-between gap-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5 truncate">
+          <div className="flex items-start justify-between gap-1.5">
+            <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5 leading-snug min-w-0">
               <Wallet size={13} className="text-emerald-500 shrink-0" />
-              Total Conciliado (Real)
+              <span>Total Conciliado (Real)</span>
             </span>
           </div>
           <p className="text-xl sm:text-2xl font-black text-emerald-600 dark:text-emerald-400 tabular-nums whitespace-nowrap truncate">
@@ -482,12 +482,12 @@ export function CashDashboardOverview({
 
         {/* KPI 4: Bancos & Rotina Aprendida + WhatsApp Salvo */}
         <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 backdrop-blur-md p-4 shadow-sm flex flex-col justify-between gap-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5 truncate">
+          <div className="flex items-start justify-between gap-1.5">
+            <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5 leading-snug min-w-0">
               <Landmark size={13} className="text-cyan-500 shrink-0" />
-              Bancos & Rotina Aprendida
+              <span>Bancos &amp; Rotina Aprendida</span>
             </span>
-            <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[10px] font-black whitespace-nowrap">
+            <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[10px] font-black whitespace-nowrap shrink-0">
               {totalActiveBankAndAcquirerCount} ativo(s)
             </span>
           </div>

@@ -17,6 +17,7 @@ import { VideoPlayerPremium } from './VideoPlayerPremium';
 import { AudioPlayerBubble } from './AudioPlayerBubble';
 import { useChatStore } from '../../store/chatStore';
 import { invokeBaileysAction } from '../../services/whatsappEngine';
+import { classifyAiMessageOrigin } from '../../utils/ragProvenanceUtils.mjs';
 
 // Necessitamos tipagens básicas
 interface MessageBubbleProps {
@@ -42,6 +43,8 @@ interface MessageBubbleProps {
   showDateSeparator: boolean;
   dateSeparatorText: string;
   onAlterarRaciocinio?: (msg: any) => void;
+  onInspectRagReference?: (msg: any) => void;
+  onJumpToRagOriginConversation?: (originRef: any, auditedMsg: any) => void;
   ticketMode?: boolean;
   messageFilter?: 'today' | 'all';
   setMessageFilter?: (val: 'today' | 'all') => void;
@@ -74,6 +77,8 @@ export const MessageBubble = memo(({
   showDateSeparator,
   dateSeparatorText,
   onAlterarRaciocinio,
+  onInspectRagReference,
+  onJumpToRagOriginConversation,
   ticketMode,
   messageFilter,
   setMessageFilter,
@@ -717,6 +722,18 @@ export const MessageBubble = memo(({
                     </button>
                   )}
                   
+                  {(msg.sender === 'bot' || msg.sender === 'automation') && onInspectRagReference && (
+                    <button
+                      onClick={() => {
+                        onInspectRagReference(msg);
+                        setActiveMsgDropdown(null);
+                      }}
+                      className="w-full text-left px-4 py-2 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 flex items-center gap-3 transition-colors text-[14px] text-emerald-700 dark:text-emerald-300 font-medium"
+                    >
+                      <BookOpen size={16} /> Ver Referência RAG & Conversa Original
+                    </button>
+                  )}
+
                   {isMe && (
                     <>
                       <div className="w-full h-px bg-black/5 dark:bg-white/5 my-1"></div>
@@ -748,9 +765,9 @@ export const MessageBubble = memo(({
 
          {(msg.sender === 'bot' || msg.sender === 'automation') && (() => {
           const msgPayload = msg.payload || msg.raw_payload || {};
-          const responseSource = typeof msgPayload.response_source === 'string' ? msgPayload.response_source : '';
-          const ragSources = Array.isArray(msgPayload.rag_sources) ? msgPayload.rag_sources : [];
-          const toolsUsed = Array.isArray(msgPayload.tools_used) ? msgPayload.tools_used : [];
+          const originInfo = classifyAiMessageOrigin(msg);
+          const ragSources = originInfo.ragSources;
+          const toolsUsed = originInfo.toolsUsed;
           const multimodalCtx = msgPayload.multimodal_context || {};
           const hasImageCtx = Boolean(
             multimodalCtx.used_image_vision || multimodalCtx.has_image || multimodalCtx.image || multimodalCtx.images
@@ -761,17 +778,18 @@ export const MessageBubble = memo(({
           const hasMemoryCtx = Boolean(
             multimodalCtx.used_memory_history || multimodalCtx.used_reasoning_corrections
           );
-          const hasSourceMeta = Boolean(responseSource);
 
           const sourceBadgeStyle =
-            responseSource === 'RAG'
+            originInfo.mode === 'rag'
               ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-              : responseSource === 'IA + RAG'
+              : originInfo.mode === 'ia_rag'
               ? 'border-cyan-500/35 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
-              : responseSource === 'IA + Sistema'
+              : originInfo.mode === 'ia_sistema'
               ? 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300'
-              : responseSource === 'Contingência'
+              : originInfo.mode === 'contingencia'
               ? 'border-slate-500/35 bg-slate-500/15 text-slate-700 dark:text-slate-300'
+              : originInfo.mode === 'automacao'
+              ? 'border-sky-500/35 bg-sky-500/15 text-sky-700 dark:text-sky-300'
               : 'border-purple-500/30 bg-purple-500/15 text-purple-700 dark:text-purple-300';
 
           return (
@@ -788,85 +806,137 @@ export const MessageBubble = memo(({
                   <Bot size={10} strokeWidth={2.5} /> {msgPayload.bot_name || (msg.sender === 'automation' ? 'Automação / Pedido' : 'Luna IA')}
                 </div>
 
-                {hasSourceMeta && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setShowSourceDetails((prev) => !prev);
-                    }}
-                    title="Ver detalhes da origem da resposta (RAG, ferramentas do sistema e contexto multimodal)"
-                    className={cn(
-                      "inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider border transition-opacity hover:opacity-90 cursor-pointer",
-                      sourceBadgeStyle
-                    )}
-                  >
-                    {responseSource === 'RAG' || responseSource === 'IA + RAG' ? (
-                      <BookOpen size={10} strokeWidth={2.4} />
-                    ) : responseSource === 'IA + Sistema' ? (
-                      <Wrench size={10} strokeWidth={2.4} />
-                    ) : responseSource === 'Contingência' ? (
-                      <AlertCircle size={10} strokeWidth={2.4} />
-                    ) : (
-                      <Sparkles size={10} strokeWidth={2.4} />
-                    )}
-                    <span>{responseSource}</span>
-                    {(ragSources.length > 0 || toolsUsed.length > 0 || hasImageCtx || hasAudioCtx || hasMemoryCtx) && (
-                      showSourceDetails ? <ChevronUp size={10} /> : <ChevronDown size={10} />
-                    )}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowSourceDetails((prev) => !prev);
+                  }}
+                  title="Clique para auditar se esta resposta veio apenas da IA ou do Banco RAG e ver a conversa real de origem"
+                  className={cn(
+                    "inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider border transition-opacity hover:opacity-90 cursor-pointer",
+                    sourceBadgeStyle
+                  )}
+                >
+                  {originInfo.usedRag ? (
+                    <BookOpen size={10} strokeWidth={2.4} />
+                  ) : originInfo.mode === 'ia_sistema' ? (
+                    <Wrench size={10} strokeWidth={2.4} />
+                  ) : originInfo.mode === 'contingencia' ? (
+                    <AlertCircle size={10} strokeWidth={2.4} />
+                  ) : (
+                    <Sparkles size={10} strokeWidth={2.4} />
+                  )}
+                  <span>{originInfo.badgeLabel}</span>
+                  {showSourceDetails ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+                </button>
               </div>
 
-              {hasSourceMeta && showSourceDetails && (
+              {showSourceDetails && (
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="mt-1.5 rounded-lg border border-black/10 dark:border-white/10 bg-black/5 dark:bg-black/25 px-2.5 py-2 text-[11px] space-y-1.5"
+                  className="mt-1.5 rounded-xl border border-black/15 dark:border-white/15 bg-black/5 dark:bg-black/30 px-2.5 py-2 text-[11px] space-y-2"
                 >
-                  <div className="flex flex-wrap items-center gap-1.5 font-semibold text-gray-800 dark:text-gray-200">
-                    <span>Origem: {responseSource}</span>
-                    {hasImageCtx && (
-                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px]">
-                        <ImageIcon size={10} /> Visão IA
-                      </span>
-                    )}
-                    {hasAudioCtx && (
-                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px]">
-                        <Mic size={10} /> Áudio
-                      </span>
-                    )}
-                    {hasMemoryCtx && (
-                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300 text-[10px]">
-                        <BrainCircuit size={10} /> Memória
-                      </span>
-                    )}
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5 font-semibold text-gray-800 dark:text-gray-200">
+                      <span>Origem: {originInfo.badgeLabel}</span>
+                      {hasImageCtx && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px]">
+                          <ImageIcon size={10} /> Visão IA
+                        </span>
+                      )}
+                      {hasAudioCtx && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px]">
+                          <Mic size={10} /> Áudio
+                        </span>
+                      )}
+                      {hasMemoryCtx && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300 text-[10px]">
+                          <BrainCircuit size={10} /> Memória
+                        </span>
+                      )}
+                    </div>
                   </div>
 
+                  <p className="text-[10.5px] text-gray-700 dark:text-gray-300 leading-snug">
+                    {originInfo.shortExplanation}
+                  </p>
+
                   {ragSources.length > 0 && (
-                    <div className="space-y-1">
-                      <div className="text-[10px] font-semibold uppercase tracking-wide opacity-75">
-                        Fontes RAG consultadas ({ragSources.length}):
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-800 dark:text-emerald-300">
+                        Referências do Banco RAG ({ragSources.length}):
                       </div>
-                      <ul className="space-y-0.5 pl-1">
-                        {ragSources.slice(0, 5).map((src: any, idx: number) => {
+                      <div className="space-y-1.5">
+                        {ragSources.slice(0, 4).map((src: any, idx: number) => {
                           const docTitle = src?.document_name || src?.title || src?.source_title || src?.source_name || 'Base RAG';
-                          const section = src?.section ? ` — ${src.section}` : '';
+                          const section = src?.section ? ` › ${src.section}` : '';
                           const simPct = typeof src?.similarity === 'number' && src.similarity > 0
                             ? ` (${Math.round(src.similarity * 100)}%)`
                             : '';
+                          const firstOrigin = Array.isArray(src?.origin_references) && src.origin_references.length > 0
+                            ? src.origin_references[0]
+                            : null;
+
                           return (
-                            <li key={idx} className="text-[10.5px] opacity-90 truncate">
-                              • {docTitle}{section}{simPct}
-                            </li>
+                            <div
+                              key={idx}
+                              className="rounded-lg border border-black/10 dark:border-white/10 bg-white/40 dark:bg-black/25 p-2 space-y-1"
+                            >
+                              <div className="text-[10.5px] font-semibold text-gray-900 dark:text-gray-100">
+                                1️⃣ {docTitle}{section}{simPct}
+                              </div>
+                              {src?.chunk_excerpt && (
+                                <div className="text-[10.5px] text-gray-700 dark:text-gray-300 line-clamp-2 italic">
+                                  “{src.chunk_excerpt}”
+                                </div>
+                              )}
+                              {firstOrigin && (
+                                <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5 text-[10px] text-cyan-800 dark:text-cyan-300">
+                                  <span>
+                                    2️⃣ Conversa real: <strong>{firstOrigin.operator_name || 'Atendente'}</strong> c/ <strong>{firstOrigin.contact_name || 'Cliente'}</strong>
+                                  </span>
+                                  {onJumpToRagOriginConversation && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onJumpToRagOriginConversation(firstOrigin, msg)}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-bold cursor-pointer"
+                                    >
+                                      <ExternalLink size={9} /> Ir p/ Conversa
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
                           );
                         })}
-                      </ul>
+                      </div>
                     </div>
                   )}
 
                   {toolsUsed.length > 0 && (
                     <div className="text-[10.5px] opacity-90">
-                      <span className="font-semibold">Sistema:</span> {toolsUsed.join(', ')}
+                      <span className="font-semibold">APIs/Sistema consultados:</span> {toolsUsed.join(', ')}
+                    </div>
+                  )}
+
+                  {onInspectRagReference && (
+                    <div className="pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => onInspectRagReference(msg)}
+                        className={cn(
+                          "w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[10.5px] font-bold transition-colors cursor-pointer",
+                          originInfo.usedRag
+                            ? "bg-emerald-600 hover:bg-emerald-500 text-white"
+                            : "bg-purple-600 hover:bg-purple-500 text-white"
+                        )}
+                      >
+                        <BookOpen size={11} />
+                        {originInfo.usedRag
+                          ? 'Ver Referência Salva no RAG & Conversa Exata de Origem'
+                          : 'Auditar / Confrontar esta Resposta com o Banco RAG'}
+                      </button>
                     </div>
                   )}
                 </div>

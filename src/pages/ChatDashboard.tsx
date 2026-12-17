@@ -26,6 +26,8 @@ import { MessageBubble } from '../components/chat/MessageBubble';
 import { AddRagModal } from '../components/chat/AddRagModal';
 import { BaileysInstanceHubModal } from '../components/modals/BaileysInstanceHubModal';
 import { InboxDeepAnalysisModal } from '../components/modals/InboxDeepAnalysisModal';
+import { RagReferenceInspectorModal } from '../components/modals/RagReferenceInspectorModal';
+import type { RagOriginConversationRef } from '../utils/ragProvenanceUtils.mjs';
 import { ScheduleMessageModal, ContactScheduledMessagesBar, ScheduledMessageRow } from '../components/modals/ScheduleMessageModal';
 import { invokeBaileysAction, getInstanceApiUrl } from '../services/whatsappEngine';
 import { shouldPreserveHumanAiPauseOnResolve } from '../utils/aiPause.mjs';
@@ -51,6 +53,9 @@ import {
   runFileUploadQueue
 } from '../utils/mediaUploadResilience.mjs';
 import { isPlaceholderContactName, sanitizeContactNameValue } from '../utils/contactName.mjs';
+import {
+  evaluateTicketAndSearchVisibility
+} from '../utils/contactSearchFilter.mjs';
 import {
   SearchScopeType,
   buildLocalSearchCriteria,
@@ -2311,6 +2316,9 @@ export default function ChatDashboard() {
     return true;
   }, [getRbacRuntimeContext, isContactInActiveTenant, connectedInstanceName, isMatchingChannel]);
 
+  // Mantém visível na sidebar o contato aberto pelo usuário a partir da pesquisa mesmo com Modo Ticket ativo
+  const [searchOpenedChatId, setSearchOpenedChatId] = useState<string | null>(null);
+
   // Sincroniza o filtro de mensagens estritamente quando o Modo Ticket for alternado pelo usuário
   const prevTicketModeRef = useRef(ticketMode);
   useEffect(() => {
@@ -2318,6 +2326,7 @@ export default function ChatDashboard() {
     if (prevTicketModeRef.current !== ticketMode) {
       const isActivatingTicketMode = !prevTicketModeRef.current && ticketMode;
       prevTicketModeRef.current = ticketMode;
+      setSearchOpenedChatId(null);
 
       if (ticketMode) {
         const realId = activeChatId ? getRealContactId(activeChatId) : null;
@@ -2451,7 +2460,14 @@ export default function ChatDashboard() {
         const isExactActiveChat = Boolean(
           activeChatId && (c.id === activeChatId || c.conv_id === activeChatId)
         );
+        const isPinnedFromSearch = Boolean(
+          isExactActiveChat &&
+          searchOpenedChatId &&
+          (c.id === searchOpenedChatId || c.conv_id === searchOpenedChatId)
+        );
         const isResolvedOrClosed = c.conv_status === 'resolved' || c.conv_status === 'closed' || c.status === 'resolved' || c.status === 'closed' || c.is_resolved === true || Boolean(c.resolved_at);
+        const hasSearchCriteria = Boolean(searchCriteria);
+        const isOpenTicket = isContactOpenTicket(c);
 
         const matchesSearch = searchCriteria
           ? evaluateContactSearchMatch({
@@ -2462,15 +2478,28 @@ export default function ChatDashboard() {
             }).matched
           : true;
 
+        const ticketSearchGate = evaluateTicketAndSearchVisibility({
+          hasSearchCriteria,
+          matchesSearch,
+          ticketMode,
+          filterType,
+          isOpenTicket,
+          isSearchResult: Boolean(c.isSearchResult),
+          isExactActiveChat,
+          isPinnedFromSearch
+        });
+
         if (isExactActiveChat) {
-            // No Modo Ticket (ou filtros de tickets abertos), se o chat ativo não for um ticket aberto válido da caixa, não força visibilidade
-            if ((ticketMode || filterType === 'tickets' || filterType === 'open') && !isContactOpenTicket(c)) {
-                return false;
-            }
-            if (!searchCriteria) {
+            if (!hasSearchCriteria) {
+                if (isPinnedFromSearch) return true;
+                if ((ticketMode || filterType === 'tickets' || filterType === 'open') && !isOpenTicket) {
+                    return false;
+                }
                 return true;
             }
-            if (matchesSearch) return true;
+            if (matchesSearch && (filterType === 'blocked' ? Boolean(c.is_blocked) : !c.is_blocked)) {
+                return true;
+            }
         }
 
         // 4) LÓGICA DE STATUS: CONTATOS BLOQUEADOS, ADIADOS (SNOOZED) E RESOLVIDOS
@@ -2480,8 +2509,8 @@ export default function ChatDashboard() {
             if (c.is_blocked) return false;
         }
 
-        // 5) FILTRO NÃO ATENDIDAS (filterType === 'unread')
-        if (filterType === 'unread') {
+        // 5) FILTRO NÃO ATENDIDAS (filterType === 'unread') — Ignorado durante pesquisa ativa de contatos
+        if (filterType === 'unread' && !hasSearchCriteria) {
             // Conversas resolvidas, encerradas ou bloqueadas NUNCA são consideradas não atendidas
             if (isResolvedOrClosed || c.is_blocked) return false;
 
@@ -2507,26 +2536,19 @@ export default function ChatDashboard() {
             }
         }
 
-        // REGRA DE OURO DO MODO TICKET:
-        if (ticketMode || filterType === 'tickets' || filterType === 'open') {
-           if (!isContactOpenTicket(c)) {
-              return false;
-           }
-        }
-
-        // 4) BUSCA EM TEXTO E METADADOS (Por escopo: Tudo | Contato | Empresa | Mensagens)
-        if (searchCriteria && !matchesSearch) {
+        // 6) PORTÃO UNIFICADO DE BUSCA × MODO TICKET (Pesquisa de contato busca toda a base sem precisar desligar o Modo Ticket)
+        if (!ticketSearchGate.visible) {
             return false;
         }
 
-        // Filtro de Tarefas CRM do operador ativo (independente de searchTerm)
-        if (filterType === 'tasks') {
+        // Filtro de Tarefas CRM do operador ativo (aplicado apenas fora da pesquisa livre)
+        if (filterType === 'tasks' && !hasSearchCriteria) {
             const realContactId = c.id.includes('_') ? c.id.split('_')[0] : c.id;
             if (!myTaskContactIdsSet.has(realContactId)) return false;
         }
 
-        // Filtros de Pills - IGNORADOS DURANTE PESQUISA (exceto Modo Ticket que sempre filtra)
-        if (!searchCriteria || ticketMode) {
+        // Filtros de Pills - IGNORADOS DURANTE PESQUISA ATIVA
+        if (!ticketSearchGate.bypassPillFilters) {
             if (filterType === 'unread') {
                // Já tratado rigorosamente acima
             }
@@ -2545,16 +2567,6 @@ export default function ChatDashboard() {
                 return false;
             }
         }
-
-       // Esconde contatos que são apenas resultados de busca global quando a pesquisa é limpa (a menos que seja o chat ativo)
-       if (!searchCriteria && c.isSearchResult && !isExactActiveChat) {
-          return false;
-       }
-
-       // No Modo Ticket, contatos de busca global ou contatos comuns que não sejam tickets abertos da caixa NUNCA passam
-       if (ticketMode && (!isContactOpenTicket(c) || c.isSearchResult)) {
-          return false;
-       }
 
        return true;
     }).sort((a,b) => {
@@ -2623,7 +2635,7 @@ export default function ChatDashboard() {
        }
      }
      return Array.from(seenKeys.values());
-  }, [contacts, activeChannelFilter, selectedChannelFilters, searchTerm, searchScope, filterType, selectedLabelId, activeChatId, ticketMode, agents, connectedInstanceName, activeChannelName, isMatchingChannel, getRbacRuntimeContext, isContactOpenTicket, myTaskContactIdsSet, resolveLinkedCompaniesFast, tenantInfo?.settings?.contactGroups]);
+  }, [contacts, activeChannelFilter, selectedChannelFilters, searchTerm, searchScope, filterType, selectedLabelId, activeChatId, searchOpenedChatId, ticketMode, agents, connectedInstanceName, activeChannelName, isMatchingChannel, getRbacRuntimeContext, isContactOpenTicket, myTaskContactIdsSet, resolveLinkedCompaniesFast, tenantInfo?.settings?.contactGroups]);
 
   const handleBatchResolveConfirm = async () => {
     setIsProcessingBatchResolve(true);
@@ -3213,6 +3225,9 @@ export default function ChatDashboard() {
     delete expandedHistoryByChatRef.current[contactId];
     const realTargetIdForClear = getRealContactId(contactId);
     if (realTargetIdForClear) delete expandedHistoryByChatRef.current[realTargetIdForClear];
+    if (searchOpenedChatId && (searchOpenedChatId === contactId || getRealContactId(searchOpenedChatId) === realTargetIdForClear)) {
+      setSearchOpenedChatId(null);
+    }
 
     // 1. Salva a posição de scroll atual da lista lateral de chats
     const currentScrollTop = contactListRef.current ? contactListRef.current.scrollTop : 0;
@@ -4273,7 +4288,8 @@ export default function ChatDashboard() {
         // Se a conversa já estava com histórico expandido pelo operador e não foi encerrada, mantém 'all'
         const realId = getRealContactId(activeChatId);
         const wasExpanded = !!(expandedHistoryByChatRef.current[activeChatId] || (realId && expandedHistoryByChatRef.current[realId]));
-        setMessageFilter(ticketMode ? (wasExpanded ? 'all' : 'today') : 'all');
+        const isOpenedFromSearch = Boolean(searchOpenedChatId && (searchOpenedChatId === activeChatId || (realId && getRealContactId(searchOpenedChatId) === realId)));
+        setMessageFilter(ticketMode ? ((wasExpanded || isOpenedFromSearch) ? 'all' : 'today') : 'all');
       } else {
         setInputText('');
         setMessageFilter(ticketMode ? 'today' : 'all');
@@ -4281,7 +4297,7 @@ export default function ChatDashboard() {
       setReplyMessage(null); // Limpa rascunho de resposta (quote) ao trocar de conversa
       prevActiveChatId.current = activeChatId || null;
     }
-  }, [activeChatId, ticketMode]);
+  }, [activeChatId, ticketMode, searchOpenedChatId]);
 
   // Previne que o auto-scroll puxe para baixo enquanto o usuário salta até uma mensagem encontrada na busca
   const suppressAutoScrollUntilRef = useRef<number>(0);
@@ -4376,6 +4392,138 @@ export default function ChatDashboard() {
       }, 3200);
     }
   }, [activeChat, ticketMode, messageFilter, handleToggleMessageFilter, loadMessagesAroundTimestamp]);
+
+  const [ragInspectorMessage, setRagInspectorMessage] = useState<any | null>(null);
+  const [ragOriginJumpBanner, setRagOriginJumpBanner] = useState<{
+    origin: RagOriginConversationRef;
+    returnContactId?: string | null;
+    returnConversationId?: string | null;
+    returnInstanceId?: string | null;
+    returnContactName?: string | null;
+    returnMessageId?: string | null;
+  } | null>(null);
+
+  const handleOpenRagReferenceInspector = useCallback((botMsg: any) => {
+    setRagInspectorMessage(botMsg);
+  }, []);
+
+  const highlightAndScrollToMessageElement = useCallback((messageId?: string | null, fallbackSnippet?: string) => {
+    let targetEl: HTMLElement | null = messageId
+      ? (document.querySelector(`[data-db-msg-id="${messageId}"]`) as HTMLElement | null)
+      : null;
+
+    if (!targetEl && fallbackSnippet && fallbackSnippet.trim().length >= 8) {
+      const needle = fallbackSnippet.trim().slice(0, 55).toLowerCase();
+      const containers = Array.from(document.querySelectorAll('.message-item-container')) as HTMLElement[];
+      targetEl = containers.find((node) => (node.textContent || '').toLowerCase().includes(needle)) || null;
+    }
+
+    if (targetEl) {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      targetEl.classList.add(
+        'ring-2',
+        'ring-cyan-400',
+        'bg-cyan-500/15',
+        'rounded-2xl',
+        'transition-all',
+        'duration-300'
+      );
+      setTimeout(() => {
+        targetEl?.classList.remove('ring-2', 'ring-cyan-400', 'bg-cyan-500/15', 'rounded-2xl');
+      }, 4500);
+      return true;
+    }
+    return false;
+  }, []);
+
+  const handleJumpToRagOriginConversation = useCallback(
+    async (
+      origin: RagOriginConversationRef,
+      auditedContext?: {
+        returnContactId?: string | null;
+        returnConversationId?: string | null;
+        returnInstanceId?: string | null;
+        returnContactName?: string | null;
+        returnMessageId?: string | null;
+      }
+    ) => {
+      if (!origin?.conversation_id) return;
+      setRagInspectorMessage(null);
+      suppressAutoScrollUntilRef.current = Date.now() + 6500;
+
+      if (ticketMode && messageFilter === 'today') {
+        handleToggleMessageFilter('all');
+      }
+
+      await openConversationFromNotification({
+        tenantId: tenantInfo?.id || null,
+        conversationId: origin.conversation_id,
+        instanceId: origin.instance_id || null,
+        contactId: origin.contact_id || null,
+        contactName: origin.contact_name || undefined,
+        contactPhone: origin.contact_phone || undefined
+      });
+
+      const targetChatId = useChatStore.getState().activeChatId;
+      if (targetChatId && origin.timestamp) {
+        setIsLoadingJumpMsg(true);
+        await loadMessagesAroundTimestamp(targetChatId, origin.conversation_id, origin.timestamp);
+        setIsLoadingJumpMsg(false);
+      }
+
+      setRagOriginJumpBanner({
+        origin,
+        ...(auditedContext || {})
+      });
+
+      for (const delay of [140, 420, 850]) {
+        await new Promise((r) => setTimeout(r, delay));
+        if (highlightAndScrollToMessageElement(origin.message_id, origin.human_answer_excerpt)) {
+          break;
+        }
+      }
+    },
+    [
+      ticketMode,
+      messageFilter,
+      handleToggleMessageFilter,
+      openConversationFromNotification,
+      tenantInfo?.id,
+      loadMessagesAroundTimestamp,
+      highlightAndScrollToMessageElement
+    ]
+  );
+
+  const handleReturnToAuditedConversation = useCallback(async () => {
+    if (!ragOriginJumpBanner) return;
+    const { returnContactId, returnConversationId, returnInstanceId, returnContactName, returnMessageId } =
+      ragOriginJumpBanner;
+    setRagOriginJumpBanner(null);
+    suppressAutoScrollUntilRef.current = Date.now() + 4500;
+
+    if (returnConversationId) {
+      await openConversationFromNotification({
+        tenantId: tenantInfo?.id || null,
+        conversationId: returnConversationId,
+        instanceId: returnInstanceId || null,
+        contactId: returnContactId || null,
+        contactName: returnContactName || undefined
+      });
+    } else if (returnContactId) {
+      setActiveChat(returnContactId);
+    }
+
+    if (returnMessageId) {
+      await new Promise((r) => setTimeout(r, 180));
+      highlightAndScrollToMessageElement(returnMessageId);
+    }
+  }, [
+    ragOriginJumpBanner,
+    openConversationFromNotification,
+    tenantInfo?.id,
+    setActiveChat,
+    highlightAndScrollToMessageElement
+  ]);
 
 
   useEffect(() => {
@@ -7548,19 +7696,19 @@ export default function ChatDashboard() {
         
         {/* Header Premium da Sidebar */}
         <div className={cn(
-          "h-20 bg-white/50 dark:bg-[#202c33]/80 backdrop-blur-xl flex flex-col justify-center px-4 py-2 border-b border-[#d1d7db] dark:border-[#222d34] flex-shrink-0 shadow-sm relative transition-all duration-200",
+          "h-20 bg-white/50 dark:bg-[#202c33]/80 backdrop-blur-xl flex flex-col justify-center px-2.5 sm:px-3 py-2 border-b border-[#d1d7db] dark:border-[#222d34] flex-shrink-0 shadow-sm relative transition-all duration-200 overflow-x-clip",
           activeDropdown === 'sidebar-menu' ? "z-30" : "z-10"
         )}>
-          <div className="flex items-center justify-between w-full mt-1 gap-1.5">
-            <div className="flex items-center gap-1.5">
+          <div className="flex items-center justify-between w-full mt-1 gap-1 min-w-0">
+            <div className="flex items-center gap-1 min-w-0 shrink-0">
               {/* Botão de Voltar (Oculto na tela principal de conversas no mobile) */}
               <button 
                 onClick={() => navigate(-1)}
                 aria-label="Voltar"
                 title="Voltar para a página anterior"
-                className="hidden md:flex items-center justify-center p-1.5 rounded-full hover:bg-black/5 dark:hover:bg-white/5 text-[#54656f] dark:text-[#aebac1] transition-all min-w-[36px] min-h-[36px]"
+                className="hidden xl:flex items-center justify-center p-1 rounded-full hover:bg-black/5 dark:hover:bg-white/5 text-[#54656f] dark:text-[#aebac1] transition-all min-w-[28px] min-h-[28px]"
               >
-                <ChevronLeft size={20} strokeWidth={2.5} />
+                <ChevronLeft size={18} strokeWidth={2.5} />
               </button>
               <button 
                 onClick={(e) => {
@@ -7568,17 +7716,17 @@ export default function ChatDashboard() {
                   e.preventDefault();
                   setShowMainSidebar(!showMainSidebar);
                 }}
-                className="flex p-1.5 -ml-1 rounded-full hover:bg-black/5 dark:hover:bg-white/5 text-[#54656f] dark:text-[#aebac1] transition-colors"
+                className="flex p-1 rounded-full hover:bg-black/5 dark:hover:bg-white/5 text-[#54656f] dark:text-[#aebac1] transition-colors shrink-0"
                 title={showMainSidebar ? "Ocultar Menu Principal" : "Mostrar Menu Principal"}
               >
                 <Menu size={18} />
               </button>
-              <div className="w-8 h-8 sm:w-8.5 sm:h-8.5 rounded-full bg-gradient-to-tr from-[#00a884] to-teal-400 flex items-center justify-center text-white text-xs font-bold shadow-sm ring-2 ring-white dark:ring-[#202c33] shrink-0 select-none">
+              <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-gradient-to-tr from-[#00a884] to-teal-400 flex items-center justify-center text-white text-[11px] font-bold shadow-sm ring-2 ring-white dark:ring-[#202c33] shrink-0 select-none">
                 RA
               </div>
             </div>
             
-            <div className="flex gap-1 sm:gap-1.5 text-[#54656f] dark:text-[#aebac1] items-center shrink-0">
+            <div className="flex gap-0.5 sm:gap-1 text-[#54656f] dark:text-[#aebac1] items-center shrink-0 min-w-0">
               {/* Botão de Controle Global da IA (Visível apenas em mobile/tablet) */}
               <button 
                 className={cn(
@@ -7657,10 +7805,9 @@ export default function ChatDashboard() {
                     )}
                     title={isAdmin ? `Ambiente Atual: ${env.name}. Clique para alternar ambiente.` : `Ambiente Servidor: ${env.name}`}
                   >
-                    <span className={cn("w-1.5 h-1.5 rounded-full", env.id === 'alpha' ? "bg-rose-500 animate-pulse" : "bg-emerald-500")} />
+                    <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", env.id === 'alpha' ? "bg-rose-500 animate-pulse" : "bg-emerald-500")} />
                     <span className="tracking-tight uppercase">
-                      <span className="inline sm:hidden">{env.id === 'alpha' ? 'ALF' : 'PROD'}</span>
-                      <span className="hidden sm:inline">{env.name}</span>
+                      <span>{env.id === 'alpha' ? 'ALF' : 'PROD'}</span>
                     </span>
                   </div>
                 );
@@ -9088,6 +9235,11 @@ export default function ChatDashboard() {
                       }
                     }
 
+                    if (searchTerm.trim().length > 0) {
+                      setSearchOpenedChatId(targetContactId);
+                    } else if (searchOpenedChatId && searchOpenedChatId !== targetContactId) {
+                      setSearchOpenedChatId(null);
+                    }
                     setActiveChat(targetContactId);
                     if (targetInstance && contact.avatar?.includes('ui-avatars')) {
                       useChatStore.getState().fetchContactPicture(targetContactId, contact.whatsapp_jid || (contact.phone + '@s.whatsapp.net'), targetInstance);
@@ -9802,15 +9954,15 @@ export default function ChatDashboard() {
               </div>
             </div>
           ) : (
-            <div className="chat-header-cq relative min-h-[64px] py-2 shrink-0 bg-[#f0f2f5]/90 dark:bg-[#1a242b]/90 backdrop-blur-xl flex items-center justify-between gap-2.5 sm:gap-3 px-3.5 sm:px-4 z-30 shadow-[0_4px_20px_rgba(0,0,0,0.06)] border-b border-black/5 dark:border-white/10 border-l">
-            <div className="chat-header-identity flex items-center gap-2.5 relative min-w-0 flex-1">
+            <div className="chat-header-cq relative min-h-[60px] sm:min-h-[64px] py-1.5 sm:py-2 shrink-0 bg-[#f0f2f5]/90 dark:bg-[#1a242b]/90 backdrop-blur-xl flex flex-nowrap items-center justify-between gap-1.5 sm:gap-3 px-2.5 sm:px-4 z-30 shadow-[0_4px_20px_rgba(0,0,0,0.06)] border-b border-black/5 dark:border-white/10 border-l">
+            <div className="chat-header-identity flex items-center gap-1.5 sm:gap-2.5 relative min-w-0 flex-1">
               <button 
                 type="button"
                 aria-label="Voltar para a lista de conversas"
                 title={otherUnreadInfo.count > 0 ? `Voltar (${otherUnreadInfo.count} conversa(s) não lida(s) aguardando)` : "Voltar para todas as conversas"}
                 className={cn(
                   isXPointRemoteOpen && xpointRemoteWidthMode === 'expanded' ? "2xl:hidden" : "md:hidden",
-                  "relative flex items-center justify-center p-2 -ml-1.5 rounded-full hover:bg-black/5 dark:hover:bg-white/5 text-[#54656f] dark:text-[#aebac1] transition-colors active:scale-95 cursor-pointer shrink-0"
+                  "relative flex items-center justify-center p-1.5 sm:p-2 -ml-1 sm:-ml-1.5 rounded-full hover:bg-black/5 dark:hover:bg-white/5 text-[#54656f] dark:text-[#aebac1] transition-colors active:scale-95 cursor-pointer shrink-0"
                 )}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -9831,13 +9983,13 @@ export default function ChatDashboard() {
                 )}
               </button>
               
-              <div className="flex items-center gap-2.5 relative min-w-0 flex-1">
+              <div className="flex items-center gap-2 sm:gap-2.5 relative min-w-0 flex-1">
                 <div className="relative shrink-0">
                   <img 
                       src={activeChat.avatar} 
                       alt="Avatar" 
                       className={cn(
-                        "w-10 h-10 rounded-full object-cover hover:scale-105 transition-transform duration-200 cursor-pointer ring-2 ring-transparent hover:ring-[#00a884]/30",
+                        "chat-header-avatar w-9 h-9 sm:w-10 sm:h-10 rounded-full object-cover hover:scale-105 transition-transform duration-200 cursor-pointer ring-2 ring-transparent hover:ring-[#00a884]/30",
                         isGroupContact(activeChat) && "ring-2 ring-indigo-500/40 dark:ring-indigo-400/40"
                       )} 
                       onClick={(e) => { e.stopPropagation(); setFullscreenImage(activeChat.avatar); }}
@@ -9936,9 +10088,9 @@ export default function ChatDashboard() {
 
                         return (
                           <div className="flex items-center gap-x-1.5 gap-y-1 flex-wrap min-w-0">
-                            {/* 1. Celular com cópia rápida */}
+                            {/* 1. Celular com cópia rápida (prioridade visual máxima em telas estreitas/mobile) */}
                             {activeChat.phone && (
-                              <div className="inline-flex items-center gap-1 bg-blue-500/10 dark:bg-blue-500/15 h-5 px-2 rounded-full border border-blue-500/20 text-blue-600 dark:text-blue-400 text-[10.5px] font-medium max-w-full min-w-0">
+                              <div className="chat-header-phone-pill inline-flex items-center gap-1 bg-blue-500/10 dark:bg-blue-500/15 h-5 px-2 rounded-full border border-blue-500/20 text-blue-600 dark:text-blue-400 text-[10.5px] font-medium shrink-0 max-w-full whitespace-nowrap">
                                 <span className="font-mono leading-none truncate">{formatPhoneNumber(activeChat.phone)}</span>
                                 <button
                                   type="button"
@@ -9968,7 +10120,7 @@ export default function ChatDashboard() {
                                   e.stopPropagation();
                                   setCompanyDetailsOpen(primaryCompanyTarget);
                                 }}
-                                className="inline-flex items-center gap-1 bg-emerald-500/10 hover:bg-emerald-500/20 h-5 px-2 rounded-full border border-emerald-500/25 text-emerald-600 dark:text-emerald-400 text-[10.5px] font-semibold transition-all duration-200 shadow-sm active:scale-95 min-w-0 max-w-[140px] sm:max-w-[175px] cursor-pointer"
+                                className="chat-cq-meta-company-xs inline-flex items-center gap-1 bg-emerald-500/10 hover:bg-emerald-500/20 h-5 px-2 rounded-full border border-emerald-500/25 text-emerald-600 dark:text-emerald-400 text-[10.5px] font-semibold transition-all duration-200 shadow-sm active:scale-95 min-w-0 max-w-[140px] sm:max-w-[175px] cursor-pointer"
                                 title={`Ver Dados da Empresa e Faturamento: ${primaryCompanyLabel}`}
                               >
                                 <Building2 size={10} className="shrink-0" />
@@ -9981,7 +10133,7 @@ export default function ChatDashboard() {
                                   e.stopPropagation();
                                   setCompanyDetailsOpen(linkedCompanies[0] || activeChat);
                                 }}
-                                className="inline-flex items-center gap-1 h-5 px-2 rounded-full border text-[10.5px] font-bold shadow-sm transition-all duration-200 active:scale-95 min-w-0 max-w-[140px] sm:max-w-[165px] cursor-pointer"
+                                className="chat-cq-meta-company-xs inline-flex items-center gap-1 h-5 px-2 rounded-full border text-[10.5px] font-bold shadow-sm transition-all duration-200 active:scale-95 min-w-0 max-w-[140px] sm:max-w-[165px] cursor-pointer"
                                 style={{
                                   backgroundColor: `${matchingGroups[0].color}15`,
                                   borderColor: `${matchingGroups[0].color}30`,
@@ -10005,7 +10157,7 @@ export default function ChatDashboard() {
                                       e.stopPropagation();
                                       setCompanyDetailsOpen(activeChat);
                                     }}
-                                    className="inline-flex items-center gap-1 bg-gray-500/10 hover:bg-[#00a884]/15 h-5 px-2 rounded-full border border-dashed border-gray-400/40 hover:border-[#00a884]/40 text-gray-500 dark:text-gray-400 hover:text-[#00a884] text-[10px] font-medium transition-all duration-200 active:scale-95 shrink-0 cursor-pointer"
+                                    className="chat-cq-meta-secondary inline-flex items-center gap-1 bg-gray-500/10 hover:bg-[#00a884]/15 h-5 px-2 rounded-full border border-dashed border-gray-400/40 hover:border-[#00a884]/40 text-gray-500 dark:text-gray-400 hover:text-[#00a884] text-[10px] font-medium transition-all duration-200 active:scale-95 shrink-0 cursor-pointer"
                                     title="Associar Empresa a este Contato"
                                   >
                                     <Building2 size={10} className="shrink-0" />
@@ -10017,7 +10169,7 @@ export default function ChatDashboard() {
 
                             {/* 3. Submenu Compacto de Documento (CNPJ/CPF), Faturamento ($) e Múltiplos Vínculos */}
                             {hasDetailsPopover && (
-                              <div className="relative shrink-0" ref={contactMetaMenuRef}>
+                              <div className="chat-cq-meta-secondary relative shrink-0" ref={contactMetaMenuRef}>
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -10179,7 +10331,7 @@ export default function ChatDashboard() {
 
                             {/* 4. Alerta FALTA CNPJ (quando aplicável) */}
                             {needsCnpjAlert && (
-                              <span className="inline-flex items-center gap-1 bg-rose-500/10 text-rose-500 h-5 px-2 rounded-full border border-rose-500/20 text-[10px] font-bold shrink-0">
+                              <span className="chat-cq-meta-secondary inline-flex items-center gap-1 bg-rose-500/10 text-rose-500 h-5 px-2 rounded-full border border-rose-500/20 text-[10px] font-bold shrink-0">
                                 <AlertTriangle size={10} className="shrink-0 animate-pulse" />
                                 <span className="leading-none">FALTA CNPJ</span>
                               </span>
@@ -10283,7 +10435,7 @@ export default function ChatDashboard() {
                     type="button"
                     onClick={() => setShowPauseMenu(!showPauseMenu)}
                     className={cn(
-                      "chat-cq-btn-2xl-auto flex items-center justify-center gap-1.5 h-8 rounded-full transition-all duration-200 text-xs font-semibold border shadow-sm active:scale-95 whitespace-nowrap cursor-pointer",
+                      "chat-cq-btn-2xl-auto chat-cq-action-btn flex items-center justify-center gap-1.5 h-8 rounded-full transition-all duration-200 text-xs font-semibold border shadow-sm active:scale-95 whitespace-nowrap cursor-pointer",
                       !activeChat.ai_paused 
                         ? "bg-indigo-500/10 hover:bg-indigo-500/20 border-indigo-500/30 text-indigo-600 dark:text-indigo-400 shadow-[0_0_12px_rgba(99,102,241,0.12)]"
                         : activeChat.bot_paused_until
@@ -10652,7 +10804,7 @@ export default function ChatDashboard() {
                     type="button"
                     disabled={isStatusActionLocked}
                     onClick={() => handleReopenConversation(activeChat.id)}
-                    className="flex items-center justify-center w-8 h-8 rounded-full bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400 border border-blue-200 dark:border-blue-500/20 active:scale-95 transition-all shadow-sm relative group disabled:opacity-60 disabled:cursor-not-allowed"
+                    className="chat-cq-action-btn flex items-center justify-center w-8 h-8 rounded-full bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400 border border-blue-200 dark:border-blue-500/20 active:scale-95 transition-all shadow-sm relative group disabled:opacity-60 disabled:cursor-not-allowed"
                     title="Reabrir Conversa"
                   >
                     <RotateCcw size={14} className="group-hover:rotate-180 transition-transform duration-300" />
@@ -10665,7 +10817,7 @@ export default function ChatDashboard() {
                     type="button"
                     disabled={isStatusActionLocked}
                     onClick={() => handleResolveConversation(activeChat.id)}
-                    className="flex items-center justify-center w-8 h-8 rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-[#00a884] border border-emerald-200 dark:border-emerald-500/20 active:scale-95 transition-all shadow-sm relative group disabled:opacity-60 disabled:cursor-not-allowed"
+                    className="chat-cq-action-btn flex items-center justify-center w-8 h-8 rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-[#00a884] border border-emerald-200 dark:border-emerald-500/20 active:scale-95 transition-all shadow-sm relative group disabled:opacity-60 disabled:cursor-not-allowed"
                     title="Resolver Conversa"
                   >
                     <CheckCircle2 size={14} className="group-hover:scale-110 transition-transform text-emerald-600 dark:text-[#00a884]" />
@@ -10680,7 +10832,7 @@ export default function ChatDashboard() {
               <div className="lg:hidden relative shrink-0">
                 <button 
                   type="button"
-                  className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 transition-all active:scale-95 text-[#54656f] dark:text-[#aebac1]"
+                  className="chat-cq-action-btn flex items-center justify-center p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 transition-all active:scale-95 text-[#54656f] dark:text-[#aebac1]"
                   onClick={(e) => {
                     e.stopPropagation();
                     setMobileHeaderMenuOpen(!mobileHeaderMenuOpen);
@@ -10841,7 +10993,7 @@ export default function ChatDashboard() {
               <div className="relative shrink-0">
                 <button 
                   type="button"
-                  className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 transition-all active:scale-95 text-[#54656f] dark:text-[#aebac1] cursor-pointer"
+                  className="chat-cq-action-btn flex items-center justify-center p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 transition-all active:scale-95 text-[#54656f] dark:text-[#aebac1] cursor-pointer"
                   onClick={(e) => {
                     e.stopPropagation();
                     setActiveChatDropdown(!activeChatDropdown);
@@ -11364,6 +11516,58 @@ export default function ChatDashboard() {
                     </div>
                   )}
 
+                  {/* Banner de Auditoria de Origem RAG (Conversa Real Localizada + Atalho p/ Voltar) */}
+                  {ragOriginJumpBanner && (
+                    <div className="sticky top-2 z-30 mx-2 sm:mx-4 my-2 p-3 bg-slate-900/95 text-slate-100 backdrop-blur-md rounded-2xl shadow-xl border border-cyan-500/40 flex flex-wrap items-center justify-between gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200">
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <div className="w-8 h-8 rounded-xl bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 flex items-center justify-center shrink-0">
+                          <BookOpen size={15} />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[10.5px] font-extrabold uppercase tracking-wider text-cyan-300">
+                            📍 Conversa Original de Onde o Banco RAG Coletou o Dado • Atendente: {ragOriginJumpBanner.origin.operator_name || 'Humano'}
+                          </p>
+                          {ragOriginJumpBanner.origin.human_answer_excerpt && (
+                            <p className="text-xs text-slate-200 truncate">
+                              “{ragOriginJumpBanner.origin.human_answer_excerpt}”
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            highlightAndScrollToMessageElement(
+                              ragOriginJumpBanner.origin.message_id,
+                              ragOriginJumpBanner.origin.human_answer_excerpt
+                            )
+                          }
+                          className="px-2.5 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                        >
+                          <History size={12} /> Destacar Mensagem
+                        </button>
+                        {(ragOriginJumpBanner.returnConversationId || ragOriginJumpBanner.returnContactId) && (
+                          <button
+                            type="button"
+                            onClick={handleReturnToAuditedConversation}
+                            className="px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                          >
+                            <Undo2 size={12} /> Voltar p/ {ragOriginJumpBanner.returnContactName || 'Conversa Auditada'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setRagOriginJumpBanner(null)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+                          title="Fechar aviso"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Banner do Modo de Seleção RAG (Floating Top Banner) */}
                   {isRagSelectionMode && (
                     <div className="sticky top-2 z-40 mx-2 sm:mx-4 my-2 p-3.5 bg-gradient-to-r from-purple-900/95 via-indigo-900/95 to-purple-900/95 text-white rounded-2xl shadow-xl border border-purple-400/40 backdrop-blur-xl flex flex-col sm:flex-row items-center justify-between gap-3 animate-in slide-in-from-top-4 duration-300">
@@ -11454,6 +11658,21 @@ export default function ChatDashboard() {
                         showDateSeparator={showDateSeparator}
                         dateSeparatorText={dateSeparatorText}
                         onAlterarRaciocinio={handleOpenAlterarRaciocinio}
+                        onInspectRagReference={handleOpenRagReferenceInspector}
+                        onJumpToRagOriginConversation={(orig, auditedMsg) =>
+                          handleJumpToRagOriginConversation(orig, {
+                            returnContactId: activeChat?.id || null,
+                            returnConversationId: activeChat?.conv_id || null,
+                            returnInstanceId: activeChat?.instance_id || null,
+                            returnContactName:
+                              activeChat?.custom_name ||
+                              activeChat?.name ||
+                              activeChat?.push_name ||
+                              activeChat?.phone ||
+                              'Conversa Auditada',
+                            returnMessageId: auditedMsg?.id || null
+                          })
+                        }
                         ticketMode={ticketMode}
                         messageFilter={messageFilter}
                         setMessageFilter={handleToggleMessageFilter}
@@ -15341,6 +15560,17 @@ export default function ChatDashboard() {
           />
         );
       })()}
+
+      <RagReferenceInspectorModal
+        isOpen={Boolean(ragInspectorMessage)}
+        onClose={() => setRagInspectorMessage(null)}
+        msg={ragInspectorMessage}
+        tenantId={tenantInfo?.id}
+        instanceId={activeChat?.instance_id || null}
+        activeChat={activeChat}
+        onJumpToOriginConversation={handleJumpToRagOriginConversation}
+        onAlterarRaciocinio={handleOpenAlterarRaciocinio}
+      />
     </div>
   );
 }

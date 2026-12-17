@@ -1703,9 +1703,31 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
         <div className="h-px bg-gray-250/60 dark:bg-[#2a3942]/60 mx-4 my-3" />
 
         <div className="px-2 space-y-0.5 pb-4">
-          <NavItem icon={<MessageCircle size={16} />} title="Chat Interno" />
-          <NavItem icon={<BarChart3 size={16} />} title="Relatórios" />
-          <NavItem icon={<Megaphone size={16} />} title="Campanhas" />
+          <NavItem
+            icon={<BarChart3 size={16} />}
+            title="BI & Conferência Caixa"
+            onClick={() => navigate('/conferencia-caixa')}
+            isActive={window.location.pathname === '/conferencia-caixa'}
+          />
+          <NavItem
+            icon={<Megaphone size={16} />}
+            title="Vouchers & Campanhas"
+            onClick={() => navigate('/vouchers')}
+            isActive={window.location.pathname === '/vouchers' || window.location.pathname === '/voucher-gestao'}
+          />
+          <NavItem
+            icon={<MessageCircle size={16} />}
+            title="Chat Interno"
+            badge="Em breve"
+            className="opacity-65 cursor-not-allowed"
+            onClick={() => {
+              window.dispatchEvent(
+                new CustomEvent('toast', {
+                  detail: { type: 'info', message: 'Chat Interno em preparação para próximas versões.' }
+                })
+              );
+            }}
+          />
           <NavItem 
             icon={<BookOpen size={16} />} 
             title="Central de Ajuda" 

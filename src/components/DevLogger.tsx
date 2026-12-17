@@ -175,13 +175,16 @@ export default function DevLogger() {
         let newY = position.y;
         
         newX = Math.max(8, Math.min(newX, window.innerWidth - rect.width - 8));
-        newY = Math.max(8, Math.min(newY, window.innerHeight - rect.height - 8));
+        // Em telas estreitas/mobile (< 640px), evita que o botão flutuante sobreponha os controles do cabeçalho da conversa (top < 68px)
+        const minTopSafe = window.innerWidth < 640 ? 68 : 8;
+        newY = Math.max(minTopSafe, Math.min(newY, window.innerHeight - rect.height - 8));
         
         if (newX !== position.x || newY !== position.y) {
           setPosition({ x: newX, y: newY });
         }
       }
     };
+    handleResize();
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
   }, [position]);

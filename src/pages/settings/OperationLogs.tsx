@@ -271,16 +271,16 @@ export default function OperationLogs() {
           ) : (
             <>
               {/* Layout Desktop (Tabela) */}
-              <div className="hidden md:block bg-white dark:bg-[#202c33] rounded-[24px] shadow-sm border border-gray-100 dark:border-[#222d34] overflow-hidden">
-                <table className="w-full text-left border-collapse">
+              <div className="hidden md:block bg-white dark:bg-[#202c33] rounded-[24px] shadow-sm border border-gray-100 dark:border-[#222d34] overflow-x-auto">
+                <table className="w-full min-w-[680px] text-left border-collapse">
                   <thead>
                     <tr className="bg-gray-50/50 dark:bg-[#111b21]/50 border-b border-gray-100 dark:border-[#222d34]">
-                      <th className="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider w-10"></th>
-                      <th className="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider">Ação</th>
-                      <th className="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider">Descrição</th>
-                      <th className="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider">Tabela</th>
-                      <th className="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider">Usuário</th>
-                      <th className="px-6 py-4 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider text-right">Data / Hora</th>
+                      <th className="px-4 py-3.5 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider w-10"></th>
+                      <th className="px-4 py-3.5 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider whitespace-nowrap">Ação</th>
+                      <th className="px-4 py-3.5 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider">Descrição</th>
+                      <th className="px-4 py-3.5 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider whitespace-nowrap">Tabela</th>
+                      <th className="px-4 py-3.5 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider whitespace-nowrap">Usuário</th>
+                      <th className="px-4 py-3.5 text-xs font-semibold text-gray-500 dark:text-[#8696a0] uppercase tracking-wider text-right whitespace-nowrap">Data / Hora</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-50 dark:divide-[#222d34]/50">
@@ -293,30 +293,32 @@ export default function OperationLogs() {
                           )}
                           onClick={() => setExpandedRow(expandedRow === log.id ? null : log.id)}
                         >
-                          <td className="px-6 py-4">
+                          <td className="px-4 py-3.5">
                             <button className="text-gray-400 hover:text-indigo-500 transition-colors">
                               {expandedRow === log.id ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
                             </button>
                           </td>
-                          <td className="px-6 py-4">
+                          <td className="px-4 py-3.5 whitespace-nowrap">
                             <span className={cn(
-                              "px-3 py-1 rounded-lg text-xs font-bold tracking-wide border inline-flex items-center gap-1.5",
+                              "px-2.5 py-1 rounded-lg text-xs font-bold tracking-wide border inline-flex items-center gap-1.5",
                               getActionColor(log.action)
                             )}>
                               {log.action}
                             </span>
                           </td>
-                          <td className="px-6 py-4 text-sm font-medium text-gray-700 dark:text-[#d1d7db] max-w-xs truncate" title={generateDescription(log)}>
+                          <td className="px-4 py-3.5 text-sm font-medium text-gray-700 dark:text-[#d1d7db] max-w-[260px] truncate" title={generateDescription(log)}>
                             {generateDescription(log)}
                           </td>
-                          <td className="px-6 py-4 text-sm font-medium text-gray-500 dark:text-[#8696a0] flex items-center gap-2">
-                            <Database size={14} className="opacity-50" />
-                            {log.table_name}
+                          <td className="px-4 py-3.5 text-sm font-medium text-gray-500 dark:text-[#8696a0] whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <Database size={14} className="opacity-50 shrink-0" />
+                              <span>{log.table_name}</span>
+                            </div>
                           </td>
-                          <td className="px-6 py-4 text-sm text-gray-600 dark:text-[#aebac1]">
+                          <td className="px-4 py-3.5 text-sm text-gray-600 dark:text-[#aebac1] max-w-[160px] truncate">
                             {log.user_name || 'Sistema'}
                           </td>
-                          <td className="px-6 py-4 text-sm text-gray-500 dark:text-[#8696a0] text-right font-mono">
+                          <td className="px-4 py-3.5 text-sm text-gray-500 dark:text-[#8696a0] text-right font-mono whitespace-nowrap">
                             {format(new Date(log.created_at), 'dd/MM/yyyy HH:mm:ss')}
                           </td>
                         </tr>

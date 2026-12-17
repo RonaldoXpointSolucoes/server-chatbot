@@ -1351,21 +1351,26 @@ export default function CashReconciliationPage() {
       }
     }
 
-    if (recoveredPending) {
+    const dedupLoaded = sanitizeDuplicateUploadedCashFiles(effectiveFiles);
+    const cleanedEffectiveFiles = dedupLoaded.files;
+
+    if (recoveredPending || dedupLoaded.removedCount > 0) {
       localDraftEditedAtRef.current = new Date().toISOString();
       lastSyncedCloudSigRef.current = { sessionId: null, filesSig: '', resolutionsSig: '', stateSig: '' };
       setAutoSaveState({ status: 'pending', lastSavedAt: cloudAuthoritativeTs });
-      notifyToast(
-        multiPcMerged
-          ? 'Outro computador atualizou esta conferência na nuvem; os arquivos mais recentes foram preservados junto às suas alterações.'
-          : 'Alterações locais pendentes desta conferência foram recuperadas e estão sincronizando.',
-        'info'
-      );
+      if (recoveredPending) {
+        notifyToast(
+          multiPcMerged
+            ? 'Outro computador atualizou esta conferência na nuvem; os arquivos mais recentes foram preservados junto às suas alterações.'
+            : 'Alterações locais pendentes desta conferência foram recuperadas e estão sincronizando.',
+          'info'
+        );
+      }
     } else {
       localDraftEditedAtRef.current = cloudAuthoritativeTs;
       const synced = buildCashDraftSyncSignature({
         activeSessionId: session.id,
-        files: effectiveFiles,
+        files: cleanedEffectiveFiles,
         manualInputs: effectiveInputs,
         manualResolutions: effectiveResolutions,
         aiAnalysis: effectiveAi
@@ -1385,7 +1390,7 @@ export default function CashReconciliationPage() {
           activeSessionId: session.id,
           baseCloudUpdatedAt: cloudAuthoritativeTs,
           updatedAt: cloudAuthoritativeTs,
-          files: effectiveFiles,
+          files: cleanedEffectiveFiles,
           manualInputs: effectiveInputs,
           manualResolutions: effectiveResolutions,
           aiAnalysis: effectiveAi,
@@ -1393,9 +1398,6 @@ export default function CashReconciliationPage() {
         });
       }
     }
-
-    const dedupLoaded = sanitizeDuplicateUploadedCashFiles(effectiveFiles);
-    const cleanedEffectiveFiles = dedupLoaded.files;
 
     setFiles(cleanedEffectiveFiles);
     filesRef.current = cleanedEffectiveFiles;

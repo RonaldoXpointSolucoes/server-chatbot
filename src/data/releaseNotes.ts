@@ -712,6 +712,136 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.9.1',
+    date: '2026-12-17',
+    summary:
+      'Estabilidade Global (React Hooks, Service Worker Instantâneo, Layout 1280px, Guarda de Rascunho e Servidor v8.6.2) (v8.9.1)',
+    notes: [
+      {
+        id: 'v8-9-1-pwa-instant-update-hooks-stability',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Ativação Imediata de Atualizações (PWA) & Blindagem de Ordem de React Hooks',
+        description:
+          'Adiciona ativação imediata (skipWaiting) ao Service Worker para impedir que navegadores fiquem presos em versões antigas em cache, remove fallbacks estáticos do modal de novidades e corrige violações de rules-of-hooks em AdminDashboard e EvolutionModal.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Sistema & PWA • Atualização Instantânea sem Cache Preso',
+          purpose:
+            'Garantir que todos os operadores recebam correções e novas telas imediatamente ao recarregar o ChatBoot, eliminando erros de renderização por cache desatualizado ou troca condicional de Hooks.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Configurações / Logs de Operação (/settings/logs) ou qualquer troca de empresa',
+            '2. Ao detectar nova versão no topo/rodapé, clique em Atualizar Agora ou recarregue a aba'
+          ],
+          howToTest: [
+            '1. Abra /settings/logs e verifique que a versão exibida na interface e /version.json corresponde à 8.9.1.',
+            '2. Abra e feche as configurações avançadas da instância WhatsApp (EvolutionModal) confirmando ausência de erros no console.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Logs de Operação & Configurações (/settings/logs)',
+            contextElements: [
+              'Versão v8.9.1',
+              'Service Worker Ativo (skipWaiting)',
+              'Sem erros de React Hooks'
+            ],
+            targetButtonLabel: 'Atualizar / Verificar Versão 👆 Clique Aqui',
+            targetButtonPosition:
+              'Banner ou rodapé do menu lateral exibindo a versão ativa da build',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Logs de Operação',
+            route: '/settings/logs'
+          }
+        }
+      },
+      {
+        id: 'v8-9-1-responsive-chat-logs-cash-navigation',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+        title:
+          'Responsividade em Desktop 1280px, Autosave Seguro em Caixas Fechados e Links Diretos no Menu',
+        description:
+          'Impede o corte da coluna Data/Hora em Logs de Operação e do botão Mais Opções no cabeçalho do Chat em telas 1280x800, melhora quebra de títulos nos KPIs da Conferência de Caixa, evita disparo espúrio de rascunho em sessões já fechadas e conecta os atalhos do menu lateral para BI & Conferência de Caixa (/conferencia-caixa), Vouchers & Campanhas (/vouchers) e aviso seguro em Chat Interno.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Interface & Navegação • Chat, Logs, Vouchers e Conferência de Caixa',
+          purpose:
+            'Assegurar usabilidade limpa em notebooks 1280x800, integridade dos caixas já fechados sem regravação acidental e navegação útil em 100% dos itens do menu lateral.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ BI & Conferência Caixa (/conferencia-caixa)',
+            '2. Menu Lateral Esquerdo ➔ Vouchers & Campanhas (/vouchers)',
+            '3. Conversas (/chat) ➔ Cabeçalho superior direito da conversa (Mais Opções)'
+          ],
+          howToTest: [
+            '1. Redimensione a janela para 1280x800 e acesse /chat e /settings/logs confirmando que nenhum botão ou coluna fica cortado.',
+            '2. Abra um caixa já fechado em /conferencia-caixa e confirme que ele não dispara salvamento automático de rascunho.',
+            '3. Clique nos itens BI & Conferência Caixa, Vouchers & Campanhas e Chat Interno no menu lateral.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Menu Lateral & Conferência de Caixa (/conferencia-caixa)',
+            contextElements: [
+              'BI & Conferência Caixa',
+              'Vouchers & Campanhas',
+              'Chat Interno (Em breve)'
+            ],
+            targetButtonLabel: 'BI & Conferência Caixa 👆 Clique Aqui',
+            targetButtonPosition:
+              'Menu lateral esquerdo principal e barra superior do Chat em 1280x800',
+            visualPreviewVariant: 'hub-catalog-gastrofood'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v8-9-1-server-baileys-shield-8-6-2',
+        category: 'fixes',
+        tag: 'BACKEND v8.6.2',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Motor WhatsApp v8.6.2: Blindagem assertSessions (bad-request), Pré-Validação HTTP 422 e Correções em AutoRAG/Vouchers',
+        description:
+          'Atualização conjunta com o backend v8.6.2: isola falhas bad-request por JID no assertSessions e evita injeção de dispositivo :0 fantasma no baileys-core, bloqueia números inválidos/placeholder no API Gateway antes da fila/socket com HTTP 422, corrige ReferenceErrors no AutoRagTrainer e agent.js, ajusta resolução de sessão no VoucherEngine e ignora UUID nulo no agendador semanal de RAG.',
+        guide: {
+          moduleGroup: 'chat-header',
+          moduleLabel: 'Motor Baileys v8.6.2 & API Gateway • Estabilidade de Envios',
+          purpose:
+            'Evitar rollback de transações Signal (bad-request) causado por chamadas externas com números inválidos ou não registrados no WhatsApp e manter os workers de RAG e Vouchers livres de erros de execução.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Logs de Operação (/settings/logs)',
+            '2. Conversas (/chat) ➔ Envios e recepção em tempo real'
+          ],
+          howToTest: [
+            '1. Acesse /settings/logs e verifique que os erros transacionais assertSessions bad-request e avisos horários NIL UUID deixaram de ocorrer.',
+            '2. Envie uma mensagem de teste no /chat e confirme entrega normal e atualização imediata de status.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Logs de Operação (/settings/logs) • Saúde do Servidor',
+            contextElements: [
+              'Baileys v8.6.2 Estável',
+              'Pré-validação HTTP 422',
+              'Zero alertas NIL UUID'
+            ],
+            targetButtonLabel: 'Ver Logs em Tempo Real 👆 Clique Aqui',
+            targetButtonPosition:
+              'Tela de Logs de Operação do sistema',
+            visualPreviewVariant: 'chat-header-pin'
+          },
+          quickAction: {
+            label: 'Verificar Saúde nos Logs',
+            route: '/settings/logs'
+          }
+        }
+      }
+    ]
+  },
+  {
     version: '8.9.0',
     date: '2026-12-17',
     summary:

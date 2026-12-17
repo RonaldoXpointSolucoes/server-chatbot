@@ -1266,12 +1266,6 @@ export default function EvolutionModal({
     }
   }, [evolutionConnected]);
 
-  if (isOpen === false) return null;
-
-  const displayNameToUse = targetInstObj
-    ? targetInstObj.display_name
-    : engineUser?.name || "Motor Ativado";
-
   const navigate = useNavigate();
   const { 
     sessions: wacallsSessions = [], 
@@ -1283,8 +1277,8 @@ export default function EvolutionModal({
   } = useWaCallsStore();
   
   const [showWacallsQr, setShowWacallsQr] = useState<string | null>(null);
-
   const [configTab, setConfigTab] = useState<"geral" | "grupos" | "voip">("geral");
+  const [savingParticipants, setSavingParticipants] = useState(false);
 
   // Busca as sessões de voz do WaCalls ao carregar ou alternar para a aba VoIP
   useEffect(() => {
@@ -1294,6 +1288,28 @@ export default function EvolutionModal({
       });
     }
   }, [isOpen, configTab]);
+
+  useEffect(() => {
+    if (connectionStatusMessage === "Aguardando pareamento no celular...") {
+      setHasSeenAwaitingState(true);
+    }
+  }, [connectionStatusMessage]);
+
+  useEffect(() => {
+    if (
+      pairingCode &&
+      connectionStatusMessage &&
+      connectionStatusMessage.includes("digitado no celular")
+    ) {
+      setCodeEntered(true);
+    }
+  }, [connectionStatusMessage, pairingCode]);
+
+  if (isOpen === false) return null;
+
+  const displayNameToUse = targetInstObj
+    ? targetInstObj.display_name
+    : engineUser?.name || "Motor Ativado";
 
   const handleStartWacallsPair = async (sid: string) => {
     setShowWacallsQr(sid);
@@ -1461,8 +1477,6 @@ export default function EvolutionModal({
     }
   };
 
-  const [savingParticipants, setSavingParticipants] = useState(false);
-
   const handleSaveGroupToCRM = async () => {
     if (!selectedGroup || !groupMetadata || !groupMetadata.participants) return;
     
@@ -1556,22 +1570,6 @@ export default function EvolutionModal({
   };
 
   const isExpanded = isTargetConnected && configTab === 'grupos';
-
-  useEffect(() => {
-    if (connectionStatusMessage === "Aguardando pareamento no celular...") {
-      setHasSeenAwaitingState(true);
-    }
-  }, [connectionStatusMessage]);
-
-  useEffect(() => {
-    if (
-      pairingCode &&
-      connectionStatusMessage &&
-      connectionStatusMessage.includes("digitado no celular")
-    ) {
-      setCodeEntered(true);
-    }
-  }, [connectionStatusMessage, pairingCode]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xl animate-in fade-in duration-300">

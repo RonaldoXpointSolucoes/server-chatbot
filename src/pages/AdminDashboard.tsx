@@ -112,14 +112,13 @@ export default function AdminDashboard() {
   const [newPlan, setNewPlan] = useState({ name: '', price: 0, max_users: 1, max_connections: 1 });
   
   const navigate = useNavigate();
-
-  if (!sessionStorage.getItem('admin_token')) {
-    return <Navigate to="/admin/login" replace />;
-  }
+  const hasAdminToken = typeof window !== 'undefined' && Boolean(sessionStorage.getItem('admin_token'));
 
   useEffect(() => {
-    fetchData();
-  }, [activeTab]);
+    if (hasAdminToken) {
+      fetchData();
+    }
+  }, [activeTab, hasAdminToken]);
 
   const apiUrl = import.meta.env.VITE_API_URL || 'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io';
 
@@ -205,6 +204,10 @@ export default function AdminDashboard() {
       );
     });
   }, [companies, plans, instances, economicGroups, searchTerm, statusFilter, planFilter]);
+
+  if (!hasAdminToken) {
+    return <Navigate to="/admin/login" replace />;
+  }
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
