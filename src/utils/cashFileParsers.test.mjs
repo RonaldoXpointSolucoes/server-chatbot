@@ -818,3 +818,52 @@ DINHEIRO. 532,27    532,30    0,03+`;
   assert.equal(soldParsed.rows[0].bonusCents, 500);
   assert.equal(soldParsed.rows[0].bonusPct, 10);
 });
+
+test('parseUploadedCashFile não marca isSingleDayVirada quando D+1 possui vendas diurnas/matinais (>= 05:00 e < 21:00)', async () => {
+  const XLSX = await import('xlsx');
+  const XLSXLib = XLSX.utils ? XLSX : XLSX.default || XLSX;
+
+  // Cenário 1: Planilha de 17/12 exportada em 18/12 manhã com 6 vendas de 17/12 + virada UTC 21h (18/12 21:33) + vendas da manhã 18/12 (08:43, 09:05)
+  const wbMixed = XLSXLib.utils.book_new();
+  const wsMixed = XLSXLib.utils.aoa_to_sheet([
+    ['Data da Venda', 'Hora da Venda', 'Modalidade', 'Bandeira', 'Status da Venda', 'Valor da Venda Bruta', 'Valor Líquido da Venda', 'Taxas (R$)', 'NSU', 'Nº Série Maquininha'],
+    ['17/12/2026', '12:00:00', 'Crédito', 'Visa', 'Aprovada', '50,00', '49,00', '1,00', '1', '6553598'],
+    ['17/12/2026', '13:00:00', 'Crédito', 'Visa', 'Aprovada', '60,00', '59,00', '1,00', '2', '6553598'],
+    ['17/12/2026', '14:00:00', 'Crédito', 'Visa', 'Aprovada', '70,00', '69,00', '1,00', '3', '6553598'],
+    ['17/12/2026', '18:00:00', 'Crédito', 'Visa', 'Aprovada', '80,00', '79,00', '1,00', '4', '6553598'],
+    ['17/12/2026', '19:00:00', 'Crédito', 'Visa', 'Aprovada', '90,00', '89,00', '1,00', '5', '6553598'],
+    ['17/12/2026', '21:58:14', 'Crédito', 'Mastercard', 'Aprovada', '100,00', '97,21', '2,79', '516697272', '10261787'],
+    ['18/12/2026', '21:33:22', 'Crédito', 'Mastercard', 'Aprovada', '68,75', '67,00', '1,75', '540', '6553598'],
+    ['18/12/2026', '08:43:01', 'Crédito', 'Mastercard', 'Aprovada', '41,00', '39,86', '1,14', '335570428', '6553598'],
+    ['18/12/2026', '09:05:23', 'Débito', 'Visa', 'Aprovada', '14,50', '14,40', '0,10', '502643484', '6553606']
+  ]);
+  XLSXLib.utils.book_append_sheet(wbMixed, wsMixed, 'Vendas');
+  const mixedRes = await parseUploadedCashFile({
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    arrayBuffer: XLSXLib.write(wbMixed, { type: 'array', bookType: 'xlsx' })
+  });
+  assert.equal(mixedRes.summary.isSingleDayVirada, false);
+  assert.equal(mixedRes.periodStart, '2026-12-17');
+  assert.equal(mixedRes.periodEnd, '2026-12-18');
+
+  // Cenário 2: Planilha só com vendas de 17/12 + madrugada < 05:00 e virada UTC >= 21:00 de 18/12 mantém isSingleDayVirada = true
+  const wbPureVirada = XLSXLib.utils.book_new();
+  const wsPureVirada = XLSXLib.utils.aoa_to_sheet([
+    ['Data da Venda', 'Hora da Venda', 'Modalidade', 'Bandeira', 'Status da Venda', 'Valor da Venda Bruta', 'Valor Líquido da Venda', 'Taxas (R$)', 'NSU', 'Nº Série Maquininha'],
+    ['17/12/2026', '12:00:00', 'Crédito', 'Visa', 'Aprovada', '50,00', '49,00', '1,00', '1', '6553598'],
+    ['17/12/2026', '13:00:00', 'Crédito', 'Visa', 'Aprovada', '60,00', '59,00', '1,00', '2', '6553598'],
+    ['17/12/2026', '14:00:00', 'Crédito', 'Visa', 'Aprovada', '70,00', '69,00', '1,00', '3', '6553598'],
+    ['17/12/2026', '18:00:00', 'Crédito', 'Visa', 'Aprovada', '80,00', '79,00', '1,00', '4', '6553598'],
+    ['17/12/2026', '19:00:00', 'Crédito', 'Visa', 'Aprovada', '90,00', '89,00', '1,00', '5', '6553598'],
+    ['18/12/2026', '01:15:00', 'Crédito', 'Visa', 'Aprovada', '30,00', '29,00', '1,00', '6', '6553598'],
+    ['18/12/2026', '21:33:22', 'Crédito', 'Mastercard', 'Aprovada', '68,75', '67,00', '1,75', '540', '6553598']
+  ]);
+  XLSXLib.utils.book_append_sheet(wbPureVirada, wsPureVirada, 'Vendas');
+  const pureRes = await parseUploadedCashFile({
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    arrayBuffer: XLSXLib.write(wbPureVirada, { type: 'array', bookType: 'xlsx' })
+  });
+  assert.equal(pureRes.summary.isSingleDayVirada, true);
+  assert.equal(pureRes.periodStart, '2026-12-17');
+  assert.equal(pureRes.periodEnd, '2026-12-17');
+});

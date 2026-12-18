@@ -700,3 +700,189 @@ test('system-logger errorBuffer ignores external client polling faults while pre
         }
     }
 });
+
+test('HTTP 422 WHATSAPP_NUMBER_NOT_REGISTERED across 5 restaurants never sends WhatsApp support alerts, records target_number as info, deduplicates ERP retries, and stays out of errorBuffer', async (t) => {
+    const fakeNowMs = Date.parse('2026-12-18T12:30:00-03:00');
+    const mocks = createDiagnosticMocks({ nowFn: () => fakeNowMs });
+    const restaurantDefs = [
+        { id: 'b6033a15-b5ae-402b-afc9-44ac5ca18e32', name: 'pontodeencontro', key: 'sk_ponto_123456', ip: '201.13.10.35', badPhone: '551133224455' },
+        { id: 'cf291d46-236e-47ff-b364-532019d9ece4', name: 'Frigideirinha', key: 'sk_frigi_123456', ip: '201.69.238.95', badPhone: '551100000000' },
+        { id: '195273f2-f5c2-4de8-96a7-1ba2aaef80a4', name: 'restaurantepesqueiro', key: 'sk_pesq_123456', ip: '45.164.2.206', badPhone: '551122334455' },
+        { id: '759a9c56-6a8a-4d12-ac32-91ec569bd76c', name: 'rainhadocamarao', key: 'sk_rainha_123456', ip: '138.0.34.117', badPhone: '551332221111' },
+        { id: '4d8df3aa-781d-48fd-a680-5e8f5f6b07ae', name: 'asiaexpress', key: 'sk_asia_123456', ip: '179.99.70.113', badPhone: '551144445555' }
+    ];
+
+    const sessionMap = new Map();
+    for (const r of restaurantDefs) {
+        mocks.instances.push({
+            id: r.id,
+            tenant_id: TENANT_CLIENT,
+            display_name: r.name,
+            phone_number: '5511999990000',
+            status: 'connected',
+            api_key: r.key
+        });
+        sessionMap.set(r.id, {
+            sock: {
+                user: { id: '5511999990000:1@s.whatsapp.net' },
+                authState: { creds: { me: { id: '5511999990000:1@s.whatsapp.net' } } },
+                sendMessage: async () => ({ key: { id: 'MSG_OK' }, messageTimestamp: 1700000000 })
+            }
+        });
+    }
+
+    const audit = createExternalApiAudit({
+        supabase: mocks.supabase,
+        persistSystemLog: mocks.persistSystemLog,
+        whatsappNotifier: mocks.whatsappNotifier,
+        nowFn: () => fakeNowMs,
+        logCooldownMs: 60 * 60 * 1000
+    });
+
+    const app = express();
+    app.set('trust proxy', true);
+    app.use(audit.auditMiddleware);
+    app.use(express.json());
+    app.use(
+        '/',
+        createPublicRestRouter({
+            supabase: mocks.supabase,
+            sessionManager: { sessions: sessionMap },
+            isInstanceAllowed: () => true,
+            isSocketOpenFn: () => true,
+            resolveAndValidateTargetJid: async (_sock, rawTarget) => ({
+                jid: `${String(rawTarget).replace(/\D/g, '')}@s.whatsapp.net`,
+                exists: false,
+                isLid: false
+            }),
+            externalAudit: audit
+        })
+    );
+    app.use(audit.handleExternalApiError);
+
+    const { baseUrl } = await listen(t, app);
+    const { errorBuffer } = await import('../src/system-logger.js');
+    const beforeErrIds = new Set(errorBuffer.map((e) => e.id));
+
+    for (const r of restaurantDefs) {
+        // Simula 2 tentativas repetidas do ERP Gastrofood para o mesmo número sem WhatsApp
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const res = await fetch(`${baseUrl}/message/sendText`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'User-Agent': 'Embarcadero URI Client/1.0',
+                    apikey: r.key,
+                    'x-forwarded-for': r.ip
+                },
+                body: JSON.stringify({
+                    number: r.badPhone,
+                    text: 'Seu pedido saiu para entrega!'
+                })
+            });
+            assert.equal(res.status, 422);
+            const body = await res.json();
+            assert.equal(body.code, 'WHATSAPP_NUMBER_NOT_REGISTERED');
+        }
+    }
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    // CRÍTICO: NENHUM alerta de WhatsApp deve ser enviado ao suporte para telefone de consumidor sem WhatsApp!
+    assert.equal(
+        mocks.whatsappDispatches.length,
+        0,
+        'WHATSAPP_NUMBER_NOT_REGISTERED is a recipient phone data issue and must NEVER bombard support WhatsApp'
+    );
+
+    const unregLogs = mocks.logs.filter((l) => l.table === 'system_logs' && l.payload?.diagnosis_code === 'WHATSAPP_NUMBER_NOT_REGISTERED');
+    assert.equal(unregLogs.length, 5, 'Repeated ERP retries for same instance + badPhone must be deduplicated to 1 info log per badPhone');
+    for (const logRow of unregLogs) {
+        assert.equal(logRow.level, 'info');
+        assert.equal(logRow.payload.is_client_isolated_issue, false);
+        assert.ok(logRow.payload.target_number, 'Log payload must record target_number so trace_id reveals which phone failed');
+    }
+
+    const addedToErrorBuffer = errorBuffer.filter((e) => !beforeErrIds.has(e.id) && e.message.includes('WHATSAPP_NUMBER_NOT_REGISTERED'));
+    assert.equal(addedToErrorBuffer.length, 0, 'WHATSAPP_NUMBER_NOT_REGISTERED must not pollute DevLogger errorBuffer');
+});
+
+test('systemic service/Meta outage across >=3 instances consolidates alerts into 1 single Systemic Service Alert instead of bombarding per-instance', async (t) => {
+    let fakeNowMs = Date.parse('2026-12-18T14:15:00-03:00');
+    const mocks = createDiagnosticMocks({
+        nowFn: () => fakeNowMs,
+        notifierOptions: { cooldownMs: 1000 }
+    });
+
+    const affected = [
+        { id: 'b6033a15-b5ae-402b-afc9-44ac5ca18e32', name: 'pontodeencontro', key: 'sk_sys_1', ip: '201.13.10.35' },
+        { id: 'cf291d46-236e-47ff-b364-532019d9ece4', name: 'Frigideirinha', key: 'sk_sys_2', ip: '201.69.238.95' },
+        { id: '195273f2-f5c2-4de8-96a7-1ba2aaef80a4', name: 'restaurantepesqueiro', key: 'sk_sys_3', ip: '45.164.2.206' },
+        { id: '759a9c56-6a8a-4d12-ac32-91ec569bd76c', name: 'rainhadocamarao', key: 'sk_sys_4', ip: '138.0.34.117' },
+        { id: '4d8df3aa-781d-48fd-a680-5e8f5f6b07ae', name: 'asiaexpress', key: 'sk_sys_5', ip: '179.99.70.113' }
+    ];
+
+    for (const inst of affected) {
+        mocks.instances.push({
+            id: inst.id,
+            tenant_id: TENANT_CLIENT,
+            display_name: inst.name,
+            phone_number: '5511999990000',
+            status: 'connected',
+            api_key: inst.key
+        });
+    }
+
+    const audit = createExternalApiAudit({
+        supabase: mocks.supabase,
+        persistSystemLog: mocks.persistSystemLog,
+        whatsappNotifier: mocks.whatsappNotifier,
+        nowFn: () => fakeNowMs,
+        systemicInstanceThreshold: 3,
+        systemicWindowMs: 3 * 60 * 1000,
+        systemicCooldownMs: 30 * 60 * 1000
+    });
+
+    // Simula queda técnica / indisponibilidade de sockets (503 WHATSAPP_SOCKET_UNAVAILABLE) batendo em 5 instâncias em 40 segundos
+    for (const inst of affected) {
+        const fakeReq = {
+            method: 'POST',
+            originalUrl: '/message/sendText',
+            headers: { apikey: inst.key, 'x-forwarded-for': inst.ip, 'content-length': '120' },
+            socket: { bytesRead: 120 },
+            instanceData: { id: inst.id, tenant_id: TENANT_CLIENT, display_name: inst.name }
+        };
+        await audit.recordAndAlert({
+            req: fakeReq,
+            statusCode: 503,
+            existingCode: 'WHATSAPP_SOCKET_UNAVAILABLE'
+        });
+        fakeNowMs += 8000;
+    }
+
+    // Em vez de 5 mensagens individuais (ou zero visibilidade de falha 503), envia EXATAMENTE 1 alerta sistêmico consolidado!
+    assert.equal(mocks.whatsappDispatches.length, 1, 'Expected exactly 1 consolidated systemic service alert, suppressing per-instance spam');
+    const systemicText = mocks.whatsappDispatches[0].body.text;
+    assert.match(systemicText, /ALERTA SISTÊMICO DO SERVIÇO/i);
+    assert.match(systemicText, /pontodeencontro/);
+    assert.match(systemicText, /Frigideirinha/);
+    assert.match(systemicText, /restaurantepesqueiro/);
+    assert.match(systemicText, /`WHATSAPP_SOCKET_UNAVAILABLE`/);
+
+    // Mesmo que durante os próximos minutos (dentro do cooldown de 30m) ocorram falhas isoladas ou mais 503s, o suporte NÃO é bombardeado
+    for (const inst of affected) {
+        const followUpReq = {
+            method: 'POST',
+            originalUrl: '/message/sendText',
+            headers: { apikey: inst.key, 'x-forwarded-for': inst.ip },
+            socket: { bytesRead: 50 },
+            instanceData: { id: inst.id, tenant_id: TENANT_CLIENT, display_name: inst.name }
+        };
+        await audit.recordAndAlert({
+            req: followUpReq,
+            statusCode: 400,
+            clientAborted: true
+        });
+    }
+    assert.equal(mocks.whatsappDispatches.length, 1, 'Active systemic incident cooldown must suppress subsequent per-instance bombardment');
+});

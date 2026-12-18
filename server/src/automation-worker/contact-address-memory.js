@@ -334,32 +334,27 @@ export function mergeContactAddressKnowledge(contactInfo = {}, discovered = null
 }
 
 /**
- * Formata o endereço salvo do cliente para a IA apenas CONFIRMAR na conversa sem pedir novamente.
+ * Formata um único objeto de endereço (raiz ou item de `addresses[]`) em resumo legível.
  */
-export function evaluateContactAddressStatus(contactInfo = {}) {
-  const { hydratedContact } = mergeContactAddressKnowledge(contactInfo, null);
-  const street = hydratedContact.address_street;
-  const number = hydratedContact.address_number;
-  const neighborhood = hydratedContact.address_neighborhood;
-  const city = hydratedContact.address_city;
-  const state = hydratedContact.address_state;
-  const cep = hydratedContact.cep;
-  const ap = hydratedContact.ap;
-  const block = hydratedContact.block;
-  const reference = hydratedContact.reference;
-
-  // Endereço completo = Temos pelo menos Rua e Número (mesmo que o CEP tenha vindo de pedido DataDivas ou da ficha)
-  const hasCompleteAddress = Boolean(street && number);
-  // Endereço parcial = Temos Rua ou CEP, mas ainda falta o número do imóvel
-  const hasPartialAddress = Boolean(!hasCompleteAddress && (street || cep));
+export function formatSingleContactAddressSummary(addr = {}, index = 0) {
+  const street = String(addr.street || addr.address_street || addr.Logradouro || addr.logradouro || '').trim();
+  const number = String(addr.number || addr.address_number || addr.Numero || addr.numero || '').trim();
+  const neighborhood = String(addr.neighborhood || addr.address_neighborhood || addr.Bairro || addr.bairro || '').trim();
+  const city = String(addr.city || addr.address_city || addr.Cidade || addr.cidade || '').trim();
+  const state = String(addr.state || addr.address_state || addr.Uf || addr.uf || '').trim();
+  const cep = String(addr.cep || addr.Cep || '').replace(/\D/g, '');
+  const ap = String(addr.apartment || addr.ap || addr.Ap || '').trim();
+  const block = String(addr.block || addr.Bloco || '').trim();
+  const reference = String(addr.reference || addr.Referencia || '').trim();
+  const label = String(addr.label || (index === 0 ? 'Principal' : `Endereço ${index + 1}`)).trim();
 
   const parts = [];
   if (street) {
     parts.push(`${street}${number ? `, Nº ${number}` : ''}`);
   }
   const compParts = [];
-  if (ap) compParts.push(ap);
-  if (block) compParts.push(`Bloco ${block}`);
+  if (ap) compParts.push(/^ap/i.test(ap) ? ap : `Ap ${ap}`);
+  if (block) compParts.push(/^bloco/i.test(block) ? block : `Bloco ${block}`);
   if (compParts.length > 0) {
     parts.push(`(${compParts.join(' - ')})`);
   }
@@ -378,11 +373,106 @@ export function evaluateContactAddressStatus(contactInfo = {}) {
   }
 
   return {
+    label,
+    hasCompleteAddress: Boolean(street && number),
+    hasPartialAddress: Boolean(!(street && number) && (street || cep)),
+    formattedSummary: parts.join(' ').replace(/\s+/g, ' ').trim(),
+    normalized: {
+      label,
+      id_endereco: String(addr.id_endereco || addr.IdEndereco || '').replace(/[{}]/g, '').trim(),
+      cep,
+      street,
+      number,
+      neighborhood,
+      city,
+      state,
+      apartment: ap,
+      block,
+      reference,
+      latitude: String(addr.latitude || addr.Latitude || '').trim(),
+      longitude: String(addr.longitude || addr.Longitude || '').trim()
+    }
+  };
+}
+
+/**
+ * Formata o endereço salvo do cliente (e avalia múltiplos endereços em `addresses[]`)
+ * para a IA apenas CONFIRMAR ou perguntar QUAL dos endereços salvos usar, sem pedir CEP novamente.
+ */
+export function evaluateContactAddressStatus(contactInfo = {}) {
+  const { hydratedContact } = mergeContactAddressKnowledge(contactInfo, null);
+  const rawList = Array.isArray(hydratedContact.addresses) && hydratedContact.addresses.length > 0
+    ? hydratedContact.addresses
+    : [hydratedContact];
+
+  const evaluatedList = rawList.map((addr, idx) => formatSingleContactAddressSummary(addr, idx));
+  const validAddresses = evaluatedList
+    .map((item, idx) => ({ index: idx, ...item }))
+    .filter((item) => item.hasCompleteAddress);
+
+  const primaryEval = validAddresses[0] || evaluatedList[0] || formatSingleContactAddressSummary(hydratedContact, 0);
+  const hasCompleteAddress = validAddresses.length > 0;
+  const hasPartialAddress = Boolean(!hasCompleteAddress && evaluatedList.some((e) => e.hasPartialAddress));
+
+  return {
     hasCompleteAddress,
     hasPartialAddress,
-    formattedSummary: parts.join(' ').replace(/\s+/g, ' ').trim(),
+    validAddressesCount: validAddresses.length,
+    hasMultipleValidAddresses: validAddresses.length >= 2,
+    validAddresses,
+    formattedSummary: primaryEval.formattedSummary,
     hydratedContact
   };
+}
+
+/**
+ * Constrói a diretriz de endereço para o prompt de pedidos considerando 1 vs. 2+ endereços salvos
+ * e o hábito de entrega (`preferred_fulfillment === 'delivery'`).
+ */
+export function buildContactAddressPromptDirective(contactInfo = {}) {
+  const addressStatus = evaluateContactAddressStatus(contactInfo || {});
+  const preferredFulfillment = contactInfo?.customer_profile?.preferred_fulfillment || 'ask';
+
+  if (addressStatus.hasMultipleValidAddresses) {
+    const optionsList = addressStatus.validAddresses
+      .map((a, i) => `${i + 1}️⃣ **${a.label}**: ${a.formattedSummary}`)
+      .join(' | ');
+    return (
+      `O cliente JÁ POSSUI ${addressStatus.validAddressesCount} endereços completos salvos na ficha (${optionsList}). ` +
+      `É TERMINANTEMENTE PROIBIDO pedir o CEP novamente! ` +
+      (preferredFulfillment === 'delivery'
+        ? `Como este cliente costuma pedir sempre para ENTREGA, NÃO pergunte "Entrega ou Retirada?": pergunte diretamente em QUAL dos endereços cadastrados ele está hoje (listando as opções acima de forma simpática). `
+        : `Quando for entrega, pergunte diretamente em QUAL dos endereços cadastrados acima ele deseja receber hoje. `) +
+      `Assim que ele indicar qual endereço usar, chame IMEDIATAMENTE "Validar_cliente_cadastrado" E "Calcular_taxa_entrega_gastrofood" com os dados desse endereço escolhido antes de informar taxa ou total!`
+    );
+  }
+
+  if (addressStatus.hasCompleteAddress) {
+    const savedAddressSummary = addressStatus.formattedSummary;
+    if (preferredFulfillment === 'delivery') {
+      return (
+        `O cliente é recorrente de ENTREGA e JÁ POSSUI 1 endereço completo salvo na ficha (${savedAddressSummary}). ` +
+        `NÃO pergunte "Entrega ou Retirada?" e JAMAIS peça CEP novamente! Assuma ENTREGA por padrão neste endereço salvo, chame IMEDIATAMENTE "Validar_cliente_cadastrado" E "Calcular_taxa_entrega_gastrofood" (passando numero, logradouro, bairro, cidade, uf e cep) e já apresente o endereço e a taxa calculada diretamente no resumo para confirmação rápida!`
+      );
+    }
+    return (
+      `O cliente JÁ POSSUI endereço salvo na ficha (${savedAddressSummary}). É TERMINANTEMENTE PROIBIDO pedir o CEP ou o endereço novamente quando rua, número, bairro e cidade já constam na ficha! ` +
+      `Apenas confirme com simpatia se a entrega será neste mesmo endereço cadastrado (ex: "Perfeito! A entrega será no seu endereço cadastrado: ${savedAddressSummary}? 😊"). ` +
+      `OBRIGAÇÃO INEGOCIÁVEL ASSIM QUE O CLIENTE CONFIRMAR O ENDEREÇO SALVO: você DEVE chamar IMEDIATAMENTE "Validar_cliente_cadastrado" E "Calcular_taxa_entrega_gastrofood" (passando numero, logradouro, bairro, cidade, uf e cep se disponível — o CEP é opcional quando logradouro + número + bairro + cidade já existem!) ANTES de informar qualquer taxa de entrega, total final ou resumo do pedido! Somente peça novo CEP se o cliente disser que quer entregar em outro endereço diferente.`
+    );
+  }
+
+  if (addressStatus.hasPartialAddress) {
+    return (
+      `O cliente JÁ POSSUI rua/CEP parcial salvo na ficha (${addressStatus.formattedSummary}), faltando apenas o número do imóvel e complemento. ` +
+      `NÃO peça o CEP novamente! Informe que já tem a rua anotada (${contactInfo?.address_street || addressStatus.formattedSummary}) e pergunte apenas qual é o número da residência e se há complemento/ponto de referência, salvando imediatamente via "Atualizar_endereco_contato" e calculando a taxa real via "Calcular_taxa_entrega_gastrofood".`
+    );
+  }
+
+  return (
+    `Solicite de forma leve APENAS o CEP e o número da residência (NUNCA envie listas burocráticas pedindo rua, bairro, cidade e sobrenome de uma vez, pois com o CEP você consulta a rua automaticamente via "Consultar_cep"). ` +
+    `Após obter CEP e número, pergunte apenas se há complemento/apartamento ou ponto de referência, salve OBRIGATORIAMENTE via "Atualizar_endereco_contato" e calcule a taxa real via "Calcular_taxa_entrega_gastrofood".`
+  );
 }
 
 /**

@@ -712,6 +712,138 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.9.2',
+    date: '2026-12-18',
+    summary:
+      'Memória 360º do Cliente & PIX Confiável (>2 Pedidos c/ Impressora), Ficha do Contato Enriquecida, Voucher Core Bancário v3 + OAuth Google, Drilldown BI de Caixa e Servidor v8.6.3 (v8.9.2)',
+    notes: [
+      {
+        id: 'v8-9-2-customer-profile-360-trusted-pix-printer',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Memória 360º do Cliente na IA Luna, Múltiplos Endereços, Hábito de Talheres/Entrega e PIX Confiável (> 2 Pedidos) com Cupom Térmico',
+        description:
+          'A IA Luna agora reconhece clientes recorrentes e seus hábitos reais no GastroFood e WhatsApp: aplica automaticamente "Sem talheres descartáveis" quando o cliente não costuma pedir talher, pula a pergunta "Entrega ou Retirada?" para clientes fiéis de delivery (perguntando em qual endereço entregar quando há 2+ endereços salvos) e, ao receber comprovante PIX válido de Super Clientes (> 2 pedidos), libera o pedido direto para a cozinha e imprime aviso de conferência do PIX na impressora do caixa sem pausar a IA. A Ficha do Contato ganhou prontuário 360º, apelidos de endereço (Casa/Trabalho), preferências editáveis e linha do tempo de pedidos.',
+        guide: {
+          moduleGroup: 'chat-header',
+          moduleLabel: 'Chat ao Vivo & Contatos • Ficha do Contato 360º & IA Luna',
+          purpose:
+            'Atender clientes antigos com máxima fluidez, eliminando perguntas repetitivas de talher e entrega/retirada, gerenciando múltiplos endereços (Casa/Trabalho) e destravando pedidos pagos via comprovante PIX de clientes confiáveis (> 2 pedidos) com recado impresso na impressora térmica.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) ou Contatos (/contacts)',
+            '2. Abra uma conversa e clique em editar/abrir a "Ficha do Contato" do cliente',
+            '3. Veja no topo o selo "⭐ Super Cliente • X pedidos", as abas de múltiplos endereços com apelido, o painel "Perfil de Compra & Preferências (Memória da IA)" e o "Histórico de Pedidos Recentes"'
+          ],
+          howToTest: [
+            '1. Abra a Ficha do Contato de um cliente recorrente (ex: Rose Cruz) em /chat ou /contacts.',
+            '2. Clique em "Sincronizar Histórico" no topo direito do modal para carregar automaticamente os pedidos do GastroFood/WhatsApp, pratos favoritos e hábitos.',
+            '3. Adicione opcionalmente um 2º endereço com apelido "Trabalho" ou ajuste as preferências da IA e clique em "Salvar Alterações".'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Modal Ficha do Contato 360º',
+            contextElements: [
+              '⭐ Super Cliente • PIX Confiável',
+              'Endereços: Casa / Trabalho',
+              'Memória da IA & Histórico'
+            ],
+            targetButtonLabel: 'Sincronizar Histórico 👆 Clique Aqui',
+            targetButtonPosition:
+              'Canto superior direito do modal Ficha do Contato (ao lado do botão fechar)',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Abrir Contatos & Fichas 360º',
+            route: '/contacts'
+          }
+        }
+      },
+      {
+        id: 'v8-9-2-voucher-v3-bank-ledger-google-oauth-api',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title:
+          'Voucher Gestão v3: Core Bancário Imutável (SHA-256), 1º Acesso com Google OAuth em 1 Clique, Moeda Parcial e API Externa GastroFood/Totem',
+        description:
+          'Blindagem nível bancário no módulo de Vouchers Corporativos: ledger append-only com cadeia de hash SHA-256, vínculo obrigatório de Conta Google em 1 clique após o primeiro acesso da empresa parceira, consumo parcial de saldo como moeda virtual com QR Code dinâmico reutilizável até zerar e API REST externa autenticada (vch_live_) com validação, baixa idempotente e estorno para GastroFood e Totem.',
+        guide: {
+          moduleGroup: 'baileys-hub-business',
+          moduleLabel: 'Vouchers & Campanhas • Core Bancário B2B & API Externa',
+          purpose:
+            'Garantir segurança financeira absoluta em créditos corporativos, autenticação Google obrigatória no Portal B2B e integração em tempo real de consumo parcial/integral no PDV GastroFood e Totem.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Vouchers & Campanhas (/vouchers)',
+            '2. Aba "Empresas Parceiras" (todos os botões: Recarregar, Colaboradores, Emitir Lote, Acesso & Senha c/ Google OAuth, Editar Plano)',
+            '3. Topo direito de /vouchers ➔ Botão "API GastroFood / Totem" para gerar chaves vch_live_ e testar endpoints'
+          ],
+          howToTest: [
+            '1. Acesse /vouchers e clique em "API GastroFood / Totem" no cabeçalho para gerar/visualizar sua chave de integração.',
+            '2. Na aba "Empresas Parceiras", clique em "Acesso & Senha" para conferir o status do vínculo Google OAuth 1-Clique ou redefinir 1º acesso.',
+            '3. Emita um voucher com consumo parcial habilitado e faça uma baixa parcial no Terminal Caixa (/vouchers/scanner).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Voucher Gestão (/vouchers) ➔ Cabeçalho & Empresas Parceiras',
+            contextElements: [
+              'Terminal Caixa',
+              'Portal B2B (Google OAuth)',
+              'Empresas Parceiras'
+            ],
+            targetButtonLabel: 'API GastroFood / Totem 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra superior direita da tela Voucher Gestão (/vouchers)',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Voucher Gestão',
+            route: '/vouchers'
+          }
+        }
+      },
+      {
+        id: 'v8-9-2-cash-reconciliation-drilldown-jantar-madrugada',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+        title:
+          'BI & Conferência de Caixa: Drilldown Clicável em Todos os Cards Executivos e Unificação Jantar (até 23:59) / Madrugada (00:00–07:00)',
+        description:
+          'Todos os 11 cards de Saúde Executiva, Setores (Mesa, Delivery, Balcão) e Períodos na Conferência de Caixa agora abrem modal detalhado de auditoria ao clicar, e todas as vendas até 23:59:59 foram unificadas ao período Jantar, classificando 00:00 às 07:00 como Madrugada.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'BI & Conferência de Caixa • Auditoria Interativa por Card & Turno',
+          purpose:
+            'Permitir inspecionar imediatamente quais cupons, vendas, taxas ou alertas compõem cada indicador executivo e refletir fielmente a operação noturna de restaurantes até 23:59 no Jantar.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ BI & Conferência Caixa (/conferencia-caixa)',
+            '2. Abra uma sessão de caixa e clique em qualquer card de Saúde Fiscal, Caixa Líquido Real, Cardápio ABC, Equipe 360º, Setores ou Períodos (Café, Almoço, Jantar, Madrugada)'
+          ],
+          howToTest: [
+            '1. Acesse /conferencia-caixa e selecione um fechamento de caixa.',
+            '2. Clique sobre qualquer um dos cards superiores ou pílulas de período (Jantar 17h–23:59 / Madrugada 00h–07h) e valide a listagem detalhada aberta no modal.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: BI & Conferência de Caixa (/conferencia-caixa)',
+            contextElements: [
+              'Saúde Fiscal / Caixa Líquido',
+              'Jantar (17h–23:59)',
+              'Madrugada (00h–07h)'
+            ],
+            targetButtonLabel: 'Cards Executivos & Períodos 👆 Clique Aqui',
+            targetButtonPosition:
+              'Painel superior de KPIs e barra de Setores & Períodos do Dia em /conferencia-caixa',
+            visualPreviewVariant: 'hub-catalog-gastrofood'
+          },
+          quickAction: {
+            label: 'Abrir BI & Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      }
+    ]
+  },
+  {
     version: '8.9.1',
     date: '2026-12-17',
     summary:

@@ -18,6 +18,7 @@
 import {
   DEFAULT_FORMULA_CONFIG,
   classifyOfxCredit,
+  isAcquirerSingleDayVirada,
   normalizeAsciiUpper
 } from './cashFormulaRules.mjs';
 
@@ -508,13 +509,12 @@ function buildFinalEdiParsedFile({ fileName, rows, chargebacks, ediFormat, extra
 
   const datesSorted = [...dateCounts.entries()].sort((a, b) => b[1] - a[1]);
   const mainDate = datesSorted[0]?.[0] || minDate || '';
-  const totalDatedRows = [...dateCounts.values()].reduce((s, c) => s + c, 0);
   const expectedNextDay = mainDate ? addDaysIsoC6(mainDate, 1) : '';
-  const isSingleDayVirada =
-    datesSorted.length <= 1 ||
-    (datesSorted.length === 2 &&
-      datesSorted[1][0] === expectedNextDay &&
-      datesSorted[1][1] <= Math.max(5, Math.floor(totalDatedRows * 0.25)));
+  const isSingleDayVirada = isAcquirerSingleDayVirada({
+    rows,
+    dateCounts,
+    expectedNextDay
+  });
 
   const chargebacksTotalCents = chargebacks.reduce((acc, cb) => acc + Math.abs(Number(cb.amountCents || 0)), 0);
   const warnings = [...extraWarnings];

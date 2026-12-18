@@ -2432,7 +2432,7 @@ test('Regra Madrugada D+1 (Burguer Plus abre 08h): sugere lançamento de 09/12 0
     ]
   };
 
-  // Caso 1: Extrato OFX de 08/12 traz entradas de 09/12 de madrugada (01:42 R$ 133,20 = 101,20 + 32,00; 06:15 R$ 65,00 = venda das 19:10; e 10:15 R$ 55,00 legítima do dia 09 após abertura às 08h)
+  // Caso 1: Extrato OFX de 08/12 traz entradas de 09/12 de madrugada (< 05:00: 01:42 R$ 133,20 = 101,20 + 32,00; 04:45 R$ 65,00 = venda das 19:10; já 05:15 R$ 42,00 e 10:15 R$ 55,00 são após as 05:00 e pertencem obrigatoriamente ao dia 09!)
   const ofxComMadrugada = {
     fileName: 'Extrato_C6Bank_09_12.ofx',
     fileType: 'extrato_ofx',
@@ -2441,12 +2441,13 @@ test('Regra Madrugada D+1 (Burguer Plus abre 08h): sugere lançamento de 09/12 0
     periodEnd: '2026-12-09',
     rows: [
       { rowIndex: 1, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 1500, dateStr: '2026-12-08', timeStr: '08:15:05', secondsOfDay: 8 * 3600 + 905, memo: 'Pix cliente mesa 001' },
-      // Banco compensou soma R$ 133,20 só às 01:42 da madrugada do dia 09 (antes da abertura às 08:00)
+      // Banco compensou soma R$ 133,20 só às 01:42 da madrugada do dia 09 (< 05:00)
       { rowIndex: 2, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 13320, dateStr: '2026-12-09', timeStr: '01:42:10', secondsOfDay: 1 * 3600 + 42 * 60 + 10, memo: 'Pix recebido madrugada C6' },
-      // Banco compensou R$ 65,00 de 19:10 somente às 06:15 de 09/12 (>11h de delay, mas impossível em 09/12 pois loja abre 08:00)
-      { rowIndex: 3, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 6500, dateStr: '2026-12-09', timeStr: '06:15:00', secondsOfDay: 6 * 3600 + 900, memo: 'Pix cliente 06h15 atraso banco' },
-      // Venda legítima de 09/12 às 10:15 (horário comercial após 08:00) -> JAMAIS pode ser sugerida para dia 08!
-      { rowIndex: 4, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 5500, dateStr: '2026-12-09', timeStr: '10:15:00', secondsOfDay: 10 * 3600 + 900, memo: 'Pix cliente dia 09 10h15' }
+      // Banco compensou R$ 65,00 de 19:10 somente às 04:45 de 09/12 (< 05:00)
+      { rowIndex: 3, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 6500, dateStr: '2026-12-09', timeStr: '04:45:00', secondsOfDay: 4 * 3600 + 45 * 60, memo: 'Pix cliente 04h45 atraso banco' },
+      // Lançamento de 09/12 às 05:15 (>= 05:00) e 10:15 -> JAMAIS podem ser sugeridos para dia 08!
+      { rowIndex: 4, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 4200, dateStr: '2026-12-09', timeStr: '05:15:00', secondsOfDay: 5 * 3600 + 900, memo: 'Pix cliente dia 09 05h15' },
+      { rowIndex: 5, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 5500, dateStr: '2026-12-09', timeStr: '10:15:00', secondsOfDay: 10 * 3600 + 900, memo: 'Pix cliente dia 09 10h15' }
     ]
   };
 
@@ -2458,14 +2459,15 @@ test('Regra Madrugada D+1 (Burguer Plus abre 08h): sugere lançamento de 09/12 0
     ])
   });
 
-  // Deve sugerir R$ 133,20 (01:42 de 09/12) e R$ 65,00 (06:15 de 09/12), e isolar 10:15 (R$ 55,00) fora do período!
+  // Deve sugerir R$ 133,20 (01:42 de 09/12) e R$ 65,00 (04:45 de 09/12), e isolar 05:15 (R$ 42,00) e 10:15 (R$ 55,00) fora do período!
   const overnightSugs = resPending.suggestions.filter((s) => s.reasonType === 'next_day_bank_delay');
-  assert.equal(overnightSugs.length, 2, 'Deve gerar 2 sugestões explicadas de madrugada D+1 pré-abertura');
+  assert.equal(overnightSugs.length, 2, 'Deve gerar 2 sugestões explicadas de madrugada D+1 (< 05:00)');
   const sug133 = overnightSugs.find((s) => s.amountCents === 13320);
   const sug65 = overnightSugs.find((s) => s.amountCents === 6500);
   assert.ok(sug133 && sug65);
   assert.equal(sug133.systemItems.length, 2, 'Sugestão R$ 133,20 deve agrupar MESA 004 (101,20) + DELIVERY 13 (32,00)');
   assert.match(sug133.reasonText, /09\/12.*01:42.*08:00/i, 'Texto deve pontuar explicitamente a data 09/12, horário de madrugada e abertura 08:00');
+  assert.equal(resPending.outOfPeriodItems.some((o) => o.amountCents === 4200), true, 'Venda das 05:15 (>= 05:00) de 09/12 fica isolada em 09/12');
   assert.equal(resPending.outOfPeriodItems.some((o) => o.amountCents === 5500), true, 'Venda das 10:15 de 09/12 fica isolada fora do período');
   assert.equal(resPending.extraInBank.length, 0);
   assert.ok(resPending.periodDiagnostics.validationWarnings.some((w) => w.code === 'overnight_bank_delay_detected'));
@@ -2890,5 +2892,180 @@ test('blindagem C6 Pay 16/12 vs 15/12: relatório compactado de 15/12 com virada
     resCrossSession.periodDiagnostics.validationWarnings.some((w) => w.code === 'c6pay_utc_cutoff_isolated'),
     'Deve gerar aviso c6pay_utc_cutoff_isolated ao isolar NSU de D-1'
   );
+});
+
+test('regressão real 17/12 vs 18/12: ponto base 05:00 e isolamento estrito de vendas C6 Pay matinais de 18/12 (08:43, 08:49, 09:05)', async () => {
+  const pdv17 = {
+    sourceFileId: 'f_pdv_17',
+    fileName: 'vendas_do_dia.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-12-17',
+    periodEnd: '2026-12-17',
+    rows: [
+      { rowIndex: 1, numero: '004', modulo: 'MESA', origem: 'MESA', amountCents: 6875, receivedCents: 6875, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'MASTERCARD', dateStr: '2026-12-17', timeStr: '21:33:28', secondsOfDay: 21 * 3600 + 33 * 60 + 28 },
+      { rowIndex: 2, numero: '010', modulo: 'MESA', origem: 'MESA', amountCents: 10000, receivedCents: 10000, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'MASTERCARD', dateStr: '2026-12-17', timeStr: '15:10:00', secondsOfDay: 15 * 3600 + 10 * 60 },
+      { rowIndex: 3, numero: '005', modulo: 'MESA', origem: 'MESA', amountCents: 16720, receivedCents: 16720, category: 'pix', subType: 'pix_pdv', formaPagto: 'PIX', administradora: 'PIX', dateStr: '2026-12-17', timeStr: '22:55:27', secondsOfDay: 22 * 3600 + 55 * 60 + 27 },
+      { rowIndex: 4, numero: '069', modulo: 'MESA', origem: 'MESA', amountCents: 750, receivedCents: 750, category: 'pix', subType: 'pix_pdv', formaPagto: 'PIX', administradora: 'PIX', dateStr: '2026-12-17', timeStr: '22:09:47', secondsOfDay: 22 * 3600 + 9 * 60 + 47 }
+    ]
+  };
+
+  // Arquivo C6 Pay exportado em 18/12 manhã contendo: vendas de 17/12, virada UTC 21h (18/12 21:33:22) E 3 vendas da manhã de 18/12 (08:43, 08:49, 09:05)
+  const c6Rows = [
+    { rowIndex: 10, dateStr: '2026-12-17', timeStr: '15:10:05', secondsOfDay: 15 * 3600 + 10 * 60 + 5, hasTime: true, isApproved: true, category: 'cartao', subType: 'credito', bandeira: 'MASTERCARD', nsu: '100', idPdc: '10261787', amountCents: 10000, feeCents: 200, netCents: 9800 },
+    { rowIndex: 54, dateStr: '2026-12-18', timeStr: '21:33:22', secondsOfDay: 21 * 3600 + 33 * 60 + 22, hasTime: true, isApproved: true, category: 'cartao', subType: 'credito', bandeira: 'MASTERCARD', nsu: '540', idPdc: '6553598', amountCents: 6875, feeCents: 130, netCents: 6745 },
+    { rowIndex: 62, dateStr: '2026-12-18', timeStr: '08:43:01', secondsOfDay: 8 * 3600 + 43 * 60 + 1, hasTime: true, isApproved: true, category: 'cartao', subType: 'credito', bandeira: 'MASTERCARD', nsu: '335570428', idPdc: '6553598', amountCents: 4100, feeCents: 114, netCents: 3986 },
+    { rowIndex: 63, dateStr: '2026-12-18', timeStr: '08:49:25', secondsOfDay: 8 * 3600 + 49 * 60 + 25, hasTime: true, isApproved: true, category: 'cartao', subType: 'credito', bandeira: 'MASTERCARD', nsu: '335630696', idPdc: '6553598', amountCents: 2700, feeCents: 75, netCents: 2625 },
+    { rowIndex: 64, dateStr: '2026-12-18', timeStr: '09:05:23', secondsOfDay: 9 * 3600 + 5 * 60 + 23, hasTime: true, isApproved: true, category: 'cartao', subType: 'debito', bandeira: 'VISA', nsu: '502643484', idPdc: '6553606', amountCents: 1450, feeCents: 10, netCents: 1440 }
+  ];
+
+  const legacySavedC6Pay = {
+    sourceFileId: 'f_c6_17_legacy',
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    fileType: 'adquirente_c6pay',
+    status: 'ok',
+    // Simula exatamente o arquivo legado salvo antes da correção com isSingleDayVirada = true e regra antiga 05:30 no banco
+    periodStart: '2026-12-17',
+    periodEnd: '2026-12-17',
+    summary: { isSingleDayVirada: true },
+    rows: c6Rows
+  };
+
+  const ofx18 = {
+    sourceFileId: 'f_ofx_18',
+    fileName: 'Extrato_C6_18_12.ofx',
+    fileType: 'extrato_ofx',
+    status: 'ok',
+    periodStart: '2026-12-17',
+    periodEnd: '2026-12-18',
+    rows: [
+      // Madrugada pós-meia-noite (00:14:08) -> concilia automático em 17/12
+      { rowIndex: 1, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 16720, dateStr: '2026-12-18', timeStr: '00:14:08', secondsOfDay: 14 * 60 + 8, memo: 'Pix 00h14' },
+      // Fronteira exata 04:59:59 (< 05:00) -> elegível na madrugada de 17/12 como sugestão next_day_bank_delay
+      { rowIndex: 2, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 750, dateStr: '2026-12-18', timeStr: '04:59:59', secondsOfDay: 4 * 3600 + 59 * 60 + 59, memo: 'Pix 04h59' },
+      // Exatamente 05:00:00 e 09:06:25 -> pertencem obrigatoriamente a 18/12!
+      { rowIndex: 3, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 5000, dateStr: '2026-12-18', timeStr: '05:00:00', secondsOfDay: 5 * 3600, memo: 'Pix exato 05h00' },
+      { rowIndex: 4, source: 'ofx', ofxClass: 'pix_cliente', category: 'pix', amountCents: 1250, dateStr: '2026-12-18', timeStr: '09:06:25', secondsOfDay: 9 * 3600 + 6 * 60 + 25, memo: 'Pix 09h06 dia 18' }
+    ]
+  };
+
+  // Mesmo com midnightRolloverSec legado = 19800 (05:30), o ponto base 05:00 prevalece estritamente!
+  const legacyRules = mergeCompanyFormulaRules([
+    { rule_type: 'engine_setting', pattern: 'businessOpenHourSec', target_value: String(8 * 3600), is_active: true },
+    { rule_type: 'engine_setting', pattern: 'midnightRolloverSec', target_value: '19800', is_active: true }
+  ]);
+
+  const resRecalc = runCashReconciliation({
+    parsedFiles: [pdv17, legacySavedC6Pay, ofx18],
+    rulesConfig: legacyRules
+  });
+
+  // 1) As 3 vendas de 18/12 manhã (41,00 / 27,00 / 14,50) NÃO entram em 17/12 nem como sobra nem com ajuste UTC!
+  assert.equal(resRecalc.extraInBank.some((it) => [4100, 2700, 1450].includes(it.amountCents)), false);
+  assert.equal(resRecalc.realItems.some((it) => [4100, 2700, 1450].includes(it.amountCents)), false);
+  assert.deepEqual(
+    resRecalc.outOfPeriodItems.filter((it) => it.source === 'c6pay').map((it) => it.amountCents).sort((a, b) => a - b),
+    [1450, 2700, 4100],
+    'As 3 vendas da manhã de 18/12 devem ficar isoladas em Outras Datas (18/12)'
+  );
+
+  // 2) Virada UTC real >= 21:00 (R$ 68,75 às 21:33:22) e madrugada 00:14:08 (R$ 167,20) conciliam automaticamente em 17/12,
+  //    e 04:59:59 (< 05:00) aparece como sugestão de madrugada D+1
+  assert.equal(resRecalc.mirrorRows.find((r) => r.key === 'cartao')?.realCents, 16875);
+  assert.equal(resRecalc.mirrorRows.find((r) => r.key === 'pix')?.realCents, 16720);
+  const sug0459 = resRecalc.suggestions.find((s) => s.reasonType === 'next_day_bank_delay' && s.amountCents === 750);
+  assert.ok(sug0459, 'Lançamento às 04:59:59 (< 05:00) de 18/12 deve aparecer como sugestão da madrugada de 17/12');
+
+  // 3) Fronteira 05:00:00 no PIX de 18/12 permanece em outOfPeriodItems ao fechar 17/12 (jamais sugerido nem somado)
+  assert.equal(resRecalc.suggestions.some((s) => s.amountCents === 5000), false);
+  assert.equal(resRecalc.outOfPeriodItems.some((it) => it.amountCents === 5000 && it.dateStr === '2026-12-18'), true);
+  assert.equal(resRecalc.outOfPeriodItems.some((it) => it.amountCents === 1250 && it.dateStr === '2026-12-18'), true);
+
+  // 4) E ao abrir o próprio movimento de 18/12 (ex.: início às 08:00), < 05:00 (00:14 e 04:59) fica isolado (pertence a 17/12),
+  //    enquanto >= 05:00 (05:00:00, 08:43:01, 09:06:25) pertence obrigatoriamente a 18/12!
+  const pdv18 = {
+    fileName: 'vendas_18.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-12-18',
+    periodEnd: '2026-12-18',
+    rows: [
+      { rowIndex: 1, numero: '001', modulo: 'MESA', category: 'pix', subType: 'pix_pdv', formaPagto: 'PIX', administradora: 'PIX', amountCents: 5000, dateStr: '2026-12-18', timeStr: '05:00:05', secondsOfDay: 5 * 3600 + 5 },
+      { rowIndex: 2, numero: '002', modulo: 'MESA', category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'C6PAY', amountCents: 4100, dateStr: '2026-12-18', timeStr: '08:43:05', secondsOfDay: 8 * 3600 + 43 * 60 + 5 }
+    ]
+  };
+  const resDia18 = runCashReconciliation({
+    parsedFiles: [pdv18, legacySavedC6Pay, ofx18],
+    rulesConfig: legacyRules
+  });
+  assert.equal(resDia18.mirrorRows.find((r) => r.key === 'pix')?.realCents, 6250);
+  assert.equal(resDia18.outOfPeriodItems.some((it) => it.amountCents === 16720 && it.dateStr === '2026-12-18'), true);
+  assert.equal(resDia18.outOfPeriodItems.some((it) => it.amountCents === 750 && it.dateStr === '2026-12-18'), true);
+});
+
+test('evita falso positivo (+R$ 83,00) quando PlanilhaRecebimento (vendas_do_dia) soma Cartão completo (DELIVERY 11 CARTAO CREDITO) omitido na RelConferencia', () => {
+  const pdv17 = {
+    fileName: 'vendas_do_dia.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-12-17',
+    periodEnd: '2026-12-17',
+    rows: [
+      { rowIndex: 1, numero: '001', modulo: 'MESA', origem: 'MESA', category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'CREDITO', amountCents: 314825, dateStr: '2026-12-17', timeStr: '15:00:00', secondsOfDay: 15 * 3600 },
+      { rowIndex: 73, numero: '11', modulo: 'DELIVERY', origem: 'ChatBot-CRM', category: 'cartao', subType: 'credito', formaPagto: 'CARTAO CREDITO', administradora: 'CARTAO CREDITO', amountCents: 8300, dateStr: '2026-12-17', timeStr: '21:11:51', secondsOfDay: 21 * 3600 + 11 * 60 + 51 },
+      { rowIndex: 97, numero: '031', modulo: 'MESA', origem: 'MESA', category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'CREDITO', amountCents: 1700, dateStr: '2026-12-17', timeStr: '22:10:18', secondsOfDay: 22 * 3600 + 10 * 60 + 18 }
+    ]
+  };
+  // Total analítico em pdv_vendas: 314825 + 8300 + 1700 = 324825, mas ajustando base p/ 323125 exatamente como 17/12:
+  pdv17.rows[0].amountCents = 313125;
+
+  const relConf17 = {
+    fileName: 'planilha_conferencia.xlsx',
+    fileType: 'rel_conferencia',
+    status: 'ok',
+    summary: {
+      parsedCategoryCount: 4,
+      cashBlock: { fundoManhaCents: 0, vendaDinheiroCents: 0, fundoNoiteCents: 0, outrasEntradasCents: 0, sangriaManhaCents: 0, sangriaNoiteCents: 0, saidasPagamentosCents: 0, outrasSaidasCents: 0 },
+      // Resumo omitiu R$ 83,00 do DELIVERY 11 ("CARTAO CREDITO"), trazendo 314825 (313125 + 1700) em vez de 323125!
+      systemRows: { saldo_dinheiro: 0, cartao: 314825, pix: 0, pendentes: 0 },
+      realRows: {}
+    }
+  };
+
+  const c6Pay17 = {
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    fileType: 'adquirente_c6pay',
+    status: 'ok',
+    periodStart: '2026-12-17',
+    periodEnd: '2026-12-17',
+    rows: [
+      { rowIndex: 1, source: 'c6pay', isApproved: true, category: 'cartao', subType: 'credito', amountCents: 313125, feeCents: 0, netCents: 313125, dateStr: '2026-12-17', timeStr: '15:00:05', secondsOfDay: 15 * 3600 + 5, hasTime: true },
+      { rowIndex: 59, source: 'c6pay', isApproved: true, category: 'cartao', subType: 'credito', amountCents: 10000, feeCents: 279, netCents: 9721, dateStr: '2026-12-17', timeStr: '21:58:14', secondsOfDay: 21 * 3600 + 58 * 60 + 14, hasTime: true }
+    ]
+  };
+
+  const basePre = runCashReconciliation({ parsedFiles: [pdv17, relConf17, c6Pay17] });
+  const deliv11 = basePre.systemItems.find((s) => s.amountCents === 8300);
+  const mesa31 = basePre.systemItems.find((s) => s.amountCents === 1700);
+  const c6100 = basePre.realItems.find((r) => r.amountCents === 10000);
+  assert.ok(deliv11 && mesa31 && c6100);
+
+  const res = runCashReconciliation({
+    parsedFiles: [pdv17, relConf17, c6Pay17],
+    manualResolutions: [
+      { action: 'manual_link', systemIds: [deliv11.id, mesa31.id], realIds: [c6100.id], note: 'Delivery 11 + Mesa 031' }
+    ]
+  });
+
+  const cartaoRow = res.mirrorRows.find((r) => r.key === 'cartao');
+  assert.equal(cartaoRow?.systemCents, 323125);
+  assert.equal(cartaoRow?.realCents, 323125);
+  assert.equal(cartaoRow?.diffCents, 0, 'Não pode gerar falsa diferença de +R$ 83,00 quando todas as 62 vendas do PDV bateram 100% com as maquininhas');
+  assert.equal(res.missingInBank.length, 0);
+  assert.equal(res.extraInBank.length, 0);
+  assert.equal(res.diffTotalCents, 0);
+  assert.equal(res.status, 'balanced');
+  const crossWarn = res.periodDiagnostics.validationWarnings.find((w) => w.code === 'digital_system_cross_mismatch');
+  assert.ok(crossWarn && crossWarn.severity === 'info', 'Divergência explicada pela planilha analítica completa deve gerar info discreto');
 });
 

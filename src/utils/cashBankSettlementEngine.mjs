@@ -14,7 +14,7 @@
  */
 
 import { addDaysIso, identifyBankInstitution } from './cashFileParsers.mjs';
-import { normalizeAsciiUpper, normalizePdvPayment } from './cashFormulaRules.mjs';
+import { OPERATIONAL_DAY_CUTOFF_SEC, normalizeAsciiUpper, normalizePdvPayment } from './cashFormulaRules.mjs';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -22,7 +22,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export const BATCH_SETTLEMENT_TOLERANCE_CENTS = 15;
 export const SINGLE_SUSPECT_TOLERANCE_CENTS = 150;
 export const PAIR_SUSPECT_TOLERANCE_CENTS = 50;
-export const MADRUGADA_CUTOFF_SEC = 6 * 3600; // 00:00:00 até 05:59:59
+export const MADRUGADA_CUTOFF_SEC = OPERATIONAL_DAY_CUTOFF_SEC; // 00:00:00 até 04:59:59 (< 05:00 = dia anterior)
 
 export const FIXED_BR_HOLIDAYS_MMDD = Object.freeze([
   '01-01', // Confraternização Universal
@@ -1036,7 +1036,7 @@ export function buildBankSettlementReconciliation({
       linkSaleToPixOfx(cand.sale, cand.ofx, false);
     }
 
-    // Passe 2: atraso bancário na madrugada pré-abertura (D+1 entre 00:00 e 05:59)
+    // Passe 2: atraso bancário na madrugada operacional (D+1 entre 00:00 e 04:59; >= 05:00 pertence a D+1)
     const madrugadaCandidates = [];
     for (const sale of targetSales) {
       if (sale.bankTxKey) continue;
@@ -1060,7 +1060,7 @@ export function buildBankSettlementReconciliation({
     }
   };
 
-  // 4. Pareamento 1:1 de PIX Conta no OFX (D+0 ou madrugada D+1 00:00..05:59)
+  // 4. Pareamento 1:1 de PIX Conta no OFX (D+0 ou madrugada D+1 < 05:00)
   const pixContaSales = rawSaleItems.filter((s) => s.channel === 'pix_conta');
   matchPixSales1To1(pixContaSales);
 

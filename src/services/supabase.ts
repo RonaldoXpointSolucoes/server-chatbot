@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { isVoucherB2bOAuthCallbackLocation } from '../utils/voucherPortalGoogleOAuth';
 import {
   isNetworkFetchError,
   isOfflineBrowser,
@@ -253,7 +254,7 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
     storage: customAuthStorage,
     persistSession: true,
     autoRefreshToken: true,
-    detectSessionInUrl: true,
+    detectSessionInUrl: !isVoucherB2bOAuthCallbackLocation(),
     lock: customAuthLock
   },
   global: {
@@ -444,4 +445,5 @@ export type ContactRow = {
   is_pinned?: boolean;
   pinned_instances?: string[];
   id_gastro_food?: string;
+  customer_profile?: Record<string, any>;
 }

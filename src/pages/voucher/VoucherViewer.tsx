@@ -28,7 +28,12 @@ import {
   Compass,
   Store
 } from 'lucide-react';
-import { voucherService } from '../../services/voucherService';
+import {
+  voucherService,
+  getVoucherAvailableBalance,
+  getVoucherOriginalValue,
+  getVoucherUsedValue
+} from '../../services/voucherService';
 
 const QR_INTERVAL = 30; // Segundos para auto-renovação do JWT
 
@@ -99,12 +104,19 @@ export default function VoucherViewer() {
       const rest = res.restaurante;
       const comp = resolveCompanyName(data, rest?.name);
 
+      const origVal = getVoucherOriginalValue(data);
+      const usedVal = getVoucherUsedValue(data);
+      const availVal = getVoucherAvailableBalance(data);
+
       const formatted = {
         id: data.id,
         tenant_id: data.tenant_id,
         public_token: data.public_token,
         status: data.status || 'CRIADO',
-        valor: Number(data.valor) || 0,
+        valor: origVal,
+        valor_original: origVal,
+        valor_utilizado: usedVal,
+        saldo_disponivel: availVal,
         beneficiario_nome: data.beneficiario_nome || 'Colaborador / Beneficiário',
         beneficiario_whatsapp: data.beneficiario_whatsapp || '',
         validade_fim: data.validade_fim,
@@ -191,7 +203,8 @@ export default function VoucherViewer() {
     const printWindow = window.open('', '_blank');
     if (!printWindow) return;
 
-    const formattedVal = Number(voucherData.valor || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+    const activeAmount = isUtilizado ? voucherData.valor_original || voucherData.valor : voucherData.saldo_disponivel ?? voucherData.valor;
+    const formattedVal = Number(activeAmount || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
     const formattedDate = new Date(voucherData.validade_fim).toLocaleDateString('pt-BR');
     const empresaNome = voucherData.empresa_razao_social || voucherData.empresa_nome || restaurantInfo.nome;
     const qrUrl = window.location.href;
@@ -594,11 +607,33 @@ export default function VoucherViewer() {
     );
   }
 
-  const isUtilizado = voucherData.status === 'UTILIZADO' || voucherData.status === 'used' || voucherData.status === 'RESGATADO' || Boolean(voucherData.data_resgate);
-  const isCancelado = voucherData.status === 'CANCELADO';
-  const isValidado = voucherData.status === 'VALIDADO' || voucherData.status === 'RESERVADO';
-  const isExpirado = isCancelado || voucherData.status === 'EXPIRADO' || (voucherData.validade_fim && new Date(voucherData.validade_fim) < new Date());
-  const valorFormatado = Number(voucherData.valor || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  const stUpper = String(voucherData.status || '').toUpperCase();
+  const isCancelado = stUpper === 'CANCELADO';
+  const isUtilizado =
+    stUpper === 'UTILIZADO' ||
+    stUpper === 'USED' ||
+    stUpper === 'RESGATADO' ||
+    (!isCancelado && Number(voucherData.saldo_disponivel ?? voucherData.valor ?? 0) <= 0 && Number(voucherData.valor_utilizado ?? 0) > 0);
+  const isParcial =
+    !isUtilizado &&
+    !isCancelado &&
+    (stUpper === 'PARCIAL' || (Number(voucherData.valor_utilizado ?? 0) > 0 && Number(voucherData.saldo_disponivel ?? 0) > 0));
+  const isValidado = stUpper === 'VALIDADO' || stUpper === 'RESERVADO';
+  const isExpirado =
+    isCancelado || stUpper === 'EXPIRADO' || (voucherData.validade_fim && new Date(voucherData.validade_fim) < new Date());
+  const valorOriginalFmt = Number(voucherData.valor_original ?? voucherData.valor ?? 0).toLocaleString('pt-BR', {
+    style: 'currency',
+    currency: 'BRL'
+  });
+  const valorUsadoFmt = Number(voucherData.valor_utilizado ?? 0).toLocaleString('pt-BR', {
+    style: 'currency',
+    currency: 'BRL'
+  });
+  const valorFormatado = Number(
+    isUtilizado || isCancelado
+      ? voucherData.valor_original ?? voucherData.valor ?? 0
+      : voucherData.saldo_disponivel ?? voucherData.valor ?? 0
+  ).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
   const empresaExibicao = voucherData.empresa_razao_social || voucherData.empresa_nome || restaurantInfo.nome;
 
   return (
@@ -859,9 +894,9 @@ export default function VoucherViewer() {
               
               <div>
                 <span className="text-[9px] font-black uppercase tracking-wider text-slate-400 block mb-0.5">
-                  {isUtilizado ? 'VALOR RESGATADO' : 'VALOR LIBERADO'}
+                  {isUtilizado ? 'VALOR RESGATADO' : isParcial ? 'SALDO DISPONÍVEL ATUAL' : 'VALOR LIBERADO'}
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <span className={`text-xl sm:text-3xl font-black tracking-tight ${
                     isUtilizado ? 'text-slate-400 line-through opacity-80' : 'text-emerald-400'
                   }`}>
@@ -872,7 +907,17 @@ export default function VoucherViewer() {
                       ✓ BAIXADO
                     </span>
                   )}
+                  {isParcial && (
+                    <span className="px-2 py-0.5 rounded-lg bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-black uppercase">
+                      USO PARCIAL
+                    </span>
+                  )}
                 </div>
+                {isParcial && (
+                  <div className="text-[10.5px] text-amber-300/90 font-bold mt-0.5">
+                    Original: {valorOriginalFmt} • Já consumido: {valorUsadoFmt}
+                  </div>
+                )}
               </div>
 
               <div className="text-right">

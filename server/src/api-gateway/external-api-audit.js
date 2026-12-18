@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { supabase as defaultSupabase } from '../supabase.js';
 import { persistSystemLog as defaultPersistSystemLog } from '../system-logger.js';
-import { extractPublicApiKey, isSafeExternalMediaUrl } from './public-rest-helpers.js';
+import { extractPublicApiKey, extractTargetNumber, isSafeExternalMediaUrl } from './public-rest-helpers.js';
 import { BoundedMap } from '../utils/boundedCache.js';
 
 export const RONALDO_INSTANCE_ID = '5c78d358-d449-41c4-b396-a04ab20a39e4';
@@ -15,13 +15,25 @@ export const DEFAULT_ALERT_TIMEZONE = 'America/Sao_Paulo';
 export const DEFAULT_ALERT_START_HOUR_BRT = 8;
 export const DEFAULT_ALERT_END_HOUR_BRT = 20;
 export const DEFAULT_MAX_ALERTS_PER_CLIENT_PER_DAY = 2;
+export const DEFAULT_SYSTEMIC_INSTANCE_THRESHOLD = 3;
+export const DEFAULT_SYSTEMIC_WINDOW_MS = 3 * 60 * 1000;
+export const DEFAULT_SYSTEMIC_COOLDOWN_MS = 30 * 60 * 1000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const POLLING_FAULT_LOG_CODES = new Set([
     'INSTANCE_DISCONNECTED',
     'INSTANCE_NOT_FOUND',
     'ROUTE_NOT_FOUND',
     'INVALID_APIKEY',
-    'APIKEY_STRIPPED_OR_MISSING'
+    'APIKEY_STRIPPED_OR_MISSING',
+    'WHATSAPP_NUMBER_NOT_REGISTERED',
+    'INVALID_TARGET_NUMBER'
+]);
+const SYSTEMIC_CANDIDATE_CODES = new Set([
+    'WHATSAPP_SOCKET_UNAVAILABLE',
+    'INTERNAL_SERVER_ERROR',
+    'INSTANCE_DISCONNECTED',
+    'CLIENT_UPLOAD_ABORTED',
+    'CLIENT_NETWORK_SLOW'
 ]);
 
 /**
@@ -142,8 +154,39 @@ const FAILURE_CATALOG = {
     INSTANCE_DISCONNECTED: {
         level: 'warn',
         isClientIsolatedIssue: false,
+        isSystemicCandidate: true,
         supportDiagnosis: 'Sistema externo tentou enviar mensagem, mas o WhatsApp da caixa está desconectado.',
         supportRecommendation: 'Enviar o link do ReconectaZap para o cliente ler o QR Code e reconectar o aparelho.'
+    },
+    WHATSAPP_NUMBER_NOT_REGISTERED: {
+        level: 'info',
+        isClientIsolatedIssue: false,
+        isRecipientDataIssue: true,
+        supportDiagnosis: 'O número de telefone do destinatário final não possui conta ativa no WhatsApp (ex.: telefone fixo sem WhatsApp, número sem DDD ou inexistente). A instância do cliente está conectada e saudável.',
+        supportRecommendation: 'Nenhuma ação técnica necessária na instância. Orientar o cliente apenas a revisar o telefone do consumidor final no pedido/cadastro.'
+    },
+    INVALID_TARGET_NUMBER: {
+        level: 'info',
+        isClientIsolatedIssue: false,
+        isRecipientDataIssue: true,
+        supportDiagnosis: 'O telefone de destino informado pelo sistema externo está vazio, incompleto ou fora do padrão numérico.',
+        supportRecommendation: 'Nenhuma ação técnica na instância. Orientar o cliente a corrigir o número do destinatário no ERP/PDV.'
+    },
+    WHATSAPP_SOCKET_UNAVAILABLE: {
+        level: 'error',
+        isClientIsolatedIssue: false,
+        isServiceTechnicalIssue: true,
+        isSystemicCandidate: true,
+        supportDiagnosis: 'Socket Baileys temporariamente indisponível no servidor durante tentativa de envio externo.',
+        supportRecommendation: 'Verificar estabilidade global do motor Baileys/Meta no DevLogger antes de solicitar ação ao cliente.'
+    },
+    INTERNAL_SERVER_ERROR: {
+        level: 'error',
+        isClientIsolatedIssue: false,
+        isServiceTechnicalIssue: true,
+        isSystemicCandidate: true,
+        supportDiagnosis: 'Falha técnica interna (HTTP 5xx) ao processar requisição no motor.',
+        supportRecommendation: 'Auditar logs do servidor pelo trace_id no DevLogger.'
     }
 };
 
@@ -225,6 +268,26 @@ export function classifyExternalFailure({
             code: 'ROUTE_NOT_FOUND',
             clientMessage: 'Rota da API inexistente.',
             actionableHint: 'Use POST /message/sendText/{ID_DA_INSTANCIA} com JSON {"number":"...","text":"..."}.'
+        },
+        WHATSAPP_NUMBER_NOT_REGISTERED: {
+            code: 'WHATSAPP_NUMBER_NOT_REGISTERED',
+            clientMessage: 'Este número de telefone não possui conta ativa no WhatsApp.',
+            actionableHint: 'Verifique se o telefone do destinatário final possui WhatsApp ativo e inclui DDD válido (ex.: 5511999999999).'
+        },
+        INVALID_TARGET_NUMBER: {
+            code: 'INVALID_TARGET_NUMBER',
+            clientMessage: 'Número de telefone de destino inválido.',
+            actionableHint: 'Informe o telefone completo com DDI/DDD (ex.: 5511999999999).'
+        },
+        WHATSAPP_SOCKET_UNAVAILABLE: {
+            code: 'WHATSAPP_SOCKET_UNAVAILABLE',
+            clientMessage: 'Conexão com o WhatsApp temporariamente indisponível no servidor.',
+            actionableHint: 'Tente novamente em alguns instantes; se persistir, verifique o status do serviço.'
+        },
+        INTERNAL_SERVER_ERROR: {
+            code: 'INTERNAL_SERVER_ERROR',
+            clientMessage: 'Erro interno temporário no servidor ao processar o envio.',
+            actionableHint: 'Consulte o trace_id nos logs do servidor.'
         }
     };
 
@@ -252,12 +315,37 @@ export function classifyExternalFailure({
         code: existingCode || (statusCode >= 500 ? 'INTERNAL_SERVER_ERROR' : 'EXTERNAL_API_ERROR'),
         httpStatus: statusCode || 500,
         level: statusCode >= 500 ? 'error' : 'warn',
-        isClientIsolatedIssue: statusCode > 0 && statusCode < 500,
+        isClientIsolatedIssue: statusCode > 0 && statusCode < 500 && statusCode !== 422,
+        isServiceTechnicalIssue: statusCode >= 500,
+        isSystemicCandidate: statusCode >= 500,
         clientMessage: err?.message || `Falha HTTP ${statusCode || 500} ao processar requisição.`,
         actionableHint: 'Consulte o trace_id nos logs da instância para diagnóstico detalhado.',
         supportDiagnosis: redactDiagnosticSecrets(err?.message || `Erro HTTP ${statusCode} na API externa.`),
         supportRecommendation: 'Verificar os logs da instância pelo trace_id para orientar o cliente.'
     };
+}
+
+export function formatSystemicIncidentWhatsapp({
+    affectedInstances = [],
+    primaryCode = 'WHATSAPP_SOCKET_UNAVAILABLE',
+    totalEvents = 0,
+    windowMinutes = 3,
+    sampleTraceId = ''
+} = {}) {
+    const names = affectedInstances.map((item) => item.displayName || item.instanceId?.slice(0, 8) || 'instância');
+    const preview = names.slice(0, 4).join(', ');
+    const extra = names.length > 4 ? ` +${names.length - 4}` : '';
+
+    return [
+        `🛟 *ALERTA SISTÊMICO DO SERVIÇO / META*`,
+        `⚠️ *Status:* Instabilidade técnica correlacionada detectada (alerta único consolidado — alertas individuais por instância foram silenciados)`,
+        `📊 *Instâncias Afetadas (últimos ${windowMinutes} min):* ${names.length} (${preview}${extra})`,
+        `🏷️ *Código Principal:* \`${primaryCode}\``,
+        `⚡ *Ocorrências na Janela:* ${totalEvents} falhas registradas`,
+        `🧠 *Diagnóstico:* Falha técnica simultânea em múltiplas instâncias (possível oscilação global da Meta/WhatsApp, banco ou rede do servidor — NÃO é problema individual dos clientes).`,
+        `🎯 *Ação Recomendada:* Verificar saúde global do servidor e conectividade Meta no DevLogger antes de acionar clientes individualmente.`,
+        sampleTraceId ? `🆔 *Trace ID Amostra:* ${sampleTraceId}` : ''
+    ].filter(Boolean).join('\n');
 }
 
 export function formatSupportDiagnosticWhatsapp({
@@ -281,7 +369,7 @@ export function formatSupportDiagnosticWhatsapp({
     return [
         `🚨 *ALERTA DE CONEXÃO API EXTERNA*`,
         `📱 *Instância:* ${instanceDisplayName || 'Não identificada'}${instanceId ? ` (${instanceId.slice(0, 8)}...)` : ''}`,
-        `🏷️ *Código:* ${diagnosisCode}`,
+        `🏷️ *Código:* \`${diagnosisCode}\``,
         `🔎 *Origem:* ${sourceLabel}`,
         `🌐 *IP Cliente:* ${clientIp || 'N/A'}`,
         `⏱️ *Rede Cliente:* ${clientMs}`,
@@ -350,6 +438,7 @@ export function isWithinAlertWindow({
  * Prioriza instanceId, mas preserva slug/nome (ex.: jmrfood em INVALID_APIKEY) antes de tenant/IP.
  */
 export function resolveSupportAlertClientKey(report = {}) {
+    if (report.isSystemicAlert) return 'systemic:global_service';
     const instId = String(report.instanceId || '').trim().toLowerCase();
     if (instId) return `inst:${instId}`;
 
@@ -529,7 +618,9 @@ export function createWhatsappSupportNotifier({
         };
 
         try {
-            const text = formatSupportDiagnosticWhatsapp(report);
+            const text = report.customWhatsappText
+                ? String(report.customWhatsappText)
+                : formatSupportDiagnosticWhatsapp(report);
 
             // Se a instância Ronaldo-Web estiver aberta localmente na RAM (alpha-worker), envia direto sem hop HTTP extra.
             const localSock = sessionManager?.sessions?.get?.(RONALDO_INSTANCE_ID)?.sock;
@@ -580,12 +671,17 @@ export function buildClientFallbackGuideUrl(instanceId) {
     return `https://reconecta-zap.vercel.app/${encodeURIComponent(instanceId)}`;
 }
 
-function doesSystemLogMatchPollingFault(row, diagnosisCode, normalizedTarget) {
+function doesSystemLogMatchPollingFault(row, diagnosisCode, normalizedTarget, normalizedRecipient = '') {
     if (!row || !normalizedTarget) return false;
     const rowCode = String(row?.payload?.diagnosis_code || '').trim();
     const rowMsg = String(row?.message || '');
     const codeMatches = rowCode ? rowCode === diagnosisCode : rowMsg.includes(`[${diagnosisCode}]`);
     if (!codeMatches) return false;
+
+    if (normalizedRecipient) {
+        const rowRecipient = String(row?.payload?.target_number || '').trim().toLowerCase();
+        if (rowRecipient && rowRecipient !== normalizedRecipient) return false;
+    }
 
     const rowInstId = String(row?.payload?.instance_id || '').trim().toLowerCase();
     const rowInstName = String(row?.payload?.instance_name || '').trim().toLowerCase();
@@ -598,9 +694,10 @@ function doesSystemLogMatchPollingFault(row, diagnosisCode, normalizedTarget) {
     return lowerMsg.includes(`| instância: ${normalizedTarget} |`);
 }
 
-async function hydratePollingFaultCooldownFromDb({ supabase, diagnosisCode, faultTarget, nowMs, baseCooldownMs }) {
+async function hydratePollingFaultCooldownFromDb({ supabase, diagnosisCode, faultTarget, targetRecipient = '', nowMs, baseCooldownMs }) {
     try {
         const normalizedTarget = String(faultTarget || '').trim().toLowerCase();
+        const normalizedRecipient = String(targetRecipient || '').trim().toLowerCase();
         if (!normalizedTarget || normalizedTarget === 'n/a' || !(baseCooldownMs > 0)) return null;
 
         const tableBuilder = supabase?.from?.('system_logs');
@@ -629,7 +726,7 @@ async function hydratePollingFaultCooldownFromDb({ supabase, diagnosisCode, faul
 
         const matchingTimestamps = [];
         for (const row of rows) {
-            if (!doesSystemLogMatchPollingFault(row, diagnosisCode, normalizedTarget)) continue;
+            if (!doesSystemLogMatchPollingFault(row, diagnosisCode, normalizedTarget, normalizedRecipient)) continue;
             const ts = Date.parse(row?.created_at || row?.timestamp || '');
             if (Number.isFinite(ts) && ts > 0 && ts >= (nowMs - lookbackMs)) {
                 matchingTimestamps.push(ts);
@@ -654,7 +751,10 @@ export function createExternalApiAudit({
     whatsappNotifier = null,
     sessionManager = null,
     logCooldownMs = DEFAULT_FAULT_LOG_COOLDOWN_MS,
-    nowFn = () => Date.now()
+    nowFn = () => Date.now(),
+    systemicInstanceThreshold = DEFAULT_SYSTEMIC_INSTANCE_THRESHOLD,
+    systemicWindowMs = DEFAULT_SYSTEMIC_WINDOW_MS,
+    systemicCooldownMs = DEFAULT_SYSTEMIC_COOLDOWN_MS
 } = {}) {
     const notifySupport = whatsappNotifier || createWhatsappSupportNotifier({ supabase, sessionManager, nowFn });
     const apiKeyInstanceCache = new BoundedMap(2000);
@@ -664,6 +764,8 @@ export function createExternalApiAudit({
     const faultLogCooldowns = new BoundedMap(2000);
     const pendingFaultHydrations = new Map();
     const CONTEXT_CACHE_TTL_MS = 60 * 1000;
+    const recentSystemicEvents = [];
+    let activeSystemicIncidentUntil = 0;
 
     async function resolveInstanceContext(req) {
         if (req.instanceData?.id) return req.instanceData;
@@ -760,15 +862,20 @@ export function createExternalApiAudit({
         const clientIp = String(rawIp).split(',')[0].trim();
         const route = req.originalUrl || req.url || '/';
         const traceId = req.traceId || `API-${crypto.randomUUID().slice(0, 8)}`;
+        const rawTargetNumber = req.res?.locals?.externalTargetNumber || extractTargetNumber(req.body || {}) || '';
+        const targetNumber = rawTargetNumber ? String(rawTargetNumber).replace(/[^\d+@a-z._-]/gi, '').slice(0, 40) : null;
+        const targetHintSuffix = targetNumber && diagnosis.isRecipientDataIssue ? ` | Destino: ${targetNumber}` : '';
 
         const sanitizedMessage = redactDiagnosticSecrets(
-            `[API Gateway] [ClientFault] [${diagnosis.code}] ${req.method} ${route} | Instância: ${inst?.id || inst?.display_name || 'N/A'} | IP: ${clientIp} | Cliente: ${clientTransferMs}ms • Servidor: ${serverProcessMs}ms | ${diagnosis.clientMessage}`,
+            `[API Gateway] [ClientFault] [${diagnosis.code}] ${req.method} ${route} | Instância: ${inst?.id || inst?.display_name || 'N/A'}${targetHintSuffix} | IP: ${clientIp} | Cliente: ${clientTransferMs}ms • Servidor: ${serverProcessMs}ms | ${diagnosis.clientMessage}`,
             [extractPublicApiKey(req.headers || {}, req.query || {})]
         );
 
         const isPollingFault = POLLING_FAULT_LOG_CODES.has(diagnosis.code);
         const faultTarget = inst?.id || inst?.display_name || extractCandidateInstanceIdentifier(req) || clientIp || 'N/A';
-        const faultLogKey = `${diagnosis.code}:${String(faultTarget).trim().toLowerCase()}`;
+        const faultLogKey = diagnosis.isRecipientDataIssue && targetNumber
+            ? `${diagnosis.code}:${String(faultTarget).trim().toLowerCase()}:${targetNumber.toLowerCase()}`
+            : `${diagnosis.code}:${String(faultTarget).trim().toLowerCase()}`;
 
         if (!bypassCooldown && isPollingFault && !faultLogCooldowns.has(faultLogKey)) {
             if (!pendingFaultHydrations.has(faultLogKey)) {
@@ -778,6 +885,7 @@ export function createExternalApiAudit({
                         supabase,
                         diagnosisCode: diagnosis.code,
                         faultTarget,
+                        targetRecipient: diagnosis.isRecipientDataIssue && targetNumber ? targetNumber : '',
                         nowMs: nowFn(),
                         baseCooldownMs: logCooldownMs
                     }).finally(() => pendingFaultHydrations.delete(faultLogKey))
@@ -848,11 +956,91 @@ export function createExternalApiAudit({
                 diagnosis_summary: diagnosis.supportDiagnosis,
                 recommended_action: diagnosis.supportRecommendation,
                 client_message: diagnosis.clientMessage,
+                target_number: targetNumber,
                 body_hint: bodySnapshot ? redactDiagnosticSecrets(JSON.stringify(bodySnapshot)).slice(0, 200) : null
             }
         });
 
-        if (diagnosis.isClientIsolatedIssue && diagnosis.code !== 'ROUTE_NOT_FOUND' && diagnosis.code !== 'INSTANCE_NOT_FOUND') {
+        // 1. Erros de dado do destinatário final (ex: 422 WHATSAPP_NUMBER_NOT_REGISTERED) NUNCA disparam alerta no WhatsApp do Suporte
+        if (diagnosis.isRecipientDataIssue || diagnosis.code === 'ROUTE_NOT_FOUND' || diagnosis.code === 'INSTANCE_NOT_FOUND') {
+            return { diagnosis, traceId, clientTransferMs, serverProcessMs };
+        }
+
+        const evalNow = nowFn();
+
+        // 2. Agregador e Detector Automático de Incidente Sistêmico (Servidor / Rede / Meta Outage):
+        // Quando >= 3 instâncias distintas sofrem falhas técnicas ou de conectividade na mesma janela curta,
+        // silencia alertas individuais por instância e envia 1 ÚNICO Alerta Sistêmico Consolidado.
+        const isSystemicTrackable =
+            Boolean(inst?.id && UUID_RE.test(String(inst.id))) &&
+            (Boolean(diagnosis.isServiceTechnicalIssue) ||
+                Boolean(diagnosis.isSystemicCandidate) ||
+                SYSTEMIC_CANDIDATE_CODES.has(diagnosis.code));
+
+        if (isSystemicTrackable) {
+            const cutoff = evalNow - systemicWindowMs;
+            while (recentSystemicEvents.length > 0 && recentSystemicEvents[0].ts < cutoff) {
+                recentSystemicEvents.shift();
+            }
+            recentSystemicEvents.push({
+                ts: evalNow,
+                instanceId: String(inst.id).toLowerCase(),
+                displayName: inst.display_name || String(inst.id).slice(0, 8),
+                code: diagnosis.code,
+                traceId
+            });
+
+            if (evalNow < activeSystemicIncidentUntil) {
+                return { diagnosis, traceId, clientTransferMs, serverProcessMs, suppressedBySystemicIncident: true };
+            }
+
+            const distinctMap = new Map();
+            const codeCounts = new Map();
+            for (const ev of recentSystemicEvents) {
+                if (!distinctMap.has(ev.instanceId)) {
+                    distinctMap.set(ev.instanceId, { instanceId: ev.instanceId, displayName: ev.displayName });
+                }
+                codeCounts.set(ev.code, (codeCounts.get(ev.code) || 0) + 1);
+            }
+
+            if (distinctMap.size >= systemicInstanceThreshold) {
+                activeSystemicIncidentUntil = evalNow + systemicCooldownMs;
+                let primaryCode = diagnosis.code;
+                let topCount = 0;
+                for (const [c, cnt] of codeCounts.entries()) {
+                    if (cnt > topCount) {
+                        topCount = cnt;
+                        primaryCode = c;
+                    }
+                }
+                const systemicText = formatSystemicIncidentWhatsapp({
+                    affectedInstances: Array.from(distinctMap.values()),
+                    primaryCode,
+                    totalEvents: recentSystemicEvents.length,
+                    windowMinutes: Math.max(1, Math.round(systemicWindowMs / 60000)),
+                    sampleTraceId: traceId
+                });
+
+                await notifySupport({
+                    isSystemicAlert: true,
+                    customWhatsappText: systemicText,
+                    diagnosisCode: primaryCode,
+                    bypassCooldown: true
+                }).catch((notifyErr) => {
+                    console.warn('[ExternalApiAudit] Falha não bloqueante ao enviar Alerta Sistêmico via WhatsApp:', notifyErr?.message);
+                });
+
+                return { diagnosis, traceId, clientTransferMs, serverProcessMs, systemicAlertTriggered: true };
+            }
+        }
+
+        // Se já houver um incidente sistêmico ativo em andamento, suprime alertas individuais por instância para evitar bombardeio
+        if (evalNow < activeSystemicIncidentUntil) {
+            return { diagnosis, traceId, clientTransferMs, serverProcessMs, suppressedBySystemicIncident: true };
+        }
+
+        // 3. Falha isolada real na estação/integração de 1 único cliente específico
+        if (diagnosis.isClientIsolatedIssue) {
             await notifySupport({
                 instanceDisplayName: inst?.display_name || 'Não identificada',
                 instanceId: inst?.id || '',

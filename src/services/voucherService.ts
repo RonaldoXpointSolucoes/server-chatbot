@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { getVoucherB2bGoogleSupabase } from '../utils/voucherPortalGoogleOAuth';
 
 export const getEngineUrl = (): string => {
   const envUrl = import.meta.env.VITE_WHATSAPP_ENGINE_URL;
@@ -44,6 +45,12 @@ export interface VoucherPartnerCompany {
   ultima_renovacao_competencia?: string | null;
   permitir_compra_creditos: boolean;
   desconto_compra_percent: number;
+  google_email?: string | null;
+  google_nome?: string | null;
+  google_linked_at?: string | null;
+  exigir_vinculo_google?: boolean;
+  primeiro_acesso_concluido?: boolean;
+  google_vinculado?: boolean;
   cep?: string | null;
   logradouro?: string | null;
   numero?: string | null;
@@ -98,6 +105,12 @@ export interface VoucherRecord {
   colaborador_id?: string | null;
   public_token: string;
   valor: number;
+  valor_original?: number;
+  valor_utilizado?: number;
+  saldo_disponivel?: number;
+  permite_uso_parcial?: boolean;
+  ultimo_canal_resgate?: string | null;
+  ultimo_pedido_externo?: string | null;
   status: string;
   beneficiario_nome?: string | null;
   beneficiario_whatsapp?: string | null;
@@ -135,12 +148,20 @@ export interface VoucherCreditOrder {
 
 export interface VoucherEventRecord {
   id: string;
+  ledger_seq?: number;
   tenant_id: string;
   voucher_id?: string | null;
   voucher_token?: string | null;
   empresa_id?: string | null;
   tipo_operacao: string;
+  natureza?: 'CREDITO' | 'DEBITO' | 'NEUTRO' | string;
   valor: number;
+  saldo_anterior?: number | null;
+  saldo_posterior?: number | null;
+  origem_canal?: string | null;
+  referencia_externa?: string | null;
+  prev_hash?: string | null;
+  hash_transacao?: string | null;
   beneficiario_nome?: string | null;
   empresa_origem?: string | null;
   status_anterior?: string | null;
@@ -150,6 +171,54 @@ export interface VoucherEventRecord {
   motivo?: string | null;
   payload?: Record<string, any> | null;
   created_at?: string;
+}
+
+export interface VoucherApiKeyRecord {
+  id: string;
+  tenant_id: string;
+  nome: string;
+  key_prefix: string;
+  canais_permitidos: string[];
+  ativo: boolean;
+  criado_por?: string | null;
+  last_used_at?: string | null;
+  revoked_at?: string | null;
+  created_at: string;
+}
+
+export interface VoucherLedgerAuditResult {
+  success: boolean;
+  healthy: boolean;
+  checked_events: number;
+  broken_hashes: number;
+  first_broken_event_id?: string | null;
+  head_hash: string;
+  voucher_anomalies: number;
+  partner_discrepancies: number;
+  partners_audit: Array<{
+    empresa_id: string;
+    nome: string;
+    creditos_entrantes: number;
+    vouchers_absorvidos: number;
+    saldo_esperado: number;
+    saldo_atual: number;
+    integro: boolean;
+  }>;
+  audited_at: string;
+}
+
+export interface VoucherExternalSimulation {
+  originalAmount: number;
+  usedAmount: number;
+  availableBalance: number;
+  allowsPartialUse: boolean;
+  canRedeem: boolean;
+  code: string;
+  reason?: string | null;
+  requestedAmount?: number;
+  applicableAmount: number;
+  remainingVoucherBalanceAfter: number;
+  customerRemainingToPay: number;
 }
 
 export interface WhatsAppInstanceLite {
@@ -172,6 +241,8 @@ export interface MerchantDashboardData {
 }
 
 export interface PortalDashboardData {
+  requires_google_link?: boolean;
+  auth_method?: string;
   empresa: VoucherPartnerCompany;
   restaurante: StoreProfile;
   vouchers: VoucherRecord[];
@@ -179,6 +250,35 @@ export interface PortalDashboardData {
   credit_orders: VoucherCreditOrder[];
   events: VoucherEventRecord[];
 }
+
+export const getVoucherOriginalValue = (v?: Partial<VoucherRecord> | null): number => {
+  if (!v) return 0;
+  return Number(Number(v.valor_original ?? v.valor ?? 0).toFixed(2));
+};
+
+export const getVoucherUsedValue = (v?: Partial<VoucherRecord> | null): number => {
+  if (!v) return 0;
+  const statusUpper = String(v.status || '').toUpperCase();
+  if (v.valor_utilizado !== undefined && v.valor_utilizado !== null) {
+    return Number(Number(v.valor_utilizado).toFixed(2));
+  }
+  if (statusUpper === 'RESGATADO' || statusUpper === 'UTILIZADO') {
+    return getVoucherOriginalValue(v);
+  }
+  return 0;
+};
+
+export const getVoucherAvailableBalance = (v?: Partial<VoucherRecord> | null): number => {
+  if (!v) return 0;
+  const statusUpper = String(v.status || '').toUpperCase();
+  if (statusUpper === 'RESGATADO' || statusUpper === 'UTILIZADO' || statusUpper === 'CANCELADO') {
+    return 0;
+  }
+  if (v.saldo_disponivel !== undefined && v.saldo_disponivel !== null) {
+    return Number(Math.max(0, Number(v.saldo_disponivel)).toFixed(2));
+  }
+  return Number(Math.max(0, getVoucherOriginalValue(v) - getVoucherUsedValue(v)).toFixed(2));
+};
 
 export const formatBRL = (value: number | string | null | undefined): string => {
   return Number(value || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -255,7 +355,37 @@ async function fetchEngineJson<T = any>(path: string, init: RequestInit): Promis
   const res = await fetch(`${getEngineUrl()}${path}`, init);
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(body?.error || `Erro HTTP ${res.status} ao comunicar com o servidor.`);
+    const err: any = new Error(body?.error || `Erro HTTP ${res.status} ao comunicar com o servidor.`);
+    err.status = res.status;
+    err.body = body;
+    throw err;
+  }
+  return body as T;
+}
+
+/**
+ * Executa RPC autenticado diretamente via PostgREST com um access_token Google específico
+ * (usado como fallback criptográfico resiliente sem tocar na sessão principal do CRM)
+ */
+async function callGoogleAuthenticatedRpc<T = any>(
+  googleAccessToken: string,
+  fnName: string,
+  params: Record<string, any> = {}
+): Promise<T> {
+  const supaUrl = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
+  const anonKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  const res = await fetch(`${supaUrl}/rest/v1/rpc/${fnName}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: anonKey,
+      Authorization: `Bearer ${googleAccessToken}`
+    },
+    body: JSON.stringify(params)
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body?.message || body?.error || `Falha ao validar Conta Google em ${fnName}`);
   }
   return body as T;
 }
@@ -344,6 +474,46 @@ export const voucherService = {
         p_nova_senha: novaSenha || null
       }
     ),
+
+  merchantResetPartnerGoogle: (tenantId: string, empresaId: string, exigirVinculoGoogle = true) =>
+    callRpc<{ success: boolean; partner: VoucherPartnerCompany }>(
+      'voucher_merchant_reset_partner_google',
+      {
+        p_tenant_id: tenantId,
+        p_empresa_id: empresaId,
+        p_exigir_vinculo_google: exigirVinculoGoogle
+      }
+    ),
+
+  merchantListApiKeys: (tenantId: string) =>
+    callRpc<{ success: boolean; api_keys: VoucherApiKeyRecord[] }>('voucher_merchant_list_api_keys', {
+      p_tenant_id: tenantId
+    }),
+
+  merchantCreateApiKey: (
+    tenantId: string,
+    nome: string,
+    canais: string[] = ['GASTROFOOD', 'TOTEM', 'PDV_RESTAURANTE', 'API_EXTERNA']
+  ) =>
+    callRpc<{ success: boolean; raw_api_key: string; api_key: VoucherApiKeyRecord }>(
+      'voucher_merchant_create_api_key',
+      {
+        p_tenant_id: tenantId,
+        p_nome: nome,
+        p_canais: canais
+      }
+    ),
+
+  merchantRevokeApiKey: (tenantId: string, keyId: string) =>
+    callRpc<{ success: boolean }>('voucher_merchant_revoke_api_key', {
+      p_tenant_id: tenantId,
+      p_key_id: keyId
+    }),
+
+  merchantAuditLedgerIntegrity: (tenantId: string) =>
+    callRpc<VoucherLedgerAuditResult>('voucher_audit_ledger_integrity', {
+      p_tenant_id: tenantId
+    }),
 
   merchantTogglePartner: (tenantId: string, empresaId: string, ativo: boolean) =>
     callRpc<{ success: boolean; partner: VoucherPartnerCompany }>('voucher_merchant_toggle_partner', {
@@ -569,8 +739,19 @@ export const voucherService = {
     callRpc<{
       success: boolean;
       status?: 'MULTIPLE_STORES';
+      code?: 'GOOGLE_LOGIN_REQUIRED' | string;
+      google_email_hint?: string;
+      tenant_id?: string;
+      requires_google_link?: boolean;
       error?: string;
-      options?: Array<{ empresa_id: string; tenant_id: string; razao_social: string; nome_fantasia?: string; store_name: string }>;
+      options?: Array<{
+        empresa_id: string;
+        tenant_id: string;
+        razao_social: string;
+        nome_fantasia?: string;
+        store_name: string;
+        google_vinculado?: boolean;
+      }>;
       portal_token?: string;
       expires_at?: string;
       empresa?: VoucherPartnerCompany;
@@ -581,8 +762,82 @@ export const voucherService = {
       p_tenant_id: tenantId || null
     }),
 
-  portalLogout: (portalToken: string) =>
-    callRpc<{ success: boolean }>('voucher_portal_logout', { p_portal_token: portalToken }),
+  portalGoogleLogin: async (googleAccessToken: string, tenantId?: string | null) => {
+    type GoogleLoginRes = {
+      success: boolean;
+      status?: 'MULTIPLE_STORES';
+      code?: 'GOOGLE_NOT_LINKED' | string;
+      googleEmail?: string;
+      requires_google_link?: boolean;
+      error?: string;
+      options?: Array<{
+        empresa_id: string;
+        tenant_id: string;
+        razao_social: string;
+        nome_fantasia?: string;
+        store_name: string;
+      }>;
+      portal_token?: string;
+      expires_at?: string;
+      empresa?: VoucherPartnerCompany;
+      restaurante?: StoreProfile;
+    };
+
+    try {
+      return await fetchEngineJson<GoogleLoginRes>('/api/v1/vouchers/portal/auth/google-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ googleAccessToken, tenantId: tenantId || null })
+      });
+    } catch (err: any) {
+      if (err?.status === 404 || err?.status >= 500 || !err?.status) {
+        return callGoogleAuthenticatedRpc<GoogleLoginRes>(
+          googleAccessToken,
+          'voucher_portal_google_login_self',
+          { p_tenant_id: tenantId || null }
+        );
+      }
+      throw err;
+    }
+  },
+
+  portalCompleteGoogleLink: async (portalToken: string, googleAccessToken: string) => {
+    type LinkRes = {
+      success: boolean;
+      requires_google_link?: boolean;
+      googleEmail?: string;
+      googleName?: string;
+      empresa: VoucherPartnerCompany;
+      restaurante: StoreProfile;
+    };
+
+    try {
+      return await fetchEngineJson<LinkRes>('/api/v1/vouchers/portal/auth/google-link', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-portal-token': portalToken
+        },
+        body: JSON.stringify({ googleAccessToken })
+      });
+    } catch (err: any) {
+      if (err?.status === 404 || err?.status >= 500 || !err?.status) {
+        return callGoogleAuthenticatedRpc<LinkRes>(
+          googleAccessToken,
+          'voucher_portal_complete_google_link_self',
+          { p_portal_token: portalToken }
+        );
+      }
+      throw err;
+    }
+  },
+
+  portalLogout: async (portalToken: string) => {
+    try {
+      await getVoucherB2bGoogleSupabase().auth.signOut({ scope: 'local' });
+    } catch {}
+    return callRpc<{ success: boolean }>('voucher_portal_logout', { p_portal_token: portalToken });
+  },
 
   portalGetDashboard: (portalToken: string) =>
     callRpc<PortalDashboardData & { success: boolean }>('voucher_portal_get_dashboard', { p_portal_token: portalToken }),
@@ -743,18 +998,211 @@ export const voucherService = {
   scannerConfirmRedeem: async (params: {
     voucherIdOrToken: string;
     tenantId?: string | null;
+    amount?: number | null;
+    capAtAvailableBalance?: boolean;
+    channel?: string;
+    externalOrderId?: string | null;
+    idempotencyKey?: string | null;
     atendente?: string;
     terminalPin?: string | null;
   }) => {
-    const res = await callRpc<any>('voucher_scanner_confirm', {
-      p_voucher_id: params.voucherIdOrToken,
-      p_tenant_id: params.tenantId || null,
+    let targetTenantId = params.tenantId || null;
+    if (!targetTenantId) {
+      const pub = await callRpc<any>('voucher_get_public', { p_token: params.voucherIdOrToken });
+      targetTenantId = pub?.voucher?.tenant_id || null;
+    }
+
+    const res = await callRpc<any>('voucher_redeem_atomic', {
+      p_voucher_id_or_token: params.voucherIdOrToken,
+      p_tenant_id: targetTenantId,
+      p_valor_debitar:
+        params.amount !== undefined && params.amount !== null ? Number(Number(params.amount).toFixed(2)) : null,
+      p_cap_at_available: Boolean(params.capAtAvailableBalance),
+      p_canal: params.channel || 'TERMINAL_CAIXA',
       p_atendente: params.atendente || 'Operador Caixa',
+      p_pedido_externo: params.externalOrderId || null,
+      p_idempotency_key: params.idempotencyKey || null,
       p_terminal_pin: params.terminalPin || null
     });
     if (!res?.success) {
       throw new Error(res?.error || 'Não foi possível finalizar o resgate.');
     }
     return res;
+  },
+
+  // =========================================================================
+  // EXTERNAL API (GASTROFOOD / TOTEM / PDV SANDBOX & CLIENT)
+  // =========================================================================
+  externalValidateVoucher: async (params: {
+    code: string;
+    orderAmount?: number | null;
+    channel?: string;
+    apiKey?: string | null;
+    tenantId?: string | null;
+  }) => {
+    const headers: Record<string, string> = params.apiKey
+      ? { 'Content-Type': 'application/json', 'x-voucher-api-key': params.apiKey.trim() }
+      : await getMerchantAuthHeaders();
+    if (params.tenantId && !params.apiKey) {
+      headers['x-tenant-id'] = params.tenantId;
+    }
+    return fetchEngineJson<{
+      success: boolean;
+      canRedeem: boolean;
+      code: string;
+      reason?: string | null;
+      channel: string;
+      simulation: VoucherExternalSimulation;
+      voucher: VoucherRecord;
+      empresaParceira?: { id: string; nome: string; ativo: boolean } | null;
+      restaurante: StoreProfile;
+    }>('/api/v1/vouchers/external/validate', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        code: params.code,
+        orderAmount: params.orderAmount ?? null,
+        channel: params.channel || 'GASTROFOOD',
+        tenantId: params.tenantId || undefined
+      })
+    });
+  },
+
+  externalRedeemVoucher: async (params: {
+    code: string;
+    amount?: number | null;
+    capAtAvailableBalance?: boolean;
+    channel?: string;
+    externalOrderId?: string | null;
+    operatorName?: string | null;
+    idempotencyKey?: string | null;
+    apiKey?: string | null;
+    tenantId?: string | null;
+  }) => {
+    const headers: Record<string, string> = params.apiKey
+      ? { 'Content-Type': 'application/json', 'x-voucher-api-key': params.apiKey.trim() }
+      : await getMerchantAuthHeaders();
+    if (params.tenantId && !params.apiKey) {
+      headers['x-tenant-id'] = params.tenantId;
+    }
+    if (params.idempotencyKey) {
+      headers['Idempotency-Key'] = params.idempotencyKey;
+    }
+
+    try {
+      return await fetchEngineJson<{
+        success: boolean;
+        idempotentReplay: boolean;
+        transactionId: string;
+        ledgerHash: string;
+        debitedAmount: number;
+        voucherBalanceBefore: number;
+        voucherBalanceAfter: number;
+        customerRemainingToPay: number;
+        voucher: VoucherRecord;
+      }>('/api/v1/vouchers/external/redeem', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          code: params.code,
+          amount: params.amount ?? null,
+          capAtAvailableBalance: Boolean(params.capAtAvailableBalance),
+          channel: params.channel || 'GASTROFOOD',
+          externalOrderId: params.externalOrderId || null,
+          operatorName: params.operatorName || null,
+          tenantId: params.tenantId || undefined
+        })
+      });
+    } catch (err: any) {
+      if (!params.apiKey && params.tenantId && (err?.status === 404 || !err?.status)) {
+        const rpc = await callRpc<any>('voucher_redeem_atomic', {
+          p_voucher_id_or_token: params.code,
+          p_tenant_id: params.tenantId,
+          p_valor_debitar: params.amount ?? null,
+          p_cap_at_available: Boolean(params.capAtAvailableBalance),
+          p_canal: params.channel || 'GASTROFOOD',
+          p_atendente: params.operatorName || `${params.channel || 'GASTROFOOD'} (Sandbox)`,
+          p_pedido_externo: params.externalOrderId || null,
+          p_idempotency_key: params.idempotencyKey || null,
+          p_terminal_pin: null
+        });
+        return {
+          success: true,
+          idempotentReplay: Boolean(rpc.idempotent_replay),
+          transactionId: rpc.transaction_id,
+          ledgerHash: rpc.ledger_hash,
+          debitedAmount: Number(rpc.debited_amount ?? 0),
+          voucherBalanceBefore: Number(rpc.voucher_balance_before ?? 0),
+          voucherBalanceAfter: Number(rpc.voucher_balance_after ?? 0),
+          customerRemainingToPay: Number(rpc.customer_remaining_to_pay ?? 0),
+          voucher: rpc.voucher
+        };
+      }
+      throw err;
+    }
+  },
+
+  externalReverseRedemption: async (params: {
+    transactionId?: string | null;
+    externalOrderId?: string | null;
+    code?: string | null;
+    reason?: string;
+    apiKey?: string | null;
+    tenantId?: string | null;
+    idempotencyKey?: string | null;
+  }) => {
+    const headers: Record<string, string> = params.apiKey
+      ? { 'Content-Type': 'application/json', 'x-voucher-api-key': params.apiKey.trim() }
+      : await getMerchantAuthHeaders();
+    if (params.tenantId && !params.apiKey) {
+      headers['x-tenant-id'] = params.tenantId;
+    }
+    if (params.idempotencyKey) {
+      headers['Idempotency-Key'] = params.idempotencyKey;
+    }
+
+    try {
+      return await fetchEngineJson<{
+        success: boolean;
+        idempotentReplay: boolean;
+        reversalTransactionId: string;
+        ledgerHash: string;
+        refundedAmount: number;
+        voucherBalanceAfter: number;
+        voucher: VoucherRecord;
+      }>('/api/v1/vouchers/external/reverse', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          transactionId: params.transactionId || null,
+          externalOrderId: params.externalOrderId || null,
+          code: params.code || null,
+          reason: params.reason || 'Estorno via Sandbox / API Externa',
+          tenantId: params.tenantId || undefined
+        })
+      });
+    } catch (err: any) {
+      if (!params.apiKey && params.tenantId && (err?.status === 404 || !err?.status)) {
+        const rpc = await callRpc<any>('voucher_reverse_redemption_atomic', {
+          p_tenant_id: params.tenantId,
+          p_transaction_id: params.transactionId || null,
+          p_pedido_externo: params.externalOrderId || null,
+          p_voucher_token: params.code || null,
+          p_motivo: params.reason || 'Estorno via Sandbox / Painel',
+          p_operador: 'Sandbox Painel',
+          p_idempotency_key: params.idempotencyKey || null
+        });
+        return {
+          success: true,
+          idempotentReplay: Boolean(rpc.idempotent_replay),
+          reversalTransactionId: rpc.reversal_transaction_id,
+          ledgerHash: rpc.ledger_hash,
+          refundedAmount: Number(rpc.refunded_amount ?? 0),
+          voucherBalanceAfter: Number(rpc.voucher_balance_after ?? 0),
+          voucher: rpc.voucher
+        };
+      }
+      throw err;
+    }
   }
 };

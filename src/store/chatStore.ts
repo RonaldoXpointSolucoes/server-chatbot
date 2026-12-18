@@ -6684,9 +6684,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
       delete dbPayload.bot_status;
       delete dbPayload.assigned_to;
       delete dbPayload.conv_status;
-      delete dbPayload.ap;
-      delete dbPayload.block;
-      delete dbPayload.reference;
 
       // Recupera o estado original puro do banco para o log
       let rawBeforeState = null;

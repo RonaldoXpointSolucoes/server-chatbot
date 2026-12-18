@@ -327,25 +327,34 @@ export function parseTimeStrToSeconds(timeStr) {
  * Classifica o horário nas faixas operacionais do restaurante:
  * - Café da Manhã: 07:00 – 10:59:59 (07:00 às 11:00)
  * - Almoço:        11:00 – 16:59:59 (11:00 às 17:00)
- * - Jantar:        17:00 – 22:59:59 (17:00 às 23:00)
- * - Outros:        < 07:00 ou >= 23:00 (ou sem horário)
+ * - Jantar:        17:00 – 23:59:59 (17:00 às 23:59 — toda venda até 23:59 é unificada ao Jantar)
+ * - Madrugada:     00:00 – 06:59:59 (após 23:59 até 07:00)
  */
 export function classifyDayPeriodBySeconds(secondsOfDay, timeStr = '') {
-  const hasExplicitTime = Boolean(String(timeStr || '').trim()) || Number(secondsOfDay || 0) > 0;
+  const trimmedTime = String(timeStr || '').trim();
+  const numSec = Number(secondsOfDay);
+  const hasExplicitTime =
+    Boolean(trimmedTime) || (Number.isFinite(numSec) && numSec > 0) || secondsOfDay === 0;
   if (!hasExplicitTime) {
-    return { periodKey: 'OUTROS', periodLabel: 'Outros Horários', rangeLabel: 'Fora de 07h–23h' };
+    return { periodKey: 'OUTROS', periodLabel: 'Madrugada', rangeLabel: '00:00 às 07:00' };
   }
-  const sec = Number(secondsOfDay || 0) > 0 ? Number(secondsOfDay) : parseTimeStrToSeconds(timeStr);
+  const rawSec =
+    Number.isFinite(numSec) && numSec > 0
+      ? numSec
+      : trimmedTime
+        ? parseTimeStrToSeconds(trimmedTime)
+        : 0;
+  const sec = ((Math.floor(rawSec) % 86400) + 86400) % 86400;
   if (sec >= 7 * 3600 && sec < 11 * 3600) {
     return { periodKey: 'CAFE', periodLabel: 'Café da Manhã', rangeLabel: '07:00 às 11:00' };
   }
   if (sec >= 11 * 3600 && sec < 17 * 3600) {
     return { periodKey: 'ALMOCO', periodLabel: 'Almoço', rangeLabel: '11:00 às 17:00' };
   }
-  if (sec >= 17 * 3600 && sec < 23 * 3600) {
-    return { periodKey: 'JANTAR', periodLabel: 'Jantar', rangeLabel: '17:00 às 23:00' };
+  if (sec >= 17 * 3600 && sec < 24 * 3600) {
+    return { periodKey: 'JANTAR', periodLabel: 'Jantar', rangeLabel: '17:00 às 23:59' };
   }
-  return { periodKey: 'OUTROS', periodLabel: 'Pós-23h / Madrugada', rangeLabel: '23:00 às 07:00' };
+  return { periodKey: 'OUTROS', periodLabel: 'Madrugada', rangeLabel: '00:00 às 07:00' };
 }
 
 /**

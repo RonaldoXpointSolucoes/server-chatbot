@@ -34,6 +34,9 @@ import {
 import {
   CashManualInputs,
   CashMirrorRow,
+  CashOutflowResolution,
+  CashPendingAgendaItem,
+  CashReconciliationItem,
   CashReconciliationResult,
   CashSessionOwnerIntelligence,
   ParsedCashFileResult,
@@ -69,6 +72,11 @@ import {
 } from '../../utils/cashReportCompleteness.mjs';
 import { CashMetricDetailModal, HealthMetricKey } from './CashMetricDetailModal';
 import { GeneralDiffTabKey } from './CashGeneralDiffModal';
+import {
+  CashDashboardDrilldownModal,
+  DashboardDrilldownState
+} from './CashDashboardDrilldownModal';
+import type { CashSystemCategoryTarget } from './CashOperationDetailModal';
 
 export interface HistoricalStatsData {
   totalSessions: number;
@@ -391,7 +399,15 @@ interface CashHealthDashboardProps {
   displayMode?: 'summary' | 'detailed';
   crossDaySuggestionsCount?: number;
   outflowNotesByKey?: Record<string, string>;
+  outflowResolutionsByKey?: Record<string, CashOutflowResolution>;
   onSaveOutflowNote?: (noteKey: string, note: string) => void;
+  onResolveOutflow?: (outflowKey: string, resolution: CashOutflowResolution | null) => void;
+  agendaItems?: CashPendingAgendaItem[];
+  onReclassifySystemItem?: (systemId: string, targetCategory: CashSystemCategoryTarget | null) => void;
+  onScheduleAgendaFromItem?: (item: CashReconciliationItem) => void;
+  onOpenAgendaItem?: (itemId: string, quickSettle?: boolean) => void;
+  onInspectInRawReport?: (item: CashReconciliationItem) => void;
+  onEditPosNickname?: (terminalCode: string, acquirer?: string) => void;
   historicalSessions?: CashSessionRow[];
   onUpdateManualInputs?: (patch: Partial<CashManualInputs>) => void;
   onOpenDetailedAt?: (tab?: any, mirrorKey?: string | null) => void;
@@ -436,7 +452,15 @@ export function CashHealthDashboard({
   displayMode = 'detailed',
   crossDaySuggestionsCount = 0,
   outflowNotesByKey = {},
+  outflowResolutionsByKey = {},
   onSaveOutflowNote,
+  onResolveOutflow,
+  agendaItems = [],
+  onReclassifySystemItem,
+  onScheduleAgendaFromItem,
+  onOpenAgendaItem,
+  onInspectInRawReport,
+  onEditPosNickname,
   historicalSessions = [],
   onUpdateManualInputs,
   onOpenDetailedAt,
@@ -453,7 +477,19 @@ export function CashHealthDashboard({
     [result, parsedFiles]
   );
   const [activeMetricKey, setActiveMetricKey] = useState<HealthMetricKey | null>(null);
+  const [activeDrilldown, setActiveDrilldown] = useState<DashboardDrilldownState | null>(null);
   const [validationExpandOverride, setValidationExpandOverride] = useState<boolean | null>(null);
+
+  const openOwnerDrilldown = (section: OwnerIntelSectionKey) => {
+    setActiveDrilldown({ kind: 'owner', section, nonce: Date.now() });
+  };
+
+  const openSectorPeriodDrilldown = (
+    sector: CanonicalSectorFilterKey,
+    period: DayPeriodFilterKey
+  ) => {
+    setActiveDrilldown({ kind: 'sector_period', sector, period, nonce: Date.now() });
+  };
   const prevCriticalSigRef = useRef<string>('');
   const statusMeta = STATUS_BADGE[result.status] || STATUS_BADGE.attention;
   const getMirror = (key: string): CashMirrorRow =>
@@ -673,207 +709,6 @@ export function CashHealthDashboard({
               })}
             </div>
           )}
-        </div>
-      )}
-
-      {/* Faixa Executiva "Visão do Dono" (Saúde Fiscal, Cascata Real, Cardápio ABC & Antifraude) */}
-      {!isSummaryMode && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
-          <button
-            type="button"
-            onClick={() => onOpenOwnerSection?.('resumo')}
-            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
-            title="Abrir Termômetro Fiscal NFC-e/SAT e Cascata de Caixa Real"
-          >
-            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-slate-500 dark:text-[#8696a0]">
-              <span className="flex items-center gap-1.5 truncate">
-                <Receipt size={12} className="text-[#00a884] shrink-0" />
-                Saúde Fiscal (NFC-e)
-              </span>
-              {ownerIntel.fiscalHealth.hasFiscalData && (
-                <span
-                  className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black shrink-0 ${
-                    ownerIntel.fiscalHealth.status === 'ok'
-                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                      : ownerIntel.fiscalHealth.status === 'attention'
-                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                  }`}
-                >
-                  {ownerIntel.fiscalHealth.fiscalCoveragePct.toFixed(0)}%
-                </span>
-              )}
-            </div>
-            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 tabular-nums truncate">
-              {ownerIntel.fiscalHealth.hasFiscalData
-                ? `${ownerIntel.fiscalHealth.couponsCount} cupons • ${formatCents(ownerIntel.fiscalHealth.couponsCents)}`
-                : 'Aguardando Fita .txt'}
-            </p>
-            <p className="text-[10px] text-slate-500 dark:text-[#8696a0] truncate mt-0.5">
-              {ownerIntel.fiscalHealth.hasFiscalData && ownerIntel.fiscalHealth.digitalExposureCents > 0
-                ? `Déficit vs PIX+Cartão: ${formatCents(ownerIntel.fiscalHealth.digitalExposureCents)}`
-                : 'Clique para auditar cobertura fiscal'}
-            </p>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onOpenOwnerSection?.('resumo')}
-            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-emerald-500/25 bg-emerald-500/5 hover:border-emerald-500/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
-            title="Ver quanto realmente sobrou após taxas MDR, CMV equipe e pagamentos da gaveta"
-          >
-            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-emerald-700 dark:text-emerald-300">
-              <span className="flex items-center gap-1.5 truncate">
-                <Wallet size={12} className="shrink-0" />
-                Caixa Líquido Real
-              </span>
-              <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-[9.5px] font-black tabular-nums shrink-0">
-                {ownerIntel.cashWaterfall.netMarginPct.toFixed(1).replace('.', ',')}% livre
-              </span>
-            </div>
-            <p className="text-sm font-black text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums truncate">
-              {formatCents(ownerIntel.cashWaterfall.netOperationalCashCents)}
-            </p>
-            <p className="text-[10px] text-slate-600 dark:text-[#aebac1] truncate mt-0.5 tabular-nums">
-              Após MDR, consumo ({ownerIntel.cashWaterfall.hasRealCmvCost ? 'CMV' : 'PDV'}) e fornecedores
-            </p>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onOpenOwnerSection?.('cardapio')}
-            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-indigo-500/25 bg-indigo-500/5 hover:border-indigo-500/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
-            title="Abrir Curva ABC por Subgrupo, Produtos e Poder de Adicionais"
-          >
-            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-indigo-700 dark:text-indigo-300">
-              <span className="flex items-center gap-1.5 truncate">
-                <Layers size={12} className="shrink-0" />
-                Cardápio ABC & Upsell
-              </span>
-              <ChevronRight size={12} className="shrink-0 opacity-60 group-hover:opacity-100" />
-            </div>
-            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 truncate">
-              {ownerIntel.menuEngineering.subGroups[0]
-                ? `${ownerIntel.menuEngineering.subGroups[0].name} (${ownerIntel.menuEngineering.subGroups[0].sharePct.toFixed(0)}%)`
-                : 'Ver Curva ABC'}
-            </p>
-            <p className="text-[10px] text-indigo-600 dark:text-indigo-300 font-bold truncate mt-0.5 tabular-nums">
-              + Adicionais: {formatCents(ownerIntel.menuEngineering.complementsCents)} ({ownerIntel.menuEngineering.complementsSharePct.toFixed(1).replace('.', ',')}%)
-            </p>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onOpenOwnerSection?.(ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount > 0 ? 'risco' : 'horarios')}
-            className={`min-w-0 overflow-hidden text-left group rounded-2xl border px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99] ${
-              ownerIntel.fraudRadar.criticalCount > 0
-                ? 'border-rose-500/35 bg-rose-500/5 hover:border-rose-500'
-                : ownerIntel.fraudRadar.attentionCount > 0
-                  ? 'border-amber-500/35 bg-amber-500/5 hover:border-amber-500'
-                  : 'border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/60'
-            }`}
-            title="Abrir Radar Antifraude 360°, Comissões 10%+Bônus e Mapa de Calor Horário"
-          >
-            <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-slate-500 dark:text-[#8696a0]">
-              <span className="flex items-center gap-1.5 truncate">
-                <ShieldAlert
-                  size={12}
-                  className={ownerIntel.fraudRadar.criticalCount > 0 ? 'text-rose-500 shrink-0' : 'text-amber-500 shrink-0'}
-                />
-                Equipe 360° & Pico Horário
-              </span>
-              <ChevronRight size={12} className="shrink-0 opacity-60 group-hover:opacity-100" />
-            </div>
-            <p className="text-sm font-black text-slate-900 dark:text-white mt-1 truncate">
-              {ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount > 0
-                ? `${ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount} alerta(s) de risco`
-                : 'Equipe dentro da média'}
-            </p>
-            <p className="text-[10px] text-slate-500 dark:text-[#8696a0] truncate mt-0.5 tabular-nums">
-              {ownerIntel.hourlyHeatmap.peakHour
-                ? `Pico: ${ownerIntel.hourlyHeatmap.peakHour.hourLabel} (${formatCents(ownerIntel.hourlyHeatmap.peakHour.salesCents)})`
-                : '10%, bônus e auditoria de terminal'}
-            </p>
-          </button>
-        </div>
-      )}
-
-      {/* Mapa Operacional Clicável: 3 Grandes Setores (Mesa • Delivery • Balcão) & Períodos (Café 07-11h • Almoço 11-17h • Jantar 17-23h) */}
-      {sectorOverview.allOrdersCount > 0 && onOpenSectorPeriod && (
-        <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 p-3.5 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[10.5px] font-black uppercase tracking-wider text-slate-600 dark:text-[#aebac1] flex items-center gap-1.5">
-              <Layers size={12} className="text-[#00a884]" />
-              Setores da Operação & Períodos do Dia
-            </span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {sectorOverview.periods
-                .filter((p) => p.key !== 'OUTROS' || sectorOverview.hasOutOfHoursActivity)
-                .map((per) => (
-                  <button
-                    key={per.key}
-                    type="button"
-                    onClick={() => onOpenSectorPeriod('ALL', per.key)}
-                    title={`Abrir vendas de ${per.label} (${per.rangeLabel})`}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] hover:border-[#00a884] text-[10.5px] font-bold text-slate-700 dark:text-[#e9edef] transition-all cursor-pointer active:scale-95 tabular-nums"
-                  >
-                    {per.key === 'CAFE' ? (
-                      <Coffee size={11} className="text-amber-500" />
-                    ) : per.key === 'ALMOCO' ? (
-                      <Sun size={11} className="text-orange-500" />
-                    ) : per.key === 'JANTAR' ? (
-                      <Moon size={11} className="text-indigo-400" />
-                    ) : (
-                      <Clock size={11} className="text-slate-400" />
-                    )}
-                    <span>{per.label}:</span>
-                    <strong className="text-slate-900 dark:text-white">{formatCents(per.totalCents)}</strong>
-                    <span className="text-[9.5px] text-slate-400">({per.ordersCount})</span>
-                  </button>
-                ))}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-            {sectorOverview.sectors.map((sec) => {
-              const IconComp = sec.key === 'MESA' ? Utensils : sec.key === 'DELIVERY' ? Bike : Store;
-              const badgeCls =
-                sec.key === 'MESA'
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : sec.key === 'DELIVERY'
-                    ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                    : 'bg-amber-500/15 text-amber-800 dark:text-amber-300';
-              return (
-                <button
-                  key={sec.key}
-                  type="button"
-                  onClick={() => onOpenSectorPeriod(sec.key, 'ALL')}
-                  title={`Ver tudo que aconteceu em ${sec.label} (${sec.subtitle})`}
-                  className="text-left group rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-slate-50/80 dark:bg-[#111b21]/85 hover:border-[#00a884] px-3 py-2.5 transition-all cursor-pointer active:scale-[0.99]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-[11px] font-black text-slate-800 dark:text-white truncate">
-                      <span className={`p-1 rounded-lg ${badgeCls}`}>
-                        <IconComp size={12} />
-                      </span>
-                      <span className="truncate">{sec.shortLabel}</span>
-                    </span>
-                    <span className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black tabular-nums ${badgeCls}`}>
-                      {sec.sharePct.toFixed(0)}%
-                    </span>
-                  </div>
-                  <div className="flex items-baseline justify-between gap-2 mt-1">
-                    <p className="text-sm font-black text-slate-900 dark:text-white tabular-nums">
-                      {formatCents(sec.totalCents)}
-                    </p>
-                    <span className="text-[10.5px] font-semibold text-slate-500 dark:text-[#8696a0] tabular-nums">
-                      {sec.ordersCount} ped. • TM {formatCents(sec.avgTicketCents)}
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
         </div>
       )}
 
@@ -1432,28 +1267,31 @@ export function CashHealthDashboard({
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
           <button
             type="button"
-            onClick={() => onOpenOwnerSection?.('resumo')}
-            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
-            title="Abrir Termômetro Fiscal NFC-e/SAT e Cascata de Caixa Real"
+            onClick={() => openOwnerDrilldown('fiscal')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/70 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Clique para abrir a auditoria completa de Saúde Fiscal (NFC-e / SAT)"
           >
             <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-slate-500 dark:text-[#8696a0]">
               <span className="flex items-center gap-1.5 truncate">
                 <Receipt size={12} className="text-[#00a884] shrink-0" />
                 Saúde Fiscal (NFC-e)
               </span>
-              {ownerIntel.fiscalHealth.hasFiscalData && (
-                <span
-                  className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black shrink-0 ${
-                    ownerIntel.fiscalHealth.status === 'ok'
-                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                      : ownerIntel.fiscalHealth.status === 'attention'
-                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                  }`}
-                >
-                  {ownerIntel.fiscalHealth.fiscalCoveragePct.toFixed(0)}%
-                </span>
-              )}
+              <span className="flex items-center gap-1 shrink-0">
+                {ownerIntel.fiscalHealth.hasFiscalData && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black shrink-0 ${
+                      ownerIntel.fiscalHealth.status === 'ok'
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : ownerIntel.fiscalHealth.status === 'attention'
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                          : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    {ownerIntel.fiscalHealth.fiscalCoveragePct.toFixed(0)}%
+                  </span>
+                )}
+                <ChevronRight size={12} className="shrink-0 opacity-60 group-hover:opacity-100 group-hover:text-[#00a884]" />
+              </span>
             </div>
             <p className="text-sm font-black text-slate-900 dark:text-white mt-1 tabular-nums truncate">
               {ownerIntel.fiscalHealth.hasFiscalData
@@ -1469,17 +1307,20 @@ export function CashHealthDashboard({
 
           <button
             type="button"
-            onClick={() => onOpenOwnerSection?.('resumo')}
-            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-emerald-500/25 bg-emerald-500/5 hover:border-emerald-500/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
-            title="Ver quanto realmente sobrou após taxas MDR, CMV equipe e pagamentos da gaveta"
+            onClick={() => openOwnerDrilldown('cascata')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-emerald-500/25 bg-emerald-500/5 hover:border-emerald-500/70 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Clique para abrir a Cascata de Caixa Líquido Real e saídas categorizadas da gaveta"
           >
             <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-emerald-700 dark:text-emerald-300">
               <span className="flex items-center gap-1.5 truncate">
                 <Wallet size={12} className="shrink-0" />
                 Caixa Líquido Real
               </span>
-              <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-[9.5px] font-black tabular-nums shrink-0">
-                {ownerIntel.cashWaterfall.netMarginPct.toFixed(1).replace('.', ',')}% livre
+              <span className="flex items-center gap-1 shrink-0">
+                <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-[9.5px] font-black tabular-nums shrink-0">
+                  {ownerIntel.cashWaterfall.netMarginPct.toFixed(1).replace('.', ',')}% livre
+                </span>
+                <ChevronRight size={12} className="shrink-0 opacity-60 group-hover:opacity-100" />
               </span>
             </div>
             <p className="text-sm font-black text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums truncate">
@@ -1492,9 +1333,9 @@ export function CashHealthDashboard({
 
           <button
             type="button"
-            onClick={() => onOpenOwnerSection?.('cardapio')}
-            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-indigo-500/25 bg-indigo-500/5 hover:border-indigo-500/60 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
-            title="Abrir Curva ABC por Subgrupo, Produtos e Poder de Adicionais"
+            onClick={() => openOwnerDrilldown('cardapio')}
+            className="min-w-0 overflow-hidden text-left group rounded-2xl border border-indigo-500/25 bg-indigo-500/5 hover:border-indigo-500/70 px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99]"
+            title="Clique para abrir Curva ABC por Subgrupo, Produtos, Combos e Poder de Adicionais"
           >
             <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-indigo-700 dark:text-indigo-300">
               <span className="flex items-center gap-1.5 truncate">
@@ -1515,15 +1356,15 @@ export function CashHealthDashboard({
 
           <button
             type="button"
-            onClick={() => onOpenOwnerSection?.(ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount > 0 ? 'risco' : 'horarios')}
+            onClick={() => openOwnerDrilldown(ownerIntel.fraudRadar.criticalCount + ownerIntel.fraudRadar.attentionCount > 0 ? 'risco' : 'horarios')}
             className={`min-w-0 overflow-hidden text-left group rounded-2xl border px-3.5 py-3 transition-all cursor-pointer active:scale-[0.99] ${
               ownerIntel.fraudRadar.criticalCount > 0
                 ? 'border-rose-500/35 bg-rose-500/5 hover:border-rose-500'
                 : ownerIntel.fraudRadar.attentionCount > 0
                   ? 'border-amber-500/35 bg-amber-500/5 hover:border-amber-500'
-                  : 'border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/60'
+                  : 'border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 hover:border-[#00a884]/70'
             }`}
-            title="Abrir Radar Antifraude 360°, Comissões 10%+Bônus e Mapa de Calor Horário"
+            title="Clique para abrir Radar Antifraude 360°, Comissões 10%+Bônus e Mapa de Calor Horário"
           >
             <div className="flex items-center justify-between gap-1 text-[10px] uppercase font-black text-slate-500 dark:text-[#8696a0]">
               <span className="flex items-center gap-1.5 truncate">
@@ -1549,8 +1390,8 @@ export function CashHealthDashboard({
         </div>
       )}
 
-      {/* Mapa Operacional Clicável: 3 Grandes Setores (Mesa • Delivery • Balcão) & Períodos (Café 07-11h • Almoço 11-17h • Jantar 17-23h) */}
-      {sectorOverview.allOrdersCount > 0 && onOpenSectorPeriod && (
+      {/* Mapa Operacional Clicável: 3 Grandes Setores (Mesa • Delivery • Balcão) & Períodos (Café 07-11h • Almoço 11-17h • Jantar 17-23:59 • Madrugada 00-07h) */}
+      {sectorOverview.allOrdersCount > 0 && (
         <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#202c33]/80 p-3.5 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[10.5px] font-black uppercase tracking-wider text-slate-600 dark:text-[#aebac1] flex items-center gap-1.5">
@@ -1564,9 +1405,9 @@ export function CashHealthDashboard({
                   <button
                     key={per.key}
                     type="button"
-                    onClick={() => onOpenSectorPeriod('ALL', per.key)}
-                    title={`Abrir vendas de ${per.label} (${per.rangeLabel})`}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] hover:border-[#00a884] text-[10.5px] font-bold text-slate-700 dark:text-[#e9edef] transition-all cursor-pointer active:scale-95 tabular-nums"
+                    onClick={() => openSectorPeriodDrilldown('ALL', per.key)}
+                    title={`Clique para detalhar as vendas de ${per.label} (${per.rangeLabel})`}
+                    className="group inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-slate-50 dark:bg-[#111b21] hover:border-[#00a884] hover:bg-[#00a884]/5 text-[10.5px] font-bold text-slate-700 dark:text-[#e9edef] transition-all cursor-pointer active:scale-95 tabular-nums"
                   >
                     {per.key === 'CAFE' ? (
                       <Coffee size={11} className="text-amber-500" />
@@ -1575,11 +1416,12 @@ export function CashHealthDashboard({
                     ) : per.key === 'JANTAR' ? (
                       <Moon size={11} className="text-indigo-400" />
                     ) : (
-                      <Clock size={11} className="text-slate-400" />
+                      <Clock size={11} className="text-cyan-400" />
                     )}
                     <span>{per.label}:</span>
                     <strong className="text-slate-900 dark:text-white">{formatCents(per.totalCents)}</strong>
                     <span className="text-[9.5px] text-slate-400">({per.ordersCount})</span>
+                    <ChevronRight size={10} className="opacity-50 group-hover:opacity-100 group-hover:text-[#00a884]" />
                   </button>
                 ))}
             </div>
@@ -1598,8 +1440,8 @@ export function CashHealthDashboard({
                 <button
                   key={sec.key}
                   type="button"
-                  onClick={() => onOpenSectorPeriod(sec.key, 'ALL')}
-                  title={`Ver tudo que aconteceu em ${sec.label} (${sec.subtitle})`}
+                  onClick={() => openSectorPeriodDrilldown(sec.key, 'ALL')}
+                  title={`Clique para detalhar tudo que aconteceu em ${sec.label} (${sec.subtitle})`}
                   className="text-left group rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-slate-50/80 dark:bg-[#111b21]/85 hover:border-[#00a884] px-3 py-2.5 transition-all cursor-pointer active:scale-[0.99]"
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -1609,8 +1451,11 @@ export function CashHealthDashboard({
                       </span>
                       <span className="truncate">{sec.shortLabel}</span>
                     </span>
-                    <span className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black tabular-nums ${badgeCls}`}>
-                      {sec.sharePct.toFixed(0)}%
+                    <span className="inline-flex items-center gap-1 shrink-0">
+                      <span className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black tabular-nums ${badgeCls}`}>
+                        {sec.sharePct.toFixed(0)}%
+                      </span>
+                      <ChevronRight size={11} className="opacity-50 group-hover:opacity-100 group-hover:text-[#00a884]" />
                     </span>
                   </div>
                   <div className="flex items-baseline justify-between gap-2 mt-1">
@@ -1633,6 +1478,43 @@ export function CashHealthDashboard({
           metricKey={activeMetricKey}
           result={result}
           onClose={() => setActiveMetricKey(null)}
+        />
+      )}
+
+      {activeDrilldown && (
+        <CashDashboardDrilldownModal
+          drilldown={activeDrilldown}
+          result={result}
+          parsedFiles={parsedFiles}
+          outflowNotesByKey={outflowNotesByKey}
+          outflowResolutionsByKey={outflowResolutionsByKey}
+          agendaItems={agendaItems}
+          onSaveOutflowNote={onSaveOutflowNote}
+          onResolveOutflow={
+            onResolveOutflow ||
+            ((outflowKey, resolution) => {
+              if (!onUpdateManualInputs) return;
+              const nextRes = { ...(outflowResolutionsByKey || {}) };
+              if (resolution) nextRes[outflowKey] = resolution;
+              else delete nextRes[outflowKey];
+              onUpdateManualInputs({ outflowResolutionsByKey: nextRes });
+            })
+          }
+          onReclassifySystemItem={onReclassifySystemItem}
+          onScheduleAgendaFromItem={onScheduleAgendaFromItem}
+          onOpenAgendaItem={onOpenAgendaItem}
+          onInspectInRawReport={onInspectInRawReport}
+          onEditPosNickname={onEditPosNickname}
+          onJumpToWorkbench={
+            activeDrilldown.kind === 'owner'
+              ? onOpenOwnerSection
+                ? () => onOpenOwnerSection(activeDrilldown.section)
+                : undefined
+              : onOpenSectorPeriod
+                ? () => onOpenSectorPeriod(activeDrilldown.sector, activeDrilldown.period)
+                : undefined
+          }
+          onClose={() => setActiveDrilldown(null)}
         />
       )}
     </div>

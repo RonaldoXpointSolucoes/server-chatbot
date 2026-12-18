@@ -35,7 +35,8 @@ import {
   Calendar,
   TrendingUp,
   X,
-  MessageCircle
+  MessageCircle,
+  ShieldCheck
 } from 'lucide-react';
 import {
   voucherService,
@@ -47,8 +48,12 @@ import {
   VoucherEventRecord,
   formatBRL,
   formatPhoneDisplay,
-  parseColaboradoresCsv
+  parseColaboradoresCsv,
+  getVoucherAvailableBalance,
+  getVoucherOriginalValue,
+  getVoucherUsedValue
 } from '../../services/voucherService';
+import { startVoucherPortalGoogleOAuth } from '../../utils/voucherPortalGoogleOAuth';
 
 type PortalTab = 'vouchers' | 'colaboradores' | 'creditos' | 'extrato';
 
@@ -64,6 +69,8 @@ export default function CompanyPortalDashboard() {
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [requiresGoogleLink, setRequiresGoogleLink] = useState(false);
+  const [linkingGoogle, setLinkingGoogle] = useState(false);
   const [activeTab, setActiveTab] = useState<PortalTab>('vouchers');
   const [toast, setToast] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
 
@@ -141,6 +148,7 @@ export default function CompanyPortalDashboard() {
         else setRefreshing(true);
 
         const data = await voucherService.portalGetDashboard(token);
+        setRequiresGoogleLink(Boolean(data.requires_google_link));
         setEmpresa(data.empresa);
         setRestaurante(data.restaurante);
         setVouchers(data.vouchers || []);
@@ -178,6 +186,34 @@ export default function CompanyPortalDashboard() {
     clearAndRedirect();
   };
 
+  const handleCompleteMandatoryGoogleLink = () => {
+    if (!portalToken) return;
+    setLinkingGoogle(true);
+    startVoucherPortalGoogleOAuth({
+      mode: 'link',
+      tenantId: empresa?.tenant_id || null
+    })
+      .then(async (payload) => {
+        if (!payload?.accessToken) {
+          setLinkingGoogle(false);
+          return;
+        }
+        try {
+          await voucherService.portalCompleteGoogleLink(portalToken, payload.accessToken);
+          showToast('success', 'Conta Google oficial vinculada com sucesso! Acesso financeiro liberado.');
+          await loadDashboard(false);
+        } catch (err: any) {
+          showToast('error', err?.message || 'Não foi possível vincular a Conta Google.');
+        } finally {
+          setLinkingGoogle(false);
+        }
+      })
+      .catch((err: any) => {
+        setLinkingGoogle(false);
+        showToast('error', err?.message || 'Vinculação com Google cancelada.');
+      });
+  };
+
   // Filtered Vouchers
   const filteredVouchers = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -208,14 +244,20 @@ export default function CompanyPortalDashboard() {
     let resgatadosValor = 0;
 
     for (const v of vouchers) {
-      const val = Number(v.valor || 0);
-      if (v.status !== 'CANCELADO') totalEmitido += val;
-      if (v.status === 'RESGATADO' || v.status === 'UTILIZADO') {
+      const orig = getVoucherOriginalValue(v);
+      const used = getVoucherUsedValue(v);
+      const avail = getVoucherAvailableBalance(v);
+
+      if (v.status !== 'CANCELADO') totalEmitido += orig;
+      if (used > 0) {
+        resgatadosValor += used;
+      }
+      if (v.status === 'RESGATADO' || v.status === 'UTILIZADO' || v.status === 'PARCIAL') {
         resgatadosCount++;
-        resgatadosValor += val;
-      } else if (v.status !== 'CANCELADO' && v.status !== 'EXPIRADO') {
+      }
+      if (v.status !== 'CANCELADO' && v.status !== 'EXPIRADO' && avail > 0) {
         ativosCount++;
-        ativosValor += val;
+        ativosValor += avail;
       }
     }
     return { totalEmitido, ativosCount, ativosValor, resgatadosCount, resgatadosValor };
@@ -355,10 +397,15 @@ export default function CompanyPortalDashboard() {
     }
   };
 
-  // Cancel & Refund Voucher
+  // Cancel & Refund Voucher (estorna apenas o saldo disponível ainda não consumido)
   const handleCancelVoucher = async (v: VoucherRecord) => {
     if (!portalToken) return;
-    if (!window.confirm(`Cancelar o voucher ${v.public_token} (${v.beneficiario_nome}) e estornar ${formatBRL(v.valor)} para o saldo da empresa?`)) {
+    const refundable = getVoucherAvailableBalance(v);
+    if (
+      !window.confirm(
+        `Cancelar o voucher ${v.public_token} (${v.beneficiario_nome}) e estornar o saldo remanescente de ${formatBRL(refundable)} para a carteira da empresa?`
+      )
+    ) {
       return;
     }
     setCancelingId(v.id);
@@ -492,6 +539,67 @@ export default function CompanyPortalDashboard() {
     );
   }
 
+  if (requiresGoogleLink) {
+    return (
+      <div className="h-[100dvh] w-full overflow-y-auto bg-[#070b0e] text-slate-100 flex flex-col items-center justify-center p-4 sm:p-6">
+        {toast && (
+          <div
+            className={`fixed top-4 right-4 left-4 sm:left-auto sm:max-w-md z-50 p-4 rounded-2xl border backdrop-blur-xl shadow-2xl flex items-start gap-3 ${
+              toast.type === 'success'
+                ? 'bg-emerald-950/95 border-emerald-500/50 text-emerald-200'
+                : 'bg-rose-950/95 border-rose-500/50 text-rose-200'
+            }`}
+          >
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+            <span className="text-xs sm:text-sm font-medium flex-1">{toast.msg}</span>
+          </div>
+        )}
+
+        <div className="w-full max-w-md rounded-3xl bg-slate-900/85 border border-emerald-500/30 p-6 sm:p-8 shadow-2xl space-y-5">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-extrabold uppercase">
+            <ShieldCheck className="w-3.5 h-3.5" /> Segurança Financeira Obrigatória
+          </div>
+          <div>
+            <h1 className="text-xl sm:text-2xl font-black text-white">
+              Vincule sua Conta Google Oficial
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-400 mt-2 leading-relaxed">
+              Para proteger o saldo corporativo de <strong className="text-white">{empresa?.nome_fantasia || empresa?.razao_social}</strong> junto a{' '}
+              <strong className="text-emerald-300">{restaurante?.name || 'Estabelecimento'}</strong>, é obrigatório validar uma Conta Google no 1º acesso antes de emitir vouchers ou movimentar valores.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleCompleteMandatoryGoogleLink}
+            disabled={linkingGoogle}
+            className="w-full min-h-[54px] px-4 rounded-2xl bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-900 font-extrabold text-sm shadow-xl flex items-center justify-center gap-3 transition-all"
+          >
+            {linkingGoogle ? (
+              <>
+                <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
+                Validando Conta Google...
+              </>
+            ) : (
+              <>
+                <ShieldCheck className="w-5 h-5 text-emerald-600" />
+                <span>Validar e Vincular Minha Conta Google (1 Clique)</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full min-h-[44px] rounded-xl bg-slate-800/70 hover:bg-slate-800 text-xs font-bold text-slate-300 flex items-center justify-center gap-2"
+          >
+            <LogOut className="w-3.5 h-3.5" /> Sair do Portal
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="h-[100dvh] w-full overflow-y-auto overflow-x-hidden overscroll-y-contain bg-[#070b0e] text-slate-100 pb-24 sm:pb-20 [-webkit-overflow-scrolling:touch]">
       {/* Toast Notification */}
@@ -530,6 +638,11 @@ export default function CompanyPortalDashboard() {
                 <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-[10px] font-bold uppercase">
                   Portal B2B
                 </span>
+                {empresa?.google_email && (
+                  <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[10px] font-bold flex items-center gap-1">
+                    <ShieldCheck className="w-3 h-3" /> Google: {empresa.google_email}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-400 flex items-center gap-1.5 truncate mt-0.5">
                 <Store className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
@@ -742,10 +855,19 @@ export default function CompanyPortalDashboard() {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {filteredVouchers.map(v => {
-                  const isUsed = v.status === 'RESGATADO' || v.status === 'UTILIZADO';
+                  const origVal = getVoucherOriginalValue(v);
+                  const usedVal = getVoucherUsedValue(v);
+                  const availVal = getVoucherAvailableBalance(v);
+                  const isPartial = v.status === 'PARCIAL' || (usedVal > 0 && availVal > 0);
+                  const isUsed = v.status === 'RESGATADO' || v.status === 'UTILIZADO' || (!isCancelledStatus(v.status) && availVal <= 0 && usedVal > 0);
                   const isCancelled = v.status === 'CANCELADO';
                   const checked = selectedVouchers.includes(v.id);
                   const isSending = Boolean(sendingWaIds[v.id]);
+                  const usedPct = origVal > 0 ? Math.min(100, Math.round((usedVal / origVal) * 100)) : 0;
+
+                  function isCancelledStatus(st?: string) {
+                    return String(st || '').toUpperCase() === 'CANCELADO';
+                  }
 
                   return (
                     <div
@@ -755,6 +877,8 @@ export default function CompanyPortalDashboard() {
                           ? 'bg-slate-900/50 border-slate-800/80'
                           : isCancelled
                           ? 'bg-rose-950/15 border-rose-900/40 opacity-75'
+                          : isPartial
+                          ? 'bg-slate-900/85 border-amber-500/40 hover:border-amber-400/60'
                           : 'bg-slate-900/80 border-slate-800 hover:border-emerald-500/40'
                       }`}
                     >
@@ -783,10 +907,12 @@ export default function CompanyPortalDashboard() {
                                 ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
                                 : isCancelled
                                 ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                                : isPartial
+                                ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
                                 : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
                             }`}
                           >
-                            {v.status}
+                            {isPartial ? 'USO PARCIAL' : v.status}
                           </span>
                         </div>
 
@@ -811,17 +937,37 @@ export default function CompanyPortalDashboard() {
                           </div>
                         </div>
 
-                        <div className="flex items-end justify-between pt-2 border-t border-slate-800/80">
-                          <div>
-                            <div className="text-[10px] uppercase text-slate-500 font-bold">Valor</div>
-                            <div className="text-2xl font-black text-white">{formatBRL(v.valor)}</div>
-                          </div>
-                          <div className="text-right text-[11px] text-slate-400">
-                            <div>Validade</div>
-                            <div className="font-semibold text-slate-200">
-                              {new Date(v.validade_fim).toLocaleDateString('pt-BR')}
+                        <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                          <div className="flex items-end justify-between">
+                            <div>
+                              <div className="text-[10px] uppercase text-slate-500 font-bold">
+                                {isPartial ? 'Saldo Disponível' : 'Valor'}
+                              </div>
+                              <div className="text-2xl font-black text-white">
+                                {formatBRL(isUsed || isCancelled ? origVal : availVal)}
+                              </div>
+                              {isPartial && (
+                                <div className="text-[11px] text-amber-300 font-semibold">
+                                  de {formatBRL(origVal)} • consumido {formatBRL(usedVal)}
+                                </div>
+                              )}
+                            </div>
+                            <div className="text-right text-[11px] text-slate-400">
+                              <div>Validade</div>
+                              <div className="font-semibold text-slate-200">
+                                {new Date(v.validade_fim).toLocaleDateString('pt-BR')}
+                              </div>
                             </div>
                           </div>
+
+                          {isPartial && (
+                            <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                              <div
+                                className="h-full bg-gradient-to-r from-amber-400 to-emerald-400"
+                                style={{ width: `${Math.max(5, 100 - usedPct)}%` }}
+                              />
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -1233,6 +1379,11 @@ export default function CompanyPortalDashboard() {
                           <span className="text-slate-400">• {ev.beneficiario_nome}</span>
                         </div>
                         <p className="text-slate-400 mt-1">{ev.motivo}</p>
+                        {ev.hash_transacao && (
+                          <div className="text-[10px] font-mono text-slate-500 mt-1">
+                            #{ev.ledger_seq || '-'} • Hash SHA-256: {ev.hash_transacao.slice(0, 14)}...
+                          </div>
+                        )}
                       </div>
                       <div className="sm:text-right shrink-0">
                         <div className={`text-sm font-black ${isCreditIn ? 'text-emerald-400' : 'text-slate-200'}`}>

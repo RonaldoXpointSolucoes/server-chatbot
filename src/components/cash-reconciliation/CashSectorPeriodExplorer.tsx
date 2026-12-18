@@ -198,7 +198,7 @@ export function CashSectorPeriodExplorer({
 
   return (
     <div className="space-y-4">
-      {/* 1. FAIXA DE PERÍODOS DO DIA (CAFÉ 07-11h • ALMOÇO 11-17h • JANTAR 17-23h) */}
+      {/* 1. FAIXA DE PERÍODOS DO DIA (CAFÉ 07-11h • ALMOÇO 11-17h • JANTAR 17-23:59 • MADRUGADA 00-07h) */}
       <div className="rounded-2xl border border-slate-200/85 dark:border-[#2a3942] bg-white/85 dark:bg-[#111b21]/85 p-3.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -207,7 +207,7 @@ export function CashSectorPeriodExplorer({
               Vendas por Período do Dia
             </h4>
             <span className="text-[11px] text-slate-500 dark:text-[#8696a0]">
-              Clique em Café, Almoço ou Jantar para ver o que vendeu na faixa
+              Clique em Café, Almoço, Jantar ou Madrugada para ver o que vendeu na faixa
             </span>
           </div>
           {(activeSector !== 'ALL' || activePeriod !== 'ALL') && (

@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import {
   DEFAULT_FORMULA_CONFIG,
+  isAcquirerSingleDayVirada,
   normalizeAsciiUpper,
   normalizePdvPayment,
   classifyOfxCredit
@@ -671,13 +672,12 @@ function parseC6PayMatrix(rawMatrix, fmtMatrix) {
 
   const datesSorted = [...dateCounts.entries()].sort((a, b) => b[1] - a[1]);
   const mainDate = datesSorted[0]?.[0] || '';
-  const totalDatedRows = [...dateCounts.values()].reduce((s, c) => s + c, 0);
   const expectedNextDay = mainDate ? addDaysIso(mainDate, 1) : '';
-  const isSingleDayVirada =
-    datesSorted.length <= 1 ||
-    (datesSorted.length === 2 &&
-      datesSorted[1][0] === expectedNextDay &&
-      datesSorted[1][1] <= Math.max(5, Math.floor(totalDatedRows * 0.25)));
+  const isSingleDayVirada = isAcquirerSingleDayVirada({
+    rows,
+    dateCounts,
+    expectedNextDay
+  });
 
   return {
     fileType: 'adquirente_c6pay',

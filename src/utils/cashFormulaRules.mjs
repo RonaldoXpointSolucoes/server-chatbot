@@ -5,6 +5,9 @@
 import { FILE_PASSWORD_RULE_PREFIX, formatSavedPasswordLabel } from './cashFilePasswordHelper.mjs';
 import { normalizePosTerminalCode, POS_NICKNAME_RULE_PREFIX } from './cashPosTerminalHelper.mjs';
 
+export const OPERATIONAL_DAY_CUTOFF_SEC = 5 * 3600; // 05:00:00: < 05h pertence ao dia anterior; >= 05h pertence ao dia atual
+export const UTC_NIGHT_CUTOFF_SEC = 21 * 3600; // 21:00:00: virada contábil UTC-3 em terminais C6 Pay
+
 export const DEFAULT_FORMULA_CONFIG = Object.freeze({
   amountToleranceCents: 1,
   ofxPixDedupWindowSec: 15 * 60,
@@ -33,6 +36,78 @@ export const DEFAULT_FORMULA_CONFIG = Object.freeze({
   savedFilePasswords: [],
   terminalNicknames: {}
 });
+
+/**
+ * Resolve o limite máximo (exclusivo) de extensão da madrugada em D+1.
+ * Ponto base oficial: 05:00:00 (< 05h pertence ao dia anterior; >= 05h pertence ao dia atual).
+ */
+export function resolveOperationalRolloverCutoffSec({
+  businessOpenHourSec = 8 * 3600,
+  midnightRolloverSec = null
+} = {}) {
+  const openSec = Number.isFinite(Number(businessOpenHourSec))
+    ? Math.max(0, Math.min(23 * 3600 + 59 * 60, Math.round(Number(businessOpenHourSec))))
+    : 8 * 3600;
+  if (openSec === 0) return 0;
+  const maxCeiling = Math.min(OPERATIONAL_DAY_CUTOFF_SEC, openSec);
+  if (
+    midnightRolloverSec !== null &&
+    midnightRolloverSec !== undefined &&
+    midnightRolloverSec !== '' &&
+    Number.isFinite(Number(midnightRolloverSec))
+  ) {
+    return Math.min(maxCeiling, Math.max(0, Math.round(Number(midnightRolloverSec))));
+  }
+  return maxCeiling;
+}
+
+/**
+ * Determina se um relatório C6 Pay/EDI com apenas 2 datas (D e D+1) representa apenas virada
+ * do mesmo dia (madrugada < 05h ou virada UTC >= 21h) ou se já contém vendas reais diurnas de D+1.
+ */
+export function isAcquirerSingleDayVirada({
+  rows = [],
+  dateCounts,
+  expectedNextDay = ''
+} = {}) {
+  const sorted = dateCounts instanceof Map ? [...dateCounts.entries()].sort((a, b) => b[1] - a[1]) : [];
+  if (sorted.length <= 1) return true;
+  const totalDatedRows = sorted.reduce((s, [, c]) => s + Number(c || 0), 0);
+  if (
+    sorted.length !== 2 ||
+    sorted[1][0] !== expectedNextDay ||
+    sorted[1][1] > Math.max(5, Math.floor(totalDatedRows * 0.25))
+  ) {
+    return false;
+  }
+  const hasDaytimeNextDayRow = (Array.isArray(rows) ? rows : []).some((r) => {
+    if (!r || r.dateStr !== expectedNextDay) return false;
+    const rowHasTime = r.hasTime !== undefined ? Boolean(r.hasTime) : Boolean(r.timeStr);
+    if (!rowHasTime) return false;
+    const sec = Number(r.secondsOfDay || 0);
+    return sec >= OPERATIONAL_DAY_CUTOFF_SEC && sec < UTC_NIGHT_CUTOFF_SEC;
+  });
+  return !hasDaytimeNextDayRow;
+}
+
+/**
+ * Verifica estritamente se uma transação carimbada em D+1 decorre da virada UTC das 21h00 BRT
+ * dentro de um relatório diário (21:00:00..23:59:59 de D+1), nunca puxando turnos diurnos (>= 05h e < 21h).
+ */
+export function isC6PayUtcNightShiftRow({
+  reportSingleDay = '',
+  dateStr = '',
+  hasTime = true,
+  secondsOfDay = 0
+} = {}) {
+  if (!reportSingleDay || !dateStr || !hasTime) return false;
+  const m = String(reportSingleDay).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const nextDt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + 1))
+    .toISOString()
+    .slice(0, 10);
+  return dateStr === nextDt && Number(secondsOfDay || 0) >= UTC_NIGHT_CUTOFF_SEC;
+}
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

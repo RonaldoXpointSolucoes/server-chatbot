@@ -429,6 +429,7 @@ export default function CashReconciliationPage() {
   const localDraftEditedAtRef = useRef<string | null>(null);
   const lastCloudFreshnessCheckRef = useRef<number>(0);
   const applyLoadedSessionRef = useRef<((session: CashSessionRow) => void) | null>(null);
+  const workbenchContainerRef = useRef<HTMLDivElement | null>(null);
 
   const posNicknamesMap = useMemo<Record<string, PosTerminalNicknameEntry>>(
     () =>
@@ -627,6 +628,11 @@ export default function CashReconciliationPage() {
       }
       setRequestedWorkbenchTab((prev) => ({ tab, nonce: (prev?.nonce || 0) + 1 }));
       handleChangeWorkspaceDisplayMode('detailed');
+      if (typeof window !== 'undefined' && !mirrorKey) {
+        window.requestAnimationFrame(() => {
+          workbenchContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      }
     },
     [handleChangeWorkspaceDisplayMode]
   );
@@ -3695,7 +3701,14 @@ export default function CashReconciliationPage() {
                               displayMode={workspaceDisplayMode}
                               crossDaySuggestionsCount={crossDayAgendaSuggestions.length}
                               outflowNotesByKey={manualInputs.outflowNotesByKey || {}}
+                              outflowResolutionsByKey={manualInputs.outflowResolutionsByKey || {}}
                               onSaveOutflowNote={handleSaveOutflowNote}
+                              agendaItems={agendaItems}
+                              onReclassifySystemItem={onReclassifySystemItemAction}
+                              onScheduleAgendaFromItem={handleScheduleAgendaFromItem}
+                              onOpenAgendaItem={(itemId, quickSettle) => openAgendaAt(itemId, quickSettle)}
+                              onInspectInRawReport={handleInspectItemInRawReport}
+                              onEditPosNickname={handleOpenPosNicknameModal}
                               historicalSessions={sessions}
                               onUpdateManualInputs={(patch) => {
                                 setManualInputs((prev) => ({ ...prev, ...patch }));
@@ -3764,6 +3777,7 @@ export default function CashReconciliationPage() {
                                 onEditPosNickname={handleOpenPosNicknameModal}
                               />
                             ) : (
+                              <div ref={workbenchContainerRef}>
                               <CashReconciliationWorkbench
                                 key={workbenchResetKey}
                                 result={reconciliationResult}
@@ -3886,6 +3900,7 @@ export default function CashReconciliationPage() {
                                 isAnalyzingAi={isAnalyzingAi}
                                 onRunAiAnalysis={handleRunAiAnalysis}
                               />
+                              </div>
                             )}
 
                             {generalDiffTab !== null && (

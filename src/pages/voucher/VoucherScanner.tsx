@@ -22,7 +22,17 @@ import {
   Check
 } from 'lucide-react';
 import { supabase } from '../../services/supabase';
-import { voucherService, VoucherRecord, StoreProfile, formatBRL } from '../../services/voucherService';
+import {
+  voucherService,
+  VoucherRecord,
+  StoreProfile,
+  formatBRL,
+  getVoucherAvailableBalance,
+  getVoucherOriginalValue,
+  getVoucherUsedValue
+} from '../../services/voucherService';
+import { BrlCurrencyInput } from '../../components/ui/BrlCurrencyInput';
+import { parseFormattedBrlToReais } from '../../utils/currencyInputMask.mjs';
 
 interface ShiftHistoryItem {
   id: string;
@@ -59,6 +69,14 @@ export default function VoucherScanner() {
   const [reservedVoucher, setReservedVoucher] = useState<VoucherRecord | null>(null);
   const [storeInfo, setStoreInfo] = useState<StoreProfile | null>(null);
   const [redeemSuccess, setRedeemSuccess] = useState<VoucherRecord | null>(null);
+  const [redeemMode, setRedeemMode] = useState<'FULL' | 'PARTIAL'>('FULL');
+  const [orderAmountText, setOrderAmountText] = useState<string>('');
+  const [pedidoRef, setPedidoRef] = useState<string>('');
+  const [lastRedeemSummary, setLastRedeemSummary] = useState<{
+    debitedAmount: number;
+    voucherBalanceAfter: number;
+    customerRemainingToPay: number;
+  } | null>(null);
   const [shiftHistory, setShiftHistory] = useState<ShiftHistoryItem[]>([]);
 
   // Camera QR Scanner
@@ -207,6 +225,11 @@ export default function VoucherScanner() {
       });
 
       setReservedVoucher(res.voucher);
+      const avail = getVoucherAvailableBalance(res.voucher);
+      setRedeemMode('FULL');
+      setOrderAmountText(String(avail));
+      setPedidoRef('');
+      setLastRedeemSummary(null);
       if (res.restaurante) {
         setStoreInfo(res.restaurante);
         setSessionStoreName(res.restaurante.name || sessionStoreName);
@@ -231,6 +254,14 @@ export default function VoucherScanner() {
   const handleConfirmRedeem = async () => {
     if (!reservedVoucher) return;
 
+    const availBefore = getVoucherAvailableBalance(reservedVoucher);
+    const parsedOrderVal = parseFormattedBrlToReais(orderAmountText);
+
+    if (redeemMode === 'PARTIAL' && (isNaN(parsedOrderVal) || parsedOrderVal <= 0)) {
+      setErrorMsg('Informe o valor da conta/pedido maior que R$ 0,00 para abater no voucher.');
+      return;
+    }
+
     setConfirming(true);
     setErrorMsg(null);
 
@@ -238,11 +269,24 @@ export default function VoucherScanner() {
       const res = await voucherService.scannerConfirmRedeem({
         voucherIdOrToken: reservedVoucher.id,
         tenantId: reservedVoucher.tenant_id || sessionTenantId || null,
+        amount: redeemMode === 'PARTIAL' ? parsedOrderVal : null,
+        capAtAvailableBalance: true,
+        channel: 'TERMINAL_CAIXA',
+        externalOrderId: pedidoRef.trim() || null,
         atendente: operadorNome.trim() || 'Operador Caixa',
         terminalPin: terminalPin || null
       });
 
       const finalized: VoucherRecord = res.voucher;
+      const debitedNow = Number(res.debited_amount ?? res.debitedAmount ?? availBefore);
+      const balanceAfter = Number(res.voucher_balance_after ?? res.voucherBalanceAfter ?? getVoucherAvailableBalance(finalized));
+      const customerDiff = Number(res.customer_remaining_to_pay ?? res.customerRemainingToPay ?? 0);
+
+      setLastRedeemSummary({
+        debitedAmount: debitedNow,
+        voucherBalanceAfter: balanceAfter,
+        customerRemainingToPay: customerDiff
+      });
       setRedeemSuccess(finalized);
       setReservedVoucher(finalized);
       if (res.restaurante) setStoreInfo(res.restaurante);
@@ -253,8 +297,8 @@ export default function VoucherScanner() {
           public_token: finalized.public_token,
           beneficiario_nome: finalized.beneficiario_nome || 'Beneficiário',
           empresa_nome: finalized.empresa_nome || res.restaurante?.name || 'Voucher',
-          valor: Number(finalized.valor || 0),
-          status: 'RESGATADO',
+          valor: debitedNow,
+          status: finalized.status || 'RESGATADO',
           atendente: operadorNome.trim() || 'Caixa',
           hora: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
         },
@@ -271,6 +315,8 @@ export default function VoucherScanner() {
     setCodeInput('');
     setReservedVoucher(null);
     setRedeemSuccess(null);
+    setLastRedeemSummary(null);
+    setPedidoRef('');
     setErrorMsg(null);
     setTimeout(() => codeInputRef.current?.focus(), 60);
   };
@@ -310,7 +356,13 @@ export default function VoucherScanner() {
           <div style="font-size:12px;">BENEFICIÁRIO:<br/><strong>${v.beneficiario_nome || '-'}</strong></div>
           <div style="font-size:12px;margin-top:6px;">EMPRESA ORIGEM:<br/><strong>${v.empresa_nome || storeLabel}</strong></div>
           <div class="line"></div>
-          <div class="center big">VALOR: ${formatBRL(v.valor)}</div>
+          <div class="center big">ABATIDO: ${formatBRL(lastRedeemSummary?.debitedAmount ?? v.valor)}</div>
+          <div class="row"><span>SALDO RESTANTE VOUCHER:</span><strong>${formatBRL(lastRedeemSummary?.voucherBalanceAfter ?? getVoucherAvailableBalance(v))}</strong></div>
+          ${
+            (lastRedeemSummary?.customerRemainingToPay || 0) > 0
+              ? `<div class="row"><span>COBRAR DIFERENÇA CLIENTE:</span><strong>${formatBRL(lastRedeemSummary?.customerRemainingToPay)}</strong></div>`
+              : ''
+          }
           <div class="line"></div>
           <div class="center" style="font-size:11px;">Baixa eletrônica antifraude autenticada</div>
           <script>window.onload = function(){ window.print(); };</script>
@@ -321,8 +373,21 @@ export default function VoucherScanner() {
   };
 
   const canValidateDirectly = hasAuthSession || Boolean(terminalPin);
-  const isAlreadyRedeemed = reservedVoucher?.status === 'RESGATADO' || reservedVoucher?.status === 'UTILIZADO';
-  const isBlockedStatus = isAlreadyRedeemed || reservedVoucher?.status === 'CANCELADO' || reservedVoucher?.status === 'EXPIRADO';
+  const availBalance = getVoucherAvailableBalance(reservedVoucher);
+  const origValue = getVoucherOriginalValue(reservedVoucher);
+  const usedValue = getVoucherUsedValue(reservedVoucher);
+  const isAlreadyRedeemed =
+    reservedVoucher?.status === 'RESGATADO' ||
+    reservedVoucher?.status === 'UTILIZADO' ||
+    (!redeemSuccess && reservedVoucher != null && availBalance <= 0 && reservedVoucher.status !== 'CANCELADO');
+  const isBlockedStatus =
+    isAlreadyRedeemed || reservedVoucher?.status === 'CANCELADO' || reservedVoucher?.status === 'EXPIRADO';
+
+  const simulatedOrderVal =
+    redeemMode === 'PARTIAL' ? Math.max(0, parseFormattedBrlToReais(orderAmountText) || 0) : availBalance;
+  const simulatedDebit = Number(Math.min(availBalance, simulatedOrderVal).toFixed(2));
+  const simulatedVoucherAfter = Number(Math.max(0, availBalance - simulatedDebit).toFixed(2));
+  const simulatedCustomerToPay = Number(Math.max(0, simulatedOrderVal - simulatedDebit).toFixed(2));
 
   return (
     <div className="h-[100dvh] w-full overflow-y-auto overflow-x-hidden overscroll-y-contain bg-[#070b0e] text-slate-100 p-3.5 sm:p-6 lg:p-8 pb-24 sm:pb-10 flex flex-col items-center [-webkit-overflow-scrolling:touch]">
@@ -539,10 +604,17 @@ export default function VoucherScanner() {
               </div>
 
               <div className="sm:text-right">
-                <div className="text-xs font-bold uppercase text-slate-400">Crédito do Voucher</div>
-                <div className="text-3xl sm:text-4xl font-black text-emerald-400">
-                  {formatBRL(reservedVoucher.valor)}
+                <div className="text-xs font-bold uppercase text-slate-400">
+                  {redeemSuccess ? 'Saldo Restante no Voucher' : 'Saldo Disponível'}
                 </div>
+                <div className="text-3xl sm:text-4xl font-black text-emerald-400">
+                  {formatBRL(availBalance)}
+                </div>
+                {usedValue > 0 && (
+                  <div className="text-xs text-amber-300 font-semibold mt-0.5">
+                    Valor original: {formatBRL(origValue)} • Já utilizado: {formatBRL(usedValue)}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -595,12 +667,28 @@ export default function VoucherScanner() {
 
             {redeemSuccess ? (
               <div className="space-y-3 pt-2">
-                <div className="p-4 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 flex items-center gap-3 font-bold">
-                  <Check className="w-5 h-5 shrink-0" />
-                  <span>
-                    Baixa confirmada no caixa! Liquidado por <strong>{redeemSuccess.atendente_id}</strong> em{' '}
-                    {redeemSuccess.data_resgate ? new Date(redeemSuccess.data_resgate).toLocaleString('pt-BR') : 'agora'}.
-                  </span>
+                <div className="p-4 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 space-y-1.5">
+                  <div className="flex items-center gap-2.5 font-extrabold text-emerald-300">
+                    <Check className="w-5 h-5 shrink-0" />
+                    <span>
+                      Baixa de {formatBRL(lastRedeemSummary?.debitedAmount ?? origValue)} confirmada por{' '}
+                      <strong>{redeemSuccess.atendente_id}</strong>!
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-200 flex flex-wrap gap-x-4 gap-y-1 pl-7">
+                    <span>
+                      Saldo restante no voucher:{' '}
+                      <strong className="text-emerald-300">
+                        {formatBRL(lastRedeemSummary?.voucherBalanceAfter ?? availBalance)}
+                      </strong>
+                    </span>
+                    {(lastRedeemSummary?.customerRemainingToPay || 0) > 0 && (
+                      <span className="text-amber-300 font-extrabold">
+                        • Cobrar diferença do cliente (PIX/Cartão):{' '}
+                        {formatBRL(lastRedeemSummary?.customerRemainingToPay)}
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <button
@@ -620,23 +708,103 @@ export default function VoucherScanner() {
                 </div>
               </div>
             ) : !isBlockedStatus ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={handleResetScan}
-                  className="min-h-[54px] rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-sm transition-all"
-                >
-                  Cancelar Leitura
-                </button>
-                <button
-                  type="button"
-                  onClick={handleConfirmRedeem}
-                  disabled={confirming}
-                  className="min-h-[54px] rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 disabled:opacity-60 text-slate-950 font-black text-base flex items-center justify-center gap-2 shadow-xl shadow-emerald-950/60 transition-all"
-                >
-                  {confirming ? <Loader2 className="w-5 h-5 animate-spin" /> : <CheckCircle2 className="w-5 h-5" />}
-                  CONFIRMAR BAIXA DE {formatBRL(reservedVoucher.valor)}
-                </button>
+              <div className="space-y-4 pt-2 border-t border-slate-800">
+                {/* Seletor de Baixa Integral vs Abatimento Parcial do Pedido */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setRedeemMode('FULL')}
+                    className={`min-h-[46px] px-4 rounded-2xl border text-xs font-extrabold transition ${
+                      redeemMode === 'FULL'
+                        ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                        : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Baixar Saldo Integral ({formatBRL(availBalance)})
+                  </button>
+                  {reservedVoucher.permite_uso_parcial !== false && (
+                    <button
+                      type="button"
+                      onClick={() => setRedeemMode('PARTIAL')}
+                      className={`min-h-[46px] px-4 rounded-2xl border text-xs font-extrabold transition ${
+                        redeemMode === 'PARTIAL'
+                          ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                          : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Informar Valor da Conta (Uso Parcial)
+                    </button>
+                  )}
+                </div>
+
+                {redeemMode === 'PARTIAL' && (
+                  <div className="p-4 rounded-2xl bg-slate-950/80 border border-amber-500/30 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase text-amber-300 mb-1">
+                          Valor da Conta / Consumo (R$)
+                        </label>
+                        <BrlCurrencyInput
+                          valueText={orderAmountText}
+                          onChangeText={setOrderAmountText}
+                          className="w-full min-h-[48px] px-3.5 rounded-xl bg-slate-900 border border-amber-500/40 text-lg font-black text-white outline-none focus:border-emerald-400"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase text-slate-400 mb-1">
+                          Mesa / Comanda / Pedido (Opcional)
+                        </label>
+                        <input
+                          type="text"
+                          value={pedidoRef}
+                          onChange={(e) => setPedidoRef(e.target.value)}
+                          placeholder="Ex: Mesa 12 ou Pedido #408"
+                          className="w-full min-h-[48px] px-3.5 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white outline-none focus:border-emerald-400"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800 text-xs">
+                      <div>
+                        <span className="text-slate-400 block">Abater do Voucher</span>
+                        <strong className="text-emerald-400 text-sm">{formatBRL(simulatedDebit)}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 block">Fica no Voucher</span>
+                        <strong className="text-cyan-300 text-sm">{formatBRL(simulatedVoucherAfter)}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 block">Cobrar Cliente</span>
+                        <strong
+                          className={`text-sm ${
+                            simulatedCustomerToPay > 0 ? 'text-amber-300 font-black' : 'text-slate-300'
+                          }`}
+                        >
+                          {formatBRL(simulatedCustomerToPay)}
+                        </strong>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={handleResetScan}
+                    className="min-h-[54px] rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-sm transition-all"
+                  >
+                    Cancelar Leitura
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmRedeem}
+                    disabled={confirming || (redeemMode === 'PARTIAL' && simulatedDebit <= 0)}
+                    className="min-h-[54px] rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 disabled:opacity-60 text-slate-950 font-black text-base flex items-center justify-center gap-2 shadow-xl shadow-emerald-950/60 transition-all"
+                  >
+                    {confirming ? <Loader2 className="w-5 h-5 animate-spin" /> : <CheckCircle2 className="w-5 h-5" />}
+                    CONFIRMAR BAIXA DE {formatBRL(simulatedDebit)}
+                  </button>
+                </div>
               </div>
             ) : (
               <button

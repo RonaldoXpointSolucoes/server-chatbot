@@ -11,6 +11,7 @@ import { usePushNotifications } from './hooks/usePushNotifications';
 import { MainLayout } from './components/MainLayout';
 import { NetworkStatusToast } from './components/NetworkStatusToast';
 import { GlobalToast } from './components/GlobalToast';
+import { readPendingVoucherB2bOAuth } from './utils/voucherPortalGoogleOAuth';
 
 function lazyWithRetry<T extends ComponentType<any>>(factory: () => Promise<{ default: T }>): React.LazyExoticComponent<T> {
   return lazy(async () => {
@@ -128,6 +129,14 @@ function PushNotificationManager() {
 
 // Roteador Raiz Inteligente (Detecta se o acesso é via domínio de voucher ou Totem Cozinha instalado em modo PWA)
 function RootRouter() {
+  if (
+    typeof window !== 'undefined' &&
+    (window.location.hash.includes('access_token=') || window.location.hash.includes('error_description=')) &&
+    readPendingVoucherB2bOAuth() !== null
+  ) {
+    return <Navigate to={`/voucher-empresa/login${window.location.search}${window.location.hash}`} replace />;
+  }
+
   const hostname = window.location.hostname.toLowerCase();
   const isVoucherDomain = hostname.includes('voucher') || hostname.includes('xpointsolucoes') && hostname.includes('voucher') || hostname.startsWith('vch.') || hostname.startsWith('vouchers.');
 

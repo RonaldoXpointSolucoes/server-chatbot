@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   CheckSquare,
   Clock,
+  Code2,
   Coins,
   CreditCard,
   DollarSign,
@@ -46,6 +47,9 @@ import { supabase } from '../../services/supabase';
 import {
   formatBRL,
   formatPhoneDisplay,
+  getVoucherAvailableBalance,
+  getVoucherOriginalValue,
+  getVoucherUsedValue,
   isInstanceConnected,
   normalizePhoneDigits,
   StoreProfile,
@@ -53,6 +57,7 @@ import {
   VoucherColaborador,
   VoucherCreditOrder,
   VoucherEventRecord,
+  VoucherLedgerAuditResult,
   VoucherPartnerCompany,
   VoucherRecord,
   voucherService,
@@ -70,6 +75,7 @@ import {
   VoucherDetailModal,
   VoucherSettingsModal
 } from '../../components/voucher/VoucherIssueModals';
+import { VoucherExternalApiModal } from '../../components/voucher/VoucherExternalApiModal';
 
 type DashboardTab = 'vouchers' | 'empresas' | 'pedidos' | 'campanhas' | 'auditoria';
 type VoucherFilterStatus = 'TODOS' | 'ATIVOS' | 'RESGATADOS' | 'CANCELADOS';
@@ -79,10 +85,39 @@ const STATUS_BADGE: Record<string, string> = {
   DISPONIVEL: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/30',
   VISUALIZADO: 'bg-cyan-500/15 text-cyan-300 border-cyan-400/30',
   RESERVADO: 'bg-amber-500/15 text-amber-300 border-amber-400/30',
+  PARCIAL: 'bg-amber-500/20 text-amber-200 border-amber-400/40',
   RESGATADO: 'bg-indigo-500/15 text-indigo-300 border-indigo-400/30',
   UTILIZADO: 'bg-indigo-500/15 text-indigo-300 border-indigo-400/30',
+  EXPIRADO: 'bg-slate-500/20 text-slate-300 border-slate-400/30',
   CANCELADO: 'bg-rose-500/15 text-rose-300 border-rose-400/30'
 };
+
+function matchesLedgerCategory(tipoOperacao: string, filterKey: string): boolean {
+  if (!filterKey || filterKey === 'ALL') return true;
+  const op = String(tipoOperacao || '').toUpperCase();
+  switch (filterKey) {
+    case 'EMISSAO':
+      return ['EMITIDO_PORTAL', 'EMITIDO_EMPRESA_PARCEIRA', 'EMITIDO_ADMIN', 'EMISSAO'].includes(op);
+    case 'RESGATE':
+      return ['RESGATADO', 'CONSUMO_PARCIAL', 'RESGATE'].includes(op);
+    case 'CONSUMO_PARCIAL':
+      return op === 'CONSUMO_PARCIAL';
+    case 'RECARGA_CREDITO':
+      return ['CREDITO_INICIAL', 'CREDITO_ABERTURA_AUDITORIA', 'RECARGA_CREDITO', 'RECARGA_CORTESIA'].includes(op);
+    case 'RENOVACAO_MENSAL':
+      return op === 'RENOVACAO_MENSAL';
+    case 'COMPRA_CREDITO_APROVADA':
+      return op === 'COMPRA_CREDITO_APROVADA';
+    case 'CANCELAMENTO_ESTORNO':
+      return ['ESTORNADO_CANCELAMENTO', 'CANCELADO', 'ESTORNO_CONSUMO_API', 'REATIVACAO_COBRANCA'].includes(op);
+    case 'SEGURANCA_GOOGLE':
+      return ['VINCULO_GOOGLE_PORTAL', 'RESET_VINCULO_GOOGLE'].includes(op);
+    case 'WHATSAPP_ENVIADO':
+      return op === 'WHATSAPP_ENVIADO';
+    default:
+      return op === filterKey.toUpperCase();
+  }
+}
 
 const ORDER_STATUS_BADGE: Record<string, string> = {
   PENDENTE: 'bg-amber-500/20 text-amber-300 border-amber-400/30',
@@ -150,6 +185,9 @@ export default function VoucherDashboard() {
 
   const [partnerSearch, setPartnerSearch] = useState('');
   const [ledgerFilter, setLedgerFilter] = useState('ALL');
+  const [ledgerPartnerFilterId, setLedgerPartnerFilterId] = useState('ALL');
+  const [auditingLedger, setAuditingLedger] = useState(false);
+  const [ledgerAuditResult, setLedgerAuditResult] = useState<VoucherLedgerAuditResult | null>(null);
   const [runningRenewals, setRunningRenewals] = useState(false);
   const [decidingOrderId, setDecidingOrderId] = useState<string | null>(null);
   const [togglingPartnerId, setTogglingPartnerId] = useState<string | null>(null);
@@ -173,6 +211,7 @@ export default function VoucherDashboard() {
 
   const [detailVoucher, setDetailVoucher] = useState<VoucherRecord | null>(null);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showExternalApiModal, setShowExternalApiModal] = useState(false);
 
   const showToast = useCallback((type: 'success' | 'error' | 'info', message: string) => {
     setToast({ type, message });
@@ -234,10 +273,12 @@ export default function VoucherDashboard() {
     setRechargeModalPartner(null);
     setAccessModalPartner(null);
     setDetailVoucher(null);
+    setLedgerAuditResult(null);
+    setLedgerPartnerFilterId('ALL');
     loadDashboard(false);
   }, [tenantId, loadDashboard]);
 
-  // Derived KPIs & Lists
+  // Derived KPIs & Lists (com precisão de centavos para consumo parcial e integral)
   const stats = useMemo(() => {
     let totalIssuedVal = 0;
     let totalRedeemedVal = 0;
@@ -246,16 +287,27 @@ export default function VoucherDashboard() {
     let activeCount = 0;
 
     for (const v of vouchers) {
-      const val = Number(v.valor || 0);
+      const origVal = getVoucherOriginalValue(v);
+      const usedVal = getVoucherUsedValue(v);
+      const availVal = getVoucherAvailableBalance(v);
       const st = String(v.status || '').toUpperCase();
+
       if (st !== 'CANCELADO') {
-        totalIssuedVal += val;
+        totalIssuedVal += origVal;
+      } else if (usedVal > 0) {
+        totalIssuedVal += usedVal;
       }
-      if (st === 'RESGATADO' || st === 'UTILIZADO') {
-        totalRedeemedVal += val;
+
+      if (usedVal > 0) {
+        totalRedeemedVal += usedVal;
         totalRedeemedCount++;
-      } else if (['CRIADO', 'DISPONIVEL', 'VISUALIZADO', 'RESERVADO'].includes(st)) {
-        activeVal += val;
+      } else if (st === 'RESGATADO' || st === 'UTILIZADO') {
+        totalRedeemedVal += origVal;
+        totalRedeemedCount++;
+      }
+
+      if (!['RESGATADO', 'UTILIZADO', 'CANCELADO', 'EXPIRADO'].includes(st) && availVal > 0) {
+        activeVal += availVal;
         activeCount++;
       }
     }
@@ -263,7 +315,8 @@ export default function VoucherDashboard() {
     const totalPartnerBalance = partners.reduce((acc, p) => acc + Number(p.saldo_credito || 0), 0);
     const activeMonthlyCount = partners.filter((p) => p.ativo !== false && p.credito_mensal_ativo).length;
     const pendingOrdersCount = creditOrders.filter((o) => o.status === 'PENDENTE').length;
-    const redemptionRate = vouchers.length > 0 ? Math.round((totalRedeemedCount / vouchers.length) * 100) : 0;
+    const redemptionRate =
+      totalIssuedVal > 0 ? Math.round((totalRedeemedVal / totalIssuedVal) * 100) : 0;
 
     return {
       totalIssuedVal,
@@ -293,8 +346,17 @@ export default function VoucherDashboard() {
     const q = searchTerm.trim().toLowerCase();
     return vouchers.filter((v) => {
       const st = String(v.status || '').toUpperCase();
-      if (voucherFilter === 'ATIVOS' && !['CRIADO', 'DISPONIVEL', 'VISUALIZADO', 'RESERVADO'].includes(st)) return false;
-      if (voucherFilter === 'RESGATADOS' && !['RESGATADO', 'UTILIZADO'].includes(st)) return false;
+      const avail = getVoucherAvailableBalance(v);
+      const used = getVoucherUsedValue(v);
+      if (
+        voucherFilter === 'ATIVOS' &&
+        (['RESGATADO', 'UTILIZADO', 'CANCELADO', 'EXPIRADO'].includes(st) || avail <= 0)
+      ) {
+        return false;
+      }
+      if (voucherFilter === 'RESGATADOS' && !(['RESGATADO', 'UTILIZADO', 'PARCIAL'].includes(st) || used > 0)) {
+        return false;
+      }
       if (voucherFilter === 'CANCELADOS' && st !== 'CANCELADO') return false;
 
       if (partnerFilterId === 'DIRECT' && v.empresa_id) return false;
@@ -329,17 +391,39 @@ export default function VoucherDashboard() {
   const filteredEvents = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     return events.filter((ev) => {
-      if (ledgerFilter !== 'ALL' && ev.tipo_operacao !== ledgerFilter) return false;
+      if (!matchesLedgerCategory(ev.tipo_operacao, ledgerFilter)) return false;
+      if (ledgerPartnerFilterId !== 'ALL' && ev.empresa_id !== ledgerPartnerFilterId) return false;
       if (!q) return true;
       return (
         String(ev.tipo_operacao || '').toLowerCase().includes(q) ||
         String(ev.beneficiario_nome || '').toLowerCase().includes(q) ||
         String(ev.empresa_origem || '').toLowerCase().includes(q) ||
         String(ev.voucher_token || '').toLowerCase().includes(q) ||
+        String(ev.referencia_externa || '').toLowerCase().includes(q) ||
+        String(ev.origem_canal || '').toLowerCase().includes(q) ||
         String(ev.motivo || '').toLowerCase().includes(q)
       );
     });
-  }, [events, ledgerFilter, searchTerm]);
+  }, [events, ledgerFilter, ledgerPartnerFilterId, searchTerm]);
+
+  const handleRunLedgerIntegrityAudit = async () => {
+    if (!tenantId) return;
+    setAuditingLedger(true);
+    try {
+      const res = await voucherService.merchantAuditLedgerIntegrity(tenantId);
+      setLedgerAuditResult(res);
+      showToast(
+        res.healthy ? 'success' : 'error',
+        res.healthy
+          ? `Auditoria Bancária Aprovada! ${res.checked_events} eventos verificados com cadeia SHA-256 íntegra e 0 divergências.`
+          : `Atenção: detectada(s) ${res.broken_hashes} quebra(s) de hash ou ${res.partner_discrepancies} divergência(s) de carteira.`
+      );
+    } catch (err: any) {
+      showToast('error', err?.message || 'Erro ao executar auditoria criptográfica do Ledger.');
+    } finally {
+      setAuditingLedger(false);
+    }
+  };
 
   const colabCountByPartner = useMemo(() => {
     const counts = new Map<string, number>();
@@ -561,6 +645,15 @@ export default function VoucherDashboard() {
           </a>
           <button
             type="button"
+            onClick={() => setShowExternalApiModal(true)}
+            className="col-span-2 sm:col-span-1 min-h-[46px] sm:h-11 px-3.5 rounded-2xl sm:rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-xs font-extrabold text-emerald-200 flex items-center justify-center gap-2 active:scale-95 transition-all"
+            title="Chaves de API Externa e Simulador para GastroFood e Totem"
+          >
+            <Code2 className="w-4 h-4 text-emerald-300 shrink-0" />
+            <span>API GastroFood &amp; Totem</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setShowSettingsModal(true)}
             className="col-span-2 sm:col-span-1 min-h-[46px] sm:h-11 px-3.5 rounded-2xl sm:rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-xs font-bold text-slate-200 flex items-center justify-center gap-2 active:scale-95 transition-all"
             title="Configurar WhatsApp Padrão e PIN do Terminal Caixa"
@@ -628,9 +721,16 @@ export default function VoucherDashboard() {
         </div>
       )}
 
-      {/* KPI Cards (2x2 compacto no mobile, 4 colunas no desktop) */}
+      {/* KPI Cards (todos clicáveis com filtro inteligente) */}
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-2.5 sm:gap-3.5">
-        <div className="p-3 sm:p-4 rounded-2xl bg-gradient-to-br from-emerald-500/10 via-white/[0.04] to-transparent border border-emerald-500/20 backdrop-blur-xl min-w-0">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('vouchers');
+            setVoucherFilter('TODOS');
+          }}
+          className="text-left p-3 sm:p-4 rounded-2xl bg-gradient-to-br from-emerald-500/10 via-white/[0.04] to-transparent border border-emerald-500/20 hover:border-emerald-400/50 backdrop-blur-xl min-w-0 transition active:scale-[0.99]"
+        >
           <div className="flex items-center justify-between gap-1 text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-400">
             <span className="truncate">Total Emitido</span>
             <Ticket className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-400 shrink-0" />
@@ -639,29 +739,47 @@ export default function VoucherDashboard() {
           <div className="mt-0.5 sm:mt-1 text-[11px] sm:text-xs text-slate-400 truncate">
             {vouchers.length} voucher(es) • {partners.length} parceira(s)
           </div>
-        </div>
+        </button>
 
-        <div className="p-3 sm:p-4 rounded-2xl bg-gradient-to-br from-cyan-500/10 via-white/[0.04] to-transparent border border-cyan-500/20 backdrop-blur-xl min-w-0">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('vouchers');
+            setVoucherFilter('RESGATADOS');
+          }}
+          className="text-left p-3 sm:p-4 rounded-2xl bg-gradient-to-br from-cyan-500/10 via-white/[0.04] to-transparent border border-cyan-500/20 hover:border-cyan-400/50 backdrop-blur-xl min-w-0 transition active:scale-[0.99]"
+        >
           <div className="flex items-center justify-between gap-1 text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-400">
             <span className="truncate">Total Resgatado</span>
             <DollarSign className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-cyan-400 shrink-0" />
           </div>
           <div className="mt-1.5 sm:mt-2 text-lg sm:text-2xl font-black text-emerald-400 truncate">{formatBRL(stats.totalRedeemedVal)}</div>
           <div className="mt-0.5 sm:mt-1 text-[11px] sm:text-xs text-slate-400 truncate">
-            {stats.totalRedeemedCount} baixa(s) • Taxa {stats.redemptionRate}%
+            {stats.totalRedeemedCount} uso(s) • Taxa {stats.redemptionRate}%
           </div>
-        </div>
+        </button>
 
-        <div className="p-3 sm:p-4 rounded-2xl bg-gradient-to-br from-amber-500/10 via-white/[0.04] to-transparent border border-amber-500/20 backdrop-blur-xl min-w-0">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('vouchers');
+            setVoucherFilter('ATIVOS');
+          }}
+          className="text-left p-3 sm:p-4 rounded-2xl bg-gradient-to-br from-amber-500/10 via-white/[0.04] to-transparent border border-amber-500/20 hover:border-amber-400/50 backdrop-blur-xl min-w-0 transition active:scale-[0.99]"
+        >
           <div className="flex items-center justify-between gap-1 text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-400">
             <span className="truncate">Em Circulação</span>
             <Clock className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-amber-400 shrink-0" />
           </div>
           <div className="mt-1.5 sm:mt-2 text-lg sm:text-2xl font-black text-amber-300 truncate">{formatBRL(stats.activeVal)}</div>
-          <div className="mt-0.5 sm:mt-1 text-[11px] sm:text-xs text-slate-400 truncate">{stats.activeCount} disponíveis no caixa</div>
-        </div>
+          <div className="mt-0.5 sm:mt-1 text-[11px] sm:text-xs text-slate-400 truncate">{stats.activeCount} com saldo ativo</div>
+        </button>
 
-        <div className="p-3 sm:p-4 rounded-2xl bg-gradient-to-br from-indigo-500/10 via-white/[0.04] to-transparent border border-indigo-500/20 backdrop-blur-xl min-w-0">
+        <button
+          type="button"
+          onClick={() => setActiveTab('empresas')}
+          className="text-left p-3 sm:p-4 rounded-2xl bg-gradient-to-br from-indigo-500/10 via-white/[0.04] to-transparent border border-indigo-500/20 hover:border-indigo-400/50 backdrop-blur-xl min-w-0 transition active:scale-[0.99]"
+        >
           <div className="flex items-center justify-between gap-1 text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-400">
             <span className="truncate">Carteira B2B</span>
             <Building2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-indigo-400 shrink-0" />
@@ -670,7 +788,7 @@ export default function VoucherDashboard() {
           <div className="mt-0.5 sm:mt-1 text-[11px] sm:text-xs text-slate-400 truncate">
             {stats.activeMonthlyCount} plano(s) • {connectedInstances.length} WhatsApp
           </div>
-        </div>
+        </button>
       </div>
 
       {/* Navigation Tabs + Refresh (faixa horizontal deslizável no mobile, flex-wrap no desktop) */}
@@ -953,9 +1071,21 @@ export default function VoucherDashboard() {
                             </div>
                           </div>
 
-                          <div className="flex items-center justify-between md:justify-end gap-3 shrink-0 pl-7 md:pl-0">
+                           <div className="flex items-center justify-between md:justify-end gap-3 shrink-0 pl-7 md:pl-0">
                             <div className="text-left md:text-right">
-                              <div className="text-base font-black text-emerald-300">{formatBRL(v.valor)}</div>
+                              <div className="text-base font-black text-emerald-300">
+                                {formatBRL(
+                                  ['RESGATADO', 'UTILIZADO', 'CANCELADO'].includes(stUpper)
+                                    ? getVoucherOriginalValue(v)
+                                    : getVoucherAvailableBalance(v)
+                                )}
+                              </div>
+                              {(stUpper === 'PARCIAL' ||
+                                (getVoucherUsedValue(v) > 0 && getVoucherAvailableBalance(v) > 0)) && (
+                                <div className="text-[10px] font-bold text-amber-300">
+                                  de {formatBRL(getVoucherOriginalValue(v))} (usado {formatBRL(getVoucherUsedValue(v))})
+                                </div>
+                              )}
                               {v.campanha_nome && (
                                 <div className="text-[10px] text-amber-300/90 truncate max-w-[140px]">
                                   {v.campanha_nome}
@@ -1090,8 +1220,20 @@ export default function VoucherDashboard() {
                           </div>
                         </div>
 
-                        {/* Contract Pills */}
+                        {/* Contract & Google Security Pills */}
                         <div className="flex flex-wrap gap-2">
+                          {p.google_email ? (
+                            <span className="px-2.5 py-1 rounded-xl bg-cyan-500/15 border border-cyan-400/30 text-[11px] font-bold text-cyan-200 flex items-center gap-1.5">
+                              <ShieldCheck className="w-3.5 h-3.5 text-cyan-300" />
+                              Google Verificado: {p.google_email}
+                            </span>
+                          ) : p.exigir_vinculo_google !== false ? (
+                            <span className="px-2.5 py-1 rounded-xl bg-amber-500/10 border border-amber-400/25 text-[11px] font-semibold text-amber-200 flex items-center gap-1.5">
+                              <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
+                              1º Acesso Pendente (Exige Conta Google)
+                            </span>
+                          ) : null}
+
                           {p.credito_mensal_ativo ? (
                             <span className="px-2.5 py-1 rounded-xl bg-emerald-500/10 border border-emerald-400/25 text-[11px] font-semibold text-emerald-200 flex items-center gap-1.5">
                               <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />
@@ -1114,6 +1256,18 @@ export default function VoucherDashboard() {
                               Compra no portal desativada
                             </span>
                           )}
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLedgerPartnerFilterId(p.id);
+                              setLedgerFilter('ALL');
+                              setActiveTab('auditoria');
+                            }}
+                            className="px-2.5 py-1 rounded-xl bg-white/5 hover:bg-white/15 border border-white/15 text-[11px] font-semibold text-slate-200 flex items-center gap-1 transition"
+                          >
+                            <History className="w-3 h-3 text-emerald-300" /> Ver Extrato
+                          </button>
                         </div>
 
                         {/* Actions Grid */}
@@ -1391,36 +1545,104 @@ export default function VoucherDashboard() {
           )}
 
           {/* ============================================================== */}
-          {/* TAB 5: EXTRATO / LEDGER AUDITÁVEL */}
+          {/* TAB 5: EXTRATO / LEDGER BANCÁRIO AUDITÁVEL (SHA-256) */}
           {/* ============================================================== */}
           {activeTab === 'auditoria' && (
             <div className="space-y-4">
-              <div className="flex flex-col sm:flex-row gap-3">
+              <div className="flex flex-col lg:flex-row gap-3">
                 <div className="relative flex-1">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
                   <input
                     type="text"
                     value={searchTerm}
                     onChange={(e) => setSearchTerm(e.target.value)}
-                    placeholder="Filtrar extrato por operação, token, beneficiário ou motivo..."
+                    placeholder="Filtrar extrato por operação, token, pedido externo, beneficiário ou motivo..."
                     className="w-full h-11 pl-10 pr-4 rounded-xl bg-white/[0.04] border border-white/15 text-sm text-white"
                   />
                 </div>
+
+                <select
+                  value={ledgerPartnerFilterId}
+                  onChange={(e) => setLedgerPartnerFilterId(e.target.value)}
+                  className="h-11 px-3.5 rounded-xl bg-slate-900 border border-white/15 text-xs font-semibold text-white"
+                >
+                  <option value="ALL">Todas as Empresas Parceiras</option>
+                  {partners.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.nome_fantasia || p.razao_social}
+                    </option>
+                  ))}
+                </select>
+
                 <select
                   value={ledgerFilter}
                   onChange={(e) => setLedgerFilter(e.target.value)}
                   className="h-11 px-3.5 rounded-xl bg-slate-900 border border-white/15 text-xs font-semibold text-white"
                 >
                   <option value="ALL">Todas as Operações</option>
-                  <option value="EMISSAO">Emissões</option>
-                  <option value="RESGATE">Resgates no Caixa</option>
-                  <option value="RECARGA_CREDITO">Recargas Manuais / Vendas</option>
+                  <option value="EMISSAO">Emissões de Vouchers</option>
+                  <option value="RESGATE">Resgates &amp; Consumos (Caixa / GastroFood / Totem)</option>
+                  <option value="CONSUMO_PARCIAL">Somente Consumos Parciais</option>
+                  <option value="RECARGA_CREDITO">Créditos Iniciais &amp; Recargas</option>
                   <option value="RENOVACAO_MENSAL">Renovações Mensais</option>
                   <option value="COMPRA_CREDITO_APROVADA">Compras B2B Aprovadas</option>
-                  <option value="CANCELAMENTO_ESTORNO">Cancelamentos & Estornos</option>
+                  <option value="CANCELAMENTO_ESTORNO">Cancelamentos &amp; Estornos</option>
+                  <option value="SEGURANCA_GOOGLE">Segurança &amp; Vínculo Google</option>
                   <option value="WHATSAPP_ENVIADO">Envios WhatsApp</option>
                 </select>
+
+                <button
+                  type="button"
+                  disabled={auditingLedger}
+                  onClick={handleRunLedgerIntegrityAudit}
+                  className="h-11 px-4 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200 text-xs font-extrabold flex items-center justify-center gap-2 shrink-0 disabled:opacity-50"
+                >
+                  {auditingLedger ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4 text-emerald-300" />
+                  )}
+                  Auditar Integridade (SHA-256)
+                </button>
               </div>
+
+              {ledgerAuditResult && (
+                <div
+                  className={`p-4 rounded-2xl border space-y-2 text-xs ${
+                    ledgerAuditResult.healthy
+                      ? 'bg-emerald-950/60 border-emerald-400/40 text-emerald-100'
+                      : 'bg-rose-950/70 border-rose-400/40 text-rose-100'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-extrabold text-sm flex items-center gap-2">
+                      <ShieldCheck
+                        className={`w-5 h-5 ${ledgerAuditResult.healthy ? 'text-emerald-400' : 'text-rose-400'}`}
+                      />
+                      {ledgerAuditResult.healthy
+                        ? 'Ledger Bancário 100% Íntegro — Cadeia SHA-256 e Saldos Validados'
+                        : 'Divergência Detectada na Auditoria Criptográfica'}
+                    </div>
+                    <span className="font-mono text-[11px] text-cyan-300">
+                      Head SHA-256: {String(ledgerAuditResult.head_hash || '').slice(0, 18)}...
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-x-5 gap-y-1 text-slate-300">
+                    <span>
+                      Eventos encadeados auditados: <strong>{ledgerAuditResult.checked_events}</strong>
+                    </span>
+                    <span>
+                      Quebras de hash: <strong>{ledgerAuditResult.broken_hashes}</strong>
+                    </span>
+                    <span>
+                      Anomalias de voucher: <strong>{ledgerAuditResult.voucher_anomalies}</strong>
+                    </span>
+                    <span>
+                      Divergências de carteira B2B: <strong>{ledgerAuditResult.partner_discrepancies}</strong>
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {filteredEvents.length === 0 ? (
                 <div className="p-10 rounded-3xl bg-white/[0.03] border border-white/10 text-center text-sm text-slate-400">
@@ -1430,11 +1652,24 @@ export default function VoucherDashboard() {
                 <div className="divide-y divide-white/10 rounded-2xl border border-white/10 bg-white/[0.02] overflow-hidden">
                   {filteredEvents.map((ev) => (
                     <div key={ev.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div className="space-y-0.5 min-w-0">
+                      <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
+                          {ev.ledger_seq && (
+                            <span className="font-mono text-[10px] text-slate-400">#{ev.ledger_seq}</span>
+                          )}
                           <span className="px-2 py-0.5 rounded-lg bg-white/10 text-[10px] font-bold uppercase text-cyan-200">
                             {ev.tipo_operacao}
                           </span>
+                          {ev.origem_canal && ev.origem_canal !== 'SISTEMA' && (
+                            <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-400/25 text-[10px] font-bold uppercase text-emerald-200">
+                              {ev.origem_canal}
+                            </span>
+                          )}
+                          {ev.referencia_externa && (
+                            <span className="px-2 py-0.5 rounded-lg bg-amber-500/15 text-[10px] font-mono text-amber-200">
+                              Pedido #{ev.referencia_externa}
+                            </span>
+                          )}
                           {ev.empresa_origem && (
                             <span className="text-xs font-semibold text-white">{ev.empresa_origem}</span>
                           )}
@@ -1442,7 +1677,7 @@ export default function VoucherDashboard() {
                             <span className="text-xs text-slate-300">• {ev.beneficiario_nome}</span>
                           )}
                           {ev.voucher_token && (
-                            <span className="text-[11px] font-mono text-slate-400">{ev.voucher_token}</span>
+                            <span className="text-[11px] font-mono text-emerald-300">{ev.voucher_token}</span>
                           )}
                         </div>
                         <div className="text-xs text-slate-400">
@@ -1452,9 +1687,25 @@ export default function VoucherDashboard() {
                             : '-'}
                           {ev.usuario_responsavel ? ` • por ${ev.usuario_responsavel}` : ''}
                         </div>
+                        {(ev.hash_transacao || ev.saldo_posterior != null) && (
+                          <div className="text-[10px] font-mono text-slate-500 flex flex-wrap gap-x-3">
+                            {ev.saldo_anterior != null && ev.saldo_posterior != null && (
+                              <span>
+                                Saldo: {formatBRL(ev.saldo_anterior)} ➔ {formatBRL(ev.saldo_posterior)}
+                              </span>
+                            )}
+                            {ev.hash_transacao && <span>SHA-256: {ev.hash_transacao.slice(0, 16)}...</span>}
+                          </div>
+                        )}
                       </div>
-                      <div className="text-sm font-black text-emerald-300 shrink-0">
-                        {Number(ev.valor || 0) > 0 ? formatBRL(ev.valor) : '—'}
+                      <div
+                        className={`text-sm font-black shrink-0 ${
+                          ev.natureza === 'DEBITO' ? 'text-amber-300' : 'text-emerald-300'
+                        }`}
+                      >
+                        {Number(ev.valor || 0) > 0
+                          ? `${ev.natureza === 'DEBITO' ? '-' : '+'}${formatBRL(ev.valor)}`
+                          : '—'}
                       </div>
                     </div>
                   ))}
@@ -1565,6 +1816,16 @@ export default function VoucherDashboard() {
         store={storeProfile}
         instances={instances}
         onSaved={() => loadDashboard(true)}
+        onToast={showToast}
+      />
+
+      <VoucherExternalApiModal
+        isOpen={showExternalApiModal}
+        onClose={() => setShowExternalApiModal(false)}
+        tenantId={tenantId}
+        storeName={storeProfile?.name || currentTenantName}
+        vouchers={vouchers}
+        onRefreshDashboard={() => loadDashboard(true)}
         onToast={showToast}
       />
       </div>

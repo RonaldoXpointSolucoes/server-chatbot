@@ -51,8 +51,10 @@ import { CashRuleRow, type CashSessionRow } from '../../services/cashReconciliat
 import { filterVisibleFormulaRules } from '../../utils/cashFilePasswordHelper.mjs';
 import {
   DEFAULT_FORMULA_CONFIG,
+  OPERATIONAL_DAY_CUTOFF_SEC,
   evaluateNonPdvTransferCandidate,
-  extractOfxOriginPattern
+  extractOfxOriginPattern,
+  resolveOperationalRolloverCutoffSec
 } from '../../utils/cashFormulaRules.mjs';
 import { formatReopenedTableAudit } from '../../utils/cashOperationItemsHelper.mjs';
 import {
@@ -311,14 +313,10 @@ export function CashReconciliationWorkbench({
   const effectiveCloseSec = Number.isFinite(rulesConfig?.businessCloseHourSec)
     ? Number(rulesConfig?.businessCloseHourSec)
     : DEFAULT_FORMULA_CONFIG.businessCloseHourSec;
-  const effectiveRolloverSec =
-    rulesConfig?.midnightRolloverSec !== null &&
-    rulesConfig?.midnightRolloverSec !== undefined &&
-    Number.isFinite(Number(rulesConfig?.midnightRolloverSec))
-      ? Number(rulesConfig?.midnightRolloverSec)
-      : effectiveOpenSec === 0
-        ? 0
-        : Math.max(Math.round(5.5 * 3600), effectiveOpenSec - 30 * 60);
+  const effectiveRolloverSec = resolveOperationalRolloverCutoffSec({
+    businessOpenHourSec: effectiveOpenSec,
+    midnightRolloverSec: rulesConfig?.midnightRolloverSec
+  });
 
   const secToHHMM = (sec: number) => {
     const safe = Math.max(0, Math.min(24 * 3600 - 60, Math.round(sec)));
@@ -335,7 +333,7 @@ export function CashReconciliationWorkbench({
   const [is24hStore, setIs24hStore] = useState<boolean>(effectiveOpenSec === 0);
   const [openTimeInput, setOpenTimeInput] = useState<string>(secToHHMM(effectiveOpenSec || 8 * 3600));
   const [closeTimeInput, setCloseTimeInput] = useState<string>(secToHHMM(effectiveCloseSec || 23 * 3600 + 59 * 60));
-  const [rolloverTimeInput, setRolloverTimeInput] = useState<string>(secToHHMM(effectiveRolloverSec || Math.round(7.5 * 3600)));
+  const [rolloverTimeInput, setRolloverTimeInput] = useState<string>(secToHHMM(effectiveRolloverSec || OPERATIONAL_DAY_CUTOFF_SEC));
   const [isSavingHours, setIsSavingHours] = useState<boolean>(false);
 
   useEffect(() => {
@@ -2140,7 +2138,7 @@ export function CashReconciliationWorkbench({
                       <CalendarClock size={14} /> Horário do Estabelecimento & Regra de Madrugada Bancária (D+1)
                     </h4>
                     <p className="text-[11px] text-slate-600 dark:text-[#aebac1] mt-0.5">
-                      Define a janela impossível de madrugada do dia seguinte antes da abertura (ex.: se a loja abre às <strong>08:00</strong>, entradas do banco em D+1 entre <strong>00:00</strong> e <strong>07:30</strong> são sugeridas como vendas deste movimento).
+                      Ponto base oficial das <strong>05:00</strong>: entradas bancárias em D+1 antes das <strong>05:00</strong> (<strong>00:00 às 04:59</strong>) são tratadas como virada/madrugada do movimento anterior; lançamentos a partir das <strong>05:00</strong> pertencem obrigatoriamente ao dia atual.
                     </p>
                   </div>
                   <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-[#d1d7db] cursor-pointer select-none">
@@ -2167,7 +2165,7 @@ export function CashReconciliationWorkbench({
                         const val = e.target.value;
                         setOpenTimeInput(val);
                         const nextOpen = hhmmToSec(val);
-                        const suggestedRoll = Math.max(Math.round(5.5 * 3600), nextOpen - 30 * 60);
+                        const suggestedRoll = Math.min(OPERATIONAL_DAY_CUTOFF_SEC, nextOpen);
                         setRolloverTimeInput(secToHHMM(suggestedRoll));
                       }}
                       className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-xs text-slate-800 dark:text-white disabled:opacity-40"
@@ -2206,7 +2204,12 @@ export function CashReconciliationWorkbench({
                         await onSaveBusinessHours({
                           businessOpenHourSec: is24hStore ? 0 : hhmmToSec(openTimeInput),
                           businessCloseHourSec: is24hStore ? 24 * 3600 : hhmmToSec(closeTimeInput),
-                          midnightRolloverSec: is24hStore ? 0 : hhmmToSec(rolloverTimeInput)
+                          midnightRolloverSec: is24hStore
+                            ? 0
+                            : resolveOperationalRolloverCutoffSec({
+                                businessOpenHourSec: hhmmToSec(openTimeInput),
+                                midnightRolloverSec: hhmmToSec(rolloverTimeInput)
+                              })
                         });
                       } finally {
                         setIsSavingHours(false);

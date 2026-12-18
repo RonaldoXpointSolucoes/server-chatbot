@@ -601,6 +601,7 @@ export const PartnerAccessModal: React.FC<PartnerAccessModalProps> = ({
   const [plainPassword, setPlainPassword] = useState<string>('');
   const [customPassword, setCustomPassword] = useState<string>('');
   const [resetting, setResetting] = useState(false);
+  const [resettingGoogle, setResettingGoogle] = useState(false);
   const [sendingWhatsApp, setSendingWhatsApp] = useState(false);
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -680,12 +681,43 @@ export const PartnerAccessModal: React.FC<PartnerAccessModalProps> = ({
     }
   };
 
+  const handleResetGoogleLink = async (requireGoogle = true) => {
+    if (
+      partner.google_email &&
+      !window.confirm(
+        `Desvincular a Conta Google "${partner.google_email}" e reabrir o 1º acesso para um novo responsável de RH desta empresa?`
+      )
+    ) {
+      return;
+    }
+    setResettingGoogle(true);
+    try {
+      await voucherService.merchantResetPartnerGoogle(tenantId, partner.id, requireGoogle);
+      onToast(
+        'success',
+        requireGoogle
+          ? 'Vínculo Google resetado! No próximo acesso com senha, o novo responsável poderá vincular a Conta Google dele.'
+          : 'Exigência de vínculo Google atualizada para esta empresa.'
+      );
+      await onRefresh();
+    } catch (err: any) {
+      onToast('error', err?.message || 'Erro ao redefinir vínculo Google.');
+    } finally {
+      setResettingGoogle(false);
+    }
+  };
+
   const fullInviteText = [
     `Portal B2B de Vouchers — ${storeName}`,
     `Empresa: ${partner.nome_fantasia || partner.razao_social}`,
     `Link de Acesso: ${portalUrl}`,
-    `Usuário: ${partner.login_usuario || '(não definido)'}`,
-    plainPassword ? `Senha: ${plainPassword}` : 'Senha: (utilize a senha informada anteriormente ou gere uma nova no painel)',
+    `Usuário (1º Acesso): ${partner.login_usuario || '(não definido)'}`,
+    plainPassword
+      ? `Senha Inicial: ${plainPassword}`
+      : 'Senha Inicial: (utilize a senha informada anteriormente ou gere uma nova no painel)',
+    partner.google_email
+      ? `Segurança Google Ativa: ${partner.google_email} (entre em 1 clique com sua Conta Google)`
+      : 'Segurança Bancária: No 1º acesso você vinculará sua Conta Google oficial em 1 clique.',
     `Saldo atual: ${formatBRL(partner.saldo_credito)}`
   ].join('\n');
 
@@ -720,6 +752,83 @@ export const PartnerAccessModal: React.FC<PartnerAccessModalProps> = ({
               As senhas são armazenadas exclusivamente com hash criptográfico (bcrypt). Gere uma nova senha abaixo se
               precisar visualizar ou reenviar para o RH da empresa.
             </span>
+          </div>
+
+          {/* Segurança Google OAuth (Blindagem de 2º Estágio após 1º Acesso) */}
+          <div
+            className={`p-4 rounded-2xl border space-y-3 ${
+              partner.google_email
+                ? 'bg-emerald-500/[0.08] border-emerald-400/35'
+                : 'bg-amber-500/[0.07] border-amber-400/30'
+            }`}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5 text-white">
+                  <ShieldCheck
+                    className={`w-4 h-4 ${partner.google_email ? 'text-emerald-400' : 'text-amber-300'}`}
+                  />
+                  Autenticação Google Obrigatória (Pós-1º Acesso)
+                </div>
+                <p className="text-xs text-slate-300">
+                  {partner.google_email ? (
+                    <>
+                      Protegido por Conta Google verificada:{' '}
+                      <strong className="text-emerald-300 font-mono">{partner.google_email}</strong>
+                      {partner.google_linked_at
+                        ? ` (desde ${new Date(partner.google_linked_at).toLocaleDateString('pt-BR')})`
+                        : ''}
+                    </>
+                  ) : partner.exigir_vinculo_google !== false ? (
+                    <>
+                      Aguardando 1º acesso com usuário e senha para vincular a <strong>Conta Google oficial</strong> do
+                      responsável.
+                    </>
+                  ) : (
+                    <>Vínculo Google marcado como opcional para esta empresa.</>
+                  )}
+                </p>
+              </div>
+
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                  partner.google_email
+                    ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40'
+                    : 'bg-amber-500/25 text-amber-200 border border-amber-400/40'
+                }`}
+              >
+                {partner.google_email ? 'Google Verificado' : '1º Acesso Pendente'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/10">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={partner.exigir_vinculo_google !== false}
+                  disabled={resettingGoogle}
+                  onChange={(e) => handleResetGoogleLink(e.target.checked)}
+                  className="w-4 h-4 rounded accent-emerald-500"
+                />
+                Exigir Conta Google após 1º acesso
+              </label>
+
+              {partner.google_email && (
+                <button
+                  type="button"
+                  disabled={resettingGoogle}
+                  onClick={() => handleResetGoogleLink(true)}
+                  className="h-9 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-amber-200 text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {resettingGoogle ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  Resetar Vínculo Google (Trocar RH)
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Link do Portal */}

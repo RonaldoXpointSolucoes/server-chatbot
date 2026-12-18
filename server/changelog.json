@@ -1,6 +1,7 @@
 {
-  "version": "8.5.5",
+  "version": "8.6.3",
   "changelog": [
+    "🧠 Memória 360º do Cliente, PIX Confiável (>2 Pedidos c/ Impressora Térmica) & Voucher Core Bancário v3 (v8.6.3): Reconhecimento automático de hábitos de compra (talheres descartáveis, entrega vs. retirada e múltiplos endereços rotulados), validação e liberação instantânea de comprovante PIX para Super Clientes (>2 pedidos) direto para a cozinha com cupom térmico no caixa sem pausar a IA, sincronização 360º GastroFood/WhatsApp na Ficha do Contato e Core Bancário de Vouchers v3 com Ledger SHA-256, 1º acesso Google OAuth e API externa GastroFood/Totem",
     "🛡️ Estabilidade Multimodal, Baileys LID/SenderKey & HybridRAG 111k+ Chunks (v8.5.5): Correção do payload JSON v1beta no DocumentAnalyzer (fim do HTTP 400 em PDFs), portabilidade definitiva do fallback LID↔PN de grupos (skmsg) para os fontes TypeScript do baileys-core compilados no Docker, limite HNSW max_scan_tuples + query FTS enxuta contra statement timeout no HybridRAG e backoff progressivo (1h→24h) para polling externo inválido no API Gateway",
     "🛡️ Blindagem Anti-Duplicação de Mensagens Outbound (v8.5.2): Idempotência ponta a ponta por clientMessageId, coalescência single-flight no /invoke, janela de graça de 8s para reconciliação de envios Fast-Path tardios, bloqueio de retries POST sem on_conflict e supressão de duplicatas no QueueProcessor",
     "🛡️ Refinamento do EventBuffer Watchdog & Sincronização de Catálogo GastroFood por Tenant: Eliminação de falsos alertas WARN em lotes transitórios do Baileys (atuação silenciosa apenas >60s) e correção de escopo tenant_id/colunas reais em cardapio_produtos",

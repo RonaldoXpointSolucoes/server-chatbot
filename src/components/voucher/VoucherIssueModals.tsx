@@ -35,6 +35,9 @@ import {
 import {
   formatBRL,
   formatPhoneDisplay,
+  getVoucherAvailableBalance,
+  getVoucherOriginalValue,
+  getVoucherUsedValue,
   isInstanceConnected,
   normalizePhoneDigits,
   parseColaboradoresCsv,
@@ -1054,8 +1057,16 @@ export const VoucherDetailModal: React.FC<VoucherDetailModalProps> = ({
   };
 
   const statusUpper = String(voucher.status || '').toUpperCase();
-  const canCancel = statusUpper !== 'RESGATADO' && statusUpper !== 'CANCELADO' && statusUpper !== 'UTILIZADO';
-  const canReactivate = statusUpper === 'CANCELADO';
+  const origVal = getVoucherOriginalValue(voucher);
+  const usedVal = getVoucherUsedValue(voucher);
+  const availVal = getVoucherAvailableBalance(voucher);
+  const isPartial = statusUpper === 'PARCIAL' || (usedVal > 0 && availVal > 0);
+  const canCancel =
+    statusUpper !== 'RESGATADO' &&
+    statusUpper !== 'CANCELADO' &&
+    statusUpper !== 'UTILIZADO' &&
+    availVal > 0;
+  const canReactivate = statusUpper === 'CANCELADO' && origVal - usedVal > 0;
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4">
@@ -1087,7 +1098,14 @@ export const VoucherDetailModal: React.FC<VoucherDetailModalProps> = ({
             <div className="mt-3 text-xs font-mono font-bold tracking-widest text-slate-700">
               {voucher.public_token}
             </div>
-            <div className="mt-1 text-2xl font-black text-emerald-700">{formatBRL(voucher.valor)}</div>
+            <div className="mt-1 text-2xl font-black text-emerald-700">
+              {formatBRL(statusUpper === 'RESGATADO' || statusUpper === 'CANCELADO' ? origVal : availVal)}
+            </div>
+            {isPartial && (
+              <div className="text-xs font-bold text-amber-700 mt-0.5">
+                Saldo disponível de {formatBRL(origVal)} (já utilizado: {formatBRL(usedVal)})
+              </div>
+            )}
             <div className="text-[11px] font-semibold uppercase text-slate-500 mt-0.5">
               Status: {voucher.status} • Validade:{' '}
               {voucher.validade_fim ? new Date(voucher.validade_fim).toLocaleDateString('pt-BR') : '-'}
@@ -1159,7 +1177,7 @@ export const VoucherDetailModal: React.FC<VoucherDetailModalProps> = ({
                 >
                   {toggling ? <Loader2 className="w-4 h-4 animate-spin" /> : <Ban className="w-4 h-4" />}
                   {voucher.empresa_id
-                    ? `Cancelar Voucher & Estornar ${formatBRL(voucher.valor)} para Parceira`
+                    ? `Cancelar Voucher & Estornar Saldo (${formatBRL(availVal)}) p/ Parceira`
                     : 'Cancelar Voucher'}
                 </button>
               )}

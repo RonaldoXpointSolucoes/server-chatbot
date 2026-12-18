@@ -4,8 +4,10 @@
 import { addDaysIso, parseMesasTransferidasEntry, parseMoneyToCents } from './cashFileParsers.mjs';
 import {
   DEFAULT_FORMULA_CONFIG,
+  OPERATIONAL_DAY_CUTOFF_SEC,
   classifyOfxCredit,
   evaluateNonPdvTransferCandidate,
+  isC6PayUtcNightShiftRow,
   normalizePdvPayment
 } from './cashFormulaRules.mjs';
 import {
@@ -53,7 +55,16 @@ function compactParsedFileForClosingPeriod(file, referenceDate, periodDiag) {
   const resolveCompactRowDate = (r) => {
     const dt = String(r?.dateStr || '');
     if (!ISO_DATE_RE.test(dt)) return '';
-    if (isSingleDayC6Virada && dt !== origStart && Number(r?.secondsOfDay || 0) >= 6 * 3600) {
+    const rowHasTime = r?.hasTime !== undefined ? Boolean(r.hasTime) : Boolean(r?.timeStr);
+    if (
+      isSingleDayC6Virada &&
+      isC6PayUtcNightShiftRow({
+        reportSingleDay: origStart,
+        dateStr: dt,
+        hasTime: rowHasTime,
+        secondsOfDay: r?.secondsOfDay
+      })
+    ) {
       return origStart;
     }
     return dt;
@@ -682,7 +693,7 @@ export function filterAndSortDetailItems(
     if (sourceFilter && sourceFilter !== 'all') {
       if (String(it.source || '').toLowerCase() !== String(sourceFilter).toLowerCase()) return false;
     }
-    if (onlyMadrugada && Number(it.secondsOfDay || 0) >= 6 * 3600) return false;
+    if (onlyMadrugada && Number(it.secondsOfDay || 0) >= OPERATIONAL_DAY_CUTOFF_SEC) return false;
     if (onlyWithCandidate && candidateMap && !candidateMap.has(it.id)) return false;
     if (qLower) {
       const hay = `${it.description || ''} ${it.referenceCode || ''} ${it.operatorName || ''} ${it.terminalName || ''} ${it.source || ''} ${it.timeStr || ''} ${(Number(it.amountCents || 0) / 100).toFixed(2)} ${(Number(it.amountCents || 0) / 100).toFixed(2).replace('.', ',')}`.toLowerCase();

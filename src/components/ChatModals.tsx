@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { AlertCircle, AlertTriangle, Edit2, Trash2, X, User, Users, Phone, Mail, FileText, MapPin, Search, Loader2, ShieldAlert, UserMinus, CheckCircle2, Tag, Check, Clock, CalendarDays, MessageSquare, MessageSquarePlus, Building2, Copy, Building, CircleDollarSign, ExternalLink, CalendarClock, RefreshCw, Pencil, ChevronDown, ChevronUp, Plus, BrainCircuit, FolderCheck, Frown, Smile, Activity, TrendingUp, MoreVertical, Inbox, Ticket, Sparkles, CheckSquare, History, LayoutGrid } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Edit2, Trash2, X, User, Users, Phone, Mail, FileText, MapPin, Search, Loader2, ShieldAlert, UserMinus, CheckCircle2, Tag, Check, Clock, CalendarDays, MessageSquare, MessageSquarePlus, Building2, Copy, Building, CircleDollarSign, ExternalLink, CalendarClock, RefreshCw, Pencil, ChevronDown, ChevronUp, Plus, BrainCircuit, FolderCheck, Frown, Smile, Activity, TrendingUp, MoreVertical, Inbox, Ticket, Sparkles, CheckSquare, History, LayoutGrid, Star, ShoppingBag, Utensils, Truck, ShieldCheck, Award } from 'lucide-react';
 import { useChatStore } from '../store/chatStore';
 import { cn } from '../lib/utils';
 import { formatDocumentNumber } from '../utils/format';
 import { geminiService, sanitizeChecklistItems } from '../services/geminiService';
 import { isContactDefinitivelyPaused, shouldPreserveHumanAiPauseOnResolve } from '../utils/aiPause.mjs';
 import { shouldResetModalForm } from '../utils/realtimeEditStability.mjs';
+import { CustomerProfile360, computeClientLoyaltySummary, syncContactProfile360 } from '../utils/customerProfileSync';
 
 interface BaseModalProps {
   isOpen: boolean;
@@ -41,7 +42,8 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
     company_ids: [] as string[],
     tags: [] as string[],
     addresses: [] as any[],
-    id_gastro_food: ''
+    id_gastro_food: '',
+    customer_profile: {} as CustomerProfile360
   });
 
   const [companies, setCompanies] = useState<any[]>([]);
@@ -50,6 +52,9 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
   const [docFeedback, setDocFeedback] = useState<string | null>(null);
   const [isSearchingCep, setIsSearchingCep] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isSyncingProfile, setIsSyncingProfile] = useState(false);
+  const [newPrepPreference, setNewPrepPreference] = useState('');
+  const [newFavoriteItem, setNewFavoriteItem] = useState('');
 
   const [isCompanySearchOpen, setIsCompanySearchOpen] = useState(false);
   const [companySearchQuery, setCompanySearchQuery] = useState('');
@@ -83,7 +88,9 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
     if (contactData && isOpen) {
       let initialAddresses = [] as any[];
       if (Array.isArray(contactData.addresses) && contactData.addresses.length > 0) {
-        initialAddresses = contactData.addresses.map((addr: any) => ({
+        initialAddresses = contactData.addresses.map((addr: any, idx: number) => ({
+          label: addr.label || (idx === 0 ? 'Principal' : `Endereço ${idx + 1}`),
+          id_endereco: addr.id_endereco || addr.IdEndereco || '',
           cep: addr.cep || '',
           street: addr.street || addr.address_street || '',
           number: addr.number || addr.address_number || '',
@@ -100,6 +107,8 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
         }));
       } else {
         initialAddresses = [{
+          label: 'Principal',
+          id_endereco: '',
           cep: contactData.cep || '',
           street: contactData.address_street || '',
           number: contactData.address_number || '',
@@ -154,8 +163,13 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
         company_ids: contactData.company_ids || [],
         tags: contactData.tags || [],
         addresses: initialAddresses,
-        id_gastro_food: contactData.id_gastro_food || contactData.idGastroFood || ''
+        id_gastro_food: contactData.id_gastro_food || contactData.idGastroFood || '',
+        customer_profile: (contactData.customer_profile && typeof contactData.customer_profile === 'object')
+          ? contactData.customer_profile
+          : {}
       });
+      setNewPrepPreference('');
+      setNewFavoriteItem('');
       setIsCompanySearchOpen(false);
       setCompanySearchQuery('');
       setIsGroupSearchOpen(false);
@@ -229,6 +243,78 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
     };
     if (isOpen) fetchCompanies();
   }, [isOpen]);
+
+  const handleSyncCustomerProfile = async (silent = false) => {
+    const tenantId = localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id') || contactData?.tenant_id;
+    if (!tenantId || !contactData?.id) return;
+    setIsSyncingProfile(true);
+    try {
+      const syncedContact = await syncContactProfile360(contactData.id, tenantId);
+      if (syncedContact) {
+        const syncedAddresses = Array.isArray(syncedContact.addresses) && syncedContact.addresses.length > 0
+          ? syncedContact.addresses.map((addr: any, idx: number) => ({
+              label: addr.label || (idx === 0 ? 'Principal' : `Endereço ${idx + 1}`),
+              id_endereco: addr.id_endereco || addr.IdEndereco || '',
+              cep: addr.cep || '',
+              street: addr.street || addr.address_street || '',
+              number: addr.number || addr.address_number || '',
+              neighborhood: addr.neighborhood || addr.address_neighborhood || '',
+              city: addr.city || addr.address_city || '',
+              state: addr.state || addr.address_state || '',
+              latitude: addr.latitude || '',
+              longitude: addr.longitude || '',
+              apartment: addr.apartment || addr.ap || '',
+              block: addr.block || '',
+              reference: addr.reference || '',
+              Distancia: addr.Distancia || addr.distancia || '',
+              Tempo: addr.Tempo || addr.tempo || ''
+            }))
+          : null;
+
+        setFormData((prev) => ({
+          ...prev,
+          customer_profile: syncedContact.customer_profile || prev.customer_profile,
+          id_gastro_food: syncedContact.id_gastro_food || prev.id_gastro_food,
+          ...(syncedAddresses ? {
+            addresses: syncedAddresses,
+            cep: syncedAddresses[0]?.cep || prev.cep,
+            address_street: syncedAddresses[0]?.street || prev.address_street,
+            address_number: syncedAddresses[0]?.number || prev.address_number,
+            address_neighborhood: syncedAddresses[0]?.neighborhood || prev.address_neighborhood,
+            address_city: syncedAddresses[0]?.city || prev.address_city,
+            address_state: syncedAddresses[0]?.state || prev.address_state
+          } : {})
+        }));
+
+        useChatStore.setState((state) => ({
+          contacts: state.contacts.map((c) =>
+            c.id === contactData.id || c.id.startsWith(`${contactData.id}_`)
+              ? {
+                  ...c,
+                  customer_profile: syncedContact.customer_profile || c.customer_profile,
+                  addresses: syncedContact.addresses || c.addresses,
+                  id_gastro_food: syncedContact.id_gastro_food || c.id_gastro_food,
+                  ap: syncedContact.ap || c.ap
+                }
+              : c
+          )
+        }));
+      }
+    } catch (err) {
+      if (!silent) console.warn('Erro ao sincronizar perfil 360:', err);
+    } finally {
+      setIsSyncingProfile(false);
+    }
+  };
+
+  React.useEffect(() => {
+    if (!isOpen || !contactData?.id) return;
+    const isGrp = contactData.document_type === 'grupo' || String(contactData.whatsapp_jid || '').endsWith('@g.us');
+    if (isGrp) return;
+    if (!contactData.customer_profile?.version) {
+      handleSyncCustomerProfile(true);
+    }
+  }, [isOpen, contactData?.id]);
 
   if (!isOpen) return null;
 
@@ -488,29 +574,150 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
     }
   };
 
+  const loyaltySummary = computeClientLoyaltySummary(formData.customer_profile);
+  const isGroupContact =
+    formData.document_type === 'grupo' ||
+    String(contactData?.whatsapp_jid || '').endsWith('@g.us');
+
+  const updateProfileField = (patch: Partial<CustomerProfile360>) => {
+    setFormData((prev) => {
+      const nextRaw = { ...(prev.customer_profile || {}), ...patch, version: 1 };
+      const summary = computeClientLoyaltySummary(nextRaw);
+      return {
+        ...prev,
+        customer_profile: {
+          ...nextRaw,
+          customer_tier: summary.tier,
+          customer_tier_label: summary.label,
+          trusted_pix_receipt: summary.trustedPix
+        }
+      };
+    });
+  };
+
   return (
-    <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 backdrop-blur-md animate-in fade-in duration-200">
+    <div className="fixed inset-0 z-[9999] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-xl animate-in fade-in duration-200 overflow-x-hidden">
       <div 
-        className="bg-[#f0f2f5] dark:bg-[#111b21] border border-white/20 dark:border-white/5 rounded-3xl w-[95%] max-w-2xl shadow-2xl flex flex-col max-h-[90vh] animate-in zoom-in-95 duration-200 overflow-hidden"
+        className="bg-[#f0f2f5] dark:bg-[#111b21] border border-white/20 dark:border-white/10 rounded-t-[32px] sm:rounded-3xl w-full sm:w-[95%] max-w-3xl shadow-[0_12px_40px_rgba(0,0,0,0.35)] flex flex-col max-h-[92vh] animate-in slide-in-from-bottom sm:zoom-in-95 duration-200 overflow-hidden"
         onClick={e => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between p-6 bg-white dark:bg-[#202c33] border-b border-gray-200 dark:border-white/5">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-full bg-[#00a884]/10 flex items-center justify-center text-[#00a884]">
-               {formData.document_type === 'grupo' ? <Users size={24} /> : <User size={24} />}
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 sm:px-6 sm:py-5 bg-white/95 dark:bg-[#202c33]/95 backdrop-blur-md border-b border-gray-200 dark:border-white/10 shrink-0">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className={cn(
+              "w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 shadow-sm border",
+              !isGroupContact && loyaltySummary.tier === 'super_cliente'
+                ? "bg-gradient-to-br from-amber-500/20 to-yellow-500/10 border-amber-500/30 text-amber-500"
+                : "bg-[#00a884]/10 border-[#00a884]/20 text-[#00a884]"
+            )}>
+               {isGroupContact ? <Users size={24} /> : loyaltySummary.tier === 'super_cliente' ? <Award size={24} /> : <User size={24} />}
             </div>
-            <div>
-               <h2 className="text-xl font-bold text-[#111b21] dark:text-[#e9edef]">Ficha do Contato</h2>
-               <p className="text-sm text-gray-500 dark:text-[#8696a0]">Dados e anotações do cliente</p>
+            <div className="min-w-0">
+               <div className="flex flex-wrap items-center gap-2">
+                 <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-[#111b21] dark:text-[#e9edef]">Ficha do Contato</h2>
+                 {!isGroupContact && (
+                   <span className={cn(
+                     "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase tracking-wider border",
+                     loyaltySummary.tier === 'super_cliente'
+                       ? "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30"
+                       : loyaltySummary.tier === 'conhecido'
+                       ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
+                       : "bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/30"
+                   )}>
+                     {loyaltySummary.tier === 'super_cliente' && <Star size={11} className="fill-current" />}
+                     {loyaltySummary.label} • {loyaltySummary.count} {loyaltySummary.count === 1 ? 'pedido' : 'pedidos'}
+                   </span>
+                 )}
+                 {!isGroupContact && loyaltySummary.trustedPix && (
+                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25">
+                     <ShieldCheck size={11} /> PIX Confiável
+                   </span>
+                 )}
+               </div>
+               <p className="text-xs sm:text-sm text-gray-500 dark:text-[#8696a0] truncate">
+                 Prontuário 360º, múltiplos endereços, memória da IA e histórico de compras
+               </p>
             </div>
           </div>
-          <button onClick={onClose} className="p-2 rounded-full hover:bg-gray-100 dark:hover:bg-white/5 transition-colors">
-            <X size={24} className="text-gray-500" />
-          </button>
+
+          <div className="flex items-center gap-2 ml-auto">
+            {!isGroupContact && contactData?.id && (
+              <button
+                type="button"
+                onClick={() => handleSyncCustomerProfile(false)}
+                disabled={isSyncingProfile}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl text-xs font-bold bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25 transition-all active:scale-95 disabled:opacity-50"
+                title="Sincronizar histórico de pedidos, endereços e preferências do GastroFood e WhatsApp"
+              >
+                <RefreshCw size={14} className={cn(isSyncingProfile && "animate-spin")} />
+                <span className="hidden sm:inline">{isSyncingProfile ? 'Sincronizando...' : 'Sincronizar Histórico'}</span>
+              </button>
+            )}
+            <button onClick={onClose} className="p-2.5 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full hover:bg-gray-100 dark:hover:bg-white/5 transition-colors active:scale-95">
+              <X size={22} className="text-gray-500" />
+            </button>
+          </div>
         </div>
         
-        <div className="flex-1 overflow-y-auto custom-scrollbar p-6">
-          <form id="crm-contact-form" onSubmit={handleSubmit} onKeyDown={handleFormKeyDown} className="flex flex-col gap-6">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden custom-scrollbar p-4 sm:p-6">
+          <form id="crm-contact-form" onSubmit={handleSubmit} onKeyDown={handleFormKeyDown} className="flex flex-col gap-5">
+
+            {/* Faixa Executiva 360º de Inteligência do Cliente */}
+            {!isGroupContact && (
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="bg-white/90 dark:bg-[#202c33]/90 p-3.5 rounded-2xl border border-black/5 dark:border-white/10 shadow-sm">
+                  <span className="uppercase text-[10px] font-black tracking-wider text-slate-400 dark:text-[#8696a0] block">Pedidos na Casa</span>
+                  <div className="mt-1 flex items-baseline gap-1.5">
+                    <span className="text-xl font-black text-slate-900 dark:text-white">{loyaltySummary.count}</span>
+                    <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">{loyaltySummary.label}</span>
+                  </div>
+                </div>
+
+                <div className="bg-white/90 dark:bg-[#202c33]/90 p-3.5 rounded-2xl border border-black/5 dark:border-white/10 shadow-sm">
+                  <span className="uppercase text-[10px] font-black tracking-wider text-slate-400 dark:text-[#8696a0] block">Ticket Médio</span>
+                  <div className="mt-1 flex items-baseline gap-1.5">
+                    <span className="text-lg font-black text-slate-900 dark:text-white">
+                      R$ {Number(formData.customer_profile?.average_ticket || 0).toFixed(2).replace('.', ',')}
+                    </span>
+                  </div>
+                  <span className="text-[10px] text-slate-500 dark:text-[#8696a0]">
+                    Total: R$ {Number(formData.customer_profile?.total_spent || 0).toFixed(2).replace('.', ',')}
+                  </span>
+                </div>
+
+                <div className="bg-white/90 dark:bg-[#202c33]/90 p-3.5 rounded-2xl border border-black/5 dark:border-white/10 shadow-sm">
+                  <span className="uppercase text-[10px] font-black tracking-wider text-slate-400 dark:text-[#8696a0] block">Hábito Principal</span>
+                  <div className="mt-1 text-xs font-extrabold text-slate-800 dark:text-slate-100 truncate">
+                    {formData.customer_profile?.preferred_fulfillment === 'delivery'
+                      ? '🛵 Sempre Entrega'
+                      : formData.customer_profile?.preferred_fulfillment === 'pickup'
+                      ? '🏪 Sempre Retirada'
+                      : '🔄 Perguntar Entrega/Retirada'}
+                  </div>
+                  <span className="text-[10px] text-slate-500 dark:text-[#8696a0] block truncate">
+                    {formData.customer_profile?.cutlery_preference === 'no_cutlery'
+                      ? 'Sem talheres descartáveis'
+                      : formData.customer_profile?.cutlery_preference === 'wants_cutlery'
+                      ? 'Com talheres descartáveis'
+                      : 'Talheres: padrão'}
+                  </span>
+                </div>
+
+                <div className="bg-white/90 dark:bg-[#202c33]/90 p-3.5 rounded-2xl border border-black/5 dark:border-white/10 shadow-sm">
+                  <span className="uppercase text-[10px] font-black tracking-wider text-slate-400 dark:text-[#8696a0] block">Comprovante PIX</span>
+                  <div className={cn(
+                    "mt-1 text-xs font-extrabold truncate",
+                    loyaltySummary.trustedPix
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : "text-amber-600 dark:text-amber-400"
+                  )}>
+                    {loyaltySummary.trustedPix ? '✅ Libera + Aviso Caixa' : '🔒 Aguarda Operador'}
+                  </div>
+                  <span className="text-[10px] text-slate-500 dark:text-[#8696a0] block truncate">
+                    {loyaltySummary.trustedPix ? 'Cliente > 2 pedidos' : 'Regra até 2 pedidos'}
+                  </span>
+                </div>
+              </div>
+            )}
             
             {/* Seção Principal */}
             <div className="bg-white dark:bg-[#202c33] p-5 rounded-2xl border border-gray-100 dark:border-white/5 shadow-sm space-y-4">
@@ -962,20 +1169,25 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
                    </span>
                 </div>
 
-                {/* Tabs de Múltiplos Endereços */}
-                <div className="flex flex-wrap items-center gap-2 border-b border-gray-100 dark:border-white/5 pb-2">
-                  {formData.addresses.map((addr, idx) => (
+                {/* Tabs de Múltiplos Endereços com Apelidos */}
+                <div className="flex flex-wrap items-center gap-2 border-b border-gray-100 dark:border-white/5 pb-3">
+                  {formData.addresses.map((addr, idx) => {
+                    const tabLabel = addr.label || (idx === 0 ? 'Principal' : `Endereço ${idx + 1}`);
+                    const shortMeta = addr.number ? `• Nº ${addr.number}${addr.apartment ? ` (${addr.apartment})` : ''}` : '';
+                    return (
                     <div
                       key={`addr-tab-${idx}`}
                       className={cn(
-                        "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-all border",
+                        "flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl text-xs font-bold cursor-pointer transition-all border active:scale-95",
                         activeAddressIndex === idx
-                          ? "bg-[#00a884]/10 border-[#00a884]/20 text-[#00a884] shadow-sm"
+                          ? "bg-[#00a884]/15 border-[#00a884]/35 text-[#00a884] shadow-sm"
                           : "bg-[#f0f2f5] dark:bg-[#111b21] border-transparent text-gray-500 hover:text-gray-700 dark:hover:text-gray-300"
                       )}
                       onClick={() => setActiveAddressIndex(idx)}
                     >
-                      <span>{idx === 0 ? "Principal" : `Endereço ${idx + 1}`}</span>
+                      <MapPin size={13} className="shrink-0" />
+                      <span>{tabLabel}</span>
+                      {shortMeta && <span className="text-[10px] opacity-75 font-medium">{shortMeta}</span>}
                       {idx > 0 && (
                         <button
                           type="button"
@@ -987,19 +1199,23 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
                               setActiveAddressIndex(updated.length - 1);
                             }
                           }}
-                          className="hover:text-red-500 p-0.5 rounded transition-colors"
+                          className="hover:text-red-500 p-0.5 rounded transition-colors ml-0.5"
                         >
                           <X size={12} />
                         </button>
                       )}
                     </div>
-                  ))}
+                  );
+                  })}
                   
                   {formData.addresses.length < 5 && (
                     <button
                       type="button"
                       onClick={() => {
+                        const nextIdx = formData.addresses.length;
                         const newAddress = {
+                          label: nextIdx === 1 ? 'Trabalho' : `Endereço ${nextIdx + 1}`,
+                          id_endereco: '',
                           cep: '',
                           street: '',
                           number: '',
@@ -1020,9 +1236,9 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
                         });
                         setActiveAddressIndex(formData.addresses.length);
                       }}
-                      className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-dashed border-gray-300 dark:border-gray-700 text-gray-500 hover:border-[#00a884] hover:text-[#00a884] transition-all active:scale-95"
+                      className="flex items-center gap-1 px-3.5 py-2 min-h-[40px] rounded-xl text-xs font-bold border border-dashed border-gray-300 dark:border-gray-700 text-gray-500 hover:border-[#00a884] hover:text-[#00a884] transition-all active:scale-95"
                     >
-                      <Plus size={12} /> Add Endereço
+                      <Plus size={13} /> + Novo Endereço
                     </button>
                   )}
                 </div>
@@ -1073,6 +1289,39 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
 
                   return (
                     <div className="space-y-4">
+                      {/* Apelido do Endereço para a IA Luna identificar Casa vs Trabalho */}
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-[#f0f2f5]/70 dark:bg-[#111b21]/70 p-3 rounded-xl border border-black/5 dark:border-white/5">
+                        <div className="flex-1">
+                          <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-[#8696a0] mb-1">
+                            Apelido deste Endereço (usado pela IA quando há 2+ endereços)
+                          </label>
+                          <input
+                            type="text"
+                            value={currentAddress.label ?? (activeAddressIndex === 0 ? 'Principal' : `Endereço ${activeAddressIndex + 1}`)}
+                            onChange={(e) => updateActiveAddressField('label', e.target.value)}
+                            placeholder="Ex: Casa, Trabalho, Portaria, Filial..."
+                            className="w-full px-3 py-1.5 bg-white dark:bg-[#202c33] border border-gray-200 dark:border-white/10 focus:border-[#00a884]/50 rounded-lg outline-none text-xs font-semibold text-[#111b21] dark:text-[#e9edef]"
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1 sm:pt-4">
+                          {['Casa', 'Trabalho', 'Principal', 'Comercial'].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => updateActiveAddressField('label', preset)}
+                              className={cn(
+                                "px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all active:scale-95 border",
+                                currentAddress.label === preset
+                                  ? "bg-[#00a884]/15 border-[#00a884]/40 text-[#00a884]"
+                                  : "bg-white dark:bg-[#202c33] border-gray-200 dark:border-white/10 text-gray-500 dark:text-[#8696a0] hover:text-[#00a884]"
+                              )}
+                            >
+                              {preset}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
                       <div className="flex flex-col sm:flex-row gap-4">
                         <div className="w-full sm:w-1/3">
                           <label className="block text-xs font-medium text-gray-500 dark:text-[#8696a0] mb-1">CEP</label>
@@ -1278,6 +1527,314 @@ export function RenameModal({ isOpen, onClose, contactData, onSave }: RenameModa
                   );
                 })()}
              </div>
+
+            {/* Painel: Perfil de Compra & Memória Inteligente da IA (Luna) */}
+            {!isGroupContact && (
+              <div className="bg-white dark:bg-[#202c33] p-5 rounded-2xl border border-gray-100 dark:border-white/10 shadow-sm space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 dark:border-white/5 pb-3">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-[#00a884] uppercase tracking-wider flex items-center gap-1.5">
+                      <Sparkles size={16} /> Perfil de Compra & Preferências (Memória da IA)
+                    </h3>
+                    <p className="text-xs text-gray-500 dark:text-[#8696a0] mt-0.5">
+                      A IA Luna consulta automaticamente estes hábitos para não repetir perguntas desnecessárias ao cliente
+                    </p>
+                  </div>
+                  {formData.customer_profile?.last_synced_at && (
+                    <span className="text-[10px] font-semibold px-2.5 py-1 rounded-full bg-slate-100 dark:bg-[#111b21] text-slate-500 dark:text-[#8696a0]">
+                      Atualizado em {new Date(formData.customer_profile.last_synced_at).toLocaleDateString('pt-BR')}
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {/* Modalidade Habitual */}
+                  <div>
+                    <label className="flex items-center gap-1.5 text-xs font-semibold text-gray-600 dark:text-[#aebac1] mb-1.5">
+                      <Truck size={14} className="text-[#00a884]" /> Modalidade Habitual (Entrega vs. Retirada)
+                    </label>
+                    <select
+                      value={formData.customer_profile?.preferred_fulfillment || 'ask'}
+                      onChange={(e) =>
+                        updateProfileField({
+                          preferred_fulfillment: e.target.value as 'delivery' | 'pickup' | 'ask',
+                          preferred_fulfillment_source: 'manual'
+                        })
+                      }
+                      className="w-full px-3.5 py-2.5 min-h-[44px] bg-[#f0f2f5] dark:bg-[#111b21] border border-transparent focus:border-[#00a884]/50 rounded-xl outline-none text-xs font-semibold text-[#111b21] dark:text-[#e9edef] transition-all"
+                    >
+                      <option value="ask">🔄 Perguntar Entrega ou Retirada</option>
+                      <option value="delivery">🛵 Sempre Entrega (Pular pergunta e seguir Entrega)</option>
+                      <option value="pickup">🏪 Sempre Retirada na Loja</option>
+                    </select>
+                  </div>
+
+                  {/* Hábito de Talheres Descartáveis */}
+                  <div>
+                    <label className="flex items-center gap-1.5 text-xs font-semibold text-gray-600 dark:text-[#aebac1] mb-1.5">
+                      <Utensils size={14} className="text-[#00a884]" /> Talheres Descartáveis
+                    </label>
+                    <select
+                      value={formData.customer_profile?.cutlery_preference || 'ask'}
+                      onChange={(e) =>
+                        updateProfileField({
+                          cutlery_preference: e.target.value as 'no_cutlery' | 'wants_cutlery' | 'ask',
+                          cutlery_preference_source: 'manual'
+                        })
+                      }
+                      className="w-full px-3.5 py-2.5 min-h-[44px] bg-[#f0f2f5] dark:bg-[#111b21] border border-transparent focus:border-[#00a884]/50 rounded-xl outline-none text-xs font-semibold text-[#111b21] dark:text-[#e9edef] transition-all"
+                    >
+                      <option value="ask">🔄 Perguntar quando o prato exigir</option>
+                      <option value="no_cutlery">🚫 Não costuma pedir talher (Seguir Sem Talher - Grátis)</option>
+                      <option value="wants_cutlery">🍴 Costuma pedir talheres descartáveis</option>
+                    </select>
+                  </div>
+
+                  {/* Forma de Pagamento Habitual */}
+                  <div>
+                    <label className="flex items-center gap-1.5 text-xs font-semibold text-gray-600 dark:text-[#aebac1] mb-1.5">
+                      <CircleDollarSign size={14} className="text-[#00a884]" /> Pagamento Habitual
+                    </label>
+                    <select
+                      value={formData.customer_profile?.preferred_payment || ''}
+                      onChange={(e) =>
+                        updateProfileField({
+                          preferred_payment: e.target.value,
+                          preferred_payment_source: 'manual'
+                        })
+                      }
+                      className="w-full px-3.5 py-2.5 min-h-[44px] bg-[#f0f2f5] dark:bg-[#111b21] border border-transparent focus:border-[#00a884]/50 rounded-xl outline-none text-xs font-semibold text-[#111b21] dark:text-[#e9edef] transition-all"
+                    >
+                      <option value="">Não definido</option>
+                      <option value="Pix">PIX</option>
+                      <option value="Cartão de Crédito">Cartão de Crédito</option>
+                      <option value="Cartão de Débito">Cartão de Débito</option>
+                      <option value="Dinheiro">Dinheiro</option>
+                    </select>
+                  </div>
+
+                  {/* Política de Confiança de Comprovante PIX */}
+                  <div>
+                    <label className="flex items-center gap-1.5 text-xs font-semibold text-gray-600 dark:text-[#aebac1] mb-1.5">
+                      <ShieldCheck size={14} className="text-[#00a884]" /> Regra de Comprovante PIX
+                    </label>
+                    <select
+                      value={formData.customer_profile?.trusted_pix_override || 'auto'}
+                      onChange={(e) =>
+                        updateProfileField({
+                          trusted_pix_override: e.target.value as 'auto' | 'force_trusted' | 'force_manual_validation'
+                        })
+                      }
+                      className="w-full px-3.5 py-2.5 min-h-[44px] bg-[#f0f2f5] dark:bg-[#111b21] border border-transparent focus:border-[#00a884]/50 rounded-xl outline-none text-xs font-semibold text-[#111b21] dark:text-[#e9edef] transition-all"
+                    >
+                      <option value="auto">⚡ Automático (&gt; 2 pedidos libera + imprime aviso no caixa)</option>
+                      <option value="force_trusted">✅ Sempre confiar no comprovante + imprimir aviso</option>
+                      <option value="force_manual_validation">🔒 Sempre aguardar operador validar comprovante</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Observação Habitual de Entrega */}
+                <div>
+                  <label className="block text-xs font-semibold text-gray-600 dark:text-[#aebac1] mb-1.5">
+                    Observação Habitual de Entrega (Ex: Portaria, Interfone, Recado para Motoboy)
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.customer_profile?.delivery_instructions || ''}
+                    onChange={(e) =>
+                      updateProfileField({
+                        delivery_instructions: e.target.value,
+                        delivery_instructions_source: 'manual'
+                      })
+                    }
+                    placeholder="Ex: Deixar na portaria / Interfone 14..."
+                    className="w-full px-4 py-2.5 bg-[#f0f2f5] dark:bg-[#111b21] border border-transparent focus:border-[#00a884]/50 focus:bg-white dark:focus:bg-[#2a3942] rounded-xl outline-none text-xs text-[#111b21] dark:text-[#e9edef] transition-all"
+                  />
+                </div>
+
+                {/* Pratos Favoritos */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-gray-600 dark:text-[#aebac1]">
+                    Pratos Mais Pedidos / Favoritos
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(formData.customer_profile?.favorite_items || []).map((fav, idx) => (
+                      <span
+                        key={`fav-${idx}`}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20"
+                      >
+                        <ShoppingBag size={11} />
+                        {fav}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateProfileField({
+                              favorite_items: (formData.customer_profile?.favorite_items || []).filter((_, i) => i !== idx)
+                            })
+                          }
+                          className="hover:text-red-500"
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newFavoriteItem}
+                      onChange={(e) => setNewFavoriteItem(e.target.value)}
+                      placeholder="Adicionar prato favorito (ex: Omelete c/ Arroz, Feijão e Purê)..."
+                      className="flex-1 px-3.5 py-2 bg-[#f0f2f5] dark:bg-[#111b21] border border-transparent focus:border-[#00a884]/50 rounded-xl outline-none text-xs text-[#111b21] dark:text-[#e9edef]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const v = newFavoriteItem.trim();
+                        if (!v) return;
+                        updateProfileField({
+                          favorite_items: Array.from(new Set([...(formData.customer_profile?.favorite_items || []), v]))
+                        });
+                        setNewFavoriteItem('');
+                      }}
+                      className="px-3.5 py-2 min-h-[38px] rounded-xl text-xs font-bold bg-[#00a884]/15 text-[#00a884] hover:bg-[#00a884]/25 transition-all active:scale-95"
+                    >
+                      + Adicionar
+                    </button>
+                  </div>
+                </div>
+
+                {/* Preferências de Preparo */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-gray-600 dark:text-[#aebac1]">
+                    Preferências Conhecidas de Preparo & Gostos
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(formData.customer_profile?.preparation_preferences || []).map((pref, idx) => (
+                      <span
+                        key={`prep-${idx}`}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/20"
+                      >
+                        {pref}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateProfileField({
+                              preparation_preferences: (formData.customer_profile?.preparation_preferences || []).filter((_, i) => i !== idx)
+                            })
+                          }
+                          className="hover:text-red-500"
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newPrepPreference}
+                      onChange={(e) => setNewPrepPreference(e.target.value)}
+                      placeholder="Adicionar preferência (ex: Omelete bem passada, sem tomate e bastante queijo)..."
+                      className="flex-1 px-3.5 py-2 bg-[#f0f2f5] dark:bg-[#111b21] border border-transparent focus:border-[#00a884]/50 rounded-xl outline-none text-xs text-[#111b21] dark:text-[#e9edef]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const v = newPrepPreference.trim();
+                        if (!v) return;
+                        updateProfileField({
+                          preparation_preferences: Array.from(new Set([...(formData.customer_profile?.preparation_preferences || []), v]))
+                        });
+                        setNewPrepPreference('');
+                      }}
+                      className="px-3.5 py-2 min-h-[38px] rounded-xl text-xs font-bold bg-amber-500/15 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25 transition-all active:scale-95"
+                    >
+                      + Adicionar
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Painel: Histórico de Pedidos Recentes */}
+            {!isGroupContact && (
+              <div className="bg-white dark:bg-[#202c33] p-5 rounded-2xl border border-gray-100 dark:border-white/10 shadow-sm space-y-3">
+                <div className="flex items-center justify-between border-b border-gray-100 dark:border-white/5 pb-2.5">
+                  <h3 className="text-sm font-extrabold text-[#00a884] uppercase tracking-wider flex items-center gap-1.5">
+                    <History size={16} /> Histórico de Pedidos Recentes
+                  </h3>
+                  <span className="text-xs font-bold text-slate-500 dark:text-[#8696a0]">
+                    {(formData.customer_profile?.recent_orders || []).length} listado(s)
+                  </span>
+                </div>
+
+                {Array.isArray(formData.customer_profile?.recent_orders) && formData.customer_profile.recent_orders.length > 0 ? (
+                  <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1 custom-scrollbar">
+                    {formData.customer_profile.recent_orders.map((ord, idx) => (
+                      <div
+                        key={`ord-${ord.order_number}-${idx}`}
+                        className="p-3.5 rounded-xl bg-[#f0f2f5]/80 dark:bg-[#111b21]/80 border border-black/5 dark:border-white/5 flex flex-col gap-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="px-2 py-0.5 rounded-md text-xs font-black bg-[#00a884]/15 text-[#00a884]">
+                              #{ord.order_number || idx + 1}
+                            </span>
+                            <span className="text-xs font-semibold text-slate-500 dark:text-[#8696a0]">
+                              {ord.date ? new Date(ord.date).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : '-'}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200/70 dark:bg-white/10 text-slate-700 dark:text-slate-300">
+                              {ord.fulfillment === 'pickup' ? '🏪 Retirada' : '🛵 Entrega'}
+                            </span>
+                            {ord.payment_method && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                                {ord.payment_method}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-sm font-black text-slate-900 dark:text-white">
+                            R$ {Number(ord.total || 0).toFixed(2).replace('.', ',')}
+                          </span>
+                        </div>
+                        <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                          {ord.items_summary}
+                        </p>
+                        {ord.notes && (
+                          <p className="text-[11px] text-amber-700 dark:text-amber-300/90 italic">
+                            Obs: {ord.notes}
+                          </p>
+                        )}
+                        {ord.address_summary && (
+                          <p className="text-[11px] text-slate-500 dark:text-[#8696a0] flex items-center gap-1">
+                            <MapPin size={11} className="shrink-0" /> {ord.address_summary}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="py-6 px-4 rounded-xl bg-[#f0f2f5]/60 dark:bg-[#111b21]/60 border border-dashed border-gray-300 dark:border-white/10 text-center space-y-2">
+                    <ShoppingBag size={24} className="mx-auto text-slate-400" />
+                    <p className="text-xs font-medium text-slate-500 dark:text-[#8696a0]">
+                      Nenhum pedido sincronizado na ficha ainda. Assim que o cliente pedir (ou ao clicar abaixo), o histórico e os gostos aparecerão aqui.
+                    </p>
+                    {contactData?.id && (
+                      <button
+                        type="button"
+                        onClick={() => handleSyncCustomerProfile(false)}
+                        disabled={isSyncingProfile}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-[#00a884]/15 text-[#00a884] hover:bg-[#00a884]/25 transition-all active:scale-95"
+                      >
+                        <RefreshCw size={13} className={cn(isSyncingProfile && "animate-spin")} />
+                        {isSyncingProfile ? 'Buscando pedidos...' : 'Buscar Histórico no GastroFood & Chat'}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Notas Rápidas */}
             <div className="bg-white dark:bg-[#202c33] p-5 rounded-2xl border border-gray-100 dark:border-white/5 shadow-sm">

@@ -1,4 +1,12 @@
-import { classifyOfxCredit, DEFAULT_FORMULA_CONFIG, normalizeAsciiUpper } from './cashFormulaRules.mjs';
+import {
+  OPERATIONAL_DAY_CUTOFF_SEC,
+  UTC_NIGHT_CUTOFF_SEC,
+  classifyOfxCredit,
+  DEFAULT_FORMULA_CONFIG,
+  isC6PayUtcNightShiftRow,
+  normalizeAsciiUpper,
+  resolveOperationalRolloverCutoffSec
+} from './cashFormulaRules.mjs';
 import { addDaysIso } from './cashFileParsers.mjs';
 import { assessCashReportCompleteness } from './cashReportCompleteness.mjs';
 import {
@@ -20,6 +28,20 @@ import {
 } from './cashOperationItemsHelper.mjs';
 
 const CLOSING_SANGRIA_LABEL_RE = /\b(CX\.?\s*RET|RETIRADA|FECHAMENTO)\b/i;
+
+/**
+ * Escolhe a base oficial do Sistema PDV no Espelho para categorias digitais (Cartão / PIX).
+ * Se a planilha analítica (`vendas_do_dia`) possui lançamentos reais que superam o consolidado
+ * resumido (`planilha_conferencia`), prevalece o analítico para impedir falsos positivos de sobra (+R$).
+ */
+export function resolveMirrorDigitalSystemBase({ relSysCents, pdvTotalCents, hasPdvAnalytics = false }) {
+  const hasRel = relSysCents !== undefined && relSysCents !== null;
+  const relVal = hasRel ? Number(relSysCents) : 0;
+  const pdvVal = Number(pdvTotalCents || 0);
+  if (!hasPdvAnalytics) return relVal;
+  if (!hasRel) return pdvVal;
+  return pdvVal > relVal ? pdvVal : relVal;
+}
 
 /**
  * Classifica as saídas da fita de fechamento (.txt) evitando que sangrias intermediárias
@@ -1720,7 +1742,7 @@ function extractSystemFileIsoRange(file, referenceYear = '') {
 
 function sanitizeSystemFilesForTargetPeriod({
   periodSpec,
-  rolloverWindowSec = Math.round(5.5 * 3600),
+  rolloverWindowSec = OPERATIONAL_DAY_CUTOFF_SEC,
   pdvFile,
   relConfFile,
   txtFile,
@@ -1752,7 +1774,7 @@ function sanitizeSystemFilesForTargetPeriod({
     const dt = row?.dateStr;
     if (!isIsoDateStr(dt)) return false;
     if (dt >= targetStart && dt <= targetEnd) return true;
-    if (allowMidnightRollover && dt === nextDayAfterEnd && (row?.secondsOfDay || 0) <= rolloverWindowSec) {
+    if (allowMidnightRollover && dt === nextDayAfterEnd && (row?.secondsOfDay || 0) < rolloverWindowSec) {
       return true;
     }
     return false;
@@ -2001,12 +2023,14 @@ function resolveTargetClosingPeriod({
     if (txtStartSec > 0 && txtStartSec < earliestSystemSec) earliestSystemSec = txtStartSec;
   }
   if (!Number.isFinite(earliestSystemSec)) earliestSystemSec = 0;
-  // Se o estabelecimento NÃO for 24h e iniciou pela manhã (>= 07h), lançamentos bancários de madrugada pré-abertura (00:00..05:29) pertencem à virada do dia anterior
+  // Ponto base oficial: 05:00:00 — antes das 05:00 pertence à virada do dia anterior (D-1); a partir das 05:00 pertence ao dia atual
+  const openBoundSec =
+    businessOpenHourSec === 0 ? 0 : Math.min(OPERATIONAL_DAY_CUTOFF_SEC, businessOpenHourSec);
   const preOpeningCutoffSec =
-    businessOpenHourSec === 0
+    openBoundSec === 0
       ? 0
-      : earliestSystemSec >= 7 * 3600
-        ? Math.min(Math.round(5.5 * 3600), earliestSystemSec - 2 * 3600)
+      : earliestSystemSec >= OPERATIONAL_DAY_CUTOFF_SEC || earliestSystemSec === 0
+        ? openBoundSec
         : 0;
 
   let latestSystemSec = 0;
@@ -2023,7 +2047,8 @@ function resolveTargetClosingPeriod({
     latestSystemSec = 23 * 3600;
   }
 
-  const endDateHasOnlyEarlyRollover = targetEndDate > targetStartDate && latestSystemSec > 0 && latestSystemSec <= 6 * 3600;
+  const endDateHasOnlyEarlyRollover =
+    targetEndDate > targetStartDate && latestSystemSec > 0 && latestSystemSec < OPERATIONAL_DAY_CUTOFF_SEC;
   const allowMidnightRollover =
     targetEndDate > targetStartDate
       ? endDateHasOnlyEarlyRollover
@@ -2084,7 +2109,7 @@ function classifyRealIngestionDate(
     return (secondsOfDay || 0) <= endCutoff ? 'in_period' : 'out_of_period';
   }
   if (dateStr === nextDayAfterEnd && allowMidnightRollover) {
-    if ((secondsOfDay || 0) > rolloverWindowSec) return 'out_of_period';
+    if ((secondsOfDay || 0) >= rolloverWindowSec) return 'out_of_period';
     return endDateHasOnlyEarlyRollover ? 'in_period' : 'deferred_rollover';
   }
   return 'out_of_period';
@@ -2190,7 +2215,7 @@ function buildPeriodDiagnostics({
   overrides,
   suggestions = [],
   missingInBank = [],
-  rolloverWindowSec = 7.5 * 3600,
+  rolloverWindowSec = OPERATIONAL_DAY_CUTOFF_SEC,
   businessOpenHourSec = 8 * 3600
 }) {
   const datesMap = new Map();
@@ -2540,19 +2565,29 @@ function buildPeriodDiagnostics({
 
   if (pdvFile && relConfFile) {
     if (relSys.cartao !== undefined && Math.abs(Number(pdvTotals.cartao || 0) - Number(relSys.cartao)) > 5) {
+      const pdvHigher = Number(pdvTotals.cartao || 0) > Number(relSys.cartao);
       validationWarnings.push({
         code: 'digital_system_cross_mismatch',
-        severity: 'warning',
-        title: `Divergência PDV em Cartão: Planilha (${formatBrlDiagnostic(pdvTotals.cartao)}) × RelConferencia (${formatBrlDiagnostic(relSys.cartao)})`,
-        message: `A soma de vendas em Cartão na PlanilhaRecebimento (${formatBrlDiagnostic(pdvTotals.cartao)}) difere do RelConferencia (${formatBrlDiagnostic(relSys.cartao)}).`
+        severity: pdvHigher ? 'info' : 'warning',
+        title: pdvHigher
+          ? `Divergência PDV em Cartão corrigida pelo analítico: Planilha (${formatBrlDiagnostic(pdvTotals.cartao)}) × RelConferencia (${formatBrlDiagnostic(relSys.cartao)})`
+          : `Divergência PDV em Cartão: Planilha (${formatBrlDiagnostic(pdvTotals.cartao)}) × RelConferencia (${formatBrlDiagnostic(relSys.cartao)})`,
+        message: pdvHigher
+          ? `A planilha analítica (vendas_do_dia) registrou ${formatBrlDiagnostic(pdvTotals.cartao)} em Cartão (+${formatBrlDiagnostic(Number(pdvTotals.cartao || 0) - Number(relSys.cartao))} acima do resumo RelConferencia de ${formatBrlDiagnostic(relSys.cartao)}), situação comum quando o resumo do ERP omite sub-formas como "CARTAO CREDITO" no Delivery. O Espelho adotou ${formatBrlDiagnostic(pdvTotals.cartao)} para evitar falsa sobra.`
+          : `A soma de vendas em Cartão na PlanilhaRecebimento (${formatBrlDiagnostic(pdvTotals.cartao)}) difere do RelConferencia (${formatBrlDiagnostic(relSys.cartao)}).`
       });
     }
     if (relSys.pix !== undefined && Math.abs(Number(pdvTotals.pix || 0) - Number(relSys.pix)) > 5) {
+      const pdvHigherPix = Number(pdvTotals.pix || 0) > Number(relSys.pix);
       validationWarnings.push({
         code: 'digital_system_cross_mismatch',
-        severity: 'warning',
-        title: `Divergência PDV em PIX: Planilha (${formatBrlDiagnostic(pdvTotals.pix)}) × RelConferencia (${formatBrlDiagnostic(relSys.pix)})`,
-        message: `A soma de vendas em PIX na PlanilhaRecebimento (${formatBrlDiagnostic(pdvTotals.pix)}) difere do RelConferencia (${formatBrlDiagnostic(relSys.pix)}).`
+        severity: pdvHigherPix ? 'info' : 'warning',
+        title: pdvHigherPix
+          ? `Divergência PDV em PIX corrigida pelo analítico: Planilha (${formatBrlDiagnostic(pdvTotals.pix)}) × RelConferencia (${formatBrlDiagnostic(relSys.pix)})`
+          : `Divergência PDV em PIX: Planilha (${formatBrlDiagnostic(pdvTotals.pix)}) × RelConferencia (${formatBrlDiagnostic(relSys.pix)})`,
+        message: pdvHigherPix
+          ? `A planilha analítica (vendas_do_dia) registrou ${formatBrlDiagnostic(pdvTotals.pix)} em PIX (+${formatBrlDiagnostic(Number(pdvTotals.pix || 0) - Number(relSys.pix))} acima do resumo RelConferencia de ${formatBrlDiagnostic(relSys.pix)}). O Espelho adotou o total analítico (${formatBrlDiagnostic(pdvTotals.pix)}) para evitar falsa sobra.`
+          : `A soma de vendas em PIX na PlanilhaRecebimento (${formatBrlDiagnostic(pdvTotals.pix)}) difere do RelConferencia (${formatBrlDiagnostic(relSys.pix)}).`
       });
     }
   }
@@ -2605,7 +2640,7 @@ function buildPeriodDiagnostics({
           const sec = Number(r.secondsOfDay);
           if (sec > maxOfxSecInEndDate) maxOfxSecInEndDate = sec;
         }
-        if (r?.dateStr === periodSpec.nextDayAfterEnd && Number(r.secondsOfDay || 0) <= rolloverWindowSec) {
+        if (r?.dateStr === periodSpec.nextDayAfterEnd && Number(r.secondsOfDay || 0) < rolloverWindowSec) {
           hasNextDayOfxMadrugada = true;
         }
       }
@@ -2746,19 +2781,10 @@ export function runCashReconciliation({
   const businessCloseHourSec = Number.isFinite(cfg.businessCloseHourSec)
     ? Math.max(0, Math.min(24 * 3600, Math.round(cfg.businessCloseHourSec)))
     : 23 * 3600 + 59 * 60;
-  const defaultRolloverCutoff =
-    businessOpenHourSec === 0
-      ? 0
-      : Math.min(
-          Math.round(8.5 * 3600),
-          Math.max(Math.round(5.5 * 3600), businessOpenHourSec - 30 * 60)
-        );
-  const rolloverWindowSec =
-    cfg.midnightRolloverSec !== null &&
-    cfg.midnightRolloverSec !== undefined &&
-    Number.isFinite(Number(cfg.midnightRolloverSec))
-      ? Math.max(0, Math.round(Number(cfg.midnightRolloverSec)))
-      : defaultRolloverCutoff;
+  const rolloverWindowSec = resolveOperationalRolloverCutoffSec({
+    businessOpenHourSec,
+    midnightRolloverSec: cfg.midnightRolloverSec
+  });
   const periodSpec = resolveTargetClosingPeriod({
     pdvFile: rawInputs.pdvFile,
     relConfFile: rawInputs.relConfFile,
@@ -3109,7 +3135,7 @@ export function runCashReconciliation({
           row.isApproved &&
           row.amountCents > 0 &&
           row.dateStr === periodSpec.nextDayAfterEnd &&
-          (row.secondsOfDay || 0) >= lateEveningCutoffSec
+          (row.secondsOfDay || 0) >= UTC_NIGHT_CUTOFF_SEC
         ) {
           deferredRolloverCandidates.push({
             item,
@@ -3161,11 +3187,16 @@ export function runCashReconciliation({
         : '';
     for (const row of (f.rows || [])) {
       fileStat.totalRows += 1;
-      // Se um relatório diário da C6 Pay (ex.: 19/11) traz uma venda noturna carimbada no dia seguinte (ex.: 20/11 às 21:51), alinha com a data do relatório
-      const effectiveDateStr =
-        reportSingleDay && row.dateStr && row.dateStr !== reportSingleDay && row.secondsOfDay >= 6 * 3600
-          ? reportSingleDay
-          : row.dateStr;
+      const rowHasTime = row.hasTime !== undefined ? Boolean(row.hasTime) : Boolean(row.timeStr);
+      // Somente vendas noturnas (>= 21:00 BRT) carimbadas em D+1 pertencem à virada UTC; horários entre 05:00 e 20:59 pertencem a D+1 real
+      const effectiveDateStr = isC6PayUtcNightShiftRow({
+        reportSingleDay,
+        dateStr: row.dateStr,
+        hasTime: rowHasTime,
+        secondsOfDay: row.secondsOfDay
+      })
+        ? reportSingleDay
+        : row.dateStr;
       const cleanPdc = normalizePosTerminalCode(row.idPdc || row.terminalCode || '');
       const pdcNickname = resolvePosNicknameFromMap(terminalNicknames, cleanPdc);
       const item = {
@@ -3208,7 +3239,6 @@ export function runCashReconciliation({
         }
       };
       c6PayFileStatByRealId.set(item.id, fileStat);
-      const rowHasTime = row.hasTime !== undefined ? Boolean(row.hasTime) : Boolean(row.timeStr);
       const dateClass = classifyRealIngestionDate(effectiveDateStr, row.secondsOfDay, periodSpec, rolloverWindowSec, 'c6pay', {
         hasTime: rowHasTime,
         fileHasGranularTimes: c6pHasGranularTimes
@@ -3219,7 +3249,8 @@ export function runCashReconciliation({
           row.isApproved &&
           row.amountCents > 0 &&
           effectiveDateStr === periodSpec.nextDayAfterEnd &&
-          (row.secondsOfDay || 0) >= lateEveningCutoffSec
+          rowHasTime &&
+          (row.secondsOfDay || 0) >= UTC_NIGHT_CUTOFF_SEC
         ) {
           deferredRolloverCandidates.push({
             item,
@@ -3693,7 +3724,7 @@ export function runCashReconciliation({
         !cand.accountingDateShiftCandidate &&
         cand.item.source !== 'rede' &&
         businessOpenHourSec > 0 &&
-        Number(cand.item.secondsOfDay || 0) <= rolloverWindowSec
+        Number(cand.item.secondsOfDay || 0) < rolloverWindowSec
       ) {
         overnightSuggestionPool.push(cand);
         continue;
@@ -3727,7 +3758,7 @@ export function runCashReconciliation({
     c6PayFiles,
     previousSessions,
     periodSpec,
-    utcCutoffSec: 21 * 3600,
+    utcCutoffSec: UTC_NIGHT_CUTOFF_SEC,
     outOfPeriodItems,
     fileStatByRealId: c6PayFileStatByRealId
   });
@@ -4089,11 +4120,22 @@ export function runCashReconciliation({
       ignoredSysByCat[s.category] += s.amountCents;
     }
   }
-  const sysCartao = Math.max(0, (relSys.cartao ?? pdvTotals.cartao) - ignoredSysByCat.cartao + reclassifiedDeltaByCat.cartao);
+  const hasPdvAnalytics = Boolean(pdvFile && Array.isArray(pdvFile.rows) && pdvFile.rows.length > 0);
+  const baseCartaoCents = resolveMirrorDigitalSystemBase({
+    relSysCents: relSys.cartao,
+    pdvTotalCents: pdvTotals.cartao,
+    hasPdvAnalytics
+  });
+  const basePixCents = resolveMirrorDigitalSystemBase({
+    relSysCents: relSys.pix,
+    pdvTotalCents: pdvTotals.pix,
+    hasPdvAnalytics
+  });
+  const sysCartao = Math.max(0, baseCartaoCents - ignoredSysByCat.cartao + reclassifiedDeltaByCat.cartao);
   const sysIfood = Math.max(0, (relSys.ifood ?? pdvTotals.ifood) + reclassifiedDeltaByCat.ifood);
   const basePendentesCents = Math.max(0, relSys.pendentes ?? (pdvFile ? pdvTotals.pendente : (txtSum.notaPendenteCents || 0)));
   const sysPendentes = Math.max(0, basePendentesCents + reclassifiedDeltaByCat.pendente);
-  const sysPix = Math.max(0, (relSys.pix ?? pdvTotals.pix) - ignoredSysByCat.pix + reclassifiedDeltaByCat.pix);
+  const sysPix = Math.max(0, basePixCents - ignoredSysByCat.pix + reclassifiedDeltaByCat.pix);
   const sysPagoOnline = relSys.pago_online ?? 0;
   const sysTicket = Math.max(0, (relSys.ticket ?? pdvTotals.ticket) + reclassifiedDeltaByCat.ticket);
   const sysSemBandeira = relSys.sem_bandeira ?? 0;

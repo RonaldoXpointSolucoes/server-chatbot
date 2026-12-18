@@ -648,6 +648,9 @@ router.post([
     '/api/message/sendText/:instance'
 ], requireApiKey, routeExternalMessage, async (req, res) => {
     const { number, text } = extractSendTextPayload(req.body);
+    if (number && res?.locals) {
+        res.locals.externalTargetNumber = String(number).slice(0, 40);
+    }
     const { id, tenant_id, display_name } = req.instanceData;
     const originIp = req.originIp || 'N/A';
 
@@ -918,6 +921,9 @@ async function enqueueMediaOutbox(tenantId, instanceId, remoteJid, { mediatype, 
 
 async function handleSendMedia(req, res, forcedMediatype = null) {
     const number = extractTargetNumber(req.body);
+    if (number && res?.locals) {
+        res.locals.externalTargetNumber = String(number).slice(0, 40);
+    }
     const mediatype = forcedMediatype || req.body?.mediatype;
     const rawMediaUrl = req.body?.media || req.body?.mediaUrl || req.body?.url || req.body?.audio;
     const instance = req.params.instance || req.body?.instance || req.instanceData?.display_name || req.instanceData?.id;
@@ -1207,6 +1213,9 @@ router.post([
  *  */
 router.post(['/message/sendLocation', '/message/sendLocation/:instance'], requireApiKey, routeExternalMessage, async (req, res) => {
     const number = extractTargetNumber(req.body);
+    if (number && res?.locals) {
+        res.locals.externalTargetNumber = String(number).slice(0, 40);
+    }
     const latitude = parseCoordinate(req.body?.latitude);
     const longitude = parseCoordinate(req.body?.longitude);
     const { name, address } = req.body;
@@ -1294,6 +1303,9 @@ router.post(['/message/sendLocation', '/message/sendLocation/:instance'], requir
  *  */
 router.post(['/message/sendContact', '/message/sendContact/:instance'], requireApiKey, routeExternalMessage, async (req, res) => {
     const number = extractTargetNumber(req.body);
+    if (number && res?.locals) {
+        res.locals.externalTargetNumber = String(number).slice(0, 40);
+    }
     const { contactName, contactNumber } = req.body;
     const { id, tenant_id, display_name } = req.instanceData;
     const originIp = req.originIp || 'N/A';
@@ -1393,6 +1405,9 @@ router.post(['/message/sendContact', '/message/sendContact/:instance'], requireA
  *  */
 router.post(['/message/sendReaction', '/message/sendReaction/:instance'], requireApiKey, routeExternalMessage, async (req, res) => {
     const number = extractTargetNumber(req.body);
+    if (number && res?.locals) {
+        res.locals.externalTargetNumber = String(number).slice(0, 40);
+    }
     const { messageId, reaction, fromMe = false } = req.body;
     const { id, tenant_id, display_name } = req.instanceData;
     const originIp = req.originIp || 'N/A';

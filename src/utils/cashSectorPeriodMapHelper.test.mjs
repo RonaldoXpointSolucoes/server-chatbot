@@ -1,10 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runCashReconciliation } from './cashReconciliationEngine.mjs';
+import { classifyDayPeriodBySeconds } from './cashOperationItemsHelper.mjs';
 import {
+  DAY_PERIODS_META,
   buildSectorAndPeriodAnalytics,
   resolveCanonicalSectorInfo
 } from './cashSectorPeriodMapHelper.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 test('resolveCanonicalSectorInfo classifica fielmente os 3 grandes setores (Mesa, Delivery, Balcão) preservando sub-canal Totem e Apps', () => {
   const mesaTotem = resolveCanonicalSectorInfo({
@@ -147,4 +154,166 @@ test('buildSectorAndPeriodAnalytics separa Café (07-11h), Almoço (11-17h) e Ja
   assert.equal(jantarMesa.activeSlice.cancellations[0].effectiveReason, 'Acabou');
   assert.equal(jantarMesa.activeSlice.cancellations[0].launchedBy, 'karina');
   assert.equal(jantarMesa.activeSlice.cancellations[0].cancelChannel, 'app_garcom');
+});
+
+test('unifica todas as vendas até 23:59:59 ao Jantar e classifica 00:00 às 07:00 como Madrugada', () => {
+  // Limites exatos em classifyDayPeriodBySeconds
+  assert.deepEqual(classifyDayPeriodBySeconds(23 * 3600, '23:00:00'), {
+    periodKey: 'JANTAR',
+    periodLabel: 'Jantar',
+    rangeLabel: '17:00 às 23:59'
+  });
+  assert.deepEqual(classifyDayPeriodBySeconds(23 * 3600 + 35 * 60, '23:35:00'), {
+    periodKey: 'JANTAR',
+    periodLabel: 'Jantar',
+    rangeLabel: '17:00 às 23:59'
+  });
+  assert.deepEqual(classifyDayPeriodBySeconds(23 * 3600 + 59 * 60 + 59, '23:59:59'), {
+    periodKey: 'JANTAR',
+    periodLabel: 'Jantar',
+    rangeLabel: '17:00 às 23:59'
+  });
+
+  // Madrugada (00:00:00 até 06:59:59 e virada D+1 >= 86400s)
+  assert.deepEqual(classifyDayPeriodBySeconds(0, '00:00:00'), {
+    periodKey: 'OUTROS',
+    periodLabel: 'Madrugada',
+    rangeLabel: '00:00 às 07:00'
+  });
+  assert.deepEqual(classifyDayPeriodBySeconds(2 * 3600 + 15 * 60, '02:15:00'), {
+    periodKey: 'OUTROS',
+    periodLabel: 'Madrugada',
+    rangeLabel: '00:00 às 07:00'
+  });
+  assert.deepEqual(classifyDayPeriodBySeconds(6 * 3600 + 59 * 60 + 59, '06:59:59'), {
+    periodKey: 'OUTROS',
+    periodLabel: 'Madrugada',
+    rangeLabel: '00:00 às 07:00'
+  });
+  assert.deepEqual(classifyDayPeriodBySeconds(86400 + 1800, '00:30:00'), {
+    periodKey: 'OUTROS',
+    periodLabel: 'Madrugada',
+    rangeLabel: '00:00 às 07:00'
+  });
+
+  // Metadados dos períodos (sem "Fora de Faixa")
+  const jantarMeta = DAY_PERIODS_META.find((p) => p.key === 'JANTAR');
+  const madrugadaMeta = DAY_PERIODS_META.find((p) => p.key === 'OUTROS');
+  assert.equal(jantarMeta.rangeLabel, '17:00 – 23:59');
+  assert.equal(madrugadaMeta.label, 'Madrugada');
+  assert.equal(madrugadaMeta.rangeLabel, '00:00 – 07:00');
+  assert.ok(!DAY_PERIODS_META.some((p) => /fora de faixa/i.test(`${p.label} ${p.shortLabel}`)));
+
+  // Agregação completa em buildSectorAndPeriodAnalytics
+  const pdvFile = {
+    fileName: 'vendas_noite_madrugada.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-12-17',
+    periodEnd: '2026-12-17',
+    rows: [
+      {
+        rowIndex: 1,
+        numero: '040',
+        modulo: 'MESA',
+        origem: 'MESA',
+        amountCents: 286149,
+        receivedCents: 286149,
+        formaPagto: 'CARTÃO',
+        administradora: 'CREDITO',
+        category: 'cartao',
+        subType: 'credito',
+        dateStr: '2026-12-17',
+        timeStr: '21:45:00',
+        secondsOfDay: 21 * 3600 + 45 * 60,
+        operador: 'Julinha Gerente',
+        nomeMaquina: 'SERVIDOR'
+      },
+      {
+        rowIndex: 2,
+        numero: '041',
+        modulo: 'MESA',
+        origem: 'MESA',
+        amountCents: 53443,
+        receivedCents: 53443,
+        formaPagto: 'CARTÃO',
+        administradora: 'PIX',
+        category: 'pix',
+        subType: 'pix_pdv',
+        dateStr: '2026-12-17',
+        timeStr: '23:42:10',
+        secondsOfDay: 23 * 3600 + 42 * 60 + 10,
+        operador: 'Julinha Gerente',
+        nomeMaquina: 'SERVIDOR'
+      },
+      {
+        rowIndex: 3,
+        numero: '042',
+        modulo: 'DELIVERY',
+        origem: 'GastroFood',
+        amountCents: 8900,
+        receivedCents: 8900,
+        formaPagto: 'CARTÃO',
+        administradora: 'PIX',
+        category: 'pix',
+        subType: 'pix_pdv',
+        dateStr: '2026-12-17',
+        timeStr: '01:12:00',
+        secondsOfDay: 1 * 3600 + 12 * 60,
+        operador: 'Julinha Gerente',
+        nomeMaquina: 'SERVIDOR'
+      }
+    ]
+  };
+
+  const result = runCashReconciliation({ parsedFiles: [pdvFile] });
+  const analytics = buildSectorAndPeriodAnalytics({ result, parsedFiles: [pdvFile] });
+  const perJantar = analytics.periods.find((p) => p.key === 'JANTAR');
+  const perMadrugada = analytics.periods.find((p) => p.key === 'OUTROS');
+
+  // Venda das 23:42:10 foi unificada ao Jantar (286149 + 53443 = 339592)
+  assert.equal(perJantar.ordersCount, 2);
+  assert.equal(perJantar.totalCents, 286149 + 53443);
+
+  // Venda das 01:12:00 aparece em Madrugada
+  assert.equal(perMadrugada.label, 'Madrugada');
+  assert.equal(perMadrugada.ordersCount, 1);
+  assert.equal(perMadrugada.totalCents, 8900);
+
+  // Alias 'MADRUGADA' funciona no drill-down
+  const madrugadaSlice = buildSectorAndPeriodAnalytics({
+    result,
+    parsedFiles: [pdvFile],
+    activeSector: 'ALL',
+    activePeriod: 'MADRUGADA'
+  });
+  assert.equal(madrugadaSlice.activeSlice.ordersCount, 1);
+  assert.equal(madrugadaSlice.activeSlice.totalCents, 8900);
+});
+
+test('CashHealthDashboard conecta todos os 11 cards executivos e de setores/períodos ao modal CashDashboardDrilldownModal sem duplicações', () => {
+  const dashboardPath = path.resolve(
+    __dirname,
+    '../components/cash-reconciliation/CashHealthDashboard.tsx'
+  );
+  const modalPath = path.resolve(
+    __dirname,
+    '../components/cash-reconciliation/CashDashboardDrilldownModal.tsx'
+  );
+  const dashboardSrc = fs.readFileSync(dashboardPath, 'utf8');
+  const modalSrc = fs.readFileSync(modalPath, 'utf8');
+
+  assert.ok(modalSrc.includes('createPortal('), 'Modal deve usar createPortal para abrir na viewport');
+  assert.ok(dashboardSrc.includes('<CashDashboardDrilldownModal'));
+  assert.ok(dashboardSrc.includes("openOwnerDrilldown('fiscal')"));
+  assert.ok(dashboardSrc.includes("openOwnerDrilldown('cascata')"));
+  assert.ok(dashboardSrc.includes("openOwnerDrilldown('cardapio')"));
+  assert.ok(dashboardSrc.includes("openSectorPeriodDrilldown('ALL', per.key)"));
+  assert.ok(dashboardSrc.includes("openSectorPeriodDrilldown(sec.key, 'ALL')"));
+
+  // Garante que não restou bloco duplicado nem chamadas diretas sem modal nos 11 cards
+  const fiscalOccurrences = dashboardSrc.split('Saúde Fiscal (NFC-e)').length - 1;
+  const sectorHeaderOccurrences = dashboardSrc.split('Setores da Operação & Períodos do Dia').length - 1;
+  assert.equal(fiscalOccurrences, 1, 'Card Saúde Fiscal não deve estar duplicado');
+  assert.equal(sectorHeaderOccurrences, 1, 'Bloco Setores da Operação não deve estar duplicado');
 });

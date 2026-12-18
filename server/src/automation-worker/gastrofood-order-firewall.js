@@ -1448,6 +1448,7 @@ export function recordPendingGastrofoodPixOrder({
     pedidoId = '',
     fingerprint = '',
     status = 1,
+    total = null,
     response = null
 }) {
     pruneExpiredMap(pendingPixOrdersStore, PIX_PENDING_TTL_MS);
@@ -1459,6 +1460,7 @@ export function recordPendingGastrofoodPixOrder({
         cdPedido: String(cdPedido || '').replace(/[{}#\s]/g, '').trim(),
         pedidoId: cleanGastrofoodUuid(pedidoId),
         fingerprint: String(fingerprint || ''),
+        total: Number.isFinite(Number(total)) && Number(total) > 0 ? Number(total) : null,
         response
     };
     for (const pk of buildPixPendingKeys({ tenantId, conversationId, storeId, phone })) {
@@ -1503,6 +1505,7 @@ export function recordSubmittedGastrofoodOrder({
     fingerprint,
     pagto = '',
     status = 1,
+    total = null,
     response
 }) {
     if (!fingerprint) return;
@@ -1561,6 +1564,7 @@ export function recordSubmittedGastrofoodOrder({
             cdPedido,
             pedidoId,
             fingerprint,
+            total: Number.isFinite(Number(total)) && Number(total) > 0 ? Number(total) : null,
             response
         };
         for (const pk of buildPixPendingKeys({

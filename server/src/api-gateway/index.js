@@ -13,6 +13,7 @@ import { getUrlInfo } from '@whiskeysockets/baileys';
 import { ensureResilientUrlInfo } from '../flow-runtime/url-helper.js';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import AutomationWorker from '../automation-worker/agent.js';
+import { syncAndPersistContactProfile } from '../automation-worker/contact-profile-memory.js';
 import { buildBotRoutingPrompt } from '../automation-worker/domain-capabilities.js';
 import pushService from '../push-service/index.js';
 import { resolveServerOrTenantGeminiKey, decryptGeminiKey } from '../utils/geminiVault.js';
@@ -37,6 +38,46 @@ router.use('/v1/crm', crmApiRoutes);
 router.use('/crm', crmApiRoutes);
 router.use('/v1/cash-reconciliation', cashReconciliationRoutes);
 router.use('/cash-reconciliation', cashReconciliationRoutes);
+
+// Sincronização 360º do Perfil de Compra, Histórico de Pedidos e Múltiplos Endereços na Ficha do Contato
+const handleSyncContactProfile = async (req, res) => {
+    try {
+        const contactId = String(req.params.contactId || '').trim();
+        const tenantId = String(req.body?.tenantId || req.headers['x-tenant-id'] || '').trim();
+        if (!contactId || !tenantId) {
+            return res.status(400).json({ success: false, error: 'contactId e tenantId são obrigatórios.' });
+        }
+
+        const [{ data: contact, error: cErr }, { data: company }] = await Promise.all([
+            supabase.from('contacts').select('*').eq('id', contactId).eq('tenant_id', tenantId).maybeSingle(),
+            supabase.from('companies').select('id, settings').eq('id', tenantId).maybeSingle()
+        ]);
+
+        if (cErr || !contact) {
+            return res.status(404).json({ success: false, error: 'Contato não localizado para este tenant.' });
+        }
+
+        const enriched = await syncAndPersistContactProfile({
+            supabase,
+            tenantId,
+            contactInfo: contact,
+            companySettings: company?.settings || {},
+            forceGastrofoodFetch: true
+        });
+
+        return res.json({
+            success: true,
+            contact: enriched,
+            customer_profile: enriched?.customer_profile || {}
+        });
+    } catch (err) {
+        console.error('[ContactProfileSync] Erro ao sincronizar perfil 360º do contato:', err?.message || err);
+        return res.status(500).json({ success: false, error: err?.message || 'Erro interno ao sincronizar ficha do cliente.' });
+    }
+};
+
+router.post('/v1/contacts/:contactId/sync-profile', handleSyncContactProfile);
+router.post('/contacts/:contactId/sync-profile', handleSyncContactProfile);
 
 // Rota de link preview para contornar CORS no frontend e expor o resolvedor do Baileys
 router.get('/v1/utils/link-preview', async (req, res) => {

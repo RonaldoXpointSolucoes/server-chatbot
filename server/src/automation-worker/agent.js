@@ -52,6 +52,7 @@ import {
   recordSubmittedGastrofoodOrder,
   clearGastrofoodCartProcessing,
   recordPendingGastrofoodPixOrder,
+  getPendingGastrofoodPixOrder,
   clearPendingGastrofoodPixOrder,
   checkRecentGastrofoodOrderAfterTimeout,
   enforceGastrofoodPreOrderFirewall,
@@ -64,8 +65,17 @@ import {
 import {
   resolveAndHydrateContactAddress,
   evaluateContactAddressStatus,
+  buildContactAddressPromptDirective,
   mergeContactAddressKnowledge
 } from './contact-address-memory.js';
+import {
+  syncAndPersistContactProfile,
+  buildCustomerProfilePromptSection,
+  applyCustomerProfileDefaultsToOrderPayload,
+  confirmTrustedCustomerPixOrderAndNotifyPrinter,
+  recordOrderInCustomerProfile,
+  computeCustomerLoyaltyTier
+} from './contact-profile-memory.js';
 import {
   resolveAndHydrateContactName
 } from './contact-name-memory.js';
@@ -3134,7 +3144,7 @@ class AutomationWorker {
                 }
             }
 
-            // Auto-alimenta e hidrata o endereço e o nome do contato a partir do histórico de conversas / pedidos PDV (DataDivas/Gastrofood)
+            // Auto-alimenta e hidrata o endereço, o nome e o perfil de compra 360º do contato (GastroFood + histórico WhatsApp)
             if (contactInfo) {
                 contactInfo = await resolveAndHydrateContactAddress({
                     supabase,
@@ -3146,6 +3156,12 @@ class AutomationWorker {
                     tenantId,
                     contactInfo,
                     blockedNames: [companyName, companySettings?.nome_ia].filter(Boolean)
+                });
+                contactInfo = await syncAndPersistContactProfile({
+                    supabase,
+                    tenantId,
+                    contactInfo,
+                    companySettings
                 });
             }
 
@@ -3608,39 +3624,46 @@ class AutomationWorker {
             // Máquina de Estados Disciplinada de Pedido: injetada SOMENTE em robôs de Pedido ou Unificado
             if (isOrderCapableRole) {
                 const addressStatus = evaluateContactAddressStatus(contactInfo || {});
-                const hasSavedAddress = addressStatus.hasCompleteAddress;
-                const hasPartialAddress = addressStatus.hasPartialAddress;
-                const savedAddressSummary = addressStatus.formattedSummary;
+                const customerProfile = contactInfo?.customer_profile || {};
+                const addressInstruction = buildContactAddressPromptDirective(contactInfo || {});
 
-                let addressInstruction = '';
-                if (hasSavedAddress) {
-                    addressInstruction = `O cliente JÁ POSSUI endereço salvo na ficha (${savedAddressSummary}). É TERMINANTEMENTE PROIBIDO pedir o CEP ou o endereço novamente quando rua, número, bairro e cidade já constam na ficha! Apenas confirme com simpatia se a entrega será neste mesmo endereço cadastrado (ex: "Perfeito! A entrega será no seu endereço cadastrado: ${savedAddressSummary}? 😊"). OBRIGAÇÃO INEGOCIÁVEL ASSIM QUE O CLIENTE CONFIRMAR O ENDEREÇO SALVO: você DEVE chamar IMEDIATAMENTE "Validar_cliente_cadastrado" E "Calcular_taxa_entrega_gastrofood" (passando numero, logradouro, bairro, cidade, uf e cep se disponível — o CEP é opcional quando logradouro + número + bairro + cidade já existem!) ANTES de informar qualquer taxa de entrega, total final ou resumo do pedido! Somente peça novo CEP se o cliente disser que quer entregar em outro endereço diferente.`;
-                } else if (hasPartialAddress) {
-                    addressInstruction = `O cliente JÁ POSSUI rua/CEP parcial salvo na ficha (${savedAddressSummary}), faltando apenas o número do imóvel e complemento. NÃO peça o CEP novamente! Informe que já tem a rua anotada (${contactInfo?.address_street || savedAddressSummary}) e pergunte apenas qual é o número da residência e se há complemento/ponto de referência, salvando imediatamente via "Atualizar_endereco_contato" e calculando a taxa real via "Calcular_taxa_entrega_gastrofood".`;
-                } else {
-                    addressInstruction = `Solicite de forma leve APENAS o CEP e o número da residência (NUNCA envie listas burocráticas pedindo rua, bairro, cidade e sobrenome de uma vez, pois com o CEP você consulta a rua automaticamente via "Consultar_cep"). Após obter CEP e número, pergunte apenas se há complemento/apartamento ou ponto de referência, salve OBRIGATORIAMENTE via "Atualizar_endereco_contato" e calcule a taxa real via "Calcular_taxa_entrega_gastrofood".`;
-                }
+                const cutleryStepDirective =
+                    customerProfile.cutlery_preference === 'no_cutlery'
+                        ? `EXCEÇÃO DE PERFIL CONHECIDO (TALHERES DESCARTÁVEIS): Este cliente historicamente NÃO pede talheres descartáveis. NÃO pergunte se ele deseja talheres descartáveis! Assuma automaticamente "Não - Grátis (Sem talheres descartáveis)" e mostre isso no resumo final (só inclua talheres se o cliente pedir explicitamente hoje). Para os demais passos obrigatórios do item (ex: sabor do refrigerante, tamanho, ponto da carne), confirme normalmente caso faltem.`
+                        : customerProfile.cutlery_preference === 'wants_cutlery'
+                        ? `PERFIL CONHECIDO (TALHERES DESCARTÁVEIS): Este cliente costuma pedir talheres descartáveis; já considere a opção com talheres por padrão e exiba claramente no resumo. Para os demais passos obrigatórios (sabor, tamanho, etc.), confirme normalmente.`
+                        : `Antes de ir para a Etapa 2, confirme se todas as perguntas obrigatórias dos passos (ex: descartáveis, sabor do refrigerante, tamanho, ponto da carne) foram respondidas e esclareça caso falte algum acompanhamento grátis ou pago.`;
+
+                const fulfillmentStepDirective =
+                    customerProfile.preferred_fulfillment === 'delivery'
+                        ? (addressStatus.hasMultipleValidAddresses
+                            ? `PERFIL RECORRENTE DE ENTREGA COM MÚLTIPLOS ENDEREÇOS: Como este cliente sempre pede para ENTREGA e possui ${addressStatus.validAddressesCount} endereços salvos na ficha, NÃO pergunte "Entrega ou Retirada na loja?" — siga direto como ENTREGA e pergunte em QUAL dos endereços cadastrados ele está hoje!`
+                            : `PERFIL RECORRENTE DE ENTREGA: Como este cliente sempre pede para ENTREGA, NÃO pergunte "Entrega ou Retirada na loja?" — siga direto como ENTREGA no endereço cadastrado (calculando imediatamente a taxa de entrega real e exibindo o endereço no resumo para confirmação)!`)
+                        : customerProfile.preferred_fulfillment === 'pickup'
+                        ? `PERFIL RECORRENTE DE RETIRADA: Este cliente costuma retirar na loja; siga por padrão como Retirada na loja (confirmando no resumo).`
+                        : `Pergunte se o pedido será para Entrega ou Retirada na loja.`;
 
                 basePrompt += `\n\n### MÁQUINA DE ESTADOS DISCIPLINADA DE MONTAGEM DE PEDIDO (PROIBIDO PULAR ETAPAS!) ###\n` +
                               `Siga RIGOROSAMENTE a ordem natural abaixo, fazendo UMA etapa por vez sem atropelar o cliente:\n` +
                               `• ETAPA 1 — ESCOLHA DOS ITENS, SUBITENS E PASSOS OBRIGATÓRIOS (SEMPRE PRIMEIRO!):\n` +
                               `  - Descubra e confirme quais itens o cliente deseja pedir usando "Consultar_produtos_cardapio" e verifique SEMPRE os passos/adicionais/cota grátis com "Consultar_adicionais_produto".\n` +
                               `  - Preferências de preparo ou retirada de ingredientes (ex: "sem tomate", "sem cebola", "bem passado", "capricha no queijo", "deixar na portaria") DEVEM ser aceitas normalmente como observação para a cozinha no campo "complement" do item em "Enviar_pedido_gastrofood" (NUNCA diga que não é possível anotar observações de preparo!). Já inclusões de adicionais pagos ou acompanhamentos reais seguem rigorosamente as opções e "qtd_gratis" do passo.\n` +
-                              `  - Antes de ir para a Etapa 2, confirme se todas as perguntas obrigatórias dos passos (ex: descartáveis, sabor do refrigerante, tamanho, ponto da carne) foram respondidas e esclareça caso falte algum acompanhamento grátis ou pago.\n` +
+                              `  - ${cutleryStepDirective}\n` +
                               `  - REGRA CRÍTICA ANTI-PERDA DE CONTEXTO: É TERMINANTEMENTE PROIBIDO pedir CEP, rua, número da casa ou dados cadastrais se o cliente ainda NÃO escolheu pelo menos um item com suas opções obrigatórias definidas (a única exceção é se o próprio cliente perguntar quanto custa a taxa de entrega para o CEP dele).\n` +
                               `• ETAPA 2 — ENTREGA OU RETIRADA, VALIDAÇÃO DO RAIO E TAXA REAL (SOMENTE APÓS DEFINIR OS ITENS):\n` +
-                              `  - Pergunte se o pedido será para Entrega ou Retirada na loja.\n` +
+                              `  - ${fulfillmentStepDirective}\n` +
                               `  - Se for Entrega:\n` +
                               `    * Consulte "Validar_cliente_cadastrado" pelo telefone do cliente (se não tiver cadastro no GastroFood, cadastre silenciosamente com "Cadastrar_cliente_gastrofood" usando o nome e o telefone do cliente).\n` +
                               `    * ${addressInstruction}\n` +
                               `    * OBRIGAÇÃO INEGOCIÁVEL DE RAIO E TAXA (JAMAIS PULE E JAMAIS ENVIE DISTANCIA "0"): Assim que o endereço de entrega estiver confirmado (seja endereço salvo confirmado pelo cliente — mesmo sem CEP, passando logradouro + numero + bairro + cidade — ou novo CEP + número informados), chame OBRIGATORIAMENTE "Validar_cliente_cadastrado" e "Calcular_taxa_entrega_gastrofood" ANTES de citar qualquer valor de frete ou montar o resumo! Use EXCLUSIVAMENTE a "taxa_entrega", "distancia_formatada" e "dentro_do_raio" retornados pela ferramenta (NUNCA invente ou chute taxa por texto estático). Se "dentro_do_raio" for false, explique com muita educação que o endereço fica fora do raio de entrega da loja e ofereça Retirada no balcão (taxa R$ 0,00).\n` +
                               `• ETAPA 3 — FORMA DE PAGAMENTO (OBRIGATÓRIA ANTES DO RESUMO):\n` +
-                              `  - Pergunte a forma de pagamento (Pix, Cartão de Crédito, Cartão de Débito ou Dinheiro — se dinheiro, pergunte se precisa de troco).\n` +
+                              `  - Pergunte a forma de pagamento (Pix, Cartão de Crédito, Cartão de Débito ou Dinheiro — se dinheiro, pergunte se precisa de troco), a menos que o cliente já tenha informado na conversa atual.\n` +
                               `• ETAPA 4 — RESUMO COMPLETO, CONFIRMAÇÃO EXPLÍCITA E PAGAMENTO PIX (ENVIO ESTRUTURADO EM itemsCuston):\n` +
                               `  - Exiba o resumo organizado (Itens + Acompanhamentos/Sabores selecionados + Descartáveis, Endereço/Retirada, Forma de Pagamento, Taxa de Entrega validada por Calcular_taxa_entrega_gastrofood e Total correto considerando "qtd_gratis") e aguarde o "sim/ok/pode confirmar" explícito antes de chamar "Enviar_pedido_gastrofood".\n` +
                               `  - Ao chamar "Enviar_pedido_gastrofood", envie apenas o objeto "jsOrder" limpo com TODAS as opções de passos em "itemsCuston" (códigos/passos retornados por "Consultar_adicionais_produto"), mantendo em "complement" apenas observações livres (ex: "sem tomate, com bastante queijo, deixar na portaria"). Quando o pagamento for PIX com geração de QR Code / Copia e Cola online ("Iniciar_transacao_pix"), utilize "pagto": "Pix Online" (e "Pix" apenas se for pagamento presencial na entrega).\n` +
                               `  - Ao gerar PIX automático com "Iniciar_transacao_pix", se a ferramenta retornar "precisa_cpf: true", peça educadamente o CPF do cliente (apenas dígitos) e acione APENAS "Iniciar_transacao_pix" novamente informando "cpf_pagador".\n` +
-                              `  - PROIBIÇÃO ABSOLUTA DE DUPLICAR PEDIDO JÁ CRIADO (ESPECIALMENTE PIX): Uma vez que "Enviar_pedido_gastrofood" já tenha criado o pedido (ou enquanto houver um pedido PIX aguardando pagamento / já pago), JAMAIS chame "Enviar_pedido_gastrofood" uma segunda vez quando o cliente enviar o CPF, enviar o comprovante ou avisar que pagou o PIX! Use exclusivamente "Iniciar_transacao_pix" (para gerar o código) ou "Buscar_status_pedido" (para consultar confirmação de pagamento).\n`;
+                              `  - COMPROVANTE PIX ENVIADO PELO CLIENTE: Se o cliente enviar um comprovante de pagamento PIX (imagem ou PDF), verifique se ele é um SUPER CLIENTE (> 2 pedidos na casa). Se for SUPER CLIENTE, chame "Confirmar_comprovante_pix_cliente_antigo" para validar o valor, liberar o pedido na cozinha e imprimir o aviso de conferência no caixa SEM chamar humano! Se for cliente novo (<= 2 pedidos), chame "Escalar_humano" para um operador validar o comprovante.\n` +
+                              `  - PROIBIÇÃO ABSOLUTA DE DUPLICAR PEDIDO JÁ CRIADO (ESPECIALMENTE PIX): Uma vez que "Enviar_pedido_gastrofood" já tenha criado o pedido (ou enquanto houver um pedido PIX aguardando pagamento / já pago), JAMAIS chame "Enviar_pedido_gastrofood" uma segunda vez quando o cliente enviar o CPF, enviar o comprovante ou avisar que pagou o PIX! Use exclusivamente "Iniciar_transacao_pix", "Confirmar_comprovante_pix_cliente_antigo" ou "Buscar_status_pedido".\n`;
             }
 
             if (isFirstMessage) {
@@ -3813,8 +3836,9 @@ class AutomationWorker {
                         const apt = addr.apartment || addr.ap || 'Não informado';
                         const block = addr.block || 'Não informado';
                         const ref = addr.reference || 'Não informado';
+                        const addrLabel = addr.label || (idx === 0 ? 'Principal' : `Endereço ${idx + 1}`);
                         
-                        basePrompt += `  * Endereço ${idx + 1}:${idx === 0 ? ' (Principal)' : ''}\n` +
+                        basePrompt += `  * Endereço ${idx + 1} (${addrLabel}):\n` +
                                       `    - CEP: ${addr.cep || 'Não informado'}\n` +
                                       `    - Rua: ${streetName}, Nº: ${num}\n` +
                                       `    - Bairro: ${neighborhood}\n` +
@@ -3824,6 +3848,8 @@ class AutomationWorker {
                                       `    - Lat/Lng: ${addr.latitude || 'Não informado'}/${addr.longitude || 'Não informado'}\n`;
                     });
                 }
+
+                basePrompt += buildCustomerProfilePromptSection(contactInfo);
             }
 
             const systemPrompt = replaceTokens(basePrompt + contextText + correctionsText);
@@ -3886,6 +3912,7 @@ class AutomationWorker {
                 Consultar_adicionais_produto: 'adicionais',
                 Validar_cliente_cadastrado: 'cliente',
                 Enviar_pedido_gastrofood: 'pedido',
+                Confirmar_comprovante_pix_cliente_antigo: 'pedido',
                 Buscar_status_pedido: 'status',
                 Iniciar_transacao_pix: 'pix',
                 Cadastrar_cliente_gastrofood: 'cadastro',
@@ -3947,9 +3974,37 @@ class AutomationWorker {
                             ap: { type: "STRING", description: "O número do apartamento se residir em condomínio (opcional)." },
                             bloco: { type: "STRING", description: "O bloco ou torre do apartamento se residir em condomínio (opcional)." },
                             referencia: { type: "STRING", description: "Ponto de referência para a entrega (opcional)." },
+                            apelido_endereco: { type: "STRING", description: "Apelido amigável do endereço, ex: 'Casa', 'Trabalho', 'Portaria' (opcional)." },
+                            adicionar_novo_endereco: { type: "BOOLEAN", description: "Se true (e o cliente já possuir outro endereço diferente salvo), adiciona como um segundo/novo endereço na ficha sem apagar o endereço anterior (opcional)." },
                             latitude: { type: "STRING", description: "A latitude do endereço (opcional)." },
                             longitude: { type: "STRING", description: "A longitude do endereço (opcional)." },
                             notes: { type: "STRING", description: "Anotações adicionais/observações internas sobre o cliente (opcional)." }
+                        }
+                    }
+                },
+                {
+                    name: "Salvar_preferencias_cliente",
+                    description: "Salva na ficha de cadastro do cliente preferências habituais de compra identificadas na conversa (ex: se usa ou não talheres descartáveis, preferência por entrega ou retirada, observação fixa de portaria/preparo, forma de pagamento habitual).",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            preferencia_talheres: { type: "STRING", description: "'no_cutlery' (não usa talheres), 'wants_cutlery' (pede talheres) ou 'ask' (perguntar)." },
+                            modalidade_habitual: { type: "STRING", description: "'delivery' (entrega), 'pickup' (retirada) ou 'ask'." },
+                            pagamento_habitual: { type: "STRING", description: "Ex: 'Pix', 'Cartão de Crédito', 'Cartão de Débito', 'Dinheiro'." },
+                            instrucao_entrega: { type: "STRING", description: "Instrução recorrente de entrega (ex: 'Deixar na portaria')." },
+                            preferencia_preparo: { type: "STRING", description: "Preferência recorrente de preparo (ex: 'Omelete: bem passada, sem tomate e bastante queijo')." }
+                        }
+                    }
+                },
+                {
+                    name: "Confirmar_comprovante_pix_cliente_antigo",
+                    description: "Exclusivo para clientes antigos/recorrentes (> 2 pedidos na casa): valida o comprovante de pagamento PIX enviado pelo cliente, libera o pedido PIX retido para preparo imediato na cozinha e imprime um aviso na impressora térmica do caixa pedindo para conferir o PIX no banco — sem pausar a IA e sem transferir para fila humana.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            id_pedido: { type: "STRING", description: "UUID ou número do pedido recém-criado (opcional se já houver pedido pendente na sessão)." },
+                            valor_esperado: { type: "NUMBER", description: "Valor total em R$ esperado do pedido para conferência com o comprovante (ex: 28.00)." },
+                            resumo_comprovante: { type: "STRING", description: "Texto/OCR extraído do comprovante PIX enviado pelo cliente (valor, pagador, recebedor, banco)." }
                         }
                     }
                 },
@@ -4378,7 +4433,49 @@ class AutomationWorker {
                 validatedGastrofoodCpf: null,
                 lastCreatedOrderId: null,
                 lastCreatedOrderNumber: null,
-                lastCreatedOrderPagto: null
+                lastCreatedOrderPagto: null,
+                lastCreatedOrderTotal: null
+            };
+
+            const collectRecentReceiptAndExpectedTotal = (explicitSummary = '', explicitExpectedTotal = null) => {
+                const textPieces = [explicitSummary, textMessage].filter(Boolean);
+                for (const m of (activeSessionMsgs || []).slice(-6)) {
+                    const imgOcr = m?.media_metadata?.image_analysis?.text || (typeof m?.media_metadata?.image_analysis === 'string' ? m.media_metadata.image_analysis : '');
+                    const docOcr = m?.media_metadata?.document_analysis?.text || (typeof m?.media_metadata?.document_analysis === 'string' ? m.media_metadata.document_analysis : '');
+                    if (imgOcr) textPieces.push(imgOcr);
+                    if (docOcr) textPieces.push(docOcr);
+                    if (m?.sender_type === 'client' && m?.text_content) textPieces.push(m.text_content);
+                }
+                const pendingPix = getPendingGastrofoodPixOrder({
+                    tenantId,
+                    conversationId,
+                    storeId: companySettings?.gfood_store_id || '',
+                    phone: contactInfo?.phone || ''
+                });
+                let expectedTotal = Number(explicitExpectedTotal || sessionOrderContext.lastCreatedOrderTotal || pendingPix?.total || 0);
+                if (!(expectedTotal > 0)) {
+                    for (let i = (activeSessionMsgs || []).length - 1; i >= 0; i--) {
+                        const sm = activeSessionMsgs[i];
+                        if (sm?.sender_type === 'bot' && sm?.text_content) {
+                            const qrMatch = String(sm.text_content).match(/(?:QR\s*Code\s+de|Total(?:\s+final)?\s*:?)\s*\*{0,2}\s*R\$\s*(\d+(?:[.,]\d{2})?)/i);
+                            if (qrMatch) {
+                                expectedTotal = Number(qrMatch[1].replace(',', '.'));
+                                if (expectedTotal > 0) break;
+                            }
+                        }
+                    }
+                }
+                if (!(expectedTotal > 0)) {
+                    const latestOrder = contactInfo?.customer_profile?.recent_orders?.[0];
+                    if (latestOrder?.total > 0 && latestOrder?.date && (Date.now() - Date.parse(latestOrder.date)) < 45 * 60 * 1000) {
+                        expectedTotal = Number(latestOrder.total);
+                    }
+                }
+                return {
+                    receiptText: textPieces.join('\n'),
+                    expectedTotal: expectedTotal > 0 ? expectedTotal : null,
+                    pendingPix
+                };
             };
 
             const initialTurnImageParts = [];
@@ -4477,20 +4574,135 @@ class AutomationWorker {
                             functionResult = { status: "Mensagem enviada com sucesso" };
                         }
                         else if (call.name === "Escalar_humano") {
-                            if (conversationId) {
-                                if (!this.pendingHandoffConvs) this.pendingHandoffConvs = new Set();
-                                this.pendingHandoffConvs.add(conversationId);
+                            const motivoStr = String(call.args?.motivo || '');
+                            const isPixValidationEscalation = /\b(comprovante|pix|pagamento)\b/i.test(motivoStr);
+                            const isTrustedSuperClient = Boolean(
+                                contactInfo?.customer_profile?.trusted_pix_receipt === true ||
+                                Number(contactInfo?.customer_profile?.total_orders_count || 0) > 2
+                            ) && contactInfo?.customer_profile?.trusted_pix_override !== 'force_manual_validation';
+
+                            let autoReleasedTrustedPix = null;
+                            if (isPixValidationEscalation && isTrustedSuperClient) {
+                                const { receiptText, expectedTotal, pendingPix } = collectRecentReceiptAndExpectedTotal('', null);
+                                if (receiptText && expectedTotal > 0) {
+                                    autoReleasedTrustedPix = await confirmTrustedCustomerPixOrderAndNotifyPrinter({
+                                        tenantId,
+                                        conversationId,
+                                        contactInfo,
+                                        companySettings,
+                                        pedidoId: sessionOrderContext.lastCreatedOrderId || pendingPix?.pedidoId || '',
+                                        cdPedido: sessionOrderContext.lastCreatedOrderNumber || pendingPix?.cdPedido || '',
+                                        expectedOrderTotal: expectedTotal,
+                                        receiptAnalysisText: receiptText,
+                                        logFn: (entry) => console.log(`[Gastrofood API] ${JSON.stringify({ type: 'gastrofood_api', ...entry })}`)
+                                    });
+                                }
                             }
-                            this.triggerAvisoImpressaoSeAtivo({
+
+                            if (autoReleasedTrustedPix?.ok) {
+                                onIrreversibleSideEffect?.();
+                                functionResult = {
+                                    sucesso: true,
+                                    comprovante_pix_liberado_automaticamente: true,
+                                    numero_pedido: autoReleasedTrustedPix.cdPedido || '',
+                                    aviso_impressora_disparado: autoReleasedTrustedPix.printedThermalAlert,
+                                    orientacao: "SUPER CLIENTE (> 2 pedidos): O comprovante PIX foi validado com sucesso, o pedido já foi liberado diretamente para a cozinha e um recado foi impresso na impressora do caixa para conferência! NÃO diga que vai chamar uma pessoa responsável; apenas agradeça o comprovante com muito carinho e confirme que o pedido já está sendo preparado!"
+                                };
+                            } else {
+                                if (conversationId) {
+                                    if (!this.pendingHandoffConvs) this.pendingHandoffConvs = new Set();
+                                    this.pendingHandoffConvs.add(conversationId);
+                                }
+                                this.triggerAvisoImpressaoSeAtivo({
+                                    tenantId,
+                                    conversationId,
+                                    contactInfo,
+                                    jid,
+                                    companySettings,
+                                    motivo: call.args?.motivo,
+                                    textMessage
+                                });
+                                functionResult = { status: "Atendimento transferido para a equipe humana. Encerre sua participação informando cordial e brevemente ao cliente que uma pessoa responsável foi chamada para atendê-lo." };
+                            }
+                        }
+                        else if (call.name === "Confirmar_comprovante_pix_cliente_antigo") {
+                            const { receiptText, expectedTotal, pendingPix } = collectRecentReceiptAndExpectedTotal(
+                                call.args?.resumo_comprovante || '',
+                                call.args?.valor_esperado || null
+                            );
+                            const releaseOutcome = await confirmTrustedCustomerPixOrderAndNotifyPrinter({
                                 tenantId,
                                 conversationId,
                                 contactInfo,
-                                jid,
                                 companySettings,
-                                motivo: call.args?.motivo,
-                                textMessage
+                                pedidoId: call.args?.id_pedido || sessionOrderContext.lastCreatedOrderId || pendingPix?.pedidoId || '',
+                                cdPedido: sessionOrderContext.lastCreatedOrderNumber || pendingPix?.cdPedido || '',
+                                expectedOrderTotal: expectedTotal,
+                                receiptAnalysisText: receiptText,
+                                logFn: (entry) => console.log(`[Gastrofood API] ${JSON.stringify({ type: 'gastrofood_api', ...entry })}`)
                             });
-                            functionResult = { status: "Atendimento transferido para a equipe humana. Encerre sua participação informando cordial e brevemente ao cliente que uma pessoa responsável foi chamada para atendê-lo." };
+
+                            if (releaseOutcome.ok) {
+                                onIrreversibleSideEffect?.();
+                                functionResult = {
+                                    sucesso: true,
+                                    ok: true,
+                                    pedido_liberado_cozinha: releaseOutcome.releasedInGastrofood,
+                                    aviso_impresso_no_caixa: releaseOutcome.printedThermalAlert,
+                                    numero_pedido: releaseOutcome.cdPedido || '',
+                                    valor_validado: releaseOutcome.verification?.extractedAmount ?? expectedTotal,
+                                    orientacao: "Comprovante PIX aceito com sucesso para este cliente recorrente! O pedido já foi liberado em PIX para preparo e a impressora térmica do estabelecimento imprimiu o lembrete para o caixa confirmar o PIX no banco. Responda com simpatia confirmando o recebimento do comprovante e que o pedido já seguiu para preparo!"
+                                };
+                            } else {
+                                const reason = releaseOutcome.verification?.reason || 'requires_human';
+                                functionResult = {
+                                    sucesso: false,
+                                    ok: false,
+                                    motivo_bloqueio: reason,
+                                    valor_lido_comprovante: releaseOutcome.verification?.extractedAmount ?? null,
+                                    valor_esperado_pedido: expectedTotal,
+                                    orientacao: reason === 'insufficient_order_history'
+                                        ? "Este cliente ainda não possui mais de 2 pedidos concluídos na casa. Chame 'Escalar_humano' (motivo: 'validar comprovante pix cliente novo') para que um operador valide o comprovante."
+                                        : reason === 'amount_mismatch'
+                                        ? "O valor identificado no comprovante diverge do total esperado do pedido. Chame 'Escalar_humano' (motivo: 'divergencia valor comprovante pix') para conferência humana."
+                                        : "Não foi possível confirmar automaticamente a imagem como comprovante PIX. Chame 'Escalar_humano' (motivo: 'validar comprovante pix') para conferência humana."
+                                };
+                            }
+                        }
+                        else if (call.name === "Salvar_preferencias_cliente") {
+                            if (contactId && contactInfo) {
+                                try {
+                                    const prevProf = (contactInfo.customer_profile && typeof contactInfo.customer_profile === 'object')
+                                        ? contactInfo.customer_profile
+                                        : {};
+                                    const loyalty = computeCustomerLoyaltyTier(prevProf.total_orders_count || 0, prevProf);
+                                    const nextProf = {
+                                        ...prevProf,
+                                        version: 1,
+                                        customer_tier: loyalty.tier,
+                                        customer_tier_label: loyalty.label,
+                                        trusted_pix_receipt: loyalty.trustedPixReceipt,
+                                        ...(call.args?.preferencia_talheres ? { cutlery_preference: call.args.preferencia_talheres } : {}),
+                                        ...(call.args?.modalidade_habitual ? { preferred_fulfillment: call.args.modalidade_habitual } : {}),
+                                        ...(call.args?.pagamento_habitual ? { preferred_payment: call.args.pagamento_habitual } : {}),
+                                        ...(call.args?.instrucao_entrega ? { delivery_instructions: call.args.instrucao_entrega } : {}),
+                                        ...(call.args?.preferencia_preparo ? {
+                                            preparation_preferences: Array.from(new Set([
+                                                call.args.preferencia_preparo,
+                                                ...(Array.isArray(prevProf.preparation_preferences) ? prevProf.preparation_preferences : [])
+                                            ])).slice(0, 8)
+                                        } : {}),
+                                        last_synced_at: new Date().toISOString()
+                                    };
+                                    await supabase.from('contacts').update({ customer_profile: nextProf }).eq('id', contactId);
+                                    contactInfo.customer_profile = nextProf;
+                                    functionResult = { sucesso: true, status: "Preferências habituais salvas na Ficha do Contato com sucesso." };
+                                } catch (errPref) {
+                                    functionResult = { erro: errPref?.message || "Erro ao salvar preferências." };
+                                }
+                            } else {
+                                functionResult = { erro: "Contato não identificado para salvar preferências." };
+                            }
                         }
                         else if (call.name === "Atualizar_nome_contato") {
                             if (contactId) {
@@ -4545,8 +4757,23 @@ class AutomationWorker {
                                             }
                                         }
                                         
-                                        // 4. Monta o novo endereço principal
-                                        const updatedMainAddr = {
+                                        // 4. Monta o endereço atualizado (suportando múltiplos endereços sem sobrescrever o anterior quando for um novo local)
+                                        const isDistinctNewStreet =
+                                            Boolean(call.args.rua && mainAddr.street) &&
+                                            normalizeSearchText(call.args.rua) !== normalizeSearchText(mainAddr.street) &&
+                                            Boolean(mainAddr.number);
+                                        const shouldAppendNewAddr =
+                                            (call.args.adicionar_novo_endereco === true || isDistinctNewStreet) &&
+                                            currentAddresses.length > 0 &&
+                                            currentAddresses.length < 5;
+
+                                        const addrLabel = String(
+                                            call.args.apelido_endereco ||
+                                            (shouldAppendNewAddr ? `Endereço ${currentAddresses.length + 1}` : (mainAddr.label || 'Principal'))
+                                        ).trim();
+
+                                        const updatedAddrObj = {
+                                            label: addrLabel,
                                             cep: finalCep,
                                             street: finalStreet,
                                             number: finalNumber,
@@ -4561,27 +4788,30 @@ class AutomationWorker {
                                         };
                                         
                                         if (currentAddresses.length === 0) {
-                                            currentAddresses.push(updatedMainAddr);
+                                            currentAddresses.push(updatedAddrObj);
+                                        } else if (shouldAppendNewAddr) {
+                                            currentAddresses.push(updatedAddrObj);
                                         } else {
                                             currentAddresses[0] = {
                                                 ...currentAddresses[0],
-                                                ...updatedMainAddr
+                                                ...updatedAddrObj
                                             };
                                         }
-                                        
+
+                                        const rootAddr = currentAddresses[0];
                                         // 5. Monta payload de atualização para o Supabase
                                         const updatePayload = {
-                                            cep: finalCep,
-                                            address_street: finalStreet,
-                                            address_number: finalNumber,
-                                            address_neighborhood: finalNeighborhood,
-                                            address_city: finalCity,
-                                            address_state: finalState,
-                                            ap: finalApartment,
-                                            block: finalBlock,
-                                            reference: finalReference,
-                                            latitude: finalLatitude,
-                                            longitude: finalLongitude,
+                                            cep: rootAddr.cep,
+                                            address_street: rootAddr.street,
+                                            address_number: rootAddr.number,
+                                            address_neighborhood: rootAddr.neighborhood,
+                                            address_city: rootAddr.city,
+                                            address_state: rootAddr.state,
+                                            ap: rootAddr.apartment,
+                                            block: rootAddr.block,
+                                            reference: rootAddr.reference,
+                                            latitude: rootAddr.latitude,
+                                            longitude: rootAddr.longitude,
                                             addresses: currentAddresses
                                         };
                                         
@@ -5178,6 +5408,15 @@ class AutomationWorker {
                                             passosByProduto: orderCache.adicionais
                                         };
 
+                                        // Auto-aplica preferência conhecida de talheres/descartáveis (ex: "Não.") caso o cliente recorrente não tenha pedido diferente hoje
+                                        const profileDefaulted = applyCustomerProfileDefaultsToOrderPayload({
+                                            payload: finalPayload,
+                                            customerProfile: contactInfo?.customer_profile,
+                                            catalog: fullCatalog,
+                                            recentClientText: textMessage
+                                        });
+                                        finalPayload = profileDefaulted.payload;
+
                                         const rawOrderPagto = String(finalPayload?.jsOrder?.pagto || finalPayload?.jsOrder?.paymentMethod || finalPayload?.pagto || '').trim();
                                         const normOrderPagto = normalizeSearchText(rawOrderPagto);
                                         const isOnlinePixCandidate =
@@ -5300,6 +5539,7 @@ class AutomationWorker {
                                                     fingerprint: firewallOutcome.fingerprint,
                                                     pagto: finalPayload?.jsOrder?.pagto || '',
                                                     status: 1,
+                                                    total: computedOrderTotal,
                                                     response: resData
                                                 });
                                                 onIrreversibleSideEffect?.();
@@ -5315,6 +5555,18 @@ class AutomationWorker {
                                                 sessionOrderContext.lastCreatedOrderId = createdMeta.orderId || null;
                                                 sessionOrderContext.lastCreatedOrderNumber = createdMeta.orderNumber || null;
                                                 sessionOrderContext.lastCreatedOrderPagto = finalPayload?.jsOrder?.pagto || null;
+                                                sessionOrderContext.lastCreatedOrderTotal = computedOrderTotal;
+
+                                                // Atualiza imediatamente o perfil de compra 360º do cliente na Ficha do Contato
+                                                recordOrderInCustomerProfile({
+                                                    supabase,
+                                                    contactInfo,
+                                                    finalPayload,
+                                                    resData,
+                                                    computedTotal: computedOrderTotal
+                                                }).catch((errRec) => {
+                                                    console.warn('[AutomationWorker - Perfil] Aviso ao gravar pedido no customer_profile:', errRec?.message || errRec);
+                                                });
 
                                                 const avisoImpressaoDisparado = this.triggerAvisoImpressaoPedidoIA({
                                                     tenantId,

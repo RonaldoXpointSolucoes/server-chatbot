@@ -36,6 +36,262 @@ export function resolveLiveSessionFromManager(manager, instanceId) {
 }
 
 /**
+ * Extrai o código público ou JWT limpo a partir de uma URL completa (/voucher/TOKEN, ?code=TOKEN, ?token=TOKEN) ou texto bruto.
+ */
+export function extractCleanVoucherCode(rawInput) {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return '';
+
+  // Se for JWT dinâmico (3 partes base64url separadas por ponto e sem barra)
+  if (!trimmed.includes('/') && trimmed.split('.').length === 3) {
+    return trimmed;
+  }
+
+  try {
+    if (/^https?:\/\//i.test(trimmed)) {
+      const parsed = new URL(trimmed);
+      const queryCode =
+        parsed.searchParams.get('code') ||
+        parsed.searchParams.get('token') ||
+        parsed.searchParams.get('voucher') ||
+        parsed.searchParams.get('qr');
+      if (queryCode && queryCode.trim()) {
+        return queryCode.trim();
+      }
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      const vIdx = segments.findIndex((s) => s.toLowerCase() === 'voucher');
+      if (vIdx >= 0 && segments[vIdx + 1]) {
+        return decodeURIComponent(segments[vIdx + 1]).trim();
+      }
+      if (segments.length > 0) {
+        return decodeURIComponent(segments[segments.length - 1]).trim();
+      }
+    }
+  } catch (_) {
+    // Segue fallback textual
+  }
+
+  const slashMatch = trimmed.match(/\/voucher\/([^/?#\s]+)/i);
+  if (slashMatch?.[1]) {
+    return decodeURIComponent(slashMatch[1]).trim();
+  }
+
+  return trimmed;
+}
+
+/**
+ * Simula matematicamente a aplicação de um voucher (integral ou parcial) sobre o valor de um pedido
+ * para o GastroFood, Totem de Autoatendimento ou Terminal Caixa, sem alterar estado no banco.
+ */
+export function simulateVoucherApplication(voucher, orderAmount = null, options = {}) {
+  if (!voucher) {
+    return {
+      canRedeem: false,
+      code: 'NOT_FOUND',
+      reason: 'Voucher não encontrado.'
+    };
+  }
+
+  const statusUpper = String(voucher.status || '').toUpperCase();
+  const originalAmount = Number(Number(voucher.valor_original ?? voucher.valor ?? 0).toFixed(2));
+  const usedAmount = Number(Number(voucher.valor_utilizado ?? 0).toFixed(2));
+  const availableBalance = Number(
+    Math.max(
+      0,
+      Number(
+        voucher.saldo_disponivel !== undefined && voucher.saldo_disponivel !== null
+          ? voucher.saldo_disponivel
+          : statusUpper === 'RESGATADO' || statusUpper === 'UTILIZADO' || statusUpper === 'CANCELADO'
+          ? 0
+          : originalAmount - usedAmount
+      )
+    ).toFixed(2)
+  );
+  const allowsPartialUse = voucher.permite_uso_parcial !== false;
+
+  const baseInfo = {
+    originalAmount,
+    usedAmount,
+    availableBalance,
+    allowsPartialUse
+  };
+
+  if (statusUpper === 'CANCELADO') {
+    return {
+      ...baseInfo,
+      canRedeem: false,
+      code: 'CANCELLED',
+      reason: 'Voucher cancelado pela empresa parceira ou pelo estabelecimento.',
+      applicableAmount: 0,
+      remainingVoucherBalanceAfter: 0,
+      customerRemainingToPay: orderAmount != null ? Number(Math.max(0, Number(orderAmount)).toFixed(2)) : 0
+    };
+  }
+
+  if (statusUpper === 'RESGATADO' || statusUpper === 'UTILIZADO' || availableBalance <= 0) {
+    return {
+      ...baseInfo,
+      canRedeem: false,
+      code: 'ALREADY_REDEEMED',
+      reason: 'Voucher já utilizado integralmente (saldo R$ 0,00).',
+      applicableAmount: 0,
+      remainingVoucherBalanceAfter: 0,
+      customerRemainingToPay: orderAmount != null ? Number(Math.max(0, Number(orderAmount)).toFixed(2)) : 0
+    };
+  }
+
+  if (statusUpper === 'EXPIRADO' || (voucher.validade_fim && new Date(voucher.validade_fim) < new Date())) {
+    return {
+      ...baseInfo,
+      canRedeem: false,
+      code: 'EXPIRED',
+      reason: 'Voucher com prazo de validade expirado.',
+      applicableAmount: 0,
+      remainingVoucherBalanceAfter: availableBalance,
+      customerRemainingToPay: orderAmount != null ? Number(Math.max(0, Number(orderAmount)).toFixed(2)) : 0
+    };
+  }
+
+  if (options.partnerActive === false) {
+    return {
+      ...baseInfo,
+      canRedeem: false,
+      code: 'PARTNER_SUSPENDED',
+      reason: 'A empresa parceira emissora deste voucher encontra-se suspensa.',
+      applicableAmount: 0,
+      remainingVoucherBalanceAfter: availableBalance,
+      customerRemainingToPay: orderAmount != null ? Number(Math.max(0, Number(orderAmount)).toFixed(2)) : 0
+    };
+  }
+
+  if (options.campaignCheck && options.campaignCheck.valid === false) {
+    return {
+      ...baseInfo,
+      canRedeem: false,
+      code: 'CAMPAIGN_RESTRICTED',
+      reason: options.campaignCheck.reason || 'Campanha fora do horário ou dia permitido.',
+      applicableAmount: 0,
+      remainingVoucherBalanceAfter: availableBalance,
+      customerRemainingToPay: orderAmount != null ? Number(Math.max(0, Number(orderAmount)).toFixed(2)) : 0
+    };
+  }
+
+  const hasOrderAmount = orderAmount !== null && orderAmount !== undefined && String(orderAmount).trim() !== '';
+  const requestedAmount = hasOrderAmount ? Number(Number(orderAmount).toFixed(2)) : availableBalance;
+
+  if (Number.isNaN(requestedAmount) || requestedAmount <= 0) {
+    return {
+      ...baseInfo,
+      canRedeem: false,
+      code: 'INVALID_AMOUNT',
+      reason: 'Informe um valor de pedido válido maior que R$ 0,00.',
+      applicableAmount: 0,
+      remainingVoucherBalanceAfter: availableBalance,
+      customerRemainingToPay: 0
+    };
+  }
+
+  if (requestedAmount < availableBalance && !allowsPartialUse) {
+    return {
+      ...baseInfo,
+      canRedeem: false,
+      code: 'PARTIAL_NOT_ALLOWED',
+      reason: `Este voucher exige utilização integral de R$ ${availableBalance.toFixed(2)} em uma única compra.`,
+      applicableAmount: 0,
+      remainingVoucherBalanceAfter: availableBalance,
+      customerRemainingToPay: requestedAmount
+    };
+  }
+
+  const applicableAmount = Number(Math.min(availableBalance, requestedAmount).toFixed(2));
+  const remainingVoucherBalanceAfter = Number(Math.max(0, availableBalance - applicableAmount).toFixed(2));
+  const customerRemainingToPay = Number(Math.max(0, requestedAmount - applicableAmount).toFixed(2));
+
+  return {
+    ...baseInfo,
+    canRedeem: true,
+    code: remainingVoucherBalanceAfter > 0 ? 'VALID_PARTIAL' : 'VALID_FULL',
+    reason: null,
+    requestedAmount,
+    applicableAmount,
+    remainingVoucherBalanceAfter,
+    customerRemainingToPay
+  };
+}
+
+/**
+ * Valida no servidor (Supabase Auth) um access_token proveniente do fluxo oficial Google OAuth 1-clique.
+ * Rejeita tokens inválidos ou emitidos por provedores de e-mail/senha comum sem identidade Google real.
+ */
+export async function verifyGoogleSupabaseUser(googleAccessToken, supabaseClient = supabase) {
+  const token = String(googleAccessToken || '').trim();
+  if (!token) {
+    throw Object.assign(new Error('Token de autenticação Google não informado.'), { status: 400 });
+  }
+
+  const { data, error } = await supabaseClient.auth.getUser(token);
+  if (error || !data?.user) {
+    throw Object.assign(new Error('Sessão Google inválida ou expirada. Tente entrar novamente com sua Conta Google.'), {
+      status: 401
+    });
+  }
+
+  const user = data.user;
+  const identities = Array.isArray(user.identities) ? user.identities : [];
+  const googleIdentity = identities.find((id) => String(id?.provider || '').toLowerCase() === 'google') || null;
+  const appProvider = String(user.app_metadata?.provider || '').toLowerCase();
+  const appProviders = Array.isArray(user.app_metadata?.providers)
+    ? user.app_metadata.providers.map((p) => String(p).toLowerCase())
+    : [];
+
+  const isGoogle = Boolean(googleIdentity) || appProvider === 'google' || appProviders.includes('google');
+  if (!isGoogle) {
+    throw Object.assign(
+      new Error('Autenticação recusada: é obrigatório validar uma Conta Google oficial verificada.'),
+      { status: 403 }
+    );
+  }
+
+  const rawEmail =
+    googleIdentity?.identity_data?.email ||
+    user.email ||
+    user.user_metadata?.email ||
+    '';
+  const googleEmail = String(rawEmail).trim().toLowerCase();
+  if (!googleEmail || !googleEmail.includes('@')) {
+    throw Object.assign(new Error('A Conta Google autenticada não retornou um endereço de e-mail válido.'), {
+      status: 400
+    });
+  }
+
+  if (googleIdentity?.identity_data?.email_verified === false) {
+    throw Object.assign(new Error('O e-mail desta Conta Google não está verificado.'), { status: 403 });
+  }
+
+  const googleUid = String(
+    googleIdentity?.id ||
+      googleIdentity?.identity_data?.sub ||
+      user.user_metadata?.sub ||
+      user.id
+  ).trim();
+
+  const googleName = String(
+    googleIdentity?.identity_data?.full_name ||
+      googleIdentity?.identity_data?.name ||
+      user.user_metadata?.full_name ||
+      user.user_metadata?.name ||
+      googleEmail.split('@')[0]
+  ).trim();
+
+  return {
+    supabaseUserId: user.id,
+    googleUid,
+    googleEmail,
+    googleName
+  };
+}
+
+/**
  * Motor de Gestão de Vouchers Digitais Corporativos (Multi-Tenant v2)
  * State Machine: CRIADO -> VISUALIZADO -> RESERVADO -> RESGATADO (ou CANCELADO/EXPIRADO)
  */
@@ -335,7 +591,7 @@ class VoucherEngine {
    * Garante ou recupera public_token/secret e busca voucher + entidades sem joins inválidos
    */
   async loadVoucherGraphByTokenOrId(tokenOrId) {
-    const clean = String(tokenOrId || '').trim();
+    const clean = extractCleanVoucherCode(tokenOrId);
     if (!clean) throw new Error('Código do voucher não informado.');
 
     const { data: directMatch, error } = await supabase
@@ -381,9 +637,9 @@ class VoucherEngine {
       throw new Error('Código ou QR Code do voucher é obrigatório.');
     }
 
-    let input = String(qrTokenOrPublicToken).trim();
+    let input = extractCleanVoucherCode(qrTokenOrPublicToken);
     let lookupKey = input;
-    const isJwt = input.includes('.');
+    const isJwt = input.split('.').length === 3 && !input.includes('/');
 
     if (isJwt) {
       const parts = input.split('.');
@@ -445,15 +701,15 @@ class VoucherEngine {
   }
 
   /**
-   * Passo 2 do Resgate: Baixa definitiva atômica via RPC FOR UPDATE
+   * Passo 2 do Resgate: Baixa definitiva ou parcial atômica via RPC voucher_redeem_atomic (FOR UPDATE + Hash Chain + Idempotência)
    */
   async confirmRedeem(voucherIdOrToken, atendenteId = 'CAIXA_PRINCIPAL', options = {}) {
     if (!voucherIdOrToken) {
       throw new Error('Identificador ou token do voucher é obrigatório.');
     }
 
-    let lookupKey = String(voucherIdOrToken).trim();
-    if (lookupKey.includes('.')) {
+    let lookupKey = extractCleanVoucherCode(voucherIdOrToken);
+    if (lookupKey.split('.').length === 3 && !lookupKey.includes('/')) {
       const parts = lookupKey.split('.');
       try {
         const decoded = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
@@ -461,10 +717,25 @@ class VoucherEngine {
       } catch (e) {}
     }
 
-    const { data: rpcRes, error: rpcErr } = await supabase.rpc('voucher_scanner_confirm', {
-      p_voucher_id: lookupKey,
-      p_tenant_id: options.expectedTenantId || null,
+    let targetTenantId = options.expectedTenantId || null;
+    if (!targetTenantId) {
+      const graph = await this.loadVoucherGraphByTokenOrId(lookupKey);
+      targetTenantId = graph.voucher.tenant_id;
+    }
+
+    const hasExplicitAmount =
+      options.amount !== undefined && options.amount !== null && String(options.amount).trim() !== '';
+    const parsedAmount = hasExplicitAmount ? Number(Number(options.amount).toFixed(2)) : null;
+
+    const { data: rpcRes, error: rpcErr } = await supabase.rpc('voucher_redeem_atomic', {
+      p_voucher_id_or_token: lookupKey,
+      p_tenant_id: targetTenantId,
+      p_valor_debitar: parsedAmount,
+      p_cap_at_available: Boolean(options.capAtAvailableBalance),
+      p_canal: options.channel || 'TERMINAL_CAIXA',
       p_atendente: atendenteId,
+      p_pedido_externo: options.externalOrderId || null,
+      p_idempotency_key: options.idempotencyKey || null,
       p_terminal_pin: options.terminalPin || null
     });
 
@@ -472,11 +743,83 @@ class VoucherEngine {
       throw new Error(rpcErr.message);
     }
 
+    if (options.notifyWhatsApp !== false && !rpcRes?.idempotent_replay && rpcRes?.voucher) {
+      this.dispatchConsumptionReceiptWhatsApp(rpcRes.voucher, {
+        debitedAmount: rpcRes.debited_amount,
+        remainingBalance: rpcRes.voucher_balance_after,
+        channel: options.channel || 'TERMINAL_CAIXA',
+        externalOrderId: options.externalOrderId || null,
+        storeName: rpcRes?.restaurante?.name || null
+      }).catch((err) => {
+        console.warn('[VoucherEngine] Aviso ao enviar comprovante de consumo no WhatsApp:', err.message);
+      });
+    }
+
     return {
       success: true,
+      idempotentReplay: Boolean(rpcRes.idempotent_replay),
+      transactionId: rpcRes.transaction_id || null,
+      ledgerHash: rpcRes.ledger_hash || null,
+      debitedAmount: Number(rpcRes.debited_amount ?? 0),
+      voucherBalanceBefore: Number(rpcRes.voucher_balance_before ?? 0),
+      voucherBalanceAfter: Number(rpcRes.voucher_balance_after ?? 0),
+      customerRemainingToPay: Number(rpcRes.customer_remaining_to_pay ?? 0),
       voucher: rpcRes.voucher,
       restaurante: rpcRes.restaurante,
-      message: 'Voucher resgatado e baixado com sucesso!'
+      message:
+        Number(rpcRes.voucher_balance_after ?? 0) > 0
+          ? `Consumo parcial de R$ ${Number(rpcRes.debited_amount || 0).toFixed(2)} confirmado! Saldo restante no voucher: R$ ${Number(rpcRes.voucher_balance_after).toFixed(2)}.`
+          : 'Voucher resgatado e baixado com sucesso!'
+    };
+  }
+
+  /**
+   * Dispara comprovante automático de uso (parcial ou total) no WhatsApp do colaborador beneficiário
+   */
+  async dispatchConsumptionReceiptWhatsApp(voucherRow, debitInfo = {}) {
+    const phone = voucherRow?.beneficiario_whatsapp;
+    if (!phone || !voucherRow?.tenant_id) {
+      return { sent: false, reason: 'SEM_TELEFONE' };
+    }
+
+    const storeProfile = await this.resolveStoreProfile(voucherRow.tenant_id);
+    const storeName = debitInfo.storeName || storeProfile?.name || 'Estabelecimento';
+    const debitedFmt = Number(debitInfo.debitedAmount || 0).toLocaleString('pt-BR', {
+      style: 'currency',
+      currency: 'BRL'
+    });
+    const remainingFmt = Number(debitInfo.remainingBalance || 0).toLocaleString('pt-BR', {
+      style: 'currency',
+      currency: 'BRL'
+    });
+    const voucherUrl = `${APP_PUBLIC_URL}/voucher/${voucherRow.public_token}`;
+    const channelLabel =
+      debitInfo.channel === 'GASTROFOOD'
+        ? 'GastroFood'
+        : debitInfo.channel === 'TOTEM'
+        ? 'Totem de Autoatendimento'
+        : 'Caixa do Restaurante';
+
+    const lines = [
+      `🧾 *Comprovante de Utilização de Voucher*`,
+      ``,
+      `Olá *${voucherRow.beneficiario_nome || 'Colaborador'}*!`,
+      `Registramos uma utilização no seu voucher \`${voucherRow.public_token}\` em *${storeName}*:`,
+      ``,
+      `💸 *Valor utilizado agora:* ${debitedFmt}`,
+      `💳 *Saldo restante no voucher:* ${remainingFmt}`,
+      `🏪 *Canal:* ${channelLabel}${debitInfo.externalOrderId ? ` (Pedido #${debitInfo.externalOrderId})` : ''}`,
+      Number(debitInfo.remainingBalance || 0) > 0
+        ? `\n👉 *Seu voucher continua ativo para próximas compras:*\n${voucherUrl}`
+        : `\n✅ _Crédito utilizado integralmente. Obrigado pela preferência!_`
+    ];
+
+    const sendInfo = await this.sendTextWithinTenant(voucherRow.tenant_id, phone, lines.join('\n'), null, null);
+    return {
+      sent: true,
+      mode: sendInfo.mode,
+      sentTo: sendInfo.sentTo,
+      instanceUsed: sendInfo.instanceUsed
     };
   }
 
@@ -510,7 +853,10 @@ class VoucherEngine {
     const storeName = storeProfile?.name || 'Estabelecimento';
     const empresaNome = empresa?.nome_fantasia || empresa?.razao_social || voucher.empresa_nome || storeName;
     const beneficiario = voucher.beneficiario_nome || colaborador?.nome || 'Colaborador';
-    const valorFormatado = Number(voucher.valor || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+    const valorOriginal = Number(voucher.valor_original ?? voucher.valor ?? 0);
+    const saldoDisp = Number(voucher.saldo_disponivel ?? valorOriginal);
+    const valorFormatado = saldoDisp.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+    const originalFormatado = valorOriginal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
     const validadeStr = voucher.validade_fim ? new Date(voucher.validade_fim).toLocaleDateString('pt-BR') : 'Indeterminada';
     const voucherUrl = `${APP_PUBLIC_URL}/voucher/${voucher.public_token}`;
 
@@ -522,7 +868,9 @@ class VoucherEngine {
         ? `Você recebeu um benefício corporativo de *${empresaNome}* para utilizar em *${storeName}*.`
         : `Você recebeu um voucher especial de *${storeName}*.`,
       ``,
-      `💰 *Crédito:* ${valorFormatado}`,
+      saldoDisp < valorOriginal
+        ? `💰 *Saldo Disponível:* ${valorFormatado} _(de ${originalFormatado})_`
+        : `💰 *Crédito Disponível:* ${valorFormatado}`,
       `🔑 *Código:* \`${voucher.public_token}\``,
       campanha?.nome ? `🏷️ *Campanha:* ${campanha.nome}` : null,
       `⏳ *Válido até:* ${validadeStr}`,
@@ -619,8 +967,9 @@ class VoucherEngine {
       `Seus acessos ao Portal B2B de benefícios da parceria com *${storeProfile.name}* estão liberados:`,
       ``,
       `🔗 *Link do Portal:* ${loginLink}`,
-      `👤 *Usuário:* \`${empresa.login_usuario || '(Não configurado)'}\``,
-      plainPassword ? `🔐 *Senha:* \`${plainPassword}\`` : `🔐 _Utilize sua senha já cadastrada no portal._`,
+      `👤 *Usuário (1º Acesso):* \`${empresa.login_usuario || '(Não configurado)'}\``,
+      plainPassword ? `🔐 *Senha Inicial:* \`${plainPassword}\`` : `🔐 _Utilize sua senha inicial ou entre direto com sua Conta Google vinculada._`,
+      `🛡️ *Segurança Bancária:* No 1º acesso você vinculará sua *Conta Google oficial em 1 clique* para blindar os créditos da empresa.`,
       `💳 *Saldo Disponível:* ${saldoStr}`,
       empresa.credito_mensal_ativo && Number(empresa.valor_credito_mensal) > 0
         ? `🔄 *Crédito Mensal Recorrente:* ${Number(empresa.valor_credito_mensal).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}/mês`

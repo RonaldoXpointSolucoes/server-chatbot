@@ -174,7 +174,7 @@ test('deduplicateAndConcatenateOfxPool: deduplica FITIDs sobrepostos (7d vs 30d)
   assert.equal(byFitid.get('FIT-REV-001')?.entryKind, 'chargeback_or_reversal');
 });
 
-test('buildBankSettlementReconciliation: PIX D+0 + PIX atrasado na madrugada D+1 (00:00..05:59) + C6 Pay D+1 PAYGO líquido', () => {
+test('buildBankSettlementReconciliation: PIX D+0 + PIX atrasado na madrugada D+1 (00:00..04:59 < 05:00) + C6 Pay D+1 PAYGO líquido', () => {
   const sessionSnapshots = deepFreeze([
     {
       sessionId: 'sess-2026-05-13',
@@ -288,7 +288,7 @@ test('buildBankSettlementReconciliation: PIX D+0 + PIX atrasado na madrugada D+1
           memo: 'PIX RECEBIDO DE JOAO',
           fitid: 'PIX-103'
         },
-        // PIX da venda 23:54 creditado pelo banco na madrugada de D+1 (00:14 < 06:00)
+        // PIX da venda 23:54 creditado pelo banco na madrugada de D+1 (00:14 < 05:00)
         {
           dateStr: '2026-05-14',
           timeStr: '00:14:22',
@@ -298,6 +298,17 @@ test('buildBankSettlementReconciliation: PIX D+0 + PIX atrasado na madrugada D+1
           ofxClass: 'pix_cliente',
           memo: 'PIX RECEBIDO DE ANA',
           fitid: 'PIX-104-MADRUGADA'
+        },
+        // PIX de D+1 às 05:05:00 (>= 05:00): pertence a 14/05, não deve entrar na madrugada de 13/05
+        {
+          dateStr: '2026-05-14',
+          timeStr: '05:05:00',
+          amountCents: 9900,
+          trnType: 'CREDIT',
+          isCredit: true,
+          ofxClass: 'pix_cliente',
+          memo: 'PIX RECEBIDO MANHA 14/05',
+          fitid: 'PIX-DAY14-0505'
         },
         // Liquidação C6 Pay PAYGO líquida em D+1 (14/05)
         {

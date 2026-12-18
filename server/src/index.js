@@ -37,6 +37,8 @@ import weeklyRagSyncScheduler from './automation-worker/weekly-rag-sync-schedule
 import AutomationWorker from './automation-worker/agent.js';
 import { startWaCallsListener } from './wacalls-listener.js';
 import { buildInboxKnowledgeMigrationSql } from './db/inboxKnowledgeMigrationsSql.js';
+import { loadVoucherV3MigrationSql } from './db/voucherV3MigrationsSql.js';
+import { loadCustomerProfileMigrationSql } from './db/customerProfileMigrationsSql.js';
 import { buildCashErpMigrationSql } from '../../src/utils/cashErpSchema.mjs';
 import { startWaCallsProcess } from './wacalls-process.js';
 import { dispatchWebhookTriggers } from './event-processor/index.js';
@@ -138,7 +140,11 @@ app.use(cors({
         'x-portal-token',
         'X-Portal-Token',
         'x-api-key',
-        'X-Api-Key'
+        'X-Api-Key',
+        'x-voucher-api-key',
+        'X-Voucher-Api-Key',
+        'idempotency-key',
+        'Idempotency-Key'
     ]
 }));
 app.use(helmet());
@@ -1067,7 +1073,9 @@ async function runMigrations() {
         // Evita timeout curto do Postgres ao criar índices em tabelas grandes (ex: messages)
         await client.query("SET statement_timeout = '120000'");
         await client.query(migrationSQL);
-        console.log("[Migration] Migração DDL e RLS executada com sucesso!");
+        await client.query(loadVoucherV3MigrationSql());
+        await client.query(loadCustomerProfileMigrationSql());
+        console.log("[Migration] Migração DDL, RLS, Voucher Core Bancário v3 e Customer Profile 360 executada com sucesso!");
     } catch (err) {
         console.warn("[Migration] Aviso durante migração DDL:", err.message);
     } finally {

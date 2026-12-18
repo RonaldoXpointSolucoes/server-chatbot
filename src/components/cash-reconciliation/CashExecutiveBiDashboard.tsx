@@ -186,10 +186,16 @@ export function CashExecutiveBiDashboard({
         </div>
       ) : (
         <>
-          {/* 4 KPIs Executivos do Dono */}
+          {/* 4 KPIs Executivos do Dono (Clicáveis para alternar visão) */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
-            <div className="rounded-2xl border border-emerald-500/30 bg-white/90 dark:bg-[#202c33]/90 p-4 shadow-sm flex flex-col justify-between gap-2">
-              <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('cascata')}
+              className={`text-left rounded-2xl border bg-white/90 dark:bg-[#202c33]/90 p-4 shadow-sm flex flex-col justify-between gap-2 transition-all cursor-pointer active:scale-[0.99] ${
+                activeTab === 'cascata' ? 'border-emerald-500 ring-1 ring-emerald-500/35' : 'border-emerald-500/30 hover:border-emerald-500/70'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 w-full">
                 <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5">
                   <Wallet size={13} className="text-[#00a884]" /> Caixa Líquido Gerado
                 </span>
@@ -203,10 +209,14 @@ export function CashExecutiveBiDashboard({
               <p className="text-[11px] text-slate-500 dark:text-[#8696a0] tabular-nums">
                 Receita PDV Base: <strong>{formatCents(biData.totals.totalSystemCents)}</strong>
               </p>
-            </div>
+            </button>
 
-            <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 shadow-sm flex flex-col justify-between gap-2">
-              <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('cascata')}
+              className="text-left rounded-2xl border border-slate-200/80 dark:border-[#2a3942] hover:border-[#00a884]/60 bg-white/90 dark:bg-[#202c33]/90 p-4 shadow-sm flex flex-col justify-between gap-2 transition-all cursor-pointer active:scale-[0.99]"
+            >
+              <div className="flex items-center justify-between gap-2 w-full">
                 <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5">
                   <Receipt size={13} className="text-cyan-500" /> Saúde Fiscal (NFC-e)
                 </span>
@@ -234,10 +244,16 @@ export function CashExecutiveBiDashboard({
                   ? `${biData.fiscalHealth.couponsCount} cupons (${formatCents(biData.fiscalHealth.couponsCents)})`
                   : 'Fitas Mov.Caixa não encontradas'}
               </p>
-            </div>
+            </button>
 
-            <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 shadow-sm flex flex-col justify-between gap-2">
-              <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('cardapio')}
+              className={`text-left rounded-2xl border bg-white/90 dark:bg-[#202c33]/90 p-4 shadow-sm flex flex-col justify-between gap-2 transition-all cursor-pointer active:scale-[0.99] ${
+                activeTab === 'cardapio' ? 'border-indigo-500 ring-1 ring-indigo-500/35' : 'border-slate-200/80 dark:border-[#2a3942] hover:border-indigo-500/60'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 w-full">
                 <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5">
                   <Users size={13} className="text-indigo-500" /> Público, Ticket & Upsell
                 </span>
@@ -251,10 +267,18 @@ export function CashExecutiveBiDashboard({
               <p className="text-[11px] text-indigo-600 dark:text-indigo-300 font-bold tabular-nums">
                 Adicionais: +{formatCents(biData.totals.totalComplementsCents)} ({biData.menuEngineering.complementsSharePct.toFixed(1).replace('.', ',')}%)
               </p>
-            </div>
+            </button>
 
-            <div className="rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 p-4 shadow-sm flex flex-col justify-between gap-2">
-              <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab(riskFlagCount > 0 ? 'equipe' : 'gaveta')}
+              className={`text-left rounded-2xl border bg-white/90 dark:bg-[#202c33]/90 p-4 shadow-sm flex flex-col justify-between gap-2 transition-all cursor-pointer active:scale-[0.99] ${
+                activeTab === 'equipe' || activeTab === 'gaveta'
+                  ? 'border-rose-500 ring-1 ring-rose-500/35'
+                  : 'border-slate-200/80 dark:border-[#2a3942] hover:border-rose-500/60'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 w-full">
                 <span className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5">
                   <CreditCard size={13} className="text-rose-500" /> Vazamentos & Economia
                 </span>
@@ -270,7 +294,7 @@ export function CashExecutiveBiDashboard({
               <p className="text-[11px] text-slate-500 dark:text-[#8696a0] tabular-nums">
                 MDR: {formatCents(biData.totals.totalMdrFeeCents)} • Cancel: {formatCents(biData.totals.totalCancelledCents)}
               </p>
-            </div>
+            </button>
           </div>
 
           {/* Navegação das Sub-abas do BI Executivo */}

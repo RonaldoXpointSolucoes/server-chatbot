@@ -1967,6 +1967,34 @@ test('buildSessionPersistencePayload compacta C6 Pay single-day de D-1 (15/12) s
   assert.equal(savedFile.rows.length, 0, 'Nenhuma linha da C6 Pay de 15/12 deve vazar para o fechamento de 16/12');
   assert.equal(savedFile.periodStart, '2026-12-15', 'periodStart original (15/12) deve ser preservado');
   assert.equal(savedFile.periodEnd, '2026-12-15', 'periodEnd original (15/12) deve ser preservado');
+
+  // Regressão 17/12 vs 18/12: linha matinal 08:43:01 de 18/12 NÃO pode ser remapeada para 17/12 nem marcada como virada UTC
+  const c6WithMorning = {
+    fileName: 'Relatorio-Vendas-C6Pay_Detalhado.xlsx',
+    fileType: 'adquirente_c6pay',
+    status: 'ok',
+    periodStart: '2026-12-17',
+    periodEnd: '2026-12-17',
+    warnings: [],
+    summary: { originalPeriodStart: '2026-12-17', originalPeriodEnd: '2026-12-17', isSingleDayVirada: true },
+    rows: [
+      { rowIndex: 62, dateStr: '2026-12-18', timeStr: '08:43:01', secondsOfDay: 8 * 3600 + 43 * 60 + 1, hasTime: true, isApproved: true, amountCents: 4100 }
+    ]
+  };
+  const bundle18 = buildSessionPersistencePayload({
+    tenantId: 'tenant-123',
+    userEmail: 'ronaldo@xpoint.com',
+    parsedFiles: [c6WithMorning],
+    result: {
+      referenceDate: '2026-12-18',
+      periodDiagnostics: { targetStartDate: '2026-12-18', targetEndDate: '2026-12-18' },
+      status: 'balanced',
+      healthScore: 100
+    },
+    manualInputs: {}
+  });
+  const saved18 = bundle18.sessionPayload.reconciled_summary.parsedFilesSnapshot[0];
+  assert.equal(saved18.rows.length, 1, 'Venda matinal de 18/12 às 08:43:01 deve ser preservada no caixa de 18/12');
 });
 
 

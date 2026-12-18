@@ -319,7 +319,7 @@ export function CashMirrorRowDetailPanel({
   }, [extraItems]);
 
   const madrugadaExtrasCount = useMemo(
-    () => extraItems.filter((ex) => Number(ex.secondsOfDay || 0) < 6 * 3600).length,
+    () => extraItems.filter((ex) => Number(ex.secondsOfDay || 0) < 5 * 3600).length,
     [extraItems]
   );
 
@@ -737,7 +737,7 @@ export function CashMirrorRowDetailPanel({
                       : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
                   }`}
                 >
-                  <Clock size={11} /> Horário &lt; 06h ({madrugadaExtrasCount})
+                  <Clock size={11} /> Horário &lt; 05h ({madrugadaExtrasCount})
                 </button>
               )}
             </div>

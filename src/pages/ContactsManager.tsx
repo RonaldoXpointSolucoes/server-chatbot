@@ -346,6 +346,10 @@ export default function ContactsManager() {
        company_ids: payload.company_ids,
        tags: payload.tags,
        id_gastro_food: payload.id_gastro_food || null,
+       ap: payload.ap || null,
+       block: payload.block || null,
+       reference: payload.reference || null,
+       ...(payload.customer_profile ? { customer_profile: payload.customer_profile } : {}),
        exclude_reports: payload.exclude_reports || false
     };
 

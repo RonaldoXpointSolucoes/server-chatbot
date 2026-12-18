@@ -51,13 +51,13 @@ export const DAY_PERIODS_META = [
     key: 'JANTAR',
     label: 'Jantar',
     shortLabel: 'Jantar',
-    rangeLabel: '17:00 – 23:00'
+    rangeLabel: '17:00 – 23:59'
   },
   {
     key: 'OUTROS',
-    label: 'Fora de Faixa (23h–07h)',
-    shortLabel: 'Pós-23h / Outros',
-    rangeLabel: '23:00 – 07:00'
+    label: 'Madrugada',
+    shortLabel: 'Madrugada (00h–07h)',
+    rangeLabel: '00:00 – 07:00'
   }
 ];
 
@@ -302,7 +302,11 @@ export function buildSectorAndPeriodAnalytics({
     };
   });
 
-  const matchesPeriod = (pKey, filterKey) => filterKey === 'ALL' || pKey === filterKey;
+  const normalizePeriodKey = (k) => (k === 'MADRUGADA' ? 'OUTROS' : k);
+  const matchesPeriod = (pKey, filterKey) => {
+    const normFilter = normalizePeriodKey(filterKey);
+    return normFilter === 'ALL' || pKey === normFilter;
+  };
   const matchesSector = (sKey, filterKey) => filterKey === 'ALL' || sKey === filterKey;
 
   // 1. Cards dos 3 Setores (respeitando activePeriod)
