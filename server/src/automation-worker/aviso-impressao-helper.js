@@ -91,6 +91,42 @@ export function buildOrderReviewPrinterMessage({ resData, finalPayload, contactI
 }
 
 /**
+ * Builds a high-priority 40-column thermal receipt alert when an AI order fails to launch
+ * or encounters a post-order PIX anomaly, notifying the store staff immediately on paper.
+ */
+export function buildOrderFailurePrinterMessage({ finalPayload, contactInfo, errorReason = '', orderNumber = '' } = {}) {
+  const jsOrder = (finalPayload?.jsOrder && typeof finalPayload.jsOrder === 'object')
+    ? finalPayload.jsOrder
+    : (finalPayload || {});
+
+  const rawCustomer = String(
+    jsOrder?.custumer?.NomeRazao || jsOrder?.customer?.NomeRazao || contactInfo?.name || ''
+  ).trim();
+  const firstCustomer = (rawCustomer && rawCustomer !== 'Cliente' && rawCustomer !== 'Cliente Simulador')
+    ? rawCustomer.split(/\s+/)[0].slice(0, 18)
+    : 'CLIENTE';
+
+  const subTotal = Number(jsOrder?.subTotal || 0);
+  const txDelivery = Number(jsOrder?.txDelivery || 0);
+  const discount = Number(jsOrder?.discount || 0);
+  const netTotal = Number(jsOrder?.received || Math.max(0, subTotal + txDelivery - discount) || 0);
+  const totalPart = netTotal > 0 ? `R$ ${netTotal.toFixed(2).replace('.', ',')}` : '';
+  const pagtoPart = jsOrder?.pagto ? String(jsOrder.pagto).trim().split(/\s+/)[0].toUpperCase() : '';
+  const ctx = [totalPart, pagtoPart].filter(Boolean).join(' ');
+  const ctxPart = ctx ? ` (${ctx})` : '';
+
+  if (orderNumber) {
+    const cleanNum = String(orderNumber).replace(/^#/, '').trim();
+    const pixFailText = `ALERTA IA WHATSAPP: PEDIDO #${cleanNum} DE ${firstCustomer.toUpperCase()}${ctxPart} AGUARDANDO ENVIO DE PIX NO CHAT`;
+    return normalizeThermalPrinterText(pixFailText, 145);
+  }
+
+  const reasonHint = /pix/i.test(String(errorReason)) ? 'ENVIAR PIX' : 'VERIFICAR CHAT / LANCAR';
+  const alertText = `ALERTA IA WHATSAPP: FALHA LANCAR PEDIDO DE ${firstCustomer.toUpperCase()}${ctxPart} - ${reasonHint}`;
+  return normalizeThermalPrinterText(alertText, 145);
+}
+
+/**
  * Builds the `GestorPedidosService/EnviarMensagemAtendente` GET URL when establishment and printer are configured.
  */
 export function buildAvisoImpressaoUrl({ companySettings, message }) {

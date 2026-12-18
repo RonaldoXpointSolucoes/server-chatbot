@@ -2134,16 +2134,31 @@ export async function enforceGastrofoodPreOrderFirewall({
                 ? quote.distanciaFormatted
                 : formatGastrofoodDistanceKm(quote.distanciaKm ?? 0.05);
 
+        const rawNumForFirewall = String(normAddr.Numero || candidateAddr.Numero || '').trim();
+        const rawCompForFirewall = String(normAddr.Complemento ?? candidateAddr.Complemento ?? '').trim();
+        let safeNumero = rawNumForFirewall.slice(0, 10);
+        let safeComplemento = rawCompForFirewall;
+        if (rawNumForFirewall.length > 10) {
+            const mNum = rawNumForFirewall.match(/^(\d+[A-Za-z]?)\b[\s,-]*(.*)$/);
+            if (mNum && mNum[1].length <= 10) {
+                safeNumero = mNum[1];
+                const extra = String(mNum[2] || '').trim();
+                if (extra && !safeComplemento.toLowerCase().includes(extra.toLowerCase())) {
+                    safeComplemento = [extra, safeComplemento].filter(Boolean).join(' - ');
+                }
+            }
+        }
+
         jsOrder.address = {
             IdEndereco: cleanGastrofoodUuid(normAddr.IdEndereco || candidateAddr.IdEndereco) || ZERO_GUID,
             Cep: String(normAddr.Cep || candidateAddr.Cep || '').replace(/\D/g, '').slice(0, 8),
             Logradouro: String(normAddr.Logradouro || candidateAddr.Logradouro || '').slice(0, 100),
-            Numero: String(normAddr.Numero || candidateAddr.Numero || '').slice(0, 20),
-            Bairro: String(normAddr.Bairro || candidateAddr.Bairro || '').slice(0, 60),
-            Cidade: String(normAddr.Cidade || candidateAddr.Cidade || '').slice(0, 60),
+            Numero: safeNumero,
+            Bairro: String(normAddr.Bairro || candidateAddr.Bairro || '').slice(0, 50),
+            Cidade: String(normAddr.Cidade || candidateAddr.Cidade || '').slice(0, 50),
             Uf: String(normAddr.Uf || candidateAddr.Uf || 'SP').trim().slice(0, 2).toUpperCase(),
-            Complemento: String(normAddr.Complemento ?? candidateAddr.Complemento ?? '').slice(0, 60),
-            Referencia: String(normAddr.Referencia ?? candidateAddr.Referencia ?? '').slice(0, 60),
+            Complemento: safeComplemento.slice(0, 50),
+            Referencia: String(normAddr.Referencia ?? candidateAddr.Referencia ?? '').slice(0, 50),
             Bloco: String(normAddr.Bloco ?? candidateAddr.Bloco ?? '').slice(0, 20),
             Ap: String(normAddr.Ap ?? candidateAddr.Ap ?? '').slice(0, 20),
             Distancia: String(safeDistStr).slice(0, 20),

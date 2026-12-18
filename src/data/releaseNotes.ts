@@ -712,6 +712,73 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.9.3',
+    date: '2026-12-18',
+    summary:
+      'Diagnóstico Interno da IA em Anotação CRM (Tempo Real), Blindagem VARCHAR(20) & Adicionais Cruzados no GastroFood, Alerta na Impressora sem Pausar Fechamento e Servidor v8.6.4 (v8.9.3)',
+    notes: [
+      {
+        id: 'v8-9-3-ai-internal-crm-notes-realtime',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title:
+          'Diagnóstico Automático da IA Luna em Anotação CRM Interna (100% Privado para Operadores & Tempo Real)',
+        description:
+          'Sempre que a IA Luna enfrentar qualquer anomalia técnica no lançamento do pedido/PIX ou precisar acionar um operador humano, ela agora grava automaticamente um card âmbar estruturado em "Anotação CRM" (contact_notes) detalhando o que ocorreu, o motivo técnico, o resumo completo do pedido, se o aviso saiu na impressora térmica e a orientação exata para o atendente — tudo estritamente interno, jamais enviado ao WhatsApp do cliente e exibido ao vivo via Realtime.',
+        guide: {
+          moduleGroup: 'chat-composer',
+          moduleLabel: 'Chat ao Vivo • Aba Anotação CRM & Diagnóstico Interno da IA',
+          purpose:
+            'Dar visibilidade imediata ao operador sobre qualquer dificuldade enfrentada pela IA ou motivo de acionamento humano diretamente dentro da linha do tempo interna da conversa, com zero risco de vazar mensagens técnicas no WhatsApp do cliente.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. Abra a conversa do cliente em atendimento',
+            '3. Veja na linha do tempo os cards âmbar "🤖 Luna IA (Diagnóstico CRM)" ou clique na aba "✏️ Anotação CRM" acima da caixa de digitação para registrar observações internas da equipe'
+          ],
+          howToTest: [
+            '1. Abra qualquer conversa ativa em /chat.',
+            '2. Clique na aba "✏️ Anotação CRM" logo acima do campo de mensagem para alternar para o modo interno âmbar (ou confira os cards automáticos gerados pela IA quando houver transferência/alerta).',
+            '3. Confirme que a anotação aparece destacada internamente no chat e nunca é disparada para o WhatsApp do cliente.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Seletor de Modo da Barra Inferior',
+            contextElements: ['💬 WhatsApp', '📅 Agendar', '🤖 Card Interno Âmbar no Chat'],
+            targetButtonLabel: '✏️ Anotação CRM 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra inferior da conversa aberta, exatamente acima do campo de digitação (ao lado da aba WhatsApp)',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (Ver Anotação CRM)',
+            route: '/chat',
+            chatAction: 'highlight-composer'
+          }
+        }
+      },
+      {
+        id: 'v8-9-3-order-checkout-continuity-thermal-printer-alert',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Fechamento Contínuo de Pedidos sem Pausa Indevida da IA + Alerta Automático na Impressora do Caixa',
+        description:
+          'A IA não interrompe nem pausa mais a conversa por conta própria ao finalizar pedidos confirmados pelo cliente. Caso o ERP ou gateway PIX apresente oscilação irrecuperável após a retentativa sanitizada, o sistema imprime imediatamente um aviso físico na impressora térmica do caixa (CAIXA) e documenta tudo na Anotação CRM interna mantendo o atendimento fluido.',
+      },
+      {
+        id: 'v8-9-3-gastrofood-varchar20-cross-step-addons-fix',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Correção de Rejeição FireDAC VARCHAR(20) e Resolução de Adicionais Extras (ex: Molho Verde em Pratos Executivos)',
+        description:
+          'Eliminada a falha "[FireDAC][Phys][PG][libpq] ERROR: value too long for type character varying(20)" quando um cliente adiciona subitens/molhos de outros grupos a pratos sem passo próprio de molhos (como Salmão Grelhado + Molho Verde). Todos os códigos curtos (code/codePdv <= 20 sem UUID), TipoUnitario (<= 2), Número do endereço (<= 10) e coordenadas (<= 20) agora respeitam estritamente o schema PostgreSQL do GastroFood, com auto-retry compactado de segurança.',
+      }
+    ]
+  },
+  {
     version: '8.9.2',
     date: '2026-12-18',
     summary:

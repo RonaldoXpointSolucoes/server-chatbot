@@ -841,21 +841,22 @@ export function matchOptionAcrossSteps(steps = [], requestedOpt = {}) {
 
 function buildCustomItemEntry({ option, requestedIdBag, amount, price, numberPasso, typeCalc, rawPassoId }) {
   const optUuid = extractValidGastrofoodUuid(option.produto_opcao_id || option.raw_opcao_id || option.id);
-  const optCode = option.codigo || option.raw_opcao_id || extractRawGastrofoodId(option.id);
-  const optCodePdv = option.codigo_pdv || optCode || 'C';
+  const rawCodeCandidate = option.codigo || (!optUuid ? (option.raw_opcao_id || extractRawGastrofoodId(option.id)) : '');
+  const optCode = sanitizeGastrofoodShortCode(rawCodeCandidate, '0', 20);
+  const optCodePdv = sanitizeGastrofoodShortCode(option.codigo_pdv || optCode, optCode || 'C', 20);
   const optName = String(option.descricao || '').trim().slice(0, 60);
 
   const entry = {};
   if (optUuid) entry.id = optUuid;
   entry.idBag = ensureBagUuid(requestedIdBag);
-  entry.code = String(optCode);
-  entry.codePdv = String(optCodePdv);
+  entry.code = optCode;
+  entry.codePdv = optCodePdv;
   entry.name = optName;
   entry.amount = amount;
   entry.price = Number(toSafeGastrofoodNumber(price, 0).toFixed(2));
   entry.numberPasso = numberPasso;
   entry.typeCalc = typeCalc;
-  entry.fkPasso = String(rawPassoId);
+  entry.fkPasso = sanitizeGastrofoodStepGuid(rawPassoId);
   return entry;
 }
 
@@ -1228,11 +1229,18 @@ function findProductForOrderItem(rawItem, produtos = [], passosByProduto = new M
     }
 
     // 3. Fallback: LLM might have ordered a nested child option (e.g. "Coca Cola 600ml") as a top-level item!
+    // CRITICAL SAFETY RULE: Only promote a nested option into a parent container product when:
+    //   (a) the parent product is a zero-price selector container (`Number(p.price || 0) === 0`, e.g. "Refrigerante 600 ml", "Adicionais"), OR
+    //   (b) the item query explicitly mentions the parent dish too (`parentNameScore >= 300`), OR
+    //   (c) `desiredPrice > 0` closely matches `p.price + opt.preco` (`<= R$ 1.00`).
+    // Never promote a standalone R$ 3,50 sauce ("Molho Verde") into a paid R$ 24,00 dish ("Porcao De Salame")!
     const desiredPrice = toSafeGastrofoodNumber(rawItem.price, 0);
     let bestNested = null;
     let bestNestedScore = 0;
 
     for (const p of validProducts) {
+      const parentBasePrice = Number(p.price || 0);
+      const parentNameScore = scoreTextMatch(rawName, p.name);
       const steps = getSteps(p.id);
       for (const st of steps) {
         if (!isCatalogStepActive(st)) continue;
@@ -1243,12 +1251,26 @@ function findProductForOrderItem(rawItem, produtos = [], passosByProduto = new M
             scoreTextMatch(rawName, `${opt.descricao} ${p.name}`)
           );
           if (optScore < 240) continue;
+          const effPrice = parentBasePrice > 0 && Number(st.qtd_free || 0) > 0
+            ? parentBasePrice
+            : parentBasePrice + Number(opt.preco || 0);
+          const isZeroPriceContainer = parentBasePrice <= 0;
+          const mandatoryStepCount = steps.filter(x => isCatalogStepActive(x) && (Boolean(x.obrigatorio) || Number(x.qtd_min || 0) >= 1)).length;
+          const isSingleMandatoryFlavorSelector =
+            mandatoryStepCount === 1 &&
+            (Boolean(st.obrigatorio) || Number(st.qtd_min || 0) >= 1);
+          const hasExplicitPriceConflict = desiredPrice > 0 && Math.abs(effPrice - desiredPrice) > 1.0;
+          const priceMatchesParentPlusOption = desiredPrice > 0 && Math.abs(effPrice - desiredPrice) <= 1.0;
+          if (hasExplicitPriceConflict && parentNameScore < 300) {
+            continue;
+          }
+          if (!isZeroPriceContainer && !isSingleMandatoryFlavorSelector && parentNameScore < 300 && !priceMatchesParentPlusOption) {
+            continue;
+          }
+
           let s = computeNestedContainerScore(rawName, opt, optScore, p, steps);
-          if (desiredPrice > 0) {
-            const effPrice = Number(p.price || 0) > 0 && Number(st.qtd_free || 0) > 0
-              ? Number(p.price || 0)
-              : Number(p.price || 0) + Number(opt.preco || 0);
-            if (Math.abs(effPrice - desiredPrice) < 0.05) s += 180;
+          if (desiredPrice > 0 && Math.abs(effPrice - desiredPrice) < 0.05) {
+            s += 180;
           }
           if (s > bestNestedScore) {
             bestNestedScore = s;
@@ -1277,18 +1299,134 @@ function findProductForOrderItem(rawItem, produtos = [], passosByProduto = new M
   return { product: null, promotedOption: null };
 }
 
+/**
+ * Ensures `Codigo` (`BnPedidoItem.Codigo: VARCHAR(20)`, `BnItemCustomizado.Codigo: VARCHAR(20)`)
+ * and `CodigoPdv` NEVER receive a 36-char UUID and NEVER exceed `maxLen` (20 chars).
+ */
+export function sanitizeGastrofoodShortCode(rawVal, fallback = '0', maxLen = 20) {
+  const safeFallback = String(fallback ?? '0').replace(/[{}]/g, '').trim();
+  const cleanFallback = (!safeFallback || UUID_REGEX.test(safeFallback))
+    ? '0'
+    : safeFallback.slice(0, maxLen);
+
+  if (rawVal === null || rawVal === undefined) return cleanFallback;
+  const extracted = extractRawGastrofoodId(String(rawVal));
+  if (!extracted || UUID_REGEX.test(extracted)) {
+    return cleanFallback;
+  }
+  return extracted.slice(0, maxLen) || cleanFallback;
+}
+
+/**
+ * Normalizes unit type so `BnGestorPedidoDetalhe.TipoUnitario: VARCHAR(2)` never overflows.
+ */
+function sanitizeGastrofoodUnitary(rawUnitary) {
+  const norm = String(rawUnitary || 'UN').trim().toUpperCase();
+  if (!norm || norm.startsWith('UN')) return 'UN';
+  if (norm.startsWith('KG') || norm.startsWith('QUIL')) return 'KG';
+  if (norm.startsWith('PC') || norm.startsWith('PEC') || norm.startsWith('PÇ')) return 'PC';
+  if (norm.startsWith('LT') || norm.startsWith('LIT')) return 'LT';
+  if (norm.startsWith('CX')) return 'CX';
+  return norm.replace(/[^A-Z]/g, '').slice(0, 2) || 'UN';
+}
+
+/**
+ * Guarantees `BnItemCustomizado.FkPasso` (`Guid` in XData/Postgres) never receives empty `""` or >36-char composite IDs.
+ */
+function sanitizeGastrofoodStepGuid(rawPassoId, { strictGuid = false } = {}) {
+  const validUuid = extractValidGastrofoodUuid(rawPassoId, { allowZeroUuid: true });
+  if (validUuid) return validUuid;
+  const raw = String(rawPassoId ?? '').replace(/[{}]/g, '').trim();
+  if (!raw || strictGuid) return ZERO_UUID;
+  return raw.slice(0, 36);
+}
+
+/**
+ * Searches all steps across the store catalog to resolve cross-dish extras (such as "Molho verde" R$ 3,50
+ * added onto "Salmão Grelhado" or sent as a standalone extra item) to their real short `codigo` ("1840"),
+ * `codigo_pdv` ("C"), `produto_opcao_id` UUID, and valid `fkPasso` UUID.
+ */
+function findGlobalCatalogOption(rawCandidate = {}, passosByProduto = new Map()) {
+  if (!rawCandidate || !passosByProduto) return null;
+  const candUuid = extractValidGastrofoodUuid(
+    rawCandidate.id || rawCandidate.produto_opcao_id || rawCandidate.code || rawCandidate.codigo || ''
+  );
+  const candShortCode = (!candUuid && (rawCandidate.code || rawCandidate.codigo))
+    ? String(rawCandidate.code || rawCandidate.codigo).trim()
+    : '';
+  const rawName = String(rawCandidate.name || rawCandidate.descricao || '').trim();
+  const aliasName = rawName.replace(/\bmaionese\s+verde\b/gi, 'molho verde');
+  const desiredPrice = toSafeGastrofoodNumber(rawCandidate.price ?? rawCandidate.preco, -1);
+
+  const stepCollections = passosByProduto instanceof Map
+    ? Array.from(passosByProduto.values())
+    : Object.values(passosByProduto || {});
+
+  let best = null;
+  let bestScore = -1;
+
+  for (const steps of stepCollections) {
+    if (!Array.isArray(steps)) continue;
+    for (const st of steps) {
+      if (!isCatalogStepActive(st)) continue;
+      const stepGuid = extractValidGastrofoodUuid(st.raw_passo_id || extractRawGastrofoodId(st.id), { allowZeroUuid: true }) || ZERO_UUID;
+      const isPaidAddonStep = Number(st.qtd_free || 0) === 0;
+
+      for (const opt of (st.opcoes || [])) {
+        if (!isCatalogOptionActive(opt)) continue;
+        const optUuid = extractValidGastrofoodUuid(opt.produto_opcao_id || opt.raw_opcao_id || extractRawGastrofoodId(opt.id));
+        const optPrice = Number(opt.preco || 0);
+
+        let score = 0;
+        if (candUuid && optUuid && candUuid.toUpperCase() === optUuid.toUpperCase()) {
+          score = 2000;
+        } else if (candShortCode && opt.codigo && String(opt.codigo).trim() === candShortCode) {
+          score = 1700;
+        } else if (rawName) {
+          const s1 = scoreTextMatch(rawName, opt.descricao);
+          const s2 = aliasName !== rawName ? scoreTextMatch(aliasName, opt.descricao) : 0;
+          const textScore = Math.max(s1, s2);
+          if (textScore >= 700) {
+            score = textScore;
+          }
+        }
+
+        if (score <= 0) continue;
+        if (isPaidAddonStep) score += 40;
+        if (desiredPrice >= 0 && Math.abs(optPrice - desiredPrice) < 0.05) score += 80;
+        if (opt.codigo && !UUID_REGEX.test(String(opt.codigo).trim())) score += 25;
+
+        if (score > bestScore) {
+          bestScore = score;
+          best = {
+            option: opt,
+            step: st,
+            optUuid,
+            stepGuid,
+            shortCode: sanitizeGastrofoodShortCode(opt.codigo, '0', 20),
+            codePdv: sanitizeGastrofoodShortCode(opt.codigo_pdv || opt.codigo, 'C', 20),
+            price: optPrice
+          };
+        }
+      }
+    }
+  }
+
+  return best;
+}
+
 function sanitizeEstimatedDeliveryInMinutes(rawVal, moduleNum = 1) {
   const str = String(rawVal ?? '').trim();
   const defaultStr = moduleNum === 2 ? '15 mins' : '30 mins';
   if (!str) return defaultStr;
   if (/^\d+\s*mins?$/i.test(str)) {
     const n = Number(str.match(/\d+/)[0]);
-    return n > 0 ? `${n} ${n === 1 ? 'min' : 'mins'}` : defaultStr;
+    return (n > 0 ? `${n} ${n === 1 ? 'min' : 'mins'}` : defaultStr).slice(0, 20);
   }
   const match = str.match(/\d+/);
   if (!match) return defaultStr;
   const mins = Number(match[0]);
-  return mins > 0 ? `${mins} ${mins === 1 ? 'min' : 'mins'}` : defaultStr;
+  return (mins > 0 ? `${mins} ${mins === 1 ? 'min' : 'mins'}` : defaultStr).slice(0, 20);
 }
 
 function sanitizeAddressDistance(rawDist) {
@@ -1304,9 +1442,36 @@ function sanitizeAddressDistance(rawDist) {
 function sanitizeCoordinate(rawCoord, fakeValue) {
   const str = String(rawCoord ?? '').trim();
   if (!str || str === '0' || str === fakeValue) return '';
-  const n = Number(str);
+  const n = Number(str.replace(',', '.'));
   if (!Number.isFinite(n) || Math.abs(n) < 0.0001) return '';
-  return str.slice(0, 25);
+  if (str.length <= 20) return str;
+  return Number(n.toFixed(7)).toString().slice(0, 20);
+}
+
+function splitStreetNumberAndOverflow(rawNumero = '', rawComplemento = '') {
+  const numStr = String(rawNumero ?? '').trim();
+  let compStr = String(rawComplemento ?? '').trim();
+  if (numStr.length <= 10) {
+    return {
+      numero: numStr,
+      complemento: compStr.slice(0, 50)
+    };
+  }
+  const leadMatch = numStr.match(/^(\d+[A-Za-z]?)\b[\s,-]*(.*)$/);
+  if (leadMatch && leadMatch[1].length <= 10) {
+    const overflow = String(leadMatch[2] || '').trim();
+    if (overflow && !compStr.toLowerCase().includes(overflow.toLowerCase())) {
+      compStr = [overflow, compStr].filter(Boolean).join(' - ');
+    }
+    return {
+      numero: leadMatch[1],
+      complemento: compStr.slice(0, 50)
+    };
+  }
+  return {
+    numero: numStr.slice(0, 10),
+    complemento: compStr.slice(0, 50)
+  };
 }
 
 function buildOfficialAddressObject(rawAddress = {}, client = {}) {
@@ -1315,17 +1480,20 @@ function buildOfficialAddressObject(rawAddress = {}, client = {}) {
   const rawLat = sanitizeCoordinate(rawAddress.Latitude ?? rawAddress.latitude ?? rawAddress.lat, HARDCODED_FAKE_LAT);
   const rawLon = sanitizeCoordinate(rawAddress.Longitude ?? rawAddress.longitude ?? rawAddress.lng ?? rawAddress.lon, HARDCODED_FAKE_LON);
   const hasRealPair = Boolean(rawLat && rawLon);
+  const rawNumInput = rawAddress.Numero ?? rawAddress.numero ?? rawAddress.number ?? client.number ?? '';
+  const rawCompInput = rawAddress.Complemento ?? rawAddress.complemento ?? rawAddress.complement ?? client.complement ?? '';
+  const { numero, complemento } = splitStreetNumberAndOverflow(rawNumInput, rawCompInput);
 
   return {
     IdEndereco: rawIdEnd || ZERO_UUID,
     Cep: cepDigits,
     Logradouro: String(rawAddress.Logradouro ?? rawAddress.logradouro ?? rawAddress.rua ?? rawAddress.street ?? client.address ?? client.street ?? '').trim().slice(0, 100),
-    Numero: String(rawAddress.Numero ?? rawAddress.numero ?? rawAddress.number ?? client.number ?? '').trim().slice(0, 20),
-    Bairro: String(rawAddress.Bairro ?? rawAddress.bairro ?? rawAddress.neighborhood ?? client.neighborhood ?? '').trim().slice(0, 60),
-    Cidade: String(rawAddress.Cidade ?? rawAddress.cidade ?? rawAddress.city ?? client.city ?? '').trim().slice(0, 60),
+    Numero: numero,
+    Bairro: String(rawAddress.Bairro ?? rawAddress.bairro ?? rawAddress.neighborhood ?? client.neighborhood ?? '').trim().slice(0, 50),
+    Cidade: String(rawAddress.Cidade ?? rawAddress.cidade ?? rawAddress.city ?? client.city ?? '').trim().slice(0, 50),
     Uf: (String(rawAddress.Uf ?? rawAddress.uf ?? rawAddress.estado ?? rawAddress.state ?? client.state ?? 'SP').trim().slice(0, 2).toUpperCase() || 'SP'),
-    Complemento: String(rawAddress.Complemento ?? rawAddress.complemento ?? rawAddress.complement ?? client.complement ?? '').trim().slice(0, 100),
-    Referencia: String(rawAddress.Referencia ?? rawAddress.referencia ?? rawAddress.reference ?? client.reference ?? '').trim().slice(0, 100),
+    Complemento: complemento,
+    Referencia: String(rawAddress.Referencia ?? rawAddress.referencia ?? rawAddress.reference ?? client.reference ?? '').trim().slice(0, 50),
     Bloco: String(rawAddress.Bloco ?? rawAddress.bloco ?? rawAddress.block ?? client.block ?? '').trim().slice(0, 20),
     Ap: String(rawAddress.Ap ?? rawAddress.ap ?? rawAddress.apartamento ?? rawAddress.apartment ?? client.apartment ?? client.ap ?? '').trim().slice(0, 20),
     Distancia: sanitizeAddressDistance(rawAddress.Distancia ?? rawAddress.distancia),
@@ -1348,9 +1516,9 @@ function buildOfficialCustumerObject(jsOrder = {}, client = {}) {
 
   const fantasia = String(srcCust.Fantasia ?? srcCust.fantasia ?? '').trim().slice(0, 60);
   const cpfCnpj = String(srcCust.CpfCnpj ?? srcCust.cpfCnpj ?? jsOrder.cpf ?? '').replace(/\D/g, '').slice(0, 14);
-  const rawDdi = String(srcCust.Ddi ?? srcCust.ddi ?? '55').replace(/\D/g, '');
+  const rawDdi = String(srcCust.Ddi ?? srcCust.ddi ?? '55').replace(/\D/g, '').slice(0, 4);
   const ddi = rawDdi || '55';
-  const telefone = normalizePhoneDigitsWithoutDdi(srcCust.Telefone ?? srcCust.telefone ?? srcCust.phone ?? client.phone ?? '');
+  const telefone = normalizePhoneDigitsWithoutDdi(srcCust.Telefone ?? srcCust.telefone ?? srcCust.phone ?? client.phone ?? '').slice(0, 15);
 
   return {
     IdUsuario: candidateUuid,
@@ -1375,24 +1543,36 @@ function parseRawCustomArray(item = {}) {
   return [...rawList];
 }
 
-function normalizeFallbackCustomEntry(c = {}) {
-  const optUuid = extractValidGastrofoodUuid(c.id || c.produto_opcao_id || '');
-  const cleanCode = extractRawGastrofoodId(c.code || c.codigo || c.id || '');
-  const cleanFkPasso = extractRawGastrofoodId(c.fkPasso || c.stepId || '');
-  const rawNumPasso = Number(toSafeGastrofoodNumber(c.numberPasso, 1));
-  const rawTypeCalc = Number(toSafeGastrofoodNumber(c.typeCalc, 0));
+function normalizeFallbackCustomEntry(c = {}, passosByProduto = null) {
+  const globalMatch = passosByProduto ? findGlobalCatalogOption(c, passosByProduto) : null;
+  const optUuid = globalMatch?.optUuid || extractValidGastrofoodUuid(c.id || c.produto_opcao_id || c.code || c.codigo || '');
+  const shortCode = globalMatch
+    ? globalMatch.shortCode
+    : sanitizeGastrofoodShortCode(c.code || c.codigo || (!optUuid ? c.id : ''), '0', 20);
+  const shortCodePdv = globalMatch
+    ? globalMatch.codePdv
+    : sanitizeGastrofoodShortCode(c.codePdv || c.codigo_pdv || shortCode, shortCode !== '0' ? shortCode : 'C', 20);
+  const cleanFkPasso = globalMatch
+    ? globalMatch.stepGuid
+    : sanitizeGastrofoodStepGuid(c.fkPasso || c.stepId || '');
+  const rawNumPasso = Number(toSafeGastrofoodNumber(c.numberPasso ?? globalMatch?.step?.numero_passo, 1));
+  const rawTypeCalc = Number(toSafeGastrofoodNumber(c.typeCalc ?? globalMatch?.step?.tipo_calc_custom, 0));
+
+  const explicitPrice = (c.price !== undefined && c.price !== null && c.price !== '')
+    ? toSafeGastrofoodNumber(c.price, 0)
+    : (globalMatch ? globalMatch.price : 0);
 
   const entry = {};
   if (optUuid) entry.id = optUuid;
   entry.idBag = ensureBagUuid(c.idBag);
-  entry.code = String(cleanCode || '0').slice(0, 40);
-  entry.codePdv = String(c.codePdv || c.codigo_pdv || cleanCode || 'C').slice(0, 40);
-  entry.name = String(c.name || c.descricao || '').trim().slice(0, 60);
+  entry.code = shortCode;
+  entry.codePdv = shortCodePdv;
+  entry.name = String(c.name || c.descricao || globalMatch?.option?.descricao || '').trim().slice(0, 60);
   entry.amount = Math.max(1, Number(toSafeGastrofoodNumber(c.amount ?? c.quantity ?? c.qtd, 1)) || 1);
-  entry.price = Number(toSafeGastrofoodNumber(c.price, 0).toFixed(2));
+  entry.price = Number(explicitPrice.toFixed(2));
   entry.numberPasso = Number.isFinite(rawNumPasso) ? rawNumPasso : 1;
   entry.typeCalc = [0, 1, 2].includes(rawTypeCalc) ? rawTypeCalc : 0;
-  entry.fkPasso = String(cleanFkPasso).slice(0, 40);
+  entry.fkPasso = cleanFkPasso;
   return entry;
 }
 
@@ -1557,8 +1737,16 @@ export function buildOfficialGastrofoodFinalizePayload(
         });
       }
 
-      const parentCode = String(product.codigo || extractRawGastrofoodId(item?.code || '') || product.id || '1').slice(0, 40);
-      const parentCodePdv = String(product.codigo_pdv || item?.codePdv || parentCode || '0').slice(0, 40);
+      const parentCode = sanitizeGastrofoodShortCode(
+        product.codigo || item?.code || (!prodUuid ? product.id : ''),
+        '1',
+        20
+      );
+      const parentCodePdv = sanitizeGastrofoodShortCode(
+        product.codigo_pdv || item?.codePdv || parentCode,
+        parentCode || '0',
+        20
+      );
       const parentName = String(product.name || item?.name || '').trim().slice(0, 100);
       const imgProd = String(product.image || product.imagem || product.Image || item?.imgProd || item?.image || '').trim();
 
@@ -1581,7 +1769,7 @@ export function buildOfficialGastrofoodFinalizePayload(
         }
 
         const fallbackCustom = computed.unmatched_options.map(u => {
-          const normFallback = normalizeFallbackCustomEntry(u);
+          const normFallback = normalizeFallbackCustomEntry(u, passosByProduto);
           if (normFallback.id) addProductUuid(normFallback.id, normFallback.name);
           return normFallback;
         });
@@ -1598,7 +1786,7 @@ export function buildOfficialGastrofoodFinalizePayload(
         outItem.codePdv = parentCodePdv;
         outItem.name = parentName;
         outItem.amount = amount;
-        outItem.unitary = String(item?.unitary || 'UN').trim().slice(0, 10) || 'UN';
+        outItem.unitary = sanitizeGastrofoodUnitary(item?.unitary);
         outItem.price = unitPriceSummed;
         outItem.complement = String(item?.complement || item?.notes || item?.observacao || '').trim().slice(0, 200);
         outItem.generatesPoints = Boolean(item?.generatesPoints === true);
@@ -1609,7 +1797,7 @@ export function buildOfficialGastrofoodFinalizePayload(
 
       // Product matched in catalog without steps: still preserve any explicit fallback custom items if present
       const fallbackCustom = rawCustom.map(c => {
-        const normC = normalizeFallbackCustomEntry(c);
+        const normC = normalizeFallbackCustomEntry(c, passosByProduto);
         if (normC.id) addProductUuid(normC.id, normC.name);
         return normC;
       });
@@ -1629,7 +1817,7 @@ export function buildOfficialGastrofoodFinalizePayload(
       outItem.codePdv = parentCodePdv;
       outItem.name = parentName;
       outItem.amount = amount;
-      outItem.unitary = String(item?.unitary || 'UN').trim().slice(0, 10) || 'UN';
+      outItem.unitary = sanitizeGastrofoodUnitary(item?.unitary);
       outItem.price = unitPriceSummed;
       outItem.complement = String(item?.complement || item?.notes || item?.observacao || '').trim().slice(0, 200);
       outItem.generatesPoints = Boolean(item?.generatesPoints === true);
@@ -1639,44 +1827,94 @@ export function buildOfficialGastrofoodFinalizePayload(
     }
 
     // Fallback when product is not found in catalog (or catalog was not supplied)
-    const itemUuid = extractValidGastrofoodUuid(item?.id);
-    if (itemUuid) addProductUuid(itemUuid, item?.name || '');
+    const globalOptMatch = produtos.length > 0 ? findGlobalCatalogOption(item, passosByProduto) : null;
+    const itemUuid = globalOptMatch?.optUuid || extractValidGastrofoodUuid(item?.id || item?.code || '');
+    if (itemUuid) addProductUuid(itemUuid, globalOptMatch?.option?.descricao || item?.name || '');
 
     const normalizedCustom = rawCustom.map(c => {
-      const normC = normalizeFallbackCustomEntry(c);
+      const normC = normalizeFallbackCustomEntry(c, passosByProduto);
       if (normC.id) addProductUuid(normC.id, normC.name);
       return normC;
     });
 
-    const rawPrice = toSafeGastrofoodNumber(item?.price ?? item?.unitaryPrice, 0);
+    const rawPrice = toSafeGastrofoodNumber(
+      item?.price ?? item?.unitaryPrice,
+      globalOptMatch ? globalOptMatch.price : 0
+    );
     const customExtras = normalizedCustom.reduce((sum, c) => sum + (c.price * c.amount), 0);
     const unitPriceSummed = fallbackPricesAlreadyIncludeCustom
       ? Number(Math.max(rawPrice, customExtras).toFixed(2))
       : Number((rawPrice + customExtras).toFixed(2));
 
-    const rawCode = extractRawGastrofoodId(item?.code || item?.codigo || item?.id || '1') || '1';
+    const shortCode = globalOptMatch
+      ? globalOptMatch.shortCode
+      : sanitizeGastrofoodShortCode(item?.code || item?.codigo || (!itemUuid ? item?.id : ''), '1', 20);
+    const shortCodePdv = globalOptMatch
+      ? globalOptMatch.codePdv
+      : sanitizeGastrofoodShortCode(item?.codePdv || item?.codigo_pdv || shortCode, shortCode || '0', 20);
+
     const outItem = {};
     if (itemUuid) outItem.id = itemUuid;
     outItem.idBag = ensureBagUuid(item?.idBag);
-    outItem.code = String(rawCode).slice(0, 40);
-    outItem.codePdv = String(item?.codePdv || item?.codigo_pdv || rawCode || '0').slice(0, 40);
-    outItem.name = String(item?.name || '').trim().slice(0, 100);
+    outItem.code = shortCode;
+    outItem.codePdv = shortCodePdv;
+    outItem.name = String(globalOptMatch?.option?.descricao || item?.name || '').trim().slice(0, 100);
     outItem.amount = amount;
-    outItem.unitary = String(item?.unitary || 'UN').trim().slice(0, 10) || 'UN';
+    outItem.unitary = sanitizeGastrofoodUnitary(item?.unitary);
     outItem.price = unitPriceSummed;
     outItem.complement = String(item?.complement || item?.notes || item?.observacao || '').trim().slice(0, 200);
     outItem.generatesPoints = Boolean(item?.generatesPoints === true);
     outItem.imgProd = String(item?.imgProd || item?.image || '').trim();
     outItem.itemsCuston = normalizedCustom;
+    if (globalOptMatch && normalizedCustom.length === 0) {
+      Object.defineProperty(outItem, '_orphanGlobalOptionMeta', {
+        value: globalOptMatch,
+        enumerable: false,
+        configurable: true
+      });
+    }
     return outItem;
   });
+
+  // Fold standalone orphan addon options (e.g. "1x Molho Verde R$ 3,50" ordered alongside "1x Salmão Grelhado R$ 54,00")
+  // into the primary dish's `itemsCuston` when a single-unit primary dish exists, keeping PDV integration 100% native!
+  const primarySingleDish = normalizedItems.find(it => !it._orphanGlobalOptionMeta && it.amount === 1);
+  const finalItems = [];
+  if (primarySingleDish && normalizedItems.some(it => Boolean(it._orphanGlobalOptionMeta))) {
+    for (const it of normalizedItems) {
+      if (!it._orphanGlobalOptionMeta) {
+        finalItems.push(it);
+        continue;
+      }
+      const meta = it._orphanGlobalOptionMeta;
+      const customAddon = {
+        ...(meta.optUuid ? { id: meta.optUuid } : {}),
+        idBag: ensureBagUuid(it.idBag),
+        code: meta.shortCode,
+        codePdv: meta.codePdv,
+        name: it.name,
+        amount: it.amount,
+        price: it.price,
+        numberPasso: Number(meta.step?.numero_passo ?? 1) || 1,
+        typeCalc: [0, 1, 2].includes(Number(meta.step?.tipo_calc_custom)) ? Number(meta.step.tipo_calc_custom) : 0,
+        fkPasso: meta.stepGuid || ZERO_UUID
+      };
+      primarySingleDish.itemsCuston = [...(primarySingleDish.itemsCuston || []), customAddon];
+      primarySingleDish.price = Number((primarySingleDish.price + (customAddon.price * customAddon.amount)).toFixed(2));
+    }
+  } else {
+    for (const it of normalizedItems) {
+      if (it._orphanGlobalOptionMeta) delete it._orphanGlobalOptionMeta;
+      finalItems.push(it);
+    }
+  }
 
   // Mathematical invariant required by GastroFood / DataDivas PDV:
   // subTotal MUST equal sum(item.amount * item.price)
   const itemsSumSubTotal = Number(
-    normalizedItems.reduce((acc, it) => acc + (it.amount * it.price), 0).toFixed(2)
+    finalItems.reduce((acc, it) => acc + (it.amount * it.price), 0).toFixed(2)
   );
-  const subTotal = normalizedItems.length > 0
+  const subTotal = finalItems.length > 0
     ? itemsSumSubTotal
     : Number(Math.max(0, toSafeGastrofoodNumber(srcOrder.subTotal, 0)).toFixed(2));
 
@@ -1722,7 +1960,7 @@ export function buildOfficialGastrofoodFinalizePayload(
     officialJsOrder.address = buildOfficialAddressObject(srcAddress, client);
   }
 
-  officialJsOrder.items = normalizedItems;
+  officialJsOrder.items = finalItems;
 
   const groupUuids = [...groupUuidSet];
   const productUuids = [...productUuidSet];
@@ -1751,6 +1989,61 @@ export function buildOfficialGastrofoodFinalizePayload(
  */
 export function sanitizeOfficialGastrofoodFinalizePayload(payload, options = {}) {
   return buildOfficialGastrofoodFinalizePayload(payload, options).payload;
+}
+
+/**
+ * Emergency compactor invoked ONLY if GastroFood/FireDAC returns a PostgreSQL `value too long`
+ * constraint error (`result: false`), strictly clamping every VARCHAR(<=20) and Guid column
+ * before a safe single retry inside the order mutex.
+ */
+export function compactGastrofoodPayloadForVarcharRetry(payload, options = {}) {
+  const sanitized = sanitizeOfficialGastrofoodFinalizePayload(payload, options);
+  const jsOrder = sanitized?.jsOrder;
+  if (!jsOrder || typeof jsOrder !== 'object') return sanitized;
+
+  jsOrder.cpf = String(jsOrder.cpf || '').replace(/\D/g, '').slice(0, 14);
+  jsOrder.estimatedDeliveryInMinutes = sanitizeEstimatedDeliveryInMinutes(jsOrder.estimatedDeliveryInMinutes, jsOrder.module);
+
+  if (jsOrder.custumer && typeof jsOrder.custumer === 'object') {
+    jsOrder.custumer.Ddi = String(jsOrder.custumer.Ddi || '55').replace(/\D/g, '').slice(0, 4) || '55';
+    jsOrder.custumer.Telefone = normalizePhoneDigitsWithoutDdi(jsOrder.custumer.Telefone || '').slice(0, 15);
+    jsOrder.custumer.CpfCnpj = String(jsOrder.custumer.CpfCnpj || '').replace(/\D/g, '').slice(0, 14);
+    jsOrder.custumer.NomeRazao = String(jsOrder.custumer.NomeRazao || 'Cliente').slice(0, 50);
+    jsOrder.custumer.Fantasia = String(jsOrder.custumer.Fantasia || '').slice(0, 50);
+  }
+
+  if (jsOrder.address && typeof jsOrder.address === 'object') {
+    const { numero, complemento } = splitStreetNumberAndOverflow(jsOrder.address.Numero, jsOrder.address.Complemento);
+    jsOrder.address.Cep = String(jsOrder.address.Cep || '').replace(/\D/g, '').slice(0, 8);
+    jsOrder.address.Numero = numero;
+    jsOrder.address.Complemento = complemento;
+    jsOrder.address.Bairro = String(jsOrder.address.Bairro || '').slice(0, 50);
+    jsOrder.address.Cidade = String(jsOrder.address.Cidade || '').slice(0, 50);
+    jsOrder.address.Referencia = String(jsOrder.address.Referencia || '').slice(0, 50);
+    jsOrder.address.Uf = String(jsOrder.address.Uf || 'SP').slice(0, 2).toUpperCase() || 'SP';
+    jsOrder.address.Bloco = String(jsOrder.address.Bloco || '').slice(0, 15);
+    jsOrder.address.Ap = String(jsOrder.address.Ap || '').slice(0, 15);
+    jsOrder.address.Distancia = sanitizeAddressDistance(jsOrder.address.Distancia).slice(0, 15);
+    jsOrder.address.Tempo = String(jsOrder.address.Tempo || '').slice(0, 15);
+    jsOrder.address.Latitude = sanitizeCoordinate(jsOrder.address.Latitude, HARDCODED_FAKE_LAT);
+    jsOrder.address.Longitude = sanitizeCoordinate(jsOrder.address.Longitude, HARDCODED_FAKE_LON);
+  }
+
+  for (const it of (jsOrder.items || [])) {
+    it.code = sanitizeGastrofoodShortCode(it.code, '1', 18);
+    it.codePdv = sanitizeGastrofoodShortCode(it.codePdv, it.code || '0', 18);
+    it.unitary = sanitizeGastrofoodUnitary(it.unitary);
+    it.name = String(it.name || 'Item').slice(0, 100);
+    it.complement = String(it.complement || '').slice(0, 180);
+    for (const c of (it.itemsCuston || [])) {
+      c.code = sanitizeGastrofoodShortCode(c.code, '0', 18);
+      c.codePdv = sanitizeGastrofoodShortCode(c.codePdv, 'C', 18);
+      c.fkPasso = sanitizeGastrofoodStepGuid(c.fkPasso, { strictGuid: true });
+      c.name = String(c.name || 'Opcao').slice(0, 60);
+    }
+  }
+
+  return sanitized;
 }
 
 /**

@@ -11663,6 +11663,39 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
         }
       })
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'contact_notes', filter: `tenant_id=eq.${tenantId}` }, (payload) => {
+        const dbNote = payload.new as any;
+        if (!dbNote || !dbNote.id || !dbNote.contact_id) return;
+
+        const msgObj: MessageType = {
+          id: dbNote.id,
+          text: dbNote.content || '',
+          sender: 'internal_note',
+          mediaUrl: dbNote.media_url || undefined,
+          mediaType: dbNote.media_type || undefined,
+          mediaMetadata: dbNote.media_metadata || undefined,
+          isTask: Boolean(dbNote.is_task),
+          assignedTo: dbNote.assigned_to || null,
+          checklistItems: dbNote.checklist_items || [],
+          taskCompleted: Boolean(dbNote.task_completed),
+          created_by_name: dbNote.created_by_name || null,
+          timestamp: new Date(dbNote.created_at || Date.now())
+        };
+
+        set((s) => ({
+          contacts: s.contacts.map((c) => {
+            if (getRealContactId(c.id) !== dbNote.contact_id) return c;
+            if (s.activeChatId !== c.id && (!Array.isArray(c.messages) || c.messages.length === 0)) return c;
+            if (c.messages.some((m) => m.id === msgObj.id)) return c;
+            const newMsgs = [...c.messages, msgObj].sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
+            return { ...c, messages: newMsgs };
+          })
+        }));
+
+        if (dbNote.is_task && typeof window !== 'undefined' && (window as any).refreshGlobalActiveTasks) {
+          (window as any).refreshGlobalActiveTasks();
+        }
+      })
       .subscribe(async (status, err) => {
         if (err) {
           const errMsg = typeof err === 'string' ? err : ((err as any)?.message || JSON.stringify(err));

@@ -34,14 +34,19 @@ import {
   formatStepsForAITool,
   buildOfficialGastrofoodFinalizePayload,
   sanitizeOfficialGastrofoodFinalizePayload,
+  compactGastrofoodPayloadForVarcharRetry,
   resolveAndNormalizeGastrofoodOrder,
   toSafeGastrofoodNumber
 } from './gastrofood-menu-helper.js';
 import {
   buildOrderReviewPrinterMessage,
+  buildOrderFailurePrinterMessage,
   extractGastrofoodOrderMeta,
   dispatchAvisoImpressao
 } from './aviso-impressao-helper.js';
+import {
+  recordAiCrmInternalNote
+} from './crm-internal-note-helper.js';
 import {
   normalizeGastrofoodPhone,
   checkGastrofoodStoreOpen,
@@ -1900,6 +1905,20 @@ class AutomationWorker {
                     })
                     .catch(err => console.warn('[Contingency] Exceção ao pausar IA após repetições:', err?.message));
 
+                if (tenantId && contactInfo?.id) {
+                    recordAiCrmInternalNote({
+                        supabase,
+                        tenantId,
+                        contactId: contactInfo.id,
+                        conversationId,
+                        category: 'contingency_escalation',
+                        title: 'Transferência automática por modo de contingência (3 tentativas)',
+                        difficulty: 'A IA entrou em modo de contingência por 3 mensagens seguidas sem conseguir concluir pelo motor generativo.',
+                        escalationReason: 'Conversa pausada e direcionada para atendente humano assumir sem atrito com o cliente.',
+                        clientLastMessage: rawMsg
+                    }).catch(() => {});
+                }
+
                 return `Notei suas mensagens! Para te dar um atendimento ágil e personalizado, já transferi a conversa para nossa equipe e um atendente continuará por aqui em instantes. ⏳`;
             }
 
@@ -1914,6 +1933,19 @@ class AutomationWorker {
                             if (error) console.warn('[Contingency] Erro ao pausar IA para atendimento humano:', error.message);
                         })
                         .catch(err => console.warn('[Contingency] Exceção ao pausar IA para atendimento humano:', err?.message));
+                }
+                if (tenantId && contactInfo?.id) {
+                    recordAiCrmInternalNote({
+                        supabase,
+                        tenantId,
+                        contactId: contactInfo.id,
+                        conversationId,
+                        category: 'customer_requested_human',
+                        title: 'Cliente solicitou atendimento humano',
+                        difficulty: 'O cliente pediu explicitamente para falar com um atendente/suporte humano.',
+                        escalationReason: 'IA pausada automaticamente para atendimento humano.',
+                        clientLastMessage: rawMsg
+                    }).catch(() => {});
                 }
                 return `Com certeza! Já transferi seu atendimento para nossa equipe humana. Em instantes um de nossos atendentes irá continuar sua conversa por aqui! ⏳`;
             }
@@ -3706,13 +3738,19 @@ class AutomationWorker {
                 basePrompt += `\n\n### INSTRUÇÕES DE COMPORTAMENTO PERSONALIZADAS ###\nImportante: Siga estritamente as diretrizes e regras de personalidade a seguir em todas as interações:\n${botInstructions}\n`;
             }
 
-            // Diretrizes Oficiais de Atendimento Humano e Aviso de Impressão
-            basePrompt += `\n\n### DIRETRIZES DE TRANSFERÊNCIA PARA ATENDENTE HUMANO ###\n` +
+            // Diretrizes Oficiais de Atendimento Humano, Aviso de Impressão e Anotação CRM Interna
+            basePrompt += `\n\n### DIRETRIZES DE TRANSFERÊNCIA HUMANA, FECHAMENTO DE PEDIDO E ANOTAÇÃO CRM INTERNA ###\n` +
                           `1. Quando o cliente solicitar falar com uma pessoa, atendente humano, funcionário da loja, ou apresentar uma dúvida ou pedido de suporte que necessite de atendimento humano:\n` +
                           `   - Chame imediatamente a ferramenta "Escalar_humano", preenchendo no parâmetro "motivo" um resumo ultra encurtado da dúvida/assunto (ex: "entrega no bairro", "pagamento cartão", "falar com atendente").\n` +
                           `   - Na sua resposta ao cliente no WhatsApp, avise-o cordialmente com brevidade:\n` +
                           `     "Vou chamar uma pessoa responsável para te atender e tirar sua dúvida! Um momento, por favor. 😊"\n` +
-                          `   - Não prolongue o assunto nem faça perguntas adicionais após informar que chamará o atendente humano.\n`;
+                          `   - Não prolongue o assunto nem faça perguntas adicionais após informar que chamará o atendente humano.\n` +
+                          `2. REGRA INVIOLÁVEL DE FECHAMENTO DE PEDIDO (NÃO INTERROMPER):\n` +
+                          `   - Quando o cliente confirmar o resumo do pedido (ex: "Sim", "Pode confirmar"), você DEVE finalizar o lançamento com "Enviar_pedido_gastrofood" (e "Iniciar_transacao_pix" quando for PIX).\n` +
+                          `   - Se precisar do CPF para gerar o QR Code PIX, apenas peça o CPF educadamente ao cliente — JAMAIS chame "Escalar_humano" nem diga "vou chamar um atendente" durante o fechamento de um pedido!\n` +
+                          `   - Caso alguma integração retorne instabilidade técnica no lançamento, o próprio sistema já emite automaticamente um Aviso na Impressora Térmica do caixa e registra uma Anotação CRM interna para o time — portanto mantenha a conversa ativa sem chamar "Escalar_humano".\n` +
+                          `3. ANOTAÇÃO CRM INTERNA ("Registrar_anotacao_crm_interna"):\n` +
+                          `   - Sempre que enfrentar qualquer anomalia de processo, divergência inesperada ou dificuldade para avançar, utilize "Registrar_anotacao_crm_interna" para deixar documentado internamente para o operador qual foi a dificuldade encontrada e o motivo. Essa anotação fica apenas no CRM interno e NUNCA é enviada ao WhatsApp do cliente.\n`;
 
 
             // Diretrizes de Horário de Funcionamento / Autoatendimento 24/7
@@ -3946,8 +3984,21 @@ class AutomationWorker {
                 },
                 {
                     name: "Escalar_humano",
-                    description: "Transfere o atendimento para um atendente humano.",
-                    parameters: { type: "OBJECT", properties: { motivo: { type: "STRING" } }, required: ["motivo"] }
+                    description: "Transfere o atendimento para um atendente humano (NÃO use para falhas de pedido/PIX já notificadas na impressora; use apenas quando o cliente pedir atendente ou exigir intervenção humana direta).",
+                    parameters: { type: "OBJECT", properties: { motivo: { type: "STRING" }, dificuldade_detalhada: { type: "STRING", description: "Explicação interna detalhada para a Anotação CRM sobre qual dificuldade impediu a IA de avançar (opcional, não visível ao cliente)." } }, required: ["motivo"] }
+                },
+                {
+                    name: "Registrar_anotacao_crm_interna",
+                    description: "Cria uma Anotação CRM estritamente INTERNA na conversa (visível apenas para operadores no painel, NUNCA enviada ao WhatsApp do cliente). Use sempre que enfrentar uma anomalia, dificuldade de processo ou divergência que o operador precise saber.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            titulo: { type: "STRING", description: "Título curto da anotação interna (ex: 'Divergência em opcional do pedido')." },
+                            dificuldade_encontrada: { type: "STRING", description: "Qual dificuldade ou anomalia ocorreu durante o atendimento." },
+                            motivo_acionamento_ou_alerta: { type: "STRING", description: "Qual orientação ou ação é recomendada ao operador (opcional)." }
+                        },
+                        required: ["titulo", "dificuldade_encontrada"]
+                    }
                 },
                 {
                     name: "Enviar_texto_separado",
@@ -4573,56 +4624,98 @@ class AutomationWorker {
                             }
                             functionResult = { status: "Mensagem enviada com sucesso" };
                         }
+                        else if (call.name === "Registrar_anotacao_crm_interna") {
+                            const noteRes = await recordAiCrmInternalNote({
+                                supabase,
+                                tenantId,
+                                contactId: contactId || contactInfo?.id,
+                                conversationId,
+                                category: 'ai_reported_anomaly',
+                                title: call.args?.titulo || 'Anomalia reportada pela IA no atendimento',
+                                difficulty: call.args?.dificuldade_encontrada || '',
+                                escalationReason: call.args?.motivo_acionamento_ou_alerta || '',
+                                clientLastMessage: textMessage
+                            });
+                            functionResult = {
+                                sucesso: Boolean(noteRes.recorded || noteRes.deduplicated),
+                                anotacao_interna_crm_gravada: Boolean(noteRes.recorded),
+                                orientacao: "Anotação CRM registrada internamente para a equipe (invisível ao cliente no WhatsApp). Continue o atendimento ao cliente com naturalidade."
+                            };
+                        }
                         else if (call.name === "Escalar_humano") {
-                            const motivoStr = String(call.args?.motivo || '');
-                            const isPixValidationEscalation = /\b(comprovante|pix|pagamento)\b/i.test(motivoStr);
-                            const isTrustedSuperClient = Boolean(
-                                contactInfo?.customer_profile?.trusted_pix_receipt === true ||
-                                Number(contactInfo?.customer_profile?.total_orders_count || 0) > 2
-                            ) && contactInfo?.customer_profile?.trusted_pix_override !== 'force_manual_validation';
+                            if (sessionOrderContext.orderAlertHandledWithoutPause) {
+                                functionResult = {
+                                    sucesso: true,
+                                    atendimento_mantido_ativo: true,
+                                    orientacao: "ATENÇÃO: A equipe do caixa JÁ FOI NOTIFICADA automaticamente na impressora térmica física e na Anotação CRM interna sobre este pedido! NÃO pause nem encerre a conversa e NÃO diga 'vou chamar um atendente'; apenas confirme com simpatia que o pedido foi encaminhado para conferência prioritária da cozinha/caixa e permaneça à disposição."
+                                };
+                            } else {
+                                const motivoStr = String(call.args?.motivo || '');
+                                const dificuldadeStr = String(call.args?.dificuldade_detalhada || '');
+                                const isPixValidationEscalation = /\b(comprovante|pix|pagamento)\b/i.test(motivoStr);
+                                const isTrustedSuperClient = Boolean(
+                                    contactInfo?.customer_profile?.trusted_pix_receipt === true ||
+                                    Number(contactInfo?.customer_profile?.total_orders_count || 0) > 2
+                                ) && contactInfo?.customer_profile?.trusted_pix_override !== 'force_manual_validation';
 
-                            let autoReleasedTrustedPix = null;
-                            if (isPixValidationEscalation && isTrustedSuperClient) {
-                                const { receiptText, expectedTotal, pendingPix } = collectRecentReceiptAndExpectedTotal('', null);
-                                if (receiptText && expectedTotal > 0) {
-                                    autoReleasedTrustedPix = await confirmTrustedCustomerPixOrderAndNotifyPrinter({
+                                let autoReleasedTrustedPix = null;
+                                if (isPixValidationEscalation && isTrustedSuperClient) {
+                                    const { receiptText, expectedTotal, pendingPix } = collectRecentReceiptAndExpectedTotal('', null);
+                                    if (receiptText && expectedTotal > 0) {
+                                        autoReleasedTrustedPix = await confirmTrustedCustomerPixOrderAndNotifyPrinter({
+                                            tenantId,
+                                            conversationId,
+                                            contactInfo,
+                                            companySettings,
+                                            pedidoId: sessionOrderContext.lastCreatedOrderId || pendingPix?.pedidoId || '',
+                                            cdPedido: sessionOrderContext.lastCreatedOrderNumber || pendingPix?.cdPedido || '',
+                                            expectedOrderTotal: expectedTotal,
+                                            receiptAnalysisText: receiptText,
+                                            logFn: (entry) => console.log(`[Gastrofood API] ${JSON.stringify({ type: 'gastrofood_api', ...entry })}`)
+                                        });
+                                    }
+                                }
+
+                                if (autoReleasedTrustedPix?.ok) {
+                                    onIrreversibleSideEffect?.();
+                                    functionResult = {
+                                        sucesso: true,
+                                        comprovante_pix_liberado_automaticamente: true,
+                                        numero_pedido: autoReleasedTrustedPix.cdPedido || '',
+                                        aviso_impressora_disparado: autoReleasedTrustedPix.printedThermalAlert,
+                                        orientacao: "SUPER CLIENTE (> 2 pedidos): O comprovante PIX foi validado com sucesso, o pedido já foi liberado diretamente para a cozinha e um recado foi impresso na impressora do caixa para conferência! NÃO diga que vai chamar uma pessoa responsável; apenas agradeça o comprovante com muito carinho e confirme que o pedido já está sendo preparado!"
+                                    };
+                                } else {
+                                    if (conversationId) {
+                                        if (!this.pendingHandoffConvs) this.pendingHandoffConvs = new Set();
+                                        this.pendingHandoffConvs.add(conversationId);
+                                    }
+                                    const printerTriggered = await this.triggerAvisoImpressaoSeAtivo({
                                         tenantId,
                                         conversationId,
                                         contactInfo,
+                                        jid,
                                         companySettings,
-                                        pedidoId: sessionOrderContext.lastCreatedOrderId || pendingPix?.pedidoId || '',
-                                        cdPedido: sessionOrderContext.lastCreatedOrderNumber || pendingPix?.cdPedido || '',
-                                        expectedOrderTotal: expectedTotal,
-                                        receiptAnalysisText: receiptText,
-                                        logFn: (entry) => console.log(`[Gastrofood API] ${JSON.stringify({ type: 'gastrofood_api', ...entry })}`)
+                                        motivo: call.args?.motivo,
+                                        textMessage
                                     });
+                                    await recordAiCrmInternalNote({
+                                        supabase,
+                                        tenantId,
+                                        contactId: contactId || contactInfo?.id,
+                                        conversationId,
+                                        category: 'human_handoff',
+                                        title: `Atendimento escalado para operador humano (${motivoStr || 'solicitação'})`,
+                                        difficulty: dificuldadeStr || `A IA acionou transferência humana durante o atendimento (motivo: "${motivoStr || 'não especificado'}").`,
+                                        escalationReason: `Acionada pessoa responsável para assumir o caso: ${motivoStr || 'atendimento humano'}.`,
+                                        actionTaken: 'IA pausada temporariamente para atendimento humano.',
+                                        printerAlertDispatched: printerTriggered,
+                                        orderNumber: sessionOrderContext.lastCreatedOrderNumber || '',
+                                        orderId: sessionOrderContext.lastCreatedOrderId || '',
+                                        clientLastMessage: textMessage
+                                    });
+                                    functionResult = { status: "Atendimento transferido para a equipe humana e Anotação CRM interna registrada. Encerre sua participação informando cordial e brevemente ao cliente que uma pessoa responsável foi chamada para atendê-lo." };
                                 }
-                            }
-
-                            if (autoReleasedTrustedPix?.ok) {
-                                onIrreversibleSideEffect?.();
-                                functionResult = {
-                                    sucesso: true,
-                                    comprovante_pix_liberado_automaticamente: true,
-                                    numero_pedido: autoReleasedTrustedPix.cdPedido || '',
-                                    aviso_impressora_disparado: autoReleasedTrustedPix.printedThermalAlert,
-                                    orientacao: "SUPER CLIENTE (> 2 pedidos): O comprovante PIX foi validado com sucesso, o pedido já foi liberado diretamente para a cozinha e um recado foi impresso na impressora do caixa para conferência! NÃO diga que vai chamar uma pessoa responsável; apenas agradeça o comprovante com muito carinho e confirme que o pedido já está sendo preparado!"
-                                };
-                            } else {
-                                if (conversationId) {
-                                    if (!this.pendingHandoffConvs) this.pendingHandoffConvs = new Set();
-                                    this.pendingHandoffConvs.add(conversationId);
-                                }
-                                this.triggerAvisoImpressaoSeAtivo({
-                                    tenantId,
-                                    conversationId,
-                                    contactInfo,
-                                    jid,
-                                    companySettings,
-                                    motivo: call.args?.motivo,
-                                    textMessage
-                                });
-                                functionResult = { status: "Atendimento transferido para a equipe humana. Encerre sua participação informando cordial e brevemente ao cliente que uma pessoa responsável foi chamada para atendê-lo." };
                             }
                         }
                         else if (call.name === "Confirmar_comprovante_pix_cliente_antigo") {
@@ -5485,8 +5578,12 @@ class AutomationWorker {
                                             return firewallOutcome.toolResult;
                                         }
 
-                                        // Sanitização final idempotente Spec #4 (garante apenas { jsOrder }, origin: 13, custumer Ddi "55", sem customer/troco/total)
-                                        finalPayload = sanitizeOfficialGastrofoodFinalizePayload(firewallOutcome.payload);
+                                        // Sanitização final idempotente Spec #4 (garante apenas { jsOrder }, origin: 13, custumer Ddi "55", sem customer/troco/total e limites estritos VARCHAR(20))
+                                        finalPayload = sanitizeOfficialGastrofoodFinalizePayload(firewallOutcome.payload, {
+                                            defaultStoreId: companySettings?.gfood_store_id,
+                                            catalog: fullCatalog,
+                                            isPixOnline: isOnlinePixCandidate
+                                        });
                                         effectiveStoreId = finalPayload?.jsOrder?.fkStore || companySettings?.gfood_store_id || lockStoreId;
                                         effectivePhone = finalPayload?.jsOrder?.custumer?.Telefone || normalizeGastrofoodPhone(lockPhone);
                                         effectiveCustomerId = finalPayload?.jsOrder?.fkCustomer || finalPayload?.jsOrder?.custumer?.IdUsuario || '';
@@ -5498,6 +5595,38 @@ class AutomationWorker {
                                             ).toFixed(2)
                                         );
 
+                                        const notifyTeamOnUnrecoverableOrderAnomaly = async ({ title, difficulty, technicalReason }) => {
+                                            sessionOrderContext.orderAlertHandledWithoutPause = true;
+                                            const alertMsg = buildOrderFailurePrinterMessage({
+                                                finalPayload,
+                                                contactInfo,
+                                                errorReason: technicalReason
+                                            });
+                                            const printerRes = await dispatchAvisoImpressao({
+                                                companySettings,
+                                                message: alertMsg,
+                                                action: 'Aviso Impressao Alerta Pedido IA',
+                                                tenantId,
+                                                logFn: logGastrofoodCall
+                                            });
+                                            await recordAiCrmInternalNote({
+                                                supabase,
+                                                tenantId,
+                                                contactId: contactId || contactInfo?.id,
+                                                conversationId,
+                                                category: 'order_finalize_failure',
+                                                title,
+                                                difficulty,
+                                                technicalReason,
+                                                escalationReason: 'Equipe do caixa alertada na impressora térmica e via Anotação CRM para conferência/lançamento manual sem pausar a IA na conversa.',
+                                                actionTaken: 'Mantido atendimento da IA ativo (sem pausar conversa) e emitido alerta operacional interno.',
+                                                printerAlertDispatched: Boolean(printerRes?.dispatched),
+                                                clientLastMessage: textMessage,
+                                                orderPayload: finalPayload
+                                            });
+                                            return Boolean(printerRes?.dispatched);
+                                        };
+
                                         console.log(`[AutomationWorker - Pedido] Enviando pedido validado (origin=13, timeout=45s, zero auto-retry) para Gastrofood...`);
                                         logGastrofoodCall({
                                             direction: 'request',
@@ -5507,8 +5636,8 @@ class AutomationWorker {
                                             payload: finalPayload
                                         });
 
-                                        // Spec #5: Timeout >= 40s (45000ms) e ZERO retry automático HTTP!
-                                        const response = await fetch(pedidoUrl, {
+                                        // Spec #5: Timeout >= 40s (45000ms) e ZERO retry automático HTTP cego!
+                                        let response = await fetch(pedidoUrl, {
                                             method: 'POST',
                                             headers,
                                             body: JSON.stringify(finalPayload),
@@ -5516,7 +5645,7 @@ class AutomationWorker {
                                         });
 
                                         if (response.ok) {
-                                            const resData = await response.json();
+                                            let resData = await response.json();
                                             logGastrofoodCall({
                                                 direction: 'response',
                                                 action: 'Enviar Pedido',
@@ -5526,9 +5655,48 @@ class AutomationWorker {
                                                 response: resData
                                             });
 
-                                            const sucessoLogico =
+                                            let sucessoLogico =
                                                 (response.status === 200 || response.status === 201) &&
                                                 Boolean(resData && resData.result !== false && resData.value !== false);
+
+                                            // Auto-recuperação cirúrgica única: se o Postgres/FireDAC rejeitou por VARCHAR (`value too long`, transação revertida sem gravar pedido),
+                                            // compacta estritamente todos os campos curtos e reenvia 1 única vez dentro do mesmo lock!
+                                            if (!sucessoLogico && /value too long|character varying/i.test(String(resData?.ARetorno || ''))) {
+                                                console.warn(`[AutomationWorker - Pedido] Detectada rejeição FireDAC VARCHAR (${resData?.ARetorno}). Aplicando compactGastrofoodPayloadForVarcharRetry e executando 1 retentativa segura...`);
+                                                finalPayload = compactGastrofoodPayloadForVarcharRetry(finalPayload, {
+                                                    defaultStoreId: effectiveStoreId,
+                                                    catalog: fullCatalog,
+                                                    isPixOnline: isOnlinePixCandidate
+                                                });
+                                                logGastrofoodCall({
+                                                    direction: 'request',
+                                                    action: 'Enviar Pedido (Auto-Retry VARCHAR)',
+                                                    method: 'POST',
+                                                    url: pedidoUrl,
+                                                    payload: finalPayload
+                                                });
+                                                const retryRes = await fetch(pedidoUrl, {
+                                                    method: 'POST',
+                                                    headers,
+                                                    body: JSON.stringify(finalPayload),
+                                                    signal: AbortSignal.timeout(45000)
+                                                });
+                                                if (retryRes.ok) {
+                                                    response = retryRes;
+                                                    resData = await retryRes.json();
+                                                    logGastrofoodCall({
+                                                        direction: 'response',
+                                                        action: 'Enviar Pedido (Auto-Retry VARCHAR)',
+                                                        method: 'POST',
+                                                        url: pedidoUrl,
+                                                        status: retryRes.status,
+                                                        response: resData
+                                                    });
+                                                    sucessoLogico =
+                                                        (retryRes.status === 200 || retryRes.status === 201) &&
+                                                        Boolean(resData && resData.result !== false && resData.value !== false);
+                                                }
+                                            }
 
                                             if (sucessoLogico) {
                                                 recordSubmittedGastrofoodOrder({
@@ -5599,18 +5767,27 @@ class AutomationWorker {
                                                 });
 
                                                 const aRetorno = resData?.ARetorno || '';
-                                                let mensagemErro = "O sistema Gastrofood rejeitou a criação do pedido.";
+                                                const printerNotified = await notifyTeamOnUnrecoverableOrderAnomaly({
+                                                    title: 'Recusa do ERP GastroFood ao finalizar pedido automático',
+                                                    difficulty: 'O cliente confirmou o pedido, porém o endpoint FinalizeOrder do GastroFood retornou result=false.',
+                                                    technicalReason: aRetorno || JSON.stringify(resData).slice(0, 300)
+                                                });
 
-                                                if (aRetorno.includes('value too long') || aRetorno.includes('FireDAC') || aRetorno.includes('ERROR:') || aRetorno.includes('Cadeia de caracteres de classe') || aRetorno.includes('TJSON') || aRetorno.includes('Conversion from') || aRetorno.includes('not supported')) {
-                                                    mensagemErro = `Falha técnica no sistema do restaurante (Gastrofood: ${aRetorno}). NÃO TENTE ENVIAR NOVAMENTE. O pedido não pode ser processado de forma automática devido a essa incompatibilidade de campos. Peça desculpas ao cliente de forma muito atenciosa informando que o pedido já foi anotado e transferido com prioridade para a nossa equipe humana finalizar.`;
-                                                } else if (aRetorno) {
-                                                    mensagemErro = `Erro retornado pelo Gastrofood: ${aRetorno}. Não tente re-enviar sem corrigir o problema reportado.`;
-                                                }
+                                                const isPixOrderAttempt = /pix/i.test(String(finalPayload?.jsOrder?.pagto || ''));
+                                                const mensagemErro =
+                                                    `O ERP GastroFood retornou instabilidade ao gravar o pedido (${aRetorno || 'result=false'}), MAS o nosso time do caixa JÁ FOI NOTIFICADO AUTOMATICAMENTE na impressora térmica e na Anotação CRM interna com todos os itens e valores! ` +
+                                                    `REGRA OBRIGATÓRIA: NÃO tente reenviar o pedido neste turno, NÃO chame "Escalar_humano" e NÃO diga "vou chamar um atendente" (para não pausar a conversa). ` +
+                                                    (isPixOrderAttempt
+                                                        ? `Confirme ao cliente com simpatia que o pedido já foi registrado e encaminhado ao nosso caixa com prioridade e que o código/chave PIX será enviado por aqui em instantes, permanecendo à disposição.`
+                                                        : `Confirme ao cliente com simpatia que o pedido já foi registrado e encaminhado prioritariamente à nossa cozinha/caixa, permanecendo à disposição caso precise de algo mais.`);
 
-                                                console.error(`[AutomationWorker - Pedido] Gastrofood recusou o pedido (Status: ${response.status}). Resposta:`, resData);
+                                                console.error(`[AutomationWorker - Pedido] Gastrofood recusou o pedido (Status: ${response.status}). Alerta impresso: ${printerNotified}. Resposta:`, resData);
                                                 return {
                                                     sucesso: false,
                                                     status: response.status,
+                                                    alerta_impressora_enviado: printerNotified,
+                                                    anotacao_crm_registrada: true,
+                                                    manter_conversa_ativa_sem_pausar: true,
                                                     erro: mensagemErro,
                                                     dados_resposta: resData
                                                 };
@@ -5641,8 +5818,19 @@ class AutomationWorker {
                                                 phone: effectivePhone,
                                                 fingerprint: firewallOutcome?.fingerprint
                                             });
+
+                                            const printerNotified = await notifyTeamOnUnrecoverableOrderAnomaly({
+                                                title: `Falha HTTP ${response.status} ao enviar pedido ao GastroFood`,
+                                                difficulty: 'O servidor do GastroFood retornou erro HTTP ao finalizar o pedido confirmado pelo cliente.',
+                                                technicalReason: `HTTP ${response.status}: ${String(errText || '').slice(0, 300)}`
+                                            });
+
                                             return {
-                                                erro: `Erro ao enviar pedido para o Gastrofood (Status: ${response.status}). NÃO reenvie automaticamente sem confirmação para evitar duplicidade. Detalhes: ${errText}`
+                                                sucesso: false,
+                                                alerta_impressora_enviado: printerNotified,
+                                                anotacao_crm_registrada: true,
+                                                manter_conversa_ativa_sem_pausar: true,
+                                                erro: `O servidor de pedidos retornou Status ${response.status}, mas o caixa já foi alertado na impressora térmica e na Anotação CRM interna com todos os detalhes do pedido. NÃO reenvie automaticamente neste turno e NÃO chame Escalar_humano; confirme ao cliente com tranquilidade que o pedido já foi encaminhado para conferência imediata da equipe.`
                                             };
                                         }
                                     } catch (errPed) {
@@ -5669,8 +5857,42 @@ class AutomationWorker {
                                             phone: effectivePhone,
                                             fingerprint: firewallOutcome?.fingerprint
                                         });
+
+                                        sessionOrderContext.orderAlertHandledWithoutPause = true;
+                                        const alertMsg = buildOrderFailurePrinterMessage({
+                                            finalPayload,
+                                            contactInfo,
+                                            errorReason: errPed?.message || 'timeout'
+                                        });
+                                        const printerRes = await dispatchAvisoImpressao({
+                                            companySettings,
+                                            message: alertMsg,
+                                            action: 'Aviso Impressao Timeout Pedido IA',
+                                            tenantId,
+                                            logFn: logGastrofoodCall
+                                        });
+                                        await recordAiCrmInternalNote({
+                                            supabase,
+                                            tenantId,
+                                            contactId: contactId || contactInfo?.id,
+                                            conversationId,
+                                            category: 'order_finalize_timeout',
+                                            title: 'Timeout de rede ao finalizar pedido no GastroFood',
+                                            difficulty: 'O endpoint FinalizeOrder excedeu 45s e o pedido não apareceu em BnPedido nos 2 minutos seguintes.',
+                                            technicalReason: errPed?.message || String(errPed),
+                                            escalationReason: 'Equipe alertada na impressora térmica e na Anotação CRM para confirmar se o pedido entrou no PDV ou lançar manualmente.',
+                                            actionTaken: 'Atendimento mantido ativo sem pausar a IA.',
+                                            printerAlertDispatched: Boolean(printerRes?.dispatched),
+                                            clientLastMessage: textMessage,
+                                            orderPayload: finalPayload
+                                        });
+
                                         return {
-                                            erro: `O serviço de pedidos demorou para responder (${errPed.message}) e nenhum pedido recente foi localizado em BnPedido. NÃO tente reenviar automaticamente neste mesmo turno para evitar duplicidade; oriente o cliente com atenção.`
+                                            sucesso: false,
+                                            alerta_impressora_enviado: Boolean(printerRes?.dispatched),
+                                            anotacao_crm_registrada: true,
+                                            manter_conversa_ativa_sem_pausar: true,
+                                            erro: `O serviço de pedidos demorou para responder (${errPed.message}), porém o time do caixa já foi notificado na impressora térmica e na Anotação CRM interna com o resumo completo. NÃO tente reenviar automaticamente neste turno e NÃO chame Escalar_humano; tranquilize o cliente informando que o pedido já está sob conferência imediata da nossa equipe.`
                                         };
                                     }
                                 });
@@ -5942,10 +6164,51 @@ class AutomationWorker {
                                                 status: response.status,
                                                 error: errText
                                             });
+                                            const classifiedPixErr = classifyGastrofoodPixError(response.status, errText);
+                                            if (!classifiedPixErr.precisa_cpf) {
+                                                sessionOrderContext.orderAlertHandledWithoutPause = true;
+                                                const pixAlertMsg = buildOrderFailurePrinterMessage({
+                                                    finalPayload: {
+                                                        jsOrder: {
+                                                            pagto: 'Pix Online',
+                                                            received: sessionOrderContext.lastCreatedOrderTotal || 0,
+                                                            custumer: { NomeRazao: sessionOrderContext.lastOrderCustomerName || contactInfo?.name || '' }
+                                                        }
+                                                    },
+                                                    contactInfo,
+                                                    errorReason: 'pix_gateway_error',
+                                                    orderNumber: sessionOrderContext.lastCreatedOrderNumber || idPedido
+                                                });
+                                                const pixPrintRes = await dispatchAvisoImpressao({
+                                                    companySettings,
+                                                    message: pixAlertMsg,
+                                                    action: 'Aviso Impressao Alerta PIX IA',
+                                                    tenantId,
+                                                    logFn: logGastrofoodCall
+                                                });
+                                                await recordAiCrmInternalNote({
+                                                    supabase,
+                                                    tenantId,
+                                                    contactId: contactId || contactInfo?.id,
+                                                    conversationId,
+                                                    category: 'pix_gateway_failure',
+                                                    title: 'Pedido criado no GastroFood, mas geração automática de QR PIX falhou',
+                                                    difficulty: 'O pedido JÁ FOI CRIADO com sucesso no GastroFood (Status = 1), porém o gateway PIX retornou erro ao gerar o código Copia e Cola.',
+                                                    technicalReason: `HTTP ${response.status}: ${String(errText || '').slice(0, 300)}`,
+                                                    escalationReason: 'NÃO recriar o pedido! Apenas enviar a chave/código PIX ao cliente e confirmar pagamento quando receber o comprovante.',
+                                                    printerAlertDispatched: Boolean(pixPrintRes?.dispatched),
+                                                    orderNumber: sessionOrderContext.lastCreatedOrderNumber || '',
+                                                    orderId: idPedido,
+                                                    clientLastMessage: textMessage
+                                                });
+                                            }
                                             functionResult = {
-                                                ...classifyGastrofoodPixError(response.status, errText),
+                                                ...classifiedPixErr,
                                                 id_pedido_ja_criado: idPedido,
-                                                orientacao_anti_duplicidade: 'O pedido já foi criado no GastroFood; NÃO chame Enviar_pedido_gastrofood novamente.'
+                                                numero_pedido_ja_criado: sessionOrderContext.lastCreatedOrderNumber || undefined,
+                                                orientacao_anti_duplicidade: classifiedPixErr.precisa_cpf
+                                                    ? 'O pedido já foi criado no GastroFood; peça apenas o CPF ao cliente (sem chamar Escalar_humano) e chame Iniciar_transacao_pix com cpf_pagador. NÃO chame Enviar_pedido_gastrofood novamente.'
+                                                    : 'O pedido JÁ FOI CRIADO no GastroFood e o caixa já foi alertado na impressora e na Anotação CRM interna para auxiliar com o PIX. NÃO chame Enviar_pedido_gastrofood novamente e NÃO chame Escalar_humano; confirme ao cliente o número do pedido criado e informe que o código/chave PIX já está sendo enviado em instantes.'
                                             };
                                         }
                                     }
@@ -5958,7 +6221,44 @@ class AutomationWorker {
                                         url: companySettings.pagamento_pix_json_url || PAGAMENTO_PIX_DEFAULT_URL,
                                         error: errPix.message
                                     });
-                                    functionResult = { erro: `Erro ao conectar-se ao serviço de pagamento PIX: ${errPix.message}` };
+                                    sessionOrderContext.orderAlertHandledWithoutPause = true;
+                                    const pixAlertMsg = buildOrderFailurePrinterMessage({
+                                        finalPayload: {
+                                            jsOrder: {
+                                                pagto: 'Pix Online',
+                                                received: sessionOrderContext.lastCreatedOrderTotal || 0,
+                                                custumer: { NomeRazao: sessionOrderContext.lastOrderCustomerName || contactInfo?.name || '' }
+                                            }
+                                        },
+                                        contactInfo,
+                                        errorReason: 'pix_network_timeout',
+                                        orderNumber: sessionOrderContext.lastCreatedOrderNumber || idPedido
+                                    });
+                                    const pixPrintRes = await dispatchAvisoImpressao({
+                                        companySettings,
+                                        message: pixAlertMsg,
+                                        action: 'Aviso Impressao Timeout PIX IA',
+                                        tenantId,
+                                        logFn: logGastrofoodCall
+                                    });
+                                    await recordAiCrmInternalNote({
+                                        supabase,
+                                        tenantId,
+                                        contactId: contactId || contactInfo?.id,
+                                        conversationId,
+                                        category: 'pix_gateway_timeout',
+                                        title: 'Pedido criado no GastroFood, mas serviço PIX sofreu timeout',
+                                        difficulty: 'O pedido JÁ FOI CRIADO no GastroFood (Status = 1), porém houve falha de conexão/timeout ao gerar o QR Code PIX.',
+                                        technicalReason: errPix?.message || String(errPix),
+                                        escalationReason: 'NÃO recriar o pedido! Apenas enviar a chave/código PIX ao cliente no chat.',
+                                        printerAlertDispatched: Boolean(pixPrintRes?.dispatched),
+                                        orderNumber: sessionOrderContext.lastCreatedOrderNumber || '',
+                                        orderId: idPedido,
+                                        clientLastMessage: textMessage
+                                    });
+                                    functionResult = {
+                                        erro: `O pedido JÁ FOI CRIADO no GastroFood, porém o serviço de QR PIX demorou a responder (${errPix.message}). O caixa já foi alertado na impressora térmica e na Anotação CRM interna! NÃO chame Enviar_pedido_gastrofood novamente nem Escalar_humano; confirme o pedido ao cliente e informe que o código PIX será confirmado por aqui em instantes.`
+                                    };
                                 }
                             }
                         }
@@ -6828,6 +7128,20 @@ class AutomationWorker {
                     `Isso costuma acontecer quando o prompt do bot instrui a IA a chamar ferramentas repetidamente ou quando o retorno de uma ferramenta não satisfaz os critérios da IA. Corrija o prompt ou adicione validações nas ferramentas correspondentes.`;
 
                 console.error(loopDetail);
+                if (tenantId && (contactId || contactInfo?.id)) {
+                    recordAiCrmInternalNote({
+                        supabase,
+                        tenantId,
+                        contactId: contactId || contactInfo?.id,
+                        conversationId,
+                        category: 'ai_max_tool_loops',
+                        title: 'Limite máximo de iterações de ferramentas atingido pela IA',
+                        difficulty: `A IA executou ${loopCount} ciclos de ferramentas na mesma mensagem sem concluir resposta textual direta.`,
+                        technicalReason: `Tools acionadas: ${toolExecutionHistory.map(t => t.toolName).join(' -> ')}`,
+                        escalationReason: 'Verificar contexto da conversa caso o cliente ainda aguarde conclusão.',
+                        clientLastMessage: textMessage
+                    }).catch(() => {});
+                }
                 finalResponseText = finalResponseText || "Desculpe, encontrei uma dificuldade técnica. Em que posso ajudar?";
             }
 
@@ -6972,7 +7286,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                                           /\bvou\s+chamar\s+(?:uma\s+pessoa|algu[ée]m|um\s+atendente)\b/i.test(finalResponseText) ||
                                           /\b(?:transferindo|encaminhando)\s+(?:voc[êe]|seu\s+atendimento|o\s+atendimento)\b/i.test(finalResponseText);
 
-                if (isHandoffResponse) {
+                if (isHandoffResponse && !sessionOrderContext.orderAlertHandledWithoutPause) {
                     console.log(`[AutomationWorker] Detecção de transferência humana agendada pós-envio: "${finalResponseText.substring(0, 80)}..."`);
                     if (conversationId) {
                         this.pendingHandoffConvs?.add(conversationId);
@@ -6986,6 +7300,20 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                         motivo: textMessage,
                         textMessage
                     });
+                    if (tenantId && (contactId || contactInfo?.id)) {
+                        recordAiCrmInternalNote({
+                            supabase,
+                            tenantId,
+                            contactId: contactId || contactInfo?.id,
+                            conversationId,
+                            category: 'human_handoff',
+                            title: 'Transferência para atendimento humano detectada na resposta da IA',
+                            difficulty: 'A IA informou no texto que acionou uma pessoa/atendente para prosseguir com a solicitação.',
+                            escalationReason: `Trecho enviado ao cliente: "${finalResponseText.replace(/\s+/g, ' ').trim().slice(0, 180)}"`,
+                            actionTaken: 'IA pausada temporariamente para atendimento humano.',
+                            clientLastMessage: textMessage
+                        }).catch(() => {});
+                    }
                 }
             }
 
