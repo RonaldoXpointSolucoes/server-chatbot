@@ -122,18 +122,20 @@ export function extractPixReferencesFromText(text) {
     for (const m of raw.matchAll(pixRecipientRegex)) {
       const fullMatch = String(m[0] || '');
       const candidate = (m[1] || fullMatch).trim();
+      const strippedCandidate = candidate.replace(/^[*_~`>\s()[\]-]+/, '').trim();
+      const normCandidate = normalizeAsciiLower(strippedCandidate);
       // Se o conteúdo após "PIX Copia e Cola:" for um código EMV (000201...), ele já é validado pelo emvRegex
-      if (/^000201[0-9A-Za-z]/i.test(candidate)) continue;
-      // Permite legendas de preço ou forma de pagamento ("PIX: R$ 990,00", "PIX: à vista", "PIX: via Mercado Pago", "PIX: geramos no checkout")
+      if (/^000201[0-9A-Za-z]/i.test(strippedCandidate)) continue;
+      // Permite legendas de preço ou forma de pagamento ("PIX: **R$ 1.790,00**", "PIX: à vista", "PIX: via Mercado Pago", "PIX: geramos no checkout")
       // desde que NÃO traga chave/CPF/CNPJ/email/telefone de destinatário.
       const hasRecipientKeyField = /\b(?:cnpj|cpf|email|e-mail|aleat[oó]ria|celular|telefone|chave)\b/i.test(fullMatch);
       const isCurrencyOrMethodCaption =
         !hasRecipientKeyField &&
         (
-          /^(?:R\$|\d{1,3}(?:\.\d{3})*(?:,\d{2})?\b)/i.test(candidate) ||
-          /^(?:a\s+vista|com\s+desconto|confirmado|ou\s+cart[aã]o|mercado\s+pago|qr\s*code|link\s+de\s+pagamento|gerado\s+no|no\s+checkout)\b/i.test(candidate)
+          /^(?:r\$|\d{1,3}(?:\.\d{3})*(?:,\d{2})?\b)/i.test(strippedCandidate) ||
+          /^(?:a\s+vista|com\s+desconto|confirmado|ou\s+cartao|mercado\s+pago|qr\s*code|link\s+de\s+pagamento|gerado\s+no|geramos\s+no|no\s+checkout|no\s+valor\s+de|pagamento|direto\s+no|pelo\s+checkout|via\s+mercado\s+pago)\b/i.test(normCandidate)
         ) &&
-        !/@|[0-9a-f]{8}-[0-9a-f]{4}-|\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/i.test(candidate);
+        !/@|[0-9a-f]{8}-[0-9a-f]{4}-|\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/i.test(strippedCandidate);
       if (!isCurrencyOrMethodCaption) {
         pushRef('pix_disclosure', m[0]);
       }
@@ -166,9 +168,35 @@ function addAllowedCents(set, val) {
 
 export function createTotemVerificationLedger() {
   const allowedCents = new Set();
+  const verifiedBaseSubtotalsCents = new Set();
+  const verifiedShippingOptionsCents = new Set();
   const allowedPixStrings = new Set();
   const toolsCalled = [];
   let verifiedLiveCalls = 0;
+
+  const registerBaseSubtotal = (val) => {
+    const num = Number(val);
+    if (Number.isFinite(num) && num > 0) {
+      const c = Math.round(num);
+      verifiedBaseSubtotalsCents.add(c);
+      allowedCents.add(c);
+      for (const ship of verifiedShippingOptionsCents) {
+        allowedCents.add(c + ship);
+      }
+    }
+  };
+
+  const registerShippingOption = (val) => {
+    const num = Number(val);
+    if (Number.isFinite(num) && num >= 0) {
+      const s = Math.round(num);
+      verifiedShippingOptionsCents.add(s);
+      allowedCents.add(s);
+      for (const base of verifiedBaseSubtotalsCents) {
+        allowedCents.add(base + s);
+      }
+    }
+  };
 
   const recordToolResult = (toolName, result) => {
     if (!result || result.ok !== true || result.liveVerified === false) {
@@ -188,9 +216,9 @@ export function createTotemVerificationLedger() {
 
     if (toolName === 'Consultar_catalogo_totem') {
       for (const m of result.modelos || []) {
-        addAllowedCents(allowedCents, m.pix_valor_cents);
-        addAllowedCents(allowedCents, m.cartao_1x_cents);
-        addAllowedCents(allowedCents, m.cartao_10x_total_cents);
+        registerBaseSubtotal(m.pix_valor_cents);
+        registerBaseSubtotal(m.cartao_1x_cents);
+        registerBaseSubtotal(m.cartao_10x_total_cents);
         addAllowedCents(allowedCents, m.cartao_10x_parcela_cents);
       }
       for (const c of result.cores || []) {
@@ -208,13 +236,13 @@ export function createTotemVerificationLedger() {
       }
       // Totais pré-computados seguros caso a ferramenta retorne pacotes combinados no sumário
       for (const comboCents of result.valores_combinados_autorizados_cents || []) {
-        addAllowedCents(allowedCents, comboCents);
+        registerBaseSubtotal(comboCents);
       }
     }
 
     if (toolName === 'Calcular_frete_totem') {
       for (const q of result.opcoes_frete || []) {
-        addAllowedCents(allowedCents, q.valor_cents);
+        registerShippingOption(q.valor_cents ?? q.priceCents);
       }
     }
 
@@ -243,17 +271,24 @@ export function createTotemVerificationLedger() {
       for (const field of pricingFields) {
         addAllowedCents(allowedCents, p[field]);
       }
+      for (const subField of ['unitPixCents', 'subtotalPixCents', 'subtotalCard1xCents', 'subtotalCard10xTotalCents', 'pixSubtotalCents', 'cardTotalCents']) {
+        registerBaseSubtotal(p[subField]);
+      }
       for (const topField of ['pixTotalCents', 'pixSubtotalCents', 'cardTotalCents', 'couponDiscountCents', 'shippingCents', 'assemblyServicePriceCents']) {
         addAllowedCents(allowedCents, result[topField]);
       }
+      registerBaseSubtotal(result.pixSubtotalCents);
+      registerBaseSubtotal(result.cardTotalCents);
+      if (p.shippingCents !== undefined) registerShippingOption(p.shippingCents);
+      if (result.shippingCents !== undefined) registerShippingOption(result.shippingCents);
       for (const item of result.items || result.itens || []) {
         addAllowedCents(allowedCents, item.unitPriceCents);
-        addAllowedCents(allowedCents, item.subtotalCents);
+        registerBaseSubtotal(item.subtotalCents);
         addAllowedCents(allowedCents, item.pricing?.unitPixCents);
-        addAllowedCents(allowedCents, item.pricing?.subtotalPixCents);
+        registerBaseSubtotal(item.pricing?.subtotalPixCents);
       }
       for (const q of result.shippingQuotes || result.opcoes_frete || []) {
-        addAllowedCents(allowedCents, q.priceCents ?? q.valor_cents);
+        registerShippingOption(q.priceCents ?? q.valor_cents);
       }
       for (const item of result.kitDetails?.includedItems || []) {
         addAllowedCents(allowedCents, item.priceCents);

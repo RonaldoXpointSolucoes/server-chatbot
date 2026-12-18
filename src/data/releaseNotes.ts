@@ -712,6 +712,44 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.9.4',
+    date: '2026-12-18',
+    summary:
+      'Restauração & Blindagem do Realtime Multi-Computador (Publicação Postgres + Isolamento de Canais), Sincronismo Instantâneo de Instâncias e Refinamento TotemPriceFirewall / Servidor v8.6.5 (v8.9.4)',
+    notes: [
+      {
+        id: 'v8-9-4-realtime-publication-and-channel-isolation',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Restauração Total do Realtime de Mensagens, Conversas e Anotações CRM + Isolamento de Canais (Blast-Radius Zero)',
+        description:
+          'Adicionada a tabela public.contact_notes à publicação oficial supabase_realtime no PostgreSQL (que fazia o canal multiplexado fechar após a conexão) e isoladas as tabelas secundárias (contact_notes e appointments) em um canal auxiliar independente (realtime_aux_*) com auto-reconexão imediata em caso de fechamento inesperado do WebSocket.',
+      },
+      {
+        id: 'v8-9-4-multi-computer-instance-sync',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Sincronização Instantânea Multi-Computador nas Telas de Instâncias, Caixas e Barra Lateral',
+        description:
+          'Qualquer alteração feita em uma instância em um computador (configurações, empresa vinculada, status, telefone, modo ticket, som ou perfil) agora reflete instantaneamente (<100ms) em todos os outros computadores com a tela aberta, incluindo visão global multi-empresa no painel de Instâncias.',
+      },
+      {
+        id: 'v8-9-4-totem-firewall-shipping-sum-and-10x-grounding',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title:
+          'Refinamento do TotemPriceFirewall (Soma Subtotal + Frete PAC/SEDEX e Formatação Markdown PIX) & Parcelamento 10x',
+        description:
+          'Autorizada automaticamente no ledger de preços do Totem Pro a soma exata entre subtotais validados ao vivo e opções de frete cotadas no mesmo turno (ex: R$ 1.790,00 + PAC R$ 215,52 = R$ 2.005,52), eliminados falsos-positivos de legenda em negrito ("PIX: **R$ 1.790,00**" / "PIX: à vista") mantendo o bloqueio estrito de chaves PIX estáticas e reconhecido o parcelamento oficial em até 10x.',
+      }
+    ]
+  },
+  {
     version: '8.9.3',
     date: '2026-12-18',
     summary:

@@ -55,8 +55,26 @@ export function haveInstanceVisualFieldsChanged({ eventType, oldRecord, newRecor
 
   const oldRec = oldRecord || {};
   const cached = cachedRecord || null;
-  const visualKeys = ['status', 'display_name', 'color', 'phone_number'];
-  const fullKeys = ['status', 'display_name', 'color', 'phone_number', 'api_key', 'ticket_mode', 'hide_ticket_modal'];
+  const visualKeys = ['status', 'display_name', 'color', 'phone_number', 'tenant_id'];
+  const fullKeys = [
+    'status',
+    'display_name',
+    'color',
+    'phone_number',
+    'api_key',
+    'ticket_mode',
+    'hide_ticket_modal',
+    'whatsapp_name',
+    'profile_picture_url',
+    'notification_sound',
+    'tenant_id',
+    'safety_mode',
+    'block_until',
+    'last_error',
+    'auto_rag_sync_enabled',
+    'auto_rag_sync_scope',
+    'auto_rag_sync_interval_days'
+  ];
 
   const hasMeaningfulOld = visualKeys.some((k) => oldRec[k] !== undefined);
   if (!hasMeaningfulOld && !cached) {
@@ -64,17 +82,26 @@ export function haveInstanceVisualFieldsChanged({ eventType, oldRecord, newRecor
   }
 
   for (const key of fullKeys) {
+    if (newRecord[key] === undefined) continue;
     const hasOld = oldRec[key] !== undefined;
     const hasCached = cached && cached[key] !== undefined;
-    if (!hasOld && !hasCached) continue;
+    if (!hasOld && !hasCached) {
+      if (newRecord[key] !== null && newRecord[key] !== '') {
+        return true;
+      }
+      continue;
+    }
     const baseline = hasOld ? oldRec[key] : cached[key];
     if ((baseline ?? null) !== (newRecord[key] ?? null)) {
       return true;
     }
   }
 
-  const hasSettingsBaseline = oldRec.settings !== undefined || (cached && cached.settings !== undefined);
-  if (hasSettingsBaseline) {
+  if (newRecord.settings !== undefined) {
+    const hasSettingsBaseline = oldRec.settings !== undefined || (cached && cached.settings !== undefined);
+    if (!hasSettingsBaseline) {
+      return true;
+    }
     const baseSettings = oldRec.settings !== undefined ? oldRec.settings : cached.settings;
     if (stableSerialize(baseSettings ?? null) !== stableSerialize(newRecord.settings ?? null)) {
       return true;

@@ -286,7 +286,8 @@ export function auditRagGroundingAndHallucination({
     responseText = '',
     queryText = '',
     toolExecutionHistory = [],
-    companySettings = {}
+    companySettings = {},
+    systemAuthorizedInstallments = []
 } = {}) {
     const reply = String(responseText || '').trim();
     if (!reply) {
@@ -317,7 +318,16 @@ export function auditRagGroundingAndHallucination({
     // 1. Auditoria de Parcelamento (ex.: IA promete 12x quando o RAG diz 10x ou não autoriza 12x)
     const claimedInstallments = extractInstallmentCounts(reply);
     if (claimedInstallments.length > 0) {
-        const authorizedInstallments = extractInstallmentCounts(authoritativeOnlyCorpus);
+        const implicitToolInstallments = [];
+        for (const mKey of toolsCorpus.matchAll(/(?:card|cartao|parcela)[_a-z]*?(\d{1,2})x/gi)) {
+            const n = Number(mKey[1]);
+            if (Number.isFinite(n) && n >= 2 && n <= 36) implicitToolInstallments.push(n);
+        }
+        const authorizedInstallments = Array.from(new Set([
+            ...extractInstallmentCounts(authoritativeOnlyCorpus),
+            ...implicitToolInstallments,
+            ...(Array.isArray(systemAuthorizedInstallments) ? systemAuthorizedInstallments.map(Number).filter(n => n >= 2 && n <= 36) : [])
+        ]));
         for (const claimedN of claimedInstallments) {
             if (authorizedInstallments.length > 0) {
                 const maxAuth = Math.max(...authorizedInstallments);

@@ -147,7 +147,7 @@ export default function InboxesList() {
     const fetchInstances = async () => {
       try {
         const { data, error } = await supabase.from('whatsapp_instances')
-          .select('id, display_name, status, created_at, api_key')
+          .select('id, display_name, status, created_at, api_key, color, phone_number, settings, ticket_mode, hide_ticket_modal, profile_picture_url, whatsapp_name, notification_sound, tenant_id')
           .eq('tenant_id', tenantId)
           .order('created_at', { ascending: false });
           
@@ -208,6 +208,11 @@ export default function InboxesList() {
            if (!haveInstanceVisualFieldsChanged({ eventType: 'UPDATE', oldRecord: payload.old, newRecord: payload.new, cachedRecord: cachedInst })) {
              return;
            }
+           setInstances((prev) => prev.some((i) => i.id === payload.new.id)
+             ? prev.map((i) => (i.id === payload.new.id ? { ...i, ...payload.new } : i))
+             : prev);
+         } else if (payload?.eventType === 'DELETE' && payload?.old?.id) {
+           setInstances((prev) => prev.filter((i) => i.id !== payload.old.id));
          }
          debouncedFetchInstances();
       })

@@ -7046,7 +7046,8 @@ class AutomationWorker {
                                 responseText: finalResponseText,
                                 queryText: expandedQueryText || textMessage,
                                 toolExecutionHistory,
-                                companySettings
+                                companySettings,
+                                systemAuthorizedInstallments: domainCaps.allowTotemProTools ? [10] : []
                             });
                             if (ragAuditCheck.hasContradiction && ragAuditCheck.correctionDirective) {
                                 ragHallucinationRetryCount += 1;

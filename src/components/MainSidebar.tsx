@@ -527,7 +527,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
           const companyInstId = comp?.evolution_api_instance || null;
 
           let query = supabase.from('whatsapp_instances')
-            .select('id, display_name, status, color, phone_number, settings, tenant_id');
+            .select('id, display_name, status, color, phone_number, settings, tenant_id, ticket_mode, hide_ticket_modal, profile_picture_url, whatsapp_name, notification_sound');
 
           if (companyInstId) {
             query = query.or(`tenant_id.eq.${tenantId},id.eq.${companyInstId}`);

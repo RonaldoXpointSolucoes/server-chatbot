@@ -265,24 +265,40 @@ export default function InstancesDashboard() {
     });
   };
 
+  const fetchInstancesRef = React.useRef<() => void>(() => {});
+  useEffect(() => {
+    fetchInstancesRef.current = () => {
+      fetchInstances();
+    };
+  });
+
   useEffect(() => {
     fetchTenants();
     fetchInstances();
     fetchWacallsSessions().catch(console.error);
 
-    // Inscrição para Realtime Sync com filtro de tenant e debounce
+    // Escuta global (suporta visualização multi-empresa "Todas as Empresas" e mudanças de vínculo tenant_id entre computadores)
+    const userEmail = (sessionStorage.getItem('current_user_email') || localStorage.getItem('current_user_email') || '').toLowerCase();
+    const isSuperAdminView = userEmail === 'ronaldo.xpointsolucoes@gmail.com' || selectedTenantFilter === 'all';
     const currentT = localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
-    const channelName = currentT ? `instances_sync_${currentT}` : 'public:whatsapp_instances';
-    const channelFilter = currentT 
+    const channelName = isSuperAdminView
+      ? 'instances_dashboard_global_sync'
+      : (currentT ? `instances_sync_${currentT}` : 'public:whatsapp_instances');
+    const channelFilter = (!isSuperAdminView && currentT)
       ? { event: '*', schema: 'public', table: 'whatsapp_instances', filter: `tenant_id=eq.${currentT}` }
       : { event: '*', schema: 'public', table: 'whatsapp_instances' };
+
+    const existingCh = supabase.getChannels().find((c) => c.topic === `realtime:${channelName}`);
+    if (existingCh) {
+      supabase.removeChannel(existingCh);
+    }
 
     let instDebounceTimer: any = null;
     const debouncedFetchInstances = () => {
       if (instDebounceTimer) clearTimeout(instDebounceTimer);
       instDebounceTimer = setTimeout(() => {
-        fetchInstances();
-      }, 1500);
+        fetchInstancesRef.current();
+      }, 600);
     };
 
     const channel = supabase
@@ -293,6 +309,12 @@ export default function InstancesDashboard() {
           if (!haveInstanceVisualFieldsChanged({ eventType: 'UPDATE', oldRecord: payload.old, newRecord: payload.new, cachedRecord: cachedInst })) {
             return;
           }
+          // Atualização otimista instantânea (<50ms) na tela aberta do outro computador antes do refetch completo
+          setInstances((prev) => prev.some((i) => i.id === payload.new.id)
+            ? prev.map((i) => (i.id === payload.new.id ? { ...i, ...payload.new } : i))
+            : prev);
+        } else if (payload?.eventType === 'DELETE' && payload?.old?.id) {
+          setInstances((prev) => prev.filter((i) => i.id !== payload.old.id));
         }
         debouncedFetchInstances();
       })

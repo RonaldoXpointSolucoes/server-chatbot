@@ -1,5 +1,5 @@
 {
-  "version": "8.9.3",
-  "buildDate": "2026-12-18T18:18:01.511Z",
-  "summary": "Diagnóstico Interno da IA em Anotação CRM (Tempo Real), Blindagem VARCHAR(20) & Adicionais Cruzados no GastroFood, Alerta na Impressora sem Pausar Fechamento e Servidor v8.6.4 (v8.9.3)"
+  "version": "8.9.4",
+  "buildDate": "2026-12-18T22:19:26.023Z",
+  "summary": "Restauração & Blindagem do Realtime Multi-Computador (Publicação Postgres + Isolamento de Canais), Sincronismo Instantâneo de Instâncias e Refinamento TotemPriceFirewall / Servidor v8.6.5 (v8.9.4)"
 }
