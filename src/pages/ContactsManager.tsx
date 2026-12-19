@@ -13,9 +13,28 @@ import { formatDocumentNumber, formatPhoneNumber } from '../utils/format';
 
 const EMPTY_CONTACT_DATA: Partial<ContactRow> = {};
 
+function resolveContactLabelStyle(colorStr?: string) {
+  if (!colorStr) return { hex: '#6366f1', bg: 'rgba(99, 102, 241, 0.12)', border: 'rgba(99, 102, 241, 0.28)', text: '#818cf8' };
+  if (colorStr.startsWith('#')) {
+    return { hex: colorStr, bg: `${colorStr}15`, border: `${colorStr}30`, text: colorStr };
+  }
+  const clean = colorStr.replace('bg-', '').split('-')[0];
+  const palette: Record<string, string> = {
+    rose: '#f43f5e', emerald: '#10b981', indigo: '#6366f1', amber: '#f59e0b',
+    purple: '#a855f7', violet: '#8b5cf6', fuchsia: '#d946ef', pink: '#ec4899',
+    cyan: '#06b6d4', sky: '#0ea5e9', teal: '#14b8a6', blue: '#3b82f6',
+    red: '#ef4444', green: '#22c55e', yellow: '#eab308', orange: '#f97316',
+    slate: '#64748b', gray: '#6b7280', zinc: '#71717a',
+  };
+  const hex = palette[clean] || '#6366f1';
+  return { hex, bg: `${hex}15`, border: `${hex}30`, text: hex };
+}
+
 export default function ContactsManager() {
   const navigate = useNavigate();
   const tenantIdFromStore = useChatStore(state => state.tenantInfo?.id);
+  const storeTenantLabels = useChatStore(state => state.tenantLabels);
+  const contactGroups = useChatStore(state => state.tenantInfo?.settings?.contactGroups) || [];
   const tenantId = tenantIdFromStore || (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id'));
 
   const [contacts, setContacts] = useState<ContactRow[]>([]);
@@ -33,7 +52,26 @@ export default function ContactsManager() {
   const pageSize = 50;
   
   const [allCompanies, setAllCompanies] = useState<ContactRow[]>([]);
+  const [localTenantLabels, setLocalTenantLabels] = useState<Array<{ id: string; name: string; color: string }>>([]);
   const [showMobileFilters, setShowMobileFilters] = useState(false);
+
+  const effectiveTenantLabels = storeTenantLabels && storeTenantLabels.length > 0 ? storeTenantLabels : localTenantLabels;
+
+  useEffect(() => {
+    if (!tenantId) return;
+    let cancelled = false;
+    supabase
+      .from('tenant_labels')
+      .select('id, name, color')
+      .eq('tenant_id', tenantId)
+      .order('name', { ascending: true })
+      .then(({ data }) => {
+        if (!cancelled && Array.isArray(data)) {
+          setLocalTenantLabels(data);
+        }
+      });
+    return () => { cancelled = true; };
+  }, [tenantId]);
 
   useEffect(() => {
     if (!tenantId) return;
@@ -780,17 +818,28 @@ export default function ContactsManager() {
                  <ChevronDown size={12} className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
                </div>
  
-               {useChatStore.getState().tenantInfo?.settings?.contactGroups?.length > 0 && (
+               {(contactGroups.length > 0 || effectiveTenantLabels.length > 0) && (
                   <div className="relative flex flex-col gap-1 w-full md:w-auto col-span-2 sm:col-span-1">
                     <select 
                       value={filterGroup}
                       onChange={(e) => setFilterGroup(e.target.value)}
                       className="w-full bg-[#182229]/40 border border-white/5 rounded-xl pl-3.5 pr-9 py-2.5 text-xs font-bold text-[#e9edef] focus:ring-4 focus:ring-indigo-500/10 focus:border-indigo-500 outline-none cursor-pointer appearance-none transition-all duration-300 hover:bg-[#202c33]/50 hover:border-white/10 shadow-sm"
                     >
-                       <option value="all">Todos os Grupos</option>
-                       {useChatStore.getState().tenantInfo?.settings?.contactGroups.map((g: any) => (
-                         <option key={g.id} value={g.id}>{g.name}</option>
-                       ))}
+                       <option value="all">Todas Etiquetas & Grupos</option>
+                       {effectiveTenantLabels.length > 0 && (
+                         <optgroup label="Etiquetas (Super Cliente, Pedidos, CRM)">
+                           {effectiveTenantLabels.map((lbl: any) => (
+                             <option key={`lbl-${lbl.id}`} value={lbl.id}>🏷️ {lbl.name}</option>
+                           ))}
+                         </optgroup>
+                       )}
+                       {contactGroups.length > 0 && (
+                         <optgroup label="Grupos Empresariais">
+                           {contactGroups.map((g: any) => (
+                             <option key={`grp-${g.id}`} value={g.id}>🏢 {g.name}</option>
+                           ))}
+                         </optgroup>
+                       )}
                     </select>
                     <ChevronDown size={12} className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
                   </div>
@@ -995,11 +1044,30 @@ export default function ContactsManager() {
                                 <span className="text-xs text-[#8696a0]">Orig: {contact.name}</span>
                              )}
                              
-                             {/* Render Group Badges based on tags */}
+                             {/* Render Etiquetas (Super Cliente, N Pedidos, etc.) & Group Badges based on tags */}
                              {contact.tags && contact.tags.length > 0 && (
                                <div className="flex items-center gap-1.5 flex-wrap mt-1">
                                  {contact.tags.map((tagId: string) => {
-                                    const grp = useChatStore.getState().tenantInfo?.settings?.contactGroups?.find((g: any) => g.id === tagId);
+                                    const lbl = effectiveTenantLabels.find((l: any) => l.id === tagId);
+                                    if (lbl) {
+                                      const st = resolveContactLabelStyle(lbl.color);
+                                      return (
+                                        <span
+                                          key={`lbl-${tagId}`}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setFilterGroup(tagId);
+                                          }}
+                                          className="flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold border shadow-sm cursor-pointer hover:scale-105 transition-transform"
+                                          style={{ backgroundColor: st.bg, borderColor: st.border, color: st.text }}
+                                          title={`Filtrar por etiqueta: ${lbl.name}`}
+                                        >
+                                          <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: st.hex }} />
+                                          {lbl.name}
+                                        </span>
+                                      );
+                                    }
+                                    const grp = contactGroups.find((g: any) => g.id === tagId);
                                     if (!grp) return null;
                                     return (
                                        <span 
@@ -1221,11 +1289,25 @@ export default function ContactsManager() {
                               )}
                            </span>
 
-                           {/* Badges de grupos no mobile */}
+                           {/* Badges de etiquetas e grupos no mobile */}
                            {contact.tags && contact.tags.length > 0 && (
                              <div className="flex items-center gap-1 flex-wrap mt-1">
                                 {contact.tags.map((tagId: string) => {
-                                   const grp = useChatStore.getState().tenantInfo?.settings?.contactGroups?.find((g: any) => g.id === tagId);
+                                   const lbl = effectiveTenantLabels.find((l: any) => l.id === tagId);
+                                   if (lbl) {
+                                     const st = resolveContactLabelStyle(lbl.color);
+                                     return (
+                                       <span
+                                         key={`mob-lbl-${tagId}`}
+                                         className="flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold border shrink-0"
+                                         style={{ backgroundColor: st.bg, borderColor: st.border, color: st.text }}
+                                       >
+                                         <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: st.hex }} />
+                                         {lbl.name}
+                                       </span>
+                                     );
+                                   }
+                                   const grp = contactGroups.find((g: any) => g.id === tagId);
                                    if (!grp) return null;
                                    return (
                                       <span 

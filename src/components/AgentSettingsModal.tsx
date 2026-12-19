@@ -4,7 +4,7 @@ import { X, User, Edit3, CheckCircle, Save, Bell, BellOff, Volume2, Smartphone, 
 import { useShallow } from 'zustand/react/shallow';
 import { useChatStore } from '../store/chatStore';
 import { supabase } from '../services/supabase';
-import { NOTIFICATION_SOUNDS, playNotificationSound } from '../utils/AudioEngine';
+import { PersonalSoundSettingsCard } from './PersonalSoundSettingsCard';
 import { 
   fetchUserInboxNotificationPreferences, 
   toggleInboxNotification, 
@@ -35,8 +35,6 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
   const [success, setSuccess] = useState(false);
 
   // Notificações Pessoais states
-  const [notifSound, setNotifSound] = useState('default');
-  const [isPlayingTestSound, setIsPlayingTestSound] = useState(false);
   const [pushPermission, setPushPermission] = useState<NotificationPermission>('default');
   const [instances, setInstances] = useState<any[]>([]);
   const [notifPrefs, setNotifPrefs] = useState<Record<string, UserInboxNotificationPreference>>({});
@@ -108,11 +106,6 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
 
       const prefsMap = await fetchUserInboxNotificationPreferences(tenantId, identity.userId, identity.email);
       setNotifPrefs(prefsMap);
-
-      const firstKey = Object.keys(prefsMap)[0];
-      if (firstKey && prefsMap[firstKey]?.channels?.sound_id) {
-        setNotifSound(prefsMap[firstKey].channels.sound_id);
-      }
     } catch (err) {
       console.error('[AgentSettingsModal] Erro ao carregar dados de notificação:', err);
     }
@@ -151,12 +144,6 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
       newMap[inst.id] = updated;
     }
     setNotifPrefs(newMap);
-  };
-
-  const handleTestSound = (soundId: string) => {
-    setIsPlayingTestSound(true);
-    playNotificationSound(soundId);
-    setTimeout(() => setIsPlayingTestSound(false), 800);
   };
 
   const handleRequestPushPermission = async () => {
@@ -357,35 +344,8 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                 )}
              </div>
 
-             {/* Seletor de Som Pessoal */}
-             <div className="bg-[#1a252d] border border-[#2a3942] rounded-xl p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                   <div className="flex items-center gap-2 min-w-0">
-                      <Volume2 size={16} className="text-[#00a884] shrink-0" />
-                      <span className="text-xs font-bold text-white truncate">Som de Notificação Pessoal</span>
-                   </div>
-                   <button
-                     onClick={() => handleTestSound(notifSound)}
-                     className={`flex items-center gap-1.5 px-3 py-1.5 bg-[#00a884]/15 hover:bg-[#00a884]/25 text-[#00a884] border border-[#00a884]/30 rounded-xl text-xs font-semibold transition shrink-0 ${isPlayingTestSound ? 'animate-pulse bg-[#00a884]/30' : ''}`}
-                   >
-                      <Play size={12} className={isPlayingTestSound ? 'animate-spin' : ''} />
-                      <span>{isPlayingTestSound ? 'Tocando...' : 'Testar Som'}</span>
-                   </button>
-                </div>
-
-                <select
-                  value={notifSound}
-                  onChange={e => {
-                    setNotifSound(e.target.value);
-                    handleTestSound(e.target.value);
-                  }}
-                  className="w-full bg-[#111b21] border border-[#2a3942] rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#00a884]"
-                >
-                   {NOTIFICATION_SOUNDS.map(snd => (
-                      <option key={snd.id} value={snd.id}>{snd.name}</option>
-                   ))}
-                </select>
-             </div>
+             {/* Painel Pessoal de Avisos Sonoros Multi-Eventos & Ganho Extra */}
+             <PersonalSoundSettingsCard tenantId={tenantId} />
 
              {/* Eventos Notificáveis para Seu Usuário (1 Coluna Única para Legibilidade Perfeita) */}
              <div className="space-y-2">

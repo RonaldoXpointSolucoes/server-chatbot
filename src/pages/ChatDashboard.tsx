@@ -12,6 +12,8 @@ import { DeleteModal, RenameModal, NewChatModal, BlockModal, ContactLabelsModal,
 import ImageEditorModal from '../components/ImageEditorModal';
 import { SettingsModal } from '../components/SettingsModal';
 import { AgentSettingsModal } from '../components/AgentSettingsModal';
+import { PersonalSoundQuickButton } from '../components/PersonalSoundSettingsCard';
+import { getPersonalSoundProfile, hydratePersonalSoundProfileFromCloud } from '../services/notificationPreferences';
 import TechnicalDocumentationModal from '../components/modals/TechnicalDocumentationModal';
 import { CreateInboxModal } from '../components/modals/CreateInboxModal';
 import { ChatOmniMenu } from '../components/ChatOmniMenu';
@@ -129,6 +131,11 @@ export const resolveLabelColor = (colorStr: string) => {
       green: '#22c55e',
       yellow: '#eab308',
       orange: '#f97316',
+      sky: '#0ea5e9',
+      teal: '#14b8a6',
+      violet: '#8b5cf6',
+      fuchsia: '#d946ef',
+      pink: '#ec4899',
       gray: '#6b7280',
       zinc: '#71717a',
     };
@@ -1180,6 +1187,111 @@ export default function ChatDashboard() {
   const [noteAttachedType, setNoteAttachedType] = useState<'image' | 'video' | 'audio' | 'document' | null>(null);
   const [showTemplatesDropdown, setShowTemplatesDropdown] = useState(false);
 
+  // Copiloto Multimodal IA na Anotação CRM (Texto + Imagem + Áudio -> RAG exclusivo, Lançar Pedido do Histórico, Retomar Atendimento)
+  const [isCrmCopilotMode, setIsCrmCopilotMode] = useState(false);
+  const [isCrmCopilotThinking, setIsCrmCopilotThinking] = useState(false);
+  const [isRecordingCrmNoteAudio, setIsRecordingCrmNoteAudio] = useState(false);
+  const [crmNoteRecordingSeconds, setCrmNoteRecordingSeconds] = useState(0);
+  const crmNoteMediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const crmNoteAudioChunksRef = useRef<Blob[]>([]);
+  const crmNoteRecordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const autoLabelsSyncedTenantsRef = useRef<Set<string>>(new Set());
+
+  // Sincroniza automaticamente etiquetas inteligentes (Super Cliente, Quantidade de Pedidos, VIP, Alto Ticket, Delivery/Retirada) para os contatos da empresa ativa
+  useEffect(() => {
+    const tid = tenantInfo?.id;
+    if (!tid || autoLabelsSyncedTenantsRef.current.has(tid)) return;
+    autoLabelsSyncedTenantsRef.current.add(tid);
+
+    const ENGINE_URL = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || 'http://localhost:9000';
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`${ENGINE_URL}/api/v1/contacts/auto-labels/sync`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-tenant-id': tid
+          },
+          body: JSON.stringify({ tenantId: tid, limit: 500 })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (Number(data?.updated || 0) > 0) {
+            await useChatStore.getState().fetchTenantLabels();
+            await useChatStore.getState().fetchInitialData();
+          }
+        }
+      } catch {
+        // Silencioso se motor offline no boot
+      }
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [tenantInfo?.id]);
+
+  const startCrmNoteVoiceRecording = async () => {
+    if (isRecordingCrmNoteAudio) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : 'audio/mp4';
+      const recorder = new MediaRecorder(stream, { mimeType: preferredMime });
+      crmNoteAudioChunksRef.current = [];
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          crmNoteAudioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (crmNoteRecordingTimerRef.current) {
+          clearInterval(crmNoteRecordingTimerRef.current);
+          crmNoteRecordingTimerRef.current = null;
+        }
+        setIsRecordingCrmNoteAudio(false);
+        const chunks = crmNoteAudioChunksRef.current;
+        if (!chunks || chunks.length === 0) return;
+        const blob = new Blob(chunks, { type: preferredMime });
+        const ext = preferredMime.includes('mp4') ? 'm4a' : 'webm';
+        const audioFile = new File([blob], `copiloto_crm_${Date.now()}.${ext}`, { type: preferredMime.split(';')[0] });
+        setNoteAttachedFile(audioFile);
+        setNoteAttachedType('audio');
+        setNoteAttachedPreview('attached');
+        setIsCrmCopilotMode(true);
+      };
+
+      crmNoteMediaRecorderRef.current = recorder;
+      setCrmNoteRecordingSeconds(0);
+      setIsRecordingCrmNoteAudio(true);
+      recorder.start();
+      crmNoteRecordingTimerRef.current = setInterval(() => {
+        setCrmNoteRecordingSeconds((prev) => prev + 1);
+      }, 1000);
+    } catch (err) {
+      console.error('[CrmCopilotAudio] Erro ao acessar microfone:', err);
+      window.dispatchEvent(new CustomEvent('toast', { detail: { message: 'Permita o acesso ao microfone no navegador para gravar áudio na Anotação CRM.', type: 'warning' } }));
+    }
+  };
+
+  const stopCrmNoteVoiceRecording = (cancel = false) => {
+    if (cancel) {
+      crmNoteAudioChunksRef.current = [];
+    }
+    if (crmNoteMediaRecorderRef.current && crmNoteMediaRecorderRef.current.state !== 'inactive') {
+      crmNoteMediaRecorderRef.current.stop();
+    } else {
+      if (crmNoteRecordingTimerRef.current) {
+        clearInterval(crmNoteRecordingTimerRef.current);
+        crmNoteRecordingTimerRef.current = null;
+      }
+      setIsRecordingCrmNoteAudio(false);
+    }
+  };
+
   // Estados para Agendamento na Nota Interna e Alarme
   const [scheduleNote, setScheduleNote] = useState(false);
   const [scheduleNoteTitle, setScheduleNoteTitle] = useState('');
@@ -1218,7 +1330,10 @@ export default function ChatDashboard() {
   // Efeito para reproduzir som de alarme premium
   useEffect(() => {
     if (activeAlarmAppointment && !hasPlayedAlarmSound) {
-      playNotificationSound('default'); // toca o som de notificação
+      const prof = getPersonalSoundProfile();
+      if (prof.master_sound_enabled) {
+        playNotificationSound('urgent_beacon', prof.volume_gain);
+      }
       setHasPlayedAlarmSound(true);
     }
   }, [activeAlarmAppointment, hasPlayedAlarmSound]);
@@ -1809,6 +1924,11 @@ export default function ChatDashboard() {
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isAgentSettingsOpen, setIsAgentSettingsOpen] = useState(false);
+  const [agentSettingsDefaultTab, setAgentSettingsDefaultTab] = useState<'profile' | 'notifications'>('profile');
+
+  useEffect(() => {
+    hydratePersonalSoundProfileFromCloud(tenantInfo?.id || null).catch(() => {});
+  }, [tenantInfo?.id]);
   const [isTechDocsOpen, setIsTechDocsOpen] = useState(false);
   const [isSnoozedListOpen, setIsSnoozedListOpen] = useState(false);
   const [isBaileysHubOpen, setIsBaileysHubOpen] = useState(false);
@@ -5172,7 +5292,8 @@ export default function ChatDashboard() {
       ? formatStructuredPlainText(rawTextToSend)
       : rawTextToSend;
 
-    if ((!textToSend && !isChecklistFilled) || !activeChatId || !properTargetInstance) {
+    const hasInternalNoteAttachment = chatMode === 'internal_note' && Boolean(noteAttachedFile);
+    if ((!textToSend && !isChecklistFilled && !hasInternalNoteAttachment) || !activeChatId || !properTargetInstance) {
        console.warn("[handleSendHuman] Bloqueado! Valores obrigatórios ausentes.");
        return;
     }
@@ -5210,7 +5331,20 @@ export default function ChatDashboard() {
 
     try {
       if (chatMode === 'internal_note') {
-        const noteText = !textToSend && isTaskMode ? "📋 Checklist de Tarefa CRM criado." : textToSend;
+        const shouldInvokeCopilot =
+          isCrmCopilotMode ||
+          /^\s*(@ia\b|@luna\b|luna[,:\s])/i.test(textToSend);
+
+        const defaultMediaCaption =
+          noteAttachedType === 'audio'
+            ? (shouldInvokeCopilot ? '🎤 Áudio enviado para a Luna Copiloto IA...' : '🎤 Nota de áudio interna registrada.')
+            : noteAttachedType === 'image'
+              ? (shouldInvokeCopilot ? '🖼️ Imagem enviada para análise da Luna Copiloto IA.' : '🖼️ Imagem anexada na anotação interna.')
+              : '📎 Anexo registrado na anotação interna.';
+
+        const noteText = !textToSend && isTaskMode
+          ? "📋 Checklist de Tarefa CRM criado."
+          : (!textToSend && noteAttachedFile ? defaultMediaCaption : textToSend);
         const formattedChecklist = isTaskMode 
           ? checklistDraft
               .filter(item => item.trim() !== '')
@@ -5225,7 +5359,7 @@ export default function ChatDashboard() {
             const fileName = `${Date.now()}_note_attachment.${fileExt}`;
             const filePath = `${activeChatId}/${fileName}`;
             
-            const { data, error } = await supabase.storage
+            const { error } = await supabase.storage
               .from('chat-media')
               .upload(filePath, noteAttachedFile);
               
@@ -5244,16 +5378,73 @@ export default function ChatDashboard() {
         }
           
         // Chamada ao backend para criar nota
-        await useChatStore.getState().createInternalNote(
+        const createdNote = await useChatStore.getState().createInternalNote(
           activeChatId,
           noteText,
           uploadedMediaUrl || undefined,
           noteAttachedType || undefined,
-          noteAttachedFile ? { name: noteAttachedFile.name, size: noteAttachedFile.size } : undefined,
+          noteAttachedFile
+            ? { name: noteAttachedFile.name, size: noteAttachedFile.size, ...(shouldInvokeCopilot ? { target: 'ai_crm_copilot' } : {}) }
+            : (shouldInvokeCopilot ? { target: 'ai_crm_copilot' } : undefined),
           isTaskMode,
           taskAssignedTo,
           formattedChecklist
         );
+
+        // Aciona o Copiloto Multimodal IA (Texto + Imagem + Áudio -> RAG exclusivo, Lançar Pedido do Histórico, Retomar Atendimento)
+        if (shouldInvokeCopilot && activeChatId) {
+          const targetChatSnapshot = contacts.find((c) => c.id === activeChatId);
+          const realCid = getRealContactId(activeChatId);
+          const tid = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id') || '';
+          const currentUserEmail = sessionStorage.getItem('current_user_email') || localStorage.getItem('current_user_email') || '';
+          const loggedAgent = agents.find((a) => a.email === currentUserEmail);
+          const operatorName = loggedAgent?.full_name || localStorage.getItem('current_user_full_name') || 'Operador';
+          const ENGINE_URL = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || 'http://localhost:9000';
+
+          setIsCrmCopilotThinking(true);
+          fetch(`${ENGINE_URL}/api/v1/crm-copilot/interact`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-tenant-id': tid
+            },
+            body: JSON.stringify({
+              tenantId: tid,
+              contactId: realCid,
+              conversationId: targetChatSnapshot?.conv_id || null,
+              operatorName,
+              text: textToSend,
+              mediaUrl: uploadedMediaUrl || null,
+              mediaType: noteAttachedType || null,
+              sourceNoteId: createdNote?.id || null
+            })
+          })
+            .then(async (res) => {
+              const payload = await res.json().catch(() => ({}));
+              if (!res.ok || !payload?.ok) {
+                throw new Error(payload?.error || 'Falha ao comunicar com a Luna Copiloto IA.');
+              }
+              const executed: string[] = Array.isArray(payload.actions) ? payload.actions : [];
+              if (executed.includes('LEARN_RAG_RULE')) {
+                window.dispatchEvent(new CustomEvent('toast', { detail: { message: '🧠 Regra aprendida e salva na Base RAG exclusiva da empresa!', type: 'success' } }));
+              } else if (executed.includes('LAUNCH_ORDER_FROM_HISTORY')) {
+                window.dispatchEvent(new CustomEvent('toast', { detail: { message: '🧾 Processamento de pedido concluído pela Luna Copiloto!', type: 'success' } }));
+                useChatStore.getState().fetchTenantLabels();
+                useChatStore.getState().fetchInitialData();
+              } else if (executed.includes('RESUME_PAUSED_CONVERSATION')) {
+                window.dispatchEvent(new CustomEvent('toast', { detail: { message: '▶️ Atendimento despausado e retomado pela Luna IA!', type: 'success' } }));
+                useChatStore.getState().fetchInitialData();
+              }
+              scrollToBottom('smooth');
+            })
+            .catch((copErr) => {
+              console.error('[CrmCopilot] Erro na interação:', copErr);
+              window.dispatchEvent(new CustomEvent('toast', { detail: { message: copErr?.message || 'Erro ao acionar o Copiloto IA.', type: 'error' } }));
+            })
+            .finally(() => {
+              setIsCrmCopilotThinking(false);
+            });
+        }
 
         // Criar compromisso na Agenda se estiver agendado
         if (scheduleNote && scheduleNoteDate && scheduleNoteTime) {
@@ -6817,7 +7008,7 @@ export default function ChatDashboard() {
       )}
 
       <SettingsModal isOpen={isSettingsOpen} onClose={() => setIsSettingsOpen(false)} />
-      <AgentSettingsModal isOpen={isAgentSettingsOpen} onClose={() => setIsAgentSettingsOpen(false)} />
+      <AgentSettingsModal isOpen={isAgentSettingsOpen} onClose={() => setIsAgentSettingsOpen(false)} defaultTab={agentSettingsDefaultTab} />
       <TechnicalDocumentationModal isOpen={isTechDocsOpen} onClose={() => setIsTechDocsOpen(false)} />
       <SnoozedListModal isOpen={isSnoozedListOpen} onClose={() => setIsSnoozedListOpen(false)} />
 
@@ -7822,6 +8013,14 @@ export default function ChatDashboard() {
                 );
               })()}
 
+              <PersonalSoundQuickButton
+                tenantId={tenantInfo?.id || null}
+                onOpenFullNotifications={() => {
+                  setAgentSettingsDefaultTab('notifications');
+                  setIsAgentSettingsOpen(true);
+                }}
+              />
+
               <ThemeToggle className="p-1.5" size={18} />
               
               {/* Menu de Opções Avançadas */}
@@ -7874,7 +8073,7 @@ export default function ChatDashboard() {
                         <span className="text-[15px] text-[#3b4a54] dark:text-[#d1d7db]">Swagger / API Docs</span>
                       </a>
                     )}
-                    <button onClick={() => { setIsAgentSettingsOpen(true); setActiveDropdown(null); }} className="w-full text-left px-5 py-3 hover:bg-[#f5f6f6] dark:hover:bg-[#111b21] flex items-center gap-3 border-t border-gray-100 dark:border-[#304046]">
+                    <button onClick={() => { setAgentSettingsDefaultTab('profile'); setIsAgentSettingsOpen(true); setActiveDropdown(null); }} className="w-full text-left px-5 py-3 hover:bg-[#f5f6f6] dark:hover:bg-[#111b21] flex items-center gap-3 border-t border-gray-100 dark:border-[#304046]">
                       <User size={18} className="text-emerald-500" />
                       <span className="text-[15px] text-[#3b4a54] dark:text-[#d1d7db]">Perfil do Agente</span>
                     </button>
@@ -12655,6 +12854,21 @@ export default function ChatDashboard() {
 
                           <button
                             type="button"
+                            onClick={() => setIsCrmCopilotMode((prev) => !prev)}
+                            className={cn(
+                              "px-3 py-1.5 rounded-xl text-[10px] transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 cursor-pointer select-none font-bold shrink-0 border",
+                              isCrmCopilotMode
+                                ? "bg-gradient-to-r from-violet-600 via-fuchsia-600 to-amber-500 text-white border-violet-400/40 shadow-md shadow-violet-500/25"
+                                : "bg-violet-500/10 hover:bg-violet-500/20 text-violet-700 dark:text-violet-300 border-violet-500/25"
+                            )}
+                            title="Conversar com a Luna Copiloto IA por texto, imagem ou áudio (alimentar RAG exclusivo, lançar pedido do histórico ou retomar atendimento pausado)"
+                          >
+                            <Bot size={13} className={cn(isCrmCopilotMode && "animate-bounce")} />
+                            <span>{isCrmCopilotMode ? 'Copiloto IA Ativo' : 'Falar c/ Luna IA'}</span>
+                          </button>
+
+                          <button
+                            type="button"
                             onClick={handleExtractRulesForRag}
                             className="px-3 py-1.5 rounded-xl text-[10px] bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white shadow-md shadow-amber-500/10 hover:shadow-amber-500/20 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 cursor-pointer select-none font-bold shrink-0"
                             title="Mapear Regras de Negócio para o RAG"
@@ -12735,6 +12949,60 @@ export default function ChatDashboard() {
                         </div>
                       </div>
 
+                      {/* Barra de Atalhos Rápidos do Copiloto Multimodal IA */}
+                      {(isCrmCopilotMode || isCrmCopilotThinking) && (
+                        <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-2 rounded-2xl bg-violet-500/[0.08] dark:bg-violet-500/[0.12] border border-violet-500/25 animate-in fade-in duration-200">
+                          {isCrmCopilotThinking ? (
+                            <div className="flex items-center gap-2 text-[11px] font-bold text-violet-700 dark:text-violet-300">
+                              <Loader2 size={13} className="animate-spin text-violet-500" />
+                              <span>🤖 Luna Copiloto IA está processando sua solicitação (100% interno no CRM)...</span>
+                            </div>
+                          ) : (
+                            <>
+                              <span className="text-[10px] font-extrabold uppercase tracking-wider text-violet-700 dark:text-violet-300 mr-1">
+                                🤖 Ações Luna:
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsCrmCopilotMode(true);
+                                  const tpl = 'Luna, salve na base RAG exclusiva do restaurante a seguinte regra da casa: ';
+                                  setInputText(tpl);
+                                  setTimeout(() => textareaRef.current?.focus(), 20);
+                                }}
+                                className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-white/80 dark:bg-black/30 hover:bg-violet-500/20 text-violet-800 dark:text-violet-200 border border-violet-500/20 transition-all cursor-pointer"
+                              >
+                                🧠 Ensinar Regra (RAG)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsCrmCopilotMode(true);
+                                  const tpl = 'Luna, analise o histórico desta conversa com o cliente e lance o pedido confirmado no sistema.';
+                                  setInputText(tpl);
+                                  setTimeout(() => textareaRef.current?.focus(), 20);
+                                }}
+                                className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-white/80 dark:bg-black/30 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border border-emerald-500/20 transition-all cursor-pointer"
+                              >
+                                🧾 Lançar Pedido da Conversa
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsCrmCopilotMode(true);
+                                  const tpl = 'Luna, despause e continue o atendimento deste cliente a partir de onde parou.';
+                                  setInputText(tpl);
+                                  setTimeout(() => textareaRef.current?.focus(), 20);
+                                }}
+                                className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-white/80 dark:bg-black/30 hover:bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-500/20 transition-all cursor-pointer"
+                              >
+                                ▶️ Continuar Atendimento Pausado
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+
                       {/* Corpo do Editor de Anotações */}
                       <div className="relative flex-1 min-h-[45px] flex flex-col justify-start">
                         {notePreviewMode ? (
@@ -12782,9 +13050,9 @@ export default function ChatDashboard() {
                                     e.preventDefault();
                                     const file = items[i].getAsFile();
                                     if (file) {
-                                      setPastedImage(file);
-                                      setPastedImagePreview(URL.createObjectURL(file));
-                                      setPastedImageCaption('');
+                                      setNoteAttachedFile(file);
+                                      setNoteAttachedType('image');
+                                      setNoteAttachedPreview(URL.createObjectURL(file));
                                     }
                                     return;
                                   }
@@ -12814,7 +13082,11 @@ export default function ChatDashboard() {
                               }
                             }}
                             rows={2}
-                            placeholder="Escreva uma anotação interna sobre este contato (não será enviada ao cliente)..."
+                            placeholder={
+                              isCrmCopilotMode
+                                ? "Converse com a Luna IA por texto, cole imagem (Ctrl+V) ou grave áudio 🎤 (ex: 'Refeições encerram às 22h', 'Lance o pedido do histórico', 'Continue o atendimento')..."
+                                : "Escreva uma anotação interna ou comece com 'Luna,' / '@ia' para acionar o Copiloto IA (invisível ao cliente)..."
+                            }
                             className="bg-transparent border-none outline-none w-full text-sm font-sans leading-relaxed resize-none p-0 pb-1 overflow-y-auto max-h-[260px] scrollbar-thin text-amber-950 dark:text-amber-100 placeholder:text-amber-700/50 dark:placeholder:text-amber-400/40"
                           />
                         )}
@@ -13135,18 +13407,53 @@ export default function ChatDashboard() {
                           </div>
                         </div>
 
-                        {/* Botão de Salvar Anotação CRM à Direita */}
+                        {/* Botão de Microfone Multimodal + Salvar/Enviar Anotação CRM à Direita */}
                         <div className="flex items-center gap-2 shrink-0 ml-auto">
+                          {isRecordingCrmNoteAudio ? (
+                            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-600 dark:text-rose-300 text-xs font-bold animate-pulse">
+                              <span className="w-2 h-2 rounded-full bg-rose-500" />
+                              <span>{formatAudioTime(crmNoteRecordingSeconds)}</span>
+                              <button
+                                type="button"
+                                onClick={() => stopCrmNoteVoiceRecording(true)}
+                                className="p-1 rounded-lg hover:bg-rose-500/20 text-rose-500"
+                                title="Cancelar gravação"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => stopCrmNoteVoiceRecording(false)}
+                                className="px-2 py-0.5 rounded-lg bg-rose-600 text-white text-[10px] font-extrabold hover:bg-rose-700"
+                                title="Concluir gravação de áudio para a Luna IA"
+                              >
+                                Anexar Áudio
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={startCrmNoteVoiceRecording}
+                              className="p-2 rounded-xl border border-amber-500/25 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-300 transition-all hover:scale-105 active:scale-95 flex items-center gap-1 text-[11px] font-bold cursor-pointer"
+                              title="Gravar áudio por voz na Anotação CRM para conversar com a Luna Copiloto IA"
+                            >
+                              <Mic size={15} />
+                              <span className="hidden sm:inline">Áudio IA</span>
+                            </button>
+                          )}
+
                           <span className="hidden md:inline text-[10px] text-amber-700/60 dark:text-amber-400/50 font-medium">
-                            Ctrl + Enter para salvar
+                            Ctrl + Enter
                           </span>
                           <button
                             type="submit"
-                            disabled={isSendingMessage || (!inputText.trim() && !isTaskMode)}
+                            disabled={isSendingMessage || (!inputText.trim() && !isTaskMode && !noteAttachedFile)}
                             className={cn(
                               "px-4 py-2 rounded-xl text-xs font-bold transition-all duration-300 flex items-center gap-2 shadow-md",
-                              (inputText.trim() || isTaskMode) && !isSendingMessage
-                                ? "bg-gradient-to-r from-amber-500 via-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white shadow-amber-500/25 hover:shadow-amber-500/40 hover:scale-105 active:scale-95 border border-amber-400/30 cursor-pointer"
+                              (inputText.trim() || isTaskMode || noteAttachedFile) && !isSendingMessage
+                                ? (isCrmCopilotMode
+                                    ? "bg-gradient-to-r from-violet-600 via-fuchsia-600 to-amber-500 hover:from-violet-700 hover:to-amber-600 text-white shadow-violet-500/25 hover:shadow-violet-500/40 hover:scale-105 active:scale-95 border border-violet-400/30 cursor-pointer"
+                                    : "bg-gradient-to-r from-amber-500 via-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white shadow-amber-500/25 hover:shadow-amber-500/40 hover:scale-105 active:scale-95 border border-amber-400/30 cursor-pointer")
                                 : "bg-gray-200/80 dark:bg-black/30 text-gray-400 dark:text-gray-600 cursor-not-allowed border border-transparent shadow-none"
                             )}
                           >
@@ -13156,12 +13463,12 @@ export default function ChatDashboard() {
                                   <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
                                   <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                                 </svg>
-                                <span>Salvando...</span>
+                                <span>{isCrmCopilotMode ? 'Enviando p/ IA...' : 'Salvando...'}</span>
                               </>
                             ) : (
                               <>
-                                <Send size={13} />
-                                <span>Salvar Anotação</span>
+                                {isCrmCopilotMode ? <Bot size={14} /> : <Send size={13} />}
+                                <span>{isCrmCopilotMode ? 'Enviar p/ Luna IA' : 'Salvar Anotação'}</span>
                               </>
                             )}
                           </button>
@@ -13682,9 +13989,9 @@ export default function ChatDashboard() {
                                     e.preventDefault();
                                     const file = items[i].getAsFile();
                                     if (file) {
-                                      setPastedImage(file);
-                                      setPastedImagePreview(URL.createObjectURL(file));
-                                      setPastedImageCaption('');
+                                      setNoteAttachedFile(file);
+                                      setNoteAttachedType('image');
+                                      setNoteAttachedPreview(URL.createObjectURL(file));
                                     }
                                     return;
                                   }

@@ -18,6 +18,10 @@ import {
   formatInboxBehaviorPromptSection
 } from './inbox-behavior-cache.js';
 import {
+  fetchSameDayOrderContextForConversation,
+  preserveLeadingStoreContextInHistory
+} from './same-day-order-context.js';
+import {
   DEFAULT_HUMAN_CONVERSATION_WINDOW_MS,
   fetchRecentHumanConversationGuard,
   shouldAutoExpireTemporaryPause,
@@ -84,6 +88,10 @@ import {
 import {
   resolveAndHydrateContactName
 } from './contact-name-memory.js';
+import {
+  fetchTenantGastrofoodGroupAvailability,
+  buildGastrofoodCategorySchedulePromptSection
+} from './gastrofood-group-schedule.js';
 import {
   isExplicitNonFoodCategory,
   resolveBotDomainCapabilities,
@@ -2449,7 +2457,16 @@ class AutomationWorker {
                 return `Atendente Humano (${opName}): ${resolveMessageTextForAi(m)}`;
             });
 
-            return formatted.join('\n');
+            const sameDayCtx = await fetchSameDayOrderContextForConversation({
+                supabase,
+                tenantId,
+                conversationId
+            });
+            const sameDayPrefix = sameDayCtx.orders.length > 0
+                ? `[Pedidos do cliente hoje: ${sameDayCtx.orders.map(o => `#${o.orderNumber} (${o.statusLabel}: ${o.itemsSummary})`).join(' | ')}]\n`
+                : '';
+
+            return sameDayPrefix + formatted.join('\n');
         } catch (e) {
             console.error('[AutomationWorker] Erro ao obter histórico para roteamento:', e);
             return '';
@@ -2595,17 +2612,8 @@ class AutomationWorker {
             })
             .filter(Boolean);
 
-        // Sanitize history for Gemini (Must start with 'user', roles must alternate)
-        const sanitizedHistory = [];
-        for (const msg of rawHistory) {
-            if (sanitizedHistory.length === 0 && msg.role !== 'user') continue;
-            if (sanitizedHistory.length > 0 && sanitizedHistory[sanitizedHistory.length - 1].role === msg.role) {
-                sanitizedHistory[sanitizedHistory.length - 1].parts[0].text += '\n' + msg.parts[0].text;
-            } else {
-                sanitizedHistory.push({ role: msg.role, parts: [{ text: msg.parts[0].text }] });
-            }
-        }
-        return sanitizedHistory;
+        // Sanitize history for Gemini (Must start with 'user', roles must alternate) preserving leading store/automation context
+        return preserveLeadingStoreContextInHistory(rawHistory);
     }
 
     _buildInboundJobItem(params = {}) {
@@ -3086,7 +3094,7 @@ class AutomationWorker {
         });
     }
 
-    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, messageType = 'text', botId, botSettings, sock, botDelay, botInstructions, history: passedHistory, mediaItems = [], onAttribution = null, onIrreversibleSideEffect = null }) {
+    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, messageType = 'text', botId, botSettings, sock, botDelay, botInstructions, history: passedHistory, mediaItems = [], onAttribution = null, onIrreversibleSideEffect = null, onSessionContext = null }) {
         return tenantStorage.run(tenantId, async () => {
         let companyName = '';
         let companySettings = {};
@@ -3273,15 +3281,27 @@ class AutomationWorker {
                 console.error('[AutomationWorker] Erro ao calcular horário de funcionamento:', errHorario);
             }
 
-            // Spec #1 — Checagem ao vivo de Loja Aberta no GastroFood (GetHorarioAtendimento / LojaAberta com cache rápido de 60s)
+            // Spec #1 & #3 — Checagem ao vivo de Loja Aberta + Turnos/Disponibilidade por Categoria no GastroFood (em paralelo)
             let gastrofoodLiveStoreStatus = null;
+            let gastrofoodGroupAvailability = null;
             if (!domainCaps.isExplicitNonFoodCategory && !domainCaps.allowTotemProTools && companySettings?.gfood_store_id) {
                 try {
-                    gastrofoodLiveStoreStatus = await checkGastrofoodStoreOpen({
-                        storeId: companySettings.gfood_store_id,
-                        companySettings,
-                        cacheTtlMs: 60000
-                    });
+                    const [liveStoreRes, groupAvailRes] = await Promise.all([
+                        checkGastrofoodStoreOpen({
+                            storeId: companySettings.gfood_store_id,
+                            companySettings,
+                            cacheTtlMs: 60000
+                        }),
+                        fetchTenantGastrofoodGroupAvailability({
+                            storeId: companySettings.gfood_store_id,
+                            companySettings
+                        }).catch((grpErr) => {
+                            console.warn('[AutomationWorker - GruposGastrofood] Aviso ao consultar turnos por categoria:', grpErr?.message || grpErr);
+                            return null;
+                        })
+                    ]);
+                    gastrofoodLiveStoreStatus = liveStoreRes;
+                    gastrofoodGroupAvailability = groupAvailRes;
                     if (gastrofoodLiveStoreStatus?.ok && typeof gastrofoodLiveStoreStatus.open === 'boolean') {
                         isClosed = !gastrofoodLiveStoreStatus.open;
                     }
@@ -3784,6 +3804,9 @@ class AutomationWorker {
                         storeStatusText += `\n### [STATUS DA LOJA EM TEMPO REAL NO GASTROFOOD] ###\n` +
                                            `- Status Oficial na API GastroFood (GetHorarioAtendimento): ABERTA PARA PEDIDOS (open = true)\n` +
                                            (gastrofoodLiveStoreStatus.message ? `- Aviso da Loja (AMsg): ${gastrofoodLiveStoreStatus.message}\n` : '');
+                        if (gastrofoodGroupAvailability) {
+                            storeStatusText += buildGastrofoodCategorySchedulePromptSection(gastrofoodGroupAvailability);
+                        }
                     }
                 } else if (isClosed) {
                     storeStatusText += `\n⚠️ DIRETRIZ CRÍTICA (ESTRITA): A empresa está FECHADA neste momento. Você deve responder ao cliente de forma extremamente calorosa, empática e amigável informando que estamos fora do horário de atendimento. Indique os horários de funcionamento normais (acima) e convide-o com carinho a entrar em contato novamente quando reabrirmos. NUNCA faça anotações de pedidos, agendamento de turnos ou promessas de atendimento imediato se a casa estiver fechada.\n`;
@@ -3890,6 +3913,17 @@ class AutomationWorker {
                 basePrompt += buildCustomerProfilePromptSection(contactInfo);
             }
 
+            if (tenantId && conversationId) {
+                const sameDayOrdersCtx = await fetchSameDayOrderContextForConversation({
+                    supabase,
+                    tenantId,
+                    conversationId
+                });
+                if (sameDayOrdersCtx.promptSection) {
+                    basePrompt += sameDayOrdersCtx.promptSection;
+                }
+            }
+
             const systemPrompt = replaceTokens(basePrompt + contextText + correctionsText);
             
             // 3. Obtem histórico da conversa
@@ -3899,27 +3933,8 @@ class AutomationWorker {
                 history.pop();
             }
 
-            // Garantia de Integridade Estrita para Gemini API
-            if (history.length > 0 && history[0].role !== 'user') {
-                history.shift(); // Histórico DEVE iniciar com 'user'
-            }
-            // Filtra partes com texto vazio (Gemini crasha)
-            history = history.filter(h => h.parts && h.parts[0] && h.parts[0].text && typeof h.parts[0].text === 'string' && h.parts[0].text.trim() !== '');
-
-            // Reagrupa caso haja roles subsequentes iguais (Gemini exige alternância estrita)
-            const finalHistory = [];
-            for (const h of history) {
-                if (finalHistory.length === 0) {
-                    if (h.role === 'user') finalHistory.push(h);
-                } else {
-                    if (finalHistory[finalHistory.length - 1].role !== h.role) {
-                        finalHistory.push(h);
-                    } else {
-                        finalHistory[finalHistory.length - 1].parts[0].text += '\n' + h.parts[0].text;
-                    }
-                }
-            }
-            history = finalHistory;
+            // Garantia de Integridade Estrita para Gemini API sem descartar cupons iniciais da automação
+            history = preserveLeadingStoreContextInHistory(history);
 
             // Garantia extra: O histórico enviado para o .startChat() não pode terminar com 'user'
             // pois o sendMessage logo em seguida fará um push de um novo 'user', quebrando a regra de alternância
@@ -6497,21 +6512,45 @@ class AutomationWorker {
                                     }
                                 }
 
-                                const formattedProducts = catalogSearch.resultados.map(item => ({
-                                    produto_id: item.id,
-                                    codigo: item.codigo,
-                                    codigo_pdv: item.codigo_pdv,
-                                    categoria: item.categoria,
-                                    nome: item.nome,
-                                    descricao: item.descricao || 'Sem descrição',
-                                    preco: item.preco_exibicao,
-                                    preco_base: item.preco,
-                                    preco_texto: item.preco_texto,
-                                    possui_passos: item.possui_passos,
-                                    passos_resumo: item.passos_resumo,
-                                    subitens_correspondentes: item.subitens_correspondentes,
-                                    link_produto: `${baseCardapioUrl}/produto/${item.id}`
-                                }));
+                                const liveGroupEval = (!gastrofoodGroupAvailability && companySettings?.gfood_store_id)
+                                    ? await fetchTenantGastrofoodGroupAvailability({
+                                        storeId: companySettings.gfood_store_id,
+                                        companySettings
+                                    }).catch(() => null)
+                                    : gastrofoodGroupAvailability;
+
+                                const prodGroupById = new Map();
+                                for (const p of activeProducts) {
+                                    if (p?.id && p?.grupo_id) {
+                                        prodGroupById.set(String(p.id), String(p.grupo_id).replace(/[{}]/g, '').trim().toLowerCase());
+                                    }
+                                }
+
+                                const formattedProducts = catalogSearch.resultados.map(item => {
+                                    const grpLower = prodGroupById.get(String(item.id)) || '';
+                                    const grpEval = (grpLower && liveGroupEval?.byGroupId)
+                                        ? liveGroupEval.byGroupId.get(grpLower)
+                                        : null;
+                                    const catAvailableNow = grpEval ? grpEval.availableNow : true;
+                                    return {
+                                        produto_id: item.id,
+                                        codigo: item.codigo,
+                                        codigo_pdv: item.codigo_pdv,
+                                        categoria: item.categoria,
+                                        categoria_disponivel_agora: catAvailableNow,
+                                        ...(grpEval?.scheduleSummary ? { horario_categoria: grpEval.scheduleSummary } : {}),
+                                        ...(!catAvailableNow && grpEval?.reason ? { motivo_indisponibilidade_categoria: grpEval.reason } : {}),
+                                        nome: item.nome,
+                                        descricao: item.descricao || 'Sem descrição',
+                                        preco: item.preco_exibicao,
+                                        preco_base: item.preco,
+                                        preco_texto: item.preco_texto,
+                                        possui_passos: item.possui_passos,
+                                        passos_resumo: item.passos_resumo,
+                                        subitens_correspondentes: item.subitens_correspondentes,
+                                        link_produto: `${baseCardapioUrl}/produto/${item.id}`
+                                    };
+                                });
 
                                 if (productsList.length === 0) {
                                     functionResult = { 
@@ -6535,14 +6574,25 @@ class AutomationWorker {
                                         orientacao: "Nenhum produto nem subitem correspondente foi encontrado no cardápio para este termo. Responda ao cliente informando com educação que não dispomos dessa opção específica no momento e apresente alternativas reais."
                                     };
                                 } else {
+                                    const unavailableCatsNow = Array.isArray(liveGroupEval?.unavailableNow)
+                                        ? liveGroupEval.unavailableNow.map(u => ({
+                                            categoria: u.name,
+                                            horario_habitual: u.scheduleSummary,
+                                            motivo: u.reason
+                                        }))
+                                        : [];
                                     functionResult = { 
                                         origem: cache.origem,
                                         total_encontrados: formattedProducts.length,
+                                        ...(unavailableCatsNow.length > 0 ? { categorias_encerradas_ou_pausadas_agora: unavailableCatsNow } : {}),
                                         encontrados_como_sabores_ou_adicionais: catalogSearch.encontrados_como_sabores_ou_adicionais,
                                         produtos: formattedProducts,
-                                        orientacao_uso: catalogSearch.encontrados_como_sabores_ou_adicionais.length > 0
-                                            ? "IMPORTANTE: Se o cliente pediu um sabor/item aninhado (ex: Coca-Cola, Guaraná, Purê), ele está disponível dentro dos Produtos Pai listados em 'encontrados_como_sabores_ou_adicionais' e 'subitens_correspondentes'. Chame 'Consultar_adicionais_produto' no produto pai escolhido para confirmar as regras exatas!"
-                                            : "Se o produto possuir 'possui_passos: true', chame 'Consultar_adicionais_produto' antes de fechar o preço ou confirmar que não há adicionais."
+                                        orientacao_uso: (formattedProducts.some(fp => fp.categoria_disponivel_agora === false)
+                                            ? "ATENÇÃO CRÍTICA: Produtos com 'categoria_disponivel_agora: false' pertencem a uma categoria cujo turno JÁ ENCERROU ou está PAUSADA na cozinha agora! NÃO ofereça nem monte pedido desses itens; informe o horário da categoria ('horario_categoria') e sugira imediatamente itens com 'categoria_disponivel_agora: true'. "
+                                            : "") +
+                                            (catalogSearch.encontrados_como_sabores_ou_adicionais.length > 0
+                                                ? "IMPORTANTE: Se o cliente pediu um sabor/item aninhado (ex: Coca-Cola, Guaraná, Purê), ele está disponível dentro dos Produtos Pai listados em 'encontrados_como_sabores_ou_adicionais' e 'subitens_correspondentes'. Chame 'Consultar_adicionais_produto' no produto pai escolhido para confirmar as regras exatas!"
+                                                : "Se o produto possuir 'possui_passos: true', chame 'Consultar_adicionais_produto' antes de fechar o preço ou confirmar que não há adicionais.")
                                     };
                                 }
                             } catch (errCard) {
@@ -7401,6 +7451,9 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
             }
             if (typeof onAttribution === 'function') {
                 try { onAttribution(attribution); } catch (_) {}
+            }
+            if (typeof onSessionContext === 'function') {
+                try { onSessionContext({ ...sessionOrderContext, toolExecutionHistory }); } catch (_) {}
             }
 
             return finalResponseText;

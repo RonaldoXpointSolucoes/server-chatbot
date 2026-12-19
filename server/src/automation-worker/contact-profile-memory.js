@@ -27,6 +27,7 @@ import {
 } from './gastrofood-menu-helper.js';
 import { dispatchAvisoImpressao, normalizeThermalPrinterText } from './aviso-impressao-helper.js';
 import { evaluateContactAddressStatus } from './contact-address-memory.js';
+import { syncCustomerAutoLabels } from './contact-auto-labels.js';
 
 const DEFAULT_GASTROFOOD_TOKEN =
     'Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpYXQiOjE1OTgyNzA4NTksImV4cCI6MTg5MzQxMzI1OX0.mhHkRKeJgvfHmKDe4cZFKLAJKUBVplIlB5GJVBMkjQw';
@@ -1306,11 +1307,28 @@ export async function syncAndPersistContactProfile({
         console.warn('[CustomerProfileMemory] Aviso ao persistir customer_profile em contacts:', err?.message || err);
     }
 
+    let syncedAutoTags = contactInfo.tags;
+    try {
+        const labelSyncRes = await syncCustomerAutoLabels({
+            supabase,
+            tenantId,
+            contactId: contactInfo.id,
+            customerProfile: nextProfile,
+            existingTags: Array.isArray(contactInfo.tags) ? contactInfo.tags : undefined
+        });
+        if (Array.isArray(labelSyncRes?.tags)) {
+            syncedAutoTags = labelSyncRes.tags;
+        }
+    } catch (lblErr) {
+        console.warn('[CustomerProfileMemory] Aviso ao sincronizar etiquetas automáticas:', lblErr?.message || lblErr);
+    }
+
     profileSyncCache.set(cacheKey, { timestamp: Date.now() });
 
     return {
         ...contactInfo,
-        ...updatePayload
+        ...updatePayload,
+        ...(Array.isArray(syncedAutoTags) ? { tags: syncedAutoTags } : {})
     };
 }
 
@@ -1439,6 +1457,19 @@ export async function recordOrderInCustomerProfile({
             .update({ customer_profile: updatedProfile })
             .eq('id', contactInfo.id);
         contactInfo.customer_profile = updatedProfile;
+
+        if (contactInfo.tenant_id) {
+            const labelSyncRes = await syncCustomerAutoLabels({
+                supabase,
+                tenantId: contactInfo.tenant_id,
+                contactId: contactInfo.id,
+                customerProfile: updatedProfile,
+                existingTags: Array.isArray(contactInfo.tags) ? contactInfo.tags : undefined
+            });
+            if (Array.isArray(labelSyncRes?.tags)) {
+                contactInfo.tags = labelSyncRes.tags;
+            }
+        }
     } catch (err) {
         console.warn('[CustomerProfileMemory] Erro ao registrar pedido na ficha do contato:', err?.message || err);
     }

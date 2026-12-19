@@ -2,7 +2,12 @@ import { create } from 'zustand';
 import { supabase, masterSupabase, ContactRow } from '../services/supabase';
 import { playNotificationSound } from '../utils/AudioEngine';
 import { useDevStore } from './devStore';
-import { shouldNotifyForEvent, NotificationEventType } from '../services/notificationPreferences';
+import {
+  shouldNotifyForEvent,
+  NotificationEventType,
+  playSoundForBusinessEvent
+} from '../services/notificationPreferences';
+import { classifyIncomingRealtimeSoundEvent } from '../utils/personalSoundEvents';
 import { runAiHealthCheck, AiDiagnosticsReport } from '../services/aiHealthCheckService';
 import { clearLegacyGlobalRemoteStorage } from '../utils/remoteAccess.mjs';
 import {
@@ -1306,7 +1311,7 @@ interface ChatState {
     isTask?: boolean,
     assignedTo?: string | null,
     checklistItems?: any[]
-  ) => Promise<void>;
+  ) => Promise<any>;
 
   editInternalNote: (
     noteId: string,
@@ -8428,9 +8433,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 snoozed_by: mergedFields.snoozed_by,
                 priority: mergedFields.priority,
                 assigned_to: mergedFields.assigned_to,
-                conv_labels: mergedFields.keepExistingMetadata
-                  ? (existing.conv_labels || [])
-                  : (conv.conversation_labels ? conv.conversation_labels.map((cl: any) => cl.tenant_labels).filter(Boolean) : (existing.conv_labels || [])),
+                conv_labels: (() => {
+                  if (mergedFields.keepExistingMetadata) return existing.conv_labels || [];
+                  const fromConv = Array.isArray(conv.conversation_labels)
+                    ? conv.conversation_labels.map((cl: any) => cl?.tenant_labels).filter(Boolean)
+                    : [];
+                  const fromTags = Array.isArray(dbC.tags) && Array.isArray(s.tenantLabels)
+                    ? s.tenantLabels.filter((tl: any) => dbC.tags.includes(tl.id))
+                    : [];
+                  const mergedMap = new Map<string, any>();
+                  for (const lbl of [...fromConv, ...fromTags]) {
+                    if (lbl?.id && !mergedMap.has(lbl.id)) mergedMap.set(lbl.id, lbl);
+                  }
+                  return mergedMap.size > 0 ? Array.from(mergedMap.values()) : (existing.conv_labels || []);
+                })(),
                 instance_id: conv.instance_id || dbC.instance_id || existing.instance_id || null,
                 conv_id: mergedFields.conv_id,
                 ai_paused: mergedFields.ai_paused,
@@ -8456,6 +8472,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
               }
               const avatarFallback = `https://ui-avatars.com/api/?name=${encodeURIComponent(finalName || dbC.phone)}&background=random&color=fff`;
 
+              const initialConvLabels = (() => {
+                const fromConv = Array.isArray(conv.conversation_labels)
+                  ? conv.conversation_labels.map((cl: any) => cl?.tenant_labels).filter(Boolean)
+                  : [];
+                const fromTags = Array.isArray(dbC.tags) && Array.isArray(s.tenantLabels)
+                  ? s.tenantLabels.filter((tl: any) => dbC.tags.includes(tl.id))
+                  : [];
+                const mergedMap = new Map<string, any>();
+                for (const lbl of [...fromConv, ...fromTags]) {
+                  if (lbl?.id && !mergedMap.has(lbl.id)) mergedMap.set(lbl.id, lbl);
+                }
+                return Array.from(mergedMap.values());
+              })();
+
               newContacts.push({
                 ...dbC,
                 id: compositeId,
@@ -8474,6 +8504,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 snoozed_by: conv.snoozed_by,
                 priority: conv.priority,
                 assigned_to: conv.assigned_to,
+                conv_labels: initialConvLabels,
                 instance_id: conv.instance_id || dbC.instance_id || null,
                 conv_id: conv.id,
                 ai_paused: dbC.bot_status === 'paused' ? true : (conv.ai_paused || false),
@@ -10888,6 +10919,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
           );
         }
 
+        const wasAbsentLocallyBeforeMessage = !targetContactLocally;
+        let preInsertConvStatus = targetContactLocally?.conv_status ?? fetchedConvMeta?.status ?? null;
+        const startOfTodayLocalMs = (() => {
+          const d = new Date();
+          d.setHours(0, 0, 0, 0);
+          return d.getTime();
+        })();
+        const prevClientTsCandidate = Number(
+          (targetContactLocally as any)?.lastRealClientMsgAt ||
+          (targetContactLocally as any)?.lastClientMsgAt ||
+          targetContactLocally?.lastMsgTimestamp ||
+          0
+        );
+        const hadActiveClientMsgTodayBeforeMessage =
+          !wasAbsentLocallyBeforeMessage &&
+          prevClientTsCandidate >= startOfTodayLocalMs &&
+          preInsertConvStatus !== 'resolved' &&
+          preInsertConvStatus !== 'closed' &&
+          preInsertConvStatus !== 'snoozed';
+
         if (!targetContactLocally) {
           // Se o contact_id veio do conversationMetadataCache sem consultar o status atual da conversa, busca o status real do banco antes de injetar
           if (!fetchedConvMeta && m.conversation_id) {
@@ -10898,7 +10949,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 .eq('tenant_id', tenantId)
                 .eq('id', m.conversation_id)
                 .maybeSingle();
-              if (convMeta) fetchedConvMeta = convMeta;
+              if (convMeta) {
+                fetchedConvMeta = convMeta;
+                if (!preInsertConvStatus && convMeta.status) preInsertConvStatus = convMeta.status;
+              }
             } catch (err) {
               console.warn('[Realtime] Falha ao consultar status da conversa para novo card local:', err);
             }
@@ -11108,8 +11162,35 @@ export const useChatStore = create<ChatState>((set, get) => ({
               }
               const isClient = !isOutbound && (m.sender_type === 'client' || !m.sender_type);
 
+              // Disparo sonoro de Novo Pedido Confirmado ("⭐ Segue seu pedido ⭐") conforme perfil individual do usuário logado
+              if (
+                !isClient &&
+                !isHistorical &&
+                !updatedContact.is_blocked &&
+                !isIgnoredSilent &&
+                m.sender_type === 'automation' &&
+                hasUserAccessToInstance(effectiveInstanceId)
+              ) {
+                const orderSoundEv = classifyIncomingRealtimeSoundEvent({
+                  isClient: false,
+                  senderType: m.sender_type,
+                  textContent: m.text_content || advanced.text || '',
+                  wasAbsentLocally: wasAbsentLocallyBeforeMessage,
+                  prevConvStatus: preInsertConvStatus,
+                  hadActiveClientMsgToday: hadActiveClientMsgTodayBeforeMessage
+                });
+                if (orderSoundEv) {
+                  const isFocusedNow = typeof document !== 'undefined' && document.hasFocus();
+                  playSoundForBusinessEvent(orderSoundEv, {
+                    instanceId: effectiveInstanceId,
+                    isCurrentActiveFocusedChat: Boolean(isFocusedNow && s.activeChatId === cid)
+                  });
+                }
+              }
+
               // Impede notificação/Unread em mensagens antigas de sincronismo de histórico
               if (isClient && !isHistorical && !updatedContact.is_blocked) {
+                const prevStatusForSound = preInsertConvStatus || updatedContact.conv_status || null;
                 if (updatedContact.conv_status === 'resolved' || updatedContact.conv_status === 'closed' || updatedContact.conv_status === 'snoozed' || !updatedContact.conv_status) {
                   updatedContact.conv_status = (updatedContact.ai_paused || updatedContact.bot_status === 'paused') ? 'open' : 'bot';
                 }
@@ -11127,7 +11208,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
                   const curUserEmail = localStorage.getItem('current_user_email') || sessionStorage.getItem('current_user_email') || '';
                   const curUserId = localStorage.getItem('current_user_id') || sessionStorage.getItem('current_user_id') || curUserEmail;
                   const isAssignedToMe = updatedContact.assigned_to ? updatedContact.assigned_to.split(',').some((id: string) => id.trim() === curUserId || id.trim() === curUserEmail) : false;
-                  const isMention = m.content && (m.content.includes('@') || (curUserId && m.content.includes(curUserId)));
+                  const msgTxtForCheck = String(m.text_content || m.content || advanced.text || '');
+                  const isMention = Boolean(msgTxtForCheck && (msgTxtForCheck.includes('@') && ((curUserId && msgTxtForCheck.includes(curUserId)) || (curUserEmail && msgTxtForCheck.toLowerCase().includes(curUserEmail.toLowerCase())))));
 
                   let evType: NotificationEventType = 'unassigned_message';
                   if (isMention) {
@@ -11137,15 +11219,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
                   }
 
                   if (shouldNotifyForEvent(effectiveInstanceId, evType, 'sound')) {
-                    if (effectiveInstanceId) {
-                      supabase.from('whatsapp_instances').select('notification_sound').eq('id', effectiveInstanceId).single()
-                        .then(({ data }) => {
-                          playNotificationSound(data?.notification_sound || 'default');
-                        }).catch(() => {
-                          playNotificationSound('default');
-                        });
-                    } else {
-                      playNotificationSound('default');
+                    const businessSoundEvent = classifyIncomingRealtimeSoundEvent({
+                      isClient: true,
+                      senderType: m.sender_type || 'client',
+                      textContent: msgTxtForCheck,
+                      wasAbsentLocally: wasAbsentLocallyBeforeMessage,
+                      prevConvStatus: prevStatusForSound,
+                      hadActiveClientMsgToday: hadActiveClientMsgTodayBeforeMessage,
+                      isAssignedToMe,
+                      isMention,
+                      isAiPaused: Boolean(updatedContact.ai_paused || updatedContact.bot_status === 'paused')
+                    });
+                    if (businessSoundEvent) {
+                      playSoundForBusinessEvent(businessSoundEvent, {
+                        instanceId: effectiveInstanceId,
+                        isCurrentActiveFocusedChat: Boolean(isFocused && s.activeChatId === cid)
+                      });
                     }
                   }
 
@@ -11866,6 +11955,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
           return { appointments: nextAppointments };
         });
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tenant_labels', filter: `tenant_id=eq.${tenantId}` }, (payload) => {
+        const { eventType, new: newLbl, old: oldLbl } = payload as any;
+        set((s: any) => {
+          let nextLabels = [...(s.tenantLabels || [])];
+          if (eventType === 'INSERT' && newLbl?.id) {
+            if (!nextLabels.some((l: any) => l.id === newLbl.id)) nextLabels.push(newLbl);
+          } else if (eventType === 'UPDATE' && newLbl?.id) {
+            nextLabels = nextLabels.map((l: any) => (l.id === newLbl.id ? newLbl : l));
+          } else if (eventType === 'DELETE' && oldLbl?.id) {
+            nextLabels = nextLabels.filter((l: any) => l.id !== oldLbl.id);
+          }
+          const updatedContacts = (s.contacts || []).map((c: any) => {
+            if (!Array.isArray(c.tags) || c.tags.length === 0) return c;
+            const resolved = nextLabels.filter((tl: any) => c.tags.includes(tl.id));
+            return { ...c, conv_labels: resolved };
+          });
+          return { tenantLabels: nextLabels, contacts: updatedContacts };
+        });
+      })
       .subscribe((auxStatus) => {
         if (auxStatus === 'CHANNEL_ERROR') {
           console.warn('[Realtime Aux Channel] Canal secundário (contact_notes/appointments) indisponível; canal principal de mensagens permanece 100% ativo.');
@@ -11943,9 +12051,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
         (window as any).refreshGlobalActiveTasks();
       }
 
+      return dbNote;
     } catch (e) {
       console.error('[createInternalNote] Erro ao criar nota interna:', e);
       window.dispatchEvent(new CustomEvent('toast', { detail: { message: 'Erro ao salvar a anotação interna no banco de dados.', type: 'error' } }));
+      return null;
     }
   },
 

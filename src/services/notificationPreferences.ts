@@ -1,4 +1,10 @@
 import { supabase } from './supabase';
+import { playNotificationSound } from '../utils/AudioEngine';
+import {
+  PersonalSoundProfile,
+  SoundBusinessEventKey,
+  normalizePersonalSoundProfile
+} from '../utils/personalSoundEvents';
 
 export type NotificationEventType = 
   | 'new_message'          // Mensagem recebida em conversa do próprio operador
@@ -21,6 +27,7 @@ export interface ChannelPreferences {
   sound_enabled: boolean;
   push_enabled: boolean;
   sound_id: string;
+  personal_sound_profile?: PersonalSoundProfile;
 }
 
 export interface UserInboxNotificationPreference {
@@ -49,27 +56,260 @@ const DEFAULT_CHANNELS: ChannelPreferences = {
   sound_id: 'default'
 };
 
-const PREF_CACHE_KEY = 'user_inbox_notif_prefs_v1';
+const PREF_CACHE_PREFIX = 'user_inbox_notif_prefs_v2';
+const PERSONAL_SOUND_PREFIX = 'chatboot_personal_sound_v2';
+
+type SoundProfileListener = (profile: PersonalSoundProfile) => void;
+const soundProfileListeners = new Set<SoundProfileListener>();
+let lastSoundPlayedAt = 0;
 
 export function getCurrentUserIdentity() {
+  if (typeof window === 'undefined') return { email: '', userId: '', scopeKey: 'anon' };
   const email = (localStorage.getItem('current_user_email') || sessionStorage.getItem('current_user_email') || '').trim().toLowerCase();
   const userId = (localStorage.getItem('current_user_id') || sessionStorage.getItem('current_user_id') || email).trim();
-  return { email, userId };
+  const scopeKey = (email || userId || 'anon').replace(/[^a-z0-9@._-]/gi, '_');
+  return { email, userId, scopeKey };
+}
+
+function getScopedPrefCacheKey() {
+  const { scopeKey } = getCurrentUserIdentity();
+  return `${PREF_CACHE_PREFIX}_${scopeKey}`;
+}
+
+function getScopedPersonalSoundKey() {
+  const { scopeKey } = getCurrentUserIdentity();
+  return `${PERSONAL_SOUND_PREFIX}_${scopeKey}`;
+}
+
+export function subscribePersonalSoundProfile(listener: SoundProfileListener): () => void {
+  soundProfileListeners.add(listener);
+  return () => {
+    soundProfileListeners.delete(listener);
+  };
+}
+
+function notifyPersonalSoundListeners(profile: PersonalSoundProfile) {
+  soundProfileListeners.forEach((fn) => {
+    try {
+      fn(profile);
+    } catch (_) {}
+  });
+}
+
+export function getPersonalSoundProfile(): PersonalSoundProfile {
+  if (typeof window === 'undefined') return normalizePersonalSoundProfile(null);
+  try {
+    const key = getScopedPersonalSoundKey();
+    const raw = localStorage.getItem(key) || sessionStorage.getItem(key);
+    if (raw) {
+      return normalizePersonalSoundProfile(JSON.parse(raw));
+    }
+    // Fallback: verifica se já veio salvo dentro do mapa de preferências por caixa deste usuário
+    const inboxPrefs = getLocalNotificationPrefs();
+    const firstKey = Object.keys(inboxPrefs)[0];
+    if (firstKey && inboxPrefs[firstKey]?.channels?.personal_sound_profile) {
+      return normalizePersonalSoundProfile(inboxPrefs[firstKey].channels.personal_sound_profile);
+    }
+  } catch (_) {}
+  return normalizePersonalSoundProfile(null);
+}
+
+function persistPersonalSoundLocally(profile: PersonalSoundProfile) {
+  if (typeof window === 'undefined') return;
+  try {
+    const normalized = normalizePersonalSoundProfile(profile);
+    const key = getScopedPersonalSoundKey();
+    const str = JSON.stringify(normalized);
+    localStorage.setItem(key, str);
+    sessionStorage.setItem(key, str);
+    notifyPersonalSoundListeners(normalized);
+  } catch (_) {}
+}
+
+/**
+ * Salva a configuração sonora exclusiva do usuário logado (isolada por login/e-mail e sincronizada
+ * na nuvem via `supabase.auth.updateUser` + `user_inbox_notification_preferences` do próprio usuário).
+ */
+export async function savePersonalSoundProfile(
+  partialOrFullProfile: Partial<PersonalSoundProfile>,
+  tenantId?: string | null
+): Promise<PersonalSoundProfile> {
+  const current = getPersonalSoundProfile();
+  const merged = normalizePersonalSoundProfile({
+    ...current,
+    ...partialOrFullProfile,
+    event_sounds: {
+      ...current.event_sounds,
+      ...(partialOrFullProfile.event_sounds || {})
+    }
+  });
+
+  persistPersonalSoundLocally(merged);
+
+  const identity = getCurrentUserIdentity();
+  const activeTenantId =
+    tenantId ||
+    (typeof window !== 'undefined'
+      ? localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id')
+      : null);
+
+  // 1. Sincroniza no user_metadata da conta Supabase Auth do usuário logado (isolamento global por login)
+  try {
+    const { data: sessionRes } = await supabase.auth.getSession();
+    if (sessionRes?.session?.user) {
+      supabase.auth
+        .updateUser({
+          data: {
+            personal_sound_profile: merged
+          }
+        })
+        .catch(() => {});
+    }
+  } catch (_) {}
+
+  // 2. Sincroniza também nas linhas de preferências pessoais do usuário no tenant ativo
+  try {
+    if (activeTenantId && (identity.email || identity.userId)) {
+      const currentMap = getLocalNotificationPrefs();
+      let instanceIds = Object.keys(currentMap);
+      if (instanceIds.length === 0) {
+        const { data: instRows } = await supabase
+          .from('whatsapp_instances')
+          .select('id')
+          .eq('tenant_id', activeTenantId)
+          .limit(20);
+        instanceIds = (instRows || []).map((r: any) => r.id).filter(Boolean);
+      }
+
+      for (const instId of instanceIds) {
+        const existing = currentMap[instId] || {
+          tenant_id: activeTenantId,
+          user_id: identity.userId || identity.email,
+          user_email: identity.email || identity.userId,
+          instance_id: instId,
+          is_enabled: true,
+          event_types: { ...DEFAULT_EVENT_TYPES },
+          channels: { ...DEFAULT_CHANNELS }
+        };
+        const updatedRow: UserInboxNotificationPreference = {
+          ...existing,
+          channels: {
+            ...existing.channels,
+            sound_enabled: merged.master_sound_enabled,
+            sound_id: merged.event_sounds.active_chat_reply.sound_id,
+            personal_sound_profile: merged
+          }
+        };
+        currentMap[instId] = updatedRow;
+        await safeUpsertPreference({
+          tenant_id: activeTenantId,
+          user_id: identity.userId || identity.email,
+          user_email: identity.email || identity.userId,
+          instance_id: instId,
+          is_enabled: updatedRow.is_enabled,
+          event_types: updatedRow.event_types,
+          channels: updatedRow.channels,
+          updated_at: new Date().toISOString()
+        });
+      }
+      saveLocalNotificationPrefs(currentMap);
+    }
+  } catch (err) {
+    console.warn('[NotificationPreferences] Aviso ao sincronizar perfil sonoro pessoal no banco:', err);
+  }
+
+  return merged;
+}
+
+/**
+ * Hidrata na inicialização do app as preferências sonoras exclusivas do usuário logado.
+ */
+export async function hydratePersonalSoundProfileFromCloud(tenantId?: string | null): Promise<PersonalSoundProfile> {
+  const identity = getCurrentUserIdentity();
+  const key = getScopedPersonalSoundKey();
+  const hasLocalSaved = typeof window !== 'undefined' && Boolean(localStorage.getItem(key));
+
+  try {
+    if (tenantId && (identity.email || identity.userId)) {
+      const prefsMap = await fetchUserInboxNotificationPreferences(tenantId, identity.userId, identity.email);
+      const firstWithProfile = Object.values(prefsMap).find((p) => p?.channels?.personal_sound_profile);
+      if (firstWithProfile?.channels?.personal_sound_profile) {
+        const cloudProf = normalizePersonalSoundProfile(firstWithProfile.channels.personal_sound_profile);
+        if (!hasLocalSaved) {
+          persistPersonalSoundLocally(cloudProf);
+          return cloudProf;
+        }
+      }
+    }
+
+    const { data: sessionRes } = await supabase.auth.getSession();
+    const metaProf = sessionRes?.session?.user?.user_metadata?.personal_sound_profile;
+    if (metaProf && !hasLocalSaved) {
+      const normalizedMeta = normalizePersonalSoundProfile(metaProf);
+      persistPersonalSoundLocally(normalizedMeta);
+      return normalizedMeta;
+    }
+  } catch (_) {}
+
+  return getPersonalSoundProfile();
+}
+
+/**
+ * Dispara o sinal sonoro pessoal do usuário logado para um evento de negócio específico,
+ * respeitando silenciamento pessoal, silenciamento por caixa, foco da janela e ganho extra (Boost).
+ */
+export function playSoundForBusinessEvent(
+  eventKey: SoundBusinessEventKey,
+  options: {
+    instanceId?: string | null;
+    isCurrentActiveFocusedChat?: boolean;
+  } = {}
+): boolean {
+  const profile = getPersonalSoundProfile();
+  if (!profile.master_sound_enabled) return false;
+
+  if (profile.only_when_unfocused_or_other_chat && options.isCurrentActiveFocusedChat) {
+    return false;
+  }
+
+  // Respeita silenciamento individual da caixa de entrada para este usuário
+  if (options.instanceId) {
+    const currentMap = getLocalNotificationPrefs();
+    const instPref = currentMap[options.instanceId];
+    if (instPref && instPref.is_enabled === false) return false;
+  }
+
+  const rule = profile.event_sounds[eventKey];
+  if (!rule || !rule.enabled) return false;
+
+  // Cooldown anti-rajada (320ms) para evitar sobreposição estridente quando chegam 3 mensagens no mesmo segundo
+  const now = Date.now();
+  if (now - lastSoundPlayedAt < 320 && eventKey !== 'human_attention_urgent') {
+    return false;
+  }
+  lastSoundPlayedAt = now;
+
+  playNotificationSound(rule.sound_id, profile.volume_gain);
+  return true;
 }
 
 export function getLocalNotificationPrefs(): Record<string, UserInboxNotificationPreference> {
+  if (typeof window === 'undefined') return {};
   try {
-    const raw = localStorage.getItem(PREF_CACHE_KEY) || sessionStorage.getItem(PREF_CACHE_KEY);
+    const scopedKey = getScopedPrefCacheKey();
+    const raw = localStorage.getItem(scopedKey) || sessionStorage.getItem(scopedKey);
     if (raw) return JSON.parse(raw);
   } catch (e) {}
   return {};
 }
 
 export function saveLocalNotificationPrefs(prefsMap: Record<string, UserInboxNotificationPreference>) {
+  if (typeof window === 'undefined') return;
   try {
+    const scopedKey = getScopedPrefCacheKey();
     const str = JSON.stringify(prefsMap);
-    localStorage.setItem(PREF_CACHE_KEY, str);
-    sessionStorage.setItem(PREF_CACHE_KEY, str);
+    localStorage.setItem(scopedKey, str);
+    sessionStorage.setItem(scopedKey, str);
   } catch (e) {}
 }
 
@@ -138,21 +378,18 @@ async function safeUpsertPreference(payload: {
 }) {
   if (!payload.tenant_id || (!payload.user_email && !payload.user_id) || !payload.instance_id) return;
 
-  // 1. Tenta upsert primário usando onConflict por email
   const { error: err1 } = await supabase
     .from('user_inbox_notification_preferences')
     .upsert(payload, { onConflict: 'tenant_id,user_email,instance_id' });
 
   if (!err1) return;
 
-  // 2. Se ocorreu 409 Conflict por causa do índice user_id, tenta onConflict por user_id
   const { error: err2 } = await supabase
     .from('user_inbox_notification_preferences')
     .upsert(payload, { onConflict: 'tenant_id,user_id,instance_id' });
 
   if (!err2) return;
 
-  // 3. Fallback de resiliência: UPDATE direto caso ambos os índices já tenham registro antigo
   await supabase
     .from('user_inbox_notification_preferences')
     .update({
@@ -187,7 +424,7 @@ export async function toggleInboxNotification(
     instance_id: instanceId,
     is_enabled: true,
     event_types: { ...DEFAULT_EVENT_TYPES },
-    channels: { ...DEFAULT_CHANNELS }
+    channels: { ...DEFAULT_CHANNELS, personal_sound_profile: getPersonalSoundProfile() }
   };
 
   const updated: UserInboxNotificationPreference = {
@@ -238,7 +475,7 @@ export async function updateInboxEventTypePreference(
     instance_id: instanceId,
     is_enabled: true,
     event_types: { ...DEFAULT_EVENT_TYPES },
-    channels: { ...DEFAULT_CHANNELS }
+    channels: { ...DEFAULT_CHANNELS, personal_sound_profile: getPersonalSoundProfile() }
   };
 
   const updated: UserInboxNotificationPreference = {
@@ -277,21 +514,19 @@ export function shouldNotifyForEvent(
   eventType: NotificationEventType,
   channel: 'sound' | 'push' = 'sound'
 ): boolean {
+  if (channel === 'sound') {
+    const profile = getPersonalSoundProfile();
+    if (!profile.master_sound_enabled) return false;
+  }
+
   if (!instanceId) return true;
 
   const currentMap = getLocalNotificationPrefs();
   const pref = currentMap[instanceId];
 
-  // Se não há preferência salva ainda para esta caixa, o padrão é NOTIFICAR (true)
   if (!pref) return true;
-
-  // Se o master toggle da caixa para este usuário estiver desligado (false)
   if (pref.is_enabled === false) return false;
-
-  // Verifica o tipo de evento específico
   if (pref.event_types && pref.event_types[eventType] === false) return false;
-
-  // Verifica o canal (som vs push)
   if (channel === 'sound' && pref.channels && pref.channels.sound_enabled === false) return false;
   if (channel === 'push' && pref.channels && pref.channels.push_enabled === false) return false;
 

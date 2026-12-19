@@ -712,6 +712,149 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.9.6',
+    date: '2026-12-19',
+    summary:
+      'Avisos Sonoros Pessoais Multi-Eventos com Ganho Extra (Turbo +150%), Copiloto IA Multimodal em Anotação CRM (Texto/Imagem/Áudio -> RAG, Lançar Pedido & Retomar IA), Etiquetas Automáticas (Super Cliente & N Pedidos), Horários de Categorias GastroFood e Memória de Pedidos do Dia / Servidor v8.6.6 (v8.9.6)',
+    notes: [
+      {
+        id: 'v8-9-6-personal-sound-boost-multi-events',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Avisos Sonoros Pessoais Multi-Eventos com Ganho Extra (Alto +75% e Turbo +150%) Salvos por Login',
+        description:
+          'Novo sistema individual de alertas acústicos via Web Audio API com Compressor Dinâmico que permite aumentar o volume acima do padrão (até 250% sem distorção) ou silenciar em 1 clique exclusivamente no seu login, sem afetar outros usuários. Inclui 4 timbres distintos para reconhecer de ouvido mesmo trabalhando em outras telas: Novo Cliente na Fila, Cliente Já em Atendimento, Atenção Humana / Meus Tickets e Novo Pedido Confirmado.',
+        guide: {
+          moduleGroup: 'chat-header',
+          moduleLabel: 'Chat ao Vivo • Topo da Lista de Conversas & Perfil do Agente',
+          purpose:
+            'Permitir que cada operador configure individualmente o volume com ganho extra (Turbo +150%) ou silencie os alertas apenas no seu login, identificando imediatamente pelo timbre se entrou um cliente novo, resposta de cliente já em atendimento, chamado humano ou novo pedido.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. No topo da coluna da lista de conversas (ao lado do selo PROD e do botão de tema ☀️), clique no ícone de som "🔊"',
+            '3. Alternativa: Menu ⋮ ➔ Perfil do Agente ➔ Aba "Notificações"'
+          ],
+          howToTest: [
+            '1. Clique no ícone "🔊" no topo da lista de conversas em /chat.',
+            '2. Selecione a potência "Alto +75%" ou "Turbo +150%" e clique em "▶ Ouvir" em cada um dos 4 eventos (Novo Cliente, Em Atendimento, Atenção Humana e Novo Pedido).',
+            '3. Teste também o botão "Som Ligado / Silenciado" para confirmar o controle instantâneo exclusivo do seu login.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Barra Superior da Lista de Conversas',
+            contextElements: ['🟢 PROD', '☀️ Tema', '⋮ Mais Opções'],
+            targetButtonLabel: '🔊 Som Pessoal (MAX) 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra superior direita da coluna de conversas, exatamente entre o selo PROD e o botão de Tema (☀️)',
+            visualPreviewVariant: 'chat-header-modify'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (Testar Sons)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v8-9-6-multimodal-crm-copilot-rag-orders',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Copiloto IA Multimodal em "✏️ Anotação CRM" (Texto, Print e Voz para Ensinar RAG, Lançar Pedido e Retomar Atendimento)',
+        description:
+          'Dentro da aba interna "✏️ Anotação CRM", o atendente agora conversa de forma 100% privada com a Luna IA por texto, imagem/print (Ctrl+V ou anexo) e áudio gravado na hora para: (1) alimentar regras da casa na Base RAG exclusiva do restaurante, (2) pedir para a IA lançar no GastroFood o pedido do histórico da conversa e (3) comandar a retomada imediata de atendimentos pausados.',
+        guide: {
+          moduleGroup: 'chat-composer',
+          moduleLabel: 'Chat ao Vivo • Aba Anotação CRM ➔ Barra Copiloto Luna IA',
+          purpose:
+            'Permitir que o restaurante ensine regras operacionais por voz, print ou texto diretamente na Base RAG exclusiva da empresa, lance pedidos pendentes do histórico ou retome atendimentos pausados sem nunca enviar mensagens internas ao WhatsApp do cliente.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) ➔ Abra qualquer conversa',
+            '2. Acima do campo de mensagem, clique na aba "✏️ Anotação CRM"',
+            '3. Clique em "🤖 Falar c/ Luna IA" (ou nos atalhos rápidos "🧠 Ensinar Regra (RAG)", "🧾 Lançar Pedido da Conversa", "▶️ Continuar Atendimento" ou "🎤 Áudio IA")'
+          ],
+          howToTest: [
+            '1. Abra uma conversa em /chat e selecione a aba "✏️ Anotação CRM".',
+            '2. Clique em "🤖 Falar c/ Luna IA" (ou grave um áudio em "🎤 Áudio IA" explicando uma regra ou dúvida interna) e envie.',
+            '3. Veja a resposta assinada por "🤖 Luna Copiloto IA" aparecer como card interno na Anotação CRM sem enviar nada ao cliente.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Aba Anotação CRM',
+            contextElements: ['✏️ Anotação CRM', '🧠 Ensinar Regra (RAG)', '🧾 Lançar Pedido', '🎤 Áudio IA'],
+            targetButtonLabel: '🤖 Falar c/ Luna IA 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra superior interna da caixa de digitação ao selecionar a aba "✏️ Anotação CRM"',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Abrir Chat (Ver Copiloto em Anotação CRM)',
+            route: '/chat',
+            chatAction: 'highlight-composer'
+          }
+        }
+      },
+      {
+        id: 'v8-9-6-automatic-smart-contact-labels',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title:
+          'Etiquetas Inteligentes Automáticas nos Contatos e Conversas (Super Cliente, N Pedidos, Cliente VIP, Alto Ticket e Delivery/Retirada)',
+        description:
+          'Classificação automática e evolutiva dos contatos e cards de conversa conforme os pedidos realizados via IA ou cupons do PDV ("⭐ Segue seu pedido ⭐"): aplica e atualiza "Super Cliente" (>2 pedidos), contagem exata ("1 Pedido", "2 Pedidos", ..., "N Pedidos"), "Cliente VIP" (>=10 pedidos), "Alto Ticket" (>= R$ 500) e "Delivery"/"Retirada", preservando 100% das etiquetas manuais e exibindo filtro dedicado na tela de Contatos.',
+        guide: {
+          moduleGroup: 'baileys-hub-crm',
+          moduleLabel: 'Contatos (/contacts) & Lista de Conversas (/chat)',
+          purpose:
+            'Identificar instantaneamente a fidelidade, volume exato de pedidos e perfil de compra de cada cliente tanto na lista de conversas quanto na base de contatos, sem trabalho manual da equipe.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) para visualizar as pílulas coloridas nos cards de atendimento',
+            '2. Menu Lateral Esquerdo ➔ Contatos (/contacts) ➔ Filtro "Todas Etiquetas & Grupos" para filtrar por Super Cliente, Cliente VIP ou quantidade de pedidos'
+          ],
+          howToTest: [
+            '1. Acesse Menu Lateral ➔ Contatos (/contacts).',
+            '2. Abra o filtro "Todas Etiquetas & Grupos" e selecione "🏷️ Super Cliente" (ou clique diretamente sobre a etiqueta de um contato).',
+            '3. Confira os clientes listados com suas respectivas contagens de pedidos e etiquetas preservadas.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Base de Contatos (/contacts) & Lista de Conversas (/chat)',
+            contextElements: ['⭐ Super Cliente', 'teal 5 Pedidos', '💜 Cliente VIP'],
+            targetButtonLabel: '🏷️ Filtro Todas Etiquetas & Grupos 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra de filtros superior da tela de Contatos (/contacts) e pílulas automáticas nos cards do Chat',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Ver Contatos Etiquetados',
+            route: '/contacts'
+          }
+        }
+      },
+      {
+        id: 'v8-9-6-gastrofood-category-schedules-multi-tenant',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Sincronização Multi-Tenant em Tempo Real dos Horários e Pausas por Categoria do GastroFood',
+        description:
+          'A IA agora consulta dinamicamente os turnos por dia da semana de cada grupo/categoria cadastrados no GastroFood de cada restaurante (BnGrupo + ListaDisponibilidade + ValidateGroupsByDisponibility). Quando uma categoria encerra mais cedo que a loja (ex: Refeições até às 22h enquanto lanches seguem até 22h45), a IA informa o horário na primeira resposta e já sugere as categorias disponíveis, evitando montar pedidos bloqueados.',
+      },
+      {
+        id: 'v8-9-6-same-day-ongoing-order-context-awareness',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Consciência Completa de Pedidos Já Realizados no Dia (Cardápio Digital / PDV) Mesmo Após Ticket Resolvido',
+        description:
+          'Corrigida a perda de contexto quando o cliente fazia um pedido no Cardápio Digital (recebendo "⭐ Segue seu pedido ⭐"), o ticket era marcado como Resolvido e em seguida o cliente tirava uma dúvida sobre o prato pedido: a IA agora preserva integralmente a memória de todos os pedidos confirmados hoje e seus status (Em Preparo / Saiu para Entrega), respondendo sobre o pedido em andamento sem tentar montar ou vender novamente o mesmo item.',
+      }
+    ]
+  },
+  {
     version: '8.9.5',
     date: '2026-12-18',
     summary:

@@ -6,7 +6,9 @@ import wacallsRoutes from './wacalls.js';
 import voucherRoutes from './vouchers.js';
 import diagnosticsRoutes from './diagnostics.js';
 import crmApiRoutes from './crm-api.js';
+import crmCopilotRoutes from './crm-copilot.js';
 import cashReconciliationRoutes from './cash-reconciliation.js';
+import { backfillTenantContactAutoLabels } from '../automation-worker/contact-auto-labels.js';
 import systemLogger from '../system-logger.js';
 import { supabase } from '../supabase.js';
 import { getUrlInfo } from '@whiskeysockets/baileys';
@@ -36,6 +38,8 @@ router.use('/v1/vouchers', voucherRoutes);
 router.use('/v1', diagnosticsRoutes);
 router.use('/v1/crm', crmApiRoutes);
 router.use('/crm', crmApiRoutes);
+router.use('/v1/crm-copilot', crmCopilotRoutes);
+router.use('/crm-copilot', crmCopilotRoutes);
 router.use('/v1/cash-reconciliation', cashReconciliationRoutes);
 router.use('/cash-reconciliation', cashReconciliationRoutes);
 
@@ -78,6 +82,27 @@ const handleSyncContactProfile = async (req, res) => {
 
 router.post('/v1/contacts/:contactId/sync-profile', handleSyncContactProfile);
 router.post('/contacts/:contactId/sync-profile', handleSyncContactProfile);
+
+// Sincronização automática retroativa de etiquetas inteligentes (Super Cliente, N Pedidos, Cliente VIP, Alto Ticket, Delivery/Retirada)
+const handleBackfillAutoLabels = async (req, res) => {
+    try {
+        const tenantId = String(req.body?.tenantId || req.headers['x-tenant-id'] || '').trim();
+        if (!tenantId) {
+            return res.status(400).json({ success: false, error: 'tenantId é obrigatório.' });
+        }
+        const summary = await backfillTenantContactAutoLabels({
+            supabase,
+            tenantId,
+            limit: Math.min(1000, Math.max(50, Number(req.body?.limit || 500)))
+        });
+        return res.json({ success: true, ...summary });
+    } catch (err) {
+        console.error('[ContactAutoLabels] Erro no backfill do tenant:', err?.message || err);
+        return res.status(500).json({ success: false, error: err?.message || 'Erro ao sincronizar etiquetas automáticas.' });
+    }
+};
+router.post('/v1/contacts/auto-labels/sync', handleBackfillAutoLabels);
+router.post('/contacts/auto-labels/sync', handleBackfillAutoLabels);
 
 // Rota de link preview para contornar CORS no frontend e expor o resolvedor do Baileys
 router.get('/v1/utils/link-preview', async (req, res) => {
