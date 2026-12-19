@@ -1801,7 +1801,7 @@ export async function hybridRetrieveKnowledge({
         }
     }
 
-    // Inject canonical live-synced catalog chunks directly so high-volume logs never crowd official pricing
+    // Inject canonical curated/live-synced knowledge chunks directly so high-volume logs never crowd official sources
     try {
         const canonicalQuery = supabase
             .from('knowledge_chunks')
@@ -1809,16 +1809,19 @@ export async function hybridRetrieveKnowledge({
             .eq('tenant_id', tenantId);
         if (typeof canonicalQuery?.contains === 'function') {
             const { data: canonicalRows } = await canonicalQuery
-                .contains('metadata', { source: 'totem_pro_catalog_sync' })
-                .limit(40);
+                .contains('metadata', { canonical: true })
+                .limit(120);
             for (const cr of (canonicalRows || [])) {
+                if (cr.instance_id && safeInstanceId && cr.instance_id !== safeInstanceId) {
+                    continue;
+                }
                 const sim = cosineSimilarityVec(queryEmbedding, cr.embedding);
                 if (sim >= Math.max(0.18, vectorThreshold - 0.1)) {
                     directInboxPlaybookChunks.push({
                         id: cr.id,
                         document_id: cr.document_id,
                         instance_id: cr.instance_id ?? null,
-                        document_name: cr.metadata?.document_name || 'Catálogo Oficial Totem Pro',
+                        document_name: cr.metadata?.document_name || 'Base Oficial Canônica',
                         section: cr.metadata?.section_title || '',
                         content: cr.content,
                         metadata: cr.metadata || {},

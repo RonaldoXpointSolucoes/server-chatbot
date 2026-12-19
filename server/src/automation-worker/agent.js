@@ -96,7 +96,9 @@ import {
   isExplicitNonFoodCategory,
   resolveBotDomainCapabilities,
   buildBotRoutingPrompt,
-  resolveEffectiveInboxAiEnabled
+  resolveEffectiveInboxAiEnabled,
+  classifyTechCommercialIntent,
+  buildMultiSolutionSdrDirective
 } from './domain-capabilities.js';
 import {
   resolveTotemSiteBaseUrl,
@@ -117,7 +119,8 @@ import {
   createTotemVerificationLedger,
   validateTotemResponseAgainstLedger,
   buildFailClosedTotemFallback,
-  sanitizeTotemRagChunksForPrompt
+  sanitizeTotemRagChunksForPrompt,
+  extractMonetaryAmountsFromText
 } from './totem-price-firewall.js';
 import {
   formatAudioTranscriptForAi,
@@ -3386,10 +3389,22 @@ class AutomationWorker {
 
             const safeInboxInstanceId = isValidUuid(instanceId) ? instanceId : null;
             const effectiveTopK = safeInboxInstanceId ? 7 : 5;
+            const preRagHistoryBlob = Array.isArray(passedHistory)
+                ? passedHistory.map((h) => h?.parts?.[0]?.text || '').join(' ')
+                : '';
+            const techCommercialIntent = domainCaps.allowTotemProTools
+                ? classifyTechCommercialIntent(trimmedMsg, preRagHistoryBlob)
+                : null;
+            const broadTechRagExpansion =
+                techCommercialIntent === 'broad_solutions_discovery'
+                    ? ' ecossistema completo solucoes software ERP DataDivas GastroFood App Garcom Cardapio Digital KDS Gestor Delivery Totem PontoGestor 25 anos food service'
+                    : techCommercialIntent === 'software_erp_specific'
+                      ? ' software ERP DataDivas GastroFood App Garcom Cardapio Digital KDS Gestor Delivery planos integracoes iFood Stone Rede'
+                      : '';
             const rawSemanticMatches = await hybridRetrieveKnowledge({
                 supabase,
                 queryEmbedding,
-                queryText: `${trimmedMsg} ${expandedQueryText !== textMessage ? expandedQueryText : ''}`.trim().slice(0, 320),
+                queryText: `${trimmedMsg} ${expandedQueryText !== textMessage ? expandedQueryText : ''}${broadTechRagExpansion}`.trim().slice(0, 420),
                 tenantId,
                 agentId: botId || botSettings?.id || null,
                 instanceId: safeInboxInstanceId,
@@ -3816,25 +3831,40 @@ class AutomationWorker {
             basePrompt += storeStatusText;
 
             if (domainCaps.allowTotemProTools) {
-                basePrompt += `\n\n### INTEGRAÇÃO AO VIVO & DOMÍNIO COMPLETO DA API TOTEM PRO (${domainCaps.totemSiteUrl}) ###\n` +
-                              `- Você possui acesso direto às APIs de catálogo, variações peça-a-peça do kit, cálculo de frete por CEP, pré-cadastro de cliente, montagem de Carrinho Pronto multi-item (/montagem/CODIGO), emissão de Orçamento Oficial em PDF e geração de checkout PIX/Cartão 10x em ${domainCaps.totemSiteUrl}.\n` +
-                              `- COMPREENSÃO OBRIGATÓRIA DO CONFIGURADOR DO SITE (ETAPAS 1 A 6):\n` +
-                              `  1. Etapa 1 (Formato): Gabinete de Parede, Balcão ou Piso (MDF 15mm CNC).\n` +
-                              `  2. Etapa 2 (Cor): Branco TX (incluso), Preto TX ou Black & White (+ acréscimo de catálogo).\n` +
-                              `  3. Etapa 3 — A GRANDE DIFERENÇA (Modalidade):\n` +
-                              `     • OPÇÃO A ("Quero APENAS o Gabinete" — Furação Grátis + R$ 0,00): O cliente já tem ou comprará tela/impressora/leitor à parte. Selecionar monitor/impressora/leitor nesta opção gera APENAS o recorte/furação CNC grátis no MDF — NÃO acompanha monitor, computador nem impressora!\n` +
-                              `     • OPÇÃO B ("Quero Gabinete + Kit de Montagem"): Inclui o hardware ativo do kit selecionado. ATENÇÃO: Todo kit vai DESMONTADO por padrão (caixas lacradas + guia de montagem). Se o cliente quiser receber 100% MONTADO E TESTADO DE FÁBRICA (Plug & Play), deve adicionar o serviço opcional de Montagem Completa (consulte o valor ao vivo no catálogo).\n` +
-                              `     • Personalização Peça a Peça no Kit: Você pode montar ou ajustar o kit conforme a demanda do cliente usando 'itens_removidos_do_kit' em 'Gerar_configuracao_totem' ou 'Criar_carrinho_pronto_totem'.\n` +
-                              `- PROIBIÇÃO ABSOLUTA DE MANDAR O CLIENTE CONFERIR PREÇO NO SITE:\n` +
-                              `  • NUNCA peça para o cliente "entrar no configurador para conferir se o valor está certo" nem envie o link genérico da tela 1 quando você mesmo deve responder os valores validados pela API.\n` +
-                              `  • Os valores retornados pelas ferramentas ao vivo SÃO 100% oficiais e auditados: apresente-os com segurança, envie opcionalmente o Orçamento em PDF (\`Enviar_orcamento_pdf_totem\`) ou monte diretamente o Carrinho Pronto (\`Criar_carrinho_pronto_totem\`) com link de revisão/pagamento (/montagem/CODIGO — já pré-preenchido com o cadastro do cliente se você já tiver os dados via chat ou PDF!).\n` +
-                              `  • Se o cliente já enviou ficha cadastral, CNPJ/CPF ou CEP (inclusive por PDF!), chame \`Pre_cadastrar_cliente_totem\` e/ou informe \`cliente\` + \`endereco\` em \`Criar_carrinho_pronto_totem\`.\n` +
-                              `- FECHAMENTO NATURAL DA VENDA:\n` +
-                              `  • Após apresentar o orçamento validado (ou o Carrinho Pronto / PDF), conduza objetivamente perguntando se o cliente prefere fechar à vista no **PIX** ou parcelado no **Cartão (até 10x)** para concluir o pedido (\`Criar_pedido_totem\` ou checkout do carrinho pronto)!\n` +
-                              `- REGRA FAIL-CLOSED (BLOQUEIO AUTOMÁTICO ANTI-ALUCINAÇÃO DE PREÇO E PIX):\n` +
-                              `  • É TERMINANTEMENTE PROIBIDO inventar, estimar, somar de cabeça ou citar qualquer preço em R$ que NÃO tenha sido retornado literalmente por uma ferramenta Totem Pro NESTA CONVERSA ATUAL.\n` +
-                              `  • NUNCA divulgue chave PIX estática (CNPJ, Cora, UUID ou e-mail). Código PIX Copia-e-Cola só quando gerado oficialmente ao vivo via 'Criar_pedido_totem' ou 'Consultar_pedido_totem'.\n` +
-                              `  • Se o cliente enviar print do configurador/carrinho (${domainCaps.totemSiteUrl}), valide os itens do print via API, confirme montagem/desmontagem e conduza para CEP, prazo e fechamento PIX/Cartão!\n`;
+                const activeSessionHistBlob = activeSessionMsgs
+                    .map((m) => String(m?.text_content || ''))
+                    .join(' ');
+                const effectiveTechIntent = classifyTechCommercialIntent(trimmedMsg, activeSessionHistBlob);
+
+                basePrompt += buildMultiSolutionSdrDirective({
+                    intent: effectiveTechIntent,
+                    institutionalUrl: domainCaps.institutionalSiteUrl || 'https://xpointsolucoes.com.br',
+                    totemSiteUrl: domainCaps.totemSiteUrl
+                });
+
+                if (effectiveTechIntent === 'totem_hardware_specific') {
+                    basePrompt += `\n\n### INTEGRAÇÃO AO VIVO & DOMÍNIO COMPLETO DA API TOTEM PRO (${domainCaps.totemSiteUrl}) ###\n` +
+                                  `- Você possui acesso direto às APIs de catálogo, variações peça-a-peça do kit, cálculo de frete por CEP, pré-cadastro de cliente, montagem de Carrinho Pronto multi-item (/montagem/CODIGO), emissão de Orçamento Oficial em PDF e geração de checkout PIX/Cartão 10x em ${domainCaps.totemSiteUrl}.\n` +
+                                  `- COMPREENSÃO OBRIGATÓRIA DO CONFIGURADOR DO SITE (ETAPAS 1 A 6):\n` +
+                                  `  1. Etapa 1 (Formato): Gabinete de Parede, Balcão ou Piso (MDF 15mm CNC).\n` +
+                                  `  2. Etapa 2 (Cor): Branco TX (incluso), Preto TX ou Black & White (+ acréscimo de catálogo).\n` +
+                                  `  3. Etapa 3 — A GRANDE DIFERENÇA (Modalidade):\n` +
+                                  `     • OPÇÃO A ("Quero APENAS o Gabinete" — Furação Grátis + R$ 0,00): O cliente já tem ou comprará tela/impressora/leitor à parte. Selecionar monitor/impressora/leitor nesta opção gera APENAS o recorte/furação CNC grátis no MDF — NÃO acompanha monitor, computador nem impressora!\n` +
+                                  `     • OPÇÃO B ("Quero Gabinete + Kit de Montagem"): Inclui o hardware ativo do kit selecionado. ATENÇÃO: Todo kit vai DESMONTADO por padrão (caixas lacradas + guia de montagem). Se o cliente quiser receber 100% MONTADO E TESTADO DE FÁBRICA (Plug & Play), deve adicionar o serviço opcional de Montagem Completa (consulte o valor ao vivo no catálogo).\n` +
+                                  `     • Personalização Peça a Peça no Kit: Você pode montar ou ajustar o kit conforme a demanda do cliente usando 'itens_removidos_do_kit' em 'Gerar_configuracao_totem' ou 'Criar_carrinho_pronto_totem'.\n` +
+                                  `- PROIBIÇÃO ABSOLUTA DE MANDAR O CLIENTE CONFERIR PREÇO NO SITE:\n` +
+                                  `  • NUNCA peça para o cliente "entrar no configurador para conferir se o valor está certo" nem envie o link genérico da tela 1 quando você mesmo deve responder os valores validados pela API.\n` +
+                                  `  • Os valores retornados pelas ferramentas ao vivo SÃO 100% oficiais e auditados: apresente-os com segurança, envie opcionalmente o Orçamento em PDF (\`Enviar_orcamento_pdf_totem\`) ou monte diretamente o Carrinho Pronto (\`Criar_carrinho_pronto_totem\`) com link de revisão/pagamento (/montagem/CODIGO — já pré-preenchido com o cadastro do cliente se você já tiver os dados via chat ou PDF!).\n` +
+                                  `  • Se o cliente já enviou ficha cadastral, CNPJ/CPF ou CEP (inclusive por PDF!), chame \`Pre_cadastrar_cliente_totem\` e/ou informe \`cliente\` + \`endereco\` em \`Criar_carrinho_pronto_totem\`.\n` +
+                                  `- FECHAMENTO NATURAL DA VENDA:\n` +
+                                  `  • Após apresentar o orçamento validado (ou o Carrinho Pronto / PDF), conduza objetivamente perguntando se o cliente prefere fechar à vista no **PIX** ou parcelado no **Cartão (até 10x)** para concluir o pedido (\`Criar_pedido_totem\` ou checkout do carrinho pronto)!\n` +
+                                  `- REGRA FAIL-CLOSED (BLOQUEIO AUTOMÁTICO ANTI-ALUCINAÇÃO DE PREÇO E PIX):\n` +
+                                  `  • É TERMINANTEMENTE PROIBIDO inventar, estimar, somar de cabeça ou citar qualquer preço em R$ de gabinetes/totens que NÃO tenha sido retornado literalmente por uma ferramenta Totem Pro NESTA CONVERSA ATUAL.\n` +
+                                  `  • NUNCA divulgue chave PIX estática (CNPJ, Cora, UUID ou e-mail). Código PIX Copia-e-Cola só quando gerado oficialmente ao vivo via 'Criar_pedido_totem' ou 'Consultar_pedido_totem'.\n` +
+                                  `  • Se o cliente enviar print do configurador/carrinho (${domainCaps.totemSiteUrl}), valide os itens do print via API, confirme montagem/desmontagem e conduza para CEP, prazo e fechamento PIX/Cartão!\n`;
+                } else {
+                    basePrompt += `\n- NOTA SOBRE PREÇOS DE HARDWARE TOTEM PRO: Caso o cliente passe a pedir orçamento específico de gabinete/hardware de totem físico, consulte obrigatoriamente as ferramentas ao vivo do Totem Pro antes de informar qualquer valor de hardware e nunca divulgue chaves PIX estáticas.\n`;
+                }
             }
 
             // Memória Operacional da Empresa (vindas de /settings/account)
@@ -7069,9 +7099,13 @@ class AutomationWorker {
                         // Sem tools a chamar, extrai texto final
                         finalResponseText = response.text();
                         if (domainCaps.allowTotemProTools && finalResponseText) {
+                            const authorizedRecurringPlanCents = extractMonetaryAmountsFromText(
+                                String(companySettings?.pricingPlans || '')
+                            ).map((m) => m.cents);
                             const fwCheck = validateTotemResponseAgainstLedger({
                                 text: finalResponseText,
-                                ledger: totemLedger
+                                ledger: totemLedger,
+                                authorizedRecurringPlanCents
                             });
                             if (!fwCheck.ok && totemFirewallRetryCount < 2 && loopCount < MAX_LOOPS) {
                                 totemFirewallRetryCount += 1;

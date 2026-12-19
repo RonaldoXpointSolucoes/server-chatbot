@@ -94,13 +94,22 @@ export function resolveBotDomainCapabilities({
     hasOrderEndpoint
   );
 
-  const docUrl = String(bs.totem_site_url || cs.totem_site_url || cs.documentationLink || cs.siteUrl || '')
+  const totemExplicitUrl = String(bs.totem_site_url || cs.totem_site_url || '')
     .replace(/\/+$/, '')
     .trim();
+  const institutionalSiteUrl = String(cs.siteUrl || cs.documentationLink || '')
+    .replace(/\/+$/, '')
+    .trim();
+  const docUrl = totemExplicitUrl || institutionalSiteUrl;
   const rawBotEndpoints = Array.isArray(bs.enabled_endpoints) ? bs.enabled_endpoints : [];
-  const hasTotemSiteSignal = /totem\.xpoint/i.test(docUrl) || Boolean(bs.totem_pro_enabled || cs.totem_pro_enabled);
+  const hasTotemSiteSignal =
+    /totem\.xpoint/i.test(totemExplicitUrl) ||
+    /totem\.xpoint/i.test(institutionalSiteUrl) ||
+    Boolean(bs.totem_pro_enabled || cs.totem_pro_enabled);
   const allowTotemProTools = hasTotemSiteSignal || rawBotEndpoints.includes('totem_pro');
-  const totemSiteUrl = allowTotemProTools ? (docUrl || 'https://totem.xpointsolucoes.com.br') : docUrl;
+  const totemSiteUrl = allowTotemProTools
+    ? (totemExplicitUrl || (/totem\.xpoint/i.test(institutionalSiteUrl) ? institutionalSiteUrl : 'https://totem.xpointsolucoes.com.br'))
+    : docUrl;
   const explicitSelfServiceDisabled =
     bs.ai_24_7 === false ||
     bs.self_service_24_7 === false ||
@@ -124,8 +133,97 @@ export function resolveBotDomainCapabilities({
     shouldExcludeGastrofoodAutoHealRag: nonFoodCategory || (!hasFoodTenantSignals && !hasMenuEndpoint && !hasOrderEndpoint),
     is24x7SelfServiceAi,
     allowTotemProTools,
-    totemSiteUrl
+    totemSiteUrl,
+    institutionalSiteUrl: institutionalSiteUrl || ( /xpointsolucoes\.com\.br/i.test(totemSiteUrl) ? 'https://xpointsolucoes.com.br' : '' )
   };
+}
+
+/**
+ * Classifica a intenção comercial em empresas de Tecnologia Multi-Soluções (ex: X-Point Soluções):
+ * - `'totem_hardware_specific'`: cliente mencionou explicitamente totem, gabinete CNC, parede/balcão/piso, MDF, kit de montagem, `totem.xpointsolucoes.com.br`, etc.
+ * - `'software_erp_specific'`: cliente perguntou especificamente sobre sistemas, software, ERP, PDV, DataDivas, GastroFood, App Garçom, KDS, Cardápio Digital, delivery, iFood, fiscal/NF-e, ponto, comanda, balada, restaurante, pizzaria, açaiteria, etc.
+ * - `'broad_solutions_discovery'`: abertura ampla ("Vim pelo site e quero conhecer as soluções da X-Point", "Quais soluções vocês têm?", "Olá, quero conhecer a empresa") onde o SDR DEVE primeiro qualificar a dor, o tipo de operação e qual linha de solução o cliente busca.
+ */
+export function classifyTechCommercialIntent(textMessage = '', historyText = '') {
+  const normalize = (v) =>
+    String(v || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+
+  const msg = normalize(textMessage);
+  const hist = normalize(historyText);
+
+  const totemRegex =
+    /\b(totem|totens|gabinete|gabinetes|quiosque|mdf|madefibra|cnc|vesa|all-in-one|parede|balcao|piso|kit\s+de\s+montagem|totem\.xpoint|monte-seu-totem|\/montagem\/)\b/;
+  const softwareRegex =
+    /\b(software|softwares|sistema|sistemas|erp|pdv|frente\s+de\s+caixa|datadivas|data\s+divas|gastrofood|gastro\s+food|app\s+garcom|garcom|comanda|kds|gestor\s+de\s+pedidos|gestor\s+delivery|app\s+motoboy|motoboy|cardapio\s+digital|qr\s*code|painel\s+de\s+senha|gfood\s*nfe|nf-?e|nfc-?e|sat|fiscal|pontogestor|controle\s+de\s+ponto|financeiro\s+mobile|digital\s+influencer|ifood|stone|rede|tef|balada|casa\s+noturna|churrascaria|acaiteria|pizzaria|hamburgueria|lanchonete|padaria|cafeteria|fast\s*food|restaurante|bar\b|delivery)\b/;
+
+  if (totemRegex.test(msg)) {
+    return 'totem_hardware_specific';
+  }
+  if (softwareRegex.test(msg)) {
+    return 'software_erp_specific';
+  }
+  if (totemRegex.test(hist) && !/\b(conhecer\s+as\s+solucoes|vim\s+pelo\s+site|outras\s+solucoes)\b/.test(msg)) {
+    return 'totem_hardware_specific';
+  }
+  if (softwareRegex.test(hist)) {
+    return 'software_erp_specific';
+  }
+  return 'broad_solutions_discovery';
+}
+
+/**
+ * Gera a diretriz consultiva de SDR Multi-Soluções para empresas de tecnologia (como a X-Point Soluções),
+ * evitando que leads amplos ("Vim pelo site e quero conhecer as soluções") recebam respostas engessadas
+ * apenas de gabinetes MDF de totem sem antes qualificar o negócio e a dor do cliente.
+ */
+export function buildMultiSolutionSdrDirective({
+  intent = 'broad_solutions_discovery',
+  institutionalUrl = 'https://xpointsolucoes.com.br',
+  totemSiteUrl = 'https://totem.xpointsolucoes.com.br'
+} = {}) {
+  const cleanSite = String(institutionalUrl || 'https://xpointsolucoes.com.br').replace(/\/+$/, '');
+  const cleanTotem = String(totemSiteUrl || 'https://totem.xpointsolucoes.com.br').replace(/\/+$/, '');
+
+  if (intent === 'totem_hardware_specific') {
+    return (
+      `\n\n### 🎯 FOCO IDENTIFICADO DO LEAD: TOTEM DE AUTOATENDIMENTO / HARDWARE TOTEM PRO ###\n` +
+      `- O cliente já demonstrou interesse específico em Totem de Autoatendimento / Gabinete CNC (${cleanTotem}).\n` +
+      `- Nota importante: caso o cliente seja do ramo de alimentação (restaurante, fast food, açaiteria, pizzaria, bar/balada, etc.) e também precise do **Software de Autoatendimento + ERP DataDivas / KDS / TEF**, lembre que a X-Point (+25 anos no mercado, ${cleanSite}/) fornece tanto o hardware (gabinete/kit) quanto o ecossistema completo de software integrado!\n`
+    );
+  }
+
+  if (intent === 'software_erp_specific') {
+    return (
+      `\n\n### 🎯 POSTURA OBRIGATÓRIA DE SDR & CONSULTOR DE TECNOLOGIA (SOFTWARE & AUTOMAÇÃO FOOD SERVICE — +25 ANOS) ###\n` +
+      `- A X-Point Soluções Tecnológicas (${cleanSite}/) possui **mais de 25 anos de mercado** construindo um dos ecossistemas de software e automação mais completos do Brasil para negócios de alimentação (fast food, restaurantes, hamburguerias, pizzarias, churrascarias, bares, baladas/casas noturnas, açaiterias, padarias, cafeterias, dark kitchens e redes).\n` +
+      `- **COMO CONDUZIR ESTA RESPOSTA**:\n` +
+      `  1. Responda diretamente sobre os softwares/módulos aplicáveis ao cenário do cliente usando a **Base RAG oficial da X-Point** (ERP DataDivas completo com PDV/Mesa/Comanda/Delivery/Estoque/Fiscal, App Garçom integrado às maquininhas SmartPOS Stone e Rede, Cardápio Digital QR Code & Delivery, GastroFood app próprio sem comissão, KDS Gestor de Pedidos com narração por voz na cozinha, Gestor Delivery + App Motoboy com PIX e rotas, Painel de Senha na TV, Totem de Autoatendimento, Financeiro Mobile, GFood NF-e, PontoGestor, Digital Influencer e Automação de WhatsApp com IA).\n` +
+      `  2. Compartilhe o link oficial do nosso portal de soluções em linha destacada para o cliente explorar os detalhes:\n     🌐 ${cleanSite}/\n` +
+      `  3. Faça **1 ou 2 perguntas consultivas de SDR** para entender a operação e a principal dor dele hoje (ex: formato de atendimento — salão/mesa, balcão/fast food, comanda/balada ou delivery — e qual gargalo ele mais quer resolver agora, ou se deseja agendar uma demonstração gratuita com especialista).\n` +
+      `  4. **PROIBIÇÃO**: NÃO despeje perguntas sobre "gabinete em MDF 15mm Parede/Balcão/Piso" a menos que o cliente peça orçamento específico de gabinete/hardware de totem!\n`
+    );
+  }
+
+  return (
+    `\n\n### 🚨 POSTURA OBRIGATÓRIA DE SDR CONSULTIVO MULTI-SOLUÇÕES (ABERTURA AMPLA / LEAD VINDO DO SITE) ###\n` +
+    `- O cliente enviou uma mensagem ampla querendo conhecer as soluções da X-Point (ex: *"Vim pelo site e quero conhecer as soluções da X-Point"*). Ele **AINDA NÃO DISSE** se busca **Software/ERP**, **Automação de Atendimento/Delivery**, **Totem de Autoatendimento** ou **Serviços/Implantação Completa**!\n` +
+    `- **QUEM SOMOS**: A X-Point Soluções Tecnológicas tem **mais de 25 anos de experiência** desenvolvendo soluções completas de software e automação de última geração para todo o setor de alimentação (**vendeu alimento, temos a automação ideal**: restaurantes, fast food, hamburguerias, pizzarias, churrascarias, bares, baladas/casas noturnas, açaiterias, padarias, cafeterias e delivery), além da linha própria de Totens de Autoatendimento.\n` +
+    `- **PROIBIÇÃO ESTRITA NESTE PRIMEIRO CONTATO AMPLO**:\n` +
+    `  • **JAMAIS** assuma que o cliente quer apenas gabinete de totem em MDF CNC!\n` +
+    `  • **É TERMINANTEMENTE PROIBIDO** perguntar logo de cara *"Parede, Balcão ou Piso?"* ou *"Apenas o gabinete CNC vs Kit de montagem?"* sem antes descobrir o que ele procura!\n` +
+    `- **ROTEIRO EXATO DE SDR DE ALTA PERFORMANCE NESTA MENSAGEM**:\n` +
+    `  1. Dê boas-vindas calorosas pelo primeiro nome e posicione brevemente nossa autoridade (+25 anos automatizando operações de alimentação e varejo de ponta a ponta).\n` +
+    `  2. Apresente em **visão executiva enxuta (3 a 4 bullets curtos)** nossas frentes para ele se localizar rapidamente:\n` +
+    `     • **Software de Gestão, PDV & ERP Completo (DataDivas)**: frente de caixa, mesas/comandas, estoque, financeiro e fiscal (NFC-e/NF-e);\n` +
+    `     • **Operação de Salão, Cozinha & Balada**: App Garçom (inclusive direto nas maquininhas Stone/Rede), Cardápio Digital QR Code, KDS Cozinha com narração por voz e Painel de Senha na TV;\n` +
+    `     • **Delivery Próprio & Integrações**: app/loja própria sem comissão (GastroFood), Gestor Delivery, App Motoboy com PIX/rotas e integração nativa com iFood, Rappi, Lalamove e TEF;\n` +
+    `     • **Totens de Autoatendimento & IA no WhatsApp**: software + totens completos (Parede, Balcão e Piso) e atendimento automatizado com IA.\n` +
+    `  3. Envie o link oficial do nosso site institucional em uma linha isolada para ele conhecer o portfólio completo:\n     🌐 ${cleanSite}/\n` +
+    `  4. Conclua com **uma qualificação consultiva leve e direta de SDR**: pergunte **qual é o tipo/segmento do negócio dele** (restaurante, fast food, balada, churrascaria, açaiteria, outro segmento...) e **qual frente ou principal dor ele busca resolver agora** (sistema/software de gestão e delivery, totem de autoatendimento ou automação completa da operação)!\n`
+  );
 }
 
 /**
@@ -161,13 +259,13 @@ export function buildBotRoutingPrompt({
 
   const routingRules = hasB2BCommercialRoles
     ? [
-        'Regras fundamentais de roteamento (Autoatendimento Comercial B2B / Totem Pro 24/7):',
-        '1. Primeiro Contato / Saudação Inicial Genérica: Mensagens APENAS de cumprimento ("olá", "oi", "bom dia", "boa noite", "tudo bem?") sem pergunta direta de preço/produto/foto/pedido devem ir para o Qualificador de Leads / SDR (ou Recepção).',
-        '2. Preços, Dúvidas de Opções / Configuração ("estou confuso", "qual escolher"), Customização de Kit Peça a Peça, Prints do Configurador/Carrinho do Site, Fotos de Anúncio/Equipamento, Recomendação Técnica, Catálogo, Frete por CEP e Fechamento (PIX/Cartão): Mensagens perguntando valores ("quanto custa o gabinete", "valor do totem", "quais modelos", "frete para CEP", "quero comprar", "gerar link", "fazer pedido"), relatando dúvida/confusão entre opções ("são tantas opções que estou confuso", "qual ideal para clínica/loja"), pedindo alteração de peças do kit ("sem impressora", "montado vs desmontado"), enviando print/foto de configuração ou carrinho do nosso site oficial (totem.xpointsolucoes.com.br, "Kit de Montagem", "Total Atual", "Adicionar ao Carrinho") — MESMO acompanhadas de saudação automática do site — ou print de anúncio (Mercado Livre) ou foto de equipamento/tela touch devem ir OBRIGATORIAMENTE para o Closer de Vendas (Vendas & Orçamentos), mesmo fora do horário comercial presencial.',
+        'Regras fundamentais de roteamento (Autoatendimento Comercial B2B — Software Food Service +25 Anos & Totem Pro 24/7):',
+        '1. Primeiro Contato Amplo ("Vim pelo site e quero conhecer as soluções da X-Point", "Quais soluções/sistemas vocês têm?"), Saudação Inicial ou Descoberta de Software/ERP/Restaurante/Delivery/Balada: Mensagens amplas vindas do site institucional (xpointsolucoes.com.br), cumprimentos iniciais ou perguntas sobre sistemas de gestão, ERP DataDivas, PDV, App Garçom, Cardápio Digital, GastroFood, KDS Cozinha, Gestor Delivery, App Motoboy, Fiscal/NF-e, PontoGestor ou automação para restaurante/fast food/balada/churrascaria/açaiteria (SEM pedir orçamento específico de gabinete/totem físico) devem ir OBRIGATORIAMENTE para o Qualificador de Leads / SDR.',
+        '2. Orçamento e Configuração Específica de TOTEM FÍSICO / GABINETE CNC (Totem Pro): Mensagens que mencionem EXPLICITAMENTE totem de autoatendimento físico, gabinete (Parede, Balcão, Piso), MDF/CNC, kit de montagem com tela/impressora, frete por CEP de totem, prints do configurador/carrinho (totem.xpointsolucoes.com.br, "Kit de Montagem", "Total Atual") ou fechamento PIX/Cartão de totem devem ir para o Closer de Vendas.',
         '3. Objeções, Negociação de Valor, Indecisão ou Follow-up: Mensagens questionando custo, pedindo condição especial, desconto ou retomando proposta ("tá caro", "vou pensar", "consigo só o gabinete?", "tem 50%+50%?") devem ir para o Recuperador de Propostas Comerciais.',
-        '4. Agendamento de Reunião Técnica / Visita ao Showroom: Mensagens pedindo reunião por vídeo/Google Meet ou visita presencial à fábrica devem ir para o Agendador de Reuniões Comerciais.',
-        '5. Pós-Venda, Rastreamento, Montagem, Drivers/Windows, Garantia ou Pedido Existente: Mensagens de quem já comprou ou pede rastreio/status do pedido/suporte técnico devem ir para o Encantador de Clientes (Pós-Venda).',
-        '6. Continuidade de Fluxo Ativo: Respostas curtas com dados solicitados (CEP, cor, modelo, CNPJ/CPF, e-mail, forma de pagamento) devem permanecer no especialista que estava conduzindo a última resposta no histórico.'
+        '4. Agendamento de Demonstração / Reunião Técnica / Visita ao Showroom: Mensagens pedindo demonstração do sistema, reunião por vídeo/Google Meet ou visita presencial à sede/showroom devem ir para o Agendador de Reuniões Comerciais.',
+        '5. Pós-Venda, Rastreamento, Montagem, Drivers/Windows, Garantia ou Suporte a Cliente Ativo: Mensagens de quem já é cliente ou comprou totem/sistema e pede rastreio/status do pedido/suporte técnico devem ir para o Encantador de Clientes (Pós-Venda).',
+        '6. Continuidade de Fluxo Ativo: Respostas curtas respondendo à qualificação do SDR (ex: informando o segmento do restaurante ou qual software procura) permanecem no Qualificador de Leads / SDR; se o lead responder que quer especificamente cotar Totem/Gabinete físico, avance para o Closer de Vendas.'
       ].join('\n')
     : [
         'Regras fundamentais e estritas de roteamento:',

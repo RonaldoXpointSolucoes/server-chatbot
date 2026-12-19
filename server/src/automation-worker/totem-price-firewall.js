@@ -334,7 +334,11 @@ export function createTotemVerificationLedger() {
   };
 }
 
-export function validateTotemResponseAgainstLedger({ text, ledger }) {
+export function validateTotemResponseAgainstLedger({
+  text,
+  ledger,
+  authorizedRecurringPlanCents = []
+}) {
   const safeText = String(text || '');
   const extractedAmounts = extractMonetaryAmountsFromText(safeText);
   const extractedPix = extractPixReferencesFromText(safeText);
@@ -342,26 +346,42 @@ export function validateTotemResponseAgainstLedger({ text, ledger }) {
   const unverifiedAmountsCents = [];
   const unverifiedPixStrings = [];
 
+  const normText = normalizeAsciiLower(safeText);
+  const hasMonthlySaasContext =
+    /(?:\/mes\b|por\s+mes\b|mensal|mensalidade|plano\s+basico|plano\s+intermediario|plano\s+premium|\berp\b|\bdatadivas\b)/.test(normText) &&
+    !/(?:gabinete|mdf|madefibra|router\s+cnc|frete\s+pac|frete\s+sedex)/.test(normText);
+  const recurringPlanSet = new Set(
+    (Array.isArray(authorizedRecurringPlanCents) ? authorizedRecurringPlanCents : [])
+      .map((v) => Number(v))
+      .filter((v) => Number.isFinite(v) && v > 0)
+  );
+
   if (extractedAmounts.length > 0) {
-    if (!ledger || ledger.verifiedLiveCalls === 0) {
-      violations.push({
-        code: 'NO_LIVE_PRICE_VALIDATION',
-        detail: `Resposta informou valores (${extractedAmounts.map((a) => a.raw).join(', ')}) sem nenhuma consulta validada na base/API ao vivo neste turno.`
-      });
-      for (const a of extractedAmounts) {
-        unverifiedAmountsCents.push(a.cents);
-      }
-    } else {
-      for (const a of extractedAmounts) {
-        if (!ledger.allowedCents.has(a.cents)) {
+    const amountsRequiringTotemLedger = extractedAmounts.filter(
+      (a) => !(hasMonthlySaasContext && recurringPlanSet.has(a.cents))
+    );
+
+    if (amountsRequiringTotemLedger.length > 0) {
+      if (!ledger || ledger.verifiedLiveCalls === 0) {
+        violations.push({
+          code: 'NO_LIVE_PRICE_VALIDATION',
+          detail: `Resposta informou valores (${amountsRequiringTotemLedger.map((a) => a.raw).join(', ')}) sem nenhuma consulta validada na base/API ao vivo neste turno.`
+        });
+        for (const a of amountsRequiringTotemLedger) {
           unverifiedAmountsCents.push(a.cents);
         }
-      }
-      if (unverifiedAmountsCents.length > 0) {
-        violations.push({
-          code: 'UNVERIFIED_PRICE_AMOUNT',
-          detail: `Valores não conferem com o retorno oficial da API ao vivo neste turno: ${unverifiedAmountsCents.map((c) => `R$ ${(c / 100).toFixed(2)}`).join(', ')}.`
-        });
+      } else {
+        for (const a of amountsRequiringTotemLedger) {
+          if (!ledger.allowedCents.has(a.cents)) {
+            unverifiedAmountsCents.push(a.cents);
+          }
+        }
+        if (unverifiedAmountsCents.length > 0) {
+          violations.push({
+            code: 'UNVERIFIED_PRICE_AMOUNT',
+            detail: `Valores não conferem com o retorno oficial da API ao vivo neste turno: ${unverifiedAmountsCents.map((c) => `R$ ${(c / 100).toFixed(2)}`).join(', ')}.`
+          });
+        }
       }
     }
   }
@@ -434,7 +454,7 @@ const OBNOXIOUS_RAG_PATTERNS = [
   /\bvaga\s+de\s+gar[çc]om\b/i,
   /\bsal[áa]rio\s+bruto\b/i,
   /\bvendedor\(a\).*(?:sal[áa]rio|venda)/i,
-  /\bdatadivas\b/i,
+  /Segue\s+seu\s+pedido[\s\S]*?-DataDivas/i,
   /\bligeirinho\s+bebidas\b/i,
   /\baitek\s+24\b/i,
   /\baitek\s+27\b/i,
@@ -450,16 +470,18 @@ export function sanitizeTotemRagChunksForPrompt(chunks = []) {
   for (const chunk of chunks) {
     const rawContent = String(chunk?.content || '');
     if (!rawContent.trim()) continue;
-    if (OBNOXIOUS_RAG_PATTERNS.some((re) => re.test(rawContent))) {
-      continue;
-    }
 
     const isCanonicalCatalog =
       chunk?.metadata?.source === 'totem_pro_catalog_sync' ||
+      chunk?.metadata?.source === 'xpoint_official_website_rag' ||
       chunk?.metadata?.canonical === true;
 
     if (isCanonicalCatalog) {
       out.push(chunk);
+      continue;
+    }
+
+    if (OBNOXIOUS_RAG_PATTERNS.some((re) => re.test(rawContent))) {
       continue;
     }
 
