@@ -722,6 +722,10 @@ async function runMigrations() {
           ALTER TABLE cardapio_produtos ADD COLUMN IF NOT EXISTS codigo text;
           ALTER TABLE cardapio_produtos ADD COLUMN IF NOT EXISTS codigo_pdv text;
           ALTER TABLE cardapio_produtos ADD COLUMN IF NOT EXISTS tem_passos boolean DEFAULT false;
+          -- Promoções GastroFood (BnProduto.PrecoPromocao): "price" continua sendo o preço BASE (preco_original)
+          ALTER TABLE cardapio_produtos ADD COLUMN IF NOT EXISTS preco_original numeric;
+          ALTER TABLE cardapio_produtos ADD COLUMN IF NOT EXISTS preco_promocional numeric;
+          ALTER TABLE cardapio_produtos ADD COLUMN IF NOT EXISTS promo_sync_at timestamp with time zone;
           ALTER TABLE cardapio_produtos ENABLE ROW LEVEL SECURITY;
           DROP POLICY IF EXISTS "Permitir tudo em cardapio_produtos" ON cardapio_produtos;
           CREATE POLICY "Permitir tudo em cardapio_produtos" ON cardapio_produtos FOR ALL USING (true) WITH CHECK (true);

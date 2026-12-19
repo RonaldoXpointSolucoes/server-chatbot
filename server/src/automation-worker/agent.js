@@ -41,8 +41,25 @@ import {
   sanitizeOfficialGastrofoodFinalizePayload,
   compactGastrofoodPayloadForVarcharRetry,
   resolveAndNormalizeGastrofoodOrder,
-  toSafeGastrofoodNumber
+  toSafeGastrofoodNumber,
+  buildGastrofoodPriceText,
+  formatGastrofoodRagPriceLine,
+  extractGastrofoodProductUuidFromUrlOrText,
+  extractAllGastrofoodProductUuidsFromText
 } from './gastrofood-menu-helper.js';
+import {
+  fetchGastrofoodActivePromotions,
+  applyGastrofoodPromotionOverlayToCache,
+  seedGastrofoodBasePrices,
+  detectGastrofoodPriceContestation,
+  verifyGastrofoodLivePrice,
+  buildGastrofoodLivePromoVerificationNote,
+  persistGastrofoodPromotionSnapshot,
+  resolveGastrofoodStoreId,
+  arePromoColumnsAvailable,
+  markPromoColumnsUnavailable,
+  isMissingColumnError
+} from './gastrofood-promotions.js';
 import {
   buildOrderReviewPrinterMessage,
   buildOrderFailurePrinterMessage,
@@ -752,7 +769,8 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
         codigo_pdv: (productMeta?.codigo_pdv || product.codigo_pdv || '').trim() || null,
         name: product.name || productMeta?.name || 'Produto',
         description: product.description ?? null,
-        price: Number(product.price ?? productMeta?.price ?? 0),
+        // `cardapio_produtos.price` = SEMPRE o preço BASE (preco_original); a promoção vive no overlay em memória.
+        price: Number(product.preco_original ?? productMeta?.preco_original ?? product.price ?? productMeta?.price ?? 0),
         image: product.image ?? null,
         ativo: shouldKeep,
         tem_passos: hasSteps
@@ -771,6 +789,25 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
     if (productMeta?.mostrar_delivery !== undefined) product.MostrarDelivery = productMeta.mostrar_delivery;
     product.ativo = shouldKeep;
     product.tem_passos = hasSteps;
+
+    // ProdutoComPassos devolve `PrecoPromocao` ao vivo: atualiza o overlay de promoções do tenant imediatamente
+    // (ativação OU encerramento) sem esperar o TTL nem o GetCardapioCompleto.
+    if (productMeta && tenantId) {
+        try {
+            const promoRecord = gastrofoodCache.upsertPromotionEntry(
+                tenantId,
+                product.id,
+                productMeta.em_promocao
+                    ? { productId: String(product.id).toUpperCase(), name: product.name || productMeta.name, basePrice: productMeta.preco_original, promoPrice: productMeta.preco_promocional }
+                    : null
+            );
+            if (promoRecord && cache) {
+                applyGastrofoodPromotionOverlayToCache(cache, { promoMap: promoRecord.map, version: promoRecord.version, source: 'live_product_steps' });
+            } else if (promoRecord) {
+                reapplyKnownPromotionsToTenantCaches(tenantId, { promoMap: promoRecord.map, version: promoRecord.version, source: 'live_product_steps' });
+            }
+        } catch (_) {}
+    }
 
     if (hasSteps) {
         if (normId) {
@@ -817,7 +854,7 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
                         codigo: opt.codigo || null,
                         codigo_pdv: opt.codigo_pdv || null,
                         descricao: opt.descricao,
-                        preco: opt.preco,
+                        preco: opt.preco_original ?? opt.preco,
                         imagem: opt.imagem || null,
                         ordem: opt.ordem ?? 0,
                         ativo: true
@@ -861,7 +898,88 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
     return passos;
 }
 
-async function getOrUpdateCardapioCache(tenantId, companySettings, botSettings) {
+/**
+ * Aplica (ou reaplica) o overlay de promoções ao vivo do GastroFood (BnProduto.PrecoPromocao) sobre o cache de
+ * cardápio em memória. TTL curto próprio (GASTROFOOD_PROMO_TTL_SECONDS, padrão 90s), independente da trava de 60 min
+ * do GetCardapioCompleto. Nunca lança erro: em falha de rede mantém o último mapa conhecido (ou preço base).
+ * `cardapio_produtos.price` no Supabase permanece SEMPRE o preço base (preco_original).
+ */
+async function ensureGastrofoodPromoOverlay(tenantId, companySettings, cache, { bypassCache = false } = {}) {
+    if (!cache || !Array.isArray(cache.produtos) || cache.produtos.length === 0) return cache;
+    if (!resolveGastrofoodStoreId(companySettings)) return cache;
+    try {
+        const promoResult = await fetchGastrofoodActivePromotions(companySettings, {
+            tenantId,
+            bypassCache,
+            logFn: logGastrofoodCall,
+            defaultToken: GASTROFOOD_DEFAULT_TOKEN
+        });
+        applyGastrofoodPromotionOverlayToCache(cache, promoResult);
+        if (promoResult.ok && promoResult.source === 'live_batch' && promoResult.changed) {
+            persistGastrofoodPromotionSnapshot({
+                supabase,
+                tenantId,
+                promoMap: promoResult.promoMap,
+                catalogProducts: cache.produtos
+            }).catch(() => {});
+        }
+    } catch (err) {
+        console.warn(`[GastrofoodPromotions] Overlay de promoções ignorado para ${tenantId}:`, err?.message);
+    }
+    return cache;
+}
+
+/**
+ * Reaplica o mapa de promoções já conhecido do tenant em TODOS os caches de cardápio em memória (todas as chaves de bot).
+ */
+function reapplyKnownPromotionsToTenantCaches(tenantId, promoResult) {
+    if (!tenantId || !promoResult) return;
+    for (const [key, cachedValue] of cardapioInMemoryCache.entries()) {
+        if (String(key).startsWith(`${tenantId}_`)) {
+            applyGastrofoodPromotionOverlayToCache(cachedValue, promoResult);
+        }
+    }
+}
+
+async function getOrUpdateCardapioCache(tenantId, companySettings, botSettings, { bypassPromoCache = false } = {}) {
+    const cache = await getOrUpdateCardapioCacheBase(tenantId, companySettings, botSettings);
+    return ensureGastrofoodPromoOverlay(tenantId, companySettings, cache, { bypassCache: bypassPromoCache });
+}
+
+/**
+ * Força a atualização AO VIVO das promoções do tenant (lote com bypass de cache + verificação por UUID de produto),
+ * reaplicando o overlay imediatamente em todos os caches de cardápio em memória do tenant. Nunca lança erro.
+ */
+async function refreshGastrofoodPromotionsLive(tenantId, companySettings, { productIds = [] } = {}) {
+    const verifiedAt = new Date().toISOString();
+    if (!resolveGastrofoodStoreId(companySettings)) {
+        return { batch: null, productChecks: [], verifiedAt, skipped: true };
+    }
+    const batch = await fetchGastrofoodActivePromotions(companySettings, {
+        tenantId,
+        bypassCache: true,
+        logFn: logGastrofoodCall,
+        defaultToken: GASTROFOOD_DEFAULT_TOKEN
+    });
+    const productChecks = [];
+    for (const pid of [...new Set((productIds || []).filter(Boolean))].slice(0, 3)) {
+        const check = await fetchGastrofoodActivePromotions(companySettings, {
+            tenantId,
+            productId: pid,
+            logFn: logGastrofoodCall,
+            defaultToken: GASTROFOOD_DEFAULT_TOKEN
+        });
+        productChecks.push({ ...check, productId: check.productId || extractGastrofoodProductUuidFromUrlOrText(pid) || pid });
+    }
+    const latestRecord = gastrofoodCache.getPromotions(tenantId);
+    const promoResult = latestRecord
+        ? { promoMap: latestRecord.map, version: latestRecord.version, source: batch?.source || 'live' }
+        : batch;
+    reapplyKnownPromotionsToTenantCaches(tenantId, promoResult);
+    return { batch, productChecks, verifiedAt, skipped: false };
+}
+
+async function getOrUpdateCardapioCacheBase(tenantId, companySettings, botSettings) {
     return tenantStorage.run(tenantId, async () => {
         const now = Date.now();
         const configuredMenuLink = String(companySettings?.link_cardapio || '').trim();
@@ -924,7 +1042,7 @@ async function getOrUpdateCardapioCache(tenantId, companySettings, botSettings) 
                 ]);
                     
                 cache = {
-                    produtos: dbProdutos,
+                    produtos: seedGastrofoodBasePrices(dbProdutos),
                     grupos: dbGrupos || [],
                     adicionais: passosMap,
                     timestamp: now,
@@ -1104,7 +1222,7 @@ async function getOrUpdateCardapioCache(tenantId, companySettings, botSettings) 
                         const passosMap = await loadTenantPassosMap(tenantId);
                         
                         cache = {
-                            produtos: mappedProdutos,
+                            produtos: seedGastrofoodBasePrices(mappedProdutos),
                             grupos: mappedGrupos,
                             adicionais: passosMap,
                             timestamp: now,
@@ -1175,7 +1293,7 @@ async function getOrUpdateCardapioCache(tenantId, companySettings, botSettings) 
                 ]);
                     
                 cache = {
-                    produtos: dbProdutos,
+                    produtos: seedGastrofoodBasePrices(dbProdutos),
                     grupos: dbGrupos || [],
                     adicionais: passosMap,
                     timestamp: now,
@@ -1252,23 +1370,35 @@ async function autoHealAndIndexCardapio(tenantId, companySettings, data) {
     }
     
     // 2. Salvar produtos ativos no Supabase ANTES dos passos (preservando itens preço=0 que têm passos para evitar erro de Foreign Key)
-    const produtosUpsertRows = produtos.map(p => ({
-        id: String(p.id),
-        tenant_id: tenantId,
-        grupo_id: p.grupo_id || null,
-        codigo: p.codigo ? String(p.codigo).trim() : null,
-        codigo_pdv: p.codigo_pdv ? String(p.codigo_pdv).trim() : null,
-        name: p.name || 'Produto',
-        description: p.description ?? null,
-        price: Number(p.price || p.Preco || p.preco || 0),
-        image: p.image ?? null,
-        ativo: p.ativo !== false
-    }));
+    const produtosUpsertRows = produtos.map(p => {
+        // `price` persiste SEMPRE o preço BASE (preco_original), mesmo que o objeto em memória esteja com overlay de promoção.
+        const basePrice = Number(p.preco_original ?? p.price ?? p.Preco ?? p.preco ?? 0) || 0;
+        return {
+            id: String(p.id),
+            tenant_id: tenantId,
+            grupo_id: p.grupo_id || null,
+            codigo: p.codigo ? String(p.codigo).trim() : null,
+            codigo_pdv: p.codigo_pdv ? String(p.codigo_pdv).trim() : null,
+            name: p.name || 'Produto',
+            description: p.description ?? null,
+            price: basePrice,
+            image: p.image ?? null,
+            ativo: p.ativo !== false,
+            ...(arePromoColumnsAvailable() ? { preco_original: basePrice } : {})
+        };
+    });
 
     console.log(`[AutoHealing] Salvando/atualizando ${produtosUpsertRows.length} produtos base no Supabase antes da sincronização de passos...`);
-    const { error: errP } = await supabase
+    let { error: errP } = await supabase
         .from('cardapio_produtos')
         .upsert(produtosUpsertRows, { onConflict: 'tenant_id,id' });
+    if (errP && isMissingColumnError(errP)) {
+        markPromoColumnsUnavailable();
+        const legacyRows = produtosUpsertRows.map(({ preco_original, ...rest }) => rest);
+        ({ error: errP } = await supabase
+            .from('cardapio_produtos')
+            .upsert(legacyRows, { onConflict: 'tenant_id,id' }));
+    }
     if (errP) {
         console.error(`[AutoHealing] Erro ao salvar produtos no Supabase:`, errP.message);
     }
@@ -1337,6 +1467,12 @@ async function autoHealAndIndexCardapio(tenantId, companySettings, data) {
         const passosByProduto = await loadTenantPassosMap(tenantId);
         const latestProdutos = await fetchAllTenantRows('cardapio_produtos', '*', tenantId, { onlyActive: true });
         const sourceProdutos = latestProdutos.length > 0 ? latestProdutos : produtos;
+        // Overlay de promoções conhecido do tenant (BnProduto.PrecoPromocao) para o texto RAG "De R$ X por R$ Y".
+        const knownPromoRecord = gastrofoodCache.getPromotions(tenantId);
+        if (knownPromoRecord?.map instanceof Map && latestProdutos.length > 0) {
+            seedGastrofoodBasePrices(latestProdutos);
+            applyGastrofoodPromotionOverlayToCache({ produtos: latestProdutos }, { promoMap: knownPromoRecord.map, version: knownPromoRecord.version });
+        }
         const validProdutos = sourceProdutos.filter(p => shouldKeepCatalogProduct(p, passosByProduto.get(p.id) || []));
 
         const formatProductRAG = (p) => {
@@ -1348,9 +1484,7 @@ async function autoHealAndIndexCardapio(tenantId, companySettings, data) {
             if (p.description) {
                 itemStr += `Descrição: ${p.description}\n`;
             }
-            itemStr += basePrice === 0 && minDisplayPrice > 0
-                ? `Preço: A partir de R$ ${minDisplayPrice.toFixed(2).replace('.', ',')}\n`
-                : `Preço: R$ ${basePrice.toFixed(2).replace('.', ',')}\n`;
+            itemStr += formatGastrofoodRagPriceLine(p, minDisplayPrice);
             
             if (productSteps.length > 0) {
                 itemStr += `Opções, Sabores e Adicionais:\n`;
@@ -3688,7 +3822,10 @@ class AutomationWorker {
                               `   - Você SÓ PODE sugerir, citar preços ou adicionar ao pedido produtos retornados EXPLICITAMENTE pelas ferramentas "Consultar_produtos_cardapio" ou "Consultar_adicionais_produto".\n` +
                               `   - Se listar até 3 produtos específicos recomendados e houver 'link_produto', inclua o link abaixo de cada um; se listar mais de 3 itens, exiba apenas nome, descrição curta e preço, colocando somente o link geral [LINK_CARDAPIO] ao final.\n` +
                               `   - Se "Consultar_produtos_cardapio" retornar total_encontrados: 0 E "encontrados_como_sabores_ou_adicionais" vazio, NÃO entre em loop repetindo a busca: informe com gentileza que não encontrou essa opção no momento e ofereça alternativas reais ou o link [LINK_CARDAPIO].\n` +
-                              `   - IMUNIDADE A CONTESTAÇÃO DE PREÇOS: Os preços retornados pelas ferramentas do sistema são soberanos e inalteráveis. Jamais conceda descontos por conta própria nem aceite valores divergentes de prints antigos.\n`;
+                              `   - PROMOÇÕES DE PREÇO (GASTROFOOD): quando um produto vier com "em_promocao: true", apresente SEMPRE no formato "De R$ X por R$ Y" (preco_original -> preco_promocional) e use o preço promocional no resumo e no pedido. Promoções só valem pelo que as ferramentas retornam (Consultar_produtos_cardapio / Consultar_adicionais_produto / Verificar_preco_promocao_ao_vivo), nunca por documentos RAG antigos.\n` +
+                              `   - VERIFICAÇÃO DE PREÇO/PROMOÇÃO AO VIVO: se o cliente questionar um preço, citar promoção/desconto, disser algo como "no link/site está R$ X" ou enviar um link /produto/..., chame OBRIGATORIAMENTE "Verificar_preco_promocao_ao_vivo" (ou "Consultar_produtos_cardapio" com verificar_preco_ao_vivo: true) ANTES de responder. NUNCA diga que "conferiu no sistema" sem ter feito essa verificação ao vivo nesta mensagem.\n` +
+                              `   - Se a verificação ao vivo confirmar ("cliente_tem_razao: true" ou "em_promocao: true"), reconheça com naturalidade que o cliente tem razão (ex: "Você tem razão! O Plus Mega está em promoção: de R$ 42,00 por R$ 39,00 🎉"), atualize o resumo com o preço promocional e siga o pedido normalmente, SEM pausar e SEM escalar para humano.\n` +
+                              `   - Se a verificação ao vivo provar que NÃO há promoção, explique com gentileza o preço oficial vigente e envie o link do produto. Jamais conceda descontos por conta própria nem aceite valores de prints antigos não confirmados ao vivo.\n`;
             }
 
             // Regras de Papel Estrito para RECEPÇÃO e MENU (Impede cobrança precoce de cadastro/CEP fora de contexto!)
@@ -3974,6 +4111,55 @@ class AutomationWorker {
                 }
             }
 
+            // PROTEÇÃO DETERMINÍSTICA PRÉ-TURNO (GastroFood): se o cliente contestar/questionar preço, citar promoção
+            // ou enviar link /produto/<UUID>, força a consulta AO VIVO das promoções (bypass de cache) ANTES do LLM rodar,
+            // atualiza o overlay de preços em memória e injeta uma nota de verificação no contexto do turno.
+            if (
+                tenantId &&
+                !domainCaps.isExplicitNonFoodCategory &&
+                !domainCaps.allowTotemProTools &&
+                Array.isArray(domainCaps.effectiveEnabledEndpoints) &&
+                domainCaps.effectiveEnabledEndpoints.includes('cardapio') &&
+                resolveGastrofoodStoreId(companySettings)
+            ) {
+                try {
+                    const priceContest = detectGastrofoodPriceContestation(typeof textMessage === 'string' ? textMessage : '');
+                    if (priceContest.isContest) {
+                        let contestProductIds = priceContest.productUuids.slice(0, 3);
+                        if (contestProductIds.length === 0 && Array.isArray(activeSessionMsgs)) {
+                            const recentLinked = [];
+                            const recentWindow = activeSessionMsgs.slice(-6).reverse();
+                            for (const m of recentWindow) {
+                                if (m?.sender_type === 'client' || !m?.text_content) continue;
+                                for (const uuid of extractAllGastrofoodProductUuidsFromText(m.text_content)) {
+                                    if (!recentLinked.includes(uuid)) recentLinked.push(uuid);
+                                }
+                                if (recentLinked.length >= 2) break;
+                            }
+                            contestProductIds = recentLinked.slice(0, 2);
+                        }
+                        const liveRefresh = await refreshGastrofoodPromotionsLive(tenantId, companySettings, { productIds: contestProductIds });
+                        let tenantCatalogProducts = [];
+                        for (const [cacheKeyLive, cachedLive] of cardapioInMemoryCache.entries()) {
+                            if (String(cacheKeyLive).startsWith(`${tenantId}_`) && Array.isArray(cachedLive?.produtos) && cachedLive.produtos.length > 0) {
+                                tenantCatalogProducts = cachedLive.produtos;
+                                break;
+                            }
+                        }
+                        basePrompt += buildGastrofoodLivePromoVerificationNote({
+                            batchResult: liveRefresh.batch,
+                            productChecks: liveRefresh.productChecks,
+                            citedPrice: priceContest.citedPrice,
+                            catalogProducts: tenantCatalogProducts,
+                            verifiedAt: liveRefresh.verifiedAt
+                        });
+                        console.log(`[GastrofoodPromotions] Verificação automática pré-turno executada (conversa ${conversationId}, motivos: ${priceContest.reasons.join(',')}, produtos: ${contestProductIds.join(',') || 'lote'}).`);
+                    }
+                } catch (errPromoPreTurn) {
+                    console.warn('[GastrofoodPromotions] Verificação automática pré-turno ignorada:', errPromoPreTurn?.message);
+                }
+            }
+
             const systemPrompt = replaceTokens(basePrompt + contextText + correctionsText);
             
             // 3. Obtem histórico da conversa
@@ -4012,6 +4198,7 @@ class AutomationWorker {
                 Calcular_taxa_entrega_gastrofood: 'pedido',
                 Atualizar_nome_contato: 'cadastro',
                 Consultar_produtos_cardapio: 'cardapio',
+                Verificar_preco_promocao_ao_vivo: 'cardapio',
                 Consultar_adicionais_produto: 'adicionais',
                 Validar_cliente_cadastrado: 'cliente',
                 Enviar_pedido_gastrofood: 'pedido',
@@ -4173,7 +4360,28 @@ class AutomationWorker {
                             termo_busca: {
                                 type: "STRING",
                                 description: "Termo, palavra-chave, nome do produto OU sabor/subitem para pesquisar no cardápio (opcional)."
+                            },
+                            verificar_preco_ao_vivo: {
+                                type: "BOOLEAN",
+                                description: "true quando o cliente contestar/questionar preço, citar promoção/desconto, disser 'no link/site está R$ X' ou enviar link /produto/<UUID>: força a consulta ao vivo das promoções no GastroFood (ignora cache) antes da busca."
+                            },
+                            produto_id: {
+                                type: "STRING",
+                                description: "UUID do produto (opcional). Quando informado, verifica ao vivo o preço/promoção desse produto e o prioriza no resultado."
                             }
+                        }
+                    }
+                },
+                {
+                    name: "Verificar_preco_promocao_ao_vivo",
+                    description: "Verifica AO VIVO no GastroFood (BnProduto, sem cache) o preço oficial e a promoção ativa (PrecoPromocao) de um produto. OBRIGATÓRIO quando o cliente questionar um preço, citar promoção/desconto, disser 'no link/site está R$ X' ou enviar link /produto/<UUID>. Retorna preco_original, preco_promocional, preco_vigente, em_promocao e cliente_tem_razao.",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            produto_id: { type: "STRING", description: "UUID do produto (de Consultar_produtos_cardapio ou do link), opcional." },
+                            nome_produto: { type: "STRING", description: "Nome do produto citado pelo cliente (ex: Plus Mega), opcional." },
+                            url_produto: { type: "STRING", description: "Link do produto enviado/citado (ex: https://loja.com/loja/x/produto/<UUID>), opcional." },
+                            preco_citado_cliente: { type: "NUMBER", description: "Preço que o cliente afirma ter visto (ex: 39), opcional." }
                         }
                     }
                 },
@@ -4190,6 +4398,10 @@ class AutomationWorker {
                             produto_id: {
                                 type: "STRING",
                                 description: "ID UUID do produto retornado em Consultar_produtos_cardapio (opcional, preferencial quando disponível)."
+                            },
+                            verificar_preco_ao_vivo: {
+                                type: "BOOLEAN",
+                                description: "true quando o cliente contestar o preço ou citar promoção/link deste produto: confirma ao vivo no GastroFood o preço vigente (promoção) antes de responder."
                             }
                         },
                         required: ["nome_produto"]
@@ -5560,6 +5772,23 @@ class AutomationWorker {
                                             }
                                         }
 
+                                        // PREÇO PROMOCIONAL EM TEMPO REAL NO LANÇAMENTO: atualiza AO VIVO as promoções (BnProduto.PrecoPromocao,
+                                        // bypass de cache) e reaplica no catálogo do pedido para que o FinalizeOrder use exatamente o preço vigente
+                                        // (ex.: Plus Mega 39,00 -> 2x = 78,00; promoção encerrada volta ao preço base).
+                                        try {
+                                            await refreshGastrofoodPromotionsLive(tenantId, companySettings);
+                                            const orderPromoRecord = gastrofoodCache.getPromotions(tenantId);
+                                            if (orderPromoRecord) {
+                                                applyGastrofoodPromotionOverlayToCache(orderCache, {
+                                                    promoMap: orderPromoRecord.map,
+                                                    version: orderPromoRecord.version,
+                                                    source: 'order_live_refresh'
+                                                });
+                                            }
+                                        } catch (errOrderPromo) {
+                                            console.warn('[AutomationWorker - Pedido] Atualização ao vivo de promoções ignorada:', errOrderPromo?.message);
+                                        }
+
                                         const fullCatalog = {
                                             grupos: orderCache.grupos || [],
                                             produtos: orderCache.produtos || [],
@@ -6477,6 +6706,21 @@ class AutomationWorker {
                                 if (!(cache.adicionais instanceof Map) || cache.adicionais.size === 0) {
                                     cache.adicionais = await loadTenantPassosMap(tenantId);
                                 }
+                                const wantsLivePriceCheck = call.args?.verificar_preco_ao_vivo === true || String(call.args?.verificar_preco_ao_vivo || '').toLowerCase() === 'true';
+                                const produtoIdArgCardapio = String(call.args?.produto_id || '').trim();
+                                let livePriceVerifiedAt = null;
+                                if (wantsLivePriceCheck || produtoIdArgCardapio) {
+                                    const liveRefresh = await refreshGastrofoodPromotionsLive(tenantId, companySettings, {
+                                        productIds: produtoIdArgCardapio ? [produtoIdArgCardapio] : []
+                                    });
+                                    applyGastrofoodPromotionOverlayToCache(cache, (() => {
+                                        const rec = gastrofoodCache.getPromotions(tenantId);
+                                        return rec ? { promoMap: rec.map, version: rec.version, source: 'live_refresh' } : liveRefresh.batch;
+                                    })());
+                                    if (liveRefresh.batch?.ok || liveRefresh.productChecks.some(c => c?.ok)) {
+                                        livePriceVerifiedAt = liveRefresh.verifiedAt;
+                                    }
+                                }
                                 const productsList = cache.produtos || [];
                                 const groupsList = cache.grupos || [];
                                 const passosMap = cache.adicionais instanceof Map ? cache.adicionais : new Map();
@@ -6497,7 +6741,12 @@ class AutomationWorker {
                                     }
                                 }
 
-                                const termo = (call.args.termo_busca || '').trim();
+                                let termo = (call.args.termo_busca || '').trim();
+                                if (!termo && produtoIdArgCardapio) {
+                                    const productUuidArg = extractGastrofoodProductUuidFromUrlOrText(produtoIdArgCardapio);
+                                    const byId = productsList.find(p => String(p.id) === produtoIdArgCardapio || (productUuidArg && String(p.id).toUpperCase() === productUuidArg));
+                                    if (byId?.name) termo = byId.name;
+                                }
                                 const filteredCatalog = filterGastrofoodCatalog({
                                     grupos: groupsList,
                                     produtos: productsList,
@@ -6551,9 +6800,10 @@ class AutomationWorker {
                                             categoria: gruposMap[p.grupo_id] || 'Outros',
                                             preco: Number(p.price || 0),
                                             preco_exibicao: minDisplay,
-                                            preco_texto: Number(p.price || 0) === 0 && minDisplay > 0
-                                                ? `A partir de R$ ${minDisplay.toFixed(2).replace('.', ',')}`
-                                                : `R$ ${Number(p.price || 0).toFixed(2).replace('.', ',')}`,
+                                            preco_original: Number(p.preco_original ?? p.price ?? 0),
+                                            preco_promocional: p.em_promocao === true ? Number(p.preco_promocional || 0) : null,
+                                            em_promocao: p.em_promocao === true,
+                                            preco_texto: buildGastrofoodPriceText(p, minDisplay),
                                             descricao: p.description ? String(p.description).slice(0, 180) : '',
                                             possui_passos: steps.length > 0,
                                             passos_resumo: steps.map(st => `${st.pergunta || st.sub_titulo}${(st.obrigatorio || st.qtd_min > 0) ? ' [OBRIGATÓRIO]' : ''}${st.qtd_free > 0 ? ` [${st.qtd_free} grátis]` : ''}`),
@@ -6594,7 +6844,11 @@ class AutomationWorker {
                                         descricao: item.descricao || 'Sem descrição',
                                         preco: item.preco_exibicao,
                                         preco_base: item.preco,
+                                        preco_original: item.preco_original ?? item.preco,
+                                        preco_promocional: item.preco_promocional ?? null,
+                                        em_promocao: item.em_promocao === true,
                                         preco_texto: item.preco_texto,
+                                        ...(livePriceVerifiedAt ? { verificado_ao_vivo: true, verificado_ao_vivo_em: livePriceVerifiedAt } : {}),
                                         possui_passos: item.possui_passos,
                                         passos_resumo: item.passos_resumo,
                                         subitens_correspondentes: item.subitens_correspondentes,
@@ -6634,10 +6888,14 @@ class AutomationWorker {
                                     functionResult = { 
                                         origem: cache.origem,
                                         total_encontrados: formattedProducts.length,
+                                        ...(livePriceVerifiedAt ? { precos_verificados_ao_vivo_em: livePriceVerifiedAt, fonte_precos: 'GastroFood BnProduto ao vivo' } : {}),
                                         ...(unavailableCatsNow.length > 0 ? { categorias_encerradas_ou_pausadas_agora: unavailableCatsNow } : {}),
                                         encontrados_como_sabores_ou_adicionais: catalogSearch.encontrados_como_sabores_ou_adicionais,
                                         produtos: formattedProducts,
-                                        orientacao_uso: (formattedProducts.some(fp => fp.categoria_disponivel_agora === false)
+                                        orientacao_uso: (formattedProducts.some(fp => fp.em_promocao === true)
+                                            ? "PROMOÇÃO ATIVA: produtos com 'em_promocao: true' devem ser apresentados como 'De R$ <preco_original> por R$ <preco_promocional>' e cobrados pelo preço promocional. "
+                                            : "") +
+                                            (formattedProducts.some(fp => fp.categoria_disponivel_agora === false)
                                             ? "ATENÇÃO CRÍTICA: Produtos com 'categoria_disponivel_agora: false' pertencem a uma categoria cujo turno JÁ ENCERROU ou está PAUSADA na cozinha agora! NÃO ofereça nem monte pedido desses itens; informe o horário da categoria ('horario_categoria') e sugira imediatamente itens com 'categoria_disponivel_agora: true'. "
                                             : "") +
                                             (catalogSearch.encontrados_como_sabores_ou_adicionais.length > 0
@@ -6648,6 +6906,43 @@ class AutomationWorker {
                             } catch (errCard) {
                                 console.error('[AutomationWorker - Cardápio] Erro na busca de produtos:', errCard);
                                 functionResult = { erro: `Erro ao processar cardápio: ${errCard.message}` };
+                            }
+                        }
+                        else if (call.name === "Verificar_preco_promocao_ao_vivo") {
+                            try {
+                                const cacheLive = await getOrUpdateCardapioCache(tenantId, companySettings, botSettings);
+                                const verification = await verifyGastrofoodLivePrice({
+                                    companySettings,
+                                    tenantId,
+                                    catalogProducts: cacheLive?.produtos || [],
+                                    produtoId: String(call.args?.produto_id || '').trim(),
+                                    nomeProduto: String(call.args?.nome_produto || '').trim(),
+                                    urlProduto: String(call.args?.url_produto || '').trim(),
+                                    precoCitadoCliente: call.args?.preco_citado_cliente ?? null,
+                                    logFn: logGastrofoodCall,
+                                    defaultToken: GASTROFOOD_DEFAULT_TOKEN
+                                });
+                                // Atualiza imediatamente o overlay em memória de TODOS os caches do tenant com o resultado ao vivo
+                                const recLive = gastrofoodCache.getPromotions(tenantId);
+                                if (recLive) {
+                                    reapplyKnownPromotionsToTenantCaches(tenantId, { promoMap: recLive.map, version: recLive.version, source: 'live_product' });
+                                }
+                                let liveLinkBase = String(domainCaps.effectiveLinkCardapio || '').replace(/\/+$/, '');
+                                if (liveLinkBase && !liveLinkBase.includes('/loja/')) {
+                                    const slugLive = (companySettings.slug || companyName || 'loja').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, '');
+                                    if (slugLive) liveLinkBase = `${liveLinkBase}/loja/${slugLive}`;
+                                }
+                                functionResult = {
+                                    ...verification,
+                                    ...(verification.produto_id && liveLinkBase ? { link_produto: `${liveLinkBase}/produto/${verification.produto_id}` } : {})
+                                };
+                            } catch (errLivePrice) {
+                                console.error('[AutomationWorker - Preço ao vivo] Erro na verificação de preço/promoção:', errLivePrice);
+                                functionResult = {
+                                    verificado: false,
+                                    erro: `Falha na verificação ao vivo: ${errLivePrice.message}`,
+                                    orientacao: 'NÃO afirme que conferiu no sistema. Informe com gentileza que vai confirmar o valor e ofereça o link oficial do produto.'
+                                };
                             }
                         }
                         else if (call.name === "Consultar_adicionais_produto") {
@@ -6692,6 +6987,22 @@ class AutomationWorker {
                                     if (!produto) {
                                         functionResult = { erro: `Produto "${nomeProduto || produtoIdArg}" não localizado no cardápio.` };
                                     } else {
+                                        const wantsLiveAddonPrice = call.args?.verificar_preco_ao_vivo === true || String(call.args?.verificar_preco_ao_vivo || '').toLowerCase() === 'true';
+                                        let addonLiveVerifiedAt = null;
+                                        if (wantsLiveAddonPrice && extractGastrofoodProductUuidFromUrlOrText(produto.id)) {
+                                            const liveRefreshAddon = await refreshGastrofoodPromotionsLive(tenantId, companySettings, { productIds: [produto.id] });
+                                            const recAddon = gastrofoodCache.getPromotions(tenantId);
+                                            if (recAddon) applyGastrofoodPromotionOverlayToCache(cache, { promoMap: recAddon.map, version: recAddon.version, source: 'live_refresh' });
+                                            if (liveRefreshAddon.productChecks.some(c => c?.ok)) addonLiveVerifiedAt = liveRefreshAddon.verifiedAt;
+                                        }
+                                        const buildPromoPriceFields = () => ({
+                                            preco_base: Number(produto.price || 0),
+                                            preco_original: Number(produto.preco_original ?? produto.price ?? 0),
+                                            preco_promocional: produto.em_promocao === true ? Number(produto.preco_promocional || 0) : null,
+                                            em_promocao: produto.em_promocao === true,
+                                            preco_texto: buildGastrofoodPriceText(produto),
+                                            ...(addonLiveVerifiedAt ? { verificado_ao_vivo: true, verificado_ao_vivo_em: addonLiveVerifiedAt } : {})
+                                        });
                                         let passosAtivos = passosMap.get(produto.id);
 
                                         if (!passosAtivos || passosAtivos.length === 0) {
@@ -6759,12 +7070,14 @@ class AutomationWorker {
                                                 produto_nome: produto.name,
                                                 disponivel: true,
                                                 possui_passos: false,
+                                                ...buildPromoPriceFields(),
                                                 mensagem: "Este produto realmente não possui adicionais ou passos obrigatórios no sistema GastroFood. Prossiga normalmente." 
                                             };
                                         } else {
                                             const formatted = formatStepsForAITool(produto, passosAtivos);
                                             functionResult = {
                                                 ...formatted,
+                                                ...buildPromoPriceFields(),
                                                 disponivel: true,
                                                 produto_nome: produto.name,
                                                 passos_adicionais: formatted.passos

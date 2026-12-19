@@ -2,7 +2,8 @@ import { createClient } from '@supabase/supabase-js';
 import { pipeline } from './embeddings/pipeline.js';
 import {
   shouldKeepCatalogProduct,
-  computeProductMinDisplayPrice
+  computeProductMinDisplayPrice,
+  formatGastrofoodRagPriceLine
 } from './automation-worker/gastrofood-menu-helper.js';
 import fs from 'fs';
 import path from 'path';
@@ -132,9 +133,8 @@ async function run() {
       if (p.description) {
         itemStr += `Descrição: ${p.description}\n`;
       }
-      itemStr += basePrice === 0 && minPrice > 0
-        ? `Preço: A partir de R$ ${minPrice.toFixed(2).replace('.', ',')}\n`
-        : `Preço: R$ ${basePrice.toFixed(2).replace('.', ',')}\n`;
+      // Promoção ativa (cardapio_produtos.preco_promocional) => "Preço: De R$ X por R$ Y (PROMOÇÃO)"
+      itemStr += formatGastrofoodRagPriceLine(p, minPrice);
 
       if (productSteps.length > 0) {
         itemStr += `Opções, Sabores e Adicionais:\n`;

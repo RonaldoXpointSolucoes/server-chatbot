@@ -184,6 +184,185 @@ export function extractOptionPrice(option) {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+/**
+ * GastroFood product promotion = static `BnProduto.PrecoPromocao` (Double). The official web storefront applies it
+ * unconditionally whenever `PrecoPromocao > 0` (no schedule/percentage/FK). Returns `0` when absent/invalid.
+ */
+export function extractGastrofoodPromoPrice(raw) {
+  if (!raw || typeof raw !== 'object') return 0;
+  const candidate = raw.PrecoPromocao ?? raw.precoPromocao ?? raw.pricePromotional ?? raw.preco_promocional ?? 0;
+  const parsed = toSafeGastrofoodNumber(candidate, 0);
+  return parsed > 0 ? Number(parsed.toFixed(2)) : 0;
+}
+
+/**
+ * Canonical effective price rule (mirrors the storefront `product.price`):
+ * `price = promoPrice > 0 ? promoPrice : basePrice`. `preco_original` is always the base price.
+ */
+export function resolveGastrofoodEffectivePrice({ basePrice = 0, promoPrice = 0 } = {}) {
+  const base = Number(Math.max(0, toSafeGastrofoodNumber(basePrice, 0)).toFixed(2));
+  const promo = toSafeGastrofoodNumber(promoPrice, 0);
+  if (promo > 0) {
+    const promoRounded = Number(promo.toFixed(2));
+    return {
+      preco_original: base,
+      preco_promocional: promoRounded,
+      em_promocao: true,
+      price: promoRounded
+    };
+  }
+  return {
+    preco_original: base,
+    preco_promocional: null,
+    em_promocao: false,
+    price: base
+  };
+}
+
+function resolveImmutableBasePrice(entity, priceKey = 'price') {
+  const rawOriginal = entity?.preco_original;
+  if (rawOriginal !== null && rawOriginal !== undefined && rawOriginal !== '') {
+    const parsed = toSafeGastrofoodNumber(rawOriginal, NaN);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return toSafeGastrofoodNumber(entity?.[priceKey], 0);
+}
+
+function normalizePromoMapKey(id) {
+  return String(id || '').replace(/[{}]/g, '').trim().toUpperCase();
+}
+
+function lookupPromoEntry(promoMap, id) {
+  if (!promoMap || !id) return null;
+  const key = normalizePromoMapKey(extractRawGastrofoodId(id));
+  if (!key) return null;
+  if (promoMap instanceof Map) return promoMap.get(key) || null;
+  if (typeof promoMap === 'object') return promoMap[key] || null;
+  return null;
+}
+
+/**
+ * Applies the live promotion overlay to catalog products.
+ * - `promoMap`: `Map<UPPER(IdProduto), { basePrice, promoPrice }>` (absent = no promotion).
+ * - Always recalculates from the immutable `preco_original` (seeded from `price` on first pass), so promotions that
+ *   end revert immediately to the base price without waiting for the 60-minute `GetCardapioCompleto` lock.
+ * - Default is pure (returns new objects). `{ mutate: true }` updates the same objects in place (keeps references
+ *   held by the in-memory cache stable).
+ */
+export function applyGastrofoodPromotionsToProducts(produtos, promoMap, { mutate = false } = {}) {
+  const list = Array.isArray(produtos) ? produtos : [];
+  return list.map(p => {
+    if (!p || typeof p !== 'object') return p;
+    const base = resolveImmutableBasePrice(p, 'price');
+    const entry = lookupPromoEntry(promoMap, p.id ?? p.IdProduto);
+    const effective = resolveGastrofoodEffectivePrice({
+      basePrice: base,
+      promoPrice: entry ? entry.promoPrice : 0
+    });
+    const target = mutate ? p : { ...p };
+    target.preco_original = effective.preco_original;
+    target.preco_promocional = effective.preco_promocional;
+    target.em_promocao = effective.em_promocao;
+    target.price = effective.price;
+    return target;
+  });
+}
+
+/**
+ * Applies the same overlay to step options (`cardapio_opcoes`) keyed by `produto_opcao_id`
+ * (complement products are also `BnProduto` rows with their own `PrecoPromocao`). Mutates in place.
+ */
+export function applyGastrofoodPromotionsToSteps(passosByProduto, promoMap) {
+  if (!passosByProduto) return passosByProduto;
+  const lists = passosByProduto instanceof Map ? [...passosByProduto.values()] : Object.values(passosByProduto);
+  for (const steps of lists) {
+    for (const st of (Array.isArray(steps) ? steps : [])) {
+      for (const opt of (Array.isArray(st?.opcoes) ? st.opcoes : [])) {
+        if (!opt || typeof opt !== 'object') continue;
+        const optUuid = extractValidGastrofoodUuid(opt.produto_opcao_id || '');
+        const entry = optUuid ? lookupPromoEntry(promoMap, optUuid) : null;
+        const hadOverlay = opt.preco_original !== undefined && opt.preco_original !== null;
+        if (!entry && !hadOverlay && !(Number(opt.preco_promocional) > 0)) continue;
+        const base = resolveImmutableBasePrice(opt, 'preco');
+        const eff = resolveGastrofoodEffectivePrice({ basePrice: base, promoPrice: entry ? entry.promoPrice : 0 });
+        opt.preco_original = eff.preco_original;
+        opt.preco_promocional = eff.preco_promocional;
+        opt.em_promocao = eff.em_promocao;
+        opt.preco = eff.price;
+      }
+    }
+  }
+  return passosByProduto;
+}
+
+const PRODUCT_URL_UUID_REGEX = /\/produto\/([0-9a-f]{8})(?:-|%2d)([0-9a-f]{4})(?:-|%2d)([0-9a-f]{4})(?:-|%2d)([0-9a-f]{4})(?:-|%2d)([0-9a-f]{12})/i;
+const ANY_UUID_REGEX = /\b([0-9a-f]{8})(?:-|%2d)([0-9a-f]{4})(?:-|%2d)([0-9a-f]{4})(?:-|%2d)([0-9a-f]{4})(?:-|%2d)([0-9a-f]{12})\b/i;
+
+/**
+ * Extracts the canonical uppercase product UUID from a storefront link (`/produto/<UUID>`), accepting both
+ * standard hyphens and `%2D` (produced by `normalizeUrlsInText`), or from a bare UUID text. Returns `''` if none.
+ */
+export function extractGastrofoodProductUuidFromUrlOrText(text) {
+  if (!text) return '';
+  const raw = String(text);
+  const m = raw.match(PRODUCT_URL_UUID_REGEX) || raw.match(ANY_UUID_REGEX);
+  if (!m) return '';
+  const uuid = `${m[1]}-${m[2]}-${m[3]}-${m[4]}-${m[5]}`.toUpperCase();
+  return uuid === ZERO_UUID ? '' : uuid;
+}
+
+/**
+ * Extracts ALL distinct product UUIDs from storefront links (`/produto/<UUID>`) inside a text.
+ */
+export function extractAllGastrofoodProductUuidsFromText(text) {
+  if (!text) return [];
+  const out = new Set();
+  const re = new RegExp(PRODUCT_URL_UUID_REGEX.source, 'gi');
+  for (const m of String(text).matchAll(re)) {
+    const uuid = `${m[1]}-${m[2]}-${m[3]}-${m[4]}-${m[5]}`.toUpperCase();
+    if (uuid !== ZERO_UUID) out.add(uuid);
+  }
+  return [...out];
+}
+
+export function formatBrlPrice(value) {
+  return `R$ ${Number(toSafeGastrofoodNumber(value, 0)).toFixed(2).replace('.', ',')}`;
+}
+
+/**
+ * Human price text for a catalog product, e.g. `De R$ 42,00 por R$ 39,00 (PROMOÇÃO ATIVA)`.
+ */
+export function buildGastrofoodPriceText(product, minDisplayPrice = null, { promoSuffix = ' (PROMOÇÃO ATIVA)' } = {}) {
+  const effective = toSafeGastrofoodNumber(product?.price, 0);
+  const promo = toSafeGastrofoodNumber(product?.preco_promocional, 0);
+  const original = resolveImmutableBasePrice(product, 'price');
+  if (product?.em_promocao === true && promo > 0) {
+    return `De ${formatBrlPrice(original)} por ${formatBrlPrice(promo)}${promoSuffix}`;
+  }
+  const minPrice = toSafeGastrofoodNumber(minDisplayPrice, 0);
+  if (effective === 0 && minPrice > 0) {
+    return `A partir de ${formatBrlPrice(minPrice)}`;
+  }
+  return formatBrlPrice(effective);
+}
+
+/**
+ * RAG price line (`Preço: De R$ 42,00 por R$ 39,00 (PROMOÇÃO)`), using in-memory overlay fields or persisted
+ * `cardapio_produtos.preco_promocional` (base `price` is preserved in Supabase).
+ */
+export function formatGastrofoodRagPriceLine(product, minDisplayPrice = 0) {
+  const base = resolveImmutableBasePrice(product, 'price');
+  const promo = toSafeGastrofoodNumber(product?.preco_promocional, 0);
+  if (promo > 0 && product?.em_promocao !== false) {
+    return `Preço: De ${formatBrlPrice(base)} por ${formatBrlPrice(promo)} (PROMOÇÃO)\n`;
+  }
+  const basePrice = toSafeGastrofoodNumber(product?.price, 0);
+  const minPrice = toSafeGastrofoodNumber(minDisplayPrice, 0);
+  return basePrice === 0 && minPrice > 0
+    ? `Preço: A partir de ${formatBrlPrice(minPrice)}\n`
+    : `Preço: ${formatBrlPrice(basePrice)}\n`;
+}
+
 function hasExplicitNonOneStatus(entity) {
   if (!entity || typeof entity !== 'object') return false;
   const rawStatus = entity.Status ?? entity.status;
@@ -287,7 +466,12 @@ export function parseGastrofoodStepsResponse(stepsData, productId) {
       codigo: String(productRaw.Codigo || productRaw.code || '').trim(),
       codigo_pdv: String(productRaw.CodigoPdv || productRaw.externalCode || '').trim(),
       name: String(productRaw.Descricao || productRaw.name || '').trim(),
-      price: extractOptionPrice(productRaw),
+      // `price` = effective (storefront rule: PrecoPromocao > 0 ? PrecoPromocao : ListaPreco[0].Preco);
+      // `preco_original` = immutable base persisted in `cardapio_produtos.price`.
+      ...resolveGastrofoodEffectivePrice({
+        basePrice: extractOptionPrice(productRaw),
+        promoPrice: extractGastrofoodPromoPrice(productRaw)
+      }),
       status: (rawProdStatus !== undefined && rawProdStatus !== null && rawProdStatus !== '') ? Number(rawProdStatus) : 1,
       mostrar_delivery: prodMostrarDelivery !== false,
       ativo: prodActive
@@ -358,7 +542,15 @@ export function parseGastrofoodStepsResponse(stepsData, productId) {
         codigo: String(opt.Codigo || opt.codigo || opt.code || '').trim(),
         codigo_pdv: String(opt.CodigoPdv || opt.codigo_pdv || opt.externalCode || '').trim(),
         descricao,
-        preco: extractOptionPrice(opt),
+        ...(() => {
+          const optEff = resolveGastrofoodEffectivePrice({
+            basePrice: extractOptionPrice(opt),
+            promoPrice: extractGastrofoodPromoPrice(opt)
+          });
+          return optEff.em_promocao
+            ? { preco: optEff.price, preco_original: optEff.preco_original, preco_promocional: optEff.preco_promocional, em_promocao: true }
+            : { preco: optEff.price };
+        })(),
         imagem: opt.Imagem || opt.imagem || null,
         ativo: true,
         status: 1,
@@ -576,6 +768,15 @@ function computeNestedContainerScore(queryRaw, opt, optScore, parentProduct, act
  * strictly respecting Spec #3 group, product, step, and option availability flags.
  */
 export function searchCatalogAndSubitems({ produtos = [], grupos = [], passosByProduto = new Map(), termo = '', limit = 15 }) {
+  const resolveCatalogPromoFields = (p) => {
+    const promo = toSafeGastrofoodNumber(p?.preco_promocional, 0);
+    const emPromocao = p?.em_promocao === true && promo > 0;
+    return {
+      preco_original: resolveImmutableBasePrice(p, 'price'),
+      preco_promocional: emPromocao ? promo : null,
+      em_promocao: emPromocao
+    };
+  };
   const grupoMap = new Map();
   const rawGroupById = new Map();
   for (const g of (grupos || [])) {
@@ -672,6 +873,7 @@ export function searchCatalogAndSubitems({ produtos = [], grupos = [], passosByP
         return `${st.pergunta || st.sub_titulo}${obg ? ' [OBRIGATÓRIO]' : ''}${free > 0 ? ` [${free} grátis]` : ''}`;
       });
 
+      const promoFields = resolveCatalogPromoFields(p);
       ranked.push({
         id: p.id,
         codigo: p.codigo || '',
@@ -680,9 +882,8 @@ export function searchCatalogAndSubitems({ produtos = [], grupos = [], passosByP
         categoria: catName,
         preco: Number(p.price || 0),
         preco_exibicao: minDisplayPrice,
-        preco_texto: Number(p.price || 0) === 0 && minDisplayPrice > 0
-          ? `A partir de R$ ${minDisplayPrice.toFixed(2).replace('.', ',')}`
-          : `R$ ${Number(p.price || 0).toFixed(2).replace('.', ',')}`,
+        ...promoFields,
+        preco_texto: buildGastrofoodPriceText(p, minDisplayPrice),
         descricao: p.description ? String(p.description).slice(0, 180) : '',
         possui_passos: steps.length > 0,
         passos_resumo: formattedPassosResumo,
@@ -766,12 +967,18 @@ export function formatStepsForAITool(product, steps = []) {
       };
     });
 
+  const promoPrice = toSafeGastrofoodNumber(product?.preco_promocional, 0);
+  const emPromocao = product?.em_promocao === true && promoPrice > 0;
   return {
     produto_id: product?.id || '',
     codigo: product?.codigo || '',
     codigo_pdv: product?.codigo_pdv || '',
     produto: product?.name || '',
     preco_base: basePrice,
+    preco_original: resolveImmutableBasePrice(product, 'price'),
+    preco_promocional: emPromocao ? promoPrice : null,
+    em_promocao: emPromocao,
+    preco_texto: buildGastrofoodPriceText(product),
     possui_passos: formattedPassos.length > 0,
     passos: formattedPassos
   };
@@ -1802,6 +2009,8 @@ export function buildOfficialGastrofoodFinalizePayload(
         return normC;
       });
       const fallbackExtra = fallbackCustom.reduce((sum, c) => sum + (c.price * c.amount), 0);
+      // `product.price` is the EFFECTIVE catalog price (promotion overlay already applied: 39 instead of 42).
+      // The LLM `item.price` is only used when the catalog has no base price (R$ 0,00 items).
       const catalogBasePrice = Number(product.price ?? 0);
       const basePrice = catalogBasePrice > 0
         ? catalogBasePrice
@@ -1921,7 +2130,12 @@ export function buildOfficialGastrofoodFinalizePayload(
   const txDelivery = moduleNum === 2
     ? 0
     : Number(Math.max(0, toSafeGastrofoodNumber(srcOrder.txDelivery !== undefined ? srcOrder.txDelivery : srcOrder.deliveryTax, 0)).toFixed(2));
-  const discount = Number(Math.max(0, toSafeGastrofoodNumber(srcOrder.discount, 0)).toFixed(2));
+  // Product promotions (`BnProduto.PrecoPromocao`) are ALREADY embedded in `items[i].price` via the catalog's effective
+  // `product.price` (storefront + BnPedido #14439/#14445 contract: `Valor = promo + paid addons`, `Desconto = 0`,
+  // `FkPromocao = ""`). Never accept an LLM-invented `discount` (anti-fraud); only explicit coupon flows may opt in.
+  const discount = opts.allowDiscount === true
+    ? Number(Math.max(0, toSafeGastrofoodNumber(srcOrder.discount, 0)).toFixed(2))
+    : 0;
   const netOrderDue = Number(Math.max(0, subTotal + txDelivery - discount).toFixed(2));
 
   const pagto = normalizeGastrofoodPaymentMethod(srcOrder.pagto || srcOrder.paymentMethod, {

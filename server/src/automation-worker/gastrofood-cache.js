@@ -15,6 +15,10 @@ class GastrofoodCacheManager {
             tenants: {}
         };
         this.initializedTenants = new Set();
+        // Overlay de promoções (BnProduto.PrecoPromocao) por tenant: SOMENTE em memória (TTL curto),
+        // independente da trava de 60 min do GetCardapioCompleto e nunca persistido em disco.
+        this.promotions = new Map();
+        this.promotionsVersion = 0;
         this.loadFromDisk();
     }
 
@@ -200,6 +204,78 @@ class GastrofoodCacheManager {
         };
 
         this.saveToDisk();
+    }
+
+    /**
+     * Normaliza a chave de produto do mapa de promoções (UPPER, sem chaves).
+     */
+    normalizePromoKey(id) {
+        return String(id || '').replace(/[{}]/g, '').trim().toUpperCase();
+    }
+
+    /**
+     * Retorna `{ map, fetchedAt, version, source }` das promoções conhecidas do tenant (ou `null`).
+     */
+    getPromotions(tenantId) {
+        if (!tenantId) return null;
+        return this.promotions.get(String(tenantId)) || null;
+    }
+
+    /**
+     * Substitui o mapa completo de promoções do tenant (resultado da consulta em lote).
+     */
+    setPromotions(tenantId, map, fetchedAt = Date.now(), source = 'live_batch') {
+        if (!tenantId) return null;
+        const normalized = new Map();
+        const entries = map instanceof Map ? map.entries() : Object.entries(map || {});
+        for (const [k, v] of entries) {
+            const key = this.normalizePromoKey(k);
+            if (key && v && Number(v.promoPrice) > 0) normalized.set(key, { ...v });
+        }
+        const record = {
+            map: normalized,
+            fetchedAt: Number(fetchedAt) || Date.now(),
+            version: ++this.promotionsVersion,
+            source
+        };
+        this.promotions.set(String(tenantId), record);
+        return record;
+    }
+
+    /**
+     * Atualiza um único produto (verificação ao vivo por UUID): promo > 0 grava, senão remove (promoção encerrada).
+     * Não renova o `fetchedAt` do lote completo.
+     */
+    upsertPromotionEntry(tenantId, productId, entry = null) {
+        if (!tenantId) return null;
+        const key = this.normalizePromoKey(productId);
+        if (!key) return this.getPromotions(tenantId);
+        let record = this.promotions.get(String(tenantId));
+        if (!record) {
+            record = { map: new Map(), fetchedAt: 0, version: 0, source: 'live_product' };
+            this.promotions.set(String(tenantId), record);
+        }
+        if (entry && Number(entry.promoPrice) > 0) {
+            record.map.set(key, { ...entry });
+        } else {
+            record.map.delete(key);
+        }
+        record.version = ++this.promotionsVersion;
+        return record;
+    }
+
+    /**
+     * Indica se o mapa de promoções em lote do tenant ainda está dentro do TTL curto.
+     */
+    isPromotionsFresh(tenantId, ttlMs = 90 * 1000) {
+        const record = this.getPromotions(tenantId);
+        if (!record || !record.fetchedAt) return false;
+        return (Date.now() - record.fetchedAt) < ttlMs;
+    }
+
+    clearPromotions(tenantId) {
+        if (tenantId) this.promotions.delete(String(tenantId));
+        else this.promotions.clear();
     }
 
     /**
