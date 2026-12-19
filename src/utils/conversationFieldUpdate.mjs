@@ -244,3 +244,150 @@ export function shouldIgnoreRapidStatusAction({
 } = {}) {
   return Boolean(inFlight || (cooldownUntil > 0 && nowMs < cooldownUntil));
 }
+
+const OUTBOUND_SENDER_TYPES = new Set([
+  'agent',
+  'bot',
+  'system',
+  'automation',
+  'human',
+  'internal_note'
+]);
+
+const ACTIVE_CONVERSATION_STATUSES = new Set([
+  'open',
+  'bot',
+  'pending',
+  'unassigned'
+]);
+
+/**
+ * Determina o `conv_status` inicial ao injetar via Realtime (`messages` INSERT) um contato
+ * que ainda não estava carregado nos 300 itens iniciais da memória RAM (`!targetContactLocally`).
+ *
+ * Regra crítica de consistência multi-computador:
+ * - Mensagens de automação PDV ("⭐ Segue seu pedido ⭐", "🛵 SEU PEDIDO ESTÁ A CAMINHO!"),
+ *   sistema ("✅ Resolvido por..."), notas internas ou histórico antigo NUNCA reabrem nem
+ *   inventam tickets ('bot'/'open'); respeitam estritamente `dbConvStatus` (com fallback 'resolved').
+ * - Mensagens ao vivo de operador humano promovem para 'open'.
+ * - Mensagens ao vivo de cliente promovem para 'open' (se IA pausada) ou 'bot', mesmo que o INSERT
+ *   de `messages` chegue milissegundos antes do UPDATE de `conversations`.
+ */
+export function resolveRealtimeMessageInitialConvStatus({
+  dbConvStatus = null,
+  dbConvAiPaused = false,
+  contactBotStatus = null,
+  senderType = null,
+  direction = null,
+  fromMe = false,
+  isHistorical = false
+} = {}) {
+  const normalizedSender = typeof senderType === 'string' ? senderType.trim().toLowerCase() : '';
+  const normalizedDirection = typeof direction === 'string' ? direction.trim().toLowerCase() : '';
+  const normalizedDbStatus = typeof dbConvStatus === 'string' && dbConvStatus.trim()
+    ? dbConvStatus.trim().toLowerCase()
+    : null;
+
+  const isPaused = Boolean(dbConvAiPaused) || contactBotStatus === 'paused';
+  const isOutbound = Boolean(fromMe) || OUTBOUND_SENDER_TYPES.has(normalizedSender);
+  const isHumanOperatorOutbound =
+    !isHistorical &&
+    (normalizedSender === 'human' || normalizedSender === 'agent') &&
+    (normalizedDirection === 'outbound' || normalizedDirection === 'outgoing' || Boolean(fromMe));
+
+  if (isHumanOperatorOutbound) {
+    return 'open';
+  }
+
+  const isLiveClientInbound =
+    !isOutbound &&
+    (normalizedSender === 'client' || !normalizedSender) &&
+    !isHistorical;
+
+  if (isLiveClientInbound) {
+    if (normalizedDbStatus && ACTIVE_CONVERSATION_STATUSES.has(normalizedDbStatus)) {
+      return normalizedDbStatus;
+    }
+    return isPaused ? 'open' : 'bot';
+  }
+
+  if (normalizedDbStatus) {
+    return normalizedDbStatus;
+  }
+
+  if (
+    isHistorical ||
+    normalizedSender === 'automation' ||
+    normalizedSender === 'system' ||
+    normalizedSender === 'internal_note'
+  ) {
+    return 'resolved';
+  }
+
+  if (normalizedSender === 'bot') {
+    return isPaused ? 'open' : 'bot';
+  }
+
+  return 'resolved';
+}
+
+const NON_TICKET_CONV_STATUSES = new Set([
+  'resolved',
+  'closed',
+  'none',
+  'no_conversation'
+]);
+
+/**
+ * Reconcilia contatos em memória contra o conjunto autoritativo completo de conversas
+ * não resolvidas (`status NOT IN ('resolved','closed')`) retornado pelo PostgreSQL no `fetchInitialData`.
+ * Garante auto-cura imediata de qualquer ticket fantasma entre computadores ao sincronizar/focar aba,
+ * preservando conversas recém-chegadas via Realtime nos últimos 10s.
+ */
+export function reconcileStaleLocalOpenTickets({
+  contacts = [],
+  authoritativeOpenConvIds = new Set(),
+  isAuthoritativeComplete = false,
+  nowMs = Date.now(),
+  recentGraceMs = 10000
+} = {}) {
+  if (!isAuthoritativeComplete || !Array.isArray(contacts) || contacts.length === 0) {
+    return contacts;
+  }
+  const openSet = authoritativeOpenConvIds instanceof Set
+    ? authoritativeOpenConvIds
+    : new Set(authoritativeOpenConvIds || []);
+
+  let changed = false;
+  const next = contacts.map((c) => {
+    if (!c || typeof c !== 'object') return c;
+    const convId = typeof c.conv_id === 'string' ? c.conv_id.trim() : '';
+    if (!convId || !UUID_REGEX.test(convId)) return c;
+
+    const currentStatus = typeof c.conv_status === 'string' ? c.conv_status.trim().toLowerCase() : '';
+    if (!currentStatus || NON_TICKET_CONV_STATUSES.has(currentStatus)) {
+      return c;
+    }
+
+    if (openSet.has(convId)) {
+      return c;
+    }
+
+    const recentClientTs = Number(c.lastRealClientMsgAt || c.lastClientMsgAt || 0);
+    if (recentClientTs > 0 && (nowMs - recentClientTs) < recentGraceMs) {
+      return c;
+    }
+
+    changed = true;
+    return {
+      ...c,
+      conv_status: 'resolved',
+      unread: 0,
+      snoozed_until: null,
+      snoozed_at: null,
+      snoozed_by: null
+    };
+  });
+
+  return changed ? next : contacts;
+}

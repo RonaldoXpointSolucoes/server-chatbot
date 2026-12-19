@@ -1,5 +1,5 @@
 {
-  "version": "8.9.4",
-  "buildDate": "2026-12-18T22:19:26.023Z",
-  "summary": "Restauração & Blindagem do Realtime Multi-Computador (Publicação Postgres + Isolamento de Canais), Sincronismo Instantâneo de Instâncias e Refinamento TotemPriceFirewall / Servidor v8.6.5 (v8.9.4)"
+  "version": "8.9.5",
+  "buildDate": "2026-12-19T00:50:00.000Z",
+  "summary": "Paridade Estrita da Contagem de Tickets Multi-Computador (Bloqueio de Tickets Fantasmas de Automação PDV no Realtime + Auto-Cura Autoritativa de Conversas Abertas) (v8.9.5)"
 }

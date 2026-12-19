@@ -2297,8 +2297,17 @@ export default function ChatDashboard() {
     // 3) Não estar bloqueado
     if (c.is_blocked) return false;
 
-    // 4) Não estar resolvido nem encerrado (Somente tickets ativos)
-    if (c.conv_status === 'resolved' || c.conv_status === 'closed' || c.status === 'resolved' || c.status === 'closed' || c.is_resolved === true || Boolean(c.resolved_at)) {
+    // 4) Não estar resolvido, encerrado ou sem conversa aberta (Somente tickets ativos)
+    if (
+      c.conv_status === 'resolved' ||
+      c.conv_status === 'closed' ||
+      c.conv_status === 'none' ||
+      c.conv_status === 'no_conversation' ||
+      c.status === 'resolved' ||
+      c.status === 'closed' ||
+      c.is_resolved === true ||
+      Boolean(c.resolved_at)
+    ) {
       return false;
     }
 

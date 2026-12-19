@@ -40,3 +40,51 @@ export function shouldIsolateRealtimeContactBotFields(params?: {
   isSharedAcrossInstances?: boolean;
   incomingContact?: Record<string, any> | null;
 }): boolean;
+
+export function resolveInitialDataMergeFields(params?: {
+  existing?: Record<string, any>;
+  dbContact?: Record<string, any>;
+  conv?: Record<string, any>;
+  ts?: number;
+  recentResolvedAt?: number;
+  nowMs?: number;
+}): {
+  keepExistingMetadata: boolean;
+  unread: number;
+  lastMsgTimestamp: number;
+  conv_status: string;
+  snoozed_until: string | null;
+  snoozed_at: string | null;
+  snoozed_by: string | null;
+  priority: any;
+  assigned_to: string | null;
+  conv_id: string | null;
+  is_pinned: boolean;
+  is_favorite: boolean;
+  ai_paused: boolean;
+  ai_paused_manually: boolean;
+};
+
+export function shouldIgnoreRapidStatusAction(params?: {
+  inFlight?: boolean;
+  cooldownUntil?: number;
+  nowMs?: number;
+}): boolean;
+
+export function resolveRealtimeMessageInitialConvStatus(params?: {
+  dbConvStatus?: string | null;
+  dbConvAiPaused?: boolean;
+  contactBotStatus?: string | null;
+  senderType?: string | null;
+  direction?: string | null;
+  fromMe?: boolean;
+  isHistorical?: boolean;
+}): string;
+
+export function reconcileStaleLocalOpenTickets<T extends Record<string, any>>(params?: {
+  contacts?: T[];
+  authoritativeOpenConvIds?: Set<string> | Iterable<string>;
+  isAuthoritativeComplete?: boolean;
+  nowMs?: number;
+  recentGraceMs?: number;
+}): T[];

@@ -159,7 +159,9 @@ import {
   areInstanceIdsShared,
   resolveSharedContactBotStatusSync,
   shouldIsolateRealtimeContactBotFields,
-  resolveInitialDataMergeFields
+  resolveInitialDataMergeFields,
+  resolveRealtimeMessageInitialConvStatus,
+  reconcileStaleLocalOpenTickets
 } from '../utils/conversationFieldUpdate.mjs';
 import {
   BulkAiResumeFilterOptions,
@@ -8196,22 +8198,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       }
 
-      // Puxa até 300 conversas mais recentes da caixa ativa + conversas não lidas/não atendidas de TODAS as caixas + tarefas CRM ativas em paralelo
-      const [activeConvsRes, unreadGlobalConvsRes, activeTasksRes] = await Promise.all([
+      // Puxa até 300 conversas mais recentes + conjunto autoritativo completo de tickets não resolvidos de TODAS as caixas + tarefas CRM ativas em paralelo
+      const [activeConvsRes, openTenantConvsRes, activeTasksRes] = await Promise.all([
         convQuery
           .order('is_pinned', { ascending: false })
           .order('last_message_at', { ascending: false })
           .limit(300),
-        activeChannel
-          ? supabase.from('conversations')
-              .select('*, conversation_labels(tenant_labels(*))')
-              .eq('tenant_id', tenant.id)
-              .neq('status', 'resolved')
-              .neq('status', 'closed')
-              .or('unread_count.gt.0,status.eq.unassigned,status.eq.pending')
-              .order('last_message_at', { ascending: false })
-              .limit(200)
-          : Promise.resolve({ data: [] as any[] }),
+        supabase.from('conversations')
+          .select('*, conversation_labels(tenant_labels(*))')
+          .eq('tenant_id', tenant.id)
+          .neq('status', 'resolved')
+          .neq('status', 'closed')
+          .order('last_message_at', { ascending: false })
+          .limit(500),
         supabase.from('contact_notes')
           .select('*')
           .eq('tenant_id', tenant.id)
@@ -8219,9 +8218,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
           .eq('task_completed', false)
       ]);
 
+      const authoritativeOpenRows = openTenantConvsRes?.data || [];
+      const isAuthoritativeOpenSetComplete = !openTenantConvsRes?.error && authoritativeOpenRows.length < 500;
+      const authoritativeOpenConvIds = new Set<string>(
+        authoritativeOpenRows.map((cv: any) => cv?.id).filter(Boolean)
+      );
+
       const rawDbConvs = [
         ...(activeConvsRes.data || []),
-        ...(unreadGlobalConvsRes.data || [])
+        ...authoritativeOpenRows
       ];
       const seenConvIds = new Set<string>();
       const dbConvs = rawDbConvs.filter(cv => {
@@ -8507,8 +8512,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
           const deduplicated: any[] = [];
           const seenIds = new Set();
 
+          // Auto-cura multi-computador: reconcilia qualquer ticket local fantasma contra o conjunto autoritativo de conversas abertas no PostgreSQL
+          const reconciledContacts = reconcileStaleLocalOpenTickets({
+            contacts: newContacts,
+            authoritativeOpenConvIds,
+            isAuthoritativeComplete: isAuthoritativeOpenSetComplete,
+            nowMs: Date.now()
+          });
+
           // Força que todos os contatos no estado tenham ID composto, para evitar bugs de state antigo
-          const normalizedContacts = newContacts.map(c => {
+          const normalizedContacts = reconciledContacts.map(c => {
             if (!String(c.id).includes('_')) {
               return { ...c, id: `${c.id}_${c.instance_id || 'default'}` };
             }
@@ -10736,6 +10749,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
         let targetContactId = null;
         let convInstanceId = m.instance_id || null;
+        let fetchedConvMeta: any = null;
+        const CONV_REALTIME_META_SELECT = 'id, contact_id, instance_id, tenant_id, status, ai_paused, ai_paused_manually, snoozed_until, snoozed_at, snoozed_by, assigned_to, unread_count, is_pinned, is_favorite, priority';
 
         const currentState = get();
 
@@ -10759,16 +10774,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
         }
 
-        // 2. Se não achou localmente, busca o contact_id na tabela conversations (escopado ao tenantId)
+        // 2. Se não achou localmente, busca metadados completos (incluindo status real) na tabela conversations (escopado ao tenantId)
         if (!targetContactId && m.conversation_id) {
           try {
             const { data: conv } = await supabase
               .from('conversations')
-              .select('contact_id, instance_id, tenant_id')
+              .select(CONV_REALTIME_META_SELECT)
               .eq('tenant_id', tenantId)
               .eq('id', m.conversation_id)
               .maybeSingle();
             if (conv) {
+              fetchedConvMeta = conv;
               targetContactId = conv.contact_id;
               convInstanceId = conv.instance_id;
               conversationMetadataCache.set(m.conversation_id, { contact_id: conv.contact_id, instance_id: conv.instance_id });
@@ -10784,11 +10800,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
           try {
             const { data: conv } = await supabase
               .from('conversations')
-              .select('contact_id, instance_id, tenant_id')
+              .select(CONV_REALTIME_META_SELECT)
               .eq('tenant_id', tenantId)
               .eq('id', m.conversation_id)
               .maybeSingle();
             if (conv) {
+              fetchedConvMeta = conv;
               targetContactId = conv.contact_id;
               convInstanceId = conv.instance_id;
               conversationMetadataCache.set(m.conversation_id, { contact_id: conv.contact_id, instance_id: conv.instance_id });
@@ -10872,10 +10889,46 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
 
         if (!targetContactLocally) {
+          // Se o contact_id veio do conversationMetadataCache sem consultar o status atual da conversa, busca o status real do banco antes de injetar
+          if (!fetchedConvMeta && m.conversation_id) {
+            try {
+              const { data: convMeta } = await supabase
+                .from('conversations')
+                .select(CONV_REALTIME_META_SELECT)
+                .eq('tenant_id', tenantId)
+                .eq('id', m.conversation_id)
+                .maybeSingle();
+              if (convMeta) fetchedConvMeta = convMeta;
+            } catch (err) {
+              console.warn('[Realtime] Falha ao consultar status da conversa para novo card local:', err);
+            }
+          }
+
+          const msgTsForInit = m.timestamp ? new Date(m.timestamp).getTime() : Date.now();
+          const isHistoricalForInit = Number.isFinite(msgTsForInit) && (Date.now() - msgTsForInit) > (5 * 60000);
+          const initialConvStatus = resolveRealtimeMessageInitialConvStatus({
+            dbConvStatus: fetchedConvMeta?.status ?? null,
+            dbConvAiPaused: Boolean(fetchedConvMeta?.ai_paused),
+            contactBotStatus: cData.bot_status ?? null,
+            senderType: m.sender_type ?? null,
+            direction: m.direction ?? null,
+            fromMe: Boolean(m.from_me || m.raw_payload?.key?.fromMe),
+            isHistorical: isHistoricalForInit
+          });
+
           cData.id = expectedCompositeIdRefined;
           cData.conv_id = m.conversation_id;
-          cData.conv_status = cData.bot_status === 'paused' ? 'open' : 'bot';
-          cData.unread = 0;
+          cData.conv_status = initialConvStatus;
+          cData.ai_paused = Boolean(fetchedConvMeta?.ai_paused || cData.bot_status === 'paused');
+          cData.ai_paused_manually = Boolean(fetchedConvMeta?.ai_paused_manually || cData.bot_status === 'paused');
+          cData.snoozed_until = fetchedConvMeta?.snoozed_until ?? null;
+          cData.snoozed_at = fetchedConvMeta?.snoozed_at ?? null;
+          cData.snoozed_by = fetchedConvMeta?.snoozed_by ?? null;
+          cData.assigned_to = fetchedConvMeta?.assigned_to ?? null;
+          if (fetchedConvMeta?.is_pinned !== undefined) cData.is_pinned = fetchedConvMeta.is_pinned;
+          if (fetchedConvMeta?.is_favorite !== undefined) cData.is_favorite = fetchedConvMeta.is_favorite;
+          if (fetchedConvMeta?.priority !== undefined) cData.priority = fetchedConvMeta.priority;
+          cData.unread = Number(fetchedConvMeta?.unread_count || 0);
           get().upsertContactLocally(cData as any);
         }
 
@@ -10930,10 +10983,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
                     .eq('id', realId)
                     .maybeSingle();
 
-                  // Evita corrida multi-aba e nunca sobrescreve contato que já possui nome real ou custom_name
+                  // Evita corrida multi-aba e nunca sobrescreve contato que já possui nome real ou custom_name (nem injeta snapshot antigo de conv_status)
                   if (!latestDbContact || !needsContactName(latestDbContact)) {
                     if (latestDbContact?.name && latestDbContact.name !== targetContactLocally?.name) {
-                      get().upsertContactLocally({ ...cData, ...latestDbContact, id: cid } as ContactRow);
+                      get().upsertContactLocally({
+                        id: cid,
+                        tenant_id: cData.tenant_id || tenantId,
+                        instance_id: effectiveInstanceId,
+                        phone: latestDbContact.phone || cData.phone,
+                        whatsapp_jid: cData.whatsapp_jid,
+                        custom_name: latestDbContact.custom_name,
+                        name: latestDbContact.name
+                      } as ContactRow);
                     }
                     return;
                   }
@@ -10946,7 +11007,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
                     .is('custom_name', null);
 
                   if (!updErr) {
-                    get().upsertContactLocally({ ...cData, ...latestDbContact, name: extractedName, id: cid } as ContactRow);
+                    get().upsertContactLocally({
+                      id: cid,
+                      tenant_id: cData.tenant_id || tenantId,
+                      instance_id: effectiveInstanceId,
+                      phone: latestDbContact?.phone || cData.phone,
+                      whatsapp_jid: cData.whatsapp_jid,
+                      custom_name: latestDbContact?.custom_name ?? null,
+                      name: extractedName
+                    } as ContactRow);
                   }
                 } catch (err) {
                   console.warn('[Automation] Falha ao aplicar extração segura de nome:', err);
@@ -11321,9 +11390,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
               conv_status: conv.status || 'open',
               assigned_to: conv.assigned_to,
               unread: conv.unread_count || 0,
+              is_pinned: conv.is_pinned,
+              is_favorite: conv.is_favorite,
+              snoozed_until: conv.snoozed_until,
+              snoozed_at: conv.snoozed_at,
+              snoozed_by: conv.snoozed_by,
+              priority: conv.priority,
               instance_id: instanceId,
               ai_paused: Boolean(conv.ai_paused),
               ai_paused_manually: Boolean(conv.ai_paused_manually),
+              last_message_preview: conv.last_message_preview ?? dbContact.last_message_preview,
+              last_message_at: conv.last_message_at ?? dbContact.last_message_at,
               messages: [],
               lastMsgTimestamp: conv.last_message_at ? new Date(conv.last_message_at).getTime() : Date.now()
             };

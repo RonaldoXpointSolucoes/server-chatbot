@@ -712,6 +712,34 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.9.5',
+    date: '2026-12-18',
+    summary:
+      'Paridade Estrita da Contagem de Tickets Multi-Computador (Bloqueio de Tickets Fantasmas de Automação PDV no Realtime + Auto-Cura Autoritativa de Conversas Abertas) (v8.9.5)',
+    notes: [
+      {
+        id: 'v8-9-5-realtime-phantom-ticket-prevention',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Bloqueio de Tickets Fantasmas em Mensagens de Automação PDV ("⭐ Segue seu pedido ⭐") no Realtime',
+        description:
+          'Corrigido o listener Realtime de novas mensagens para contatos antigos fora do lote inicial de 300 conversas em memória: agora o status real da conversa no Supabase (ex: resolved) é consultado antes de criar o card local, impedindo que notificações automáticas do PDV, mensagens de sistema ou sincronizações históricas abram tickets fantasmas apenas em computadores que já estavam com a tela aberta.',
+      },
+      {
+        id: 'v8-9-5-authoritative-open-tickets-reconciliation',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Sincronismo Autoritativo & Auto-Cura Multi-Computador de Todos os Tickets em Andamento',
+        description:
+          'Carregamento integral de todas as conversas não resolvidas da empresa em todas as visões (incluindo "Todas as Caixas") com reconciliação automática de eventuais snapshots antigos no cache local (localStorage), garantindo que todos os computadores exibam exatamente a mesma quantidade e lista de tickets ativos.',
+      }
+    ]
+  },
+  {
     version: '8.9.4',
     date: '2026-12-18',
     summary:

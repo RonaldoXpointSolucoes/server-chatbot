@@ -9,7 +9,9 @@ import {
   resolveSharedContactBotStatusSync,
   shouldIsolateRealtimeContactBotFields,
   resolveInitialDataMergeFields,
-  shouldIgnoreRapidStatusAction
+  shouldIgnoreRapidStatusAction,
+  resolveRealtimeMessageInitialConvStatus,
+  reconcileStaleLocalOpenTickets
 } from './conversationFieldUpdate.mjs';
 
 test('buildConversationsDbUpdatePayload strips non-schema flags and maps ai_paused status', () => {
@@ -269,4 +271,169 @@ test('shouldIgnoreRapidStatusAction blocks duplicate resolve/reopen clicks durin
   assert.equal(shouldIgnoreRapidStatusAction({ inFlight: true, cooldownUntil: 0, nowMs: now }), true);
   assert.equal(shouldIgnoreRapidStatusAction({ inFlight: false, cooldownUntil: now + 500, nowMs: now }), true);
   assert.equal(shouldIgnoreRapidStatusAction({ inFlight: false, cooldownUntil: now - 10, nowMs: now }), false);
+});
+
+test('resolveRealtimeMessageInitialConvStatus prevents PDV automation/system/historical messages from creating phantom open tickets on other computers', () => {
+  // Reprodução exata do caso Burguer Plus (Leandro Nascimento 21:09 e 5511959593856 21:16):
+  // Contato fora do lote inicial de 300 recebe "⭐ *Segue seu pedido* ⭐" (sender_type='automation') com conversa 'resolved' no banco.
+  assert.equal(
+    resolveRealtimeMessageInitialConvStatus({
+      dbConvStatus: 'resolved',
+      dbConvAiPaused: false,
+      contactBotStatus: 'active',
+      senderType: 'automation',
+      direction: 'outbound',
+      fromMe: true,
+      isHistorical: false
+    }),
+    'resolved'
+  );
+
+  // Mesmo se contact.bot_status legado estiver 'paused', automação em conversa resolvida NÃO pode virar ticket 'open'
+  assert.equal(
+    resolveRealtimeMessageInitialConvStatus({
+      dbConvStatus: 'resolved',
+      dbConvAiPaused: true,
+      contactBotStatus: 'paused',
+      senderType: 'automation',
+      direction: 'outbound',
+      fromMe: true,
+      isHistorical: false
+    }),
+    'resolved'
+  );
+
+  // Sem dbConvStatus carregado, automação/sistema/histórico nunca inventa ticket 'bot'/'open'
+  assert.equal(
+    resolveRealtimeMessageInitialConvStatus({
+      dbConvStatus: null,
+      senderType: 'automation',
+      direction: 'outbound',
+      fromMe: true,
+      isHistorical: false
+    }),
+    'resolved'
+  );
+  assert.equal(
+    resolveRealtimeMessageInitialConvStatus({
+      dbConvStatus: 'resolved',
+      senderType: 'system',
+      direction: 'outgoing',
+      fromMe: true,
+      isHistorical: false
+    }),
+    'resolved'
+  );
+  assert.equal(
+    resolveRealtimeMessageInitialConvStatus({
+      dbConvStatus: null,
+      senderType: 'client',
+      direction: 'inbound',
+      fromMe: false,
+      isHistorical: true
+    }),
+    'resolved'
+  );
+
+  // Se a conversa JÁ estiver aberta ('bot' ou 'open') no banco e chegar uma automação, preserva o status aberto real
+  assert.equal(
+    resolveRealtimeMessageInitialConvStatus({
+      dbConvStatus: 'bot',
+      senderType: 'automation',
+      direction: 'outbound',
+      fromMe: true,
+      isHistorical: false
+    }),
+    'bot'
+  );
+});
+
+test('resolveRealtimeMessageInitialConvStatus promotes live client inbound and live human operator outbound accurately', () => {
+  // Cliente real manda mensagem ao vivo (mesmo se messages INSERT chegar milissegundos antes do UPDATE de conversations)
+  assert.equal(
+    resolveRealtimeMessageInitialConvStatus({
+      dbConvStatus: 'resolved',
+      dbConvAiPaused: false,
+      contactBotStatus: 'active',
+      senderType: 'client',
+      direction: 'inbound',
+      fromMe: false,
+      isHistorical: false
+    }),
+    'bot'
+  );
+  assert.equal(
+    resolveRealtimeMessageInitialConvStatus({
+      dbConvStatus: 'resolved',
+      dbConvAiPaused: true,
+      contactBotStatus: 'active',
+      senderType: 'client',
+      direction: 'inbound',
+      fromMe: false,
+      isHistorical: false
+    }),
+    'open'
+  );
+
+  // Operador humano envia mensagem ao vivo
+  assert.equal(
+    resolveRealtimeMessageInitialConvStatus({
+      dbConvStatus: 'resolved',
+      dbConvAiPaused: false,
+      contactBotStatus: 'active',
+      senderType: 'human',
+      direction: 'outbound',
+      fromMe: true,
+      isHistorical: false
+    }),
+    'open'
+  );
+});
+
+test('reconcileStaleLocalOpenTickets self-heals phantom open tickets absent from authoritative tenant open set while keeping real open tickets', () => {
+  const nowMs = 1_797_640_000_000;
+  const crisConvId = '204a6eb1-6484-45bf-b926-de852a9c157c';
+  const leandroConvId = '4b29a78c-6932-46a6-8eb7-37c6f6b1d20e';
+  const phoneConvId = '339c0530-1c16-4dd7-9ffe-91f4faccd5a1';
+  const justArrivedConvId = '99999999-1111-4444-8888-aaaaaaaaaaaa';
+
+  const contacts = [
+    {
+      id: '6039174e_bbf0',
+      conv_id: crisConvId,
+      conv_status: 'bot',
+      unread: 1
+    },
+    {
+      id: '4a7f5c3f_bbf0',
+      conv_id: leandroConvId,
+      conv_status: 'bot',
+      unread: 0
+    },
+    {
+      id: 'b6b0ba71_bbf0',
+      conv_id: phoneConvId,
+      conv_status: 'open',
+      unread: 0
+    },
+    {
+      id: '11111111_bbf0',
+      conv_id: justArrivedConvId,
+      conv_status: 'bot',
+      unread: 1,
+      lastRealClientMsgAt: nowMs - 2000 // chegou há 2s via Realtime (protegido contra corrida)
+    }
+  ];
+
+  const reconciled = reconcileStaleLocalOpenTickets({
+    contacts,
+    authoritativeOpenConvIds: new Set([crisConvId]),
+    isAuthoritativeComplete: true,
+    nowMs
+  });
+
+  assert.equal(reconciled[0].conv_status, 'bot');
+  assert.equal(reconciled[1].conv_status, 'resolved');
+  assert.equal(reconciled[2].conv_status, 'resolved');
+  assert.equal(reconciled[3].conv_status, 'bot');
 });
