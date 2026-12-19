@@ -126,12 +126,102 @@ export function formatAudioTranscriptForAi(transcription, speakerRole = 'client'
     return `[Áudio do cliente transcrito]: "${clean}"`;
 }
 
+export const QUOTED_REPLY_PREFIX = '[Respondendo à mensagem:';
+const MAX_QUOTED_TEXT_CHARS = 600;
+const MESSAGE_WRAPPER_KEYS = [
+    'ephemeralMessage',
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'documentWithCaptionMessage',
+    'editedMessage'
+];
+
+function unwrapProtoMessage(message) {
+    let current = message;
+    for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+        const wrapperKey = MESSAGE_WRAPPER_KEYS.find((k) => current[k]?.message && typeof current[k].message === 'object');
+        if (!wrapperKey) break;
+        current = current[wrapperKey].message;
+    }
+    return current && typeof current === 'object' ? current : null;
+}
+
+/**
+ * Extrai o texto legível de uma mensagem citada (`contextInfo.quotedMessage`) do WhatsApp.
+ */
+export function extractTextFromQuotedProto(quotedMessage) {
+    const q = unwrapProtoMessage(quotedMessage);
+    if (!q) return '';
+    const candidates = [
+        q.conversation,
+        q.extendedTextMessage?.text,
+        q.imageMessage?.caption ? `[Imagem] ${q.imageMessage.caption}` : (q.imageMessage ? '[Imagem]' : ''),
+        q.videoMessage?.caption ? `[Vídeo] ${q.videoMessage.caption}` : (q.videoMessage ? '[Vídeo]' : ''),
+        q.documentMessage ? `[Documento] ${q.documentMessage.caption || q.documentMessage.fileName || ''}`.trim() : '',
+        q.audioMessage ? '🎵 Áudio' : '',
+        q.stickerMessage ? '[Figurinha]' : '',
+        q.buttonsMessage?.contentText,
+        q.listMessage?.description || q.listMessage?.title,
+        q.templateMessage?.hydratedTemplate?.hydratedContentText,
+        q.interactiveMessage?.body?.text,
+        q.pollCreationMessage?.name || q.pollCreationMessageV3?.name,
+        q.locationMessage ? '[Localização]' : ''
+    ];
+    const found = candidates.find((c) => typeof c === 'string' && c.trim() !== '');
+    if (!found) return '';
+    const clean = found.replace(/\s+/g, ' ').trim();
+    return clean.length > MAX_QUOTED_TEXT_CHARS ? `${clean.slice(0, MAX_QUOTED_TEXT_CHARS)}…` : clean;
+}
+
+/**
+ * Localiza `contextInfo.quotedMessage` em qualquer tipo de mensagem Baileys (texto estendido, imagem, áudio, documento...)
+ * aceitando tanto o WAMessage completo (`{ key, message }`) quanto o objeto `message` puro salvo em `raw_payload`.
+ */
+export function extractQuotedMessageContext(rawPayload) {
+    if (!rawPayload || typeof rawPayload !== 'object') return null;
+    const message = unwrapProtoMessage(rawPayload.message && typeof rawPayload.message === 'object' ? rawPayload.message : rawPayload);
+    if (!message) return null;
+    for (const value of Object.values(message)) {
+        const ctx = value && typeof value === 'object' ? value.contextInfo : null;
+        if (!ctx?.quotedMessage) continue;
+        const text = extractTextFromQuotedProto(ctx.quotedMessage);
+        if (!text) continue;
+        return {
+            text,
+            stanzaId: ctx.stanzaId || null,
+            participant: ctx.participant || null
+        };
+    }
+    return null;
+}
+
+/**
+ * Formata a resposta citada para a IA: `[Respondendo à mensagem: "..."] Texto do cliente`.
+ */
+export function formatQuotedReplyForAi(quotedText, ownText = '') {
+    const quote = String(quotedText || '').trim();
+    const own = String(ownText || '').trim();
+    if (!quote) return own;
+    if (own.startsWith(QUOTED_REPLY_PREFIX)) return own;
+    const header = `${QUOTED_REPLY_PREFIX} "${quote.replace(/"/g, "'")}"]`;
+    return own ? `${header} ${own}` : header;
+}
+
 /**
  * Resolve o texto efetivo de uma mensagem salva no banco para histórico, roteamento, RAG e memória da IA.
  * Prioriza `transcription` para áudios (com identificação de quem falou) e `media_metadata.image_analysis` para imagens.
+ * Quando a mensagem é uma resposta citando outra (quoted reply do WhatsApp), prefixa o trecho citado.
  */
 export function resolveMessageTextForAi(msgRow) {
     if (!msgRow || typeof msgRow !== 'object') return '';
+    const baseText = resolveMessageBodyTextForAi(msgRow);
+    const quoted = extractQuotedMessageContext(msgRow.raw_payload);
+    if (!quoted?.text) return baseText;
+    return formatQuotedReplyForAi(quoted.text, baseText);
+}
+
+function resolveMessageBodyTextForAi(msgRow) {
     const speakerRole = resolveSpeakerRoleFromMessageRow(msgRow);
     const transcription = String(msgRow.transcription || '').trim();
     const rawText = String(msgRow.text_content || '').trim();

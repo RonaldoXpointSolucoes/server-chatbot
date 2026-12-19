@@ -712,6 +712,73 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.9.7',
+    date: '2026-12-19',
+    summary:
+      'Menu Flutuante de Avisos Sonoros 2.0 (Portal sem sobreposição + Bottom Sheet Mobile + Modo Claro/Escuro), Continuidade Inteligente de Contexto no Mesmo Dia Pós-Resolvido, Leitura de Mensagens Citadas do WhatsApp, Adiantamento para Consumo no Salão e Resiliência Anti-Silêncio contra Timeouts Transientes do Supabase / Servidor v8.6.8 (v8.9.7)',
+    notes: [
+      {
+        id: 'v8-9-7-sound-menu-portal-bottom-sheet',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Menu Flutuante de Avisos Sonoros 2.0 (React Portal sem Sobreposição + Bottom Sheet Mobile + Modo Claro/Escuro)',
+        description:
+          'O painel do ícone "🔊" agora é renderizado em camada própria (React Portal) acima de toda a interface, sem ser cortado nem cobrir o menu lateral. No Desktop/Tablet ele se posiciona logo abaixo do botão e se reajusta ao rolar ou redimensionar a tela; no celular (abaixo de 640px) abre como Bottom Sheet com pílula de arraste e botão ✕. Funciona nos modos Claro e Escuro e fecha com a tecla Esc ou clicando fora.',
+        guide: {
+          moduleGroup: 'chat-header',
+          moduleLabel: 'Chat ao Vivo • Topo da Lista de Conversas (Som Pessoal)',
+          purpose:
+            'Garantir que o operador consiga ajustar volume, potência (Alto/Turbo) e testar os 4 timbres de alerta em qualquer tamanho de tela, sem o menu ficar escondido atrás de outros elementos, cortado nas bordas ou ilegível no modo claro.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. No topo da coluna da lista de conversas (entre o selo PROD e o botão de tema ☀️), clique no ícone de som "🔊"',
+            '3. No celular, o mesmo botão abre o painel deslizando de baixo para cima (Bottom Sheet)'
+          ],
+          howToTest: [
+            '1. No Desktop, abra /chat e clique em "🔊": o painel deve aparecer logo abaixo do botão, inteiro na tela e sem cobrir o menu lateral.',
+            '2. Role a página ou redimensione a janela: o painel acompanha o botão. Pressione Esc ou clique fora para fechar.',
+            '3. No celular (ou DevTools < 640px), toque em "🔊": o painel abre como Bottom Sheet com pílula e botão ✕. Alterne o tema ☀️/🌙 e confirme a legibilidade nos dois modos.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Barra Superior da Lista de Conversas',
+            contextElements: ['🟢 PROD', '☀️ Tema', '⋮ Mais Opções'],
+            targetButtonLabel: '🔊 Som Pessoal 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra superior direita da coluna de conversas, entre o selo PROD e o botão de Tema (☀️)',
+            visualPreviewVariant: 'chat-header-modify'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (Abrir Menu de Som)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v8-9-7-same-day-continuity-quoted-replies',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Continuidade Inteligente de Contexto no Mesmo Dia Pós-Resolvido, Leitura de Mensagens Citadas (Quote/Reply WhatsApp) e Adiantamento para Consumo no Salão',
+        description:
+          'A IA agora mantém o contexto quando o cliente volta no mesmo dia após o atendimento ser marcado como "Resolvido" (o corte de sessão só ocorre em outro dia ou após mais de 6h). Mensagens respondidas/citadas no WhatsApp (inclusive em mídia, temporárias e visualização única) passam a ser lidas pela IA no histórico, no roteador e no RAG. Também foi adicionado o fluxo de pedido adiantado para consumo no salão, sem solicitar endereço nem cobrar taxa de entrega, priorizando os pedidos já registrados no dia.'
+      },
+      {
+        id: 'v8-9-7-transient-supabase-anti-silence',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Resiliência Anti-Silêncio contra Timeouts Transientes do Supabase (Retry Idempotente + Reagendamento Automático do Lote da IA)',
+        description:
+          'Timeouts de rede do banco (SUPABASE_FETCH_TIMEOUT) agora são repetidos automaticamente apenas em operações idempotentes (leituras, RPC e upsert), sem risco de gravação duplicada. Quando a validação de envio da IA falha por instabilidade transitória, o mesmo lote de mensagens do cliente é reagendado (4s, 10s, 25s) em vez de descartado, eliminando o silêncio da IA sem perda de mensagens. Pausas humanas confirmadas continuam sendo respeitadas imediatamente.'
+      }
+    ]
+  },
+  {
     version: '8.9.6',
     date: '2026-12-19',
     summary:

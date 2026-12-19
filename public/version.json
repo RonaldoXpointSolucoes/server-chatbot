@@ -1,5 +1,5 @@
 {
-  "version": "8.9.6",
-  "buildDate": "2026-12-19T16:07:25.237Z",
-  "summary": "Avisos Sonoros Pessoais Multi-Eventos com Ganho Extra (Turbo +150%), Copiloto IA Multimodal em Anotação CRM (Texto/Imagem/Áudio -> RAG, Lançar Pedido & Retomar IA), Etiquetas Automáticas (Super Cliente & N Pedidos), Horários de Categorias GastroFood e Memória de Pedidos do Dia / Servidor v8.6.6 (v8.9.6)"
+  "version": "8.9.7",
+  "buildDate": "2026-12-19T19:58:07.766Z",
+  "summary": "Menu Flutuante de Avisos Sonoros 2.0 (Portal sem sobreposição + Bottom Sheet Mobile + Modo Claro/Escuro), Continuidade Inteligente de Contexto no Mesmo Dia Pós-Resolvido, Leitura de Mensagens Citadas do WhatsApp, Adiantamento para Consumo no Salão e Resiliência Anti-Silêncio contra Timeouts Transientes do Supabase / Servidor v8.6.8 (v8.9.7)"
 }

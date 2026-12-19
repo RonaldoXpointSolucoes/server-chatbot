@@ -152,6 +152,79 @@ export function isTransientSupabaseError(err) {
 }
 
 /**
+ * Classifica (case-insensitive) se uma falha de fetch para o Supabase é transitória e pode ser retentada,
+ * incluindo os aborts internos `SUPABASE_FETCH_TIMEOUT_<ms>MS`, `SUPABASE_WALL_TIMEOUT` e `SUPABASE_BODY_TIMEOUT`.
+ */
+export function isRetryableSupabaseFetchError(error) {
+  if (!error) return false;
+  const errorMsg = String(error?.message || error || '');
+  if (errorMsg.includes('CircuitBreaker')) return false;
+  const lowerMsg = errorMsg.toLowerCase();
+  const errorCode = String(error?.code || error?.cause?.code || '');
+  const errorName = String(error?.name || '');
+  return (
+    lowerMsg.includes('fetch failed') ||
+    lowerMsg.includes('timeout') ||
+    lowerMsg.includes('econnreset') ||
+    lowerMsg.includes('etimedout') ||
+    lowerMsg.includes('epipe') ||
+    lowerMsg.includes('enotfound') ||
+    lowerMsg.includes('eai_again') ||
+    lowerMsg.includes('econnrefused') ||
+    lowerMsg.includes('connecttimeouterror') ||
+    lowerMsg.includes('socketerror') ||
+    lowerMsg.includes('connection closed') ||
+    lowerMsg.includes('database connection') ||
+    errorCode === 'UND_ERR_CONNECT_TIMEOUT' ||
+    errorCode === 'UND_ERR_SOCKET' ||
+    errorCode === 'UND_ERR_BODY_TIMEOUT' ||
+    errorCode === 'UND_ERR_HEADERS_TIMEOUT' ||
+    errorCode === 'ECONNRESET' ||
+    errorCode === 'ETIMEDOUT' ||
+    errorName === 'AbortError' ||
+    errorName === 'TimeoutError'
+  );
+}
+
+/**
+ * Requisição segura para repetir após timeout: leituras (GET/HEAD/OPTIONS), RPCs do PostgREST e upserts
+ * idempotentes (`Prefer: resolution=merge-duplicates|ignore-duplicates`).
+ */
+export function isIdempotentSupabaseRequest(url, options = {}) {
+  const method = String(options?.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  const urlStr = typeof url === 'string' ? url : String(url || '');
+  if (urlStr.includes('/rest/v1/rpc/')) return true;
+  const headers = options?.headers;
+  let prefer = '';
+  if (headers && typeof headers.get === 'function') {
+    prefer = String(headers.get('Prefer') || headers.get('prefer') || '');
+  } else if (headers && typeof headers === 'object') {
+    prefer = String(headers.Prefer || headers.prefer || '');
+  }
+  return /resolution=(?:merge|ignore)-duplicates/i.test(prefer);
+}
+
+/**
+ * Timeout ocorrido DEPOIS que a requisição pode ter chegado ao servidor (aguardando headers/corpo).
+ * Timeouts de CONEXÃO (`UND_ERR_CONNECT_TIMEOUT` / `ConnectTimeoutError`) não entram aqui.
+ */
+export function isPostSendTimeoutError(error) {
+  if (!error) return false;
+  const msg = String(error?.message || error || '');
+  const lower = msg.toLowerCase();
+  const code = String(error?.code || error?.cause?.code || '');
+  if (code === 'UND_ERR_CONNECT_TIMEOUT' || lower.includes('connecttimeouterror')) return false;
+  return (
+    lower.includes('timeout') ||
+    code === 'UND_ERR_BODY_TIMEOUT' ||
+    code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    error?.name === 'AbortError' ||
+    error?.name === 'TimeoutError'
+  );
+}
+
+/**
  * Fetch resiliente com retry, jitter exponencial e tratamento de falhas de conexão / 5xx
  * para comunicação transparente e ininterrupta do Node.js com a API Supabase Cloud.
  */
@@ -264,33 +337,22 @@ async function resilientFetch(url, options = {}, retries = 2, delay = 600) {
     clearTimeout(fetchOptions.timer);
     const errorMsg = error?.message || String(error);
     const errorCode = error?.code || '';
-    const errorName = error?.name || '';
     
     // Se o erro foi gerado pelo próprio CircuitBreaker, NÃO grava como nova falha da rede Supabase!
     if (errorMsg.includes('CircuitBreaker')) {
       throw error;
     }
 
-    const isTransientNetworkError = 
-      errorMsg.includes('fetch failed') ||
-      errorMsg.includes('Timeout') ||
-      errorMsg.includes('timeout') ||
-      errorMsg.includes('ECONNRESET') ||
-      errorMsg.includes('ETIMEDOUT') ||
-      errorMsg.includes('EPIPE') ||
-      errorMsg.includes('ENOTFOUND') ||
-      errorMsg.includes('EAI_AGAIN') ||
-      errorMsg.includes('ECONNREFUSED') ||
-      errorCode === 'UND_ERR_CONNECT_TIMEOUT' ||
-      errorCode === 'UND_ERR_SOCKET' ||
-      errorCode === 'UND_ERR_BODY_TIMEOUT' ||
-      errorCode === 'UND_ERR_HEADERS_TIMEOUT' ||
-      errorMsg.includes('ConnectTimeoutError') ||
-      errorMsg.includes('SocketError') ||
-      errorMsg.includes('Connection closed') ||
-      errorMsg.includes('database connection') ||
-      errorName === 'AbortError' ||
-      errorName === 'TimeoutError';
+    // Caso Mayara (19/12/2026): o abort interno usa `SUPABASE_FETCH_TIMEOUT_15000MS` (MAIÚSCULO, name='Error'),
+    // que o antigo teste case-sensitive (`Timeout`/`timeout`) nunca reconhecia -> ZERO retentativas em timeout.
+    // Cancelamentos explícitos do chamador (options.signal abortado) NUNCA são retentados.
+    const callerAborted = Boolean(options?.signal?.aborted);
+    // Escritas não-idempotentes (POST/PATCH/PUT/DELETE fora de upsert/RPC) NÃO são retentadas após timeout de
+    // leitura/resposta, pois o servidor pode já ter gravado (evita duplicidade). Falhas de CONEXÃO (requisição
+    // nunca enviada) seguem retentáveis para qualquer método.
+    const blockedUnsafeTimeoutRetry =
+      !isIdempotentSupabaseRequest(urlStr, options) && isPostSendTimeoutError(error);
+    const isTransientNetworkError = !callerAborted && !blockedUnsafeTimeoutRetry && isRetryableSupabaseFetchError(error);
 
     if (isTransientNetworkError && effectiveRetries > 0 && !nodeSupabaseCircuitBreaker.isCircuitOpen()) {
       const jitter = Math.floor(Math.random() * 350);

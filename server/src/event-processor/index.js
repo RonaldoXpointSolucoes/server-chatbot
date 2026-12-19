@@ -13,7 +13,9 @@ import AutomationWorker from '../automation-worker/agent.js';
 import {
     formatAudioTranscriptForAi,
     transcribeAndPersistAudioMessage,
-    resolveSpeakerRoleFromMessageRow
+    resolveSpeakerRoleFromMessageRow,
+    extractQuotedMessageContext,
+    formatQuotedReplyForAi
 } from '../automation-worker/audio-transcriber.js';
 import {
     analyzeAndPersistImageMessage,
@@ -3518,6 +3520,11 @@ class EventProcessor {
             const itemMsg = item.msg;
             if (!itemB || !itemMsg) continue;
 
+            // Resposta citada (quoted reply do WhatsApp): carrega o trecho citado junto ao texto do cliente
+            // para que roteador e LLM saibam exatamente a qual mensagem anterior o cliente está respondendo.
+            const quotedCtx = extractQuotedMessageContext(itemB.rawMsg || itemMsg.raw_payload);
+            const partsBefore = resolvedParts.length;
+
             try {
                 if (itemB.msgType === 'audio') {
                     const tr = await this._triggerMediaEnrichment(itemMsg, itemB);
@@ -3570,6 +3577,9 @@ class EventProcessor {
                                 })
                                 : itemB.textMessage));
                     if (fallbackText) resolvedParts.push(fallbackText);
+                }
+                if (quotedCtx?.text && resolvedParts.length > partsBefore) {
+                    resolvedParts[resolvedParts.length - 1] = formatQuotedReplyForAi(quotedCtx.text, resolvedParts[resolvedParts.length - 1]);
                 }
             } catch (trErr) {
                 console.warn(`[EventProcessor] Aviso ao resolver mídia/transcrição (${itemMsg?.whatsapp_message_id || 'sem_id'}):`, trErr?.message || trErr);

@@ -248,6 +248,197 @@ export function buildSameDayOrderContextPromptSection(messages = [], { now = new
   );
 }
 
+export const ACTIVE_SESSION_GAP_MS = 8 * 60 * 60 * 1000; // 8h de inatividade encerra a sessão anterior
+export const RESOLVED_SAME_DAY_CONTINUITY_MS = 6 * 60 * 60 * 1000; // retomada pós-Resolvido no mesmo dia (<= 6h)
+
+export function isResolvedTicketMarker(m) {
+  if (!m || m.sender_type !== 'system') return false;
+  const txt = String(m.text_content || '');
+  return txt.includes('Resolvido por') || txt.includes('Resolvido em lote');
+}
+
+function toMs(ts) {
+  const ms = ts ? new Date(ts).getTime() : NaN;
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Calcula o índice inicial da sessão ativa de atendimento (mensagens em ordem cronológica).
+ *
+ * Regras:
+ * - Hiato > 8h entre mensagens não-system inicia nova sessão.
+ * - Marcador `✅ Resolvido por...` encerra a sessão anterior, EXCETO quando o cliente retoma a conversa
+ *   no MESMO DIA (America/Sao_Paulo) em até 6h da última interação anterior ao marcador.
+ *   Caso Mayara (19/12/2026): Feijoada Média para consumo no local às 15:29, ticket resolvido às 15:49,
+ *   cliente retomou às 16:17 citando a pergunta da IA — a IA não pode sofrer amnésia do assunto do dia.
+ *
+ * Retorna `{ startIndex, preservedAcrossResolvedMarker }`.
+ */
+export function computeActiveSessionStart(chronological = [], {
+  sessionGapMs = ACTIVE_SESSION_GAP_MS,
+  resolvedContinuityMs = RESOLVED_SAME_DAY_CONTINUITY_MS
+} = {}) {
+  const list = Array.isArray(chronological) ? chronological : [];
+  let startIndex = 0;
+  let lastActiveTs = null;
+  let pendingCut = null;
+  let preservedAcrossResolvedMarker = false;
+
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (!m) continue;
+    if (isResolvedTicketMarker(m)) {
+      if (!pendingCut) {
+        pendingCut = { prevStart: startIndex, prevActiveTs: lastActiveTs };
+      }
+      startIndex = i + 1;
+      continue;
+    }
+    if (m.sender_type === 'system') continue;
+
+    const curTs = toMs(m.timestamp);
+    if (pendingCut) {
+      const { prevStart, prevActiveTs } = pendingCut;
+      pendingCut = null;
+      const keepThread =
+        prevActiveTs !== null &&
+        curTs !== null &&
+        curTs >= prevActiveTs &&
+        curTs - prevActiveTs <= resolvedContinuityMs &&
+        getSaoPauloDateKey(prevActiveTs) === getSaoPauloDateKey(curTs);
+      if (keepThread) {
+        startIndex = prevStart;
+        preservedAcrossResolvedMarker = true;
+      } else {
+        // Corte definitivo pelo Resolvido (outro dia ou hiato longo): a sessão recomeça aqui.
+        if (curTs !== null) lastActiveTs = curTs;
+        continue;
+      }
+    }
+
+    if (curTs !== null) {
+      if (lastActiveTs !== null && curTs - lastActiveTs > sessionGapMs) {
+        startIndex = i;
+        preservedAcrossResolvedMarker = false;
+      }
+      lastActiveTs = curTs;
+    }
+  }
+
+  return { startIndex, preservedAcrossResolvedMarker };
+}
+
+/**
+ * Retorna as mensagens (sem `system`) da sessão ativa, preservando o fio do mesmo dia através de `Resolvido por`.
+ */
+export function selectActiveSessionMessages(chronological = [], options = {}) {
+  const list = Array.isArray(chronological) ? chronological : [];
+  const { startIndex } = computeActiveSessionStart(list, options);
+  return list.slice(startIndex).filter((m) => m && m.sender_type !== 'system');
+}
+
+const WORD_END = '(?![A-Za-zÀ-ÿ0-9])';
+const DINE_IN_INTENT_REGEX = new RegExp(
+  `\\b(?:iremos|vamos|vou|irei|estamos\\s+indo|estou\\s+indo|passamos|passo)\\s+(?:at[ée]\\s+(?:o\\s+|a\\s+|ao\\s+)?|a[oa]\\s+|n[oa]\\s+)?(?:local|loja|restaurante|sal[aã]o|a[ií])${WORD_END}` +
+  `|\\b(?:comer|consumir|almo[çc]ar|jantar)\\s+(?:a[ií]|l[aá]|no\\s+local|no\\s+sal[aã]o|na\\s+loja|no\\s+restaurante)${WORD_END}` +
+  `|\\bconsumo\\s+no\\s+(?:local|sal[aã]o)${WORD_END}`,
+  'i'
+);
+const ADVANCE_ORDER_REGEX = /\b(?:adiantad[oa]|adiantar|deixar?\s+(?:o\s+pedido\s+)?(?:pronto|adiantado|encaminhado)|pode\s+deixar\s+o\s+pedido|j[aá]\s+deixa\s+(?:pronto|adiantado))(?![A-Za-zÀ-ÿ0-9])/i;
+
+export function detectDineInIntent(text = '') {
+  return DINE_IN_INTENT_REGEX.test(String(text || ''));
+}
+
+export function detectAdvanceOrderIntent(text = '') {
+  return ADVANCE_ORDER_REGEX.test(String(text || ''));
+}
+
+function compactLine(txt = '', max = 260) {
+  const clean = String(txt || '').replace(/\s+/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+/**
+ * Seção de prompt que mantém o fio do atendimento do MESMO DIA quando um operador marcou `Resolvido`
+ * e o cliente retomou a conversa (opcionalmente citando uma mensagem anterior), incluindo o fluxo de
+ * pedido adiantado para CONSUMO NO SALÃO / chegada em X minutos.
+ */
+export function buildSameDayResolvedContinuityPromptSection(messages = [], {
+  now = new Date(),
+  currentText = '',
+  resolveText = (m) => String(m?.text_content || '')
+} = {}) {
+  const todayKey = getSaoPauloDateKey(now);
+  if (!todayKey || !Array.isArray(messages) || messages.length === 0) return '';
+
+  const today = [...messages]
+    .filter((m) => m && m.timestamp && getSaoPauloDateKey(m.timestamp) === todayKey)
+    .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+
+  let lastMarkerIdx = -1;
+  for (let i = today.length - 1; i >= 0; i--) {
+    if (isResolvedTicketMarker(today[i])) { lastMarkerIdx = i; break; }
+  }
+
+  const beforeMarker = lastMarkerIdx >= 0
+    ? today.slice(0, lastMarkerIdx).filter((m) => m.sender_type !== 'system')
+    : [];
+  const hasResumedThread = lastMarkerIdx >= 0 && beforeMarker.length > 0;
+
+  const clientTexts = today
+    .filter((m) => m.sender_type !== 'system' && !(m.direction === 'outbound' || ['bot', 'human', 'agent', 'automation'].includes(String(m.sender_type || '').toLowerCase())))
+    .map((m) => resolveText(m));
+  const allClientText = `${clientTexts.join('\n')}\n${currentText || ''}`;
+  const dineIn = detectDineInIntent(allClientText);
+  const advance = detectAdvanceOrderIntent(`${currentText || ''}\n${clientTexts.slice(-3).join('\n')}`);
+
+  if (!hasResumedThread && !(dineIn && advance)) return '';
+
+  // Pedido já registrado hoje (cupom PDV / confirmação da IA): a seção 🚨 de pedidos do dia tem prioridade —
+  // NUNCA reconfirmar/reoferecer itens já pedidos nem oferecer bebidas (ex: Bruno Godinho, Pedido 14440).
+  const sameDayOrders = extractSameDayOrdersFromMessages(messages, { now });
+  const hasOrderAlreadyPlacedToday = sameDayOrders.length > 0;
+  const placedOrderRule =
+    `PEDIDO JÁ REALIZADO HOJE (seção 🚨 acima): siga aquela seção — NÃO reconfirme nem reofereça itens já pedidos, NÃO ofereça bebidas/acompanhamentos e trate um pedido novo como SEPARADO somente se o cliente pedir explicitamente.`;
+
+  let section = '';
+  if (hasResumedThread) {
+    const markerTime = formatSaoPauloTimeHHMM(today[lastMarkerIdx].timestamp);
+    const recap = beforeMarker.slice(-6).map((m) => {
+      const sender = String(m.sender_type || '').toLowerCase();
+      const who = (sender === 'bot') ? 'IA' : (sender === 'human' || sender === 'agent') ? 'Atendente' : (sender === 'automation' ? 'Automação' : (m.direction === 'outbound' ? 'Loja' : 'Cliente'));
+      return `  - [${formatSaoPauloTimeHHMM(m.timestamp)}] ${who}: "${compactLine(resolveText(m))}"`;
+    }).join('\n');
+
+    section +=
+      `\n\n### 🧵 CONTINUIDADE DO ATENDIMENTO DE HOJE (TICKET MARCADO COMO RESOLVIDO${markerTime ? ` ÀS ${markerTime}` : ''}, MAS O CLIENTE RETOMOU O MESMO ASSUNTO) ###\n` +
+      `O ticket foi encerrado por um operador, porém o cliente voltou a falar HOJE. O marcador "Resolvido" NÃO apaga o assunto do dia. Últimas mensagens antes do encerramento:\n` +
+      `${recap}\n` +
+      `REGRAS OBRIGATÓRIAS:\n` +
+      (hasOrderAlreadyPlacedToday
+        ? `1. Interprete a nova mensagem do cliente no contexto do atendimento de hoje (dúvidas sobre o pedido já registrado, horários, retirada/chegada). NUNCA recomece do zero, NUNCA cumprimente como primeiro contato e NUNCA misture um pedido novo ao pedido já finalizado sem o cliente pedir explicitamente.\n`
+        : `1. Interprete a nova mensagem do cliente como CONTINUAÇÃO direta deste assunto (pratos, tamanhos, quantidades, modalidade e perguntas pendentes que a própria loja fez). NUNCA recomece do zero, NUNCA cumprimente como primeiro contato e NUNCA troque o produto em discussão por outro genérico (ex: se falavam de Feijoada Média, JAMAIS pergunte "Quais itens ou lanches vocês vão querer?").\n`) +
+      `2. Se a mensagem começar com "[Respondendo à mensagem: ...]", o cliente CITOU (reply do WhatsApp) aquela mensagem: responda exatamente à pergunta/proposta citada.\n` +
+      (hasOrderAlreadyPlacedToday
+        ? `3. ${placedOrderRule}\n`
+        : `3. Confirme de forma contextualizada o item de interesse já mencionado (ex: "Vi que você tinha interesse na Feijoada Média! Vai ser 1 Feijoada Média mesmo?") antes de seguir para as próximas etapas.\n`);
+  }
+
+  if (dineIn) {
+    section +=
+      `\n### 🍽️ PEDIDO ADIANTADO PARA CONSUMO NO SALÃO / CHEGADA EM X MINUTOS ###\n` +
+      `O cliente indicou que VAI ATÉ A LOJA para comer no local${advance ? ' e pediu para DEIXAR O PEDIDO ADIANTADO' : ''}. Regras:\n` +
+      `1. NÃO é delivery: NUNCA peça endereço, CEP, nem cobre/cite taxa de entrega. Trate a modalidade como RETIRADA/CONSUMO NO LOCAL (taxa R$ 0,00).\n` +
+      (hasOrderAlreadyPlacedToday
+        ? `2. ${placedOrderRule}\n`
+        : `2. Confirme o(s) item(ns) já escolhido(s) na conversa e a quantidade (ex: "Vai ser 1 Feijoada Média mesmo para deixarmos adiantada para vocês no salão?") e ofereça UMA vez bebida/suco para acompanhar.\n` +
+          `3. Registre no pedido/observação ("complement") que é CONSUMO NO SALÃO com previsão de chegada informada pelo cliente (ex: "Consumo no salão — cliente chega em ~15 min"), confirme o nome para identificação na chegada e siga normalmente com pagamento/resumo conforme as regras da loja (ou combine pagamento no local se a loja permitir).\n`);
+  }
+
+  return section;
+}
+
 /**
  * Garante o contrato do Gemini (`history[0].role === 'user'` e alternância estrita `user <-> model`)
  * SEM descartar mensagens iniciais enviadas pela loja/automação (como `"⭐ Segue seu pedido ⭐"`
@@ -293,16 +484,18 @@ export async function fetchSameDayOrderContextForConversation({
   supabase,
   tenantId,
   conversationId,
-  now = new Date()
+  now = new Date(),
+  currentText = '',
+  resolveText = undefined
 } = {}) {
   if (!supabase || !tenantId || !conversationId) {
-    return { orders: [], promptSection: '', todayMessages: [] };
+    return { orders: [], promptSection: '', continuitySection: '', todayMessages: [] };
   }
   try {
     const startIso = getStartOfTodaySaoPauloIso(now);
     const { data, error } = await supabase
       .from('messages')
-      .select('id, sender_type, direction, timestamp, text_content')
+      .select('id, sender_type, direction, timestamp, text_content, transcription, message_type')
       .eq('tenant_id', tenantId)
       .eq('conversation_id', conversationId)
       .gte('timestamp', startIso)
@@ -310,14 +503,19 @@ export async function fetchSameDayOrderContextForConversation({
       .limit(80);
 
     if (error || !Array.isArray(data) || data.length === 0) {
-      return { orders: [], promptSection: '', todayMessages: [] };
+      return { orders: [], promptSection: '', continuitySection: '', todayMessages: [] };
     }
 
     const orders = extractSameDayOrdersFromMessages(data, { now });
     const promptSection = orders.length > 0 ? buildSameDayOrderContextPromptSection(data, { now }) : '';
-    return { orders, promptSection, todayMessages: data };
+    const continuitySection = buildSameDayResolvedContinuityPromptSection(data, {
+      now,
+      currentText,
+      ...(typeof resolveText === 'function' ? { resolveText } : {})
+    });
+    return { orders, promptSection, continuitySection, todayMessages: data };
   } catch (err) {
     console.warn('[SameDayOrderContext] Aviso ao consultar pedidos do dia na conversa:', err?.message || err);
-    return { orders: [], promptSection: '', todayMessages: [] };
+    return { orders: [], promptSection: '', continuitySection: '', todayMessages: [] };
   }
 }

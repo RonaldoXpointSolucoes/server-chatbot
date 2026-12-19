@@ -1,5 +1,5 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
-import { supabase, NODE_ID, retryWithBackoff } from '../supabase.js';
+import { supabase, NODE_ID, retryWithBackoff, isTransientSupabaseError } from '../supabase.js';
 import { pipeline } from '../embeddings/pipeline.js';
 import { AsyncLocalStorage } from 'async_hooks';
 import { getBrPhoneVariations, getCanonicalBrPhone } from '../event-processor/helpers.js';
@@ -19,7 +19,8 @@ import {
 } from './inbox-behavior-cache.js';
 import {
   fetchSameDayOrderContextForConversation,
-  preserveLeadingStoreContextInHistory
+  preserveLeadingStoreContextInHistory,
+  selectActiveSessionMessages
 } from './same-day-order-context.js';
 import {
   DEFAULT_HUMAN_CONVERSATION_WINDOW_MS,
@@ -236,6 +237,8 @@ const geminiCircuitBreaker = new GeminiCircuitBreakerManager();
 const invalidGeminiKeysBlacklist = new BoundedSet(500);
 const geminiAuthWarnTracker = new BoundedMap(1000);
 const botRouterWarnTracker = new BoundedMap(1000);
+// Backoff de reagendamento quando a validação de estado da conversa falha por instabilidade transitória do Supabase.
+export const TRANSIENT_GUARD_RETRY_DELAYS_MS = [4000, 10000, 25000];
 
 function blacklistGeminiKey(key, reason = 'Falha 401/403 ou credenciais inválidas') {
   if (!key || typeof key !== 'string') return;
@@ -2400,31 +2403,9 @@ class AutomationWorker {
             if (!data || data.length === 0) return [];
 
             const chronological = [...data].reverse();
-            const SESSION_GAP_MS = 8 * 60 * 60 * 1000; // 8 horas de inatividade encerra sessão anterior
-            let startIndex = 0;
-            let lastActiveTs = null;
-
-            for (let i = 0; i < chronological.length; i++) {
-                const m = chronological[i];
-                const txt = String(m.text_content || '');
-                const isResolvedMarker = m.sender_type === 'system' && (txt.includes('Resolvido por') || txt.includes('Resolvido em lote'));
-                if (isResolvedMarker) {
-                    startIndex = i + 1;
-                    lastActiveTs = null;
-                    continue;
-                }
-                if (m.sender_type === 'system') continue;
-
-                const curTs = m.timestamp ? new Date(m.timestamp).getTime() : NaN;
-                if (!Number.isNaN(curTs)) {
-                    if (lastActiveTs !== null && (curTs - lastActiveTs > SESSION_GAP_MS)) {
-                        startIndex = i;
-                    }
-                    lastActiveTs = curTs;
-                }
-            }
-
-            return chronological.slice(startIndex).filter(m => m.sender_type !== 'system');
+            // Sessão ativa: hiato > 8h encerra a sessão anterior; marcador "Resolvido por" encerra a sessão EXCETO quando
+            // o cliente retoma no MESMO DIA em até 6h (preserva o fio do assunto do dia — caso Mayara 19/12/2026).
+            return selectActiveSessionMessages(chronological);
         } catch (e) {
             console.error('[AutomationWorker] Erro ao obter sessão ativa da conversa:', e);
             return [];
@@ -2943,6 +2924,34 @@ class AutomationWorker {
         }
     }
 
+    /**
+     * Caso Mayara (19/12/2026 16:19): um timeout transitório do Supabase ao validar o estado da conversa
+     * (`SUPABASE_FETCH_TIMEOUT_15000MS`) fazia o job ser cancelado e a mensagem do cliente descartada PARA SEMPRE.
+     * Agora falhas transitórias de infraestrutura (não uma pausa confirmada) reagendam o mesmo job com backoff,
+     * mantendo o fail-closed (nada é enviado sem validação bem-sucedida) sem silenciar o cliente.
+     * Retorna `true` quando o job foi reagendado.
+     */
+    _rescheduleJobAfterTransientGuardFailure(key, job, checkResult, stage = 'pre_generation') {
+        if (!checkResult?.transient || !job || job.cancelled || this.pendingJobs?.get(key) !== job) return false;
+        const delays = Array.isArray(this.transientGuardRetryDelaysMs) && this.transientGuardRetryDelaysMs.length > 0
+            ? this.transientGuardRetryDelaysMs
+            : TRANSIENT_GUARD_RETRY_DELAYS_MS;
+        const attempt = Number(job.transientGuardRetries || 0);
+        if (attempt >= delays.length) {
+            console.warn(`[AutomationWorker] ⚠️ Validação de estado da conversa ${key} falhou ${attempt + 1}x por instabilidade transitória (${checkResult.reason}). Desistindo do lote após esgotar as retentativas.`);
+            return false;
+        }
+        const waitMs = delays[attempt];
+        job.transientGuardRetries = attempt + 1;
+        job.generating = false;
+        job.composing = false;
+        job.obsolete = false;
+        if (job.generationTimeout) clearTimeout(job.generationTimeout);
+        job.generationTimeout = setTimeout(() => this.triggerGeneration(key, job), waitMs);
+        console.warn(`[AutomationWorker] ⏳ Falha transitória ao validar estado da conversa ${key} (${stage}): ${checkResult.reason}. Reagendando o MESMO lote em ${waitMs}ms (tentativa ${attempt + 1}/${delays.length}) em vez de descartar a mensagem do cliente.`);
+        return true;
+    }
+
     async triggerGeneration(key, expectedJob = null) {
         const job = expectedJob || this.pendingJobs?.get(key);
         if (!job || job.cancelled || this.pendingJobs?.get(key) !== job) return;
@@ -2957,6 +2966,7 @@ class AutomationWorker {
             // Pre-generation check: abort immediately if a human operator replied during the debounce window
             const preCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid, supabase, job.params.instanceId);
             if (!preCheck.allowed) {
+                if (this._rescheduleJobAfterTransientGuardFailure(key, job, preCheck, 'pre_generation')) return;
                 console.log(`[AutomationWorker] Geração abortada antes de chamar IA para ${key}: ${preCheck.reason}`);
                 job.cancelled = true;
                 if (this.pendingJobs?.get(key) === job) this.pendingJobs.delete(key);
@@ -3013,6 +3023,11 @@ class AutomationWorker {
 
                 const postGenCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid, supabase, job.params.instanceId);
                 if (!postGenCheck.allowed) {
+                    if (!hadIrreversibleSideEffect) {
+                        job.generating = false;
+                        job.responseText = null;
+                        if (this._rescheduleJobAfterTransientGuardFailure(key, job, postGenCheck, 'post_generation')) return;
+                    }
                     console.log(`[AutomationWorker] Resposta descartada após geração para ${key}: ${postGenCheck.reason}`);
                     job.cancelled = true;
                     this.pendingHandoffConvs?.delete(job.params.conversationId);
@@ -3947,10 +3962,15 @@ class AutomationWorker {
                 const sameDayOrdersCtx = await fetchSameDayOrderContextForConversation({
                     supabase,
                     tenantId,
-                    conversationId
+                    conversationId,
+                    currentText: textMessage,
+                    resolveText: resolveMessageTextForAi
                 });
                 if (sameDayOrdersCtx.promptSection) {
                     basePrompt += sameDayOrdersCtx.promptSection;
+                }
+                if (sameDayOrdersCtx.continuitySection) {
+                    basePrompt += sameDayOrdersCtx.continuitySection;
                 }
             }
 
@@ -7552,9 +7572,11 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
             ]);
 
             if (convRes?.error) {
-                console.warn('[AutomationWorker] Erro ao consultar conversa em checkCanSendAiResponse (fail-closed):', convRes.error.message);
+                const transient = isTransientSupabaseError(convRes.error);
+                console.warn(`[AutomationWorker] Erro ao consultar conversa em checkCanSendAiResponse (fail-closed${transient ? ', transitório: job será reagendado' : ''}):`, convRes.error.message);
                 return {
                     allowed: false,
+                    transient,
                     reason: `Falha ao validar estado da conversa (${convRes.error.message})`
                 };
             }
@@ -7617,7 +7639,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
             return { allowed: true };
         } catch (e) {
             console.error('[AutomationWorker] Erro ao verificar permissão de envio da IA:', e);
-            return { allowed: false, reason: `Exceção na validação de pausa humana: ${e?.message || e}` };
+            return { allowed: false, transient: isTransientSupabaseError(e), reason: `Exceção na validação de pausa humana: ${e?.message || e}` };
         }
     }
 
