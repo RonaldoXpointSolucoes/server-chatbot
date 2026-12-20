@@ -98,6 +98,7 @@ export function summarizeOrderPayloadForCrmNote(orderPayload) {
  * Formats a clean, operator-friendly internal CRM diagnostic note in Portuguese.
  */
 export function formatAiCrmDiagnosticNote({
+  headerTag = '',
   title = 'Anomalia Registrada pela IA',
   difficulty = '',
   technicalReason = '',
@@ -110,7 +111,7 @@ export function formatAiCrmDiagnosticNote({
   orderPayload = null
 } = {}) {
   const sections = [];
-  sections.push(`🤖 [DIAGNÓSTICO INTERNO IA — ANOTAÇÃO CRM]`);
+  sections.push(headerTag ? String(headerTag).trim() : `🤖 [DIAGNÓSTICO INTERNO IA — ANOTAÇÃO CRM]`);
   sections.push(`⚠️ ${String(title || 'Anomalia Registrada pela IA').trim()}`);
 
   if (orderNumber || orderId) {
@@ -168,6 +169,7 @@ export async function recordAiCrmInternalNote({
   contactId,
   conversationId = null,
   category = 'ai_anomaly',
+  headerTag = '',
   title = 'Anomalia Registrada pela IA',
   difficulty = '',
   technicalReason = '',
@@ -204,6 +206,7 @@ export async function recordAiCrmInternalNote({
     recentCrmNotesTracker.set(dedupSignature, now);
 
     const content = formatAiCrmDiagnosticNote({
+      headerTag,
       title,
       difficulty,
       technicalReason,

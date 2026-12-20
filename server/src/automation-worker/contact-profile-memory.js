@@ -322,9 +322,12 @@ export function buildCustomerProfileFromSources({
         const sender = String(m?.sender_type || '').toLowerCase();
 
         if (sender === 'automation' || /Segue seu pedido|SEU PEDIDO EST[ÁA] (?:SENDO PREPARADO|A CAMINHO)|SEU PEDIDO FOI CONCLU[ÍI]DO/i.test(txt)) {
-            const numMatch = txt.match(/\*?Pedido\s*N[°ºo]?\*?\s*:\s*(\d+)/i);
+            const numMatch = txt.match(/\*?Pedido\s*N[°ºo]?\s*\*?\s*:\s*\*?\s*(\d+)/i);
+            const senhaMatch = !numMatch ? txt.match(/\*?Senha\s*N[°ºo]?\s*\*?\s*:\s*\*?\s*(\d+)/i) : null;
             if (numMatch && numMatch[1] && numMatch[1] !== '0') {
                 distinctOrderNumbers.add(numMatch[1]);
+            } else if (senhaMatch && senhaMatch[1] && senhaMatch[1] !== '0') {
+                distinctOrderNumbers.add(`senha_${senhaMatch[1]}_${String(m?.timestamp || '').slice(0, 10)}`);
             }
             if (/SEU PEDIDO EST[ÁA] A CAMINHO|Informa[çc][õo]es da Entrega/i.test(txt)) {
                 chatDeliverySignals++;

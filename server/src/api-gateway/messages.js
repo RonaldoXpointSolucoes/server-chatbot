@@ -7,6 +7,7 @@ import { pauseAiImmediatelyForHumanOperator } from '../automation-worker/human-p
 import { formatAudioTranscriptForAi } from '../automation-worker/audio-transcriber.js';
 import { syncContactNameIfMissing } from '../automation-worker/contact-name-memory.js';
 import { syncContactAutoLabelsFromConversationPdv } from '../automation-worker/contact-auto-labels.js';
+import { classifyPdvKdsAutomationMessage, processPdvKdsLifecycleEvent } from '../automation-worker/pdv-kds-lifecycle.js';
 import { forwardInternalInstanceRequest, ALPHA_INSTANCES, DEFAULT_ALPHA_URL } from './external-message-routing.js';
 
 export function createMessagesRouter(deps = {}) {
@@ -210,8 +211,20 @@ router.post(['/', '/send', '/messages/send', '/sendText', '/send-text'], require
                 updated_at: new Date().toISOString()
             }).eq('id', conversationId);
 
-            // Se for cupom de pedido do PDV ("Segue seu pedido"), atualiza etiquetas automáticas em background
-            if (typeof text === 'string' && /Segue\s+seu\s+pedido/i.test(text)) {
+            // Se for mensagem automática do PDV/KDS, atualiza ciclo de vida (active_order / courier_profile) e etiquetas automáticas
+            if (typeof text === 'string' && classifyPdvKdsAutomationMessage(text).isAutomation) {
+                processPdvKdsLifecycleEvent({
+                    supabase,
+                    realtime,
+                    tenantId,
+                    instanceId,
+                    conversationId,
+                    phone: contactPhone,
+                    jid: remoteJid,
+                    text,
+                    timestamp: new Date()
+                }).catch(() => {});
+            } else if (typeof text === 'string' && /Segue\s+seu\s+pedido/i.test(text)) {
                 syncContactAutoLabelsFromConversationPdv({
                     supabase,
                     tenantId,

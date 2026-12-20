@@ -1,4 +1,5 @@
-import { supabase, NODE_ID, retryWithBackoff, resolveTargetJid, nodeSupabaseCircuitBreaker, isTransientSupabaseError } from '../supabase.js';
+import { supabase as defaultSupabase, NODE_ID, retryWithBackoff, resolveTargetJid, nodeSupabaseCircuitBreaker, isTransientSupabaseError } from '../supabase.js';
+const supabase = defaultSupabase;
 import outboundDedupGuard from '../session-manager/outbound-dedup-guard.js';
 import { reviveAuthData, sessionCaches } from '../session-manager/auth.js';
 import realtime from '../realtime-publisher/index.js';
@@ -73,10 +74,25 @@ import {
     peekPendingExtractedContactName,
     resolveAndHydrateContactName
 } from '../automation-worker/contact-name-memory.js';
+import {
+    classifyPdvKdsAutomationMessage,
+    processPdvKdsLifecycleEvent
+} from '../automation-worker/pdv-kds-lifecycle.js';
+import {
+    isActiveShiftCourier,
+    evaluateCourierOperationalRouting,
+    COURIER_HUMAN_TAKEOVER_WINDOW_MS
+} from '../automation-worker/courier-roster-service.js';
+import {
+    hasActiveCustomerDeliveryBridge
+} from '../automation-worker/courier-customer-bridge.js';
 
 class EventProcessor {
     constructor(options = {}) {
         const startBackgroundLoops = options.startBackgroundLoops !== false;
+        this.db = options.supabase || defaultSupabase;
+        this.realtimeClient = options.realtime || realtime;
+        this.autoFlushOnEnqueue = options.autoFlushOnEnqueue !== false;
         this.messageQueue = [];
         this.isFlushing = false;
         this.flushPending = false;
@@ -103,7 +119,7 @@ class EventProcessor {
             onResolvedTenantId: (instanceId) => this.validInstancesCache?.set(instanceId, Date.now()),
             fetchFn: (instanceId) =>
                 retryWithBackoff(
-                    () => supabase.from('whatsapp_instances').select('settings, tenant_id').eq('id', instanceId).single(),
+                    () => (this.db || defaultSupabase).from('whatsapp_instances').select('settings, tenant_id').eq('id', instanceId).single(),
                     0,
                     400,
                     4000
@@ -611,6 +627,8 @@ class EventProcessor {
     }
 
     async handleMessageUpsert(tenantId, instanceId, sock, m) {
+        const supabase = this.db || defaultSupabase;
+        const realtime = this.realtimeClient;
         if (!m || !m.messages || !Array.isArray(m.messages) || m.messages.length === 0) return;
         const instanceConfig = await this.getInstanceConfig(instanceId);
         if (instanceConfig?._resolvedTenantId && instanceConfig._resolvedTenantId !== '00000000-0000-0000-0000-000000000000') {
@@ -795,6 +813,8 @@ class EventProcessor {
                 const isHistory = isHistoricalUpsert(m.type, tsDate);
 
                 let content = this.extractMessageContent(msg);
+                let textMessage = this.extractTextFromMessage(msg);
+                const msgType = this.extractTypeFromMessage(msg);
                 const controlPacket = classifyNonHumanOutboundPacket(msg, content);
 
                 const humanCacheEntry = EventProcessor.humanMessagesCache && EventProcessor.humanMessagesCache.get(`${instanceId}_${msg.key.id}`);
@@ -802,6 +822,16 @@ class EventProcessor {
                 const botCacheEntry = EventProcessor.botMessagesCache && EventProcessor.botMessagesCache.get(`${instanceId}_${msg.key.id}`);
                 let isBot = Boolean(botCacheEntry || msg.bot_name);
                 let isAutomation = Boolean(EventProcessor.automationMessagesCache && EventProcessor.automationMessagesCache.has(`${instanceId}_${msg.key.id}`));
+
+                // Escudo Anti-Falsa-Pausa de PDV/KDS (Companion Devices & Ecos Atrasados >60s):
+                // Reconhece assinaturas reais de automação DataDivas/GastroFood/KDS ANTES de avaliar isLiveHumanOutbound.
+                const pdvKdsAutoCheck = msg.key.fromMe
+                    ? classifyPdvKdsAutomationMessage(textMessage)
+                    : { isAutomation: false };
+                if (msg.key.fromMe && pdvKdsAutoCheck.isAutomation && !isBot) {
+                    isAutomation = true;
+                    isHuman = false;
+                }
 
                 // Se for isSelfChat (enviado para si mesmo), apenas processe o evento "fromMe: true" para evitar duplicar a mensagem recebida e enviada
                 if (isSelfChat && !msg.key.fromMe) {
@@ -842,6 +872,7 @@ class EventProcessor {
                 const direction = msg.key.fromMe ? 'outbound' : 'inbound';
                 const isLiveHumanOutbound = Boolean(
                     msg.key.fromMe &&
+                    !isAutomation &&
                     !controlPacket.skipHumanPause &&
                     isRecentHumanOperatorMessage({ senderType, isHistory, tsDate })
                 );
@@ -850,7 +881,7 @@ class EventProcessor {
                     if (botCacheEntry && typeof botCacheEntry === 'object') {
                         if (botCacheEntry.bot_name && !msg.bot_name) msg.bot_name = botCacheEntry.bot_name;
                         if (botCacheEntry.bot_id && !msg.bot_id) msg.bot_id = botCacheEntry.bot_id;
-                    } else if (humanCacheEntry && typeof humanCacheEntry === 'object') {
+                    } else if (!isAutomation && humanCacheEntry && typeof humanCacheEntry === 'object') {
                         if (humanCacheEntry.operator_name && !msg.operator_name) msg.operator_name = humanCacheEntry.operator_name;
                         if (humanCacheEntry.operator_id && !msg.operator_id) msg.operator_id = humanCacheEntry.operator_id;
                     } else if (!isBot && !isAutomation && !isHuman && isLiveHumanOutbound && !msg.operator_name) {
@@ -876,10 +907,6 @@ class EventProcessor {
                 const pushName = (msg.key.fromMe && !isSelfChat)
                     ? phone
                     : sanitizeIncomingContactName(msg.pushName, phone);
-
-
-                let textMessage = this.extractTextFromMessage(msg);
-                const msgType = this.extractTypeFromMessage(msg);
 
                 // Detecta e preserva flags nativas (ViewOnce e PTV - Vídeo Redondo)
                 const rawRootMsg = msg?.message || {};
@@ -1163,7 +1190,7 @@ class EventProcessor {
                 const isLiveRealtime = !isHistory || isLiveHumanOutbound;
                 console.log(`[EventProcessor] [MSG_TRACE:INBOUND_ENQUEUED] Instância: ${instanceId} | MsgId: ${msg.key?.id} | De: ${phone} | Direção: ${direction} | Live: ${isLiveRealtime}`);
 
-                if (senderType === 'human' || isLiveRealtime) {
+                if (this.autoFlushOnEnqueue !== false && (senderType === 'human' || isLiveRealtime)) {
                     if (this.isFlushing) {
                         this.flushPending = true;
                     } else {
@@ -1178,6 +1205,8 @@ class EventProcessor {
     }
 
     async flushQueue() {
+        const supabase = this.db || defaultSupabase;
+        const realtime = this.realtimeClient;
         if (this.messageQueue.length === 0 || nodeSupabaseCircuitBreaker.isCircuitOpen()) return;
         const batchToken = this.batchFlushLock.acquire({ batchSize: this.messageQueue.length });
         if (!batchToken) return;
@@ -1404,6 +1433,7 @@ class EventProcessor {
               
               let existingMap = new Map();
               const contactBotStatusMap = new Map();
+              const contactRowByIdMap = new Map();
               if (tenantIdsToSeek.length > 0 && (phonesToSeek.length > 0 || jidsToSeek.length > 0)) {
                   const [phonesRes, jidsRes] = await Promise.all([
                       phonesToSeek.length > 0 ? supabase.from('contacts').select('*').in('tenant_id', tenantIdsToSeek).in('phone', phonesToSeek) : Promise.resolve({ data: [] }),
@@ -1438,6 +1468,7 @@ class EventProcessor {
                           }
                           const isTempPaused = e.bot_paused_until && new Date(e.bot_paused_until) > new Date();
                           contactBotStatusMap.set(e.id, (e.bot_status === 'paused' || isTempPaused) ? 'paused' : 'active');
+                          contactRowByIdMap.set(e.id, e);
                       }
                   }
               }
@@ -1850,7 +1881,7 @@ class EventProcessor {
              // Verifica quais conversas já existem no banco
              const contactIds = Array.from(new Set(Array.from(convMap.values()).map(c => c.contact_id)));
              const { data: existingConvs, error: existError } = await supabase.from('conversations')
-                  .select('id, tenant_id, instance_id, contact_id, unread_count, status, ai_paused, ai_paused_manually')
+                  .select('id, tenant_id, instance_id, contact_id, unread_count, status, ai_paused, ai_paused_manually, snoozed_until, updated_at')
                   .in('contact_id', contactIds);
                   
              if(existError) throw new Error("Conversation Select Error: " + existError.message);
@@ -1867,14 +1898,27 @@ class EventProcessor {
              const updatedStatusMap = new Map();
              const updatedAiPausedMap = new Map();
              const recentHumanGuardMap = new Map();
+             const recentConvMsgsByConv = new Map();
+             const courierOperationalAllowedConvKeySet = new Set();
 
-             // Verifica no banco se um operador humano enviou mensagem recentemente (últimos 30 min)
+             // Verifica no banco se um operador humano enviou mensagem recentemente (últimos 30 min para clientes / 20 min para entregadores)
              // antes de reabrir qualquer conversa para o robô (protege casos de Pix/atendimento humano ou pós-Resolver rápido).
              const candidateGuardConvIds = [];
              for (const [key, data] of convMap.entries()) {
                  const exist = existingConvMap.get(key);
                  const contactBotStatus = contactBotStatusMap.get(data.contact_id) || 'active';
-                 if (exist?.id && data.has_inbound && !data.has_human_outbound && contactBotStatus !== 'paused') {
+                 const knownContactRow = contactRowByIdMap.get(data.contact_id) || null;
+                 const isCourierCandidate = isActiveShiftCourier(knownContactRow);
+                 const hasBridgeCandidate = hasActiveCustomerDeliveryBridge(knownContactRow, {
+                     tenantId: data.tenant_id,
+                     contactId: data.contact_id
+                 });
+                 if (
+                     exist?.id &&
+                     data.has_inbound &&
+                     !data.has_human_outbound &&
+                     (contactBotStatus !== 'paused' || isCourierCandidate || hasBridgeCandidate)
+                 ) {
                      candidateGuardConvIds.push(exist.id);
                  }
              }
@@ -1890,13 +1934,17 @@ class EventProcessor {
                          .limit(Math.min(candidateGuardConvIds.length * 10, 100));
 
                      if (Array.isArray(recentConvMsgs) && recentConvMsgs.length > 0) {
-                         const byConv = new Map();
                          for (const m of recentConvMsgs) {
-                             if (!byConv.has(m.conversation_id)) byConv.set(m.conversation_id, []);
-                             byConv.get(m.conversation_id).push(m);
+                             if (!recentConvMsgsByConv.has(m.conversation_id)) recentConvMsgsByConv.set(m.conversation_id, []);
+                             recentConvMsgsByConv.get(m.conversation_id).push(m);
                          }
-                         for (const [convIdKey, msgsList] of byConv.entries()) {
-                             const guard = evaluateRecentHumanConversationGuard(msgsList);
+                         for (const [convIdKey, msgsList] of recentConvMsgsByConv.entries()) {
+                             const convRow = existingConvs.find((c) => c.id === convIdKey);
+                             const cRow = convRow ? contactRowByIdMap.get(convRow.contact_id) : null;
+                             const windowMs = isActiveShiftCourier(cRow)
+                                 ? COURIER_HUMAN_TAKEOVER_WINDOW_MS
+                                 : DEFAULT_HUMAN_CONVERSATION_WINDOW_MS;
+                             const guard = evaluateRecentHumanConversationGuard(msgsList, { windowMs });
                              if (guard.blocked) {
                                  recentHumanGuardMap.set(convIdKey, guard);
                              }
@@ -1909,6 +1957,7 @@ class EventProcessor {
              
              for(const [key, data] of convMap.entries()) {
                  const exist = existingConvMap.get(key);
+                 const knownContactRow = contactRowByIdMap.get(data.contact_id) || null;
                  const contactBotStatus = contactBotStatusMap.get(data.contact_id) || 'active';
                  const isMemHumanPaused = Boolean(AutomationWorker.isRecentlyHumanPaused?.({
                      conversationId: exist?.id,
@@ -1916,8 +1965,32 @@ class EventProcessor {
                      contactId: data.contact_id
                  }));
                  const isDbHumanGuarded = Boolean(exist?.id && recentHumanGuardMap.has(exist.id));
-                 const isContactPaused = contactBotStatus === 'paused' || isMemHumanPaused || isDbHumanGuarded;
-                 const transition = resolveBatchConversationTransition(exist, data, isContactPaused);
+
+                 const courierRouting = evaluateCourierOperationalRouting({
+                     contact: knownContactRow,
+                     conversation: exist,
+                     recentMessages: (exist?.id && recentConvMsgsByConv.get(exist.id)) || [],
+                     isMemHumanPaused: isMemHumanPaused || Boolean(data.has_human_outbound),
+                     nowMs: Date.now()
+                 });
+                 const bypassLegacyPauseForCourier = Boolean(
+                     courierRouting.isCourierMode &&
+                     courierRouting.allowed &&
+                     data.has_inbound &&
+                     !data.has_human_outbound &&
+                     !isDbHumanGuarded
+                 );
+                 if (bypassLegacyPauseForCourier) {
+                     courierOperationalAllowedConvKeySet.add(key);
+                 }
+
+                 const effectiveExistForTransition = (bypassLegacyPauseForCourier && exist?.ai_paused)
+                     ? { ...exist, ai_paused: false, ai_paused_manually: false }
+                     : exist;
+                 const isContactPaused = bypassLegacyPauseForCourier
+                     ? false
+                     : (contactBotStatus === 'paused' || isMemHumanPaused || isDbHumanGuarded);
+                 const transition = resolveBatchConversationTransition(effectiveExistForTransition, data, isContactPaused);
 
                  const finalStatus = transition.status;
                  const finalAiPaused = transition.ai_paused;
@@ -2066,12 +2139,30 @@ class EventProcessor {
                      phone: b.phone
                  }));
                  const isDbHumanGuardedItem = Boolean(b.conversationId && recentHumanGuardMap.has(b.conversationId));
+                 const knownContactForBatchItem = contactRowByIdMap.get(cid) || null;
+                 const isCourierOperationalAllowed = courierOperationalAllowedConvKeySet.has(mapKey);
+                 const hasCustomerBridgeOverride = Boolean(
+                     b.direction === 'inbound' &&
+                     !isMemHumanPausedItem &&
+                     !isDbHumanGuardedItem &&
+                     hasActiveCustomerDeliveryBridge(knownContactForBatchItem, {
+                         tenantId: b.tenantId,
+                         contactId: cid,
+                         rawPayload: b.rawMsg,
+                         messageType: b.msgType,
+                         textMessage: b.textMessage
+                     })
+                 );
+                 b.isCourierOperationalAllowed = isCourierOperationalAllowed;
+                 b.hasActiveDeliveryBridge = hasCustomerBridgeOverride;
                  b.convAiPaused = Boolean(isConvPaused);
                  b.contactPaused = Boolean(isContactPaused);
                  b.convSnoozedUntil = matchedConvRow?.snoozed_until || null;
                  b.isMemHumanPaused = isMemHumanPausedItem;
                  b.isDbHumanGuarded = isDbHumanGuardedItem;
-                 b.aiPaused = isConvPaused || isContactPaused || isMemHumanPausedItem || isDbHumanGuardedItem;
+                 b.aiPaused = (isCourierOperationalAllowed || hasCustomerBridgeOverride)
+                     ? false
+                     : (isConvPaused || isContactPaused || isMemHumanPausedItem || isDbHumanGuardedItem);
                  
                  if (!b.conversationId) return; // ignora falha bruta
 
@@ -2526,6 +2617,28 @@ class EventProcessor {
                   }
              };
              
+             // 4.9 Atualiza em tempo real o ciclo de vida PDV/KDS (active_order, courier_profile, etiquetas e realtime contact.updated)
+             // para todas as mensagens de automação inseridas ou reconciliadas no lote (API /message/sendText, /api/messages ou companion devices).
+             const automationLifecycleCandidates = [...realInserted, ...reconciledMessagesForMedia];
+             for (const autoMsg of automationLifecycleCandidates) {
+                 const bAuto = activeBatch.find(x => x.rawMsg.key.id === autoMsg.whatsapp_message_id && x.instanceId === autoMsg.instance_id);
+                 if (!bAuto || bAuto.senderType !== 'automation') continue;
+                 const autoAgeMs = Date.now() - new Date(bAuto.timestamp).getTime();
+                 if (bAuto.isHistory && Number.isFinite(autoAgeMs) && autoAgeMs > 24 * 60 * 60 * 1000) continue;
+                 processPdvKdsLifecycleEvent({
+                     supabase,
+                     realtime,
+                     tenantId: bAuto.tenantId,
+                     instanceId: bAuto.instanceId,
+                     conversationId: bAuto.conversationId,
+                     contactId: bAuto.contactId,
+                     phone: bAuto.phone,
+                     jid: bAuto.jid,
+                     text: bAuto.textMessage,
+                     timestamp: bAuto.timestamp
+                 }).catch((errLc) => console.warn('[BatchProcessor] Aviso ao processar ciclo de vida PDV/KDS:', errLc?.message || errLc));
+             }
+
              this.batchFlushLock.setPhase(batchToken, 'realtime_and_ai');
              // 5. Fire socket events para realtime no painel (FrontEnd)
              const fetchedPictures = new Set();
@@ -2718,14 +2831,15 @@ class EventProcessor {
                       }
 
                       // Se a conversa for 'open' (operador humano), o robô não deve atropelar o atendimento humano
-                      if (b.convStatus === 'open') {
+                      // Exceção: Entregador ativo em Modo Logística ou Cliente respondendo à Ponte Motoboy ↔ Cliente (sem intervenção humana nos últimos 20-30 min)
+                      if (b.convStatus === 'open' && !b.isCourierOperationalAllowed && !b.hasActiveDeliveryBridge) {
                           if (!isTestAllowed) {
                               console.log(`[EventProcessor] Conversa está aberta (operador humano) para o contato ${b.phone}. Silenciando robô.`);
                               releaseTriggerBuffers();
                               return;
                           }
                           console.log(`[EventProcessor] Sandbox Ativo: Forçando resposta da IA em chat 'open' para o celular homologado (${b.phone}).`);
-                      } else {
+                      } else if (!b.isCourierOperationalAllowed && !b.hasActiveDeliveryBridge) {
                           // Para status 'bot' ou 'teste_robo', se houver whitelist de testes configurada, o cliente precisa estar nela
                           if (testNumbers.length > 0 && !isTestAllowed) {
                               console.log(`[EventProcessor] Sandbox da Instância Ativo: Mensagem do celular (${b.phone}) não está na whitelist de testes da instância. Silenciando robô.`);
@@ -2891,6 +3005,7 @@ class EventProcessor {
                                   messageType: b.msgType || 'text',
                                   mediaUrl: resolvedMediaUrl,
                                   transcription: resolvedTranscription,
+                                  rawPayload: b.rawMsg || null,
                                   mediaItems: resolvedMediaItems || [],
                                   botId: botData.id,
                                   botSettings: botData,
@@ -3576,6 +3691,15 @@ class EventProcessor {
                                     caption: itemB.textMessage
                                 })
                                 : itemB.textMessage));
+                    if (itemB.msgType === 'location') {
+                        resolvedMediaItems.push({
+                            messageId: itemMsg.id || null,
+                            whatsappMessageId: itemMsg.whatsapp_message_id || itemB.rawMsg?.key?.id || null,
+                            messageType: 'location',
+                            rawPayload: itemB.rawMsg || itemMsg.raw_payload || null,
+                            textMessage: itemB.textMessage
+                        });
+                    }
                     if (fallbackText) resolvedParts.push(fallbackText);
                 }
                 if (quotedCtx?.text && resolvedParts.length > partsBefore) {

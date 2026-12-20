@@ -104,6 +104,25 @@ import {
   markPixPaymentLinksPaid
 } from '../pix/pix-link-service.js';
 import {
+  isActiveShiftCourier,
+  evaluateCourierOperationalRouting,
+  extractCourierShortName,
+  COURIER_HUMAN_TAKEOVER_WINDOW_MS
+} from './courier-roster-service.js';
+import {
+  handlePostDeliveryComplaintEscalation
+} from './pdv-kds-lifecycle.js';
+import {
+  ACIONAR_CLIENTE_ENTREGA_TOOL_DECLARATION,
+  getActiveDeliveriesForCourier,
+  executeCourierToCustomerBridgeLegA,
+  handleCourierInboundOperationalTurn,
+  hasActiveCustomerDeliveryBridge,
+  handleCustomerToCourierBridgeLegB,
+  buildCourierOperationalSystemPrompt,
+  scoreDeliveryCandidateForCourierMessage
+} from './courier-customer-bridge.js';
+import {
   resolveAndHydrateContactAddress,
   evaluateContactAddressStatus,
   buildContactAddressPromptDirective,
@@ -2776,6 +2795,7 @@ class AutomationWorker {
             base64Image = null,
             messageId = null,
             whatsappMessageId = null,
+            rawPayload = null,
             mediaItems = []
         } = params;
         const matchedItem = Array.isArray(mediaItems)
@@ -2801,6 +2821,7 @@ class AutomationWorker {
             mediaMetadata: mediaMetadata || matchedItem?.mediaMetadata || null,
             mimeType: mimeType || matchedItem?.mimeType || mediaMetadata?.mime_type || '',
             base64Image: base64Image || matchedItem?.base64Image || null,
+            rawPayload: rawPayload || matchedItem?.rawPayload || null,
             messageId: messageId || null,
             whatsappMessageId: whatsappMessageId || null
         };
@@ -3160,7 +3181,9 @@ class AutomationWorker {
                     console.error('[AutomationWorker] Erro ao obter histórico do banco de dados no triggerGeneration:', histErr);
                 }
 
-                const dominantMessageType = (job.inboundItems || []).some((it) => it?.messageType === 'document')
+                const dominantMessageType = (job.inboundItems || []).some((it) => it?.messageType === 'location')
+                    ? 'location'
+                    : (job.inboundItems || []).some((it) => it?.messageType === 'document')
                     ? 'document'
                     : (job.inboundItems || []).some((it) => it?.messageType === 'image')
                     ? 'image'
@@ -3168,11 +3191,22 @@ class AutomationWorker {
                     ? 'audio'
                     : (job.params?.messageType || 'text');
 
+                const latestRawPayload =
+                    [...(job.inboundItems || [])].reverse().find((it) => it?.rawPayload)?.rawPayload ||
+                    job.params?.rawPayload ||
+                    null;
+                const combinedTranscription =
+                    (job.inboundItems || []).map((it) => it?.transcription).filter(Boolean).join('\n') ||
+                    job.params?.transcription ||
+                    null;
+
                 let latestAttribution = null;
                 let hadIrreversibleSideEffect = false;
                 let responseText = await this.generateResponse({
                     ...job.params,
                     textMessage: combinedText,
+                    transcription: combinedTranscription,
+                    rawPayload: latestRawPayload,
                     messageType: dominantMessageType,
                     history: dbHistory,
                     mediaItems: job.inboundItems || job.params?.mediaItems || [],
@@ -3276,8 +3310,9 @@ class AutomationWorker {
         });
     }
 
-    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, messageType = 'text', botId, botSettings, sock, botDelay, botInstructions, history: passedHistory, mediaItems = [], onAttribution = null, onIrreversibleSideEffect = null, onSessionContext = null }) {
+    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, transcription = null, rawPayload = null, messageType = 'text', botId, botSettings, sock, botDelay, botInstructions, history: passedHistory, mediaItems = [], supabaseClient = null, realtimeClient = null, onAttribution = null, onIrreversibleSideEffect = null, onSessionContext = null }) {
         return tenantStorage.run(tenantId, async () => {
+        const dbClient = supabaseClient || supabase;
         let companyName = '';
         let companySettings = {};
         let contactInfo = null;
@@ -3286,6 +3321,9 @@ class AutomationWorker {
         let isOngoingSessionFlag = false;
         let hasGreetingFlag = false;
         let activeMessageType = messageType || 'text';
+        let isCourierOperationalMode = false;
+        let courierOperationalBag = { courierDeliveries: [], storeDeliveries: [] };
+        let postDeliveryComplaintRes = null;
         try {
             this.init();
 
@@ -3335,7 +3373,7 @@ class AutomationWorker {
             contactInfo = null;
             if (contactId) {
                 try {
-                    const { data: contactData } = await supabase
+                    const { data: contactData } = await dbClient
                         .from('contacts')
                         .select('*')
                         .eq('id', contactId)
@@ -3350,7 +3388,7 @@ class AutomationWorker {
                 try {
                     const cleanPhone = String(jid).replace(/\D/g, '');
                     if (cleanPhone) {
-                        const { data: contactData } = await supabase
+                        const { data: contactData } = await dbClient
                             .from('contacts')
                             .select('*')
                             .eq('tenant_id', tenantId)
@@ -3366,21 +3404,88 @@ class AutomationWorker {
                 }
             }
 
-            // Auto-alimenta e hidrata o endereço, o nome e o perfil de compra 360º do contato (GastroFood + histórico WhatsApp)
-            if (contactInfo) {
+            let resolvedRealtime = realtimeClient;
+            const getRealtimeLazy = async () => {
+                if (resolvedRealtime) return resolvedRealtime;
+                try {
+                    resolvedRealtime = (await import('../realtime-publisher/index.js')).default;
+                } catch (_) {}
+                return resolvedRealtime;
+            };
+
+            // 🛵 MODO LOGÍSTICA / APOIO AO ENTREGADOR (Escudo Anti-Cardápio + Ponte Motoboy -> Cliente Leg A)
+            isCourierOperationalMode = isActiveShiftCourier(contactInfo);
+            if (isCourierOperationalMode) {
+                const rt = await getRealtimeLazy();
+                const courierTurn = await handleCourierInboundOperationalTurn({
+                    supabase: dbClient,
+                    realtime: rt,
+                    sock,
+                    tenantId,
+                    instanceId,
+                    courierContact: contactInfo,
+                    courierConvId: conversationId,
+                    courierJid: jid,
+                    textMessage,
+                    botName: botSettings?.name || 'Luna IA'
+                });
+                if (courierTurn.handled && courierTurn.replyText) {
+                    onIrreversibleSideEffect?.();
+                    return courierTurn.replyText;
+                }
+                courierOperationalBag = {
+                    courierDeliveries: courierTurn.courierDeliveries || [],
+                    storeDeliveries: courierTurn.storeDeliveries || []
+                };
+            } else if (
+                contactInfo &&
+                hasActiveCustomerDeliveryBridge(contactInfo, {
+                    tenantId,
+                    contactId: contactInfo?.id || contactId,
+                    rawPayload,
+                    mediaItems,
+                    messageType: activeMessageType,
+                    textMessage
+                })
+            ) {
+                // 🛵 PONTE AUTOMÁTICA CLIENTE -> MOTOBOY (Leg B: Texto, Áudio Transcrito ou Pino GPS Nativo!)
+                const rt = await getRealtimeLazy();
+                const legB = await handleCustomerToCourierBridgeLegB({
+                    supabase: dbClient,
+                    realtime: rt,
+                    sock,
+                    tenantId,
+                    instanceId,
+                    customerContact: contactInfo,
+                    customerConvId: conversationId,
+                    customerJid: jid,
+                    textMessage,
+                    transcription,
+                    messageType: activeMessageType,
+                    rawPayload,
+                    mediaItems
+                });
+                if (legB.handled && legB.customerReassuranceText) {
+                    onIrreversibleSideEffect?.();
+                    return legB.customerReassuranceText;
+                }
+            }
+
+            // Auto-alimenta e hidrata o endereço, o nome e o perfil de compra 360º do contato (somente clientes, NUNCA motoboys!)
+            if (contactInfo && !isCourierOperationalMode) {
                 contactInfo = await resolveAndHydrateContactAddress({
-                    supabase,
+                    supabase: dbClient,
                     tenantId,
                     contactInfo
                 });
                 contactInfo = await resolveAndHydrateContactName({
-                    supabase,
+                    supabase: dbClient,
                     tenantId,
                     contactInfo,
                     blockedNames: [companyName, companySettings?.nome_ia].filter(Boolean)
                 });
                 contactInfo = await syncAndPersistContactProfile({
-                    supabase,
+                    supabase: dbClient,
                     tenantId,
                     contactInfo,
                     companySettings
@@ -3466,7 +3571,7 @@ class AutomationWorker {
             // Spec #1 & #3 — Checagem ao vivo de Loja Aberta + Turnos/Disponibilidade por Categoria no GastroFood (em paralelo)
             let gastrofoodLiveStoreStatus = null;
             let gastrofoodGroupAvailability = null;
-            if (!domainCaps.isExplicitNonFoodCategory && !domainCaps.allowTotemProTools && companySettings?.gfood_store_id) {
+            if (!isCourierOperationalMode && !domainCaps.isExplicitNonFoodCategory && !domainCaps.allowTotemProTools && companySettings?.gfood_store_id) {
                 try {
                     const [liveStoreRes, groupAvailRes] = await Promise.all([
                         checkGastrofoodStoreOpen({
@@ -3493,16 +3598,18 @@ class AutomationWorker {
             }
 
             let tenantShiftClosingStatus = null;
-            try {
-                tenantShiftClosingStatus = await resolveTenantShiftClosingStatus({
-                    tenantId,
-                    storeId: companySettings?.gfood_store_id,
-                    companySettings,
-                    domainCaps,
-                    gastrofoodLiveStoreStatus
-                });
-            } catch (errClosingStatus) {
-                console.warn('[AutomationWorker - StoreClosingGuard] Aviso ao resolver turno/fechamento:', errClosingStatus?.message || errClosingStatus);
+            if (!isCourierOperationalMode) {
+                try {
+                    tenantShiftClosingStatus = await resolveTenantShiftClosingStatus({
+                        tenantId,
+                        storeId: companySettings?.gfood_store_id,
+                        companySettings,
+                        domainCaps,
+                        gastrofoodLiveStoreStatus
+                    });
+                } catch (errClosingStatus) {
+                    console.warn('[AutomationWorker - StoreClosingGuard] Aviso ao resolver turno/fechamento:', errClosingStatus?.message || errClosingStatus);
+                }
             }
 
             const replaceTokens = (text) => {
@@ -3523,6 +3630,29 @@ class AutomationWorker {
             const tenantApiKey = companySettings?.gemini_api_key;
             const activeGenAI = this.getGenAI(tenantApiKey);
             if (!activeGenAI) {
+                if (isCourierOperationalMode) {
+                    const cShort = extractCourierShortName(contactInfo?.custom_name || contactInfo?.name || '') || 'Parceiro';
+                    const bagCnt = courierOperationalBag.courierDeliveries.length;
+                    return `Oi, ${cShort}! Tô online aqui no apoio de logística (${bagCnt} ${bagCnt === 1 ? 'entrega ativa' : 'entregas ativas'} na sua rota agora). Se precisar acionar algum cliente no WhatsApp ou mandar recado pro caixa, é só me falar! 🛵`;
+                }
+                if (contactInfo?.customer_profile?.active_order) {
+                    const rt = await getRealtimeLazy();
+                    const earlyComplaint = await handlePostDeliveryComplaintEscalation({
+                        supabase: dbClient,
+                        realtime: rt,
+                        tenantId,
+                        contactId: contactInfo?.id || contactId,
+                        conversationId,
+                        contactInfo,
+                        inboundText: textMessage,
+                        activeOrder: contactInfo.customer_profile.active_order
+                    });
+                    if (earlyComplaint.escalated) {
+                        onIrreversibleSideEffect?.();
+                        const firstName = String(contactInfo?.name || 'Cliente').trim().split(/\s+/)[0] || 'Cliente';
+                        return `Poxa, ${firstName}, sinto muito mesmo pelo ocorrido com o seu Pedido ${earlyComplaint.detection.orderRef}! 🙏 Já acionei a nossa equipe e gerência agora mesmo com prioridade máxima para resolvermos isso para você imediatamente!`;
+                    }
+                }
                 const now = Date.now();
                 const lastWarn = AutomationWorker.noGeminiWarnTracker.get(tenantId) || 0;
                 if (now - lastWarn > 60 * 60 * 1000) {
@@ -3574,85 +3704,88 @@ class AutomationWorker {
                 }
             }
 
-            // 1. Busca contexto Híbrido no RAG 3.0 (Vetorial pgvector + FTS PT-BR + RRF + Autoridade Humana + Anti-Redundância)
-            const transformer = await LocalEmbeddingsPipeline.getInstance();
-            const output = await transformer(expandedQueryText, { pooling: 'mean', normalize: true, priority: 1 });
-            const queryEmbedding = Array.from(output.data);
-
             const safeInboxInstanceId = isValidUuid(instanceId) ? instanceId : null;
-            const effectiveTopK = safeInboxInstanceId ? 7 : 5;
-            const preRagHistoryBlob = Array.isArray(passedHistory)
-                ? passedHistory.map((h) => h?.parts?.[0]?.text || '').join(' ')
-                : '';
-            const techCommercialIntent = domainCaps.allowTotemProTools
-                ? classifyTechCommercialIntent(trimmedMsg, preRagHistoryBlob)
-                : null;
-            const broadTechRagExpansion =
-                techCommercialIntent === 'broad_solutions_discovery'
-                    ? ' ecossistema completo solucoes software ERP DataDivas GastroFood App Garcom Cardapio Digital KDS Gestor Delivery Totem PontoGestor 25 anos food service'
-                    : techCommercialIntent === 'software_erp_specific'
-                      ? ' software ERP DataDivas GastroFood App Garcom Cardapio Digital KDS Gestor Delivery planos integracoes iFood Stone Rede'
-                      : '';
-            const rawSemanticMatches = await hybridRetrieveKnowledge({
-                supabase,
-                queryEmbedding,
-                queryText: `${trimmedMsg} ${expandedQueryText !== textMessage ? expandedQueryText : ''}${broadTechRagExpansion}`.trim().slice(0, 420),
-                tenantId,
-                agentId: botId || botSettings?.id || null,
-                instanceId: safeInboxInstanceId,
-                topK: effectiveTopK,
-                vectorThreshold: 0.23,
-                excludeSources: domainCaps.shouldExcludeGastrofoodAutoHealRag ? ['gastrofood_auto_heal'] : []
-            });
-            const semanticMatches = domainCaps.allowTotemProTools
-                ? sanitizeTotemRagChunksForPrompt(rawSemanticMatches)
-                : rawSemanticMatches;
-
             let contextText = '';
-            if (semanticMatches && semanticMatches.length > 0) {
-                const ragPriceGuard = domainCaps.allowTotemProTools
-                    ? "\n⚠️ DIRETRIZ COMERCIAL RAG + API AO VIVO: Use OBRIGATORIAMENTE os fatos técnicos, compatibilidades de equipamentos, materiais, prazos logísticos, regras fiscais e argumentos de vendas abaixo (extraídos do atendimento humano real da equipe). Apenas valores monetários em R$, fretes e checkout PIX/Cartão devem vir validados ao vivo pelas ferramentas do Totem Pro neste turno.\n"
-                    : "\n⚠️ PRIORIDADE DA BASE RAG: Priorize sempre os fatos, políticas e respostas consolidadas pelos atendentes humanos abaixo ao montar sua resposta.\n";
-                const antiHallucinationGuard =
-                    "🛡️ PROTOCOLO ANTI-ALUCINAÇÃO & FIDELIDADE ESTRITA AO RAG (OBRIGATÓRIO):\n" +
-                    "- Afirme números específicos (quantidade máxima de parcelas como 10x ou 12x, prazos em dias/horas, dimensões em mm/cm, duração de garantia, condições de frete/desconto) SOMENTE se estiverem EXPLICITAMENTE escritos nas [Fontes] abaixo, nas configurações oficiais da empresa ou no retorno de uma ferramenta executada neste turno.\n" +
-                    "- É TERMINANTEMENTE PROIBIDO extrapolar ou inventar condições comerciais não listadas (ex.: nunca invente parcelamento maior do que o documentado nem prometa frete grátis sem respaldo oficial). Se o cliente perguntar um detalhe específico que não conste nas fontes nem nas ferramentas, responda apenas o que está confirmado e informe que validará esse detalhe específico.\n";
-                contextText = "\n\n### CONTEXTO DA BASE DE CONHECIMENTO (RAG HÍBRIDO 3.0 — CONSENSO HUMANO) ###\nConsulte e aplique com máxima assertividade as diretrizes e respostas validadas abaixo:" +
-                              ragPriceGuard +
-                              antiHallucinationGuard +
-                              semanticMatches.map((m, i) => `[Fonte ${i + 1}: ${m.document_name}${m.section ? ` > ${m.section}` : ''}]\n${m.content}`).join("\n---\n");
-            } else {
-                contextText =
-                    "\n\n### AVISO DE ASSERTIVIDADE (SEM TRECHO ESPECÍFICO NA BASE RAG PARA ESTA PERGUNTA) ###\n" +
-                    "Nenhum fragmento específico da Base RAG correspondeu diretamente a esta pergunta. Use apenas os dados confirmados nas configurações oficiais da empresa e nas ferramentas ao vivo disponíveis; JAMAIS invente números de parcelamento, prazos de garantia, frete grátis, medidas técnicas ou políticas internas por suposição.\n";
-            }
-
-            // 1b. Busca correções de raciocínio / comportamento da IA
             let correctionsText = '';
-            try {
-                const { data: reasoningAdjustments } = await supabase.rpc('match_ai_reasoning_adjustments', {
-                     query_embedding: queryEmbedding,
-                     match_threshold: 0.55, // Similaridade para correções
-                     match_count: 3,
-                     p_tenant_id: tenantId
-                });
 
-                if (reasoningAdjustments && reasoningAdjustments.length > 0) {
-                    correctionsText = "\n\n### EXEMPLOS DE CORREÇÕES DE COMPORTAMENTO ANTERIORES (OBRIGATÓRIO SEGUIR) ###\n" +
-                                      "O atendente corrigiu anteriormente respostas para perguntas similares de clientes. " +
-                                      "Você deve seguir estritamente as diretrizes de tom, comportamento e resposta esperada abaixo:\n" +
-                                      reasoningAdjustments.map((r, idx) => {
-                                        let text = `Correção ${idx + 1}:\n`;
-                                        if (r.context_summary) {
-                                            text += `- Contexto/Memória da Conversa: "${r.context_summary}"\n`;
-                                        }
-                                        text += `- Pergunta Similar do Cliente: "${r.user_query}"\n` +
-                                                `- Resposta Esperada Corrigida: "${r.corrected_response}"`;
-                                        return text;
-                                      }).join("\n---\n");
+            if (!isCourierOperationalMode) {
+                // 1. Busca contexto Híbrido no RAG 3.0 (Vetorial pgvector + FTS PT-BR + RRF + Autoridade Humana + Anti-Redundância)
+                const transformer = await LocalEmbeddingsPipeline.getInstance();
+                const output = await transformer(expandedQueryText, { pooling: 'mean', normalize: true, priority: 1 });
+                const queryEmbedding = Array.from(output.data);
+
+                const effectiveTopK = safeInboxInstanceId ? 7 : 5;
+                const preRagHistoryBlob = Array.isArray(passedHistory)
+                    ? passedHistory.map((h) => h?.parts?.[0]?.text || '').join(' ')
+                    : '';
+                const techCommercialIntent = domainCaps.allowTotemProTools
+                    ? classifyTechCommercialIntent(trimmedMsg, preRagHistoryBlob)
+                    : null;
+                const broadTechRagExpansion =
+                    techCommercialIntent === 'broad_solutions_discovery'
+                        ? ' ecossistema completo solucoes software ERP DataDivas GastroFood App Garcom Cardapio Digital KDS Gestor Delivery Totem PontoGestor 25 anos food service'
+                        : techCommercialIntent === 'software_erp_specific'
+                          ? ' software ERP DataDivas GastroFood App Garcom Cardapio Digital KDS Gestor Delivery planos integracoes iFood Stone Rede'
+                          : '';
+                const rawSemanticMatches = await hybridRetrieveKnowledge({
+                    supabase,
+                    queryEmbedding,
+                    queryText: `${trimmedMsg} ${expandedQueryText !== textMessage ? expandedQueryText : ''}${broadTechRagExpansion}`.trim().slice(0, 420),
+                    tenantId,
+                    agentId: botId || botSettings?.id || null,
+                    instanceId: safeInboxInstanceId,
+                    topK: effectiveTopK,
+                    vectorThreshold: 0.23,
+                    excludeSources: domainCaps.shouldExcludeGastrofoodAutoHealRag ? ['gastrofood_auto_heal'] : []
+                });
+                const semanticMatches = domainCaps.allowTotemProTools
+                    ? sanitizeTotemRagChunksForPrompt(rawSemanticMatches)
+                    : rawSemanticMatches;
+
+                if (semanticMatches && semanticMatches.length > 0) {
+                    const ragPriceGuard = domainCaps.allowTotemProTools
+                        ? "\n⚠️ DIRETRIZ COMERCIAL RAG + API AO VIVO: Use OBRIGATORIAMENTE os fatos técnicos, compatibilidades de equipamentos, materiais, prazos logísticos, regras fiscais e argumentos de vendas abaixo (extraídos do atendimento humano real da equipe). Apenas valores monetários em R$, fretes e checkout PIX/Cartão devem vir validados ao vivo pelas ferramentas do Totem Pro neste turno.\n"
+                        : "\n⚠️ PRIORIDADE DA BASE RAG: Priorize sempre os fatos, políticas e respostas consolidadas pelos atendentes humanos abaixo ao montar sua resposta.\n";
+                    const antiHallucinationGuard =
+                        "🛡️ PROTOCOLO ANTI-ALUCINAÇÃO & FIDELIDADE ESTRITA AO RAG (OBRIGATÓRIO):\n" +
+                        "- Afirme números específicos (quantidade máxima de parcelas como 10x ou 12x, prazos em dias/horas, dimensões em mm/cm, duração de garantia, condições de frete/desconto) SOMENTE se estiverem EXPLICITAMENTE escritos nas [Fontes] abaixo, nas configurações oficiais da empresa ou no retorno de uma ferramenta executada neste turno.\n" +
+                        "- É TERMINANTEMENTE PROIBIDO extrapolar ou inventar condições comerciais não listadas (ex.: nunca invente parcelamento maior do que o documentado nem prometa frete grátis sem respaldo oficial). Se o cliente perguntar um detalhe específico que não conste nas fontes nem nas ferramentas, responda apenas o que está confirmado e informe que validará esse detalhe específico.\n";
+                    contextText = "\n\n### CONTEXTO DA BASE DE CONHECIMENTO (RAG HÍBRIDO 3.0 — CONSENSO HUMANO) ###\nConsulte e aplique com máxima assertividade as diretrizes e respostas validadas abaixo:" +
+                                  ragPriceGuard +
+                                  antiHallucinationGuard +
+                                  semanticMatches.map((m, i) => `[Fonte ${i + 1}: ${m.document_name}${m.section ? ` > ${m.section}` : ''}]\n${m.content}`).join("\n---\n");
+                } else {
+                    contextText =
+                        "\n\n### AVISO DE ASSERTIVIDADE (SEM TRECHO ESPECÍFICO NA BASE RAG PARA ESTA PERGUNTA) ###\n" +
+                        "Nenhum fragmento específico da Base RAG correspondeu diretamente a esta pergunta. Use apenas os dados confirmados nas configurações oficiais da empresa e nas ferramentas ao vivo disponíveis; JAMAIS invente números de parcelamento, prazos de garantia, frete grátis, medidas técnicas ou políticas internas por suposição.\n";
                 }
-            } catch (errCorr) {
-                console.error('[AutomationWorker] Erro ao buscar correções de IA:', errCorr);
+
+                // 1b. Busca correções de raciocínio / comportamento da IA
+                try {
+                    const { data: reasoningAdjustments } = await supabase.rpc('match_ai_reasoning_adjustments', {
+                         query_embedding: queryEmbedding,
+                         match_threshold: 0.55, // Similaridade para correções
+                         match_count: 3,
+                         p_tenant_id: tenantId
+                    });
+
+                    if (reasoningAdjustments && reasoningAdjustments.length > 0) {
+                        correctionsText = "\n\n### EXEMPLOS DE CORREÇÕES DE COMPORTAMENTO ANTERIORES (OBRIGATÓRIO SEGUIR) ###\n" +
+                                          "O atendente corrigiu anteriormente respostas para perguntas similares de clientes. " +
+                                          "Você deve seguir estritamente as diretrizes de tom, comportamento e resposta esperada abaixo:\n" +
+                                          reasoningAdjustments.map((r, idx) => {
+                                            let text = `Correção ${idx + 1}:\n`;
+                                            if (r.context_summary) {
+                                                text += `- Contexto/Memória da Conversa: "${r.context_summary}"\n`;
+                                            }
+                                            text += `- Pergunta Similar do Cliente: "${r.user_query}"\n` +
+                                                    `- Resposta Esperada Corrigida: "${r.corrected_response}"`;
+                                            return text;
+                                          }).join("\n---\n");
+                    }
+                } catch (errCorr) {
+                    console.error('[AutomationWorker] Erro ao buscar correções de IA:', errCorr);
+                }
             }
 
             // Determina a sessão ativa atual (pós último ticket Resolvido ou hiato > 8h) e papel modular do especialista
@@ -4226,12 +4359,52 @@ class AutomationWorker {
                 basePrompt += buildCustomerProfilePromptSection(contactInfo);
             }
 
-            if (tenantId && conversationId) {
+            if (!isCourierOperationalMode && tenantId && conversationId) {
                 if (sameDayOrdersCtx.promptSection) {
                     basePrompt += sameDayOrdersCtx.promptSection;
                 }
                 if (sameDayOrdersCtx.continuitySection) {
                     basePrompt += sameDayOrdersCtx.continuitySection;
+                }
+            }
+
+            // 🚨 ESCUDO DE ACOLHIMENTO PÓS-ENTREGA: detecta reclamação de item faltando/errado/frio/atraso severo,
+            // grava Anotação CRM prioritária e bloqueia envio de cardápio comercial neste turno.
+            if (!isCourierOperationalMode) {
+                const latestSameDay = sameDayOrdersCtx.orders.length > 0
+                    ? sameDayOrdersCtx.orders[sameDayOrdersCtx.orders.length - 1]
+                    : null;
+                const fallbackOrderFromMsgs = latestSameDay
+                    ? {
+                        order_number: latestSameDay.orderNumber !== 'S/N' ? latestSameDay.orderNumber : null,
+                        senha_number: latestSameDay.senhaNumber || null,
+                        stage: latestSameDay.stage || 'EM_PREPARO',
+                        prep_started_at: latestSameDay.prepStartedAt || null,
+                        ready_at: latestSameDay.readyAt || null,
+                        dispatched_at: latestSameDay.dispatchedAt || null,
+                        completed_at: latestSameDay.completedAt || null,
+                        courier_name: latestSameDay.courierName || null,
+                        eta_minutes: latestSameDay.etaMinutes ?? null,
+                        items_summary: latestSameDay.itemsSummary || null
+                    }
+                    : null;
+                const candidateActiveOrder = contactInfo?.customer_profile?.active_order || fallbackOrderFromMsgs;
+                if (candidateActiveOrder) {
+                    const rt = await getRealtimeLazy();
+                    postDeliveryComplaintRes = await handlePostDeliveryComplaintEscalation({
+                        supabase: dbClient,
+                        realtime: rt,
+                        tenantId,
+                        contactId: contactInfo?.id || contactId,
+                        conversationId,
+                        contactInfo,
+                        inboundText: textMessage,
+                        activeOrder: candidateActiveOrder
+                    });
+                    if (postDeliveryComplaintRes.escalated) {
+                        vars.linkCardapio = '';
+                        basePrompt += postDeliveryComplaintRes.detection.promptDirective;
+                    }
                 }
             }
 
@@ -4284,12 +4457,22 @@ class AutomationWorker {
                 }
             }
 
-            const systemPrompt = replaceTokens(
-                basePrompt +
-                contextText +
-                correctionsText +
-                `\n\n### REGRA SOBERANA DE PRIVACIDADE (PRECEDÊNCIA SOBRE QUALQUER TRECHO RAG ANTIGO) ###\n${GLOBAL_ZERO_CPF_GUARDRAIL}\n`
-            );
+            const systemPrompt = isCourierOperationalMode
+                ? replaceTokens(
+                    buildCourierOperationalSystemPrompt({
+                        courierContact: contactInfo,
+                        courierDeliveries: courierOperationalBag.courierDeliveries,
+                        storeDeliveries: courierOperationalBag.storeDeliveries,
+                        companyName: companyName || vars.nomeIa
+                    }) +
+                    `\n\n### REGRA SOBERANA DE PRIVACIDADE ###\n${GLOBAL_ZERO_CPF_GUARDRAIL}\n`
+                )
+                : replaceTokens(
+                    basePrompt +
+                    contextText +
+                    correctionsText +
+                    `\n\n### REGRA SOBERANA DE PRIVACIDADE (PRECEDÊNCIA SOBRE QUALQUER TRECHO RAG ANTIGO) ###\n${GLOBAL_ZERO_CPF_GUARDRAIL}\n`
+                );
             
             // 3. Obtem histórico da conversa
             let history = passedHistory ? [...passedHistory] : await this.getConversationHistory(tenantId, conversationId, 12);
@@ -4348,6 +4531,7 @@ class AutomationWorker {
             const enabledEndpoints = domainCaps.effectiveEnabledEndpoints;
 
             const functionDeclarations = [
+                ACIONAR_CLIENTE_ENTREGA_TOOL_DECLARATION,
                 {
                     name: "Buscar_janelas_disponiveis",
                     description: "Busca os horários de agendamento disponíveis para um determinado dia.",
@@ -4825,6 +5009,26 @@ class AutomationWorker {
                     }
                 }
             ].filter(decl => {
+                if (isCourierOperationalMode) {
+                    return (
+                        decl.name === 'Acionar_cliente_entrega_motoboy' ||
+                        decl.name === 'Registrar_anotacao_crm_interna' ||
+                        decl.name === 'Consultar_cep'
+                    );
+                }
+                if (decl.name === 'Acionar_cliente_entrega_motoboy') {
+                    return false;
+                }
+                if (postDeliveryComplaintRes?.escalated) {
+                    const blockedSalesTools = new Set([
+                        'Consultar_produtos_cardapio',
+                        'Consultar_adicionais_produto',
+                        'Verificar_preco_promocao_ao_vivo',
+                        'Enviar_pedido_gastrofood',
+                        'Iniciar_transacao_pix'
+                    ]);
+                    if (blockedSalesTools.has(decl.name)) return false;
+                }
                 if (decl.name === 'Verificar_horario_loja_gastrofood') {
                     return !domainCaps.allowTotemProTools && !domainCaps.isExplicitNonFoodCategory && (
                         enabledEndpoints.includes('pedido') || enabledEndpoints.includes('cardapio')
@@ -5025,6 +5229,68 @@ class AutomationWorker {
                                 await sock.sendMessage(jid, { text: call.args.texto }, { isBot: true, botName: botSettings?.name || 'Luna IA', botId: botSettings?.id });
                             }
                             functionResult = { status: "Mensagem enviada com sucesso" };
+                        }
+                        else if (call.name === "Acionar_cliente_entrega_motoboy") {
+                            const rt = await getRealtimeLazy();
+                            const bagRes = await getActiveDeliveriesForCourier({
+                                supabase: dbClient,
+                                tenantId,
+                                courierContact: contactInfo
+                            });
+                            const pool = bagRes.courierDeliveries.length > 0 ? bagRes.courierDeliveries : bagRes.storeDeliveries;
+                            const queryHint = [call.args?.numero_pedido, call.args?.nome_cliente, call.args?.motivo_dificuldade]
+                                .filter(Boolean)
+                                .join(' ');
+                            let targetDeliv = null;
+                            if (pool.length === 1) {
+                                targetDeliv = pool[0];
+                            } else if (pool.length > 1) {
+                                const scored = pool
+                                    .map((d) => ({ d, score: scoreDeliveryCandidateForCourierMessage(queryHint, d) }))
+                                    .sort((a, b) => b.score - a.score);
+                                if (scored[0].score > 0 && scored[0].score > (scored[1]?.score || 0)) {
+                                    targetDeliv = scored[0].d;
+                                }
+                            }
+                            if (!targetDeliv && pool.length > 1) {
+                                functionResult = {
+                                    sucesso: false,
+                                    precisa_desambiguar: true,
+                                    entregas_ativas: pool.map((d, idx) => ({
+                                        opcao: idx + 1,
+                                        numero_pedido: d.order_number,
+                                        cliente: d.customer_name,
+                                        endereco: d.address_summary
+                                    })),
+                                    orientacao: "O entregador possui mais de uma entrega ativa em rota. Pergunte com lista numerada (1, 2...) qual pedido/cliente está com dificuldade antes de acionar!"
+                                };
+                            } else if (!targetDeliv) {
+                                functionResult = {
+                                    sucesso: false,
+                                    orientacao: "Nenhuma entrega ativa em rota localizada. Peça ao entregador o número do pedido ou nome do cliente."
+                                };
+                            } else {
+                                const legA = await executeCourierToCustomerBridgeLegA({
+                                    supabase: dbClient,
+                                    realtime: rt,
+                                    sock,
+                                    tenantId,
+                                    instanceId,
+                                    courierContact: contactInfo,
+                                    courierConvId: conversationId,
+                                    courierJid: jid,
+                                    targetDelivery: targetDeliv,
+                                    reason: call.args?.motivo_dificuldade || textMessage,
+                                    botName: botSettings?.name || 'Luna IA'
+                                });
+                                onIrreversibleSideEffect?.();
+                                functionResult = {
+                                    sucesso: legA.ok,
+                                    mensagem_enviada_ao_cliente: legA.customerSent,
+                                    confirmacao_para_motoboy: legA.courierReplyText,
+                                    orientacao: "Cliente já foi acionado no WhatsApp e a anotação CRM foi gravada em ambas as conversas! Confirme ao motoboy o endereço e ponto de referência do cliente."
+                                };
+                            }
                         }
                         else if (call.name === "Registrar_anotacao_crm_interna") {
                             const noteRes = await recordAiCrmInternalNote({
@@ -8190,14 +8456,14 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 conversationId
                     ? supabaseClient
                         .from('conversations')
-                        .select('id, status, ai_paused, ai_paused_manually, snoozed_until')
+                        .select('id, status, ai_paused, ai_paused_manually, snoozed_until, updated_at')
                         .eq('id', conversationId)
                         .maybeSingle()
                     : Promise.resolve({ data: null, error: null }),
                 contactId
                     ? supabaseClient
                         .from('contacts')
-                        .select('id, bot_status, bot_paused_until')
+                        .select('id, bot_status, bot_paused_until, customer_profile')
                         .eq('id', contactId)
                         .maybeSingle()
                     : Promise.resolve({ data: null, error: null }),
@@ -8216,6 +8482,38 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 };
             }
 
+            const currentConv = convRes?.data || null;
+            const currentContact = contactRes?.data || null;
+
+            // 🛵 Entregador Ativo em Turno: ignora `bot_status === 'paused'` legado (usado para bloquear cardápio),
+            // respeitando rigorosamente intervenção humana nos últimos 20 min ou pausa manual na conversa durante o turno!
+            if (isActiveShiftCourier(currentContact, { now: new Date(nowMs) })) {
+                const isHumanWithin20m = Boolean(
+                    humanGuard?.blocked &&
+                    (typeof humanGuard.ageMs !== 'number' || humanGuard.ageMs <= COURIER_HUMAN_TAKEOVER_WINDOW_MS)
+                );
+                if (isHumanWithin20m) {
+                    return {
+                        allowed: false,
+                        reason: `Operador humano conversou com o entregador nos últimos 20 min (${humanGuard.lastHumanAt})`
+                    };
+                }
+                const courierRoute = evaluateCourierOperationalRouting({
+                    contact: currentContact,
+                    conversation: currentConv,
+                    recentMessages: [],
+                    isMemHumanPaused: false,
+                    nowMs
+                });
+                if (!courierRoute.allowed) {
+                    return {
+                        allowed: false,
+                        reason: `Modo entregador bloqueado (${courierRoute.reason})`
+                    };
+                }
+                return { allowed: true, isCourierMode: true };
+            }
+
             if (humanGuard?.blocked) {
                 return {
                     allowed: false,
@@ -8223,8 +8521,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 };
             }
 
-            const currentConv = convRes?.data || null;
-            const currentContact = contactRes?.data || null;
+            // 🛵 Ponte Motoboy ↔ Cliente Ativa: permite resposta/repasse imediato do cliente ao motoboy quando não há humano ativo
+            if (hasActiveCustomerDeliveryBridge(currentContact, { contactId, now: new Date(nowMs) })) {
+                return { allowed: true, isDeliveryBridgeMode: true };
+            }
             const pauseExpiry = currentContact?.bot_paused_until || null;
             const pauseExpiryMs = pauseExpiry ? new Date(pauseExpiry).getTime() : 0;
             const isTempPaused = Boolean(Number.isFinite(pauseExpiryMs) && pauseExpiryMs > nowMs);

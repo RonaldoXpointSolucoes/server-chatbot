@@ -11,29 +11,13 @@
  *    primeira mensagem do cliente: impede que o sanitizador do Gemini descarte o cupom inicial do pedido.
  */
 
-const SAO_PAULO_TZ = 'America/Sao_Paulo';
+import {
+  classifyPdvKdsAutomationMessage,
+  getSaoPauloDateKey,
+  formatSaoPauloTimeHHMM
+} from './pdv-kds-lifecycle.js';
 
-export function getSaoPauloDateKey(dateInput = new Date()) {
-  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
-  if (Number.isNaN(d.getTime())) return '';
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: SAO_PAULO_TZ,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).format(d); // YYYY-MM-DD
-}
-
-export function formatSaoPauloTimeHHMM(dateInput) {
-  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
-  if (Number.isNaN(d.getTime())) return '';
-  return new Intl.DateTimeFormat('pt-BR', {
-    timeZone: SAO_PAULO_TZ,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  }).format(d);
-}
+export { getSaoPauloDateKey, formatSaoPauloTimeHHMM };
 
 export function getStartOfTodaySaoPauloIso(now = new Date()) {
   const ymd = getSaoPauloDateKey(now);
@@ -47,66 +31,78 @@ export function getStartOfTodaySaoPauloIso(now = new Date()) {
 }
 
 function parseOrderCouponDetails(txt = '') {
+  const classified = classifyPdvKdsAutomationMessage(txt);
   const lines = String(txt || '')
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
 
-  const pedMatch = txt.match(/\*?Pedido\s*N[°ºo]?\*?\s*:\s*(\d+)/i);
-  const senhaMatch = txt.match(/\*?Senha\s*N[°ºo]?\*?\s*:\s*(\d+)/i);
+  const pedMatch = txt.match(/\*?Pedido\s*N[°ºo]?\s*\*?\s*:\s*\*?\s*(\d+)/i);
+  const senhaMatch = txt.match(/\*?Senha\s*N[°ºo]?\s*\*?\s*:\s*\*?\s*(\d+)/i);
   const orderNumber = pedMatch?.[1] || (senhaMatch?.[1] ? `Senha ${senhaMatch[1]}` : '');
+  const isTotem = Boolean(senhaMatch?.[1] && !pedMatch?.[1]);
 
-  const isPickup = /RETIRADA\s+NO\s+BALC[ÃA]O|RETIRAR\s+NA\s+LOJA/i.test(txt);
-  const endMatch = txt.match(/\*?End(?:ere[çc]o)?\*?\s*:\s*([^\r\n]+)/i);
-  const bairroMatch = txt.match(/\*?Bairro\*?\s*:\s*([^\r\n]+)/i);
-  const cidadeMatch = txt.match(/\*?Cidade\*?\s*:\s*([^\r\n]+)/i);
+  const isPickup = isTotem || /RETIRADA\s+NO\s+BALC[ÃA]O|RETIRAR\s+NA\s+LOJA/i.test(txt);
+  const endMatch = txt.match(/\*?End(?:ere[çc]o)?\s*\*?\s*:\s*\*?\s*([^\r\n]+)/i);
+  const bairroMatch = txt.match(/\*?Bairro\s*\*?\s*:\s*\*?\s*([^\r\n]+)/i);
+  const cidadeMatch = txt.match(/\*?Cidade\s*\*?\s*:\s*\*?\s*([^\r\n]+)/i);
+  const compMatch = txt.match(/\*?Complemento\s*\*?\s*:\s*\*?\s*([^\r\n]+)/i);
+  const refMatch = txt.match(/\*?Ponto\s+de\s+refer[êe]ncia\s*\*?\s*:\s*\*?\s*([^\r\n]+)/i);
 
   const addressParts = [endMatch?.[1], bairroMatch?.[1], cidadeMatch?.[1]]
-    .map((s) => String(s || '').trim())
+    .map((s) => String(s || '').replace(/^\*+|\*+$/g, '').trim())
     .filter(Boolean);
 
-  const items = [];
-  for (const ln of lines) {
-    const itemMatch = ln.match(/^(\d+)\s+([A-Za-zÀ-ÿ0-9][^\r\n]*?)\s+(R\$\s*\d+(?:[.,]\d{2})?)\s*$/i);
-    if (itemMatch) {
-      const qty = itemMatch[1].trim();
-      const rawName = itemMatch[2].replace(/\s{2,}/g, ' ').trim();
-      const price = itemMatch[3].replace(/\s+/g, ' ').trim();
-      if (!/^(subtotal|taxa|total|desconto|troco|pagamento)/i.test(rawName)) {
-        items.push(`${qty}x ${rawName} (${price})`);
+  const items = Array.isArray(classified?.items) && classified.items.length > 0 ? [...classified.items] : [];
+  if (items.length === 0) {
+    for (const ln of lines) {
+      const itemMatch = ln.match(/^(\d+)\s+([A-Za-zÀ-ÿ0-9][^\r\n]*?)\s+(R\$\s*\d+(?:[.,]\d{2})?)\s*$/i);
+      if (itemMatch) {
+        const qty = itemMatch[1].trim();
+        const rawName = itemMatch[2].replace(/\s{2,}/g, ' ').trim();
+        const price = itemMatch[3].replace(/\s+/g, ' ').trim();
+        if (!/^(subtotal|taxa|total|desconto|troco|pagamento)/i.test(rawName)) {
+          items.push(`${qty}x ${rawName} (${price})`);
+        }
+        continue;
       }
-      continue;
-    }
-    if (items.length > 0 && /^-->\s*/.test(ln)) {
-      const sub = ln.replace(/^-->\s*/, '').trim();
-      if (sub) {
-        items[items.length - 1] += ` [${sub}]`;
+      if (items.length > 0 && /^-->\s*/.test(ln)) {
+        const sub = ln.replace(/^-->\s*/, '').trim();
+        if (sub) {
+          items[items.length - 1] += ` [${sub}]`;
+        }
       }
     }
   }
 
   const subtotalMatch = txt.match(/\*?Subtotal\s*\*?\s*:\s*\*?\s*(R\$\s*\d+(?:[.,]\d{2})?|\d+(?:[.,]\d{2}))/i);
   const taxaMatch = txt.match(/\*?Taxa\s+de\s+entrega\s*\*?\s*:\s*\*?\s*(R\$\s*\d+(?:[.,]\d{2})?|\d+(?:[.,]\d{2}))/i);
-  const totalMatch = txt.match(/(?:^|\r?\n)\s*\*?Total\s*\*?\s*:\s*\*?\s*(?:R\$\s*)?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+(?:[.,]\d{2})?)/i);
-  const pagtoMatch = txt.match(/\*?Pagamento\s*\*?\s*:\s*([^\r\n]+)/i);
+  const totalMatch = txt.match(/(?:^|\r?\n)\s*(?:[🌟💰⭐*\s]*)\*?Total\s*\*?\s*:\s*\*?\s*(?:R\$\s*)?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+(?:[.,]\d{2})?)/i);
+  const pagtoMatch = txt.match(/\*?Pagamento\s*\*?\s*:\s*\*?\s*([^\r\n]+)/i);
 
   const totalRaw = totalMatch?.[1] ? totalMatch[1].trim() : '';
   const totalFormatted = totalRaw
     ? (totalRaw.toUpperCase().startsWith('R$') ? totalRaw : `R$ ${totalRaw}`)
-    : '';
+    : (classified?.totalFormatted || '');
 
   return {
     orderNumber,
-    fulfillment: isPickup ? 'pickup' : 'delivery',
-    fulfillmentText: isPickup
+    senhaNumber: senhaMatch?.[1] || '',
+    fulfillment: isTotem ? 'totem' : (isPickup ? 'pickup' : 'delivery'),
+    fulfillmentText: isTotem
+      ? `Salão / Totem (${orderNumber || 'Balcão'})`
+      : isPickup
       ? 'Retirada no Balcão'
       : (addressParts.length > 0 ? `Entrega (${addressParts.join(' - ')})` : 'Entrega'),
+    addressSummary: addressParts.join(' - '),
+    complement: compMatch?.[1]?.replace(/^\*+|\*+$/g, '').trim() || '',
+    reference: refMatch?.[1]?.replace(/^\*+|\*+$/g, '').trim() || '',
     items,
     itemsSummary: items.join('; '),
-    subtotalFormatted: subtotalMatch?.[1]?.trim() || '',
-    deliveryFeeFormatted: taxaMatch?.[1]?.trim() || '',
+    subtotalFormatted: subtotalMatch?.[1]?.trim() || classified?.subtotalFormatted || '',
+    deliveryFeeFormatted: taxaMatch?.[1]?.trim() || classified?.deliveryFeeFormatted || '',
     totalFormatted,
-    payment: pagtoMatch?.[1]?.replace(/^\*+|\*+$/g, '').trim() || ''
+    payment: pagtoMatch?.[1]?.replace(/^\*+|\*+$/g, '').trim() || classified?.payment || ''
   };
 }
 
@@ -139,16 +135,34 @@ export function extractSameDayOrdersFromMessages(messages = [], { now = new Date
       m.direction === 'outbound';
     if (!isStoreMsg) continue;
 
-    // 1. Cupom oficial do PDV / Cardápio Digital ("⭐ Segue seu pedido ⭐")
-    if (/Segue\s+seu\s+pedido/i.test(txt)) {
+    // 1. Cupom oficial do PDV / Cardápio Digital ("⭐ Segue seu pedido ⭐") OU Confirmação Desktop PDV ("✨ SEU PEDIDO ESTÁ SENDO PREPARADO! ✨")
+    const classified = classifyPdvKdsAutomationMessage(txt);
+    if (
+      /Segue\s+seu\s+pedido/i.test(txt) ||
+      classified.kind === 'PDV_ORDER_COUPON' ||
+      classified.kind === 'PDV_TOTEM_ORDER_COUPON' ||
+      classified.kind === 'PDV_PREP_CONFIRMATION'
+    ) {
       const parsed = parseOrderCouponDetails(txt);
-      const key = parsed.orderNumber ? `order:${parsed.orderNumber}` : `auto:${m.id || m.timestamp}`;
+      const key = parsed.orderNumber
+        ? `order:${parsed.orderNumber}`
+        : (lastOrderKey && ordersMap.get(lastOrderKey)?.orderNumber === 'S/N'
+            ? lastOrderKey
+            : `auto:${m.id || m.timestamp}`);
       const existing = ordersMap.get(key);
       const entry = {
         key,
         orderNumber: parsed.orderNumber || existing?.orderNumber || 'S/N',
+        senhaNumber: parsed.senhaNumber || existing?.senhaNumber || '',
         timeHHMM: formatSaoPauloTimeHHMM(m.timestamp) || existing?.timeHHMM || '',
-        timestamp: m.timestamp,
+        timestamp: existing?.timestamp || m.timestamp,
+        prepStartedAt: existing?.prepStartedAt || m.timestamp,
+        readyAt: existing?.readyAt || null,
+        dispatchedAt: existing?.dispatchedAt || null,
+        completedAt: existing?.completedAt || null,
+        courierName: existing?.courierName || null,
+        etaMinutes: existing?.etaMinutes ?? null,
+        reviewUrl: existing?.reviewUrl || null,
         fulfillment: parsed.fulfillment,
         fulfillmentText: parsed.fulfillmentText,
         items: parsed.items.length > 0 ? parsed.items : (existing?.items || []),
@@ -157,6 +171,7 @@ export function extractSameDayOrdersFromMessages(messages = [], { now = new Date
         deliveryFeeFormatted: parsed.deliveryFeeFormatted || existing?.deliveryFeeFormatted || '',
         totalFormatted: parsed.totalFormatted || existing?.totalFormatted || '',
         payment: parsed.payment || existing?.payment || '',
+        stage: existing?.stage || 'EM_PREPARO',
         statusLabel: existing?.statusLabel || 'EM PREPARO'
       };
       ordersMap.set(key, entry);
@@ -175,8 +190,16 @@ export function extractSameDayOrdersFromMessages(messages = [], { now = new Date
       ordersMap.set(key, {
         key,
         orderNumber: numMatch?.[1] || 'Recente (via WhatsApp)',
+        senhaNumber: '',
         timeHHMM: formatSaoPauloTimeHHMM(m.timestamp),
         timestamp: m.timestamp,
+        prepStartedAt: m.timestamp,
+        readyAt: null,
+        dispatchedAt: null,
+        completedAt: null,
+        courierName: null,
+        etaMinutes: null,
+        reviewUrl: null,
         fulfillment: 'delivery',
         fulfillmentText: 'Confirmado via atendimento WhatsApp',
         items: [],
@@ -185,6 +208,7 @@ export function extractSameDayOrdersFromMessages(messages = [], { now = new Date
         deliveryFeeFormatted: '',
         totalFormatted: '',
         payment: '',
+        stage: 'EM_PREPARO',
         statusLabel: 'CONFIRMADO / EM PREPARO'
       });
       lastOrderKey = key;
@@ -192,20 +216,76 @@ export function extractSameDayOrdersFromMessages(messages = [], { now = new Date
     }
 
     // 3. Atualizações operacionais do mesmo dia (Saiu para entrega / Pronto / Concluído / Cancelado)
-    const statusNumMatch = txt.match(/\*?Pedido\s*N[°ºo]?\*?\s*:\s*(\d+)/i);
-    const targetKey = (statusNumMatch?.[1] && ordersMap.has(`order:${statusNumMatch[1]}`))
-      ? `order:${statusNumMatch[1]}`
+    // Suporta `*Pedido N°:* 14453` (dois-pontos dentro dos asteriscos!) e vincula número ao pedido S/N do Desktop PDV
+    const statusNumMatch = txt.match(/\*?Pedido\s*N[°ºo]?\s*\*?\s*:\s*\*?\s*(\d+)/i);
+    const statusNum = statusNumMatch?.[1] || classified.orderNumber || null;
+    let targetKey = (statusNum && ordersMap.has(`order:${statusNum}`))
+      ? `order:${statusNum}`
       : lastOrderKey;
+
+    // Se ainda não havia cupom anterior (ex: cliente só recebeu SEU PEDIDO ESTÁ A CAMINHO ou Pronto), cria entrada do pedido do dia
+    if (!targetKey && classified.isCustomerOrderEvent && (statusNum || classified.kind === 'PDV_OUT_FOR_DELIVERY' || classified.kind === 'KDS_CUSTOMER_READY_PICKUP')) {
+      const syntheticKey = statusNum ? `order:${statusNum}` : `auto:${m.id || m.timestamp}`;
+      ordersMap.set(syntheticKey, {
+        key: syntheticKey,
+        orderNumber: statusNum || (classified.senhaNumber ? `Senha ${classified.senhaNumber}` : 'S/N'),
+        senhaNumber: classified.senhaNumber || '',
+        timeHHMM: formatSaoPauloTimeHHMM(m.timestamp),
+        timestamp: m.timestamp,
+        prepStartedAt: null,
+        readyAt: null,
+        dispatchedAt: null,
+        completedAt: null,
+        courierName: null,
+        etaMinutes: null,
+        reviewUrl: null,
+        fulfillment: classified.modality || 'delivery',
+        fulfillmentText: classified.addressSummary ? `Entrega (${classified.addressSummary})` : 'Entrega',
+        items: [],
+        itemsSummary: 'Pedido em andamento hoje',
+        subtotalFormatted: '',
+        deliveryFeeFormatted: '',
+        totalFormatted: '',
+        payment: '',
+        stage: 'EM_PREPARO',
+        statusLabel: 'EM PREPARO'
+      });
+      targetKey = syntheticKey;
+      lastOrderKey = syntheticKey;
+    }
 
     if (targetKey && ordersMap.has(targetKey)) {
       const target = ordersMap.get(targetKey);
-      if (/SEU\s+PEDIDO\s+EST[ÁA]\s+A\s+CAMINHO|saiu\s+para\s+(?:a\s+)?entrega/i.test(txt)) {
+      if (statusNum && (target.orderNumber === 'S/N' || target.orderNumber === 'Recente (via WhatsApp)')) {
+        target.orderNumber = statusNum;
+      }
+      if (classified.kind === 'PDV_OUT_FOR_DELIVERY' || /SEU\s+PEDIDO\s+EST[ÁA]\s+A\s+CAMINHO|saiu\s+para\s+(?:a\s+)?entrega/i.test(txt)) {
+        target.stage = 'SAIU_PARA_ENTREGA';
         target.statusLabel = 'SAIU PARA ENTREGA';
-      } else if (/SEU\s+PEDIDO\s+EST[ÁA]\s+PRONTO|pronto\s+para\s+retirada/i.test(txt)) {
+        target.dispatchedAt = m.timestamp;
+        target.dispatchedHHMM = formatSaoPauloTimeHHMM(m.timestamp);
+        if (classified.courierName) target.courierName = classified.courierName;
+        if (classified.etaMinutes != null) target.etaMinutes = classified.etaMinutes;
+        if (classified.addressSummary && (!target.fulfillmentText || target.fulfillmentText === 'Entrega')) {
+          target.fulfillmentText = `Entrega (${classified.addressSummary})`;
+        }
+      } else if (
+        classified.kind === 'KDS_CUSTOMER_READY_PICKUP' ||
+        /SEU\s+PEDIDO\s+EST[ÁA]\s+PRONTO|O\s+seu\s+pedido\s+est[áa]\s+pronto|pronto\s+e\s+aguardando\s+retirada|pronto\s+para\s+retirada/i.test(txt)
+      ) {
+        target.stage = 'PRONTO_RETIRADA';
         target.statusLabel = 'PRONTO PARA RETIRADA';
-      } else if (/SEU\s+PEDIDO\s+FOI\s+CONCLU[ÍI]DO|pedido\s+entregue/i.test(txt)) {
+        target.readyAt = m.timestamp;
+        target.readyHHMM = formatSaoPauloTimeHHMM(m.timestamp);
+        if (classified.reviewUrl) target.reviewUrl = classified.reviewUrl;
+      } else if (classified.kind === 'PDV_ORDER_COMPLETED' || /SEU\s+PEDIDO\s+FOI\s+CONCLU[ÍI]DO|pedido\s+entregue/i.test(txt)) {
+        target.stage = 'CONCLUIDO';
         target.statusLabel = 'CONCLUÍDO / ENTREGUE';
-      } else if (/SEU\s+PEDIDO\s+FOI\s+CANCELADO|pedido\s+cancelado/i.test(txt)) {
+        target.completedAt = m.timestamp;
+        target.completedHHMM = formatSaoPauloTimeHHMM(m.timestamp);
+        if (classified.reviewUrl) target.reviewUrl = classified.reviewUrl;
+      } else if (classified.kind === 'PDV_ORDER_CANCELLED' || /SEU\s+PEDIDO\s+FOI\s+CANCELADO|pedido\s+cancelado/i.test(txt)) {
+        target.stage = 'CANCELADO';
         target.statusLabel = 'CANCELADO';
       }
     }
@@ -222,6 +302,8 @@ export function buildSameDayOrderContextPromptSection(messages = [], { now = new
   const orders = extractSameDayOrdersFromMessages(messages, { now });
   if (orders.length === 0) return '';
 
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+
   const orderLines = orders.map((o) => {
     const valParts = [];
     if (o.subtotalFormatted) valParts.push(`Subtotal: ${o.subtotalFormatted}`);
@@ -229,22 +311,56 @@ export function buildSameDayOrderContextPromptSection(messages = [], { now = new
     if (o.totalFormatted) valParts.push(`Total: ${o.totalFormatted}`);
     if (o.payment) valParts.push(`Pagamento: ${o.payment}`);
 
+    const stageDetails = [];
+    if (o.stage === 'EM_PREPARO' && o.prepStartedAt) {
+      const elapsedMin = Math.max(0, Math.round((nowMs - new Date(o.prepStartedAt).getTime()) / 60000));
+      if (Number.isFinite(elapsedMin)) {
+        stageDetails.push(`Tempo em preparo: ~${elapsedMin} min`);
+      }
+    } else if (o.stage === 'PRONTO_RETIRADA') {
+      const labelRef = o.senhaNumber ? `Senha #${o.senhaNumber}` : `Pedido #${o.orderNumber}`;
+      stageDetails.push(`Pronto para retirada no balcão (${labelRef})${o.readyHHMM ? ` desde ${o.readyHHMM}` : ''}`);
+    } else if (o.stage === 'SAIU_PARA_ENTREGA') {
+      if (o.courierName) stageDetails.push(`Entregador em rota: ${o.courierName}`);
+      if (o.dispatchedHHMM) stageDetails.push(`Saída da loja: ${o.dispatchedHHMM}`);
+      if (o.etaMinutes != null) stageDetails.push(`Previsão estimada no despacho: ~${o.etaMinutes} min`);
+      if (o.dispatchedAt) {
+        const transitMin = Math.max(0, Math.round((nowMs - new Date(o.dispatchedAt).getTime()) / 60000));
+        if (Number.isFinite(transitMin)) stageDetails.push(`Tempo desde a saída: ~${transitMin} min`);
+      }
+    } else if (o.stage === 'CONCLUIDO') {
+      if (o.completedHHMM) stageDetails.push(`Concluído às ${o.completedHHMM}`);
+      if (o.reviewUrl) stageDetails.push(`Link de avaliação: ${o.reviewUrl}`);
+    }
+
     return (
-      `- **Pedido Nº ${o.orderNumber}** (registrado hoje${o.timeHHMM ? ` às ${o.timeHHMM}` : ''} — Status atual: **${o.statusLabel}**):\n` +
+      `- **Pedido Nº ${o.orderNumber}** (registrado hoje${o.timeHHMM ? ` às ${o.timeHHMM}` : ''} — Etapa em tempo real: **${o.stage || 'EM_PREPARO'} (${o.statusLabel})**):\n` +
       `  * Itens já pedidos: ${o.itemsSummary}\n` +
       `  * Modalidade: ${o.fulfillmentText}` +
-      (valParts.length > 0 ? `\n  * Valores/Pagamento: ${valParts.join(' | ')}` : '')
+      (valParts.length > 0 ? `\n  * Valores/Pagamento: ${valParts.join(' | ')}` : '') +
+      (stageDetails.length > 0 ? `\n  * Logística em tempo real: ${stageDetails.join(' | ')}` : '')
     );
   }).join('\n');
 
+  const latestOrder = orders[orders.length - 1];
+  const itemChangeRule =
+    latestOrder.stage === 'SAIU_PARA_ENTREGA'
+      ? `4. **PEDIDO JÁ SAIU PARA ENTREGA (${latestOrder.courierName ? `Entregador: ${latestOrder.courierName}` : 'motoboy já em rota'})**: Se o cliente perguntar *"Meu pedido já saiu?"* ou *"Quem é o entregador?"*, informe com precisão o horário de saída${latestOrder.dispatchedHHMM ? ` (${latestOrder.dispatchedHHMM})` : ''}${latestOrder.courierName ? `, o nome do entregador (*${latestOrder.courierName}*)` : ''}${latestOrder.etaMinutes != null ? ` e a previsão estimada (${latestOrder.etaMinutes} min)` : ''}. Se o cliente pedir para **alterar ou acrescentar um item** neste pedido, explique com muita educação e transparência que o entregador${latestOrder.courierName ? ` *${latestOrder.courierName}*` : ''} já saiu da loja com o Pedido Nº ${latestOrder.orderNumber}, oferecendo lançar um pedido complementar separado ou acionar a equipe da loja se necessário.\n`
+      : latestOrder.stage === 'PRONTO_RETIRADA'
+      ? `4. **PEDIDO JÁ ESTÁ PRONTO NO BALCÃO (${latestOrder.senhaNumber ? `Senha #${latestOrder.senhaNumber}` : `Pedido Nº ${latestOrder.orderNumber}`})**: Informe com alegria que o pedido já está prontinho aguardando retirada no balcão! Se o cliente pedir alteração de preparo agora, explique gentilmente que o prato já foi finalizado e embalado, oferecendo um complemento à parte se desejar.\n`
+      : latestOrder.stage === 'CONCLUIDO'
+      ? `4. **PEDIDO CONCLUÍDO / PÓS-ENTREGA**: Se o cliente agradecer ou elogiar, retribua com carinho${latestOrder.reviewUrl ? ` e convide-o gentilmente a avaliar no link ${latestOrder.reviewUrl}` : ''}. Se relatar qualquer problema pós-entrega (item faltando, errado ou frio), acolha com máxima empatia, peça desculpas sinceras, registre anotação interna CRM e NUNCA ofereça cardápio de vendas.\n`
+      : `4. **ACOMPANHAMENTO EM PREPARO**: Se o cliente perguntar o status do pedido, tranquilize-o informando que o Pedido Nº ${latestOrder.orderNumber} está em preparo na nossa cozinha e que ele receberá aviso automático assim que ficar pronto/sair para entrega.\n`;
+
   return (
     `\n\n### 🚨 PEDIDO(S) DO CLIENTE JÁ REALIZADO(S) HOJE (CONTEXTO OBRIGATÓRIO DO DIA) ###\n` +
-    `ATENÇÃO CRÍTICA: Este cliente **JÁ REALIZOU PEDIDO HOJE** (via Cardápio Digital, PDV ou WhatsApp), conforme comprovado pelas mensagens de hoje desta conversa — mesmo que o ticket tenha sido marcado como Resolvido logo antes da nova mensagem do cliente:\n` +
+    `ATENÇÃO CRÍTICA: Este cliente **JÁ REALIZOU PEDIDO HOJE** (via Cardápio Digital, PDV, Totem ou WhatsApp), conforme comprovado pelas mensagens de hoje desta conversa — mesmo que o ticket tenha sido marcado como Resolvido logo antes da nova mensagem do cliente:\n` +
     `${orderLines}\n\n` +
     `**REGRAS INVIOLÁVEIS DE INTERPRETAÇÃO COM PEDIDO EM ANDAMENTO HOJE:**\n` +
     `1. **NUNCA aja como se o cliente ainda não tivesse feito pedido** e **NUNCA tente adicionar/vender novamente o mesmo prato/item que já consta no pedido de hoje** (exemplo real: se o cliente já pediu \`1x Feijoada Media\` no Pedido acima e perguntar *"A média serve bem duas pessoas?"*, responda tirando a dúvida e tranquilizando-o sobre o pedido que **já está registrado/em preparo** — **JAMAIS** pergunte *"Gostaria que eu adicione a Feijoada Média para você?"* nem diga *"Já deixei separada para você, quer adicionar bebida?"* como se estivesse montando um carrinho do zero!).\n` +
     `2. Se após tirar uma dúvida sobre o pedido atual o cliente responder *"Perfeito"*, *"Ótimo"*, *"Beleza"*, *"Só isso"*, *"Só a feijoada"* ou *"Obrigado"*, entenda que ele está **satisfeito mantendo apenas o pedido que já fez hoje** — confirme com simpatia que o pedido dele segue em andamento normalmente e **NÃO ofereça bebidas/acompanhamentos nem inicie novo pedido**.\n` +
-    `3. **SOMENTE** inicie adição de itens ou novo pedido se o cliente **pedir explicitamente** para acrescentar algo a mais (ex: *"Consegue incluir uma Coca 2L no meu pedido?"* ou *"Quero fazer outro pedido"*). Nesse caso, deixe 100% explícito se ele deseja complementar o Pedido Nº ${orders[orders.length - 1].orderNumber} já em andamento ou lançar um pedido separado.\n`
+    `3. **SOMENTE** inicie adição de itens ou novo pedido se o cliente **pedir explicitamente** para acrescentar algo a mais (ex: *"Consegue incluir uma Coca 2L no meu pedido?"* ou *"Quero fazer outro pedido"*). Nesse caso, deixe 100% explícito se ele deseja complementar o Pedido Nº ${latestOrder.orderNumber} já em andamento ou lançar um pedido separado.\n` +
+    itemChangeRule
   );
 }
 

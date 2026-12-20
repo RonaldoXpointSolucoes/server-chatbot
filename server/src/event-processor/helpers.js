@@ -41,6 +41,91 @@ export function extractMessageContent(msg) {
     return content;
 }
 
+export function extractLocationCoordsFromRawPayload(rawPayload) {
+    if (!rawPayload || typeof rawPayload !== 'object') return null;
+
+    let content = null;
+    if (rawPayload.message && typeof rawPayload.message === 'object') {
+        content = extractMessageContent(rawPayload);
+    } else if (rawPayload.raw_payload && typeof rawPayload.raw_payload === 'object') {
+        return extractLocationCoordsFromRawPayload(rawPayload.raw_payload);
+    } else {
+        content = extractMessageContent({ message: rawPayload }) || rawPayload;
+    }
+
+    if (!content || typeof content !== 'object') return null;
+
+    let loc = null;
+    let isLive = false;
+
+    if (content.liveLocationMessage && typeof content.liveLocationMessage === 'object') {
+        loc = content.liveLocationMessage;
+        isLive = true;
+    } else if (content.locationMessage && typeof content.locationMessage === 'object') {
+        loc = content.locationMessage;
+    } else if (content.templateMessage) {
+        const tm = content.templateMessage;
+        const tpl = tm.hydratedTemplate || tm.hydratedFourRowTemplate || tm.fourRowTemplate || tm;
+        if (tpl?.locationMessage) loc = tpl.locationMessage;
+    } else if (content.highlyStructuredMessage) {
+        const hsm = content.highlyStructuredMessage;
+        const tpl = hsm.hydratedHsm || hsm;
+        if (tpl?.locationMessage) loc = tpl.locationMessage;
+    } else if (
+        content.degreesLatitude !== undefined ||
+        content.degreesLongitude !== undefined ||
+        (content.latitude !== undefined && content.longitude !== undefined)
+    ) {
+        loc = content;
+        isLive = Boolean(content.isLive || content.sequenceNumber !== undefined);
+    }
+
+    if (!loc || typeof loc !== 'object') return null;
+
+    const rawLat = loc.degreesLatitude ?? loc.latitude;
+    const rawLng = loc.degreesLongitude ?? loc.longitude;
+    if (rawLat === undefined || rawLat === null || rawLat === '' || rawLng === undefined || rawLng === null || rawLng === '') {
+        return null;
+    }
+
+    const latitude = Number(rawLat);
+    const longitude = Number(rawLng);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+    if (Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return null;
+    if (latitude === 0 && longitude === 0 && !loc.name && !loc.address && !loc.caption && !loc.url) {
+        return null;
+    }
+
+    const latFixed = Number(latitude.toFixed(6));
+    const lngFixed = Number(longitude.toFixed(6));
+    const name = loc.name ? String(loc.name).trim() : null;
+    const address = loc.address ? String(loc.address).trim() : null;
+    const caption = (loc.caption || loc.comment) ? String(loc.caption || loc.comment).trim() : null;
+    const url = loc.url ? String(loc.url).trim() : null;
+
+    return {
+        latitude: latFixed,
+        longitude: lngFixed,
+        name: name || null,
+        address: address || null,
+        caption: caption || null,
+        url: url || null,
+        isLive,
+        mapsUrl: `https://www.google.com/maps?q=${latFixed},${lngFixed}`
+    };
+}
+
+function formatLocationMessageText(msg) {
+    const coords = extractLocationCoordsFromRawPayload(msg);
+    if (!coords) {
+        return '📍 Localização';
+    }
+    const details = [coords.name, coords.address, coords.caption]
+        .filter((v, idx, arr) => v && arr.indexOf(v) === idx);
+    const base = `📍 Localização (${coords.latitude}, ${coords.longitude})`;
+    return details.length > 0 ? `${base} — ${details.join(' | ')}` : base;
+}
+
 export function extractTextFromMessage(msg) {
     let content = extractMessageContent(msg);
     if (!content) return '';
@@ -61,7 +146,7 @@ export function extractTextFromMessage(msg) {
     else if (content.reactionMessage) text = '❤️ Reação: ' + content.reactionMessage.text;
     else if (content.contactMessage) text = '👤 Contato: ' + (content.contactMessage.displayName || '');
     else if (content.contactsArrayMessage) text = '👥 Múltiplos Contatos';
-    else if (content.locationMessage) text = '📍 Localização';
+    else if (content.locationMessage || content.liveLocationMessage) text = formatLocationMessageText(msg);
     else if (content.stickerMessage) text = '🎫 Figurinha';
     else if (content.pollCreationMessage || content.pollCreationMessageV2 || content.pollCreationMessageV3) {
         const poll = content.pollCreationMessage || content.pollCreationMessageV2 || content.pollCreationMessageV3;
@@ -141,6 +226,7 @@ export function extractMediaMeta(rawMsg, msgType) {
     if (!content) return {};
 
     if (msgType === 'video' && content.ptvMessage) return { ...content.ptvMessage, ptv: true };
+    if (msgType === 'location' && content.liveLocationMessage) return { ...content.liveLocationMessage, isLive: true };
     if (content[msgType + 'Message']) return content[msgType + 'Message'];
     
     if (content.templateMessage) {
@@ -166,7 +252,7 @@ export function extractTypeFromMessage(msg) {
     if (content.videoMessage || content.ptvMessage) return 'video';
     if (content.documentMessage) return 'document';
     if (content.contactMessage || content.contactsArrayMessage) return 'contact';
-    if (content.locationMessage) return 'location';
+    if (content.locationMessage || content.liveLocationMessage) return 'location';
     if (content.stickerMessage) return 'sticker';
     
     if (content.templateMessage) {

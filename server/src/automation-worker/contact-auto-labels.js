@@ -33,7 +33,9 @@ const STATIC_MANAGED_KEYS = new Set([
   'novo cliente',
   'alto ticket',
   'delivery',
-  'retirada'
+  'retirada',
+  'salao totem',
+  'entregador'
 ]);
 
 /**
@@ -55,23 +57,37 @@ export function isManagedAutoLabelName(labelName = '') {
 export function computeDesiredContactAutoLabels(customerProfile = {}) {
   if (!customerProfile || typeof customerProfile !== 'object') return [];
 
+  // Escudo estrito de Entregadores: contatos com courier_profile.is_courier === true
+  // recebem exclusivamente "🛵 Entregador" (bg-orange-500) e ficam blindados contra tags comerciais de cliente.
+  if (customerProfile.courier_profile?.is_courier === true) {
+    return [{ name: '🛵 Entregador', color: 'bg-orange-500' }];
+  }
+
   const recentLen = Array.isArray(customerProfile.recent_orders)
     ? customerProfile.recent_orders.length
     : 0;
   const rawCount = Number(customerProfile.total_orders_count ?? 0);
   const gastroCount = Number(customerProfile.gastrofood_orders_count ?? 0);
   const pdvCount = Number(customerProfile.pdv_orders_count ?? 0);
+  const totemCount = Number(customerProfile.totem_orders_count ?? 0);
+  const activeOrderFloor = customerProfile.active_order ? 1 : 0;
   const ordersCount = Math.max(
     Number.isFinite(rawCount) ? Math.floor(rawCount) : 0,
     Number.isFinite(gastroCount) ? Math.floor(gastroCount) : 0,
     Number.isFinite(pdvCount) ? Math.floor(pdvCount) : 0,
-    recentLen
+    Number.isFinite(totemCount) ? Math.floor(totemCount) : 0,
+    recentLen,
+    activeOrderFloor
   );
   const totalSpent = Number(customerProfile.total_spent || 0) || 0;
   const tier = String(customerProfile.customer_tier || '').trim().toLowerCase();
   const preferredFulfillment = String(customerProfile.preferred_fulfillment || '').trim().toLowerCase();
+  const isTotemCustomer =
+    preferredFulfillment === 'totem' ||
+    (totemCount > 0 && preferredFulfillment !== 'delivery') ||
+    customerProfile.active_order?.modality === 'totem';
 
-  if (ordersCount <= 0 && tier !== 'super_cliente') {
+  if (ordersCount <= 0 && tier !== 'super_cliente' && !isTotemCustomer) {
     return [];
   }
 
@@ -99,8 +115,10 @@ export function computeDesiredContactAutoLabels(customerProfile = {}) {
     desired.push({ name: 'Alto Ticket', color: 'bg-fuchsia-500' });
   }
 
-  // 4. Etiqueta de Modalidade Habitual (após recorrência >= 2 pedidos)
-  if (ordersCount >= 2) {
+  // 4. Etiqueta de Modalidade Habitual / Salão & Totem
+  if (isTotemCustomer) {
+    desired.push({ name: 'Salão / Totem', color: 'bg-cyan-500' });
+  } else if (ordersCount >= 2) {
     if (preferredFulfillment === 'delivery') {
       desired.push({ name: 'Delivery', color: 'bg-indigo-500' });
     } else if (preferredFulfillment === 'pickup') {
@@ -325,21 +343,28 @@ export function extractPdvOrderStatsFromMessages(messages = []) {
   let totalSpent = 0;
   let deliveryCount = 0;
   let pickupCount = 0;
+  let totemCount = 0;
   let lastOrderAt = null;
 
   for (const m of (Array.isArray(messages) ? messages : [])) {
     const txt = String(m?.text_content || '').trim();
-    if (!txt || !/Segue\s+seu\s+pedido/i.test(txt)) continue;
+    const isSegueCoupon = /Segue\s+seu\s+pedido/i.test(txt);
+    const isPrepConfirmation =
+      /SEU\s+PEDIDO\s+EST[ÁA]\s+SENDO\s+PREPARADO/i.test(txt) &&
+      /DataDivas|Informa[çc][õo]es\s+do\s+Cliente|Itens\s+do\s+Pedido|Resumo\s+Financeiro/i.test(txt);
+    if (!txt || (!isSegueCoupon && !isPrepConfirmation)) continue;
 
     const ts = String(m?.timestamp || m?.created_at || '');
-    const pedMatch = txt.match(/\*?Pedido\s*N[°ºo]?\*?\s*:\s*(\d+)/i);
-    const senhaMatch = txt.match(/\*?Senha\s*N[°ºo]?\*?\s*:\s*(\d+)/i);
+    const pedMatch = txt.match(/\*?Pedido\s*N[°ºo]?\s*\*?\s*:\s*\*?\s*(\d+)/i);
+    const senhaMatch = txt.match(/\*?Senha\s*N[°ºo]?\s*\*?\s*:\s*\*?\s*(\d+)/i);
 
     let dedupKey;
     if (pedMatch && pedMatch[1] && pedMatch[1] !== '0') {
       dedupKey = `ped:${pedMatch[1]}:${ts.slice(0, 7) || 'na'}`;
     } else if (senhaMatch && senhaMatch[1]) {
       dedupKey = `senha:${senhaMatch[1]}:${ts.slice(0, 13) || 'na'}`;
+    } else if (isPrepConfirmation) {
+      dedupKey = `prep:${ts.slice(0, 13) || m?.id || Math.random()}`;
     } else {
       dedupKey = `msg:${m?.id || ts.slice(0, 16) || Math.random()}`;
     }
@@ -351,7 +376,7 @@ export function extractPdvOrderStatsFromMessages(messages = []) {
       lastOrderAt = ts;
     }
 
-    const totalMatch = txt.match(/(?:^|\r?\n)\s*\*?Total\s*\*?\s*:\s*\*?\s*(?:R\$\s*)?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+(?:[.,]\d{2})?)/i);
+    const totalMatch = txt.match(/(?:^|\r?\n)\s*(?:[🌟💰⭐\s]*)\*?Total\s*\*?\s*:\s*\*?\s*(?:R\$\s*)?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+(?:[.,]\d{2})?)/i);
     if (totalMatch && totalMatch[1]) {
       const normalizedNum = Number(
         totalMatch[1].replace(/\.(?=\d{3}(?:,|$))/g, '').replace(',', '.')
@@ -361,10 +386,17 @@ export function extractPdvOrderStatsFromMessages(messages = []) {
       }
     }
 
+    const hasSenhaOnly = Boolean(senhaMatch?.[1] && !pedMatch?.[1]);
+    if (hasSenhaOnly) {
+      totemCount++;
+    }
+
     if (/RETIRADA\s+NO\s+BALC[ÃA]O|RETIRAR\s+NA\s+LOJA/i.test(txt)) {
       pickupCount++;
-    } else if (/\*?End(?:ere[çc]o)?\*?\s*:|\*?Taxa\s+de\s+entrega\*?\s*:/i.test(txt)) {
+    } else if (/\*?End(?:ere[çc]o)?\s*\*?\s*:|\*?Taxa\s+de\s+entrega\s*\*?\s*:/i.test(txt)) {
       deliveryCount++;
+    } else if (hasSenhaOnly) {
+      pickupCount++;
     }
   }
 
@@ -372,6 +404,8 @@ export function extractPdvOrderStatsFromMessages(messages = []) {
   let preferredFulfillment = '';
   if (deliveryCount > 0 && deliveryCount >= pickupCount) {
     preferredFulfillment = 'delivery';
+  } else if (totemCount > 0 && totemCount >= deliveryCount && totemCount === ordersCount) {
+    preferredFulfillment = 'totem';
   } else if (pickupCount > deliveryCount) {
     preferredFulfillment = 'pickup';
   }
@@ -381,6 +415,7 @@ export function extractPdvOrderStatsFromMessages(messages = []) {
     totalSpent: Number(totalSpent.toFixed(2)),
     deliveryCount,
     pickupCount,
+    totemCount,
     preferredFulfillment,
     lastOrderAt
   };
@@ -388,6 +423,7 @@ export function extractPdvOrderStatsFromMessages(messages = []) {
 
 function mergeProfileWithPdvStats(existingProfile = {}, pdvStats = null) {
   const base = existingProfile && typeof existingProfile === 'object' ? { ...existingProfile } : {};
+  if (base.courier_profile?.is_courier === true) return base;
   if (!pdvStats || pdvStats.ordersCount <= 0) return base;
 
   const prevCount = Math.max(
@@ -407,6 +443,7 @@ function mergeProfileWithPdvStats(existingProfile = {}, pdvStats = null) {
     ...base,
     total_orders_count: mergedCount,
     pdv_orders_count: pdvStats.ordersCount,
+    ...(pdvStats.totemCount > 0 ? { totem_orders_count: Math.max(Number(base.totem_orders_count || 0) || 0, pdvStats.totemCount) } : {}),
     total_spent: mergedSpent,
     customer_tier: mergedTier,
     customer_tier_label: mergedTier === 'super_cliente' ? 'Super Cliente' : (mergedTier === 'conhecido' ? 'Cliente Conhecido' : 'Novo Cliente'),
@@ -442,13 +479,28 @@ export async function syncContactAutoLabelsFromConversationPdv({
     ]);
     if (!contact?.id) return { updated: false };
 
+    if (contact.customer_profile?.courier_profile?.is_courier === true) {
+      return await syncCustomerAutoLabels({
+        supabase,
+        tenantId,
+        contactId: contact.id,
+        customerProfile: contact.customer_profile,
+        existingTags: Array.isArray(contact.tags) ? contact.tags : []
+      });
+    }
+
     const convIds = (convsForContact || []).map(c => c.id).filter(Boolean);
-    const { data: pdvMsgs } = await supabase
+    let pdvQuery = supabase
       .from('messages')
       .select('id, timestamp, text_content')
       .eq('tenant_id', tenantId)
-      .in('conversation_id', convIds.length > 0 ? convIds : [conversationId])
-      .ilike('text_content', '%Segue seu pedido%')
+      .in('conversation_id', convIds.length > 0 ? convIds : [conversationId]);
+    if (typeof pdvQuery.or === 'function') {
+      pdvQuery = pdvQuery.or('text_content.ilike.%Segue seu pedido%,text_content.ilike.%SEU PEDIDO EST%SENDO PREPARADO%');
+    } else if (typeof pdvQuery.ilike === 'function') {
+      pdvQuery = pdvQuery.ilike('text_content', '%Segue seu pedido%');
+    }
+    const { data: pdvMsgs } = await pdvQuery
       .order('timestamp', { ascending: false })
       .limit(200);
 

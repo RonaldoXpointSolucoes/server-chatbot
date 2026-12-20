@@ -162,7 +162,7 @@ async function markAutomationSent(instanceId, msgResult) {
         const { EventProcessor } = await import('../event-processor/index.js');
         if (EventProcessor?.automationMessagesCache && msgResult?.key?.id) {
             EventProcessor.automationMessagesCache.set(`${instanceId}_${msgResult.key.id}`, true);
-            setTimeout(() => EventProcessor.automationMessagesCache?.delete(`${instanceId}_${msgResult.key.id}`), 60000);
+            setTimeout(() => EventProcessor.automationMessagesCache?.delete(`${instanceId}_${msgResult.key.id}`), 300000);
         }
     } catch (e) {}
 }
