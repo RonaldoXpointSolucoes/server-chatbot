@@ -192,6 +192,11 @@ import {
   filterInstancesForActiveTenant,
   sanitizeContactsForActiveTenant
 } from '../utils/tenantChatIsolation.mjs';
+import {
+  applyPdvKdsMessageToCustomerProfile,
+  mergeIncomingCustomerProfile,
+  extractWhatsAppLocationData
+} from '../utils/orderLifecycleBadge';
 
 const triggerBackendCancelAiImmediately = (
   tenantId: string | undefined,
@@ -427,6 +432,7 @@ export type ContactType = ContactRow & {
   isManuallyUnread?: boolean;
   isSearchResult?: boolean;
   searchMatchMeta?: SearchMatchMeta | null;
+  customer_profile?: Record<string, any>;
 };
 
 export interface ChatTicket {
@@ -1411,10 +1417,18 @@ function parseAdvancedMsgMetadata(m: any) {
         };
       }
 
-      if (payloadMessage.locationMessage || payloadMessage.liveLocationMessage) {
+      const extractedLocation = extractWhatsAppLocationData({
+        mediaType: m.message_type,
+        text: m.text_content,
+        raw_payload: m.raw_payload
+      });
+      if (extractedLocation && (extractedLocation.hasNativeLocationPayload || m.message_type === 'location')) {
         derivedType = 'location';
-        const loc = payloadMessage.locationMessage || payloadMessage.liveLocationMessage;
-        derivedText = `${loc.degreesLatitude},${loc.degreesLongitude}`;
+        if (extractedLocation.formattedCoords) {
+          const locLabel = extractedLocation.name || extractedLocation.address || extractedLocation.caption || extractedLocation.subtitle;
+          const locPrefix = extractedLocation.isLiveLocation ? '📍 Localização em tempo real' : '📍 Localização';
+          derivedText = `${locPrefix} (${extractedLocation.formattedCoords})${locLabel ? ` — ${locLabel}` : ''}`;
+        }
       } else if (payloadMessage.contactMessage) {
         derivedType = 'contact';
         derivedText = payloadMessage.contactMessage.displayName || payloadMessage.contactMessage.vcard?.match(/FN:(.+)/)?.[1] || 'Contato';
@@ -6287,8 +6301,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
             };
             const updatedMsgs = [...c.messages];
             updatedMsgs[existingIndex] = updatedExisting;
+            const pdvUpdatedProfile = applyPdvKdsMessageToCustomerProfile(
+              c.customer_profile,
+              updatedExisting.text,
+              updatedExisting.timestamp
+            );
             return {
               ...c,
+              ...(pdvUpdatedProfile ? { customer_profile: pdvUpdatedProfile } : {}),
               messages: updatedMsgs,
               conv_status: updatedStatus,
               snoozed_until: updatedSnooze
@@ -6396,8 +6416,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 });
 
               updatedMsgs = sortMessagesChronologically(updatedMsgs);
+              const pdvReconciledProfile = applyPdvKdsMessageToCustomerProfile(
+                c.customer_profile,
+                updatedItem.text,
+                updatedItem.timestamp
+              );
               return { 
                 ...c, 
+                ...(pdvReconciledProfile ? { customer_profile: pdvReconciledProfile } : {}),
                 conv_id: c.conv_id || msg.conversation_id,
                 messages: updatedMsgs, 
                 conv_status: updatedStatus, 
@@ -6440,9 +6466,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ));
           const currentConvTs = c.lastMsgTimestamp || (c.last_message_at ? new Date(c.last_message_at).getTime() : 0);
           const effectiveLastMsgTs = isSysResolution ? currentConvTs : Math.max(currentConvTs, msgTs);
+          const pdvNewMsgProfile = applyPdvKdsMessageToCustomerProfile(
+            c.customer_profile,
+            msg.text,
+            msg.timestamp
+          );
 
           return {
             ...c,
+            ...(pdvNewMsgProfile ? { customer_profile: pdvNewMsgProfile } : {}),
             conv_id: c.conv_id || msg.conversation_id,
             messages: newMessages,
             conv_status: updatedStatus,
@@ -6554,6 +6586,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           return {
             ...c,
             ...contact,
+            customer_profile: mergeIncomingCustomerProfile(c.customer_profile, contact.customer_profile),
             id: finalId,
             tenant_id: c.tenant_id || contact.tenant_id || stateActiveTenantId || undefined,
             instance_id: preservedBoxInstanceId !== 'default' ? preservedBoxInstanceId : (contact.instance_id || c.instance_id || null),
@@ -7833,7 +7866,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
               errorMessage: dbErrMsg,
               ...(m.metadata || dbErrMsg ? { metadata: { ...(m.metadata || {}), ...(dbErrMsg ? { error_message: dbErrMsg } : {}) } } : {}),
               transcription: m.transcription,
-              payload: m.raw_payload || m.payload
+              payload: m.raw_payload || m.payload,
+              raw_payload: m.raw_payload || m.payload
             };
           }).sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
 
@@ -8510,6 +8544,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               newContacts[idx] = {
                 ...existing,
                 ...dbC,
+                customer_profile: mergeIncomingCustomerProfile(existing.customer_profile, dbC.customer_profile),
                 id: existing.id || compositeId,
                 custom_name: finalCustomName,
                 name: finalName,
@@ -9260,7 +9295,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
               buttons: advanced.buttons,
               transcription: m.transcription,
               vcardWaid: advanced.vcardWaid,
-              payload: m.raw_payload || m.payload
+              payload: m.raw_payload || m.payload,
+              raw_payload: m.raw_payload || m.payload
             };
           });
 
@@ -9374,8 +9410,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 (!convLastTs || convLastTs <= recentResolveTs + 500)
               );
 
+              let enrichedProfile = updated[idx].customer_profile;
+              for (const fm of finalMsgs) {
+                if (!fm || fm.sender === 'internal_note' || fm.sender === 'system') continue;
+                const nextProf = applyPdvKdsMessageToCustomerProfile(enrichedProfile, fm.text, fm.timestamp);
+                if (nextProf) enrichedProfile = nextProf;
+              }
+
               updated[idx] = {
                 ...updated[idx],
+                ...(enrichedProfile ? { customer_profile: enrichedProfile } : {}),
                 conv_id: conv?.id || updated[idx].conv_id,
                 ...(conv?.status && !keepOptimisticResolve ? { conv_status: conv.status } : {}),
                 unread: 0,
@@ -9667,7 +9711,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           buttons: advanced.buttons,
           transcription: m.transcription,
           vcardWaid: advanced.vcardWaid,
-          payload: m.raw_payload || m.payload
+          payload: m.raw_payload || m.payload,
+          raw_payload: m.raw_payload || m.payload
         };
       });
 
@@ -10806,7 +10851,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               ...(nextTranscription ? { transcription: nextTranscription } : {}),
               ...(data.text_content !== undefined ? { text: data.text_content } : {}),
               ...(data.status ? { status: data.status } : {}),
-              ...(nextPayload ? { payload: nextPayload } : {}),
+              ...(nextPayload ? { payload: nextPayload, raw_payload: nextPayload } : {}),
               ...(resolvedErrorMsg ? { errorMessage: resolvedErrorMsg } : {}),
               ...((data.metadata || (isFailureStatus && resolvedErrorMsg))
                 ? {
@@ -10819,6 +10864,139 @@ export const useChatStore = create<ChatState>((set, get) => ({
             }
           );
         }
+      })
+      .on('broadcast', { event: 'contact.updated' }, (payload: any) => {
+        const data = payload?.payload;
+        if (!data) return;
+        const incomingContact = data.contact && typeof data.contact === 'object' ? data.contact : data;
+        const targetContactUuid = incomingContact.id || data.contact_id;
+        const targetConvId = data.conversation_id || incomingContact.conv_id;
+        const targetPhone = incomingContact.phone || data.contact_phone || data.phone;
+        const incomingProfile = incomingContact.customer_profile ?? data.customer_profile;
+        const incomingTags = Array.isArray(incomingContact.tags)
+          ? incomingContact.tags
+          : Array.isArray(data.tags)
+          ? data.tags
+          : null;
+
+        if (!targetContactUuid && !targetConvId && !targetPhone) return;
+
+        set((s) => {
+          let changed = false;
+          const nextContacts = s.contacts.map((c) => {
+            const cRealId = getRealContactId(c.id);
+            const matched =
+              (targetContactUuid && cRealId === getRealContactId(targetContactUuid)) ||
+              (targetConvId && c.conv_id && c.conv_id === targetConvId) ||
+              (targetPhone && c.phone && isSameBrPhone(c.phone, targetPhone));
+            if (!matched) return c;
+
+            changed = true;
+            const nextProfile = mergeIncomingCustomerProfile(c.customer_profile, incomingProfile);
+            const nextLabels =
+              incomingTags && Array.isArray(s.tenantLabels) && s.tenantLabels.length > 0
+                ? s.tenantLabels.filter((tl: any) => incomingTags.includes(tl.id))
+                : c.conv_labels;
+            return {
+              ...c,
+              ...(incomingProfile !== undefined ? { customer_profile: nextProfile } : {}),
+              ...(incomingTags ? { tags: incomingTags, conv_labels: nextLabels } : {})
+            };
+          });
+          return changed ? { contacts: nextContacts } : s;
+        });
+      })
+      .on('broadcast', { event: 'message.new' }, (payload: any) => {
+        const data = payload?.payload;
+        if (!data) return;
+        const rawMsg = data.message && typeof data.message === 'object' ? data.message : data;
+        const msgText = rawMsg?.text_content ?? rawMsg?.text ?? '';
+        const msgTs = rawMsg?.timestamp ?? data.timestamp ?? Date.now();
+        const targetConvId = data.conversation_id || rawMsg?.conversation_id;
+        const targetContactUuid = rawMsg?.contact_id || data.contact_id;
+        const targetPhone = data.contact_phone || rawMsg?.phone;
+        const incomingProfile = data.customer_profile;
+
+        const testDerived = applyPdvKdsMessageToCustomerProfile(null, msgText, msgTs);
+        if (!testDerived && !incomingProfile) return;
+
+        set((s) => {
+          let changed = false;
+          const msgTsMs = new Date(msgTs).getTime();
+          const nextContacts = s.contacts.map((c) => {
+            const matched =
+              (targetConvId && c.conv_id && c.conv_id === targetConvId) ||
+              (targetContactUuid && getRealContactId(c.id) === getRealContactId(targetContactUuid)) ||
+              (targetPhone && c.phone && isSameBrPhone(c.phone, targetPhone));
+            if (!matched) return c;
+
+            let nextProfile = mergeIncomingCustomerProfile(c.customer_profile, incomingProfile);
+            const pdvProfile = applyPdvKdsMessageToCustomerProfile(nextProfile, msgText, msgTs);
+            if (pdvProfile) nextProfile = pdvProfile;
+            if (!nextProfile) return c;
+
+            changed = true;
+            const prevTs = c.lastMsgTimestamp || 0;
+            const isNewer = Number.isFinite(msgTsMs) && msgTsMs >= prevTs;
+            return {
+              ...c,
+              customer_profile: nextProfile,
+              ...(isNewer && msgText
+                ? {
+                    lastMsgTimestamp: msgTsMs,
+                    last_message_preview: msgText
+                  }
+                : {})
+            };
+          });
+          return changed ? { contacts: nextContacts } : s;
+        });
+      })
+      .on('broadcast', { event: 'message.new_outbound' }, (payload: any) => {
+        const data = payload?.payload;
+        if (!data) return;
+        const rawMsg = data.message && typeof data.message === 'object' ? data.message : data;
+        const msgText = rawMsg?.text_content ?? rawMsg?.text ?? '';
+        const msgTs = rawMsg?.timestamp ?? data.timestamp ?? Date.now();
+        const targetConvId = data.conversation_id || rawMsg?.conversation_id;
+        const targetContactUuid = rawMsg?.contact_id || data.contact_id;
+        const targetPhone = data.contact_phone || rawMsg?.phone;
+        const incomingProfile = data.customer_profile;
+
+        const testDerived = applyPdvKdsMessageToCustomerProfile(null, msgText, msgTs);
+        if (!testDerived && !incomingProfile) return;
+
+        set((s) => {
+          let changed = false;
+          const msgTsMs = new Date(msgTs).getTime();
+          const nextContacts = s.contacts.map((c) => {
+            const matched =
+              (targetConvId && c.conv_id && c.conv_id === targetConvId) ||
+              (targetContactUuid && getRealContactId(c.id) === getRealContactId(targetContactUuid)) ||
+              (targetPhone && c.phone && isSameBrPhone(c.phone, targetPhone));
+            if (!matched) return c;
+
+            let nextProfile = mergeIncomingCustomerProfile(c.customer_profile, incomingProfile);
+            const pdvProfile = applyPdvKdsMessageToCustomerProfile(nextProfile, msgText, msgTs);
+            if (pdvProfile) nextProfile = pdvProfile;
+            if (!nextProfile) return c;
+
+            changed = true;
+            const prevTs = c.lastMsgTimestamp || 0;
+            const isNewer = Number.isFinite(msgTsMs) && msgTsMs >= prevTs;
+            return {
+              ...c,
+              customer_profile: nextProfile,
+              ...(isNewer && msgText
+                ? {
+                    lastMsgTimestamp: msgTsMs,
+                    last_message_preview: msgText
+                  }
+                : {})
+            };
+          });
+          return changed ? { contacts: nextContacts } : s;
+        });
       })
       .subscribe((subStatus) => {
         console.log('[Realtime Broadcast] Canal inbox status:', subStatus);
@@ -10854,6 +11032,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             status: updated.status || undefined,
             text: updated.text_content || undefined,
             payload: updated.raw_payload || undefined,
+            raw_payload: updated.raw_payload || undefined,
             ...(walErrMsg ? { errorMessage: walErrMsg } : {}),
             ...((updated.metadata || walErrMsg)
               ? { metadata: { ...(updated.metadata || {}), ...(walErrMsg ? { error_message: walErrMsg } : {}) } }
@@ -11203,7 +11382,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           vcardWaid: advanced.vcardWaid,
           isIgnored: isIgnored,
           isIgnoredSilent: isIgnoredSilent,
-          payload: m.raw_payload || m.payload
+          payload: m.raw_payload || m.payload,
+          raw_payload: m.raw_payload || m.payload
         });
 
         // Reordena o card pra cima e joga notificação +1 Unread caso a aba não seja ele

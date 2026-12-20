@@ -18,6 +18,7 @@ import { AudioPlayerBubble } from './AudioPlayerBubble';
 import { useChatStore } from '../../store/chatStore';
 import { invokeBaileysAction } from '../../services/whatsappEngine';
 import { classifyAiMessageOrigin } from '../../utils/ragProvenanceUtils.mjs';
+import { extractWhatsAppLocationData } from '../../utils/orderLifecycleBadge';
 
 // Necessitamos tipagens básicas
 interface MessageBubbleProps {
@@ -99,6 +100,14 @@ export const MessageBubble = memo(({
   const [showEditedOriginal, setShowEditedOriginal] = useState(false);
   const [showSourceDetails, setShowSourceDetails] = useState(false);
   const [showImageAnalysis, setShowImageAnalysis] = useState(false);
+  const [copiedLocation, setCopiedLocation] = useState(false);
+
+  const resolvedLocation =
+    msg.mediaType === 'location' || msg.raw_payload || msg.payload
+      ? extractWhatsAppLocationData(msg)
+      : null;
+  const isLocationBubble =
+    msg.mediaType === 'location' || Boolean(resolvedLocation?.hasNativeLocationPayload);
 
   const handleDownloadMedia = async (url: string, mediaType: string, id: string) => {
     try {
@@ -1429,16 +1438,86 @@ export const MessageBubble = memo(({
                   </div>
                )}
                
-               {msg.mediaType === 'location' && (
-                  <div className="flex flex-col gap-1 bg-gradient-to-br from-[#f0f2f5] to-white dark:from-[#2a3942] dark:to-[#202c33] p-3 rounded-xl mb-1 border border-gray-200 dark:border-gray-700/50 min-w-[200px]">
-                     <div className="flex items-center gap-2 text-[#00a884] mb-1">
-                        <MapPin size={18} />
-                        <span className="font-semibold text-[13px]">Localização</span>
+               {isLocationBubble && (
+                  <div className="flex flex-col gap-1.5 bg-gradient-to-br from-[#f0f2f5] to-white dark:from-[#2a3942] dark:to-[#202c33] p-3 rounded-xl mb-1 border border-gray-200/90 dark:border-gray-700/60 min-w-[235px] max-w-[320px] shadow-xs">
+                     <div className="flex items-center justify-between gap-2 text-[#00a884]">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                           <div className="bg-[#00a884]/12 p-1.5 rounded-lg shrink-0">
+                              <MapPin size={16} className="text-[#00a884]" />
+                           </div>
+                           <span className="font-bold text-[13px] truncate">
+                              {resolvedLocation?.name ||
+                                (resolvedLocation?.isLiveLocation ? 'Localização em Tempo Real' : 'Localização GPS')}
+                           </span>
+                        </div>
+                        {resolvedLocation?.isLiveLocation && (
+                           <span className="px-1.5 py-0.5 rounded-full text-[9px] font-extrabold uppercase tracking-wider bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30 shrink-0">
+                              Ao Vivo
+                           </span>
+                        )}
                      </div>
-                     <span className="text-[13px] text-gray-700 dark:text-gray-300 leading-snug">{msg.text || 'Localização enviada'}</span>
-                     <div className="mt-2 text-xs text-brand-primary font-medium flex items-center justify-center w-full bg-[#00a884]/10 p-2 rounded-lg cursor-pointer hover:bg-[#00a884]/20 transition-colors" onClick={() => window.open(`https://www.google.com/maps/search/?api=1&query=${msg.text?.replace(/[^0-9.,-]/g, '')}`, '_blank')}>
-                        Abrir no Maps
-                     </div>
+
+                     {resolvedLocation?.subtitle && (
+                        <span className="text-[12.5px] text-gray-700 dark:text-gray-200 leading-snug break-words">
+                           {resolvedLocation.subtitle}
+                        </span>
+                     )}
+
+                     {resolvedLocation?.formattedCoords ? (
+                        <div className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-black/[0.04] dark:bg-black/25 border border-black/5 dark:border-white/5 w-fit max-w-full">
+                           <span className="text-[11px] font-mono font-semibold text-gray-600 dark:text-gray-300 truncate">
+                              {resolvedLocation.formattedCoords}
+                           </span>
+                        </div>
+                     ) : !resolvedLocation?.subtitle ? (
+                        <span className="text-[12.5px] text-gray-600 dark:text-gray-300 leading-snug">
+                           {msg.text && !msg.text.includes('Mensagem não suportada') ? msg.text : 'Localização enviada'}
+                        </span>
+                     ) : null}
+
+                     {resolvedLocation?.mapsUrl ? (
+                        <div className="mt-1.5 flex items-center gap-1.5 w-full">
+                           <a
+                              href={resolvedLocation.mapsUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="flex-1 text-[11.5px] text-[#00a884] dark:text-emerald-300 font-bold flex items-center justify-center gap-1.5 bg-[#00a884]/12 hover:bg-[#00a884]/22 border border-[#00a884]/25 px-2.5 py-2 rounded-lg cursor-pointer transition-colors whitespace-nowrap"
+                           >
+                              <ExternalLink size={12} className="shrink-0" />
+                              <span>Abrir no Google Maps</span>
+                           </a>
+                           {resolvedLocation.copyText && (
+                              <button
+                                 type="button"
+                                 onClick={(e) => {
+                                    e.stopPropagation();
+                                    navigator.clipboard.writeText(resolvedLocation.copyText!);
+                                    setCopiedLocation(true);
+                                    setTimeout(() => setCopiedLocation(false), 2000);
+                                 }}
+                                 title={`Copiar link / coordenadas GPS (${resolvedLocation.formattedCoords || resolvedLocation.copyText})`}
+                                 className="text-[11px] text-gray-700 dark:text-gray-200 font-semibold flex items-center justify-center gap-1 bg-black/[0.05] hover:bg-black/[0.1] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] border border-black/10 dark:border-white/10 px-2.5 py-2 rounded-lg cursor-pointer transition-colors shrink-0 active:scale-95"
+                              >
+                                 {copiedLocation ? (
+                                    <>
+                                       <Check size={12} className="text-emerald-500 shrink-0" />
+                                       <span className="text-emerald-600 dark:text-emerald-400">Copiado</span>
+                                    </>
+                                 ) : (
+                                    <>
+                                       <Copy size={12} className="shrink-0 opacity-80" />
+                                       <span>Copiar GPS</span>
+                                    </>
+                                 )}
+                              </button>
+                           )}
+                        </div>
+                     ) : (
+                        <div className="mt-1 text-[11px] text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 px-2.5 py-1.5 rounded-lg">
+                           Coordenadas GPS não disponíveis no histórico desta mensagem
+                        </div>
+                     )}
                   </div>
                )}
                
@@ -1463,7 +1542,7 @@ export const MessageBubble = memo(({
                   </div>
                )}
                
-               {(!msg.mediaType || (msg.mediaType !== 'location' && msg.mediaType !== 'contact' && (!msg.mediaUrl || msg.text))) && (
+               {(!isLocationBubble && (!msg.mediaType || (msg.mediaType !== 'contact' && (!msg.mediaUrl || msg.text)))) && (
                    (() => {
                      const t = msg.text || '';
                       const isDefaultMediaPlaceholder = (t === '📸 Imagem / Foto' || t === '🎥 Vídeo' || t === '🎵 Áudio' || t === 'Imagem / Foto' || t === 'Vídeo' || t === 'Áudio') && Boolean(msg.mediaUrl || msg.mediaType);

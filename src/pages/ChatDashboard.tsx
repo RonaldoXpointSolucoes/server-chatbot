@@ -25,6 +25,8 @@ import { format, isToday, isYesterday } from 'date-fns';
 import { formatDocumentNumber } from '../utils/format';
 import { useShallow } from 'zustand/react/shallow';
 import { MessageBubble } from '../components/chat/MessageBubble';
+import { OrderLifecycleBadge } from '../components/chat/OrderLifecycleBadge';
+import { resolveOrderLifecycleBadge } from '../utils/orderLifecycleBadge';
 import { AddRagModal } from '../components/chat/AddRagModal';
 import { BaileysInstanceHubModal } from '../components/modals/BaileysInstanceHubModal';
 import { InboxDeepAnalysisModal } from '../components/modals/InboxDeepAnalysisModal';
@@ -756,6 +758,11 @@ export default function ChatDashboard() {
 
   const [copiedDoc, setCopiedDoc] = useState(false);
   const [copiedPhone, setCopiedPhone] = useState(false);
+  const [lifecycleTickNow, setLifecycleTickNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setLifecycleTickNow(Date.now()), 30000);
+    return () => clearInterval(timer);
+  }, []);
   const [associatedCompaniesOpen, setAssociatedCompaniesOpen] = useState(false);
   const [companyDetailsOpen, setCompanyDetailsOpen] = useState<any | null>(null);
   const [allCompanies, setAllCompanies] = useState<any[]>([]);
@@ -9796,9 +9803,22 @@ export default function ChatDashboard() {
                              </div>
                            </span>
   
-                            {/* Labels and Assigned Agent on a new line */}
-                            {(contact.assigned_to || (contact.conv_labels && contact.conv_labels.length > 0)) && (
+                            {/* Operational Order / Delivery / Courier Badge + Labels and Assigned Agent */}
+                            {(() => {
+                              const sidebarOrderBadge = isGroupContact(contact)
+                                ? null
+                                : resolveOrderLifecycleBadge(contact, { now: lifecycleTickNow });
+                              const hasLabelsRow = Boolean(
+                                sidebarOrderBadge ||
+                                  contact.assigned_to ||
+                                  (contact.conv_labels && contact.conv_labels.length > 0)
+                              );
+                              if (!hasLabelsRow) return null;
+                              return (
                               <div className="flex items-center gap-1.5 overflow-hidden w-full flex-wrap mt-1">
+                                {sidebarOrderBadge && (
+                                  <OrderLifecycleBadge badge={sidebarOrderBadge} variant="sidebar" />
+                                )}
                                 {contact.assigned_to && (
                                   <span className="shrink-0 px-1.5 py-[2px] bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-100 dark:border-indigo-500/20 text-[8px] font-extrabold uppercase rounded-md flex items-center gap-1 shadow-sm">
                                     <User size={8} />
@@ -9833,7 +9853,8 @@ export default function ChatDashboard() {
                                   </div>
                                 )}
                               </div>
-                            )}
+                              );
+                            })()}
                           </div>
 
                           {/* Empresa / Grupo Empresarial Associado - Clicável */}
@@ -10546,6 +10567,10 @@ export default function ChatDashboard() {
                         const extraGroupsCount = primaryCompanyTarget ? matchingGroups.length : Math.max(0, matchingGroups.length - 1);
                         const hasDetailsPopover = Boolean(docNumber || extraCompaniesCount > 0 || extraGroupsCount > 0 || (primaryCompanyLabel && matchingGroups.length > 0));
 
+                        const activeHeaderOrderBadge = resolveOrderLifecycleBadge(activeChat, {
+                          now: lifecycleTickNow
+                        });
+
                         return (
                           <div className="flex items-center gap-x-1.5 gap-y-1 flex-wrap min-w-0">
                             {/* 1. Celular com cópia rápida (prioridade visual máxima em telas estreitas/mobile) */}
@@ -10570,6 +10595,15 @@ export default function ChatDashboard() {
                                   )}
                                 </button>
                               </div>
+                            )}
+
+                            {/* 1b. Pill Glassmorphism Operacional de Pedido / Entrega / Entregador Hoje */}
+                            {activeHeaderOrderBadge && (
+                              <OrderLifecycleBadge
+                                badge={activeHeaderOrderBadge}
+                                variant="header"
+                                contactKey={activeChat.id}
+                              />
                             )}
 
                             {/* 2. Empresa Principal ou Grupo Principal (Truncamento fluido sem transbordamento) */}
