@@ -61,11 +61,15 @@ import {
 } from '../utils/contactSearchFilter.mjs';
 import {
   SearchScopeType,
+  ResolvedMatchedMessageBanner,
   buildLocalSearchCriteria,
   evaluateContactSearchMatch,
   normalizeSearchText,
   extractSearchDigits,
-  extractMatchSnippet
+  extractMatchSnippet,
+  isSystemAuditMessage,
+  buildMatchedMessageBannerDismissKeys,
+  resolveActiveMatchedMessageBanner
 } from '../utils/chatSearch';
 
 const renderHighlightedMatchText = (text: string, query: string): React.ReactNode => {
@@ -726,7 +730,7 @@ export default function ChatDashboard() {
   // Estados para Filtros (Movido para o topo para evitar erro de inicialização)
   const [searchTerm, setSearchTerm] = useState('');
   const [searchScope, setSearchScope] = useState<SearchScopeType>('all');
-  const [dismissedSearchJumpKey, setDismissedSearchJumpKey] = useState<string | null>(null);
+  const [dismissedSearchBannerKeys, setDismissedSearchBannerKeys] = useState<Set<string>>(() => new Set());
   const [isLoadingJumpMsg, setIsLoadingJumpMsg] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [selectedLabelId, setSelectedLabelId] = useState<string | null>(null);
@@ -800,6 +804,7 @@ export default function ChatDashboard() {
     fetchAutomations,
     searchGlobalContacts,
     clearGlobalSearchLoading,
+    dismissContactSearchMatchMeta,
     isSearchingGlobally,
     isSearchingMessages,
     filterType,
@@ -875,6 +880,7 @@ export default function ChatDashboard() {
     fetchAutomations: state.fetchAutomations,
     searchGlobalContacts: state.searchGlobalContacts,
     clearGlobalSearchLoading: state.clearGlobalSearchLoading,
+    dismissContactSearchMatchMeta: state.dismissContactSearchMatchMeta,
     isSearchingGlobally: state.isSearchingGlobally,
     isSearchingMessages: state.isSearchingMessages,
     loadMessagesAroundTimestamp: state.loadMessagesAroundTimestamp,
@@ -1159,6 +1165,9 @@ export default function ChatDashboard() {
     const trimmed = searchTerm.trim();
     if (!trimmed || normalizeSearchText(trimmed).length < 2) {
       clearGlobalSearchLoading();
+      if (!trimmed) {
+        setDismissedSearchBannerKeys((prev) => (prev.size > 0 ? new Set() : prev));
+      }
       return;
     }
 
@@ -1191,9 +1200,14 @@ export default function ChatDashboard() {
     return () => clearTimeout(timer);
   }, [searchTerm, searchScope, allCompanies, activeChannelFilter, selectedChannelFilters, searchGlobalContacts, clearGlobalSearchLoading]);
 
+  // Ao alternar de conversa com a busca vazia/limpa (< 2 caracteres), garante limpeza imediata de qualquer metadado residual
+  // (NUNCA reseta dismissedSearchBannerKeys ao trocar de conversa para impedir que o banner ressuscite!)
   useEffect(() => {
-    setDismissedSearchJumpKey(null);
-  }, [activeChatId, searchTerm]);
+    const trimmed = searchTerm.trim();
+    if (!trimmed || normalizeSearchText(trimmed).length < 2) {
+      clearGlobalSearchLoading();
+    }
+  }, [activeChatId, searchTerm, clearGlobalSearchLoading]);
 
   // Limpa o termo de pesquisa (input e filtro) sempre que a caixa comercial/instância (activeChannelFilter) ou o tipo de filtro (filterType) for alterado
   useEffect(() => {
@@ -2846,10 +2860,24 @@ export default function ChatDashboard() {
        } else {
          const existing = seenKeys.get(key);
 
-         // Preferir match direto de mensagem quando o usuário buscou em mensagens e ambas as entradas são válidas
+         // Preferir match direto de mensagem (excluindo logs de sistema) quando o usuário buscou em mensagens e ambas as entradas são válidas
          if (searchCriteria && searchCriteria.scope !== 'contact') {
-           const curHasMsgHit = c.searchMatchMeta?.normalizedTerm === searchCriteria.normTerm && c.searchMatchMeta?.source === 'message';
-           const extHasMsgHit = existing.searchMatchMeta?.normalizedTerm === searchCriteria.normTerm && existing.searchMatchMeta?.source === 'message';
+           const curHasMsgHit =
+             c.searchMatchMeta?.normalizedTerm === searchCriteria.normTerm &&
+             c.searchMatchMeta?.source === 'message' &&
+             !isSystemAuditMessage({
+               id: c.searchMatchMeta.matchedMessageId,
+               sender_type: c.searchMatchMeta.matchedSenderType,
+               text: c.searchMatchMeta.matchedText
+             });
+           const extHasMsgHit =
+             existing.searchMatchMeta?.normalizedTerm === searchCriteria.normTerm &&
+             existing.searchMatchMeta?.source === 'message' &&
+             !isSystemAuditMessage({
+               id: existing.searchMatchMeta.matchedMessageId,
+               sender_type: existing.searchMatchMeta.matchedSenderType,
+               text: existing.searchMatchMeta.matchedText
+             });
            if (curHasMsgHit && !extHasMsgHit) {
              seenKeys.set(key, c);
              continue;
@@ -4599,43 +4627,6 @@ export default function ChatDashboard() {
     }
   }, [messageFilter]);
 
-  const handleJumpToSearchedMessage = useCallback(async () => {
-    const meta = activeChat?.searchMatchMeta;
-    if (!activeChat || !meta?.matchedMessageId) return;
-    suppressAutoScrollUntilRef.current = Date.now() + 3000;
-
-    if (ticketMode && messageFilter === 'today') {
-      handleToggleMessageFilter('all');
-    }
-
-    const findMsgEl = () =>
-      document.querySelector(`[data-db-msg-id="${meta.matchedMessageId}"]`) as HTMLElement | null;
-
-    let el = findMsgEl();
-    if (!el && meta.matchedTimestamp && (meta.matchedConversationId || activeChat.conv_id)) {
-      setIsLoadingJumpMsg(true);
-      await loadMessagesAroundTimestamp(
-        activeChat.id,
-        (meta.matchedConversationId || activeChat.conv_id)!,
-        meta.matchedTimestamp
-      );
-      setIsLoadingJumpMsg(false);
-      await new Promise((r) => setTimeout(r, 120));
-      el = findMsgEl();
-    } else if (ticketMode && messageFilter === 'today') {
-      await new Promise((r) => setTimeout(r, 100));
-      el = findMsgEl();
-    }
-
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.classList.add('ring-2', 'ring-emerald-500/80', 'bg-emerald-500/10', 'rounded-2xl', 'transition-all', 'duration-300');
-      setTimeout(() => {
-        el?.classList.remove('ring-2', 'ring-emerald-500/80', 'bg-emerald-500/10', 'rounded-2xl');
-      }, 3200);
-    }
-  }, [activeChat, ticketMode, messageFilter, handleToggleMessageFilter, loadMessagesAroundTimestamp]);
-
   const [ragInspectorMessage, setRagInspectorMessage] = useState<any | null>(null);
   const [ragOriginJumpBanner, setRagOriginJumpBanner] = useState<{
     origin: RagOriginConversationRef;
@@ -4678,6 +4669,124 @@ export default function ChatDashboard() {
     }
     return false;
   }, []);
+
+  const activeMatchedMessageBanner = useMemo<ResolvedMatchedMessageBanner | null>(() => {
+    return resolveActiveMatchedMessageBanner({
+      activeChat,
+      searchTerm,
+      searchScope,
+      dismissedKeys: dismissedSearchBannerKeys,
+      linkedCompanies: activeChat ? resolveLinkedCompaniesFast(activeChat) : [],
+      contactGroups: tenantInfo?.settings?.contactGroups || []
+    });
+  }, [
+    activeChat,
+    searchTerm,
+    searchScope,
+    dismissedSearchBannerKeys,
+    resolveLinkedCompaniesFast,
+    tenantInfo?.settings?.contactGroups
+  ]);
+
+  const handleDismissMatchedMessageBanner = useCallback(
+    (bannerOverride?: ResolvedMatchedMessageBanner | null) => {
+      const targetBanner = bannerOverride || activeMatchedMessageBanner;
+      const keysToRecord = targetBanner?.dismissKeys?.length
+        ? targetBanner.dismissKeys
+        : activeChat
+          ? buildMatchedMessageBannerDismissKeys({
+              chatId: activeChat.id,
+              conversationId: activeChat.conv_id,
+              matchedConversationId: activeChat.searchMatchMeta?.matchedConversationId,
+              messageId: activeChat.searchMatchMeta?.matchedMessageId,
+              normalizedQuery: activeChat.searchMatchMeta?.normalizedTerm || searchTerm
+            })
+          : [];
+
+      if (keysToRecord.length > 0) {
+        setDismissedSearchBannerKeys((prev) => {
+          const next = new Set(prev);
+          for (const k of keysToRecord) {
+            if (k) next.add(k);
+          }
+          return next;
+        });
+      }
+
+      if (activeChat?.id) {
+        dismissContactSearchMatchMeta(activeChat.id);
+      }
+    },
+    [activeMatchedMessageBanner, activeChat, searchTerm, dismissContactSearchMatchMeta]
+  );
+
+  useEffect(() => {
+    if (!activeMatchedMessageBanner) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (typeof document !== 'undefined' && document.querySelector('[role="dialog"]')) return;
+      handleDismissMatchedMessageBanner(activeMatchedMessageBanner);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeMatchedMessageBanner, handleDismissMatchedMessageBanner]);
+
+  const handleJumpToSearchedMessage = useCallback(async () => {
+    const bannerSnapshot = activeMatchedMessageBanner;
+    const meta = bannerSnapshot || activeChat?.searchMatchMeta;
+    if (!activeChat || !meta?.matchedMessageId) {
+      handleDismissMatchedMessageBanner(bannerSnapshot);
+      return;
+    }
+
+    suppressAutoScrollUntilRef.current = Date.now() + 3000;
+
+    try {
+      if (ticketMode && messageFilter === 'today') {
+        handleToggleMessageFilter('all');
+      }
+
+      const findMsgEl = () =>
+        document.querySelector(`[data-db-msg-id="${meta.matchedMessageId}"]`) as HTMLElement | null;
+
+      let el = findMsgEl();
+      if (!el && meta.matchedTimestamp && (meta.matchedConversationId || activeChat.conv_id)) {
+        setIsLoadingJumpMsg(true);
+        await loadMessagesAroundTimestamp(
+          activeChat.id,
+          (meta.matchedConversationId || activeChat.conv_id)!,
+          meta.matchedTimestamp
+        );
+        await new Promise((r) => setTimeout(r, 120));
+        el = findMsgEl();
+      } else if (ticketMode && messageFilter === 'today') {
+        await new Promise((r) => setTimeout(r, 100));
+        el = findMsgEl();
+      }
+
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.classList.add('ring-2', 'ring-emerald-500/80', 'bg-emerald-500/10', 'rounded-2xl', 'transition-all', 'duration-300');
+        setTimeout(() => {
+          el?.classList.remove('ring-2', 'ring-emerald-500/80', 'bg-emerald-500/10', 'rounded-2xl');
+        }, 3200);
+      } else {
+        highlightAndScrollToMessageElement(meta.matchedMessageId, meta.matchedText);
+      }
+    } finally {
+      setIsLoadingJumpMsg(false);
+      handleDismissMatchedMessageBanner(bannerSnapshot);
+    }
+  }, [
+    activeMatchedMessageBanner,
+    activeChat,
+    ticketMode,
+    messageFilter,
+    handleToggleMessageFilter,
+    loadMessagesAroundTimestamp,
+    highlightAndScrollToMessageElement,
+    handleDismissMatchedMessageBanner
+  ]);
 
   const handleJumpToRagOriginConversation = useCallback(
     async (
@@ -9034,12 +9143,27 @@ export default function ChatDashboard() {
                 }
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && searchTerm) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSearchTerm('');
+                    clearGlobalSearchLoading();
+                    setDismissedSearchBannerKeys((prev) => (prev.size > 0 ? new Set() : prev));
+                  }
+                }}
                 className="bg-transparent border-none outline-none text-sm w-full dark:text-[#d1d7db] placeholder:text-[#54656f] dark:placeholder:text-[#aebac1]"
               />
               {searchTerm && (
                 <button 
                   type="button"
-                  onClick={() => { setSearchTerm(''); clearGlobalSearchLoading(); }}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSearchTerm('');
+                    clearGlobalSearchLoading();
+                    setDismissedSearchBannerKeys((prev) => (prev.size > 0 ? new Set() : prev));
+                  }}
                   className="p-1 text-[#54656f] dark:text-[#aebac1] hover:text-red-500 dark:hover:text-red-400 hover:bg-black/5 dark:hover:bg-white/5 rounded-full transition-all flex-shrink-0 animate-in fade-in zoom-in-95 duration-200 active:scale-90"
                   title="Limpar pesquisa"
                 >
@@ -9480,14 +9604,28 @@ export default function ChatDashboard() {
               const resolvedContactInstanceUuid = instanceIdFromId ? (instanceCache.getId(instanceIdFromId) || instanceIdFromId) : null;
               const contactInstanceName = resolvedContactInstanceUuid ? (instanceCache.getName(resolvedContactInstanceUuid) || resolvedContactInstanceUuid) : null;
 
-              const activeNormSearch = searchTerm ? normalizeSearchText(searchTerm) : '';
-              const activeMeta = (activeNormSearch && contact.searchMatchMeta?.normalizedTerm === activeNormSearch)
+              const trimmedSidebarSearch = searchTerm.trim();
+              const activeNormSearch = trimmedSidebarSearch.length >= 2 ? normalizeSearchText(trimmedSidebarSearch) : '';
+              const activeMeta = (
+                activeNormSearch.length >= 2 &&
+                contact.searchMatchMeta?.normalizedTerm === activeNormSearch &&
+                !(
+                  contact.searchMatchMeta.source === 'message' &&
+                  isSystemAuditMessage({
+                    id: contact.searchMatchMeta.matchedMessageId,
+                    sender_type: contact.searchMatchMeta.matchedSenderType,
+                    text: contact.searchMatchMeta.matchedText
+                  })
+                )
+              )
                 ? contact.searchMatchMeta
                 : null;
-              const matchedLocalMsg = (activeNormSearch && (searchScope === 'messages' || searchScope === 'all') && Array.isArray(contact.messages))
+              const matchedLocalMsg = (activeNormSearch.length >= 2 && (searchScope === 'messages' || searchScope === 'all') && Array.isArray(contact.messages))
                 ? [...contact.messages].reverse().find((m: any) =>
-                    normalizeSearchText(m?.text).includes(activeNormSearch) ||
-                    normalizeSearchText(m?.transcription).includes(activeNormSearch)
+                    !isSystemAuditMessage(m) &&
+                    m?.sender !== 'internal_note' &&
+                    (normalizeSearchText(m?.text).includes(activeNormSearch) ||
+                     normalizeSearchText(m?.transcription).includes(activeNormSearch))
                   )
                 : null;
 
@@ -11652,6 +11790,58 @@ export default function ChatDashboard() {
             </div>
           )}
 
+          {/* Banner contextual de mensagem encontrada via busca profunda (somente quando há busca ativa >= 2 caracteres, não é log de sistema e não foi dispensado) */}
+          {activeMatchedMessageBanner && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="shrink-0 z-30 px-2 sm:px-4 pt-2 pointer-events-auto isolate"
+            >
+              <div className="p-2.5 bg-white/95 dark:bg-[#1f2c34]/95 backdrop-blur-md rounded-2xl shadow-lg border border-emerald-500/30 flex items-center justify-between gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <div className="w-7 h-7 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                    <Search size={14} />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                      Mensagem encontrada {activeMatchedMessageBanner.matchedTimestamp ? `em ${format(new Date(activeMatchedMessageBanner.matchedTimestamp), 'dd/MM/yyyy HH:mm')}` : ''}
+                    </p>
+                    <p className="text-xs text-gray-700 dark:text-[#d1d7db] truncate">
+                      {renderHighlightedMatchText(activeMatchedMessageBanner.matchedText || '', activeMatchedMessageBanner.rawTerm || searchTerm)}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isLoadingJumpMsg}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void handleJumpToSearchedMessage();
+                    }}
+                    className="px-3 py-1.5 min-h-[34px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-[11px] font-bold flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer pointer-events-auto"
+                  >
+                    {isLoadingJumpMsg ? <Loader2 size={12} className="animate-spin" /> : <History size={12} />}
+                    <span>Ver na conversa</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      handleDismissMatchedMessageBanner(activeMatchedMessageBanner);
+                    }}
+                    aria-label="Dispensar aviso de mensagem encontrada"
+                    title="Dispensar (Esc)"
+                    className="min-w-[36px] min-h-[36px] p-2 rounded-xl flex items-center justify-center text-gray-400 hover:text-gray-700 dark:text-gray-300 dark:hover:text-white hover:bg-black/10 dark:hover:bg-white/10 transition-colors active:scale-95 cursor-pointer pointer-events-auto relative z-10"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Chat Messages */}
           {draftNewChat && !activeChat ? (
             <div className="flex-1 overflow-y-auto p-6 flex flex-col items-center justify-center relative select-none">
@@ -11798,46 +11988,6 @@ export default function ChatDashboard() {
               
               return (
                 <>
-                  {/* Banner contextual de mensagem encontrada via busca profunda */}
-                  {activeChat?.searchMatchMeta?.source === 'message' &&
-                   activeChat.searchMatchMeta.matchedMessageId &&
-                   dismissedSearchJumpKey !== `${activeChat.id}_${activeChat.searchMatchMeta.matchedMessageId}` && (
-                    <div className="sticky top-2 z-30 mx-2 sm:mx-4 my-2 p-2.5 bg-white/95 dark:bg-[#1f2c34]/95 backdrop-blur-md rounded-2xl shadow-lg border border-emerald-500/30 flex items-center justify-between gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200">
-                      <div className="flex items-center gap-2 min-w-0 flex-1">
-                        <div className="w-7 h-7 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                          <Search size={14} />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-                            Mensagem encontrada {activeChat.searchMatchMeta.matchedTimestamp ? `em ${format(new Date(activeChat.searchMatchMeta.matchedTimestamp), 'dd/MM/yyyy HH:mm')}` : ''}
-                          </p>
-                          <p className="text-xs text-gray-700 dark:text-[#d1d7db] truncate">
-                            {renderHighlightedMatchText(activeChat.searchMatchMeta.matchedText || '', activeChat.searchMatchMeta.rawTerm || searchTerm)}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          disabled={isLoadingJumpMsg}
-                          onClick={handleJumpToSearchedMessage}
-                          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-[11px] font-bold flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
-                        >
-                          {isLoadingJumpMsg ? <Loader2 size={12} className="animate-spin" /> : <History size={12} />}
-                          <span>Ver na conversa</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDismissedSearchJumpKey(`${activeChat.id}_${activeChat.searchMatchMeta?.matchedMessageId}`)}
-                          className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
-                          title="Dispensar"
-                        >
-                          <X size={14} />
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
                   {/* Banner de Auditoria de Origem RAG (Conversa Real Localizada + Atalho p/ Voltar) */}
                   {ragOriginJumpBanner && (
                     <div className="sticky top-2 z-30 mx-2 sm:mx-4 my-2 p-3 bg-slate-900/95 text-slate-100 backdrop-blur-md rounded-2xl shadow-xl border border-cyan-500/40 flex flex-wrap items-center justify-between gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200">

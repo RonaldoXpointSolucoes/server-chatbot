@@ -139,7 +139,8 @@ import {
   normalizeSearchText,
   extractSearchDigits,
   sanitizePostgrestTerm,
-  extractMatchSnippet
+  extractMatchSnippet,
+  isSystemAuditMessage
 } from '../utils/chatSearch';
 import {
   extractContactNameFromAutomation,
@@ -1132,6 +1133,7 @@ interface ChatState {
 
   searchGlobalContacts: (term: string, scope?: SearchScopeType, options?: { companyIdsHint?: string[] }) => Promise<void>;
   clearGlobalSearchLoading: () => void;
+  dismissContactSearchMatchMeta: (contactOrConvId: string) => void;
   openQRModal: (instanceId?: string | null) => void;
   closeQRModal: () => void;
 
@@ -7470,7 +7472,63 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   clearGlobalSearchLoading: () => {
     latestGlobalSearchSeq += 1;
-    set({ isSearchingGlobally: false, isSearchingMessages: false });
+    set((s) => {
+      const hasAnySearchMeta = s.contacts.some((c) => Boolean(c.searchMatchMeta));
+      if (!hasAnySearchMeta && !s.isSearchingGlobally && !s.isSearchingMessages) {
+        return s;
+      }
+      return {
+        isSearchingGlobally: false,
+        isSearchingMessages: false,
+        ...(hasAnySearchMeta
+          ? {
+              contacts: s.contacts.map((c) =>
+                c.searchMatchMeta ? { ...c, searchMatchMeta: null } : c
+              )
+            }
+          : {})
+      };
+    });
+  },
+
+  dismissContactSearchMatchMeta: (contactOrConvId: string) => {
+    const targetId = String(contactOrConvId || '').trim();
+    if (!targetId) return;
+    const targetRealId = getRealContactId(targetId);
+
+    // Higieniza também o cache em memória da busca global para não reinjetar banner dispensado
+    globalSearchCache.forEach((entry) => {
+      if (!Array.isArray(entry?.contacts)) return;
+      entry.contacts = entry.contacts.map((c) => {
+        if (
+          c &&
+          c.searchMatchMeta?.source === 'message' &&
+          (c.id === targetId ||
+            c.conv_id === targetId ||
+            (targetRealId && getRealContactId(c.id) === targetRealId))
+        ) {
+          return { ...c, searchMatchMeta: null };
+        }
+        return c;
+      });
+    });
+
+    set((s) => {
+      let changed = false;
+      const nextContacts = s.contacts.map((c) => {
+        if (
+          c.searchMatchMeta?.source === 'message' &&
+          (c.id === targetId ||
+            c.conv_id === targetId ||
+            (targetRealId && getRealContactId(c.id) === targetRealId))
+        ) {
+          changed = true;
+          return { ...c, searchMatchMeta: null };
+        }
+        return c;
+      });
+      return changed ? { contacts: nextContacts } : s;
+    });
   },
 
   searchGlobalContacts: async (term: string, scope: SearchScopeType = 'all', options?: { companyIdsHint?: string[] }) => {
@@ -7480,8 +7538,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const normTerm = normalizeSearchText(trimmed);
 
     if (!tenantId || !trimmed || normTerm.length < 2) {
-      latestGlobalSearchSeq += 1;
-      set({ isSearchingGlobally: false, isSearchingMessages: false });
+      get().clearGlobalSearchLoading();
       return;
     }
 
@@ -7510,7 +7567,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
             changed = true;
           } else {
             const cur = existingContacts[existingIdx];
-            if (nc.searchMatchMeta) {
+            const isIncomingAuditMsg = Boolean(
+              nc.searchMatchMeta?.source === 'message' &&
+                isSystemAuditMessage({
+                  id: nc.searchMatchMeta.matchedMessageId,
+                  sender_type: nc.searchMatchMeta.matchedSenderType,
+                  text: nc.searchMatchMeta.matchedText
+                })
+            );
+            const keepHigherPriorityDirectMatch = Boolean(
+              scope === 'all' &&
+                cur.searchMatchMeta?.normalizedTerm === nc.searchMatchMeta?.normalizedTerm &&
+                (cur.searchMatchMeta?.source === 'contact' || cur.searchMatchMeta?.source === 'company') &&
+                (nc.searchMatchMeta?.source === 'message' || nc.searchMatchMeta?.source === 'note')
+            );
+            if (nc.searchMatchMeta && !isIncomingAuditMsg && !keepHigherPriorityDirectMatch) {
               existingContacts[existingIdx] = {
                 ...cur,
                 searchMatchMeta: nc.searchMatchMeta,
@@ -7621,11 +7692,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
             const cur = existingContacts[existingIdx];
             const hasFullExistingHistory = Array.isArray(cur.messages) && cur.messages.length > (nc.messages?.length || 0);
             const nextMsgs = hasFullExistingHistory ? cur.messages : (nc.messages?.length ? nc.messages : cur.messages);
+            const isIncomingAuditMsg = Boolean(
+              nc.searchMatchMeta?.source === 'message' &&
+                isSystemAuditMessage({
+                  id: nc.searchMatchMeta.matchedMessageId,
+                  sender_type: nc.searchMatchMeta.matchedSenderType,
+                  text: nc.searchMatchMeta.matchedText
+                })
+            );
+            const keepHigherPriorityDirectMatch = Boolean(
+              scope === 'all' &&
+                cur.searchMatchMeta?.normalizedTerm === nc.searchMatchMeta?.normalizedTerm &&
+                (cur.searchMatchMeta?.source === 'contact' || cur.searchMatchMeta?.source === 'company') &&
+                (nc.searchMatchMeta?.source === 'message' || nc.searchMatchMeta?.source === 'note')
+            );
+            const effectiveIncomingMeta =
+              isIncomingAuditMsg || keepHigherPriorityDirectMatch ? null : nc.searchMatchMeta;
             const shouldAttachMeta = Boolean(
-              nc.searchMatchMeta &&
-              (cur.searchMatchMeta?.normalizedTerm !== nc.searchMatchMeta.normalizedTerm ||
-                cur.searchMatchMeta?.source !== nc.searchMatchMeta.source ||
-                cur.searchMatchMeta?.matchedMessageId !== nc.searchMatchMeta.matchedMessageId)
+              effectiveIncomingMeta &&
+              (cur.searchMatchMeta?.normalizedTerm !== effectiveIncomingMeta.normalizedTerm ||
+                cur.searchMatchMeta?.source !== effectiveIncomingMeta.source ||
+                cur.searchMatchMeta?.matchedMessageId !== effectiveIncomingMeta.matchedMessageId)
             );
             if (shouldAttachMeta || (!hasFullExistingHistory && nc.messages?.length > 0)) {
               existingContacts[existingIdx] = {
@@ -7636,7 +7723,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 conv_id: cur.conv_id || nc.conv_id,
                 conv_labels: (cur.conv_labels && cur.conv_labels.length > 0) ? cur.conv_labels : nc.conv_labels,
                 messages: nextMsgs,
-                searchMatchMeta: nc.searchMatchMeta || cur.searchMatchMeta
+                searchMatchMeta: effectiveIncomingMeta || cur.searchMatchMeta
               };
               changed = true;
             }
@@ -7928,6 +8015,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               .from('messages')
               .select('id, whatsapp_message_id, conversation_id, text_content, transcription, message_type, timestamp, sender_type, status, instance_id')
               .eq('tenant_id', tenantId)
+              .neq('sender_type', 'system')
               .textSearch('text_content', safeTerm, { config: 'portuguese', type: 'plain' })
               .order('timestamp', { ascending: false })
               .limit(30)
@@ -7937,6 +8025,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           .from('messages')
           .select('id, whatsapp_message_id, conversation_id, text_content, transcription, message_type, timestamp, sender_type, status, instance_id')
           .eq('tenant_id', tenantId)
+          .neq('sender_type', 'system')
           .gte('timestamp', since14DaysIso)
           .ilike('text_content', `%${safeTerm}%`)
           .order('timestamp', { ascending: false })
@@ -7963,7 +8052,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const seenMsgIds = new Set<string>();
         const matchedMsgs: any[] = [];
         for (const m of [...(recentMsgs || []), ...(ftsMsgs || [])]) {
-          if (m?.id && !seenMsgIds.has(m.id)) {
+          if (m?.id && !seenMsgIds.has(m.id) && !isSystemAuditMessage(m)) {
             seenMsgIds.add(m.id);
             matchedMsgs.push(m);
           }
@@ -8049,7 +8138,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
                     matchedText: extractMatchSnippet(textSource, trimmed, 78),
                     matchedTimestamp: msgHit.timestamp || null,
                     matchedMessageId: msgHit.id || null,
-                    matchedConversationId: conv?.id || null
+                    matchedConversationId: conv?.id || null,
+                    matchedSenderType: msgHit.sender_type || null
                   };
                 }
                 const noteHit = bestNoteByContact.get(dbC.id);
@@ -8119,6 +8209,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           const hydratedSnapshot = sanitizeContactsForActiveTenant(
             parsedSnapshot.map((c: any) => ({
               ...c,
+              isSearchResult: false,
+              searchMatchMeta: null,
               messages: Array.isArray(c.messages)
                 ? c.messages.map((m: any) => ({
                     ...m,
@@ -8573,10 +8665,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
           if (typeof window !== 'undefined' && deduplicated.length > 0) {
             try {
-              const compactSnapshot = deduplicated.slice(0, 60).map((c) => ({
-                ...c,
-                messages: Array.isArray(c.messages) && c.messages.length > 0 ? [c.messages[c.messages.length - 1]] : []
-              }));
+              const compactSnapshot = deduplicated
+                .filter((c) => !c?.isSearchResult)
+                .slice(0, 60)
+                .map(({ searchMatchMeta: _omitMeta, isSearchResult: _omitSearchFlag, ...c }) => ({
+                  ...c,
+                  messages: Array.isArray(c.messages) && c.messages.length > 0 ? [c.messages[c.messages.length - 1]] : []
+                }));
               localStorage.setItem(contactsCacheKey, JSON.stringify(compactSnapshot));
             } catch (_) {}
           }

@@ -453,7 +453,7 @@ export const MessageBubble = memo(({
 
   if (msg.sender === 'system') {
     return (
-     <div key={msg.id} className="flex flex-col w-full">
+     <div key={msg.id} data-db-msg-id={msg.id} className="flex flex-col w-full">
        {separatorNode}
        <div className="flex justify-center my-4">
          <span className="bg-[#f0f2f5]/90 dark:bg-[#202c33]/90 text-[#54656f] dark:text-[#8696a0] text-[11px] px-3 py-1 rounded-lg flex items-center gap-2 border border-yellow-500/20 shadow-sm">
