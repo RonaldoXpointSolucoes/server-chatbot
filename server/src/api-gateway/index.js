@@ -566,6 +566,7 @@ router.delete('/v1/admin/economic-groups/:id', async (req, res) => {
 
 // Helper de orquestração na simulação
 async function orchestrateSimulate(eligibleBots, textMessage, { companySettings = null, orchestratorInstructions = '' } = {}) {
+    const safeBots = Array.isArray(eligibleBots) ? eligibleBots : [];
     try {
         const rawKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
         const apiKey = rawKey ? decryptGeminiKey(rawKey) : '';
@@ -573,7 +574,7 @@ async function orchestrateSimulate(eligibleBots, textMessage, { companySettings 
             console.warn("[SimulateOrchestrator] Chave Gemini ausente ou incompatível. Usando fallback do primeiro robô.");
             return {
                 intent: 'fallback',
-                agentId: eligibleBots[0]?.id,
+                agentId: safeBots[0]?.id,
                 reasoning: 'Roteamento padrão aplicado devido a ausência ou formato incompatível da chave Gemini.'
             };
         }
@@ -584,7 +585,7 @@ async function orchestrateSimulate(eligibleBots, textMessage, { companySettings 
         });
 
         const prompt = buildBotRoutingPrompt({
-            candidates: eligibleBots,
+            candidates: safeBots,
             textMessage,
             orchestratorInstructions,
             companySettings,
@@ -610,7 +611,7 @@ async function orchestrateSimulate(eligibleBots, textMessage, { companySettings 
         console.warn("[SimulateOrchestrator] Falha na chamada da API Gemini:", err?.message);
         return {
             intent: 'fallback',
-            agentId: eligibleBots[0]?.id,
+            agentId: safeBots[0]?.id,
             reasoning: `Roteamento padrão aplicado após erro na IA: ${err?.message || 'Falha de comunicação'}`
         };
     }

@@ -1800,6 +1800,9 @@ class AutomationWorker {
     }
 
     clearHumanPauseOverride(conversationId = null, jidOrPhone = null, contactId = null, instanceId = null) {
+        if (conversationId) {
+            this.pendingHandoffConvs?.delete(conversationId);
+        }
         if (!this.recentHumanPauseMap) return;
         const keys = [
             ...this._buildHumanPauseKeys({ conversationId, instanceId, contactId, jid: jidOrPhone, phone: jidOrPhone }),
@@ -2613,11 +2616,12 @@ class AutomationWorker {
         }
     }
 
-    async routeMessageToBot(eligibleBots, textMessage, tenantId, conversationId, orchestratorInstructions = '') {
-        if (!eligibleBots || eligibleBots.length === 0) return null;
+    async routeMessageToBot(eligibleBots, textMessage, tenantId, conversationId, orchestratorInstructions = '', options = {}) {
+        if (!Array.isArray(eligibleBots) || eligibleBots.length === 0) return null;
 
         // Filtrar preventivamente qualquer robô que tenha papel de Orquestrador (apenas especialistas respondem)
-        const candidates = (eligibleBots || []).filter(b => {
+        const candidates = eligibleBots.filter(b => {
+            if (!b || typeof b !== 'object') return false;
             const name = String(b.name || '').toLowerCase();
             const role = String(b.role || '').toLowerCase();
             const cat = String(b.category || '').toLowerCase();
@@ -2630,21 +2634,23 @@ class AutomationWorker {
         }
         if (candidates.length === 1) return candidates[0];
 
-        let tenantApiKey = null;
-        let companySettings = null;
+        const db = options?.supabaseClient || supabase;
+        const isCustomDb = db !== supabase;
+        let tenantApiKey = options?.companySettings?.gemini_api_key || null;
+        let companySettings = options?.companySettings || null;
         let activeGenAI = null;
         let prompt = '';
 
         try {
-            if (tenantId) {
+            if (tenantId && !companySettings) {
                 try {
-                    const { data: comp } = await supabase.from('companies').select('settings').eq('id', tenantId).maybeSingle();
+                    const { data: comp } = await db.from('companies').select('settings').eq('id', tenantId).maybeSingle();
                     companySettings = comp?.settings || null;
                     tenantApiKey = comp?.settings?.gemini_api_key;
                 } catch (eComp) {}
             }
 
-            activeGenAI = this.getGenAI(tenantApiKey);
+            activeGenAI = options?.genAI !== undefined ? options.genAI : this.getGenAI(tenantApiKey);
             if (!activeGenAI) {
                 const now = Date.now();
                 const lastWarn = botRouterWarnTracker.get(`no_gemini_${tenantId || 'global'}`) || 0;
@@ -2658,7 +2664,9 @@ class AutomationWorker {
             const model = activeGenAI.getGenerativeModel({ model: 'gemini-3.8-flash' });
 
             let historyText = '';
-            if (tenantId && conversationId) {
+            if (typeof options?.recentHistoryText === 'string' && options.recentHistoryText.trim()) {
+                historyText = `\nHistórico da sessão atual de atendimento (mensagens mais antigas primeiro):\n${options.recentHistoryText.trim()}\n`;
+            } else if (tenantId && conversationId && !isCustomDb) {
                 const history = await this.getRecentMessagesForRouting(tenantId, conversationId, 10);
                 if (history) {
                     historyText = `\nHistórico da sessão atual de atendimento (mensagens mais antigas primeiro):\n${history}\n`;
@@ -3314,7 +3322,7 @@ class AutomationWorker {
                         ? inboxOverrides[instanceId]
                         : (companyData.global_ai_enabled !== false);
 
-                    if (!effectiveAiEnabled && instanceId !== 'simulador' && !botSettings?.is_simulation) {
+                    if (!effectiveAiEnabled && instanceId !== 'simulador' && !botSettings?.is_simulation && !botSettings?.copilot_authorized) {
                         console.log(`[AutomationWorker] Robô I.A desativado para a caixa ${instanceId} (tenant ${tenantId}). Silenciando robô.`);
                         return null;
                     }
@@ -8272,6 +8280,8 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 
     async sendFinalResponse(params, finalResponseText, coordOpts = null) {
         const { tenantId, instanceId, conversationId, contactId, jid, botSettings, sock, botDelay } = params;
+        const db = params?.supabaseClient || coordOpts?.supabaseClient || supabase;
+        const isCustomDb = db !== supabase;
         const convKey = coordOpts?.key || conversationId || jid;
         const forceDeliver = Boolean(coordOpts?.forceDeliverIfNotCancelled);
         const isSuperseded = () => Boolean(
@@ -8281,7 +8291,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 
         try {
             // DOUBLE CHECK 1: Validação no banco de dados ANTES de simular digitação
-            const check1 = await this.checkCanSendAiResponse(conversationId, contactId, jid, supabase, instanceId);
+            const check1 = await this.checkCanSendAiResponse(conversationId, contactId, jid, db, instanceId);
             if (!check1.allowed) {
                 console.log(`[AutomationWorker] Envio de IA abortado no Double-Check 1 para conversa ${conversationId}: ${check1.reason}`);
                 this.pendingHandoffConvs?.delete(conversationId);
@@ -8330,7 +8340,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 }
 
                 // DOUBLE CHECK 2: Validação no banco de dados APÓS a digitação e IMEDIATAMENTE ANTES do envio
-                const check2 = await this.checkCanSendAiResponse(conversationId, contactId, jid, supabase, instanceId);
+                const check2 = await this.checkCanSendAiResponse(conversationId, contactId, jid, db, instanceId);
                 if (!check2.allowed) {
                     console.log(`[AutomationWorker] Envio de IA abortado no Double-Check 2 (pós-digitação) para conversa ${conversationId}: ${check2.reason}`);
                     this.pendingHandoffConvs?.delete(conversationId);
@@ -8347,9 +8357,19 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 let recentMsgsForDedup = [];
                 if (conversationId) {
                     try {
-                        recentMsgsForDedup = await this.getRawRecentConversationMessages(tenantId, conversationId, 8);
-                        if (!recentMsgsForDedup || recentMsgsForDedup.length === 0) {
-                            recentMsgsForDedup = await this.getActiveSessionMessages(tenantId, conversationId, 6);
+                        if (isCustomDb) {
+                            const { data: customRecent } = await db
+                                .from('messages')
+                                .select('id, text_content, transcription, message_type, sender_type, direction, timestamp, raw_payload')
+                                .eq('conversation_id', conversationId)
+                                .order('timestamp', { ascending: false })
+                                .limit(8);
+                            recentMsgsForDedup = Array.isArray(customRecent) ? [...customRecent].reverse() : [];
+                        } else {
+                            recentMsgsForDedup = await this.getRawRecentConversationMessages(tenantId, conversationId, 8);
+                            if (!recentMsgsForDedup || recentMsgsForDedup.length === 0) {
+                                recentMsgsForDedup = await this.getActiveSessionMessages(tenantId, conversationId, 6);
+                            }
                         }
                     } catch (_) {}
                 }
@@ -8440,7 +8460,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                                 }
                             });
                         } else {
-                            await supabase.from('wa_outgoing_messages').insert({
+                            await db.from('wa_outgoing_messages').insert({
                                 tenant_id: tenantId,
                                 instance_id: instanceId,
                                 chat_jid: jid,
@@ -8465,7 +8485,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 
                     // Registra mensagem pendente no banco com o mesmo whatsapp_message_id determinístico
                     try {
-                        const { data: savedFallbackMsg } = await supabase.from('messages').insert({
+                        const { data: savedFallbackMsg } = await db.from('messages').insert({
                             tenant_id: tenantId,
                             instance_id: instanceId,
                             conversation_id: conversationId,
@@ -8484,14 +8504,14 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                         }).select('*').single();
 
                         if (conversationId) {
-                            await supabase.from('conversations').update({
+                            await db.from('conversations').update({
                                 updated_at: new Date().toISOString(),
                                 last_message_at: new Date().toISOString(),
                                 last_message_preview: finalResponseText.substring(0, 50)
                             }).eq('id', conversationId);
                         }
 
-                        if (savedFallbackMsg) {
+                        if (savedFallbackMsg && !isCustomDb && !coordOpts?.skipLiveRealtime) {
                             const { default: realtime } = await import('../realtime-publisher/index.js');
                             await realtime.publishInboxEvent(tenantId, 'message.new', {
                                 message: savedFallbackMsg,
@@ -8556,14 +8576,16 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                         }
                     }
                 }
-                try {
-                    const { default: sManager } = await import('../session-manager/index.js');
-                    sManager.logMonitoringEvent(instanceId, 'bot_message_sent', { 
-                        jid, 
-                        message_id: msgResult?.key?.id,
-                        bot_name: botSettings?.name
-                    }).catch(()=>{});
-                } catch (logErr) {}
+                if (!isCustomDb && !coordOpts?.skipLiveRealtime) {
+                    try {
+                        const { default: sManager } = await import('../session-manager/index.js');
+                        sManager.logMonitoringEvent(instanceId, 'bot_message_sent', { 
+                            jid, 
+                            message_id: msgResult?.key?.id,
+                            bot_name: botSettings?.name
+                        }).catch(()=>{});
+                    } catch (logErr) {}
+                }
                 if (msgResult && msgResult.key) {
                     const botPayload = {
                         ...msgResult,
@@ -8571,7 +8593,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                         bot_id: botSettings?.id,
                         ...attributionPayloadFields
                     };
-                    let { data: savedMsg, error: insBotErr } = await supabase.from('messages').insert({
+                    let { data: savedMsg, error: insBotErr } = await db.from('messages').insert({
                         tenant_id: tenantId,
                         instance_id: instanceId,
                         conversation_id: conversationId,
@@ -8585,7 +8607,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     }).select('*').single();
 
                     if (insBotErr && msgResult.key.id) {
-                        const { data: updatedBotMsg } = await supabase.from('messages')
+                        const { data: updatedBotMsg } = await db.from('messages')
                             .update({
                                 sender_type: 'bot',
                                 raw_payload: botPayload
@@ -8598,14 +8620,14 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     }
 
                     if (conversationId) {
-                        await supabase.from('conversations').update({
+                        await db.from('conversations').update({
                             updated_at: new Date().toISOString(),
                             last_message_at: new Date().toISOString(),
                             last_message_preview: finalResponseText.substring(0, 50)
                         }).eq('id', conversationId);
                     }
 
-                    if (savedMsg) {
+                    if (savedMsg && !isCustomDb && !coordOpts?.skipLiveRealtime) {
                         const { default: realtime } = await import('../realtime-publisher/index.js');
                         await realtime.publishInboxEvent(tenantId, 'message.new', {
                             message: savedMsg,
@@ -8618,7 +8640,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 if (conversationId && this.pendingHandoffConvs?.has(conversationId)) {
                     this.pendingHandoffConvs.delete(conversationId);
                     closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
-                    await supabase.from('conversations').update({
+                    await db.from('conversations').update({
                         status: 'open',
                         ai_paused: true,
                         ai_paused_manually: false

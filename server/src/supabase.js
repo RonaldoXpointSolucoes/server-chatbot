@@ -26,8 +26,13 @@ try {
   dns.setDefaultResultOrder('ipv4first');
 } catch (e) {}
 
+const isNodeTestContext = Boolean(process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'test');
 const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || 'https://yzbxsxabzncdzuxvlppt.supabase.co').trim();
-const supabaseKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const supabaseKey = (
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.VITE_SUPABASE_SERVICE_ROLE_KEY ||
+  (isNodeTestContext ? 'test-offline-service-role-key' : '')
+).trim();
 
 if (!supabaseUrl || !supabaseKey) {
   console.error("ERRO: SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY não definidos no .env");
