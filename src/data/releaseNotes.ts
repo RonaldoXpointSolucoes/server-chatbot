@@ -712,6 +712,181 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.9.9',
+    date: '20/12/2026',
+    summary:
+      'Ponte Bidirecional Automática Motoboy ↔ Luna IA ↔ Cliente (Texto, Áudio e Pino GPS), Badges Ao Vivo de Etapa do Pedido PDV/KDS/Totem no ChatDashboard, Detecção Automática de Motoboys em Turno & Modo Luna Logística, Autoatendimento de Status & Pós-Entrega e Correções de Pino GPS e Ecos KDS / Servidor v8.7.1 (v8.9.9)',
+    notes: [
+      {
+        id: 'v8-9-9-motoboy-luna-customer-gps-bridge',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Ponte Bidirecional Automática Motoboy ↔ Luna IA ↔ Cliente (Texto, Áudio e Pino GPS)',
+        description:
+          'Quando o entregador relata dificuldade de endereço, número ou interfone na rua (por texto ou áudio), a Luna IA identifica automaticamente a entrega ativa na bag (com desambiguação inteligente em caso de dobradinha com 2+ pedidos), solicita ponto de referência ou localização em tempo real ao cliente e repassa instantaneamente a resposta — texto, áudio transcrito e pino GPS nativo do WhatsApp + link Google Maps — direto para o motoboy.',
+        guide: {
+          moduleGroup: 'chat-bubble',
+          moduleLabel: 'Logística Inteligente • Ponte Motoboy ↔ Luna IA ↔ Cliente (/chat)',
+          purpose:
+            'Eliminar atrasos e devoluções de pedidos na rua conectando entregador e cliente em segundos via Luna IA, sem precisar que o operador do caixa pare o atendimento para intermediar ligações, áudios ou localização GPS.',
+          whereToAccess: [
+            '1. Automático no WhatsApp: assim que o pedido sai para entrega no PDV/KDS DataDivas, a Luna vincula o pedido e o cliente à bag ativa do motoboy',
+            '2. No Chat ao Vivo (/chat): abra a conversa do entregador ou do cliente para acompanhar a mediação em tempo real e o badge vermelho pulsante "🚨 Motoboy aguardando cliente"',
+            '3. Ao receber localização do cliente, o balão GPS exibe os botões "Abrir no Google Maps" e "Copiar GPS" e encaminha o pino nativo ao WhatsApp do entregador'
+          ],
+          howToTest: [
+            '1. Com um pedido despachado para um entregador em turno, envie do WhatsApp do motoboy: "Tô na rua do pedido mas ninguém atende o interfone" (texto ou áudio).',
+            '2. Verifique que a Luna confirma ao motoboy, aciona imediatamente o cliente no WhatsApp pedindo referência ou localização atual e ativa o alerta "🚨 Motoboy aguardando cliente" no /chat.',
+            '3. Responda pelo WhatsApp do cliente com texto, áudio ou compartilhando o Pino de Localização GPS e confirme que o entregador recebe tudo na hora em seu WhatsApp.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Balão de Localização GPS & Ponte Motoboy',
+            contextElements: ['🚨 Motoboy aguardando cliente', '🛵 Em Rota • Entregador', '📋 Copiar GPS'],
+            targetButtonLabel: '📍 Abrir no Google Maps 👆 Clique Aqui',
+            targetButtonPosition:
+              'Card interativo dentro do balão de localização GPS enviada pelo cliente e badge de alerta no topo da conversa em /chat',
+            visualPreviewVariant: 'chat-order-cart'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v8-9-9-live-order-lifecycle-badges',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+        title:
+          'Badges Ao Vivo de Etapa do Pedido PDV / KDS / Totem (OrderLifecycleBadge) no ChatDashboard',
+        description:
+          'Pílulas visuais dinâmicas em tempo real tanto na lista lateral de conversas quanto no cabeçalho superior do chat aberto ("🍳 Preparo #14453", "📦 Pronto Senha #5", "🛵 Em Rota • Entregador", "🚨 Motoboy aguardando cliente", "✅ Entregue"), acompanhadas de card flutuante de detalhes operacionais (modalidade Delivery/Retirada/Salão, entregador vinculado, tempo na etapa e SLA).',
+        guide: {
+          moduleGroup: 'chat-header',
+          moduleLabel: 'Chat ao Vivo (/chat) • Lista Lateral & Cabeçalho da Conversa',
+          purpose:
+            'Dar visibilidade operacional instantânea à equipe de atendimento sobre em qual etapa exata da cozinha, balcão/totem ou entrega está o pedido de cada cliente ou a bag de cada motoboy, sem precisar alternar para a tela do PDV.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. Na coluna esquerda de conversas: observe a pílula colorida ao vivo em cada card de cliente com pedido ativo ou entregador em rota',
+            '3. No Cabeçalho Superior da conversa aberta: passe o mouse ou clique na pílula de etapa do pedido para abrir o Card Operacional Completo (React Portal)'
+          ],
+          howToTest: [
+            '1. Abra /chat e localize uma conversa com notificação recente do PDV/KDS DataDivas ou Totem (Preparo, Pronto, Saiu para Entrega ou Entregue).',
+            '2. Confira a pílula compacta na lista lateral (ex: "🍳 Preparo #14453", "📦 Pronto Senha #5" ou "🛵 Em Rota").',
+            '3. Abra a conversa e clique na pílula de status no cabeçalho superior para inspecionar o card com nº do pedido/senha, entregador, horário e tempo decorrido.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Cabeçalho Superior & Lista de Conversas',
+            contextElements: ['🍳 Preparo #14453', '📦 Pronto Senha #5', '✅ Entregue'],
+            targetButtonLabel: '🛵 Em Rota • Ver Detalhes do Pedido 👆 Clique Aqui',
+            targetButtonPosition:
+              'Pílula interativa ao lado do nome do contato no cabeçalho superior da conversa e nos cards da barra lateral em /chat',
+            visualPreviewVariant: 'chat-header-modify'
+          },
+          quickAction: {
+            label: 'Ver Badges Ao Vivo no Chat (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v8-9-9-auto-courier-roster-luna-logistica',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Detecção Automática de Motoboys em Turno (🛵 Entregador) & Modo Luna Logística',
+        description:
+          'Reconhece automaticamente os entregadores da loja assim que recebem o disparo "Pedido X aguardando retirada!" do KDS DataDivas, aplica a etiqueta visual "🛵 Entregador" no CRM/Chat, bloqueia o envio acidental de cardápios ou fluxos de venda para motoboys em turno (inclusive nos fallbacks de contingência) e diferencia recados internos do caixa de ocorrências reais de entrega na rua.',
+        guide: {
+          moduleGroup: 'baileys-hub-crm',
+          moduleLabel: 'Chat ao Vivo (/chat) • Gestão Automática de Entregadores & Luna Logística',
+          purpose:
+            'Impedir que a IA de vendas trate o motoboy da casa como cliente comum enviando saudação comercial e link de cardápio, ativando automaticamente um assistente logístico dedicado às entregas em andamento.',
+          whereToAccess: [
+            '1. Ativação 100% automática quando o KDS envia "Pedido X aguardando retirada!" para o WhatsApp do entregador',
+            '2. Menu Lateral Esquerdo ➔ Conversas (/chat): identifique rapidamente os motoboys em turno pelo badge azul/índigo "🛵 Entregador" e a contagem de entregas ativas na bag',
+            '3. Para gerenciar etiquetas manualmente se desejar: Topo do Chat (/chat) ➔ Botão "⚡ Baileys v7" ou menu de etiquetas da conversa'
+          ],
+          howToTest: [
+            '1. Após o KDS disparar um aviso "Pedido N aguardando retirada!" para um motoboy, localize a conversa dele em /chat e confirme o selo automático "🛵 Entregador".',
+            '2. Envie uma mensagem do WhatsApp do entregador sobre a entrega: confirme que a Luna responde em Modo Logística (sem enviar cardápio digital nem saudação de vendas).',
+            '3. Verifique no card de status do entregador no topo da conversa os pedidos atualmente vinculados à bag dele.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Identificação Automática de Motoboy em Turno',
+            contextElements: ['🛵 Bag Ativa (1-2 Pedidos)', '🛡️ Bloqueio de Cardápio', '🤖 Luna Logística'],
+            targetButtonLabel: '🛵 Entregador (Em Turno) 👆 Clique Aqui',
+            targetButtonPosition:
+              'Selo automático exibido no card da conversa na barra lateral e no cabeçalho superior do entregador em /chat',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Ver Conversas & Entregadores (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v8-9-9-smart-order-status-post-delivery',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Autoatendimento Inteligente de Status do Pedido & Pós-Entrega',
+        description:
+          'Responde em tempo real perguntas como "Cadê meu pedido?", "Minha senha 5 tá pronta?", quem é o entregador e a previsão atualizada (ETA), evita promessas indevidas de alteração de itens/endereço após a saída do motoboy e registra alerta prioritário na Anotação CRM quando o cliente relata item faltando, trocado ou problema pós-entrega.'
+      },
+      {
+        id: 'v8-9-9-seven-datadivas-kds-totem-templates',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Reconhecimento Completo dos 7 Templates DataDivas / GastroFood / KDS / Totem',
+        description:
+          'Motor unificado de leitura das mensagens automáticas operacionais do ecossistema DataDivas/GastroFood, incluindo confirmação de preparo ("✨ SEU PEDIDO ESTÁ SENDO PREPARADO! ✨"), pedido pronto para retirada/salão com Totem ("Senha N°"), aviso ao motoboy ("Pedido X aguardando retirada!"), saída para entrega com nome do entregador e confirmação de entrega concluída.'
+      },
+      {
+        id: 'v8-9-9-pdv-kds-false-ai-pause-shield',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Blindagem contra Falsa Pausa da IA por Automações do PDV/KDS',
+        description:
+          'Evita que mensagens automáticas fromMe: true disparadas por integrações PDV/KDS em aparelhos conectados ou ecos tardios de sincronização atualizem indevidamente o marcador de intervenção humana e pausem o robô Luna IA.'
+      },
+      {
+        id: 'v8-9-9-whatsapp-gps-location-bubble-coordinates',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Correção de Coordenadas nos Balões de Localização GPS (locationMessage e liveLocationMessage)',
+        description:
+          'Extrai e preserva latitude/longitude exatas tanto de pinos fixos (locationMessage) quanto de localização em tempo real (liveLocationMessage), garantindo que os botões "Abrir no Google Maps" e "Copiar GPS" no ChatDashboard abram o ponto exato enviado pelo cliente.'
+      },
+      {
+        id: 'v8-9-9-datadivas-bold-colon-dispatch-parser',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Correção de Parsing *Pedido N°:* e *Nome:* com Dois-Pontos Dentro de Asteriscos nas Saídas de Entrega DataDivas',
+        description:
+          'Ajustada a expressão regular de captura dos templates de despacho do DataDivas quando os dois-pontos ficam dentro da formatação em negrito do WhatsApp (*Pedido N°:* e *Nome:*), garantindo vínculo 100% preciso do número do pedido e do nome do entregador.'
+      }
+    ]
+  },
+  {
     version: '8.9.8',
     date: '20/12/2026',
     summary:

@@ -1,5 +1,5 @@
 {
-  "version": "8.9.8",
-  "buildDate": "2026-12-20T11:45:20.980Z",
-  "summary": "Link Público Pix em 1 Toque (/pix/:code) com Abertura de Banco Android e QR Code, Política Zero-CPF (LGPD), Guardião Automático de Fechamento da Cozinha (2 Camadas), Comando Direto ao Cliente via Copiloto CRM (NOTIFY_CUSTOMER), Deduplicação Multi-Conta DataDivas PDV e Correção do Banner de Busca / Servidor v8.7.0 (v8.9.8)"
+  "version": "8.9.9",
+  "buildDate": "2026-12-20T16:10:16.577Z",
+  "summary": "Ponte Bidirecional Automática Motoboy ↔ Luna IA ↔ Cliente (Texto, Áudio e Pino GPS), Badges Ao Vivo de Etapa do Pedido PDV/KDS/Totem no ChatDashboard, Detecção Automática de Motoboys em Turno & Modo Luna Logística, Autoatendimento de Status & Pós-Entrega e Correções de Pino GPS e Ecos KDS / Servidor v8.7.1 (v8.9.9)"
 }
