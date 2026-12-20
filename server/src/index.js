@@ -147,6 +147,12 @@ app.use(cors({
         'X-Api-Key',
         'x-voucher-api-key',
         'X-Voucher-Api-Key',
+        'x-devlogger-probe',
+        'X-Devlogger-Probe',
+        'x-admin-token',
+        'X-Admin-Token',
+        'x-saas-admin',
+        'X-Saas-Admin',
         'idempotency-key',
         'Idempotency-Key'
     ]
@@ -1082,13 +1088,147 @@ async function runMigrations() {
 
           ${buildPixPaymentLinksMigrationSql()}
 
-          NOTIFY pgrst, 'reload schema';
+          -- =========================================================================
+          -- AUDITORIA DE RELEASES DO MOTOR NODE.JS (server_releases)
+          -- =========================================================================
+          CREATE TABLE IF NOT EXISTS public.server_releases (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            version text NOT NULL,
+            compile_date timestamp with time zone NOT NULL DEFAULT now(),
+            environment text NOT NULL DEFAULT 'production',
+            changelog_notes text,
+            created_at timestamp with time zone NOT NULL DEFAULT now()
+          );
+          ALTER TABLE public.server_releases ENABLE ROW LEVEL SECURITY;
+          DROP POLICY IF EXISTS "server_releases_read_authenticated" ON public.server_releases;
+          CREATE POLICY "server_releases_read_authenticated"
+            ON public.server_releases
+            FOR SELECT
+            TO authenticated
+            USING (true);
+
+          -- =========================================================================
+          -- REALTIME PUBLICATION: public.tenant_labels (Evita CHANNEL_ERROR no canal auxiliar)
+          -- =========================================================================
+          DO $$
+          BEGIN
+            IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime')
+               AND EXISTS (
+                 SELECT 1 FROM information_schema.tables
+                 WHERE table_schema = 'public' AND table_name = 'tenant_labels'
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM pg_publication_tables
+                 WHERE pubname = 'supabase_realtime'
+                   AND schemaname = 'public'
+                   AND tablename = 'tenant_labels'
+               )
+            THEN
+              ALTER PUBLICATION supabase_realtime ADD TABLE public.tenant_labels;
+            END IF;
+          END $$;
+
+          -- =========================================================================
+          -- SINCRONIZAÇÃO DE INTEGRIDADE FK ENTRE public.companies E public.tenants
+          -- =========================================================================
+          INSERT INTO public.tenants (id, name, slug)
+          SELECT
+            c.id,
+            COALESCE(NULLIF(trim(c.name), ''), 'Empresa ' || substr(c.id::text, 1, 8)),
+            lower(regexp_replace(COALESCE(NULLIF(trim(c.name), ''), 'tenant'), '[^a-zA-Z0-9]+', '-', 'g')) || '-' || substr(c.id::text, 1, 8)
+          FROM public.companies c
+          WHERE NOT EXISTS (SELECT 1 FROM public.tenants t WHERE t.id = c.id)
+          ON CONFLICT (id) DO NOTHING;
+
+          -- =========================================================================
+          -- SANEAMENTO IDEMPOTENTE DE chat_tickets ÓRFÃOS ('open' SEM CONVERSA ABERTA) E LEGADOS ('closed' -> 'resolved')
+          -- =========================================================================
+          UPDATE public.chat_tickets
+          SET status = 'resolved', updated_at = now()
+          WHERE status = 'closed';
+
+          UPDATE public.chat_tickets ct
+          SET
+            status = 'resolved',
+            closed_at = COALESCE(ct.closed_at, now()),
+            updated_at = now()
+          WHERE ct.status = 'open'
+            AND ct.contact_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM public.conversations c_any
+              WHERE c_any.tenant_id = ct.tenant_id
+                AND c_any.contact_id = ct.contact_id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM public.conversations c_open
+              WHERE c_open.tenant_id = ct.tenant_id
+                AND c_open.contact_id = ct.contact_id
+                AND COALESCE(c_open.status, '') <> 'resolved'
+            );
+
+          -- =========================================================================
+          -- CORREÇÃO RLS DE public.system_logs (system_logs_tenant_isolation)
+          -- =========================================================================
+          ALTER TABLE IF EXISTS public.system_logs ENABLE ROW LEVEL SECURITY;
+          DROP POLICY IF EXISTS "system_logs_tenant_isolation" ON public.system_logs;
+          CREATE POLICY "system_logs_tenant_isolation"
+            ON public.system_logs
+            FOR SELECT
+            TO authenticated
+            USING (
+              lower(coalesce(auth.jwt() ->> 'email', '')) IN ('ronaldo.xpointsolucoes@gmail.com', 'xpointsolucoes@gmail.com')
+              OR tenant_id = auth.uid()
+              OR company_id = auth.uid()
+              OR EXISTS (
+                SELECT 1 FROM public.companies c
+                WHERE (c.id = system_logs.tenant_id OR c.id = system_logs.company_id)
+                  AND (
+                    c.id = auth.uid()
+                    OR lower(coalesce(c.email, '')) = lower(coalesce(auth.jwt() ->> 'email', ''))
+                    OR lower(coalesce(c.settings ->> 'google_email', '')) = lower(coalesce(auth.jwt() ->> 'email', ''))
+                    OR EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements_text(
+                        CASE
+                          WHEN jsonb_typeof(c.settings -> 'allowed_google_emails') = 'array'
+                          THEN c.settings -> 'allowed_google_emails'
+                          ELSE '[]'::jsonb
+                        END
+                      ) AS ge(val)
+                      WHERE lower(trim(ge.val)) = lower(coalesce(auth.jwt() ->> 'email', ''))
+                    )
+                  )
+              )
+              OR EXISTS (
+                SELECT 1 FROM public.tenant_users tu
+                WHERE (
+                  tu.user_id = auth.uid()
+                  OR lower(coalesce(tu.email, '')) = lower(coalesce(auth.jwt() ->> 'email', ''))
+                  OR lower(coalesce(tu.settings ->> 'google_email', '')) = lower(coalesce(auth.jwt() ->> 'email', ''))
+                )
+                AND (
+                  tu.tenant_id = coalesce(system_logs.tenant_id, system_logs.company_id)
+                  OR coalesce(system_logs.tenant_id, system_logs.company_id)::text = ANY(
+                    ARRAY(
+                      SELECT jsonb_array_elements_text(
+                        CASE
+                          WHEN jsonb_typeof(to_jsonb(tu.allowed_companies)) = 'array'
+                          THEN to_jsonb(tu.allowed_companies)
+                          ELSE '[]'::jsonb
+                        END
+                      )
+                    )
+                  )
+                )
+              )
+            );
         `;
         // Evita timeout curto do Postgres ao criar índices em tabelas grandes (ex: messages)
         await client.query("SET statement_timeout = '120000'");
         await client.query(migrationSQL);
         await client.query(loadVoucherV3MigrationSql());
         await client.query(loadCustomerProfileMigrationSql());
+        await client.query("NOTIFY pgrst, 'reload schema';");
         console.log("[Migration] Migração DDL, RLS, Voucher Core Bancário v3 e Customer Profile 360 executada com sucesso!");
     } catch (err) {
         console.warn("[Migration] Aviso durante migração DDL:", err.message);

@@ -260,6 +260,7 @@ test('Scenario 1 (Ettore Production Incident via HTTP POST /interact) — "avise
       {
         id: tenantId,
         name: 'True Burguer',
+        global_api_key: 'sk-true-burguer-test',
         global_ai_enabled: true,
         settings: {
           nome_ia: 'True Burguer',
@@ -364,7 +365,8 @@ test('Scenario 1 (Ettore Production Incident via HTTP POST /interact) — "avise
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-tenant-id': tenantId
+        'x-tenant-id': tenantId,
+        'x-api-key': 'sk-true-burguer-test'
       },
       body: JSON.stringify({
         tenantId,
@@ -810,7 +812,7 @@ test('Scenario 5 (Adversarial Conditional RAG Rules via Live Express POST /inter
   const conversationId = 'conv-ettore-rag';
 
   const db = createInMemorySupabase({
-    companies: [{ id: tenantId, name: 'True Burguer', settings: {} }],
+    companies: [{ id: tenantId, name: 'True Burguer', global_api_key: 'sk-true-burguer-test', settings: {} }],
     whatsapp_instances: [{ id: instanceId, tenant_id: tenantId, settings: {} }],
     bots: createTrueBurguerMultiBotRoster(tenantId, instanceId),
     contacts: [{ id: contactId, tenant_id: tenantId, instance_id: instanceId, name: 'Ettore Santana', phone: '5511988887777', whatsapp_jid: '5511988887777@s.whatsapp.net' }],
@@ -888,7 +890,7 @@ test('Scenario 5 (Adversarial Conditional RAG Rules via Live Express POST /inter
 
       const res = await fetch(`http://127.0.0.1:${port}/api/v1/crm-copilot/interact`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId },
+        headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'x-api-key': 'sk-true-burguer-test' },
         body: JSON.stringify({
           tenantId,
           contactId,

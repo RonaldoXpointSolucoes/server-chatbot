@@ -15,10 +15,33 @@
 
 import { cleanGastrofoodUuid } from './gastrofood-order-firewall.js';
 import { shouldKeepCatalogGroup } from './gastrofood-menu-helper.js';
+import { resolveGastrofoodApiOrigin } from './gastrofood-promotions.js';
 
 const DEFAULT_GASTROFOOD_TOKEN =
   'Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpYXQiOjE1OTgyNzA4NTksImV4cCI6MTg5MzQxMzI1OX0.mhHkRKeJgvfHmKDe4cZFKLAJKUBVplIlB5GJVBMkjQw';
 const BASE_NUVEM_URL = 'https://service.xpointsolucoes.com.br:8443/v6/server/nuvem';
+
+export function resolveGastrofoodNuvemBaseUrl(companySettings = {}) {
+  const cs = companySettings && typeof companySettings === 'object' ? companySettings : {};
+  const originFromPromos = resolveGastrofoodApiOrigin(cs);
+  if (originFromPromos && originFromPromos !== 'https://service.xpointsolucoes.com.br:8443') {
+    return `${originFromPromos.replace(/\/+$/, '')}/v6/server/nuvem`;
+  }
+  for (const candidate of [cs.pedido_json_url, cs.status_pedido_json_url, cs.horario_json_url]) {
+    const raw = String(candidate || '').trim();
+    if (raw && raw.includes('/v6/')) {
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          return `${parsed.origin}/v6/server/nuvem`;
+        }
+      } catch (_) {}
+    }
+  }
+  return originFromPromos
+    ? `${originFromPromos.replace(/\/+$/, '')}/v6/server/nuvem`
+    : BASE_NUVEM_URL;
+}
 
 const groupScheduleMetaCache = new Map(); // storeId -> { groups, fetchedAt }
 const liveGroupAvailabilityCache = new Map(); // storeId -> { availableSet, fetchedAt }
@@ -190,35 +213,80 @@ export function evaluateGroupScheduledWindow(group = {}, nowDate = new Date()) {
   }
 
   const clock = getBrazilWallClock(nowDate);
+  const yesterdayIsoDay = clock.isoDay === 1 ? 7 : clock.isoDay - 1;
   const todayShifts = [];
+  const yesterdaySpilloverShifts = [];
 
   for (const item of rawList) {
     const dayObj = item?.FkDiaSemana || item?.Dia || item?.fkDiaSemana || null;
     const dayNum = resolveGastrofoodWeekdayNumber(dayObj);
-    if (dayNum && dayNum !== clock.isoDay) continue;
 
     const startStr = String(item?.Inicio || item?.inicio || '').trim().slice(0, 5);
     const endStr = String(item?.Fim || item?.fim || '').trim().slice(0, 5);
     const startMin = parseHhMmToMinutes(startStr);
     const endMin = parseHhMmToMinutes(endStr);
     if (startMin === null || endMin === null) continue;
-    todayShifts.push({ startStr, endStr, startMin, endMin });
-  }
 
-  if (todayShifts.length === 0) {
-    return { withinSchedule: false, todayClosingTime: null, hasTodayShift: false };
-  }
+    const isMidnightEnd = (endStr === '00:00' || endStr === '24:00' || endMin === 0) && startMin > 0;
+    const isCrossMidnightSpillover = !isMidnightEnd && endMin < startMin;
 
-  for (const shift of todayShifts) {
-    const inRange = shift.endMin >= shift.startMin
-      ? (clock.minutesOfDay >= shift.startMin && clock.minutesOfDay <= shift.endMin)
-      : (clock.minutesOfDay >= shift.startMin || clock.minutesOfDay <= shift.endMin);
-    if (inRange) {
-      return { withinSchedule: true, todayClosingTime: shift.endStr, hasTodayShift: true };
+    // 1. Spillover da noite anterior invadindo a madrugada de hoje (ex: 18:00–02:00 avaliado às 00:30)
+    if (isCrossMidnightSpillover && (!dayNum || dayNum === yesterdayIsoDay)) {
+      yesterdaySpilloverShifts.push({ startStr, endStr, startMin, endMin });
+    }
+
+    // 2. Turnos que iniciam no dia civil atual
+    if (!dayNum || dayNum === clock.isoDay) {
+      todayShifts.push({
+        startStr,
+        endStr,
+        startMin,
+        endMin,
+        effectiveEndMin: isMidnightEnd ? 1440 : endMin,
+        isCrossMidnightSpillover
+      });
     }
   }
 
-  const latestEnd = todayShifts.sort((a, b) => b.endMin - a.endMin)[0]?.endStr || null;
+  for (const yShift of yesterdaySpilloverShifts) {
+    if (clock.minutesOfDay <= yShift.endMin) {
+      return {
+        withinSchedule: true,
+        todayClosingTime: yShift.endStr,
+        hasTodayShift: true
+      };
+    }
+  }
+
+  for (const shift of todayShifts) {
+    const inRange = shift.isCrossMidnightSpillover
+      ? clock.minutesOfDay >= shift.startMin
+      : clock.minutesOfDay >= shift.startMin && clock.minutesOfDay <= shift.effectiveEndMin;
+    if (inRange) {
+      return {
+        withinSchedule: true,
+        todayClosingTime: shift.endStr,
+        hasTodayShift: true
+      };
+    }
+  }
+
+  if (todayShifts.length === 0 && yesterdaySpilloverShifts.length === 0) {
+    return { withinSchedule: false, todayClosingTime: null, hasTodayShift: false };
+  }
+
+  if (todayShifts.length === 0 && yesterdaySpilloverShifts.length > 0) {
+    const latestSpilloverEnd =
+      yesterdaySpilloverShifts.sort((a, b) => b.endMin - a.endMin)[0]?.endStr || null;
+    return {
+      withinSchedule: false,
+      todayClosingTime: latestSpilloverEnd,
+      hasTodayShift: true
+    };
+  }
+
+  const latestEnd =
+    todayShifts.sort((a, b) => b.effectiveEndMin - a.effectiveEndMin)[0]?.endStr || null;
   return {
     withinSchedule: false,
     todayClosingTime: latestEnd,
@@ -356,16 +424,18 @@ export async function fetchTenantGastrofoodGroupAvailability({
     'Content-Type': 'application/json'
   };
 
+  const nuvemBaseUrl = resolveGastrofoodNuvemBaseUrl(companySettings);
+  const cacheScopeKey = `${nuvemBaseUrl}::${cleanStoreId}`;
   const nowMs = Date.now();
   let groups = null;
-  const cachedMeta = groupScheduleMetaCache.get(cleanStoreId);
+  const cachedMeta = groupScheduleMetaCache.get(cacheScopeKey);
   if (!forceRefresh && cachedMeta && (nowMs - cachedMeta.fetchedAt) < GROUP_META_TTL_MS) {
     groups = cachedMeta.groups;
   } else {
     try {
       const filterExpr = `FkUsuario eq ${cleanStoreId} and TipoGrupo eq 1 and Status eq 1`;
       const url =
-        `${BASE_NUVEM_URL}/BnGrupo?$filter=${encodeURIComponent(filterExpr)}` +
+        `${nuvemBaseUrl}/BnGrupo?$filter=${encodeURIComponent(filterExpr)}` +
         `&$expand=${encodeURIComponent('ListaDisponibilidade/FkDiaSemana')}`;
       const res = await fetchImpl(url, {
         method: 'GET',
@@ -376,7 +446,7 @@ export async function fetchTenantGastrofoodGroupAvailability({
         const json = await res.json();
         if (Array.isArray(json?.value)) {
           groups = json.value;
-          groupScheduleMetaCache.set(cleanStoreId, { groups, fetchedAt: nowMs });
+          groupScheduleMetaCache.set(cacheScopeKey, { groups, fetchedAt: nowMs });
         }
       }
     } catch (err) {
@@ -396,12 +466,12 @@ export async function fetchTenantGastrofoodGroupAvailability({
     .map(id => `{${id}}`);
 
   let liveAvailableSet = null;
-  const cachedLive = liveGroupAvailabilityCache.get(cleanStoreId);
+  const cachedLive = liveGroupAvailabilityCache.get(cacheScopeKey);
   if (!forceRefresh && cachedLive && (nowMs - cachedLive.fetchedAt) < LIVE_AVAILABILITY_TTL_MS) {
     liveAvailableSet = cachedLive.availableSet;
   } else if (groupPayloads.length > 0) {
     try {
-      const liveRes = await fetchImpl(`${BASE_NUVEM_URL}/PedidoCardapioService/ValidateGroupsByDisponibility`, {
+      const liveRes = await fetchImpl(`${nuvemBaseUrl}/PedidoCardapioService/ValidateGroupsByDisponibility`, {
         method: 'POST',
         headers,
         body: JSON.stringify(groupPayloads),
@@ -413,7 +483,7 @@ export async function fetchTenantGastrofoodGroupAvailability({
         liveAvailableSet = new Set(
           rawIds.map(id => String(id || '').replace(/[{}]/g, '').trim().toLowerCase()).filter(Boolean)
         );
-        liveGroupAvailabilityCache.set(cleanStoreId, { availableSet: liveAvailableSet, fetchedAt: nowMs });
+        liveGroupAvailabilityCache.set(cacheScopeKey, { availableSet: liveAvailableSet, fetchedAt: nowMs });
       }
     } catch (err) {
       console.warn('[GastrofoodGroupSchedule] Aviso ao consultar ValidateGroupsByDisponibility:', err?.message || err);

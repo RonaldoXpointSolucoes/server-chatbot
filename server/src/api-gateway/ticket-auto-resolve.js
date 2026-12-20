@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { supabase as defaultSupabase } from '../supabase.js';
 import defaultRealtime from '../realtime-publisher/index.js';
 import defaultTicketAutoResolveManager from '../automation-worker/ticket-auto-resolve-manager.js';
+import StructuredLogger, { SUBSYSTEMS } from '../telemetry/StructuredLogger.js';
 
 const SUPER_ADMIN_EMAILS = new Set([
   'ronaldo.xpointsolucoes@gmail.com',
@@ -22,6 +23,8 @@ function isMasterServerKey(candidate) {
   const masterKeys = [
     process.env.SUPABASE_SERVICE_ROLE_KEY,
     process.env.INTERNAL_MASTER_API_KEY,
+    process.env.GLOBAL_API_KEY,
+    process.env.MASTER_API_KEY,
     process.env.CHATBOOT_API_KEY
   ]
     .map((k) => String(k || '').trim())
@@ -171,11 +174,14 @@ export async function verifyTicketAutoResolveTenantAccess({
     try {
       const { data: comp } = await supabaseClient
         .from('companies')
-        .select('id, global_api_key')
+        .select('id, global_api_key, evolution_api_key')
         .eq('id', tenantId)
         .maybeSingle();
 
-      if (comp?.global_api_key && safeTimingEqual(headerApiKey, comp.global_api_key)) {
+      if (
+        (comp?.global_api_key && safeTimingEqual(headerApiKey, comp.global_api_key)) ||
+        (comp?.evolution_api_key && safeTimingEqual(headerApiKey, comp.evolution_api_key))
+      ) {
         return { ok: true, authMethod: 'tenant-api-key', tenantId };
       }
     } catch (_) {}
@@ -211,6 +217,15 @@ export function createTicketAutoResolveRouter({
       return res.json({ ok: true, tenantId });
     } catch (err) {
       const status = Number(err?.status) || 500;
+      if (status >= 500) {
+        StructuredLogger.error({
+          subsystem: SUBSYSTEMS.TICKET_AUTORESOLVE,
+          code: 'TICKET_AUTORESOLVE_RELOAD_CACHE_ERROR',
+          message: `[TicketAutoResolve API] Falha em /reload-cache: ${err?.message || err}`,
+          tenantId: req.body?.tenantId || req.headers['x-tenant-id'] || null,
+          httpStatus: status
+        });
+      }
       return res.status(status).json({
         ok: false,
         error: err?.message || 'Falha ao recarregar cache de auto-resolução.'
@@ -249,6 +264,15 @@ export function createTicketAutoResolveRouter({
       return res.json(summary);
     } catch (err) {
       const status = Number(err?.status) || 500;
+      if (status >= 500) {
+        StructuredLogger.error({
+          subsystem: SUBSYSTEMS.TICKET_AUTORESOLVE,
+          code: 'TICKET_AUTORESOLVE_SWEEP_ERROR',
+          message: `[TicketAutoResolve API] Falha em /sweep-now: ${err?.message || err}`,
+          tenantId: req.body?.tenantId || req.headers['x-tenant-id'] || null,
+          httpStatus: status
+        });
+      }
       return res.status(status).json({
         ok: false,
         error: err?.message || 'Falha ao executar varredura de auto-resolução.'

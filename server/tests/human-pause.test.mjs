@@ -223,8 +223,8 @@ test('fetchRecentHumanConversationGuard + checkCanSendAiResponse block on real c
 });
 
 test('AutomationWorker.checkCanSendAiResponse blocks even on resolved+unpaused conv when human sent Pix <30m ago and enforces real schema', async () => {
-  const realConvCols = new Set(['id', 'status', 'ai_paused', 'ai_paused_manually', 'snoozed_until']);
-  const realContactCols = new Set(['id', 'bot_status', 'bot_paused_until']);
+  const realConvCols = new Set(['id', 'tenant_id', 'status', 'ai_paused', 'ai_paused_manually', 'snoozed_until', 'updated_at']);
+  const realContactCols = new Set(['id', 'tenant_id', 'bot_status', 'bot_paused_until', 'customer_profile']);
   const nowIso = new Date().toISOString();
 
   const mockLucieneSb = {

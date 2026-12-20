@@ -1,5 +1,6 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { supabase as defaultSupabase } from '../supabase.js';
+import StructuredLogger, { SUBSYSTEMS } from '../telemetry/StructuredLogger.js';
 import { pipeline } from '../embeddings/pipeline.js';
 import { resolveServerOrTenantGeminiKey } from '../utils/geminiVault.js';
 import {
@@ -642,11 +643,26 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
 
         } catch (err) {
             const errMsg = String(err?.message || err || '');
-            if (errMsg.includes('401') || errMsg.includes('403') || errMsg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') || errMsg.includes('UNAUTHENTICATED') || errMsg.includes('API key not valid')) {
-                console.info('[AutoRagTrainer] Chave Gemini suspensa/inválida por falha 401/403. Auto-treinamento em contingência.');
+            if (errMsg.includes('401') || errMsg.includes('403') || errMsg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') || errMsg.includes('UNAUTHENTICATED') || errMsg.includes('API key not valid') || errMsg.includes('API_KEY_INVALID')) {
+                StructuredLogger.error({
+                    subsystem: SUBSYSTEMS.AUTOMATION_AI,
+                    code: 'GEMINI_API_KEY_INVALID',
+                    message: `[AutoRagTrainer] Chave Gemini suspensa/inválida por falha 401/403 (API_KEY_INVALID) na conversa ${conversationId}. Auto-treinamento em contingência.`,
+                    tenantId: tenantId || null,
+                    conversationId: conversationId || null,
+                    httpStatus: errMsg.includes('401') ? 401 : 403,
+                    details: { rawError: errMsg.slice(0, 400) }
+                });
                 return { insertedCount: 0, skippedReason: 'gemini_auth_error' };
             }
-            console.error('[AutoRagTrainer] Falha crítica no pipeline de auto-treinamento:', err);
+            StructuredLogger.error({
+                subsystem: SUBSYSTEMS.AUTOMATION_AI,
+                code: 'AUTO_RAG_TRAINER_FAILED',
+                message: `[AutoRagTrainer] Falha crítica no pipeline de auto-treinamento (${conversationId}): ${errMsg}`,
+                tenantId: tenantId || null,
+                conversationId: conversationId || null,
+                details: { rawError: errMsg.slice(0, 500) }
+            });
             return { insertedCount: 0, skippedReason: 'unexpected_error' };
         }
     }

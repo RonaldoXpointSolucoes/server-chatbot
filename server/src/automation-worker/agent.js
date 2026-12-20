@@ -2488,6 +2488,12 @@ class AutomationWorker {
     }
 
     startCardapioBackgroundSync() {
+        if (
+            process.env.NODE_TEST_CONTEXT ||
+            (Array.isArray(process.execArgv) && process.execArgv.includes('--test'))
+        ) {
+            return;
+        }
         console.log("[CardapioSync] Inicializando Agendador de Sincronização do Cardápio (a cada 60m)...");
         
         const syncAllCardapios = async () => {
@@ -2607,10 +2613,10 @@ class AutomationWorker {
         // Executa 90 segundos após o boot do servidor (após todas as sessões Baileys terminarem o handshake inicial)
         setTimeout(() => {
             syncAllCardapios().catch(err => console.error("[CardapioSync] Erro na execução inicial:", err));
-        }, 90000);
+        }, 90000).unref?.();
         
         // Executa a cada 60 minutos
-        setInterval(syncAllCardapios, 60 * 60 * 1000);
+        setInterval(syncAllCardapios, 60 * 60 * 1000).unref?.();
     }
 
     detectSpecialistRole(botSettings) {

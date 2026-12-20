@@ -520,7 +520,7 @@ test('totem cart screenshots & contingency fallback: prompts instruct Closer beh
         textMessage: 'Olá! Vi os gabinetes...\n[Imagem enviada pelo Cliente — Análise Visual (Gemini Vision)]: Print do Configurador Oficial totem.xpointsolucoes.com.br Total Atual R$ 6.702,00 no PIX',
         companySettings: { selectedCategory: 'tecnologia', documentationLink: 'https://totem.xpointsolucoes.com.br' }
     });
-    assert.match(routingPrompt, /Prints do Configurador\/Carrinho do Site/);
+    assert.match(routingPrompt, /prints do configurador\/carrinho/i);
     assert.match(routingPrompt, /Closer de Vendas/);
 
     const contingencyAttr = evaluateResponseAttribution({

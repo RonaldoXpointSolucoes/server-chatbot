@@ -2,6 +2,7 @@
  * Helpers for GastroFood/MercadoPago/C6 PIX generation (`PixCardapioService/IniciarTransacao`),
  * LGPD Zero-CPF policy enforcement, and BCB EMVCo BRCode CRC16 / Static Pix generation.
  */
+import StructuredLogger, { SUBSYSTEMS } from '../telemetry/StructuredLogger.js';
 
 export const GASTROFOOD_STOREFRONT_FALLBACK_CPF = '28227828060';
 export const GASTROFOOD_STOREFRONT_FALLBACK_EMAIL = 'comercial@xpointsolucoes.com.br';
@@ -192,7 +193,7 @@ export function buildGastrofoodPixPayload({
  * Classifies HTTP/JSON errors returned by GastroFood `PixCardapioService/IniciarTransacao`
  * into actionable feedback for the AI assistant without EVER requesting customer CPF.
  */
-export function classifyGastrofoodPixError(status, rawText) {
+export function classifyGastrofoodPixError(status, rawText, context = {}) {
   const raw = String(rawText || '');
   let detailMsg = raw;
 
@@ -204,6 +205,19 @@ export function classifyGastrofoodPixError(status, rawText) {
       detailMsg = String(inner?.detail || inner?.title || detailMsg);
     } catch (_) {}
   } catch (_) {}
+
+  StructuredLogger.error({
+    subsystem: SUBSYSTEMS.PIX,
+    code: 'GASTROFOOD_PIX_TRANSACTION_FAILED',
+    message: `[PixPayment] Falha ao iniciar transação PIX automática no GastroFood (HTTP ${status}): ${detailMsg.slice(0, 180)}`,
+    tenantId: context?.tenantId || null,
+    conversationId: context?.conversationId || null,
+    httpStatus: Number(status) || 500,
+    details: {
+      status,
+      detail: detailMsg.slice(0, 300)
+    }
+  });
 
   return {
     sucesso: false,
@@ -561,6 +575,14 @@ export function buildStaticPixBrCode({
 } = {}) {
   const normalizedKey = normalizeStaticPixKey(pixKey, keyType);
   if (!normalizedKey.valid || !normalizedKey.key) {
+    if (String(pixKey || '').trim()) {
+      StructuredLogger.warn({
+        subsystem: SUBSYSTEMS.PIX,
+        code: 'STATIC_PIX_KEY_INVALID',
+        message: '[PixPayment] Chave Pix estática configurada é inválida para geração de BRCode EMV.',
+        details: { keyType: keyType || null }
+      });
+    }
     return '';
   }
 

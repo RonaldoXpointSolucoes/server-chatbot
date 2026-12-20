@@ -151,11 +151,11 @@ router.post(['/', '/send', '/messages/send', '/sendText', '/send-text'], require
                 if (isAuto) {
                     if (!EventProcessor.automationMessagesCache) EventProcessor.automationMessagesCache = new Map();
                     EventProcessor.automationMessagesCache.set(`${instanceId}_${msgResult.key.id}`, true);
-                    setTimeout(() => EventProcessor.automationMessagesCache.delete(`${instanceId}_${msgResult.key.id}`), 300000);
+                    setTimeout(() => EventProcessor.automationMessagesCache.delete(`${instanceId}_${msgResult.key.id}`), 300000).unref?.();
                 } else {
                     if (!EventProcessor.humanMessagesCache) EventProcessor.humanMessagesCache = new Map();
                     EventProcessor.humanMessagesCache.set(`${instanceId}_${msgResult.key.id}`, true);
-                    setTimeout(() => EventProcessor.humanMessagesCache.delete(`${instanceId}_${msgResult.key.id}`), 300000);
+                    setTimeout(() => EventProcessor.humanMessagesCache.delete(`${instanceId}_${msgResult.key.id}`), 300000).unref?.();
                 }
             }
         } catch(e) {}

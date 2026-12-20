@@ -118,15 +118,19 @@ async function getSocketWithRetry(tenantId, instanceId, maxRetries = 1) {
     }
 
     // 3. Tentativa única de obtenção com timeout defensivo adequado (4000ms para permitir handshake suave)
+    let wakeTimer = null;
     try {
         const wakePromise = sessionManager.getSocketOrWake(tenantId, instanceId, false, true);
-        const timeoutPromise = new Promise((_, reject) => 
-            setTimeout(() => reject(new Error('TIMEOUT_SOCKET_WAKE_FASTFAIL')), 4000)
-        );
+        const timeoutPromise = new Promise((_, reject) => {
+            wakeTimer = setTimeout(() => reject(new Error('TIMEOUT_SOCKET_WAKE_FASTFAIL')), 4000);
+            wakeTimer.unref?.();
+        });
         const sock = await Promise.race([wakePromise, timeoutPromise]);
         if (sock && isSocketOpenFn(sock)) return sock;
     } catch (e) {
         console.log(`[API Gateway] getSocketOrWake rápido para ${instanceId}: ${e.message}. Delegando para outbox resiliente.`);
+    } finally {
+        if (wakeTimer) clearTimeout(wakeTimer);
     }
 
     return null;
@@ -162,7 +166,7 @@ async function markAutomationSent(instanceId, msgResult) {
         const { EventProcessor } = await import('../event-processor/index.js');
         if (EventProcessor?.automationMessagesCache && msgResult?.key?.id) {
             EventProcessor.automationMessagesCache.set(`${instanceId}_${msgResult.key.id}`, true);
-            setTimeout(() => EventProcessor.automationMessagesCache?.delete(`${instanceId}_${msgResult.key.id}`), 300000);
+            setTimeout(() => EventProcessor.automationMessagesCache?.delete(`${instanceId}_${msgResult.key.id}`), 300000).unref?.();
         }
     } catch (e) {}
 }

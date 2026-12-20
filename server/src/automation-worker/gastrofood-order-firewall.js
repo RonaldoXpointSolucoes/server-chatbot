@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import StructuredLogger, { SUBSYSTEMS } from '../telemetry/StructuredLogger.js';
 
 const DEFAULT_GASTROFOOD_TOKEN = 'Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpYXQiOjE1OTgyNzA4NTksImV4cCI6MTg5MzQxMzI1OX0.mhHkRKeJgvfHmKDe4cZFKLAJKUBVplIlB5GJVBMkjQw';
 const BASE_USUARIO_URL = 'https://service.xpointsolucoes.com.br:8443/v6/usuario_2.0';
@@ -1307,7 +1308,16 @@ export async function calculateGastrofoodDeliveryQuote({
                 evaluated = ev;
             }
         }
-    } catch {}
+    } catch (taxaErr) {
+        StructuredLogger.warn({
+            subsystem: SUBSYSTEMS.GASTROFOOD,
+            code: 'GASTROFOOD_XDATA_TAXA_ERROR',
+            message: `[GastrofoodFirewall] Falha na chamada GetTaxaEntrega XData: ${taxaErr?.message || taxaErr}`,
+            tenantId: tenantId || null,
+            conversationId: conversationId || null,
+            details: { storeId: cleanStoreId }
+        });
+    }
 
     // 5. Fallback secundário no /api/txDelivery do Cardápio Digital somente se GetTaxaEntrega falhar na rede
     if (!evaluated) {
@@ -1401,6 +1411,14 @@ export async function calculateGastrofoodDeliveryQuote({
     }
 
     if (!evaluated) {
+        StructuredLogger.warn({
+            subsystem: SUBSYSTEMS.GASTROFOOD,
+            code: 'GASTROFOOD_DELIVERY_QUOTE_UNAVAILABLE',
+            message: `[GastrofoodFirewall] Não foi possível validar o raio/taxa de entrega para a loja ${cleanStoreId}.`,
+            tenantId: tenantId || null,
+            conversationId: conversationId || null,
+            details: { storeId: cleanStoreId, cep, cidade, uf }
+        });
         return {
             ok: false,
             dentroDoRaio: false,
@@ -1635,8 +1653,21 @@ export async function validateGastrofoodCartAvailability({
                         unavailableNames.push(info.name ? `Categoria "${info.name}"` : `Categoria (${info.id})`);
                     }
                 }
+            } else {
+                StructuredLogger.warn({
+                    subsystem: SUBSYSTEMS.GASTROFOOD,
+                    code: 'GASTROFOOD_GROUP_DISPONIBILITY_HTTP_ERROR',
+                    message: `[GastrofoodFirewall] ValidateGroupsByDisponibility retornou HTTP ${res.status}.`,
+                    httpStatus: res.status
+                });
             }
-        } catch {}
+        } catch (grpErr) {
+            StructuredLogger.warn({
+                subsystem: SUBSYSTEMS.GASTROFOOD,
+                code: 'GASTROFOOD_GROUP_DISPONIBILITY_NETWORK_ERROR',
+                message: `[GastrofoodFirewall] Erro de rede em ValidateGroupsByDisponibility: ${grpErr?.message || grpErr}`
+            });
+        }
     }
 
     if (productMap.size > 0) {
@@ -1663,8 +1694,21 @@ export async function validateGastrofoodCartAvailability({
                         unavailableNames.push(label);
                     }
                 }
+            } else {
+                StructuredLogger.warn({
+                    subsystem: SUBSYSTEMS.GASTROFOOD,
+                    code: 'GASTROFOOD_PRODUCT_DISPONIBILITY_HTTP_ERROR',
+                    message: `[GastrofoodFirewall] ValidateProductsByDisponibility retornou HTTP ${res.status}.`,
+                    httpStatus: res.status
+                });
             }
-        } catch {}
+        } catch (prodErr) {
+            StructuredLogger.warn({
+                subsystem: SUBSYSTEMS.GASTROFOOD,
+                code: 'GASTROFOOD_PRODUCT_DISPONIBILITY_NETWORK_ERROR',
+                message: `[GastrofoodFirewall] Erro de rede em ValidateProductsByDisponibility: ${prodErr?.message || prodErr}`
+            });
+        }
     }
 
     return {

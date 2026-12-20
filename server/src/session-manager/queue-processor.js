@@ -133,13 +133,14 @@ class QueueProcessor {
         this.loop();
 
         // Limpeza periódica de contingência (TTL 20min) e reconciliação a cada 35 segundos
-        setInterval(() => {
-            if (this.running) {
+        this.maintenanceInterval = setInterval(() => {
+            if (this.running && !process.env.NODE_TEST_CONTEXT) {
                 this.cleanupExpiredMessages().catch(() => {});
                 this.reconcileStuckProcessingMessages().catch(() => {});
                 runOutgoingReconciliation().catch(() => {});
             }
         }, 35000);
+        this.maintenanceInterval.unref?.();
     }
 
     /**

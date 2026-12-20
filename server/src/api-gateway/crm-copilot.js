@@ -1,6 +1,8 @@
 import express from 'express';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { supabase as defaultSupabase, resolveTargetJid } from '../supabase.js';
+import { verifyTenantOrAdminRequest } from './auth-guard.js';
+import StructuredLogger, { SUBSYSTEMS } from '../telemetry/StructuredLogger.js';
 import { pipeline } from '../embeddings/pipeline.js';
 import sessionManager from '../session-manager/index.js';
 import AutomationWorker from '../automation-worker/agent.js';
@@ -623,7 +625,7 @@ async function composeOperatorGuidedCustomerMessage({
     const companyName = company?.name || company?.settings?.nome_ia || 'Restaurante';
     const formattedChat = (Array.isArray(recentMessages) ? recentMessages : [])
       .slice(-10)
-      .map((m) => `[${m.sender_type || m.direction || 'msg'}]: ${String(m.text_content || '').slice(0, 300)}`)
+      .map((m) => `[${m.sender_type || m.direction || 'msg'}]: ${String(m.text_content || m.transcription || `[${m.message_type || 'mídia'}]`).slice(0, 300)}`)
       .join('\n');
 
     const prompt = `Você é a **Luna**, assistente virtual oficial de atendimento via WhatsApp do estabelecimento "${companyName}"${routedBot?.name ? ` (${routedBot.name})` : ''}.
@@ -683,7 +685,7 @@ async function planCrmCopilotActionsWithGemini({
 
     const formattedChat = (Array.isArray(recentMessages) ? recentMessages : [])
       .slice(-20)
-      .map((m) => `[${m.sender_type || 'msg'}]: ${String(m.text_content || '').slice(0, 350)}`)
+      .map((m) => `[${m.sender_type || 'msg'}]: ${String(m.text_content || m.transcription || `[${m.message_type || 'mídia'}]`).slice(0, 350)}`)
       .join('\n');
 
     const formattedNotes = (Array.isArray(recentNotes) ? recentNotes : [])
@@ -946,7 +948,7 @@ async function defaultResumePausedAttendance({
     supabase.from('whatsapp_instances').select('settings').eq('id', instanceId).maybeSingle(),
     supabase
       .from('messages')
-      .select('id, text_content, sender_type, direction, timestamp')
+      .select('id, text_content, sender_type, direction, timestamp, message_type, media_url, transcription')
       .eq('tenant_id', tenantId)
       .eq('conversation_id', conversation.id)
       .neq('sender_type', 'system')
@@ -1220,13 +1222,23 @@ export async function executeCrmCopilotInteraction({
     const conversation = convRes?.data || null;
     let recentMessages = [];
     if (conversation?.id) {
-      const { data: msgs } = await supabase
+      const { data: msgs, error: msgErr } = await supabase
         .from('messages')
-        .select('id, sender_type, direction, text_content, timestamp, media_type')
+        .select('id, sender_type, direction, text_content, timestamp, message_type, media_url, transcription')
         .eq('tenant_id', tenantId)
         .eq('conversation_id', conversation.id)
         .order('timestamp', { ascending: false })
         .limit(25);
+      if (msgErr) {
+        StructuredLogger.error({
+          subsystem: SUBSYSTEMS.AUTOMATION_AI,
+          code: 'CRM_COPILOT_MESSAGES_QUERY_ERROR',
+          message: `[CrmCopilot] Falha ao carregar histórico de mensagens da conversa ${conversation.id}: ${msgErr.message || msgErr}`,
+          tenantId,
+          conversationId: conversation.id,
+          details: { error: msgErr.message || String(msgErr), pgCode: msgErr.code || null }
+        });
+      }
       recentMessages = (Array.isArray(msgs) ? msgs : []).reverse();
     }
 
@@ -1486,6 +1498,12 @@ export function createCrmCopilotRouter({ supabase = defaultSupabase, deps = {} }
         return res.status(400).json({ ok: false, error: 'tenantId e contactId são obrigatórios.' });
       }
 
+      await verifyTenantOrAdminRequest({
+        req,
+        targetTenantId: tenantId,
+        supabaseClient: supabase
+      });
+
       const result = await executeCrmCopilotInteraction({
         supabase,
         tenantId,
@@ -1501,8 +1519,16 @@ export function createCrmCopilotRouter({ supabase = defaultSupabase, deps = {} }
 
       return res.json(result);
     } catch (err) {
-      console.error('[CrmCopilot API] Erro em /interact:', err?.message || err);
-      return res.status(500).json({
+      const status = Number(err?.status) || 500;
+      if (status >= 500) {
+        StructuredLogger.error({
+          subsystem: SUBSYSTEMS.AUTOMATION_AI,
+          code: 'CRM_COPILOT_INTERACT_ERROR',
+          message: `[CrmCopilot API] Erro em /interact: ${err?.message || err}`,
+          tenantId: req.headers['x-tenant-id'] || req.body?.tenantId || null
+        });
+      }
+      return res.status(status).json({
         ok: false,
         error: err?.message || 'Erro interno ao processar comando no Copiloto CRM.'
       });

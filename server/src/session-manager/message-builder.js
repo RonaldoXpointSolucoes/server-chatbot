@@ -1,27 +1,80 @@
 /**
  * Builder centralizado de mensagens WhatsApp (Baileys) para o SaaS ChatBoot.
- * 
+ *
  * Regras de Negócio:
  * - 'TUTORIAL': Vídeo MP4 + Caption (texto da resposta pronta) + gifPlayback: true em mensagem única.
  * - 'STANDARD': Mídia convencional (imagem, áudio PTT/música, vídeo normal, documento) ou texto puro.
+ * - Suporte seguro a `<img src="...">` e Data URIs `data:<mime>;base64,...` (decodificados para `Buffer`
+ *   em memória para impedir erros `ENAMETOOLONG` do `fs.open` do Baileys).
  */
 
-/**
- * Constrói o objeto de mensagem Baileys adequado para o tipo de resposta/mídia.
- * 
- * @param {Object} params
- * @param {string} [params.messageType='text'] - 'text' | 'media' | 'image' | 'video' | 'audio' | 'document'
- * @param {string} [params.text=''] - Texto principal da mensagem
- * @param {string} [params.caption=''] - Legenda da mídia
- * @param {string} [params.mediaUrl=null] - URL pública da mídia
- * @param {string} [params.mimetype=null] - MIME type explícito
- * @param {string} [params.fileName=null] - Nome do arquivo para exibição
- * @param {'STANDARD' | 'TUTORIAL'} [params.responseType='STANDARD'] - Tipo da resposta pronta
- * @param {boolean} [params.ptt=false] - Se o áudio deve ser enviado como Push-to-Talk (gravado na hora)
- * @param {boolean} [params.forceDocument=false] - Se a mídia deve ser forçada como documento (ex: arquivos > limite)
- * @returns {Object} Payload formatado para sock.sendMessage(jid, payload)
- */
 const VIDEO_EXTENSIONS_RE = /\.(mp4|3gp|mov|webm|avi|m4v|mkv)$/i;
+const HTML_IMG_SRC_RE = /<img\b[^>]*?\bsrc=["']([^"']+)["'][^>]*>/i;
+const DATA_URI_BASE64_RE = /^data:([^;,]+)?(?:;[^;,=]+=[^;,]+)*;base64,([\s\S]+)$/i;
+
+/**
+ * Desempacota `<img src="...">` caso tenha sido passado em `mediaUrl` e detecta Data URIs `base64`.
+ */
+export function unwrapAndParseMediaInput(rawMediaUrl) {
+    if (Buffer.isBuffer(rawMediaUrl)) {
+        return { isBuffer: true, buffer: rawMediaUrl, url: null, inferredMime: null };
+    }
+    if (typeof rawMediaUrl !== 'string') {
+        return { isBuffer: false, buffer: null, url: rawMediaUrl || null, inferredMime: null };
+    }
+
+    let cleaned = rawMediaUrl.trim();
+    if (!cleaned) {
+        return { isBuffer: false, buffer: null, url: null, inferredMime: null };
+    }
+
+    const imgMatch = cleaned.match(HTML_IMG_SRC_RE);
+    if (imgMatch && imgMatch[1]) {
+        cleaned = imgMatch[1].trim();
+    }
+
+    const dataMatch = cleaned.match(DATA_URI_BASE64_RE);
+    if (dataMatch) {
+        const inferredMime = String(dataMatch[1] || 'application/octet-stream').trim().toLowerCase();
+        const b64 = String(dataMatch[2] || '').replace(/\s+/g, '');
+        const buffer = Buffer.from(b64, 'base64');
+        return {
+            isBuffer: true,
+            buffer,
+            url: null,
+            inferredMime
+        };
+    }
+
+    return {
+        isBuffer: false,
+        buffer: null,
+        url: cleaned,
+        inferredMime: null
+    };
+}
+
+function inferExtensionFromMime(mime = '') {
+    const lower = String(mime || '').toLowerCase().split(';')[0].trim();
+    switch (lower) {
+        case 'image/png': return 'png';
+        case 'image/webp': return 'webp';
+        case 'image/gif': return 'gif';
+        case 'image/jpeg':
+        case 'image/jpg': return 'jpg';
+        case 'video/mp4': return 'mp4';
+        case 'video/webm': return 'webm';
+        case 'video/3gpp': return '3gp';
+        case 'audio/ogg': return 'ogg';
+        case 'audio/mpeg':
+        case 'audio/mp3': return 'mp3';
+        case 'audio/wav': return 'wav';
+        case 'audio/mp4':
+        case 'audio/aac': return 'm4a';
+        case 'application/pdf': return 'pdf';
+        default: return 'bin';
+    }
+}
 
 /**
  * Normaliza MIME types de vídeos vindos de iPhone (.MOV / video/quicktime) ou sem MIME
@@ -52,6 +105,7 @@ export function resolveOutboxSendTimeoutMs(msg = {}) {
         msgType === 'video' ||
         explicitType === 'video' ||
         mime.startsWith('video/') ||
+        /^data:video\//i.test(rawUrl) ||
         /\.(mp4|3gp|mov|webm|avi|m4v|mkv)(\?|$)/i.test(rawUrl);
     return isVideo ? 180000 : 60000;
 }
@@ -70,21 +124,23 @@ export function buildWhatsAppMessage({
     forceDocument = false
 }) {
     const finalCaption = caption || text || '';
+    const parsedMedia = unwrapAndParseMediaInput(mediaUrl);
+    const hasMedia = parsedMedia.isBuffer || Boolean(parsedMedia.url);
+    const effectiveMime = mimetype || parsedMedia.inferredMime || null;
+    const mediaSource = parsedMedia.isBuffer ? parsedMedia.buffer : { url: parsedMedia.url };
 
     // ==========================================
     // 1. TIPO TUTORIAL (Vídeo + Caption + gifPlayback)
     // ==========================================
     if (responseType === 'TUTORIAL') {
-        if (!mediaUrl) {
+        if (!hasMedia) {
             throw new Error('Resposta pronta do tipo TUTORIAL precisa possuir uma URL de vídeo válida.');
         }
 
         return {
-            video: {
-                url: mediaUrl
-            },
+            video: mediaSource,
             caption: finalCaption,
-            mimetype: mimetype || 'video/mp4',
+            mimetype: effectiveMime || 'video/mp4',
             gifPlayback: true
         };
     }
@@ -92,27 +148,40 @@ export function buildWhatsAppMessage({
     // ==========================================
     // 2. MENSAGEM DE TEXTO SIMPLES
     // ==========================================
-    if ((messageType === 'text' || !mediaUrl) && !mediaUrl) {
+    if (!hasMedia) {
         return {
             text: finalCaption
         };
     }
 
     // ==========================================
-    // 3. MÍDIA STANDARD (Convencional)
+    // 3. MÍDIA STANDARD (Convencional ou Data URI Buffer)
     // ==========================================
     let pathname = '';
-    try {
-        pathname = new URL(mediaUrl).pathname;
-    } catch (e) {
-        pathname = mediaUrl || '';
+    if (!parsedMedia.isBuffer && parsedMedia.url) {
+        try {
+            pathname = new URL(parsedMedia.url).pathname;
+        } catch {
+            pathname = parsedMedia.url || '';
+        }
     }
 
-    const isImage = messageType === 'image' || Boolean(pathname.match(/\.(jpeg|jpg|gif|png|webp)$/i));
-    const isVideo = messageType === 'video' || Boolean(pathname.match(VIDEO_EXTENSIONS_RE));
-    const isAudio = messageType === 'audio' || Boolean(pathname.match(/\.(mp3|ogg|wav|m4a|aac)$/i)) || mediaUrl.includes('audio');
+    const lowerMime = String(effectiveMime || '').toLowerCase();
+    const isImage =
+        messageType === 'image' ||
+        lowerMime.startsWith('image/') ||
+        Boolean(pathname.match(/\.(jpeg|jpg|gif|png|webp)$/i));
+    const isVideo =
+        messageType === 'video' ||
+        lowerMime.startsWith('video/') ||
+        Boolean(pathname.match(VIDEO_EXTENSIONS_RE));
+    const isAudio =
+        messageType === 'audio' ||
+        lowerMime.startsWith('audio/') ||
+        Boolean(pathname.match(/\.(mp3|ogg|wav|m4a|aac)$/i)) ||
+        (!parsedMedia.isBuffer && Boolean(parsedMedia.url && parsedMedia.url.includes('audio')));
 
-    let cleanFileName = fileName || pathname.split('/').pop()?.split('?')[0] || '';
+    let cleanFileName = fileName || (pathname ? pathname.split('/').pop()?.split('?')[0] : '') || '';
     if (cleanFileName.includes('_')) {
         const parts = cleanFileName.split('_');
         if (parts.length > 1 && /^\d+$/.test(parts[0])) {
@@ -150,27 +219,30 @@ export function buildWhatsAppMessage({
                 return 'video/mp4';
             case 'webm': return 'video/webm';
             case '3gp': return 'video/3gpp';
-            default: return mimetype || 'application/octet-stream';
+            default: return effectiveMime || 'application/octet-stream';
         }
     };
 
     const mediaPayload = {};
 
     if (forceDocument) {
-        mediaPayload.document = { url: mediaUrl };
-        if (isVideo) mediaPayload.mimetype = 'video/mp4';
-        else if (isImage) mediaPayload.mimetype = 'image/jpeg';
-        else if (isAudio) mediaPayload.mimetype = 'audio/ogg';
-        else mediaPayload.mimetype = mimetype || getMimeTypeFromFileName(cleanFileName);
+        mediaPayload.document = mediaSource;
+        if (isVideo) mediaPayload.mimetype = effectiveMime || 'video/mp4';
+        else if (isImage) mediaPayload.mimetype = effectiveMime || 'image/jpeg';
+        else if (isAudio) mediaPayload.mimetype = effectiveMime || 'audio/ogg';
+        else mediaPayload.mimetype = effectiveMime || getMimeTypeFromFileName(cleanFileName);
 
-        mediaPayload.fileName = cleanFileName || (isVideo ? 'video.mp4' : isImage ? 'image.jpg' : isAudio ? 'audio.ogg' : 'documento');
+        const inferredExt = inferExtensionFromMime(mediaPayload.mimetype);
+        mediaPayload.fileName =
+            cleanFileName ||
+            (isVideo ? 'video.mp4' : isImage ? `image.${inferredExt === 'bin' ? 'jpg' : inferredExt}` : isAudio ? 'audio.ogg' : `documento.${inferredExt}`);
     } else if (isImage) {
-        mediaPayload.image = { url: mediaUrl };
-        mediaPayload.mimetype = mimetype || 'image/jpeg';
+        mediaPayload.image = mediaSource;
+        mediaPayload.mimetype = effectiveMime || 'image/jpeg';
         if (viewOnce) mediaPayload.viewOnce = true;
     } else if (isVideo) {
-        mediaPayload.video = { url: mediaUrl };
-        mediaPayload.mimetype = normalizeOutgoingVideoMime(mimetype, cleanFileName);
+        mediaPayload.video = mediaSource;
+        mediaPayload.mimetype = normalizeOutgoingVideoMime(effectiveMime, cleanFileName);
         if (ptv) {
             mediaPayload.ptv = true;
         } else {
@@ -178,14 +250,18 @@ export function buildWhatsAppMessage({
         }
         if (viewOnce) mediaPayload.viewOnce = true;
     } else if (isAudio) {
-        mediaPayload.audio = { url: mediaUrl };
-        mediaPayload.mimetype = mimetype || 'audio/ogg; codecs=opus';
-        mediaPayload.ptt = ptt || mediaUrl.includes('ptt') || mediaUrl.includes('audio');
+        mediaPayload.audio = mediaSource;
+        mediaPayload.mimetype = effectiveMime || 'audio/ogg; codecs=opus';
+        mediaPayload.ptt =
+            ptt ||
+            (!parsedMedia.isBuffer &&
+                Boolean(parsedMedia.url && (parsedMedia.url.includes('ptt') || parsedMedia.url.includes('audio'))));
         if (viewOnce) mediaPayload.viewOnce = true;
     } else {
-        mediaPayload.document = { url: mediaUrl };
-        mediaPayload.mimetype = mimetype || getMimeTypeFromFileName(cleanFileName);
-        mediaPayload.fileName = cleanFileName || 'documento';
+        mediaPayload.document = mediaSource;
+        mediaPayload.mimetype = effectiveMime || getMimeTypeFromFileName(cleanFileName);
+        const ext = inferExtensionFromMime(mediaPayload.mimetype);
+        mediaPayload.fileName = cleanFileName || (ext !== 'bin' ? `documento.${ext}` : 'documento');
     }
 
     if (finalCaption && !ptv) {

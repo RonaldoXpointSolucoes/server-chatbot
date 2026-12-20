@@ -1,588 +1,790 @@
 import express from 'express';
-import { supabase } from './supabase.js';
+import { supabase as defaultSupabase } from './supabase.js';
+import {
+  SUBSYSTEMS,
+  isSignalSessionDumpFastPath,
+  isExternalClientPollingFault,
+  shouldSuppressLogNoise,
+  inferSubsystem,
+  inferErrorCode,
+  sanitizeTelemetryDetails
+} from './telemetry/noisePolicy.js';
+import { verifyTenantOrAdminRequest } from './api-gateway/auth-guard.js';
 
 const MAX_LOGS = 200;
-const MAX_ERRORS = 100;
-const logBuffer = [];
+const MAX_ERRORS = 120;
+const MAX_GASTROFOOD_LOGS = 100;
+export const RECENT_LOG_DEDUP_MS = 15000;
+
+export const logBuffer = [];
 export const errorBuffer = [];
 const gastrofoodBuffer = [];
-const MAX_GASTROFOOD_LOGS = 100;
-const RECENT_LOG_DEDUP_MS = 15000;
 const recentPersistedLogCache = new Map();
-const EXTERNAL_CLIENT_POLLING_FAULT_TAGS = [
-  '[INSTANCE_DISCONNECTED]',
-  '[INSTANCE_NOT_FOUND]',
-  '[ROUTE_NOT_FOUND]',
-  '[INVALID_APIKEY]',
-  '[APIKEY_STRIPPED_OR_MISSING]',
-  '[WHATSAPP_NUMBER_NOT_REGISTERED]',
-  '[INVALID_TARGET_NUMBER]'
-];
+const recentErrorFingerprintMap = new Map();
 
-function isExternalClientPollingFault(text = '') {
-  if (!text.includes('[API Gateway] [ClientFault]')) return false;
-  return EXTERNAL_CLIENT_POLLING_FAULT_TAGS.some((tag) => text.includes(tag));
-}
 let clients = [];
-
-const router = express.Router();
-
-function broadcast(logEntry) {
-  clients.forEach(client => {
-    // Escreve os eventos no padrao SSE
-    client.res.write(`data: ${JSON.stringify(logEntry)}\n\n`);
-  });
-}
 
 const APP_ENV = (process.env.APP_ENV || 'production').toUpperCase();
 const APP_NODE = process.env.APP_NODE || (APP_ENV === 'ALPHA' ? 'ALFA-A' : 'PROD-C');
-const ORIGINAL_SUPABASE_FROM = supabase?.from;
-const IS_NODE_TEST_RUNNER = Boolean(process.env.NODE_TEST_CONTEXT) || (Array.isArray(process.execArgv) && process.execArgv.includes('--test'));
+const ORIGINAL_SUPABASE_FROM = defaultSupabase?.from;
+const IS_NODE_TEST_RUNNER =
+  Boolean(process.env.NODE_TEST_CONTEXT) ||
+  (Array.isArray(process.execArgv) && process.execArgv.includes('--test'));
+
+const rawConsole = {
+  log: console.log.bind(console),
+  info: console.info.bind(console),
+  warn: console.warn.bind(console),
+  error: console.error.bind(console)
+};
+
+function broadcast(logEntry) {
+  for (const client of clients) {
+    try {
+      client.res.write(`data: ${JSON.stringify(logEntry)}\n\n`);
+    } catch (_) {}
+  }
+}
+
+function normalizeMessageForFingerprint(msg = '') {
+  return String(msg || '')
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<UUID>')
+    .replace(/\b\d{10,15}\b/g, '<NUM>')
+    .slice(0, 180);
+}
+
+function extractContextIdsFromText(text = '') {
+  const str = String(text || '');
+  const tenantMatch =
+    str.match(/tenantId[:\s="']+([a-f0-9-]{36})/i) ||
+    str.match(/tenant[:\s="']+([a-f0-9-]{36})/i) ||
+    str.match(/company[:\s="']+([a-f0-9-]{36})/i);
+  const instanceMatch =
+    str.match(/instanceId[:\s="']+([a-zA-Z0-9_-]{4,64})/i) ||
+    str.match(/instância\s+([a-zA-Z0-9_-]{4,64})(?:\s+presa|\s+desconectada|\s+offline|:|\.|,|$)/i) ||
+    str.match(/instance[:\s="']+([a-zA-Z0-9_-]{4,64})/i);
+  const convMatch =
+    str.match(/conversationId[:\s="']+([a-f0-9-]{36})/i) ||
+    str.match(/convId[:\s="']+([a-f0-9-]{36})/i);
+
+  return {
+    tenantId: tenantMatch ? tenantMatch[1] : null,
+    instanceId: instanceMatch ? instanceMatch[1].trim() : null,
+    conversationId: convMatch ? convMatch[1] : null
+  };
+}
+
+let isPersistingInternal = false;
 
 /**
- * Persiste erros de forma não-bloqueante no Supabase (system_logs) com proteção anti-flood.
+ * Persiste erros e avisos acionáveis de forma não-bloqueante no Supabase (`system_logs`)
+ * com deduplicação por fingerprint em janela de 15s.
  */
-export async function persistSystemLog({ type = 'Backend Error', message, level = 'error', payload = null, company_id = null, tenant_id = null }) {
+export async function persistSystemLog({
+  type = 'Backend Error',
+  message,
+  level = 'error',
+  payload = null,
+  company_id = null,
+  tenant_id = null,
+  supabaseClient = defaultSupabase
+} = {}) {
   try {
-    if (!supabase) return;
-    // Impede que execuções locais de suítes `node --test` sem mock gravem erros simulados ("Simulated DB outage") no Supabase de produção
-    if (IS_NODE_TEST_RUNNER && supabase.from === ORIGINAL_SUPABASE_FROM) return;
-    const msgStr = typeof message === 'string' ? message : JSON.stringify(message);
-    
-    // Evita loops infinitos de recursão com o próprio Supabase
+    if (!supabaseClient || isPersistingInternal) return;
+    // Evita que suítes `node --test` sem mock gravem erros simulados no banco real
     if (
-      msgStr.toLowerCase().includes('supabase') || 
-      msgStr.toLowerCase().includes('system_logs') || 
-      msgStr.toLowerCase().includes('db.yzbxsxabzncdzuxvlppt')
+      IS_NODE_TEST_RUNNER &&
+      supabaseClient === defaultSupabase &&
+      defaultSupabase?.from === ORIGINAL_SUPABASE_FROM
     ) {
       return;
     }
 
-    // Deduplicação em janela curta para impedir tempestades de INSERTs idênticos em system_logs
-    const normalizedKey = `${level}:${type}:${msgStr.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<UUID>').slice(0, 140)}`;
-    const now = Date.now();
-    const lastInsertedAt = recentPersistedLogCache.get(normalizedKey);
-    if (lastInsertedAt && (now - lastInsertedAt < RECENT_LOG_DEDUP_MS)) {
+    const msgStr = typeof message === 'string' ? message : JSON.stringify(message ?? '');
+    if (!msgStr) return;
+
+    // Previne apenas auto-recursão da própria tabela `system_logs` (NUNCA bloquear erros reais do Supabase/PostgREST!)
+    const lowerMsg = msgStr.toLowerCase();
+    if (lowerMsg.includes('system_logs')) {
       return;
     }
-    recentPersistedLogCache.set(normalizedKey, now);
+
+    const subsystem = payload?.subsystem || inferSubsystem(msgStr);
+    const code = payload?.code || inferErrorCode(msgStr);
+    const effectiveTenant = tenant_id || company_id || payload?.tenantId || null;
+
+    const normalizedKey = `${level}:${subsystem}:${code || ''}:${effectiveTenant || ''}:${normalizeMessageForFingerprint(msgStr)}`;
+    const now = Date.now();
+    const prevEntry = recentPersistedLogCache.get(normalizedKey);
+    if (prevEntry && now - prevEntry.ts < RECENT_LOG_DEDUP_MS) {
+      prevEntry.count += 1;
+      return;
+    }
+    recentPersistedLogCache.set(normalizedKey, { ts: now, count: 1 });
     if (recentPersistedLogCache.size > 500) {
-      for (const [k, ts] of recentPersistedLogCache.entries()) {
-        if (now - ts > RECENT_LOG_DEDUP_MS * 2) {
+      for (const [k, entry] of recentPersistedLogCache.entries()) {
+        if (now - entry.ts > RECENT_LOG_DEDUP_MS * 2) {
           recentPersistedLogCache.delete(k);
         }
       }
     }
 
-    const logPayload = payload || {};
-    if (!logPayload.environment) {
-      logPayload.environment = APP_ENV;
-    }
-    if (!logPayload.node) {
-      logPayload.node = APP_NODE;
-    }
+    const logPayload = {
+      ...(payload && typeof payload === 'object' ? sanitizeTelemetryDetails(payload) : {}),
+      subsystem,
+      ...(code ? { code } : {}),
+      environment: payload?.environment || APP_ENV,
+      node: payload?.node || payload?.nodeId || APP_NODE
+    };
 
-    supabase.from('system_logs').insert([{
-      type: type || 'Backend Error',
-      message: msgStr,
-      level: level || 'error',
-      payload: logPayload,
-      company_id: company_id || tenant_id || null,
-      tenant_id: tenant_id || company_id || null,
-      created_at: new Date().toISOString()
-    }]).then(({ error }) => {
-      if (error && !error.message?.includes('schema cache')) {
-        // Silêncio para evitar loop
-      }
-    }).catch(() => {
-      // Ignora falhas de rede silenciosamente
-    });
-  } catch (err) {
-    // Não-bloqueante
+    isPersistingInternal = true;
+    Promise.resolve(
+      supabaseClient.from('system_logs').insert([
+        {
+          type: type || (level === 'warn' ? 'Backend Warning' : 'Backend Error'),
+          message: msgStr,
+          level: level || 'error',
+          payload: logPayload,
+          company_id: effectiveTenant,
+          tenant_id: effectiveTenant,
+          created_at: new Date().toISOString()
+        }
+      ])
+    )
+      .catch(() => {})
+      .finally(() => {
+        isPersistingInternal = false;
+      });
+  } catch (_) {
+    isPersistingInternal = false;
   }
 }
 
-function interceptConsole() {
-  const originalLog = console.log;
-  const originalError = console.error;
-  const originalWarn = console.warn;
-  const originalInfo = console.info;
+/**
+ * Registra um evento estruturado 360° em `logBuffer`, `errorBuffer` (com dedup 15s + contador `count`),
+ * SSE em tempo real e `system_logs`.
+ */
+export function recordStructuredSystemEvent({
+  level = 'error',
+  subsystem = '',
+  code = null,
+  message = '',
+  tenantId = null,
+  instanceId = null,
+  conversationId = null,
+  traceId = null,
+  httpStatus = null,
+  details = null,
+  requiresAction = null,
+  source = 'backend',
+  emitToConsole = false,
+  supabaseClient = defaultSupabase
+} = {}) {
+  const rawMessage = typeof message === 'string' ? message : JSON.stringify(message ?? '');
+  if (!rawMessage) return null;
 
+  if (
+    shouldSuppressLogNoise({
+      level,
+      message: rawMessage,
+      code,
+      subsystem
+    })
+  ) {
+    if (emitToConsole) {
+      const fn = rawConsole[level] || rawConsole.log;
+      fn(rawMessage);
+    }
+    return null;
+  }
+
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const extracted = extractContextIdsFromText(rawMessage);
+  const resolvedTenantId = tenantId || extracted.tenantId || null;
+  const resolvedInstanceId = instanceId || extracted.instanceId || null;
+  const resolvedConversationId = conversationId || extracted.conversationId || null;
+  const resolvedSubsystem = inferSubsystem(rawMessage, subsystem);
+  const resolvedCode = inferErrorCode(rawMessage, code);
+  const sanitizedDetails = details ? sanitizeTelemetryDetails(details) : null;
+
+  const formattedMessage = rawMessage.startsWith('[')
+    ? rawMessage
+    : `[${APP_ENV}][${APP_NODE}][${resolvedSubsystem}] ${rawMessage}`;
+
+  const lowerText = formattedMessage.toLowerCase();
+  const isTimeout =
+    lowerText.includes('timeout') ||
+    lowerText.includes('3 minutos') ||
+    (resolvedCode && String(resolvedCode).includes('TIMEOUT'));
+  const computedRequiresAction =
+    requiresAction !== null
+      ? Boolean(requiresAction)
+      : Boolean(
+          isTimeout ||
+            lowerText.includes('watchdog') ||
+            lowerText.includes("presa em status 'connecting'") ||
+            lowerText.includes('gateway http lento ou inacessível') ||
+            lowerText.includes('ação requerida') ||
+            lowerText.includes('requires_action') ||
+            resolvedCode === 'WABIZ_FORBIDDEN_NON_BUSINESS' ||
+            resolvedCode === 'GEMINI_API_KEY_INVALID'
+        );
+
+  const entryId = `${now}-${Math.random().toString(36).slice(2, 7)}`;
+  const entry = {
+    type: 'log',
+    id: entryId,
+    timestamp: nowIso,
+    firstSeen: nowIso,
+    lastSeen: nowIso,
+    level,
+    subsystem: resolvedSubsystem,
+    code: resolvedCode,
+    message: formattedMessage,
+    tenantId: resolvedTenantId,
+    tenant_id: resolvedTenantId,
+    company_id: resolvedTenantId,
+    instanceId: resolvedInstanceId,
+    instance_id: resolvedInstanceId,
+    conversationId: resolvedConversationId,
+    conversation_id: resolvedConversationId,
+    nodeId: APP_NODE,
+    environment: APP_ENV,
+    traceId: traceId || null,
+    httpStatus: httpStatus ?? null,
+    requires_action: computedRequiresAction,
+    source,
+    details: sanitizedDetails,
+    count: 1
+  };
+
+  logBuffer.push(entry);
+  if (logBuffer.length > MAX_LOGS) {
+    logBuffer.shift();
+  }
+
+  let broadcastEntry = entry;
+
+  if ((level === 'error' || level === 'warn') && !isExternalClientPollingFault(formattedMessage)) {
+    const fingerprint = `${level}:${resolvedSubsystem}:${resolvedCode || ''}:${resolvedTenantId || ''}:${resolvedInstanceId || ''}:${normalizeMessageForFingerprint(rawMessage)}`;
+    const existing = recentErrorFingerprintMap.get(fingerprint);
+
+    if (existing && now - existing.lastSeenMs < RECENT_LOG_DEDUP_MS && errorBuffer.includes(existing.entry)) {
+      existing.entry.count = (existing.entry.count || 1) + 1;
+      existing.entry.timestamp = nowIso;
+      existing.entry.lastSeen = nowIso;
+      if (sanitizedDetails) {
+        existing.entry.details = sanitizedDetails;
+      }
+      existing.lastSeenMs = now;
+      broadcastEntry = existing.entry;
+    } else {
+      errorBuffer.push(entry);
+      if (errorBuffer.length > MAX_ERRORS) {
+        errorBuffer.shift();
+      }
+      recentErrorFingerprintMap.set(fingerprint, { entry, lastSeenMs: now });
+      if (recentErrorFingerprintMap.size > 400) {
+        for (const [fpKey, fpVal] of recentErrorFingerprintMap.entries()) {
+          if (now - fpVal.lastSeenMs > RECENT_LOG_DEDUP_MS * 2) {
+            recentErrorFingerprintMap.delete(fpKey);
+          }
+        }
+      }
+    }
+
+    persistSystemLog({
+      type: computedRequiresAction
+        ? 'Action Required Error'
+        : level === 'warn'
+        ? 'Backend Warning'
+        : 'Backend Error',
+      message: formattedMessage,
+      level,
+      company_id: resolvedTenantId,
+      tenant_id: resolvedTenantId,
+      supabaseClient,
+      payload: {
+        subsystem: resolvedSubsystem,
+        code: resolvedCode,
+        environment: APP_ENV,
+        node: APP_NODE,
+        nodeId: APP_NODE,
+        tenantId: resolvedTenantId,
+        instanceId: resolvedInstanceId,
+        instance_id: resolvedInstanceId,
+        conversationId: resolvedConversationId,
+        traceId: traceId || null,
+        httpStatus: httpStatus ?? null,
+        requires_action: computedRequiresAction,
+        is_timeout: isTimeout,
+        count: broadcastEntry.count || 1,
+        details: sanitizedDetails
+      }
+    });
+  }
+
+  broadcast(broadcastEntry);
+
+  if (emitToConsole) {
+    const fn =
+      level === 'error'
+        ? rawConsole.error
+        : level === 'warn'
+        ? rawConsole.warn
+        : level === 'info'
+        ? rawConsole.info
+        : rawConsole.log;
+    fn(formattedMessage);
+  }
+
+  return broadcastEntry;
+}
+
+function interceptConsole() {
   function capture(level, originalFn, args) {
-    // Fast-path: Descarta dumps verbosos de chaves criptográficas do libsignal ANTES de JSON.stringify ou util.inspect no Event Loop
     const firstArg = args && args.length > 0 && typeof args[0] === 'string' ? args[0] : '';
-    if (
-        firstArg.includes('Closing session:') ||
-        firstArg.includes('Removing old closed session:') ||
-        firstArg.includes('Closing open session in favor of incoming prekey bundle') ||
-        firstArg.includes('Opening session:')
-    ) {
-        return;
+    if (isSignalSessionDumpFastPath(firstArg)) {
+      return;
     }
 
     let text = '';
     try {
-        text = args.map(a => {
-            if (a instanceof Error) return a.stack || a.message;
-            if (typeof a === 'object' && a !== null) {
-                if (Buffer.isBuffer(a)) return `<Buffer ${a.length} bytes>`;
-                try {
-                    const str = JSON.stringify(a);
-                    return str.length > 2500 ? str.substring(0, 2500) + '... [truncated]' : str;
-                } catch (e) {
-                    return '[Unserializable Object]';
-                }
+      text = args
+        .map((a) => {
+          if (a instanceof Error) return a.stack || a.message;
+          if (typeof a === 'object' && a !== null) {
+            if (Buffer.isBuffer(a)) return `<Buffer ${a.length} bytes>`;
+            try {
+              const str = JSON.stringify(a);
+              return str.length > 2500 ? `${str.substring(0, 2500)}... [truncated]` : str;
+            } catch (_) {
+              return '[Unserializable Object]';
             }
-            return String(a);
-        }).join(' ');
-    } catch(e) {
-        text = '[Non-serializable Object Object]';
-    }
-
-    if (!text.startsWith('[')) {
-        text = `[${APP_ENV}][${APP_NODE}] ${text}`;
-    }
-
-    // Filtro de ruído residual: Ignora estruturas internas do libsignal
-    const isSignalKeyDump = text.includes('Closing session:') ||
-                            text.includes('Removing old closed session:') ||
-                            text.includes('_chains') ||
-                            text.includes('currentRatchet') ||
-                            text.includes('pendingPreKey');
-    if (isSignalKeyDump) {
-        return;
-    }
-
-    if (level === 'warn' && (
-        text.includes('Closing open session in favor of incoming prekey bundle') ||
-        text.includes('socket zumbi') ||
-        text.includes('[History Sync] O WhatsApp não retornou') ||
-        text.includes('[QueueProcessor] Falha de rede temporária ao carregar fila de mensagens') ||
-        text.includes('[QueueProcessor/TTL]') ||
-        text.includes('[Process Safe Guard]') ||
-        text.includes('[AutoRagTrainer]') ||
-        text.includes('[InternalRouting]') ||
-        text.includes('Aviso no upload background de mídia') ||
-        text.includes('mmg.whatsapp.net') ||
-        text.includes('Handshake transitório') ||
-        text.includes('TIMEOUT_SOCKET_WAKE_FASTFAIL') ||
-        text.includes('[SnoozeManager] Conexão com o Supabase indisponível temporariamente') ||
-        text.includes('USync fetch yielded no results') ||
-        text.includes('pending PNs') ||
-        text.includes('Erro de entrega/ack detectado') ||
-        text.includes('Resetando chaves de sessão') ||
-        text.includes('Fast-Path') ||
-        text.includes('SessionManager - Antiban') ||
-        text.includes('Caixa FoodNext não está conectada') ||
-        text.includes('Falha 404: Instância') ||
-        text.includes('Chave de API Gemini personalizada ignorada') || text.includes('[SessionManager/AuthQueue]') || text.includes('Aviso no DB Fallback') || text.includes('Aviso transitório no DB Fallback') || text.includes('Oscilação no DB Fallback') || text.includes('failed to sync regular_') || text.includes('invalid wire type') || text.includes('[Supabase Node CircuitBreaker]') || text.includes('Aviso ao gravar wa_incoming_messages') || text.includes('Contato não validado no banco') || text.includes('Inserção de novos contatos em lote') ||
-        (text.includes('[WaCalls Listener]') && (text.includes('Contato não encontrado') || text.includes('mapeamento LID')))
-    )) {
-        originalFn.apply(console, args);
-        return;
-    }
-
-    // Silencia erros transitórios de CircuitBreaker do gateway Supabase durante janela de 5s de auto-recuperação e aborts de upload pelo cliente
-    const isTransientCircuitBreakerNoise = text.includes('Supabase Node CircuitBreaker') ||
-                                           text.includes('Request aborted') ||
-                                           text.includes('request aborted') ||
-                                           text.includes('make-middleware.js') ||
-                                           text.includes('schema cache') ||
-                                           text.includes('Could not query the database') ||
-                                           text.includes('[QueueProcessor/Loop] Oscilação temporária') ||
-                                           (text.includes('[EventProcessor] Erro ao buscar config da instância') && text.includes('TimeoutError')) ||
-                                           text.includes('Contato não pôde ser inserido nem recuperado: Error: Supabase Node CircuitBreaker') ||
-                                           text.includes('[BatchProcessor] Erro ao buscar instâncias válidas') ||
-                                           text.includes("constava como 'connected' no banco mas está sem") ||
-                                           text.includes('Timeout ao inicializar sessão Baileys para') ||
-                                           text.includes('[SnoozeManager] Erro ao buscar conversas expiradas: TimeoutError') ||
-                                           text.includes('Anti-Spam Ativado para convId') ||
-                                           text.includes('[PushService/ChecklistAlarm] Falha no envio push (400)');
-    if (isTransientCircuitBreakerNoise) {
-        originalFn.apply(console, args);
-        return;
-    }
-
-    // Silencia erros rotineiros de reconexão / descriptografia do protocolo Signal (Baileys Bad MAC) e oscilações keep-alive do DevLogger UI
-    const isBaileysDecryptError = text.includes('Bad MAC') ||
-                                  text.includes('Failed to decrypt message with any known session') ||
-                                  text.includes('Session error:Error: Bad MAC') ||
-                                  text.includes('verifyMAC') ||
-                                  text.includes('Decrypted message with closed session') ||
-                                  text.includes('received error in ack') ||
-                                  text.includes('479') ||
-                                  text.includes('475') ||
-                                  text.includes('USync fetch yielded no results') ||
-                                  text.includes('Own LID session created successfully') ||
-                                  text.includes('sent retry receipt') ||
-                                  text.includes('blocked on missing key') ||
-                                  text.includes('failed to find key') ||
-                                  text.includes('decodeSyncd') ||
-                                  text.includes('Connection Terminated') ||
-                                  text.includes('Connection Closed') ||
-                                  text.includes('Connection was lost') ||
-                                  text.includes('status 428') ||
-                                  text.includes('[QueueProcessor]') ||
-                                  text.includes('error in sending keep alive') ||
-                                  text.includes('keep alive called when WS not open') ||
-                                  (text.includes('[Baileys]') && text.includes('connection errored')) ||
-                                  (text.includes('libsignal') && text.includes('session_cipher'));
-    if (isBaileysDecryptError) {
-        originalFn.apply(console, args);
-        return;
-    }
-
-    // Silencia completamente erros de comunicação com o WaCalls do buffer de erros e da UI (reduz ruído)
-    const isWaCallsConnectionError = text.includes('[WaCalls SSE Proxy Error]') || 
-                                     text.includes('[WaCalls Background Listener Error]') ||
-                                     text.includes('[WaCalls Background Listener]') ||
-                                     text.includes('[WaCalls REST Proxy Error]');
-    if (isWaCallsConnectionError && (text.includes('fetch failed') || text.includes('ECONNREFUSED') || text.includes('Connection refused'))) {
-        // Envia apenas para o stdout do servidor (console Node.js/Docker) sem poluir o painel administrativo da Web
-        originalFn.apply(console, args);
-        return;
-    }
-
-    const logEntry = {
-      type: 'log',
-      id: Date.now().toString() + Math.random().toString(36).substr(2, 5),
-      timestamp: new Date().toISOString(),
-      level,
-      message: text
-    };
-    
-    logBuffer.push(logEntry);
-    if (logBuffer.length > MAX_LOGS) {
-      logBuffer.shift(); // Mantem o buffer num tamanho aceitavel (Custo de RAM)
-    }
-
-    const lowerText = text.toLowerCase();
-    const isExternalAiMediaWarn =
-      level === 'warn' &&
-      (lowerText.includes('[audiotranscriber]') ||
-        lowerText.includes('[imageanalyzer]') ||
-        lowerText.includes('[documentanalyzer]') ||
-        lowerText.includes('[hybridrag] fallback') ||
-        lowerText.includes('gemini_transcription_timeout'));
-    const isTimeout =
-      !isExternalAiMediaWarn &&
-      (lowerText.includes('timeout') || lowerText.includes('3 minutos') || lowerText.includes('migalha erro timeout'));
-    const isActionRequired = isTimeout ||
-      lowerText.includes('watchdog') ||
-      lowerText.includes('presa em status \'connecting\'') ||
-      lowerText.includes('gateway http lento ou inacessível') ||
-      lowerText.includes('erro ao editar mensagem') ||
-      lowerText.includes('ação requerida') ||
-      lowerText.includes('requires_action');
-
-    // Extração automática de tenantId e instanceId para rastreamento
-    const tenantMatch = text.match(/tenant[:\s=]+([a-f0-9\-]{36})/i) || text.match(/company[:\s=]+([a-f0-9\-]{36})/i);
-    const instanceMatch = text.match(/instância\s+([a-zA-Z0-9_\-\s]+?)(?:\s+presa|\s+desconectada|\s+offline|\:|\.|\,|$)/i) ||
-                          text.match(/instanceId[:\s=]+([a-zA-Z0-9_\-]+)/i) ||
-                          text.match(/instance[:\s=]+([a-zA-Z0-9_\-]+)/i);
-    const extractedTenant = tenantMatch ? tenantMatch[1] : null;
-    const extractedInstance = instanceMatch ? instanceMatch[1].trim() : null;
-
-    if ((level === 'error' || level === 'warn') && !isExternalClientPollingFault(text)) {
-      errorBuffer.push({
-        ...logEntry,
-        tenant_id: extractedTenant,
-        instance_id: extractedInstance,
-        requires_action: isActionRequired
-      });
-      if (errorBuffer.length > MAX_ERRORS) errorBuffer.shift();
-
-      if (level === 'error' || isActionRequired) {
-        const errorObj = args.find(a => a instanceof Error);
-        persistSystemLog({
-          type: isActionRequired ? 'Action Required Error' : 'Backend Error',
-          message: text,
-          level: isTimeout ? 'error' : level,
-          company_id: extractedTenant,
-          tenant_id: extractedTenant,
-          payload: {
-            stack_trace: errorObj ? errorObj.stack : null,
-            environment: APP_ENV,
-            node: APP_NODE,
-            requires_action: isActionRequired,
-            instance_id: extractedInstance,
-            is_timeout: isTimeout
           }
-        });
-      }
+          return String(a);
+        })
+        .join(' ');
+    } catch (_) {
+      text = '[Non-serializable Object]';
     }
-    
-    if (text.includes('[Gastrofood API]')) {
+
+    if (shouldSuppressLogNoise({ level, message: text })) {
+      originalFn(...args);
+      return;
+    }
+
+    const formattedText = text.startsWith('[') ? text : `[${APP_ENV}][${APP_NODE}] ${text}`;
+
+    if (formattedText.includes('[Gastrofood API]')) {
+      const ts = new Date().toISOString();
       try {
         const prefix = '[Gastrofood API]';
-        const jsonStr = text.substring(text.indexOf(prefix) + prefix.length).trim();
+        const jsonStr = formattedText.substring(formattedText.indexOf(prefix) + prefix.length).trim();
         const parsed = JSON.parse(jsonStr);
-        const gastroEntry = {
+        gastrofoodBuffer.push({
           id: parsed.id || Math.random().toString(36).substring(2, 9),
-          timestamp: logEntry.timestamp,
+          timestamp: ts,
           ...parsed
-        };
-        gastrofoodBuffer.push(gastroEntry);
-        if (gastrofoodBuffer.length > MAX_GASTROFOOD_LOGS) {
-          gastrofoodBuffer.shift();
-        }
-      } catch (e) {
-        const isErrorMsg = text.includes('"direction":"error"') || text.includes('FAILED') || text.includes(' 500 ') || text.includes(' 400 ');
-        const gastroEntry = {
+        });
+      } catch (_) {
+        const isErrorMsg =
+          formattedText.includes('"direction":"error"') ||
+          formattedText.includes('FAILED') ||
+          formattedText.includes(' 500 ') ||
+          formattedText.includes(' 400 ');
+        gastrofoodBuffer.push({
           id: Math.random().toString(36).substring(2, 9),
-          timestamp: logEntry.timestamp,
+          timestamp: ts,
           type: 'gastrofood_api',
           direction: isErrorMsg ? 'error' : 'info',
           action: 'Gastrofood Call',
-          error: text
-        };
-        gastrofoodBuffer.push(gastroEntry);
-        if (gastrofoodBuffer.length > MAX_GASTROFOOD_LOGS) {
-          gastrofoodBuffer.shift();
-        }
+          error: formattedText
+        });
+      }
+      if (gastrofoodBuffer.length > MAX_GASTROFOOD_LOGS) {
+        gastrofoodBuffer.shift();
       }
     }
-    
-    broadcast(logEntry);
-    originalFn.apply(console, args);
+
+    const errorObj = args.find((a) => a instanceof Error);
+    recordStructuredSystemEvent({
+      level,
+      message: formattedText,
+      details: errorObj ? { stack_trace: errorObj.stack, errorName: errorObj.name } : null,
+      emitToConsole: false
+    });
+
+    originalFn(...args);
   }
 
-  console.log = (...args) => capture('log', originalLog, args);
-  console.info = (...args) => capture('info', originalInfo, args);
-  console.warn = (...args) => capture('warn', originalWarn, args);
-  console.error = (...args) => capture('error', originalError, args);
+  console.log = (...args) => capture('log', rawConsole.log, args);
+  console.info = (...args) => capture('info', rawConsole.info, args);
+  console.warn = (...args) => capture('warn', rawConsole.warn, args);
+  console.error = (...args) => capture('error', rawConsole.error, args);
 }
 
 export function addLog(level, message) {
-  const msgStr = typeof message === 'string' ? message : JSON.stringify(message);
-
-  // Filtra ruídos inofensivos do protocolo Baileys / Signal para evitar alarmes falsos no DevLogger
-  const isRoutineNoise = 
-    msgStr.includes('received error in ack') ||
-    msgStr.includes('error in ack') ||
-    msgStr.includes('479') ||
-    msgStr.includes('475') ||
-    msgStr.includes('Bad MAC') ||
-    msgStr.includes('Closing session:') ||
-    msgStr.includes('Closing session in favor of incoming prekey bundle') ||
-    msgStr.includes('Decrypted message with closed session') ||
-    msgStr.includes('USync fetch yielded no results') ||
-    msgStr.includes('Own LID session created successfully') ||
-    msgStr.includes('sent retry receipt') ||
-    msgStr.includes('PreKeyError') ||
-    msgStr.includes('SessionError') ||
-    msgStr.includes('verifyMAC') ||
-    msgStr.includes('Connection Terminated') ||
-    msgStr.includes('connection errored') ||
-    msgStr.includes('Stream Errored (unknown)') ||
-    msgStr.includes('Caixa FoodNext não está conectada') ||
-    msgStr.includes('Falha 404: Instância') ||
-    msgStr.includes('Chave de API Gemini personalizada ignorada') || msgStr.includes('failed to sync regular_') || msgStr.includes('invalid wire type') || msgStr.includes('[SessionManager/AuthQueue]');
-
-  if (isRoutineNoise) {
-    return;
+  const msgStr = typeof message === 'string' ? message : JSON.stringify(message ?? '');
+  if (shouldSuppressLogNoise({ level, message: msgStr })) {
+    return null;
   }
-  const sanitizedLevel = level;
-
-  const logEntry = {
-    type: 'log',
-    id: Date.now().toString() + Math.random().toString(36).substr(2, 5),
-    timestamp: new Date().toISOString(),
-    level: sanitizedLevel,
-    message: msgStr
-  };
-  logBuffer.push(logEntry);
-  if (logBuffer.length > MAX_LOGS) logBuffer.shift();
-  broadcast(logEntry);
+  return recordStructuredSystemEvent({
+    level,
+    message: msgStr,
+    emitToConsole: false
+  });
 }
 
-// Inicializamos a interceptação global
+export function resetSystemLoggerForTests() {
+  logBuffer.length = 0;
+  errorBuffer.length = 0;
+  gastrofoodBuffer.length = 0;
+  recentPersistedLogCache.clear();
+  recentErrorFingerprintMap.clear();
+}
+
 interceptConsole();
 
-// Ponto de Entrada para o Frontend Ouvir em Tempo Real
-router.get('/stream', (req, res) => {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', '*');
-  // Necessario para funcionar atras de um nginx/proxy sem bufferizar
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders && res.flushHeaders(); 
+function formatDbSystemLogRow(row = {}) {
+  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
+  const tenantId = row.tenant_id || row.company_id || payload.tenantId || null;
+  const instanceId = payload.instanceId || payload.instance_id || null;
+  const conversationId = payload.conversationId || payload.conversation_id || null;
+  const subsystem = inferSubsystem(row.message || '', payload.subsystem || '');
+  const code = inferErrorCode(row.message || '', payload.code || '');
 
-  const clientId = Date.now() + Math.random().toString(36).substr(2, 5);
-  const newClient = { id: clientId, res };
-  clients.push(newClient);
+  return {
+    type: 'log',
+    id: String(row.id || `${row.created_at}-${Math.random().toString(36).slice(2, 6)}`),
+    timestamp: row.created_at || new Date().toISOString(),
+    level: row.level || 'error',
+    subsystem,
+    code,
+    message: row.message || '',
+    tenantId,
+    tenant_id: tenantId,
+    company_id: tenantId,
+    instanceId,
+    instance_id: instanceId,
+    conversationId,
+    conversation_id: conversationId,
+    nodeId: payload.nodeId || payload.node || APP_NODE,
+    environment: payload.environment || APP_ENV,
+    httpStatus: payload.httpStatus ?? null,
+    requires_action: Boolean(payload.requires_action),
+    details: payload.details || payload,
+    count: Number(payload.count) || 1,
+    source: 'system_logs'
+  };
+}
 
-  // Envia logs velhos logo na conexão
-  res.write(`data: ${JSON.stringify({ type: 'init', logs: logBuffer })}\n\n`);
+export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = {}) {
+  const router = express.Router();
 
-  // Heartbeat periódico (a cada 15 segundos) para manter conexão SSE viva atrás de proxies reversos (Traefik/Cloudflare/Nginx)
-  const keepAliveTimer = setInterval(() => {
-    try {
-      res.write(': keepalive\n\n');
-    } catch (e) {
-      clearInterval(keepAliveTimer);
-    }
-  }, 15000);
+  // Ponto de Entrada SSE para o Frontend Ouvir em Tempo Real
+  router.get('/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (res.flushHeaders) res.flushHeaders();
 
-  req.on('close', () => {
-    clearInterval(keepAliveTimer);
-    clients = clients.filter(c => c.id !== clientId);
-  });
-});
+    const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    clients.push({ id: clientId, res });
 
-// Endpoint para alterar o nível de debug do Baileys dinamicamente
-router.post('/level', async (req, res) => {
-  try {
-    const { level } = req.body;
-    if (level === 'trace' || level === 'info') {
-      const sm = await import('./session-manager/index.js');
-      if (sm.default && sm.default.logger) {
-        sm.default.logger.level = level;
-      }
-      res.json({ success: true, level });
-    } else {
-      res.status(400).json({ error: 'Nível inválido. Use "info" ou "trace".' });
-    }
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+    res.write(`data: ${JSON.stringify({ type: 'init', nodeId: APP_NODE, logs: logBuffer })}\n\n`);
 
-// Endpoint para polling de erros (Frontend DevLogger)
-router.get('/recent-errors', (req, res) => {
-  try {
-    const since = req.query.since;
-    let newErrors = errorBuffer;
-    if (since) {
-      const sinceTime = parseInt(since, 10);
-      newErrors = errorBuffer.filter(e => new Date(e.timestamp).getTime() > sinceTime);
-    }
-    res.json({ success: true, errors: newErrors });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Endpoint para polling de logs da API Gastrofood
-router.get('/gastrofood', (req, res) => {
-  try {
-    const since = req.query.since;
-    let logs = gastrofoodBuffer;
-    if (since && since !== '0') {
-      const sinceTime = parseInt(since, 10);
-      logs = gastrofoodBuffer.filter(e => new Date(e.timestamp).getTime() > sinceTime);
-    }
-    res.json({ success: true, logs });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Endpoint para limpar os logs da API Gastrofood de forma definitiva
-router.delete('/gastrofood', (req, res) => {
-  try {
-    gastrofoodBuffer.length = 0;
-    
-    // Filtra e remove os logs do Gastrofood de logBuffer e errorBuffer
-    for (let i = logBuffer.length - 1; i >= 0; i--) {
-      if (logBuffer[i] && logBuffer[i].message && logBuffer[i].message.includes('[Gastrofood API]')) {
-        logBuffer.splice(i, 1);
-      }
-    }
-    for (let i = errorBuffer.length - 1; i >= 0; i--) {
-      if (errorBuffer[i] && errorBuffer[i].message && errorBuffer[i].message.includes('[Gastrofood API]')) {
-        errorBuffer.splice(i, 1);
-      }
-    }
-
-    res.json({ success: true, message: 'Logs excluídos de forma definitiva.' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Endpoint para obter todos os logs recentes (diagnóstico avançado)
-router.get('/all', async (req, res) => {
-  try {
-    if (logBuffer.length >= 25) {
-      return res.json({ success: true, logs: logBuffer });
-    }
-    // Se o buffer local tiver poucos logs (ex: após reboot recente), complementa com logs do Supabase
-    if (supabase) {
+    const keepAliveTimer = setInterval(() => {
       try {
-        const { data: dbLogs } = await supabase
-          .from('system_logs')
-          .select('id, created_at, level, message, type')
-          .order('created_at', { ascending: false })
-          .limit(80);
-
-        if (dbLogs && dbLogs.length > 0) {
-          const dbFormatted = dbLogs.reverse().map(l => ({
-            id: String(l.id),
-            timestamp: l.created_at,
-            level: l.level || 'info',
-            message: l.type && l.type !== 'Backend Error' ? `[${l.type}] ${l.message}` : l.message,
-            source: 'supabase'
-          }));
-          const existingSigs = new Set(logBuffer.map(b => `${b.level}:${b.message}`));
-          const merged = [...dbFormatted.filter(d => !existingSigs.has(`${d.level}:${d.message}`)), ...logBuffer];
-          return res.json({ success: true, logs: merged.slice(-200) });
-        }
-      } catch (dbErr) {
-        // Fallback silencioso para logBuffer
+        res.write(': keepalive\n\n');
+      } catch (_) {
+        clearInterval(keepAliveTimer);
       }
-    }
-    res.json({ success: true, logs: logBuffer });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+    }, 15000);
+    keepAliveTimer.unref?.();
 
-// Endpoint para recepção e centralização de erros do Frontend e Serviços Externos
-router.post('/error', async (req, res) => {
-  try {
-    const { message, stack_trace, context, level = 'error', source = 'frontend', company_id, tenant_id } = req.body;
-    if (!message) {
-      return res.status(400).json({ error: 'Mensagem de erro obrigatória.' });
-    }
-
-    const payload = {
-      stack_trace: stack_trace || null,
-      context: context || {},
-      source: source || 'frontend',
-      environment: APP_ENV,
-      node: APP_NODE
-    };
-
-    const logEntry = {
-      type: 'log',
-      id: Date.now().toString() + Math.random().toString(36).substr(2, 5),
-      timestamp: new Date().toISOString(),
-      level: level === 'warn' ? 'warn' : 'error',
-      message: `[${(source || 'FRONTEND').toUpperCase()}] ${message}`
-    };
-    logBuffer.push(logEntry);
-    if (logBuffer.length > MAX_LOGS) logBuffer.shift();
-    if ((level === 'error' || level === 'warn') && !isExternalClientPollingFault(logEntry.message)) {
-      errorBuffer.push(logEntry);
-      if (errorBuffer.length > MAX_ERRORS) errorBuffer.shift();
-    }
-    broadcast(logEntry);
-
-    persistSystemLog({
-      type: `${source === 'frontend' ? 'Frontend' : 'Backend'} Error`,
-      message,
-      level,
-      payload,
-      company_id: company_id || tenant_id || context?.tenantId || null
+    req.on('close', () => {
+      clearInterval(keepAliveTimer);
+      clients = clients.filter((c) => c.id !== clientId);
     });
+  });
 
-    res.status(200).json({ success: true, message: 'Erro registrado com sucesso no sistema centralizado.' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+  // Endpoint para alterar o nível de debug do Baileys dinamicamente
+  router.post('/level', async (req, res) => {
+    try {
+      const { level } = req.body || {};
+      if (level === 'trace' || level === 'info') {
+        const sm = await import('./session-manager/index.js');
+        if (sm.default?.logger) {
+          sm.default.logger.level = level;
+        }
+        return res.json({ success: true, level });
+      }
+      return res.status(400).json({ error: 'Nível inválido. Use "info" ou "trace".' });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
 
-export default router;
+  // Endpoint leve para polling contínuo de erros/avisos acionáveis (Frontend DevLogger)
+  router.get('/recent-errors', (req, res) => {
+    try {
+      const since = req.query.since;
+      const tenantFilter = String(req.query.tenantId || '').trim();
+      const limit = Math.min(200, Math.max(1, parseInt(String(req.query.limit || MAX_ERRORS), 10) || MAX_ERRORS));
+
+      let items = [...errorBuffer];
+      if (since) {
+        const sinceTime = parseInt(String(since), 10);
+        if (Number.isFinite(sinceTime) && sinceTime > 0) {
+          items = items.filter((e) => new Date(e.timestamp).getTime() > sinceTime);
+        }
+      }
+      if (tenantFilter) {
+        items = items.filter(
+          (e) => !e.tenantId || e.tenantId === tenantFilter || e.tenant_id === tenantFilter
+        );
+      }
+
+      return res.json({
+        ok: true,
+        success: true,
+        nodeId: APP_NODE,
+        environment: APP_ENV,
+        errors: items.slice(-limit)
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  /**
+   * Endpoint autenticado 360° (`GET /api/v1/system/logs/recent?tenantId=...&limit=100`):
+   * Lê `system_logs` via service-role (contornando ausência de JWT Supabase no cliente) e mescla com `errorBuffer`.
+   */
+  router.get('/recent', async (req, res) => {
+    try {
+      const requestedTenantId = String(
+        req.query.tenantId || req.headers['x-tenant-id'] || ''
+      ).trim();
+      const safeLimit = Math.min(250, Math.max(1, parseInt(String(req.query.limit || '100'), 10) || 100));
+      const sinceMs = req.query.since ? parseInt(String(req.query.since), 10) : 0;
+
+      const auth = await verifyTenantOrAdminRequest({
+        req,
+        targetTenantId: requestedTenantId,
+        supabaseClient,
+        allowAdminWithoutTenant: true
+      });
+
+      const effectiveTenantId = requestedTenantId || auth.tenantId || '';
+      const isGlobalSuperAdmin = Boolean(auth.isSuperAdmin);
+
+      // 1) In-memory `errorBuffer` filtered by tenant scope
+      const memEntries = errorBuffer.filter((e) => {
+        if (sinceMs > 0 && new Date(e.timestamp).getTime() <= sinceMs) return false;
+        const entryTenant = e.tenantId || e.tenant_id || e.company_id || null;
+        if (!effectiveTenantId && isGlobalSuperAdmin) return true;
+        if (isGlobalSuperAdmin) {
+          return !entryTenant || entryTenant === effectiveTenantId;
+        }
+        return entryTenant === effectiveTenantId;
+      });
+
+      // 2) Service-role `system_logs` fetch
+      let dbEntries = [];
+      if (supabaseClient?.from) {
+        try {
+          let query = supabaseClient
+            .from('system_logs')
+            .select('id, type, message, level, payload, tenant_id, company_id, created_at')
+            .order('created_at', { ascending: false })
+            .limit(safeLimit);
+
+          if (effectiveTenantId && !isGlobalSuperAdmin) {
+            query = query.or(`tenant_id.eq.${effectiveTenantId},company_id.eq.${effectiveTenantId}`);
+          } else if (effectiveTenantId && isGlobalSuperAdmin) {
+            query = query.or(
+              `tenant_id.eq.${effectiveTenantId},company_id.eq.${effectiveTenantId},tenant_id.is.null`
+            );
+          }
+
+          const { data: rows } = await query;
+          if (Array.isArray(rows)) {
+            dbEntries = rows
+              .map(formatDbSystemLogRow)
+              .filter((item) => !shouldSuppressLogNoise(item))
+              .filter((item) => !(sinceMs > 0 && new Date(item.timestamp).getTime() <= sinceMs));
+          }
+        } catch (_) {}
+      }
+
+      // 3) Deduplicated merge (newest first)
+      const mergedMap = new Map();
+      for (const item of [...memEntries, ...dbEntries]) {
+        const dedupKey = `${item.level}:${item.subsystem || ''}:${item.code || ''}:${item.tenantId || ''}:${normalizeMessageForFingerprint(item.message)}`;
+        const prev = mergedMap.get(dedupKey);
+        if (!prev) {
+          mergedMap.set(dedupKey, { ...item });
+        } else {
+          const itemTime = new Date(item.timestamp).getTime() || 0;
+          const prevTime = new Date(prev.timestamp).getTime() || 0;
+          if (Math.abs(itemTime - prevTime) <= RECENT_LOG_DEDUP_MS) {
+            if (item.source !== 'system_logs' && prev.source === 'system_logs') {
+              mergedMap.set(dedupKey, { ...item, count: Math.max(item.count || 1, prev.count || 1) });
+            } else {
+              prev.count = Math.max(prev.count || 1, item.count || 1);
+            }
+          } else {
+            mergedMap.set(`${dedupKey}:${item.id}`, { ...item });
+          }
+        }
+      }
+
+      const merged = Array.from(mergedMap.values())
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+        .slice(0, safeLimit);
+
+      return res.json({
+        ok: true,
+        success: true,
+        nodeId: APP_NODE,
+        environment: APP_ENV,
+        tenantId: effectiveTenantId || null,
+        logs: merged,
+        errors: merged
+      });
+    } catch (err) {
+      const status = Number(err?.status) || 500;
+      return res.status(status).json({
+        ok: false,
+        error: err?.message || 'Falha ao consultar logs recentes do sistema.'
+      });
+    }
+  });
+
+  // Endpoint para polling de logs da API Gastrofood
+  router.get('/gastrofood', (req, res) => {
+    try {
+      const since = req.query.since;
+      let logs = gastrofoodBuffer;
+      if (since && since !== '0') {
+        const sinceTime = parseInt(String(since), 10);
+        logs = gastrofoodBuffer.filter((e) => new Date(e.timestamp).getTime() > sinceTime);
+      }
+      return res.json({ success: true, logs });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.delete('/gastrofood', (req, res) => {
+    try {
+      gastrofoodBuffer.length = 0;
+      for (let i = logBuffer.length - 1; i >= 0; i--) {
+        if (logBuffer[i]?.message?.includes('[Gastrofood API]')) {
+          logBuffer.splice(i, 1);
+        }
+      }
+      for (let i = errorBuffer.length - 1; i >= 0; i--) {
+        if (errorBuffer[i]?.message?.includes('[Gastrofood API]')) {
+          errorBuffer.splice(i, 1);
+        }
+      }
+      return res.json({ success: true, message: 'Logs excluídos de forma definitiva.' });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Endpoint para obter todos os logs recentes (ServerLogsTerminal / InstanceLogsModal)
+  router.get('/all', async (req, res) => {
+    try {
+      if (logBuffer.length >= 25) {
+        return res.json({ success: true, logs: logBuffer });
+      }
+      if (supabaseClient?.from) {
+        try {
+          const { data: dbLogs } = await supabaseClient
+            .from('system_logs')
+            .select('id, created_at, level, message, type, payload, tenant_id, company_id')
+            .order('created_at', { ascending: false })
+            .limit(80);
+
+          if (dbLogs && dbLogs.length > 0) {
+            const dbFormatted = dbLogs.reverse().map(formatDbSystemLogRow);
+            const existingSigs = new Set(logBuffer.map((b) => `${b.level}:${b.message}`));
+            const merged = [
+              ...dbFormatted.filter((d) => !existingSigs.has(`${d.level}:${d.message}`)),
+              ...logBuffer
+            ];
+            return res.json({ success: true, logs: merged.slice(-200) });
+          }
+        } catch (_) {}
+      }
+      return res.json({ success: true, logs: logBuffer });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Endpoint para recepção e centralização de erros do Frontend e Serviços Externos
+  router.post('/error', async (req, res) => {
+    try {
+      const {
+        message,
+        stack_trace,
+        context,
+        level = 'error',
+        source = 'frontend',
+        subsystem,
+        code,
+        company_id,
+        tenant_id,
+        instance_id
+      } = req.body || {};
+
+      if (!message) {
+        return res.status(400).json({ error: 'Mensagem de erro obrigatória.' });
+      }
+
+      const resolvedTenant = company_id || tenant_id || context?.tenantId || null;
+      const resolvedInstance = instance_id || context?.instanceId || null;
+      const normalizedLevel = level === 'warn' ? 'warn' : 'error';
+
+      recordStructuredSystemEvent({
+        level: normalizedLevel,
+        subsystem: subsystem || (source === 'frontend' ? SUBSYSTEMS.REACT_UI : ''),
+        code: code || context?.code || null,
+        message: `[${String(source || 'FRONTEND').toUpperCase()}] ${message}`,
+        tenantId: resolvedTenant,
+        instanceId: resolvedInstance,
+        conversationId: context?.conversationId || null,
+        httpStatus: context?.httpStatus ?? null,
+        source: source || 'frontend',
+        supabaseClient,
+        details: {
+          stack_trace: stack_trace || null,
+          context: context || {}
+        }
+      });
+
+      return res.status(200).json({
+        ok: true,
+        success: true,
+        message: 'Erro registrado com sucesso no sistema centralizado.'
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  return router;
+}
+
+const defaultRouter = createSystemLoggerRouter();
+export default defaultRouter;

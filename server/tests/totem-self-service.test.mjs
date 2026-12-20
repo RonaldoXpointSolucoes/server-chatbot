@@ -96,7 +96,7 @@ test('buildBotRoutingPrompt separates B2B Totem Pro routing from restaurant rule
     outputMode: 'id_only'
   });
 
-  assert.ok(b2bPrompt.includes('Autoatendimento Comercial B2B / Totem Pro 24/7'));
+  assert.ok(b2bPrompt.includes('Autoatendimento Comercial B2B — Software Food Service +25 Anos & Totem Pro 24/7'));
   assert.ok(b2bPrompt.includes('Closer de Vendas'));
   assert.equal(b2bPrompt.includes('Plus Bacon'), false);
   assert.equal(b2bPrompt.includes('Luna Menu'), false);

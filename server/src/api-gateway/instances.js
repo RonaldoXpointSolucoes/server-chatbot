@@ -6,6 +6,12 @@ import { BoundedMap } from '../utils/boundedCache.js';
 import { activePairingAttempts, logAndNotifyConnectionEvent } from '../event-processor/connection-notifier.js';
 import { beginConnectionAttempt, getConnectionDiagnostics, connectDecision, shouldClearCredentials, connectionProgress, diagnosticLogDetails } from '../session-manager/connection-lifecycle.js';
 import { recordStructuredEvent } from '../diagnostics/telemetry.js';
+import StructuredLogger, { SUBSYSTEMS } from '../telemetry/StructuredLogger.js';
+import {
+    handleGetBusinessProfileInvoke,
+    handleUpdateBusinessProfileInvoke,
+    isXmppBusinessForbiddenError
+} from './business-profile-helper.js';
 import { sessionConnectionDiagnostics, hasPairedCreds } from '../session-manager/socket-state.js';
 import { forwardInternalInstanceRequest, forwardInternalMultipartRequest } from './external-message-routing.js';
 import AutomationWorker from '../automation-worker/agent.js';
@@ -1064,7 +1070,9 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
         }
 
         const sock = await sessionManager.getSocketOrWake(req.tenantId, instanceId);
-        if (!sock) return res.status(200).json({ ok: false, error: 'Socket offline' });
+        if (!sock && method !== 'getBusinessProfile' && method !== 'updateBusinessProfile') {
+            return res.status(200).json({ ok: false, error: 'Socket offline' });
+        }
 
         // Intercept custom macros that don't exist directly on sock
         if (method === 'syncContacts') {
@@ -1489,32 +1497,28 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
 
             // 8. Editar Perfil Comercial e Capa (getBusinessProfile, updateBusinessProfile, updateCoverPhoto)
             if (method === 'getBusinessProfile') {
-                const targetJid = macroArg.jid || sock.user?.id;
-                const cleanJid = String(targetJid || '').split(':')[0] + (String(targetJid || '').includes('@') ? '' : '@s.whatsapp.net');
-                const finalJid = cleanJid.includes('@s.whatsapp.net') ? cleanJid : `${cleanJid.split('@')[0]}@s.whatsapp.net`;
-                const profile = await withBaileysTimeout(sock.getBusinessProfile(finalJid), 10000, 'GET_BUSINESS_PROFILE');
-                return res.json({ ok: true, result: profile || null });
+                const outcome = await handleGetBusinessProfileInvoke({
+                    instanceId,
+                    tenantId: req.tenantId,
+                    sock,
+                    macroArg,
+                    supabaseClient: supabase,
+                    withTimeoutFn: withBaileysTimeout
+                });
+                return res.json(outcome);
             }
 
             if (method === 'updateBusinessProfile') {
-                const { address, email, description, websites, hours, coverPhotoUrl } = macroArg;
-                if (typeof sock.updateBussinesProfile === 'function') {
-                    await withBaileysTimeout(
-                        sock.updateBussinesProfile({
-                            address: address || '',
-                            email: email || '',
-                            description: description || '',
-                            websites: Array.isArray(websites) ? websites : (websites ? [websites] : []),
-                            hours: hours || undefined
-                        }),
-                        12000,
-                        'UPDATE_BUSINESS_PROFILE'
-                    );
-                }
-                if (coverPhotoUrl && String(coverPhotoUrl).startsWith('http') && typeof sock.updateCoverPhoto === 'function') {
-                    await withBaileysTimeout(sock.updateCoverPhoto({ url: String(coverPhotoUrl).trim() }), 15000, 'UPDATE_COVER_PHOTO');
-                }
-                return res.json({ ok: true, message: 'Perfil comercial WhatsApp Business atualizado com sucesso!' });
+                const outcome = await handleUpdateBusinessProfileInvoke({
+                    instanceId,
+                    tenantId: req.tenantId,
+                    sock,
+                    macroArg,
+                    supabaseClient: supabase,
+                    logger: StructuredLogger,
+                    withTimeoutFn: withBaileysTimeout
+                });
+                return res.json(outcome);
             }
 
             // 9. Respostas Rápidas Nativas do Aparelho (addOrEditQuickReply / removeQuickReply)
@@ -1900,8 +1904,18 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
             }
         } catch (macroErr) {
             const safeMsg = macroErr?.message || (typeof macroErr === 'string' ? macroErr : 'Falha na execução da macro Baileys');
-            console.log(`[API Gateway / Invoke] Aviso controlado na macro "${method}" para instância ${instanceId}: ${safeMsg}`);
-            return res.status(200).json({ ok: false, error: safeMsg, method });
+            const isForbidden = isXmppBusinessForbiddenError(macroErr);
+            const code = isForbidden ? 'WABIZ_XMPP_FORBIDDEN' : 'BAILEYS_MACRO_ERROR';
+            StructuredLogger.error({
+                subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+                code,
+                message: `[API Gateway / Invoke] Erro na macro "${method}" para instância ${instanceId}: ${safeMsg}`,
+                tenantId: req.tenantId,
+                instanceId,
+                httpStatus: isForbidden ? 403 : 500,
+                details: { method, rawError: safeMsg }
+            });
+            return res.status(200).json({ ok: false, code, subsystem: SUBSYSTEMS.BAILEYS_XMPP, error: safeMsg, method });
         }
 
         if(typeof sock[method] !== 'function') return res.status(400).json({ error: `Method ${method} not found on Baileys socket` });
@@ -1910,10 +1924,19 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
             const result = await withBaileysTimeout(sock[method](...(args || [])), 12000, `RAW_${method}`);
             res.json({ ok: true, result });
         } catch (sockError) {
-            // Se o Baileys disparar um erro (ex: not-authorized ao buscar avatar protegido)
-            // Retornamos 200 com ok: false para não estourar 400/500 no DevLogger do frontend para erros esperados
             const errorMsg = sockError?.message || (typeof sockError === 'string' ? sockError : 'Engine instruction failed');
-            return res.status(200).json({ ok: false, error: errorMsg });
+            const isForbidden = isXmppBusinessForbiddenError(sockError);
+            const code = isForbidden ? 'WABIZ_XMPP_FORBIDDEN' : 'BAILEYS_SOCKET_INVOKE_ERROR';
+            StructuredLogger.error({
+                subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+                code,
+                message: `[API Gateway / Invoke] Erro no método socket "${method}" para instância ${instanceId}: ${errorMsg}`,
+                tenantId: req.tenantId,
+                instanceId,
+                httpStatus: isForbidden ? 403 : 500,
+                details: { method, rawError: errorMsg }
+            });
+            return res.status(200).json({ ok: false, code, subsystem: SUBSYSTEMS.BAILEYS_XMPP, error: errorMsg, method });
         }
     } catch(e) {
         res.status(500).json({ error: e.message });

@@ -1,4 +1,5 @@
 import { computeNormalizedHash, semanticChunkDocument } from '../api-gateway/knowledge-curator.js';
+import StructuredLogger, { SUBSYSTEMS } from '../telemetry/StructuredLogger.js';
 
 export const DEFAULT_TOTEM_SITE_URL = 'https://totem.xpointsolucoes.com.br';
 export const DEFAULT_TOTEM_API_KEY = 'sk_f069b525379f002b983225c0f4e0cdac';
@@ -1003,6 +1004,12 @@ export async function createTotemOrder({
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    StructuredLogger.error({
+      subsystem: SUBSYSTEMS.AUTOMATION_AI,
+      code: 'TOTEM_PRO_CREATE_ORDER_FAILED',
+      message: `[TotemPro] Falha HTTP ${res.status} ao criar pedido no checkout Totem Pro: ${data?.error || 'erro desconhecido'}`,
+      httpStatus: res.status
+    });
     return { ok: false, erro: data?.error || `HTTP ${res.status} ao criar pedido no checkout.` };
   }
 
@@ -1156,12 +1163,23 @@ export async function upsertTotemCustomer({
     if (res.ok && json?.ok) {
       return { ...json, liveVerified: true };
     }
+    StructuredLogger.warn({
+      subsystem: SUBSYSTEMS.AUTOMATION_AI,
+      code: 'TOTEM_PRO_UPSERT_CUSTOMER_HTTP_ERROR',
+      message: `[TotemPro] HTTP ${res.status} ao pré-cadastrar cliente no Totem Pro: ${json?.error || 'falha'}`,
+      httpStatus: res.status
+    });
     return {
       ok: false,
       liveVerified: false,
       erro: json?.error || `HTTP ${res.status} ao pré-cadastrar cliente no Totem Pro.`
     };
   } catch (err) {
+    StructuredLogger.warn({
+      subsystem: SUBSYSTEMS.AUTOMATION_AI,
+      code: 'TOTEM_PRO_UPSERT_CUSTOMER_NETWORK_ERROR',
+      message: `[TotemPro] Falha de conexão ao pré-cadastrar cliente no Totem Pro: ${err?.message || err}`
+    });
     return {
       ok: false,
       liveVerified: false,
@@ -1365,6 +1383,11 @@ export async function createSharedCartTotem({
       erro: 'Endpoint de carrinho multi-item aguardando publicação em totem.xpointsolucoes.com.br.'
     };
   } catch (err) {
+    StructuredLogger.warn({
+      subsystem: SUBSYSTEMS.AUTOMATION_AI,
+      code: 'TOTEM_PRO_SHARED_CART_ERROR',
+      message: `[TotemPro] Falha ao montar carrinho pronto no Totem Pro: ${err?.message || err}`
+    });
     return {
       ok: false,
       liveVerified: false,

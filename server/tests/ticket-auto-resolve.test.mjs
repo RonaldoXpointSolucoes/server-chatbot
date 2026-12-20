@@ -435,8 +435,8 @@ test('1. Terezinha Sunday forensics sequence: closed-store ack ("Ok OBRIGADA") A
   assert.equal('resolved_at' in mockSupabase.conversationUpdatePayloads[0], false);
   assert.equal('metadata' in mockSupabase.conversationUpdatePayloads[0], false);
 
-  // Verify open `chat_tickets` #10491 was closed
-  assert.equal(mockSupabase.db.chat_tickets[0].status, 'closed');
+  // Verify open `chat_tickets` #10491 was resolved
+  assert.equal(mockSupabase.db.chat_tickets[0].status, 'resolved');
   assert.equal(mockSupabase.db.chat_tickets[0].closed_at, '2026-12-20T14:41:13.000Z');
 
   // Verify system audit message convention (`^✅ Resolvido por ... dia dd/mm/yyyy, hh:mm:ss`)
@@ -1355,7 +1355,7 @@ test('5. HTTP API Gateway `/v1/tickets/auto-resolve` (auth guard, dryRun preview
     );
     assert.equal(
       mockSupabase.db.chat_tickets.find((t) => t.id === 10491).status,
-      'closed'
+      'resolved'
     );
 
     // 5F. `PDV_ORDER_COMPLETED` (`🎉 *SEU PEDIDO FOI CONCLUÍDO* 🎉`) via `processPdvKdsLifecycleEvent`
@@ -1385,7 +1385,7 @@ test('5. HTTP API Gateway `/v1/tickets/auto-resolve` (auth guard, dryRun preview
     );
     assert.equal(
       mockSupabase.db.chat_tickets.find((t) => t.id === 10492).status,
-      'closed'
+      'resolved'
     );
     assert.ok(
       broadcasts.some(

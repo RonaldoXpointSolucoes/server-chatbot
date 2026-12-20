@@ -1324,7 +1324,7 @@ export async function resolveConversationAutomatically({
       const { data: closedTickets } = await db
         .from('chat_tickets')
         .update({
-          status: 'closed',
+          status: 'resolved',
           closed_at: nowIso,
           resolution_summary: `Auto-resolvido (${effectiveReasonLabel})`,
           updated_at: nowIso
