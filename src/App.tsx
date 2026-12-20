@@ -95,6 +95,7 @@ const InstanceManagerStandalone = lazyWithRetry(() => import('./pages/InstanceMa
 const ConnectInstanceStandalone = lazyWithRetry(() => import('./pages/ConnectInstanceStandalone'));
 const VoucherDashboard = lazyWithRetry(() => import('./pages/voucher/VoucherDashboard'));
 const VoucherViewer = lazyWithRetry(() => import('./pages/voucher/VoucherViewer'));
+const PixPaymentPage = lazyWithRetry(() => import('./pages/PixPaymentPage'));
 const VoucherScanner = lazyWithRetry(() => import('./pages/voucher/VoucherScanner'));
 const CompanyPortalLogin = lazyWithRetry(() => import('./pages/voucher/CompanyPortalLogin'));
 const CompanyPortalDashboard = lazyWithRetry(() => import('./pages/voucher/CompanyPortalDashboard'));
@@ -247,7 +248,8 @@ export default function App() {
           <Route path="/flows/:id/edit" element={<ErrorBoundary><FlowBuilder /></ErrorBoundary>} />
         </Route>
 
-        {/* Rotas Públicas do Módulo Voucher (Colaborador e Caixa) */}
+        {/* Rotas Públicas do Módulo Voucher (Colaborador e Caixa) & Checkout Público Pix 1-Clique */}
+        <Route path="/pix/:code" element={<PixPaymentPage />} />
         <Route path="/voucher/:token" element={<VoucherViewer />} />
         <Route path="/voucher-scanner" element={<VoucherScanner />} />
         <Route path="/voucher-validar" element={<VoucherScanner />} />

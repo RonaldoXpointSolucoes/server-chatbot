@@ -342,7 +342,7 @@ ESTRUTURA DO PAYLOAD DO PEDIDO (jsOrder) esperado pela API Gastrofood:
     "received": VALOR_TOTAL_RECEBIDO,
     "txDelivery": VALOR_TAXA_DE_ENTREGA_OU_ZERO,
     "discount": 0,
-    "cpf": "CPF_DO_CLIENTE_SE_INFORMADO_OU_VAZIO",
+    "cpf": "",
     "pagto": "FORMA_DE_PAGAMENTO_ESCRITA",
     "address": {
       "Cep": "CEP_DO_CLIENTE",

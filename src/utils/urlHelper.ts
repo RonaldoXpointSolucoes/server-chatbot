@@ -6,7 +6,28 @@
 // Regex para captura de URLs: com http(s), com www., ou domínios comuns com caminho
 export const URL_REGEX = /(https?:\/\/[^\s<>'"]+|www\.[a-zA-Z0-9-]+\.[^\s<>'"]+|(?:[a-zA-Z0-9-]+\.)+(?:com\.br|com|net\.br|net|org\.br|org|app|io|me|ai|co|link|site|store|tech|dev|br)\/[^\s<>'"]*)/gi;
 
+// Regex para detecção e blindagem de payloads BCB Pix EMV (BRCode Copia e Cola — estático ou dinâmico)
+// Também captura eventual prefixo acidental http(s):// antes de 000201 para sanitização automática.
+export const PIX_EMV_REGEX = /(?:https?:\/\/)?000201[\x20-\x7E]{25,}6304[0-9A-Fa-f]{4}/gi;
+
 const UUID_IN_URL_REGEX = /([0-9a-fA-F]{8})(?:-|%(?:2d|2D))([0-9a-fA-F]{4})(?:-|%(?:2d|2D))([0-9a-fA-F]{4})(?:-|%(?:2d|2D))([0-9a-fA-F]{4})(?:-|%(?:2d|2D))([0-9a-fA-F]{12})/g;
+
+/**
+ * Remove eventual prefixo acidental http:// ou https:// antes de um código Pix Copia e Cola (000201...6304XXXX),
+ * preservando integralmente os campos TLV e o CRC16 do BRCode do Banco Central.
+ */
+export function sanitizePixEmvPayload(emv: string): string {
+  if (!emv || typeof emv !== 'string') return emv || '';
+  return emv.trim().replace(/^https?:\/\//i, '');
+}
+
+/**
+ * Verifica se uma string contém um payload BCB Pix EMV (000201...6304XXXX).
+ */
+export function containsPixEmvPayload(text: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  return /(?:https?:\/\/)?000201[\x20-\x7E]{25,}6304[0-9A-Fa-f]{4}/i.test(text);
+}
 
 export interface ExtractedUrlInfo {
   original: string;
@@ -46,9 +67,18 @@ export function protectGuidInUrl(url: string): string {
 export function normalizeUrlsInText(text: string): string {
   if (!text || typeof text !== 'string') return text || '';
 
-  const spacedText = text.replace(/([^\s([<"'`:/a-zA-Z0-9._-])((?:https?:\/\/|www\.)[^\s<>'"]+)/gi, '$1 $2');
+  // Blinda códigos Pix EMV (000201...6304XXXX) para nunca prefixar https:// nem alterar GUIDs internos,
+  // e remove qualquer https?:// acidental que tenha sido concatenado antes de 000201.
+  const protectedEmvs: string[] = [];
+  const maskedText = text.replace(PIX_EMV_REGEX, (emvMatch) => {
+    const token = `\u0000__PIX_EMV_${protectedEmvs.length}__\u0000`;
+    protectedEmvs.push(sanitizePixEmvPayload(emvMatch));
+    return token;
+  });
 
-  return spacedText.replace(URL_REGEX, (matched) => {
+  const spacedText = maskedText.replace(/([^\s([<"'`:/a-zA-Z0-9._\u0000-])((?:https?:\/\/|www\.)[^\s<>'"\u0000]+)/gi, '$1 $2');
+
+  const normalized = spacedText.replace(URL_REGEX, (matched) => {
     let cleanUrl = matched;
     let trailingPunct = '';
     
@@ -67,15 +97,20 @@ export function normalizeUrlsInText(text: string): string {
 
     return cleanUrl + trailingPunct;
   });
+
+  if (protectedEmvs.length === 0) return normalized;
+  return normalized.replace(/\u0000__PIX_EMV_(\d+)__\u0000/g, (_, idx) => protectedEmvs[Number(idx)] ?? '');
 }
 
 /**
  * Extrai todas as URLs de um texto com informações se já possuem https:// e GUID protegido
+ * Ignora códigos BCB Pix EMV (000201...6304XXXX), que nunca devem ser tratados como URLs navegáveis.
  */
 export function extractUrlsFromText(text: string): ExtractedUrlInfo[] {
   if (!text || typeof text !== 'string') return [];
 
-  const matches = text.match(URL_REGEX) || [];
+  const textWithoutEmv = text.replace(PIX_EMV_REGEX, ' ');
+  const matches = textWithoutEmv.match(URL_REGEX) || [];
   return matches.map((m) => {
     let cleanUrl = m;
     const punctMatch = m.match(/([.,;:!?]+)$/);
@@ -107,6 +142,60 @@ export type FormattedTextSegment =
   | { type: 'variable'; content: string }
   | { type: 'url'; content: string; href: string };
 
+function pushUrlAndTextSegments(chunk: string, segments: FormattedTextSegment[]) {
+  if (!chunk) return;
+  let match: RegExpExecArray | null;
+  const regex = new RegExp(URL_REGEX.source, 'gi');
+  let lastIdx = 0;
+
+  while ((match = regex.exec(chunk)) !== null) {
+    const matchIndex = match.index;
+    const matchedString = match[0];
+
+    if (matchIndex > lastIdx) {
+      segments.push({
+        type: 'text',
+        content: chunk.slice(lastIdx, matchIndex)
+      });
+    }
+
+    let cleanUrl = matchedString;
+    let trailingPunct = '';
+    const punctMatch = matchedString.match(/([.,;:!?]+)$/);
+    if (punctMatch) {
+      trailingPunct = punctMatch[1];
+      cleanUrl = matchedString.slice(0, -trailingPunct.length);
+    }
+
+    let href = cleanUrl;
+    if (!href.startsWith('http://') && !href.startsWith('https://')) {
+      href = 'https://' + href;
+    }
+
+    segments.push({
+      type: 'url',
+      content: cleanUrl,
+      href
+    });
+
+    if (trailingPunct) {
+      segments.push({
+        type: 'text',
+        content: trailingPunct
+      });
+    }
+
+    lastIdx = matchIndex + matchedString.length;
+  }
+
+  if (lastIdx < chunk.length) {
+    segments.push({
+      type: 'text',
+      content: chunk.slice(lastIdx)
+    });
+  }
+}
+
 export function parseTextToSegments(text: string): FormattedTextSegment[] {
   if (!text) return [];
 
@@ -126,59 +215,24 @@ export function parseTextToSegments(text: string): FormattedTextSegment[] {
       continue;
     }
 
-    // Dentro do texto livre, procura por URLs
-    let remaining = part;
-    let match: RegExpExecArray | null;
-    const regex = new RegExp(URL_REGEX.source, 'gi');
+    // Protege códigos Pix EMV antes de procurar URLs para nunca transformar 000201... em link clicável quebrado
+    const emvRegex = new RegExp(PIX_EMV_REGEX.source, 'gi');
+    let emvMatch: RegExpExecArray | null;
+    let lastEmvIdx = 0;
 
-    let lastIdx = 0;
-    while ((match = regex.exec(remaining)) !== null) {
-      const matchIndex = match.index;
-      const matchedString = match[0];
-
-      // Texto antes da URL
-      if (matchIndex > lastIdx) {
-        segments.push({
-          type: 'text',
-          content: remaining.slice(lastIdx, matchIndex)
-        });
+    while ((emvMatch = emvRegex.exec(part)) !== null) {
+      if (emvMatch.index > lastEmvIdx) {
+        pushUrlAndTextSegments(part.slice(lastEmvIdx, emvMatch.index), segments);
       }
-
-      // Separa pontuação final
-      let cleanUrl = matchedString;
-      let trailingPunct = '';
-      const punctMatch = matchedString.match(/([.,;:!?]+)$/);
-      if (punctMatch) {
-        trailingPunct = punctMatch[1];
-        cleanUrl = matchedString.slice(0, -trailingPunct.length);
-      }
-
-      let href = cleanUrl;
-      if (!href.startsWith('http://') && !href.startsWith('https://')) {
-        href = 'https://' + href;
-      }
-
-      segments.push({
-        type: 'url',
-        content: cleanUrl,
-        href
-      });
-
-      if (trailingPunct) {
-        segments.push({
-          type: 'text',
-          content: trailingPunct
-        });
-      }
-
-      lastIdx = matchIndex + matchedString.length;
-    }
-
-    if (lastIdx < remaining.length) {
       segments.push({
         type: 'text',
-        content: remaining.slice(lastIdx)
+        content: sanitizePixEmvPayload(emvMatch[0])
       });
+      lastEmvIdx = emvMatch.index + emvMatch[0].length;
+    }
+
+    if (lastEmvIdx < part.length) {
+      pushUrlAndTextSegments(part.slice(lastEmvIdx), segments);
     }
   }
 

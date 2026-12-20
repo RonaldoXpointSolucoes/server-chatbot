@@ -520,7 +520,10 @@ export function UpdatePrompt() {
     location.pathname === '/' ||
     location.pathname === '/login' ||
     location.pathname.startsWith('/voucher/') ||
+    location.pathname.startsWith('/pix/') ||
     location.pathname.startsWith('/totem');
+
+  const isCustomerPixCheckout = location.pathname.startsWith('/pix/');
 
   const recentlyAppliedUpdate = (() => {
     try {
@@ -534,6 +537,10 @@ export function UpdatePrompt() {
   const isRefreshSuppressed = recentlyAppliedUpdate || (dismissedVersion !== null && dismissedVersion === targetVersion);
   const effectiveNeedRefresh = needRefresh && !isRefreshSuppressed;
   const shouldRenderCard = effectiveNeedRefresh || (isManualHubOpen && !isPublicScreen);
+
+  if (isCustomerPixCheckout) {
+    return null;
+  }
 
   return (
     <>

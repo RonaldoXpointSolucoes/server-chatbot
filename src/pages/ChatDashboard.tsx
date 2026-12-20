@@ -47,6 +47,7 @@ import { geminiService } from '../services/geminiService';
 import { useScheduleMonitor } from '../hooks/useScheduleMonitor';
 import { useXPointRemoteBridge, resolveContactRemoteContext } from '../hooks/useXPointRemoteBridge';
 import { convertClipboardToWhatsAppFormat, formatStructuredPlainText, hasWhatsAppRichFormatting } from '../utils/whatsappRichText';
+import { containsPixEmvPayload, sanitizePixEmvPayload } from '../utils/urlHelper';
 import {
   classifyUploadFailure,
   hasOutboundMessageArrivedAfterAttempt,
@@ -249,6 +250,93 @@ export const parseChecklistText = (rawText: string): string[] => {
   return result;
 };
 
+const PixEmvCopyBlock: React.FC<{ emv: string }> = ({ emv }) => {
+  const [copied, setCopied] = useState(false);
+  const cleanEmv = useMemo(() => sanitizePixEmvPayload(emv), [emv]);
+
+  const handleCopyPix = useCallback(async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    let ok = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(cleanEmv);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = cleanEmv;
+        ta.setAttribute('readonly', 'true');
+        ta.style.position = 'fixed';
+        ta.style.top = '0';
+        ta.style.left = '-9999px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, cleanEmv.length);
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+
+    if (ok) {
+      try {
+        navigator.vibrate?.(35);
+      } catch {
+        // ignore unsupported vibration API
+      }
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    }
+  }, [cleanEmv]);
+
+  return (
+    <div
+      className="my-1.5 rounded-xl border border-emerald-500/30 bg-slate-900/5 dark:bg-black/30 p-2.5 flex flex-col gap-1.5 max-w-full"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 select-none">
+          <ShieldCheck size={13} className="shrink-0" />
+          Pix Copia e Cola
+        </span>
+        <button
+          type="button"
+          onClick={handleCopyPix}
+          className={clsx(
+            'inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all active:scale-95 shrink-0 cursor-pointer',
+            copied
+              ? 'bg-emerald-600 text-white shadow-sm'
+              : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+          )}
+        >
+          {copied ? (
+            <>
+              <Check size={12} className="shrink-0" />
+              <span>Pix Copiado!</span>
+            </>
+          ) : (
+            <>
+              <Copy size={12} className="shrink-0" />
+              <span>Copiar Pix</span>
+            </>
+          )}
+        </button>
+      </div>
+      <div className="rounded-lg bg-white/80 dark:bg-black/40 border border-black/5 dark:border-white/10 px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed text-slate-800 dark:text-slate-200 break-all select-all">
+        {cleanEmv}
+      </div>
+    </div>
+  );
+};
+
 export function renderMessageText(text: string) {
   if (!text) return null;
   
@@ -354,10 +442,12 @@ export function renderMessageText(text: string) {
     );
   }
 
+  const pixEmvSplitRegex = /(`{1,3}(?:https?:\/\/)?000201[\x20-\x7E]{25,}6304[0-9A-Fa-f]{4}`{1,3}|(?:https?:\/\/)?000201[\x20-\x7E]{25,}6304[0-9A-Fa-f]{4})/gi;
+  const pixEmvSingleTestRegex = /^(?:`{1,3})?(?:https?:\/\/)?000201[\x20-\x7E]{25,}6304[0-9A-Fa-f]{4}(?:`{1,3})?$/i;
   const urlRegex = /(https?:\/\/[^\s<>'"]+|www\.[a-zA-Z0-9-]+\.[^\s<>'"]+)/gi;
   const inlineTokenRegex = /(\*\*[^*\n]+\*\*|\*[^*\n]+\*|_[^_\n]+_|~~[^~\n]+~~|~[^~\n]+~|`[^`\n]+`)/g;
 
-  const renderInlineTokens = (str: string) => {
+  const renderNonEmvInlineTokens = (str: string, keyPrefix: string) => {
     const urlParts = str.split(urlRegex);
     return urlParts.map((part, uIdx) => {
       if (part.match(urlRegex)) {
@@ -367,7 +457,7 @@ export function renderMessageText(text: string) {
         const displayUrl = cleanUrl.replace(/^https?:\/\//, '').replace(/%2D/gi, '-');
         return (
           <a
-            key={`u-${uIdx}`}
+            key={`${keyPrefix}-u-${uIdx}`}
             href={href}
             target="_blank"
             rel="noopener noreferrer"
@@ -382,7 +472,7 @@ export function renderMessageText(text: string) {
 
       const tokens = part.split(inlineTokenRegex);
       return (
-        <React.Fragment key={`t-${uIdx}`}>
+        <React.Fragment key={`${keyPrefix}-t-${uIdx}`}>
           {tokens.map((tok, k) => {
             if (!tok) return null;
             if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
@@ -434,9 +524,33 @@ export function renderMessageText(text: string) {
     });
   };
 
-  const normalizedText = text.includes('\n\n') && !/(\*[^*\n]+\*|^#{1,4}\s+)/m.test(text)
-    ? formatStructuredPlainText(text)
-    : text.replace(/\r\n/g, '\n');
+  const renderInlineTokens = (str: string) => {
+    if (!containsPixEmvPayload(str)) {
+      return renderNonEmvInlineTokens(str, 'plain');
+    }
+
+    const emvParts = str.split(pixEmvSplitRegex);
+    return emvParts.map((part, pIdx) => {
+      if (!part) return null;
+      if (pixEmvSingleTestRegex.test(part)) {
+        const cleanEmv = sanitizePixEmvPayload(part.replace(/^`+|`+$/g, ''));
+        return <PixEmvCopyBlock key={`pix-emv-${pIdx}`} emv={cleanEmv} />;
+      }
+      return (
+        <React.Fragment key={`non-emv-${pIdx}`}>
+          {renderNonEmvInlineTokens(part, `seg-${pIdx}`)}
+        </React.Fragment>
+      );
+    });
+  };
+
+  const preCleanedText = containsPixEmvPayload(text)
+    ? text.replace(/```\s*((?:https?:\/\/)?000201[\x20-\x7E]{25,}6304[0-9A-Fa-f]{4})\s*```/gi, '$1')
+    : text;
+
+  const normalizedText = preCleanedText.includes('\n\n') && !containsPixEmvPayload(preCleanedText) && !/(\*[^*\n]+\*|^#{1,4}\s+)/m.test(preCleanedText)
+    ? formatStructuredPlainText(preCleanedText)
+    : preCleanedText.replace(/\r\n/g, '\n');
 
   const lines = normalizedText.split('\n');
 

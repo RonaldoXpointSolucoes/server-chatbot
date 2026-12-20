@@ -199,7 +199,7 @@ const DEFAULT_PEDIDO_PAYLOAD = `{
     "received": 41,
     "txDelivery": 4,
     "discount": 0,
-    "cpf": "51308379838",
+    "cpf": "",
     "pagto": "Debito com Maquininha",
     "address": {
       "Cep": "06754-160",
@@ -443,6 +443,8 @@ export default function AccountSettings() {
   const [diasHorarios, setDiasHorarios] = useState<DiaTrabalho[]>(DIAS_PADRAO);
   const [linkCardapio, setLinkCardapio] = useState('');
   const [gfoodStoreId, setGfoodStoreId] = useState('');
+  const [chavePix, setChavePix] = useState('');
+  const [pixTitular, setPixTitular] = useState('');
   const [isScanningStoreId, setIsScanningStoreId] = useState(false);
   const [copiedStoreId, setCopiedStoreId] = useState(false);
   const [scanStoreIdFeedback, setScanStoreIdFeedback] = useState<{
@@ -1321,6 +1323,8 @@ export default function AccountSettings() {
       setEndereco(settings.endereco || '');
       setLinkCardapio(settings.link_cardapio || '');
       setGfoodStoreId(settings.gfood_store_id || '');
+      setChavePix(settings.chave_pix || '');
+      setPixTitular(settings.pix_titular || '');
       setInstagram(settings.instagram || '');
       setGoogleMaps(settings.google_maps || '');
       setYoutube(settings.youtube || '');
@@ -1389,6 +1393,8 @@ export default function AccountSettings() {
         horarios_estrutura: diasHorarios,
         link_cardapio: linkCardapio,
         gfood_store_id: gfoodStoreId,
+        chave_pix: chavePix.trim(),
+        pix_titular: pixTitular.trim(),
         instagram,
         google_maps: googleMaps,
         youtube,
@@ -2188,6 +2194,55 @@ export default function AccountSettings() {
                 />
                 <p className="text-xs text-gray-500 dark:text-[#8696a0] mt-2">
                   Será substituído no token <code className="bg-gray-200 dark:bg-black/30 px-1 py-0.5 rounded font-mono text-[10px] text-indigo-500 dark:text-indigo-300">[ENDERECO_DA_EMPRESA]</code>.
+                </p>
+              </div>
+
+              {/* Dados Oficiais de Recebimento Pix (Fallback & Checkout 1-Clique) */}
+              <div className="p-4 bg-gradient-to-r from-emerald-50/70 via-teal-50/40 to-transparent dark:from-emerald-950/25 dark:via-teal-950/15 dark:to-transparent border border-emerald-200/80 dark:border-emerald-900/40 rounded-2xl space-y-4 shadow-sm">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
+                    <QrCode size={16} className="shrink-0" />
+                    <span className="text-xs uppercase tracking-wider font-extrabold">
+                      Pix Oficial da Loja (Fallback & Checkout 1-Clique)
+                    </span>
+                  </div>
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 w-fit">
+                    Opcional • Zero CPF
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="text-xs font-semibold text-gray-700 dark:text-gray-300 flex items-center gap-1.5 mb-1.5">
+                      <QrCode size={14} className="text-emerald-500" />
+                      Chave Pix Oficial da Loja (Fallback)
+                    </label>
+                    <input
+                      type="text"
+                      value={chavePix}
+                      onChange={(e) => setChavePix(e.target.value)}
+                      placeholder="Ex: 59.075.836/0001-06, e-mail, celular ou chave aleatória"
+                      className="w-full bg-white dark:bg-[#111b21] border border-emerald-200 dark:border-emerald-900/50 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-gray-800 dark:text-[#d1d7db] outline-none focus:ring-2 focus:ring-emerald-500/50 transition-all placeholder:text-gray-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-xs font-semibold text-gray-700 dark:text-gray-300 flex items-center gap-1.5 mb-1.5">
+                      <User size={14} className="text-emerald-500" />
+                      Titular da Conta Pix (Recebedor)
+                    </label>
+                    <input
+                      type="text"
+                      value={pixTitular}
+                      onChange={(e) => setPixTitular(e.target.value)}
+                      placeholder="Ex: Locaserv Marketing e Serviços Ltda"
+                      className="w-full bg-white dark:bg-[#111b21] border border-emerald-200 dark:border-emerald-900/50 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-gray-800 dark:text-[#d1d7db] outline-none focus:ring-2 focus:ring-emerald-500/50 transition-all placeholder:text-gray-400"
+                    />
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-gray-500 dark:text-[#8696a0] leading-relaxed">
+                  Exibida como <strong>Opção 2 (Chave Pix Alternativa)</strong> na página pública de pagamento <code className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">/pix/:code</code> e usada como contingência automática caso o gateway Pix dinâmico esteja indisponível. Informe apenas a chave real cadastrada no banco recebedor.
                 </p>
               </div>
             </div>
@@ -3530,6 +3585,44 @@ export default function AccountSettings() {
           () => setIsPagamentoPixExpanded(!isPagamentoPixExpanded),
           <div className="px-8 pb-8 pt-2 border-t border-gray-100 dark:border-[#222d34]/60 space-y-6 animate-in fade-in slide-in-from-top-2 duration-300">
                 <div className="space-y-6 max-w-2xl">
+                  {/* Chave Pix Oficial da Loja (Contingência / Opção 2 no Checkout 1-Clique) */}
+                  <div className="p-4 rounded-2xl bg-emerald-500/5 border border-emerald-500/20 space-y-3.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-xs font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                        <QrCode size={15} />
+                        Contingência Pix Oficial da Loja (Opcional)
+                      </span>
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-300">
+                        Sincronizado com Variáveis Globais
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                      <div>
+                        <label className="text-xs font-semibold text-gray-700 dark:text-gray-300 block mb-1.5">
+                          Chave Pix Oficial da Loja (Fallback)
+                        </label>
+                        <input
+                          type="text"
+                          value={chavePix}
+                          onChange={(e) => setChavePix(e.target.value)}
+                          placeholder="CNPJ, telefone, e-mail ou EVP"
+                          className="w-full bg-[#f0f2f5] dark:bg-[#2a3942] border border-gray-200 dark:border-[#304046] rounded-xl px-3.5 py-2.5 text-xs text-gray-800 dark:text-[#d1d7db] outline-none focus:ring-2 focus:ring-emerald-500/50 transition-all placeholder:text-gray-400"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs font-semibold text-gray-700 dark:text-gray-300 block mb-1.5">
+                          Titular da Conta Pix
+                        </label>
+                        <input
+                          type="text"
+                          value={pixTitular}
+                          onChange={(e) => setPixTitular(e.target.value)}
+                          placeholder="Nome/Razão Social do recebedor"
+                          className="w-full bg-[#f0f2f5] dark:bg-[#2a3942] border border-gray-200 dark:border-[#304046] rounded-xl px-3.5 py-2.5 text-xs text-gray-800 dark:text-[#d1d7db] outline-none focus:ring-2 focus:ring-emerald-500/50 transition-all placeholder:text-gray-400"
+                        />
+                      </div>
+                    </div>
+                  </div>
 
                   <div>
                     <label className="text-sm font-semibold text-gray-700 dark:text-gray-300 flex items-center gap-2 mb-2">

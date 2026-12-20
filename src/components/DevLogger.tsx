@@ -2924,7 +2924,10 @@ export default function DevLogger() {
     }
   };
 
-  if (!isEnabled) {
+  const isCustomerPixCheckout =
+    typeof window !== 'undefined' && window.location.pathname.toLowerCase().startsWith('/pix/');
+
+  if (!isEnabled || isCustomerPixCheckout) {
     return null;
   }
 

@@ -66,7 +66,8 @@ export function InstallPWA() {
   const isTotemRoute =
     currentPath.startsWith('/totem-cozinha') ||
     currentPath.startsWith('/totem') ||
-    currentPath.startsWith('/checklist/tablet');
+    currentPath.startsWith('/checklist/tablet') ||
+    currentPath.startsWith('/pix/');
 
   if (!supportsPWA || isDismissed || isTotemRoute) {
     return null;
