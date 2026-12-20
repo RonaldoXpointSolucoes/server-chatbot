@@ -712,6 +712,131 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.0.0',
+    date: '20/12/2026',
+    summary:
+      'Motor Inteligente de Auto-Resolução de Tickets (Tela Clean / Inbox Zero — Fim de Assunto + Inatividade 15 min), Tela & Modal SaaS Multi-Tenant de Configuração (/settings/ticket-auto-resolve), Firewall de 8 Travas Anti-Perda de Cliente, Sincronização Realtime <100ms e Correções de Tags Internas e Fechamento Atômico CAS / Servidor v8.7.2 (v9.0.0)',
+    notes: [
+      {
+        id: 'v9-0-0-intelligent-ticket-auto-resolve-engine',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Motor Inteligente de Auto-Resolução de Tickets (Tela Clean / Inbox Zero) — Fim de Assunto + Inatividade (15 min)',
+        description:
+          'Resolve conversas automaticamente ao detectar encerramento natural de assunto (despedidas, agradecimentos, figurinhas finais, aviso de loja fechada confirmado, pedido concluído pelo PDV) e após 15 minutos (ou tempo configurado) sem retorno do cliente após nossa resposta, reabrindo na hora se o cliente voltar a falar.',
+        guide: {
+          moduleGroup: 'chat-header',
+          moduleLabel: 'Chat ao Vivo (/chat) • Motor Inteligente Tela Clean / Inbox Zero',
+          purpose:
+            'Manter a fila de atendimento sempre limpa (Inbox Zero) encerrando automaticamente conversas cujo assunto já terminou ou que ficaram 15 minutos sem retorno após nossa resposta, garantindo reabertura instantânea caso o cliente envie qualquer nova mensagem.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) ➔ Ative a pílula "[ 🎫 Tickets ]" na barra de filtros para focar apenas nos atendimentos abertos',
+            '2. Automático em segundo plano: conversas concluídas por fim de assunto, entrega finalizada no PDV ou inatividade pós-resposta são movidas automaticamente para "Resolvidas"',
+            '3. Para ajustar regras ou tempos: clique no botão "[ ⋮ ]" acoplado à pílula "[ 🎫 Tickets ]" ou acesse /settings/ticket-auto-resolve'
+          ],
+          howToTest: [
+            '1. No Chat ao Vivo (/chat) com Modo Ticket ativo, responda a uma conversa de teste e envie pelo celular do cliente um encerramento como "Obrigado, valeu!" (ou aguarde os 15 min de inatividade pós-resposta).',
+            '2. Verifique que o ticket é resolvido automaticamente e sai da fila aberta sem precisar clicar manualmente em Resolver.',
+            '3. Envie uma nova mensagem pelo WhatsApp do cliente e confirme que o ticket reabre imediatamente no topo da fila ativa.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Barra de Filtros Modo Ticket (Inbox Zero)',
+            contextElements: ['💬 Todas', '⏳ Não Lidas', '✅ Resolvidas'],
+            targetButtonLabel: '🎫 Tickets • Auto-Resolução Ativa 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra superior da lista lateral de conversas em /chat (pílula Modo Ticket com botão lateral ⋮)',
+            visualPreviewVariant: 'chat-header-modify'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v9-0-0-multi-tenant-ticket-auto-resolve-config-ui',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+        title:
+          'Tela & Modal SaaS Multi-Tenant de Configuração de Auto-Resolução ([ 🎫 Tickets | ⋮ ] & /settings/ticket-auto-resolve)',
+        description:
+          'Permite a cada empresa configurar perfis prontos por segmento (Delivery 15 min, Comercial/B2B 60 min, Apenas Fim de Assunto, Personalizado), regras específicas por caixa WhatsApp (inbox_overrides) e botão "🧹 Verificar e Limpar Conversas Elegíveis Agora" com preview ao vivo.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Configurações SaaS • Auto-Resolução Multi-Tenant (/settings/ticket-auto-resolve)',
+          purpose:
+            'Dar autonomia total para cada empresa (tenant) personalizar os gatilhos e tempos de auto-resolução conforme seu segmento e por instância WhatsApp individual, além de limpar conversas antigas acumuladas com pré-visualização segura em 1 clique.',
+          whereToAccess: [
+            '1. Atalho Rápido no Chat (/chat): clique no botão "[ ⋮ ]" acoplado à direita da pílula "[ 🎫 Tickets ]" para abrir o Modal Rápido de Configuração',
+            '2. Página Completa: Menu Lateral Esquerdo ➔ Auto-Resolução (/settings/ticket-auto-resolve)',
+            '3. No painel de configuração, utilize as abas de Perfis por Segmento, Regras por Caixa WhatsApp e Limpeza Imediata com Preview'
+          ],
+          howToTest: [
+            '1. Clique no botão "[ ⋮ ]" ao lado de "[ 🎫 Tickets ]" em /chat ou acesse diretamente /settings/ticket-auto-resolve.',
+            '2. Escolha um perfil de segmento ("Delivery 15 min", "Comercial/B2B 60 min", "Apenas Fim de Assunto" ou "Personalizado"), personalize regras por caixa WhatsApp (inbox_overrides) se desejar e clique em Salvar.',
+            '3. Clique em "🧹 Verificar e Limpar Conversas Elegíveis Agora" para visualizar o preview ao vivo dos atendimentos elegíveis e executar a limpeza imediata.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Auto-Resolução de Tickets (/settings/ticket-auto-resolve) & Modal [ 🎫 Tickets | ⋮ ]',
+            contextElements: ['🍔 Delivery 15 min', '🏢 Comercial/B2B 60 min', '📱 Regras por Caixa WhatsApp'],
+            targetButtonLabel: '🧹 Verificar e Limpar Conversas Elegíveis Agora 👆 Clique Aqui',
+            targetButtonPosition:
+              'Card de higienização sob demanda com preview ao vivo em /settings/ticket-auto-resolve e no modal rápido [ 🎫 Tickets | ⋮ ]',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Configuração de Auto-Resolução',
+            route: '/settings/ticket-auto-resolve'
+          }
+        }
+      },
+      {
+        id: 'v9-0-0-eight-safety-locks-anti-customer-loss-firewall',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Firewall de 8 Travas de Segurança Anti-Perda de Cliente',
+        description:
+          'Jamais fecha conversas onde o cliente falou por último sem resposta, protegendo também atendimentos aguardando humano, comprovante Pix pendente (35 min), Ponte GPS Motoboy ↔ Cliente ativa, pedidos com pendência operacional e ocorrências pós-entrega.'
+      },
+      {
+        id: 'v9-0-0-realtime-sync-passive-right-pane-auto-clear',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Sincronização Realtime <100ms & Limpeza Automática do Painel Direito em Monitores Passivos (Modo Ticket)',
+        description:
+          'Remove o ticket resolvido instantaneamente em todos os computadores abertos via sincronização Realtime sub-100ms e limpa automaticamente o painel direito em monitores passivos no Modo Ticket sem apagar rascunhos que um operador esteja digitando.'
+      },
+      {
+        id: 'v9-0-0-internal-completion-tags-leak-shield',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Blindagem contra Vazamento de Tags Internas de Conclusão em Todas as Rotas de Envio e Copiloto CRM',
+        description:
+          'Intercepta e remove marcadores internos de conclusão (como [[TICKET_CONCLUIDO]]) em todas as rotas de envio do motor WhatsApp, fluxos de IA e respostas do Copiloto CRM, garantindo que nenhum comando técnico chegue ao celular do cliente.'
+      },
+      {
+        id: 'v9-0-0-atomic-cas-ticket-close-postgrest-safe',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Fechamento Atômico Seguro (CAS) entre conversations e chat_tickets sem Colunas Inválidas PostgREST',
+        description:
+          'Executa transição atômica Compare-And-Swap sincronizada entre conversations e chat_tickets validando que nenhuma mensagem nova entrou durante o fechamento e eliminando referências a colunas inexistentes nas chamadas PostgREST.'
+      }
+    ]
+  },
+  {
     version: '8.9.9',
     date: '20/12/2026',
     summary:

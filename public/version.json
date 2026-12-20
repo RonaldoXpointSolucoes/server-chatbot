@@ -1,5 +1,5 @@
 {
-  "version": "8.9.9",
-  "buildDate": "2026-12-20T16:10:16.577Z",
-  "summary": "Ponte Bidirecional Automática Motoboy ↔ Luna IA ↔ Cliente (Texto, Áudio e Pino GPS), Badges Ao Vivo de Etapa do Pedido PDV/KDS/Totem no ChatDashboard, Detecção Automática de Motoboys em Turno & Modo Luna Logística, Autoatendimento de Status & Pós-Entrega e Correções de Pino GPS e Ecos KDS / Servidor v8.7.1 (v8.9.9)"
+  "version": "9.0.0",
+  "buildDate": "2026-12-20T22:06:39.758Z",
+  "summary": "Motor Inteligente de Auto-Resolução de Tickets (Tela Clean / Inbox Zero — Fim de Assunto + Inatividade 15 min), Tela & Modal SaaS Multi-Tenant de Configuração (/settings/ticket-auto-resolve), Firewall de 8 Travas Anti-Perda de Cliente, Sincronização Realtime <100ms e Correções de Tags Internas e Fechamento Atômico CAS / Servidor v8.7.2 (v9.0.0)"
 }
