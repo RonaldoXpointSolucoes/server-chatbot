@@ -712,6 +712,140 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.0.1',
+    date: '20/12/2026',
+    summary:
+      'DevLogger 360° (Nova Central de Observabilidade e Alertas de Automação em Tempo Real nos Nós PROD-C e ALFA-A), Salvamento Blindado de Dados Comerciais & Selo WhatsApp Business vs WhatsApp Pessoal, Blindagem Multi-Tenant & Anti-SSRF no API Gateway e Correções do Copiloto CRM, Auto-Resolução de Tickets e Outbox Baileys v7 / Servidor v8.7.3 (v9.0.1)',
+    notes: [
+      {
+        id: 'v9-0-1-devlogger-360-observability-realtime-alerts',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'DevLogger 360° — Nova Central de Observabilidade e Alertas de Automação em Tempo Real',
+        description:
+          'Reforma completa (-72% de código legado removido) com captura 100% de falhas de automação/IA, HTTP 4xx/5xx, erros lógicos HTTP 200 { ok: false }, timeouts de rede, PostgREST/RLS, Baileys XMPP e monitoramento simultâneo dos nós PROD-C e ALFA-A mesmo com a gaveta fechada.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Observabilidade SaaS • Cockpit Antigravity DevLogger 360° (PROD-C & ALFA-A)',
+          purpose:
+            'Capturar e sinalizar em tempo real qualquer falha silenciosa de automação, IA, API HTTP 4xx/5xx, respostas HTTP 200 { ok: false }, bloqueios PostgREST/RLS, timeouts de rede ou quedas XMPP Baileys nos nós PROD-C e ALFA-A — alertando visualmente com farol pulsante mesmo quando a gaveta está fechada.',
+          whereToAccess: [
+            '1. Em qualquer tela autenticada do ChatBoot, localize o botão flutuante do Terminal/Alerta no canto inferior direito ("Abrir Antigravity DevLogger 360°")',
+            '2. Mesmo com a gaveta fechada, o barramento monitora PROD-C e ALFA-A em segundo plano e acende o contador âmbar/vermelho pulsante ao detectar qualquer erro real',
+            '3. Ao abrir o Cockpit DevLogger 360°, navegue entre Console 360°, Transações GastroFood e Saúde & Varredura Preventiva (ou acesse /settings/logs para histórico consolidado)'
+          ],
+          howToTest: [
+            '1. Clique no ícone flutuante do DevLogger 360° no canto inferior direito da tela para abrir o novo Cockpit enxuto.',
+            '2. Na faixa superior de ações rápidas, clique em "Sincronizar Nós" e em "Varredura Preventiva" para inspecionar instantaneamente a saúde de PROD-C, ALFA-A, Store/WSS e PostgREST.',
+            '3. Feche a gaveta e observe que novas falhas de API, RLS ou automação disparam o badge numérico de alerta no botão flutuante em tempo real, com cópia de diagnóstico formatado em 1 clique.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Cockpit Global: Antigravity DevLogger 360° (PROD-C & ALFA-A)',
+            contextElements: ['🖥️ Server SSE', '🔄 Sincronizar Nós', '🔍 Check Store/WSS'],
+            targetButtonLabel: '🛡️ Varredura Preventiva • DevLogger 360° 👆 Clique Aqui',
+            targetButtonPosition:
+              'Botão flutuante no canto inferior direito da tela e barra de ações rápidas do Cockpit DevLogger 360°',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Logs de Operação & Telemetria (/settings/logs)',
+            route: '/settings/logs'
+          }
+        }
+      },
+      {
+        id: 'v9-0-1-shielded-business-profile-save-account-badge',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+        title:
+          'Salvamento Blindado de Dados Comerciais & Identificação WhatsApp Business vs WhatsApp Pessoal',
+        description:
+          'Na Central Baileys v7 e em Configurações da Empresa, salva os dados comerciais no banco do ChatBoot antes da sincronização XMPP, exibe selo claro do tipo de conta (WhatsApp Business vs WhatsApp Pessoal), elimina perda silenciosa de salvamento por RLS (PUT /api/v1/companies/:id/settings) e reporta diagnósticos claros em português.',
+        guide: {
+          moduleGroup: 'baileys-hub-business',
+          moduleLabel: 'Central Baileys v7 ("🏪 Perfil Business") & Configurações da Empresa (/settings/account)',
+          purpose:
+            'Garantir que endereço, descrição comercial, e-mail, site e configurações da empresa nunca sejam perdidos por bloqueio silencioso de RLS ou rejeição XMPP em contas pessoais, identificando claramente se o número conectado é WhatsApp Business ou WhatsApp Pessoal.',
+          whereToAccess: [
+            '1. No topo do Chat ao Vivo (/chat) ou em Conexões (/instances), clique no botão "⚡ Baileys v7" e abra a 2ª aba "🏪 Perfil Business"',
+            '2. Confira no topo da aba o selo automático de identificação da conta conectada ("WhatsApp Business" ou "WhatsApp Pessoal")',
+            '3. Para dados cadastrais gerais da empresa, acesse também Menu Lateral ➔ Configurações ➔ Conta / Empresa (/settings/account)'
+          ],
+          howToTest: [
+            '1. Clique em "Abrir Aba Perfil Business na Central Baileys v7" abaixo (ou acesse /settings/account).',
+            '2. Verifique o selo indicando se a instância ativa é WhatsApp Business ou WhatsApp Pessoal.',
+            '3. Altere Descrição, Endereço, E-mail ou Site e clique em "💾 Salvar Perfil Comercial": os dados são persistidos imediatamente no banco via rota autenticada PUT /api/v1/companies/:id/settings e sincronizados via XMPP com retorno claro em português.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Modal: Central Baileys v7 ➔ Aba "🏪 Perfil Business" & /settings/account',
+            contextElements: ['🏷️ Selo WhatsApp Business / Pessoal', '🏪 Perfil Business', '🏢 Config. Empresa'],
+            targetButtonLabel: '💾 Salvar Perfil Comercial Blindado 👆 Clique Aqui',
+            targetButtonPosition:
+              'Aba "🏪 Perfil Business" dentro da Central Baileys v7 e botão Salvar em /settings/account',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Aba Perfil Business na Central Baileys v7',
+            openBaileysHubTab: 'business'
+          }
+        }
+      },
+      {
+        id: 'v9-0-1-multi-tenant-auth-guard-redaction-anti-ssrf',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Blindagem de Autenticação Multi-Tenant, Redação de Segredos e Anti-SSRF no API Gateway',
+        description:
+          'Separação estrita entre credencial da empresa (x-api-key) e chave de instância (apikey) em auth-guard.js e engineAuthHeaders.ts com backfill automático de global_api_key por tenant, mascaramento de segredos em logs e proteção Anti-SSRF no gateway.'
+      },
+      {
+        id: 'v9-0-1-realtime-tenant-labels-overnight-hours-824-tests',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Isolamento Realtime de tenant_labels, Virada da Madrugada em Horários de Categorias GastroFood e 100% das 129 Suítes de Testes (824/824 testes) Aprovadas',
+        description:
+          'Filtra eventos Realtime de tenant_labels estritamente por empresa ativa, suporta janelas de horário que cruzam a meia-noite (virada da madrugada) nas categorias do cardápio GastroFood e valida toda a plataforma com 129/129 suítes e 824/824 testes automatizados aprovados.'
+      },
+      {
+        id: 'v9-0-1-crm-copilot-history-message-type-transcription-fix',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Correção de Leitura de Histórico (message_type / transcription) no Copiloto CRM para Lançamento de Pedidos e Resumos',
+        description:
+          'Corrige a leitura de mensagens multimídia, tipos de mensagem (message_type) e transcrições de áudio (transcription) no Copiloto CRM, restaurando a extração fiel do contexto da conversa para montagem de pedidos e geração de resumos inteligentes.'
+      },
+      {
+        id: 'v9-0-1-chat-tickets-resolved-status-orphan-cleanup',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          "Alinhamento de Status 'resolved' em chat_tickets na Auto-Resolução & Limpeza Automática de Tickets Órfãos",
+        description:
+          "Unifica a gravação e filtragem do status 'resolved' na tabela chat_tickets durante o fechamento automático e higieniza tickets órfãos sem conversa ativa correspondente para manter a contagem da fila sempre exata."
+      },
+      {
+        id: 'v9-0-1-baileys-v7-forbidden-error-outbox-base64-fix',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Correção do Erro ⚠️ forbidden Invisível na Central Baileys v7 & Decodificação data:image/...;base64 no Outbox',
+        description:
+          'Traduz e trata respostas XMPP forbidden na Central Baileys v7 sem travar a interface ou descartar dados locais, além de decodificar payloads data:image/...;base64 em Buffer binário puro antes do despacho de mídia pelo Outbox.'
+      }
+    ]
+  },
+  {
     version: '9.0.0',
     date: '20/12/2026',
     summary:

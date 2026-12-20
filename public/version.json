@@ -1,5 +1,5 @@
 {
-  "version": "9.0.0",
-  "buildDate": "2026-12-20T22:06:39.758Z",
-  "summary": "Motor Inteligente de Auto-Resolução de Tickets (Tela Clean / Inbox Zero — Fim de Assunto + Inatividade 15 min), Tela & Modal SaaS Multi-Tenant de Configuração (/settings/ticket-auto-resolve), Firewall de 8 Travas Anti-Perda de Cliente, Sincronização Realtime <100ms e Correções de Tags Internas e Fechamento Atômico CAS / Servidor v8.7.2 (v9.0.0)"
+  "version": "9.0.1",
+  "buildDate": "2026-12-20T23:41:28.267Z",
+  "summary": "DevLogger 360° (Nova Central de Observabilidade e Alertas de Automação em Tempo Real nos Nós PROD-C e ALFA-A), Salvamento Blindado de Dados Comerciais & Selo WhatsApp Business vs WhatsApp Pessoal, Blindagem Multi-Tenant & Anti-SSRF no API Gateway e Correções do Copiloto CRM, Auto-Resolução de Tickets e Outbox Baileys v7 / Servidor v8.7.3 (v9.0.1)"
 }
