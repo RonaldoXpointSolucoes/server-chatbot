@@ -22,6 +22,7 @@ import {
 import { syncContactAutoLabelsFromConversationPdv } from './contact-auto-labels.js';
 import { recordAiCrmInternalNote } from './crm-internal-note-helper.js';
 import { resolveDeliveryBridgeOnOrderClosed } from './courier-customer-bridge.js';
+import { ticketAutoResolveManager } from './ticket-auto-resolve-manager.js';
 import { getBrPhoneVariations } from '../event-processor/helpers.js';
 import { BoundedMap } from '../utils/boundedCache.js';
 
@@ -714,13 +715,36 @@ export async function processPdvKdsLifecycleEvent({
     }).catch(() => {});
   }
 
+  // Trigger guarded auto-resolution on PDV_ORDER_COMPLETED (`🎉 *SEU PEDIDO FOI CONCLUÍDO* 🎉`)
+  let autoResolveResult = null;
+  if (classified.kind === 'PDV_ORDER_COMPLETED') {
+    autoResolveResult = await ticketAutoResolveManager
+      .tryResolveOnPdvOrderCompleted({
+        supabase,
+        realtime,
+        tenantId,
+        instanceId,
+        conversationId,
+        contactId: resolvedContactId,
+        contact: {
+          ...(contact || {}),
+          id: resolvedContactId,
+          customer_profile: nextProfile
+        },
+        text,
+        timestamp: tsDate
+      })
+      .catch(() => null);
+  }
+
   return {
     handled: true,
     kind: classified.kind,
     classified,
     contactId: resolvedContactId,
     activeOrder: nextActiveOrder,
-    matchedCourier
+    matchedCourier,
+    autoResolveResult
   };
 }
 

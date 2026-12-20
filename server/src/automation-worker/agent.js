@@ -93,6 +93,12 @@ import {
   closingSoonNudgeManager
 } from './store-closing-guard.js';
 import {
+  ticketAutoResolveManager,
+  resolveEffectiveTicketAutoResolveConfig,
+  stripAiTopicCompletedTag,
+  detectDeterministicTopicCompletion
+} from './ticket-auto-resolve-manager.js';
+import {
   buildGastrofoodPixPayload,
   classifyGastrofoodPixError,
   sanitizePixEmvPayload,
@@ -3073,6 +3079,9 @@ class AutomationWorker {
 
         const item = this._buildInboundJobItem(params);
         const msgSeq = this.turnCoordinator.bumpInboundSeq(key);
+        if (conversationId) {
+            ticketAutoResolveManager.cancelPendingPostReplyResolve(conversationId);
+        }
         let job = this.pendingJobs.get(key);
 
         if (job && !job.dispatched && !job.cancelled) {
@@ -3128,6 +3137,7 @@ class AutomationWorker {
 
     cancelPendingMessage(conversationIdOrJid, reason = 'atendente_humano', instanceId = null) {
         if (!conversationIdOrJid) return;
+        ticketAutoResolveManager.cancelPendingPostReplyResolve(String(conversationIdOrJid).trim());
         const targetStr = String(conversationIdOrJid).trim();
         const targetVariations = getBrPhoneVariations(targetStr);
 
@@ -3157,6 +3167,7 @@ class AutomationWorker {
                 this.turnCoordinator?.supersedePreDispatchWait(k, reason);
                 if (job.params?.conversationId) {
                     this.pendingHandoffConvs?.delete(job.params.conversationId);
+                    ticketAutoResolveManager.cancelPendingPostReplyResolve(job.params.conversationId);
                 }
                 if (job.generationTimeout) clearTimeout(job.generationTimeout);
                 if (job.sendTimeout) clearTimeout(job.sendTimeout);
@@ -3302,6 +3313,7 @@ class AutomationWorker {
                     null;
 
                 let latestAttribution = null;
+                let latestSessionCtx = null;
                 let hadIrreversibleSideEffect = false;
                 let responseText = await this.generateResponse({
                     ...job.params,
@@ -3312,6 +3324,7 @@ class AutomationWorker {
                     history: dbHistory,
                     mediaItems: job.inboundItems || job.params?.mediaItems || [],
                     onAttribution: (attr) => { latestAttribution = attr; },
+                    onSessionContext: (ctx) => { latestSessionCtx = ctx; },
                     onIrreversibleSideEffect: () => { hadIrreversibleSideEffect = true; }
                 });
 
@@ -3406,6 +3419,74 @@ class AutomationWorker {
                 job.composing = false;
                 if (this.pendingJobs?.get(key) === job) {
                     this.pendingJobs.delete(key);
+                }
+
+                // Rule A: Post-Reply Semantic / Deterministic Topic Auto-Resolution (`1500ms` guarded check)
+                if (
+                    sendOutcome?.sent &&
+                    !sendOutcome.didTriggerHumanHandoff &&
+                    !job.cancelled &&
+                    job.params?.tenantId &&
+                    job.params?.conversationId &&
+                    !this.pendingHandoffConvs?.has(job.params.conversationId) &&
+                    this.turnCoordinator.getInboundSeq(key) === genStartSeq
+                ) {
+                    const deliveredReplyText = sendOutcome.cleanText || responseText;
+                    const effResolveCfg = resolveEffectiveTicketAutoResolveConfig(
+                        latestSessionCtx?.companySettings || {},
+                        job.params.instanceId,
+                        latestSessionCtx?.domainCaps || null
+                    );
+
+                    if (effResolveCfg.enabled && effResolveCfg.topic_completion_enabled) {
+                        const detCompletion = detectDeterministicTopicCompletion({
+                            inboundText: combinedText,
+                            inboundMessageType: dominantMessageType,
+                            outboundText: deliveredReplyText,
+                            isClosed: Boolean(latestSessionCtx?.isStoreClosed),
+                            recentMessages:
+                                Array.isArray(latestSessionCtx?.activeSessionMsgs) &&
+                                latestSessionCtx.activeSessionMsgs.length > 0
+                                    ? latestSessionCtx.activeSessionMsgs
+                                    : dbHistory,
+                            config: effResolveCfg
+                        });
+                        const aiTaggedCompletion = Boolean(
+                            latestSessionCtx?.topicCompletedByAi || sendOutcome.hadTopicCompletedTag
+                        );
+
+                        if (detCompletion.matched || aiTaggedCompletion) {
+                            const effectiveSubRule = detCompletion.matched
+                                ? detCompletion.subRule
+                                : (latestSessionCtx?.isStoreClosed ? 'closed_store_ack' : 'farewell_and_thanks');
+                            const effectiveReasonLabel = detCompletion.matched
+                                ? detCompletion.reasonLabel
+                                : (effectiveSubRule === 'closed_store_ack'
+                                    ? 'Aviso de loja fechada confirmado'
+                                    : 'Assunto finalizado');
+
+                            ticketAutoResolveManager.schedulePostReplyResolve({
+                                tenantId: job.params.tenantId,
+                                instanceId: job.params.instanceId,
+                                conversationId: job.params.conversationId,
+                                contactId: job.params.contactId,
+                                key,
+                                expectedInboundSeq: genStartSeq,
+                                outgoingBotReply: deliveredReplyText,
+                                subRule: effectiveSubRule,
+                                reasonLabel: effectiveReasonLabel,
+                                companySettings: latestSessionCtx?.companySettings || null,
+                                domainCaps: latestSessionCtx?.domainCaps || null,
+                                turnCoordinator: this.turnCoordinator,
+                                AutomationWorkerRef: this,
+                                supabaseClient: job.params.supabaseClient || null,
+                                delayMs:
+                                    job.params.postReplyResolveDelayMs !== undefined
+                                        ? job.params.postReplyResolveDelayMs
+                                        : 1500
+                            });
+                        }
+                    }
                 }
             } catch (genErr) {
                 console.error('[AutomationWorker] Falha ao processar AI no triggerGeneration:', genErr);
@@ -4578,6 +4659,21 @@ class AutomationWorker {
                 }
             }
 
+            const effAutoResolvePromptCfg = resolveEffectiveTicketAutoResolveConfig(
+                companySettings,
+                instanceId,
+                domainCaps
+            );
+            const autoResolveTopicDirective =
+                !isCourierOperationalMode &&
+                !postDeliveryComplaintRes?.escalated &&
+                effAutoResolvePromptCfg.enabled &&
+                effAutoResolvePromptCfg.topic_completion_enabled
+                    ? `\n\n### 🎫 MARCADOR INVISÍVEL DE FIM DE ATENDIMENTO (\`[[TICKET_CONCLUIDO]]\`) ###\n` +
+                      `- Anexe a tag exata \`[[TICKET_CONCLUIDO]]\` no FINAL da sua resposta SOMENTE quando o assunto do cliente estiver 100% encerrado neste turno (ex: despedida final, agradecimento após dúvida já respondida, confirmação/agradecimento/figurinha após aviso de loja fechada, ou agradecimento pós-pedido já concluído).\n` +
+                      `- PROIBIDO emitir \`[[TICKET_CONCLUIDO]]\` se: (1) sua resposta contiver QUALQUER pergunta (\`?\`) ou solicitar dados/escolhas ao cliente; (2) houver pedido em montagem, endereço/pagamento pendente ou PIX aguardando pagamento/comprovante; (3) houver transferência para atendente humano, ocorrência pós-entrega ou ponte com entregador.\n`
+                    : '';
+
             const systemPrompt = isCourierOperationalMode
                 ? replaceTokens(
                     buildCourierOperationalSystemPrompt({
@@ -4592,6 +4688,7 @@ class AutomationWorker {
                     basePrompt +
                     contextText +
                     correctionsText +
+                    autoResolveTopicDirective +
                     `\n\n### REGRA SOBERANA DE PRIVACIDADE (PRECEDÊNCIA SOBRE QUALQUER TRECHO RAG ANTIGO) ###\n${GLOBAL_ZERO_CPF_GUARDRAIL}\n`
                 );
             
@@ -8470,6 +8567,15 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 });
             }
 
+            const preFwTagStrip = stripAiTopicCompletedTag(finalResponseText);
+            finalResponseText = preFwTagStrip.cleanText;
+            let hasAiTopicCompletedTag = Boolean(
+                preFwTagStrip.hasTopicCompletedTag &&
+                !usedContingencyFallback &&
+                !isCourierOperationalMode &&
+                !postDeliveryComplaintRes?.escalated
+            );
+
             if (domainCaps.allowTotemProTools) {
                 const finalFwCheck = validateTotemResponseAgainstLedger({
                     text: finalResponseText,
@@ -8491,6 +8597,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                         }).catch(() => {});
                     } catch (_) {}
                     usedContingencyFallback = true;
+                    hasAiTopicCompletedTag = false;
                     finalResponseText = buildFailClosedTotemFallback({
                         userMessage: textMessage,
                         hasActiveSession: isOngoingSessionFlag
@@ -8498,6 +8605,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 }
             }
 
+            finalResponseText = stripAiTopicCompletedTag(finalResponseText).cleanText;
             finalResponseText = stripRedundantSessionGreeting(finalResponseText, {
                 hasGreetingInCurrentSession
             });
@@ -8525,6 +8633,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 isContingencyFallback: usedContingencyFallback
             });
 
+            if (hasAiTopicCompletedTag) {
+                attribution.topic_completed_tag = true;
+            }
+
             if (!this.lastAttributionByConv) this.lastAttributionByConv = new Map();
             const attrKey = conversationId || jid;
             if (attrKey) {
@@ -8538,7 +8650,17 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 try { onAttribution(attribution); } catch (_) {}
             }
             if (typeof onSessionContext === 'function') {
-                try { onSessionContext({ ...sessionOrderContext, toolExecutionHistory }); } catch (_) {}
+                try {
+                    onSessionContext({
+                        ...sessionOrderContext,
+                        toolExecutionHistory,
+                        topicCompletedByAi: hasAiTopicCompletedTag,
+                        isStoreClosed: Boolean(isClosed),
+                        companySettings,
+                        domainCaps,
+                        activeSessionMsgs
+                    });
+                } catch (_) {}
             }
 
             return finalResponseText;
@@ -8756,7 +8878,8 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 return { sent: false, reason: 'superseded_by_new_inbound' };
             }
 
-            finalResponseText = formatAiMessageForWhatsApp(finalResponseText);
+            const sendTimeTagStrip = stripAiTopicCompletedTag(finalResponseText);
+            finalResponseText = formatAiMessageForWhatsApp(sendTimeTagStrip.cleanText);
             if (finalResponseText && sock) {
                 if (!this.turnCoordinator) {
                     this.turnCoordinator = new ConversationTurnCoordinator();
@@ -8886,8 +9009,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                         grounding_audit: attribution.grounding_audit,
                         multimodal_context: attribution.multimodal_context,
                         retrieved_chunks_count: attribution.retrieved_chunks_count,
-                        grounded_chunks_count: attribution.grounded_chunks_count
+                        grounded_chunks_count: attribution.grounded_chunks_count,
+                        ...(attribution.topic_completed_tag ? { topic_completed_tag: true } : {})
                     } : {}),
+                    ...(sendTimeTagStrip.hasTopicCompletedTag ? { topic_completed_tag: true } : {}),
                     ...extraRawPayload
                 };
                 const { isSocketOpen: sManagerIsOpen } = await import('../session-manager/index.js').catch(() => ({}));
@@ -9091,8 +9216,11 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     }
                 }
 
+                let didTriggerHumanHandoff = false;
                 if (conversationId && this.pendingHandoffConvs?.has(conversationId)) {
+                    didTriggerHumanHandoff = true;
                     this.pendingHandoffConvs.delete(conversationId);
+                    ticketAutoResolveManager.cancelPendingPostReplyResolve(conversationId);
                     closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
                     await db.from('conversations').update({
                         status: 'open',
@@ -9104,7 +9232,15 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 
                 closingSoonNudgeManager.touchStoreReply({ tenantId, conversationId, atMs: Date.now() });
                 this.turnCoordinator?.recordSentReply(convKey, finalResponseText);
-                return { sent: true, reason: null };
+                return {
+                    sent: true,
+                    reason: null,
+                    cleanText: finalResponseText,
+                    hadTopicCompletedTag: Boolean(
+                        attribution?.topic_completed_tag || sendTimeTagStrip.hasTopicCompletedTag
+                    ),
+                    didTriggerHumanHandoff
+                };
             }
             return { sent: false, reason: 'missing_sock_or_text' };
         } catch (err) {
@@ -9117,6 +9253,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 export const AutomationAgent = AutomationWorker;
 export { AutomationWorker, GeminiCircuitBreakerManager, normalizeGastrofoodPayloadWithValidation };
 const defaultAutomationWorker = new AutomationWorker();
+ticketAutoResolveManager.setAutomationWorker(defaultAutomationWorker);
 
 closingSoonNudgeManager.configure({
     supabase,

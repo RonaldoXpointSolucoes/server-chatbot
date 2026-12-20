@@ -9,6 +9,7 @@ import diagnosticsRoutes from './diagnostics.js';
 import crmApiRoutes from './crm-api.js';
 import crmCopilotRoutes from './crm-copilot.js';
 import cashReconciliationRoutes from './cash-reconciliation.js';
+import ticketAutoResolveRoutes from './ticket-auto-resolve.js';
 import { backfillTenantContactAutoLabels } from '../automation-worker/contact-auto-labels.js';
 import systemLogger from '../system-logger.js';
 import { supabase } from '../supabase.js';
@@ -31,6 +32,10 @@ router.use('/pix', pixPublicRoutes);
 // Rotas de logs e diagnóstico em tempo real do sistema (SSE e REST)
 router.use('/v1/system/logs', systemLogger);
 router.use('/system/logs', systemLogger);
+
+// Motor Multi-Tenant de Auto-Resolução Inteligente de Tickets (/api/v1/tickets/auto-resolve & /api/tickets/auto-resolve)
+router.use('/v1/tickets/auto-resolve', ticketAutoResolveRoutes);
+router.use('/tickets/auto-resolve', ticketAutoResolveRoutes);
 
 router.use('/v1', instanceRoutes);
 router.use('/v1', messageRoutes);

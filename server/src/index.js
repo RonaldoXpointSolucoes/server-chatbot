@@ -37,6 +37,7 @@ import autoRagTrainer from './automation-worker/auto-rag-trainer.js';
 import weeklyRagSyncScheduler from './automation-worker/weekly-rag-sync-scheduler.js';
 import AutomationWorker from './automation-worker/agent.js';
 import { closingSoonNudgeManager } from './automation-worker/store-closing-guard.js';
+import { ticketAutoResolveManager } from './automation-worker/ticket-auto-resolve-manager.js';
 import { startWaCallsListener } from './wacalls-listener.js';
 import { buildInboxKnowledgeMigrationSql } from './db/inboxKnowledgeMigrationsSql.js';
 import { loadVoucherV3MigrationSql } from './db/voucherV3MigrationsSql.js';
@@ -1278,30 +1279,39 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
             voucherEngine.startMonthlyRenewalScheduler();
             console.log("[Worker Boot] Inicializando Agendador Automático Semanal do RAG 3.0...");
             weeklyRagSyncScheduler.start();
+            const hasActiveSessionLeaseForWorker = async ({ instanceId }) => {
+                if (!instanceId) return false;
+                if (sessionManager?.sessions?.has(instanceId)) return true;
+                try {
+                    const { data: instRow } = await supabase
+                        .from('whatsapp_instances')
+                        .select('status, assigned_node_id')
+                        .eq('id', instanceId)
+                        .maybeSingle();
+                    if (!instRow || instRow.status !== 'connected') return false;
+                    return !instRow.assigned_node_id || instRow.assigned_node_id === NODE_ID;
+                } catch {
+                    return false;
+                }
+            };
             closingSoonNudgeManager.configure({
                 supabase,
                 nodeId: NODE_ID,
                 isInstanceAllowedForNodeFn: isInstanceAllowedForNode,
-                hasActiveSessionLeaseFn: async ({ instanceId }) => {
-                    if (!instanceId) return false;
-                    if (sessionManager?.sessions?.has(instanceId)) return true;
-                    try {
-                        const { data: instRow } = await supabase
-                            .from('whatsapp_instances')
-                            .select('status, assigned_node_id')
-                            .eq('id', instanceId)
-                            .maybeSingle();
-                        if (!instRow || instRow.status !== 'connected') return false;
-                        return !instRow.assigned_node_id || instRow.assigned_node_id === NODE_ID;
-                    } catch {
-                        return false;
-                    }
-                }
+                hasActiveSessionLeaseFn: hasActiveSessionLeaseForWorker
             });
             closingSoonNudgeManager.start();
+            ticketAutoResolveManager.configure({
+                supabase,
+                nodeId: NODE_ID,
+                isInstanceAllowedForNodeFn: isInstanceAllowedForNode,
+                hasActiveSessionLeaseFn: hasActiveSessionLeaseForWorker,
+                automationWorker: AutomationWorker
+            });
+            ticketAutoResolveManager.start();
         }
     } catch(err) {
-        console.error("[Worker Boot] Erro ao iniciar Schedulers Recorrentes (Vouchers/RAG/ClosingGuard):", err.message);
+        console.error("[Worker Boot] Erro ao iniciar Schedulers Recorrentes (Vouchers/RAG/ClosingGuard/TicketAutoResolve):", err.message);
     }
 
     try {
@@ -1456,6 +1466,7 @@ const gracefulShutdown = async (signal) => {
         await flushAllPendingWrites();
         weeklyRagSyncScheduler.stop();
         closingSoonNudgeManager.stop();
+        ticketAutoResolveManager.stop();
         const { stopEmbeddingWorker } = await import('./embeddings/pipeline.js');
         await stopEmbeddingWorker();
         console.log(`[Antigravity Boot] Sincronização de chaves e encerramento de sockets concluídos com sucesso.`);
