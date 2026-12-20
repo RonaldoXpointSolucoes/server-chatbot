@@ -1,5 +1,6 @@
 import { supabase, masterSupabase } from '../services/supabase';
 import { getActiveEngineUrl, ENVIRONMENTS } from '../services/environmentService';
+import { resolveEngineApiKeyHeaderPair } from '../telemetry/fetchInterceptorCore.ts';
 
 export const XPOINT_PLATFORM_ADMIN_TENANT_ID = '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21';
 
@@ -260,22 +261,21 @@ export async function buildEngineAuthHeaders(
     typeof (import.meta as any)?.env?.VITE_EVOLUTION_GLOBAL_API_KEY === 'string'
       ? (import.meta as any).env.VITE_EVOLUTION_GLOBAL_API_KEY.trim()
       : '';
-  const trimmedExplicit = typeof explicitApiKey === 'string' ? explicitApiKey.trim() : '';
-  const cleanExplicitKey =
-    trimmedExplicit &&
-    trimmedExplicit !== 'INTERNAL_KEY' &&
-    trimmedExplicit !== '356c087d9-4073-4ceb-986a-09083992518c' &&
-    (!publicBundleKey || trimmedExplicit !== publicBundleKey)
-      ? trimmedExplicit
-      : null;
-
-  const resolvedApiKey =
-    (effectiveTenantId ? await resolveTenantGlobalApiKey(effectiveTenantId) : null) ||
-    cleanExplicitKey;
+  const tenantGlobalApiKey = effectiveTenantId
+    ? await resolveTenantGlobalApiKey(effectiveTenantId)
+    : null;
+  const { xApiKey: resolvedApiKey, instanceApiKey: cleanExplicitKey } =
+    resolveEngineApiKeyHeaderPair({
+      tenantGlobalApiKey,
+      explicitApiKey,
+      publicBundleKey
+    });
 
   if (resolvedApiKey) {
     headers['x-api-key'] = resolvedApiKey;
-    headers['apikey'] = resolvedApiKey;
+  }
+  if (cleanExplicitKey) {
+    headers['apikey'] = cleanExplicitKey;
   }
 
   if (isProbe) {

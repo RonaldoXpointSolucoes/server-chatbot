@@ -668,6 +668,40 @@ export function isLogItemAllowedForTenant(
   return itemTenant === activeTenantId;
 }
 
+/**
+ * Separates company-scoped `x-api-key` (`companies.global_api_key`) from instance-scoped `apikey`
+ * (`whatsapp_instances.api_key`). NEVER copies `companies.global_api_key` into `apikey` when
+ * `explicitApiKey` is omitted/placeholder, preventing `401 Invalid API Key provided for this instance`
+ * on `/api/v1/instances/:instanceId/*`.
+ */
+export function resolveEngineApiKeyHeaderPair(params: {
+  tenantGlobalApiKey?: string | null;
+  explicitApiKey?: string | null;
+  publicBundleKey?: string | null;
+}): { xApiKey: string | null; instanceApiKey: string | null } {
+  const cleanPublicKey =
+    typeof params.publicBundleKey === 'string' ? params.publicBundleKey.trim() : '';
+  const trimmedExplicit =
+    typeof params.explicitApiKey === 'string' ? params.explicitApiKey.trim() : '';
+  const cleanExplicitKey =
+    trimmedExplicit &&
+    trimmedExplicit !== 'INTERNAL_KEY' &&
+    trimmedExplicit !== '356c087d9-4073-4ceb-986a-09083992518c' &&
+    (!cleanPublicKey || trimmedExplicit !== cleanPublicKey)
+      ? trimmedExplicit
+      : null;
+
+  const cleanTenantGlobalKey =
+    typeof params.tenantGlobalApiKey === 'string' && params.tenantGlobalApiKey.trim()
+      ? params.tenantGlobalApiKey.trim()
+      : null;
+
+  return {
+    xApiKey: cleanTenantGlobalKey || cleanExplicitKey,
+    instanceApiKey: cleanExplicitKey
+  };
+}
+
 export async function runBackendErrorSync(params: BackendErrorSyncParams): Promise<number> {
   const {
     activeTenantId,

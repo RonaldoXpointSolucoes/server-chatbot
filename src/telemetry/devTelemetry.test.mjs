@@ -18,7 +18,8 @@ import {
   upsertFingerprintedEvent,
   runBackendErrorSync,
   resetBackendSyncCursors,
-  isLogItemAllowedForTenant
+  isLogItemAllowedForTenant,
+  resolveEngineApiKeyHeaderPair
 } from './fetchInterceptorCore.ts';
 import {
   formatSingleDiagnosticBlock,
@@ -804,5 +805,68 @@ test('multi-tenant SSE filter & Seam 2 global_api_key security guards (no public
       devLoggerSrc.includes('isLogItemAllowedForTenant(logItem, activeSseTenantId, isAdminNow)') &&
       devLoggerSrc.includes('logItem?.requiresAction ??'),
     'DevLogger.tsx must scope SSE /stream by tenantId for non-admins and read requiresAction ?? requires_action'
+  );
+});
+
+test('engineAuthHeaders x-api-key vs apikey separation: never copies companies.global_api_key into instance-scoped apikey header', () => {
+  const companyGlobalKey = 'comp-global-uuid-key-1111';
+  const instanceSecretKey = 'inst-baileys-key-2222';
+  const publicBundleKey = '356c087d9-4073-4ceb-986a-09083992518c';
+
+  // 1. invokeBaileysAction / BaileysInstanceHubModal default placeholder key -> x-api-key set, apikey OMITTED!
+  const hubDefaultPair = resolveEngineApiKeyHeaderPair({
+    tenantGlobalApiKey: companyGlobalKey,
+    explicitApiKey: publicBundleKey,
+    publicBundleKey
+  });
+  assert.equal(hubDefaultPair.xApiKey, companyGlobalKey);
+  assert.equal(
+    hubDefaultPair.instanceApiKey,
+    null,
+    'Placeholder/public key must NOT set instanceApiKey (`apikey` header)'
+  );
+
+  // 2. Company-scoped call without explicitApiKey -> x-api-key set, apikey OMITTED!
+  const companyCallPair = resolveEngineApiKeyHeaderPair({
+    tenantGlobalApiKey: companyGlobalKey,
+    explicitApiKey: null,
+    publicBundleKey
+  });
+  assert.equal(companyCallPair.xApiKey, companyGlobalKey);
+  assert.equal(
+    companyCallPair.instanceApiKey,
+    null,
+    'Omitted explicitApiKey must NEVER copy companies.global_api_key into `apikey` header'
+  );
+
+  // 3. INTERNAL_KEY placeholder -> x-api-key set, apikey OMITTED!
+  const internalKeyPair = resolveEngineApiKeyHeaderPair({
+    tenantGlobalApiKey: companyGlobalKey,
+    explicitApiKey: 'INTERNAL_KEY',
+    publicBundleKey
+  });
+  assert.equal(internalKeyPair.xApiKey, companyGlobalKey);
+  assert.equal(internalKeyPair.instanceApiKey, null);
+
+  // 4. Real per-instance whatsapp_instances.api_key supplied -> x-api-key gets company key AND apikey gets instance key!
+  const explicitInstancePair = resolveEngineApiKeyHeaderPair({
+    tenantGlobalApiKey: companyGlobalKey,
+    explicitApiKey: instanceSecretKey,
+    publicBundleKey
+  });
+  assert.equal(explicitInstancePair.xApiKey, companyGlobalKey);
+  assert.equal(explicitInstancePair.instanceApiKey, instanceSecretKey);
+
+  // 5. Structural check on src/utils/engineAuthHeaders.ts
+  const engineAuthSrc = fs.readFileSync(path.join(repoRoot, 'src/utils/engineAuthHeaders.ts'), 'utf8');
+  assert.equal(
+    engineAuthSrc.includes("headers['apikey'] = resolvedApiKey"),
+    false,
+    "engineAuthHeaders.ts must NEVER assign resolvedApiKey to headers['apikey']"
+  );
+  assert.ok(
+    engineAuthSrc.includes("if (resolvedApiKey) {\n    headers['x-api-key'] = resolvedApiKey;\n  }\n  if (cleanExplicitKey) {\n    headers['apikey'] = cleanExplicitKey;\n  }") ||
+      engineAuthSrc.includes("if (resolvedApiKey) {\r\n    headers['x-api-key'] = resolvedApiKey;\r\n  }\r\n  if (cleanExplicitKey) {\r\n    headers['apikey'] = cleanExplicitKey;\r\n  }"),
+    "engineAuthHeaders.ts must strictly guard headers['apikey'] behind if (cleanExplicitKey)"
   );
 });
