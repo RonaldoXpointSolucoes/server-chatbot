@@ -27,8 +27,7 @@ export function isMasterServerKey(candidate) {
     process.env.INTERNAL_MASTER_API_KEY,
     process.env.GLOBAL_API_KEY,
     process.env.MASTER_API_KEY,
-    process.env.CHATBOOT_API_KEY,
-    process.env.VITE_EVOLUTION_GLOBAL_API_KEY
+    process.env.CHATBOOT_API_KEY
   ]
     .map((k) => String(k || '').trim())
     .filter(Boolean);
@@ -47,13 +46,10 @@ function extractRequestAuthCredentials(req = {}) {
       headers.globalapikey ||
       ''
   ).trim();
-  const adminSessionFlag =
-    String(headers['x-admin-token'] || headers['x-saas-admin'] || '').trim().toLowerCase() === 'true';
 
   return {
     bearerToken,
-    headerApiKey,
-    adminSessionFlag
+    headerApiKey
   };
 }
 
@@ -227,7 +223,7 @@ export async function verifyTenantOrAdminRequest({
     throw Object.assign(new Error('tenantId é obrigatório.'), { status: 400 });
   }
 
-  const { bearerToken, headerApiKey, adminSessionFlag } = extractRequestAuthCredentials(req);
+  const { bearerToken, headerApiKey } = extractRequestAuthCredentials(req);
 
   // 1. Master / Server API Key
   if (isMasterServerKey(bearerToken) || isMasterServerKey(headerApiKey)) {
@@ -341,13 +337,11 @@ export async function verifyTenantOrAdminRequest({
           companyMatchesApiKey(c, candidateApiKey)
         );
 
-        if (matchedCompany && (isXPointAdminCompany(matchedCompany) || adminSessionFlag)) {
+        if (matchedCompany && isXPointAdminCompany(matchedCompany)) {
           return {
             ok: true,
             isSuperAdmin: true,
-            authMethod: isXPointAdminCompany(matchedCompany)
-              ? 'xpoint-admin-api-key'
-              : 'admin-session-api-key',
+            authMethod: 'xpoint-admin-api-key',
             tenantId: resolvedTenantId || matchedCompany.id
           };
         }

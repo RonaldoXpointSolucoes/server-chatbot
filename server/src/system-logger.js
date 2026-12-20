@@ -39,7 +39,11 @@ const rawConsole = {
 };
 
 function broadcast(logEntry) {
+  const entryTenant = logEntry?.tenantId || logEntry?.tenant_id || logEntry?.company_id || null;
   for (const client of clients) {
+    if (client.tenantId && entryTenant && entryTenant !== client.tenantId) {
+      continue;
+    }
     try {
       client.res.write(`data: ${JSON.stringify(logEntry)}\n\n`);
     } catch (_) {}
@@ -253,10 +257,12 @@ export function recordStructuredSystemEvent({
     environment: APP_ENV,
     traceId: traceId || null,
     httpStatus: httpStatus ?? null,
+    requiresAction: computedRequiresAction,
     requires_action: computedRequiresAction,
     source,
     details: sanitizedDetails,
-    count: 1
+    count: 1,
+    occurrences: 1
   };
 
   logBuffer.push(entry);
@@ -272,6 +278,7 @@ export function recordStructuredSystemEvent({
 
     if (existing && now - existing.lastSeenMs < RECENT_LOG_DEDUP_MS && errorBuffer.includes(existing.entry)) {
       existing.entry.count = (existing.entry.count || 1) + 1;
+      existing.entry.occurrences = existing.entry.count;
       existing.entry.timestamp = nowIso;
       existing.entry.lastSeen = nowIso;
       if (sanitizedDetails) {
@@ -317,9 +324,11 @@ export function recordStructuredSystemEvent({
         conversationId: resolvedConversationId,
         traceId: traceId || null,
         httpStatus: httpStatus ?? null,
+        requiresAction: computedRequiresAction,
         requires_action: computedRequiresAction,
         is_timeout: isTimeout,
         count: broadcastEntry.count || 1,
+        occurrences: broadcastEntry.occurrences || broadcastEntry.count || 1,
         details: sanitizedDetails
       }
     });
@@ -455,6 +464,9 @@ function formatDbSystemLogRow(row = {}) {
   const subsystem = inferSubsystem(row.message || '', payload.subsystem || '');
   const code = inferErrorCode(row.message || '', payload.code || '');
 
+  const resolvedRequiresAction = Boolean(payload.requiresAction ?? payload.requires_action);
+  const resolvedCount = Number(payload.occurrences ?? payload.count) || 1;
+
   return {
     type: 'log',
     id: String(row.id || `${row.created_at}-${Math.random().toString(36).slice(2, 6)}`),
@@ -473,9 +485,11 @@ function formatDbSystemLogRow(row = {}) {
     nodeId: payload.nodeId || payload.node || APP_NODE,
     environment: payload.environment || APP_ENV,
     httpStatus: payload.httpStatus ?? null,
-    requires_action: Boolean(payload.requires_action),
+    requiresAction: resolvedRequiresAction,
+    requires_action: resolvedRequiresAction,
     details: payload.details || payload,
-    count: Number(payload.count) || 1,
+    count: resolvedCount,
+    occurrences: resolvedCount,
     source: 'system_logs'
   };
 }
@@ -483,7 +497,7 @@ function formatDbSystemLogRow(row = {}) {
 export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = {}) {
   const router = express.Router();
 
-  // Ponto de Entrada SSE para o Frontend Ouvir em Tempo Real
+  // Ponto de Entrada SSE para o Frontend Ouvir em Tempo Real (com isolamento opcional por ?tenantId=)
   router.get('/stream', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -493,10 +507,18 @@ export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = 
     res.setHeader('X-Accel-Buffering', 'no');
     if (res.flushHeaders) res.flushHeaders();
 
+    const tenantFilter = String(req.query?.tenantId || '').trim() || null;
     const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    clients.push({ id: clientId, res });
+    clients.push({ id: clientId, res, tenantId: tenantFilter });
 
-    res.write(`data: ${JSON.stringify({ type: 'init', nodeId: APP_NODE, logs: logBuffer })}\n\n`);
+    const initLogs = tenantFilter
+      ? logBuffer.filter((e) => {
+          const entryTenant = e.tenantId || e.tenant_id || e.company_id || null;
+          return !entryTenant || entryTenant === tenantFilter;
+        })
+      : logBuffer;
+
+    res.write(`data: ${JSON.stringify({ type: 'init', nodeId: APP_NODE, logs: initLogs })}\n\n`);
 
     const keepAliveTimer = setInterval(() => {
       try {
@@ -634,10 +656,12 @@ export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = 
           const itemTime = new Date(item.timestamp).getTime() || 0;
           const prevTime = new Date(prev.timestamp).getTime() || 0;
           if (Math.abs(itemTime - prevTime) <= RECENT_LOG_DEDUP_MS) {
+            const mergedCount = Math.max(item.count || 1, prev.count || 1);
             if (item.source !== 'system_logs' && prev.source === 'system_logs') {
-              mergedMap.set(dedupKey, { ...item, count: Math.max(item.count || 1, prev.count || 1) });
+              mergedMap.set(dedupKey, { ...item, count: mergedCount, occurrences: mergedCount });
             } else {
-              prev.count = Math.max(prev.count || 1, item.count || 1);
+              prev.count = mergedCount;
+              prev.occurrences = mergedCount;
             }
           } else {
             mergedMap.set(`${dedupKey}:${item.id}`, { ...item });

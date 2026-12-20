@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import { supabase as defaultSupabase } from '../supabase.js';
 import { getUrlInfo } from '@whiskeysockets/baileys';
@@ -577,7 +578,11 @@ export function createCompanyAndCardapioRouter({
 
   router.post('/v1/admin/companies', requireAdminAuth, async (req, res) => {
     try {
-      const { data, error } = await supabaseClient.from('companies').insert(req.body).select();
+      const insertPayload = {
+        ...(req.body || {}),
+        global_api_key: String(req.body?.global_api_key || '').trim() || crypto.randomUUID()
+      };
+      const { data, error } = await supabaseClient.from('companies').insert(insertPayload).select();
       if (error) throw error;
       const created = Array.isArray(data) ? data[0] : data;
 

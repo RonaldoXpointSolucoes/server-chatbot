@@ -1013,3 +1013,208 @@ test('8. message-builder.js unwraps <img src="..."> and decodes data:*;base64 UR
   assert.equal(pdfDataMsg.mimetype, 'application/pdf');
   assert.equal(pdfDataMsg.fileName, 'documento.pdf');
 });
+
+test('9. Adversarial Seam 2, Seam 3 & Seam 4 Regression Guards: VITE_EVOLUTION_GLOBAL_API_KEY & x-admin-token spoofing rejected, global_api_key auto-populated, SSE ?tenantId= isolated with requiresAction/occurrences, and offline getBusinessProfile returns ok:true + socketOffline:true', async (t) => {
+  resetSystemLoggerForTests();
+
+  const prevViteEvoKey = process.env.VITE_EVOLUTION_GLOBAL_API_KEY;
+  process.env.VITE_EVOLUTION_GLOBAL_API_KEY = 'public-vite-bundle-evo-key';
+
+  const tenantA = '9057ca36-0b29-4fe5-89fb-be5e13387030';
+  const tenantB = '22222222-3333-4444-8555-666666666666';
+  const instDisconnected = '70be6e2e-a87a-4545-8d7d-46907c1cf327';
+
+  const db = createMockSupabase({
+    companies: [
+      {
+        id: XPOINT_MASTER_TENANT_ID,
+        name: 'X-Point Soluções',
+        email: 'ronaldo.xpointsolucoes@gmail.com',
+        global_api_key: 'xpoint-secret-admin-key',
+        settings: {}
+      },
+      {
+        id: tenantA,
+        name: 'Burguer Plus',
+        email: 'contato@burguerplus.com.br',
+        global_api_key: 'bp-tenant-only-key',
+        settings: {}
+      },
+      {
+        id: tenantB,
+        name: 'Restaurante B',
+        email: 'contato@restauranteb.com.br',
+        global_api_key: 'rb-tenant-only-key',
+        settings: {}
+      }
+    ],
+    whatsapp_instances: [
+      { id: instDisconnected, tenant_id: tenantA, settings: { chat_enabled: true } }
+    ],
+    wa_auth_credentials: [
+      { instance_id: instDisconnected, creds_data: { platform: 'android' } }
+    ],
+    jwtUsers: {
+      'jwt-regular-tenant-a': { id: 'u-bp', email: 'contato@burguerplus.com.br' }
+    }
+  });
+
+  t.after(() => {
+    if (prevViteEvoKey === undefined) {
+      delete process.env.VITE_EVOLUTION_GLOBAL_API_KEY;
+    } else {
+      process.env.VITE_EVOLUTION_GLOBAL_API_KEY = prevViteEvoKey;
+    }
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/v1/system/logs', createSystemLoggerRouter({ supabaseClient: db }));
+  app.use('/api', createCompanyAndCardapioRouter({ supabaseClient: db }));
+  const baseUrl = await startTestApp(t, app);
+
+  // Seam 2A: Public `VITE_EVOLUTION_GLOBAL_API_KEY` MUST NOT authenticate as master key
+  const viteKeyAdminAttempt = await fetch(`${baseUrl}/api/v1/admin/companies`, {
+    headers: { 'x-api-key': 'public-vite-bundle-evo-key' }
+  });
+  assert.equal(viteKeyAdminAttempt.status, 401);
+
+  // Even paired with a valid Tenant A JWT, `VITE_EVOLUTION_GLOBAL_API_KEY` must NOT grant access to Tenant B
+  const viteKeyCrossTenantAttempt = await fetch(`${baseUrl}/api/v1/companies/${tenantB}`, {
+    headers: {
+      Authorization: 'Bearer jwt-regular-tenant-a',
+      'x-api-key': 'public-vite-bundle-evo-key'
+    }
+  });
+  assert.equal(viteKeyCrossTenantAttempt.status, 403);
+
+  // Seam 2B: Spoofed `x-admin-token: true` / `x-saas-admin: true` with a non-admin tenant API key MUST get 403 on `/v1/admin/*`
+  const spoofedAdminHeaderAttempt = await fetch(`${baseUrl}/api/v1/admin/companies`, {
+    headers: {
+      'x-api-key': 'bp-tenant-only-key',
+      'x-admin-token': 'true',
+      'x-saas-admin': 'true'
+    }
+  });
+  assert.equal(spoofedAdminHeaderAttempt.status, 403);
+
+  // Seam 2C: Legitimate X-Point admin key creating a company auto-populates `global_api_key`
+  const createdRes = await fetch(`${baseUrl}/api/v1/admin/companies`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': 'xpoint-secret-admin-key'
+    },
+    body: JSON.stringify({
+      id: '88888888-7777-4666-8555-444444444444',
+      name: 'Churrascaria Fogo Vivo',
+      email: 'contato@fogovivo.com.br'
+    })
+  });
+  assert.equal(createdRes.status, 200);
+  const createdCompany = await createdRes.json();
+  assert.match(
+    String(createdCompany.global_api_key || ''),
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    'POST /v1/admin/companies must auto-generate a UUID global_api_key when omitted'
+  );
+
+  // Seam 3: SSE `/api/v1/system/logs/stream?tenantId=<tenantA>` isolates initial & live broadcasts and emits `requiresAction` + `occurrences`
+  StructuredLogger.error({
+    subsystem: SUBSYSTEMS.GASTROFOOD,
+    code: 'TENANT_B_SECRET_ORDER_ERR',
+    message: 'Erro privado do Restaurante B antes do SSE abrir',
+    tenantId: tenantB
+  });
+  StructuredLogger.error({
+    subsystem: SUBSYSTEMS.GASTROFOOD,
+    code: 'TENANT_A_INIT_ERR',
+    message: 'Erro inicial da Burguer Plus',
+    tenantId: tenantA,
+    requiresAction: true
+  });
+
+  const receivedSsePayloads = [];
+  const abortCtrl = new AbortController();
+  const sseRes = await fetch(`${baseUrl}/api/v1/system/logs/stream?tenantId=${tenantA}`, {
+    signal: abortCtrl.signal
+  });
+  assert.equal(sseRes.status, 200);
+
+  const reader = sseRes.body.getReader();
+  const decoder = new TextDecoder();
+  let sseRawBuf = '';
+
+  const drainAvailableFrames = async () => {
+    const { value, done } = await reader.read();
+    if (done || !value) return;
+    sseRawBuf += decoder.decode(value, { stream: true });
+    const frames = sseRawBuf.split('\n\n');
+    sseRawBuf = frames.pop() || '';
+    for (const frame of frames) {
+      const line = frame.trim();
+      if (line.startsWith('data: ')) {
+        receivedSsePayloads.push(JSON.parse(line.slice(6)));
+      }
+    }
+  };
+
+  // Read `init` frame
+  await drainAvailableFrames();
+  assert.equal(receivedSsePayloads.length >= 1, true);
+  const initFrame = receivedSsePayloads[0];
+  assert.equal(initFrame.type, 'init');
+  assert.equal(
+    initFrame.logs.some((l) => l.code === 'TENANT_B_SECRET_ORDER_ERR'),
+    false,
+    'SSE init must never leak another tenant logs'
+  );
+  const initTenantA = initFrame.logs.find((l) => l.code === 'TENANT_A_INIT_ERR');
+  assert.ok(initTenantA);
+  assert.equal(initTenantA.requiresAction, true);
+  assert.equal(initTenantA.occurrences, 1);
+
+  // Emit live Tenant B event (must be filtered out) followed by duplicated Tenant A event (occurrences: 2)
+  StructuredLogger.error({
+    subsystem: SUBSYSTEMS.PIX,
+    code: 'TENANT_B_LIVE_SECRET',
+    message: 'Evento ao vivo privado do Restaurante B',
+    tenantId: tenantB
+  });
+  StructuredLogger.error({
+    subsystem: SUBSYSTEMS.GASTROFOOD,
+    code: 'TENANT_A_INIT_ERR',
+    message: 'Erro inicial da Burguer Plus',
+    tenantId: tenantA,
+    requiresAction: true
+  });
+
+  await drainAvailableFrames();
+  abortCtrl.abort();
+
+  assert.equal(
+    receivedSsePayloads.some((p) => p.code === 'TENANT_B_LIVE_SECRET'),
+    false,
+    'SSE live broadcast must never leak another tenant logs'
+  );
+  const liveTenantADedup = receivedSsePayloads.find((p) => p.code === 'TENANT_A_INIT_ERR');
+  assert.ok(liveTenantADedup);
+  assert.equal(liveTenantADedup.requiresAction, true);
+  assert.equal(liveTenantADedup.occurrences, 2);
+  assert.equal(liveTenantADedup.count, 2);
+
+  // Seam 4: Passive `getBusinessProfile` on an offline socket with `savedProfile: null` returns `ok: true, socketOffline: true` without false-alarm error
+  const offlineRead = await handleGetBusinessProfileInvoke({
+    instanceId: instDisconnected,
+    tenantId: tenantA,
+    sock: null,
+    supabaseClient: db
+  });
+  assert.equal(offlineRead.ok, true);
+  assert.equal(offlineRead.socketOffline, true);
+  assert.equal(offlineRead.result, null);
+  assert.equal(offlineRead.savedProfile, null);
+  assert.equal(offlineRead.waPlatform, 'android');
+  assert.equal(offlineRead.isBusinessAccount, false);
+  assert.equal('error' in offlineRead, false);
+});

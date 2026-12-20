@@ -1129,6 +1129,15 @@ async function runMigrations() {
           END $$;
 
           -- =========================================================================
+          -- BACKFILL E DEFAULT DE global_api_key ÚNICA POR TENANT EM public.companies
+          -- =========================================================================
+          ALTER TABLE public.companies ALTER COLUMN global_api_key SET DEFAULT gen_random_uuid()::text;
+          UPDATE public.companies
+          SET global_api_key = gen_random_uuid()::text
+          WHERE (global_api_key IS NULL OR btrim(global_api_key) = '')
+            AND id <> '00000000-0000-0000-0000-000000000000';
+
+          -- =========================================================================
           -- SINCRONIZAÇÃO DE INTEGRIDADE FK ENTRE public.companies E public.tenants
           -- =========================================================================
           INSERT INTO public.tenants (id, name, slug)

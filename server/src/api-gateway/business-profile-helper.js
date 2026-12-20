@@ -121,12 +121,12 @@ export async function handleGetBusinessProfileInvoke({
 
   if (!sock || typeof sock.getBusinessProfile !== 'function') {
     return {
-      ok: Boolean(savedProfile),
+      ok: true,
+      socketOffline: !sock,
       result: null,
       savedProfile,
       waPlatform,
-      isBusinessAccount,
-      ...(sock ? {} : { error: 'Socket offline' })
+      isBusinessAccount
     };
   }
 
