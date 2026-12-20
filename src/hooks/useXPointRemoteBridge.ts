@@ -3,6 +3,7 @@ import { create } from 'zustand';
 import { supabase } from '../services/supabase';
 import { useChatStore, getRealContactId, isSameBrPhone, getBrPhoneVariations } from '../store/chatStore';
 import { formatDocumentNumber } from '../utils/format';
+import { persistCompanySettingsPatch } from '../telemetry/supabaseGuard';
 import {
   DEFAULT_REMOTE_ADMIN_EMAIL,
   normalizeRemoteEmail,
@@ -864,20 +865,9 @@ export const useXPointRemoteStore = create<XPointRemoteStoreState>((set, get) =>
       googleAuthError: isNowAllowed ? null : get().googleAuthError,
     });
 
-    // Persiste no Supabase em companies.settings.allowed_google_emails do tenant ativo
+    // Persiste no Supabase em companies.settings.allowed_google_emails do tenant ativo com confirmação RLS
     try {
-      const { data: comp } = await supabase
-        .from('companies')
-        .select('settings')
-        .eq('id', tenantId)
-        .maybeSingle();
-
-      const nextSettings = {
-        ...(comp?.settings || {}),
-        allowed_google_emails: nextList,
-      };
-
-      await supabase.from('companies').update({ settings: nextSettings }).eq('id', tenantId);
+      await persistCompanySettingsPatch(tenantId, { allowed_google_emails: nextList });
     } catch (err) {
       console.warn('[XPointRemoteBridge] Erro ao salvar allowed_google_emails no Supabase:', err);
     }
@@ -917,18 +907,7 @@ export const useXPointRemoteStore = create<XPointRemoteStoreState>((set, get) =>
     });
 
     try {
-      const { data: comp } = await supabase
-        .from('companies')
-        .select('settings')
-        .eq('id', tenantId)
-        .maybeSingle();
-
-      const nextSettings = {
-        ...(comp?.settings || {}),
-        allowed_google_emails: nextList,
-      };
-
-      await supabase.from('companies').update({ settings: nextSettings }).eq('id', tenantId);
+      await persistCompanySettingsPatch(tenantId, { allowed_google_emails: nextList });
     } catch (err) {
       console.warn('[XPointRemoteBridge] Erro ao remover e-mail no Supabase:', err);
     }

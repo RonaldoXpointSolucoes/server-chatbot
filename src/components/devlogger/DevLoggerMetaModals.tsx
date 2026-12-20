@@ -1,6 +1,7 @@
 import React from 'react';
 import { Copy, ExternalLink, Network, Rocket, Smartphone } from 'lucide-react';
 import { useDevStore } from '../../store/devStore';
+import { APP_RELEASES } from '../../data/releaseNotes';
 import { DevLoggerModalShell } from './DevLoggerModalShell';
 
 const FALLBACK_BAILEYS_HISTORY = [
@@ -99,13 +100,12 @@ export const DevLoggerMetaModals: React.FC<DevLoggerMetaModalsProps> = ({
   onCloseEndpoints,
   onCopyText,
 }) => {
-  const myTenant = (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id')) || 'be05dcc0-3da2-4290-b826-65058d5a0b5e';
+  const appVersion = APP_RELEASES[0]?.version || '9.0.0';
   const endpoints = [
-    { name: 'Root / App Status', method: 'GET', path: '/' },
-    { name: 'Motor Health Check', method: 'GET', path: '/debug/healthz' },
-    { name: 'Listar Todas Instâncias', method: 'GET', path: '/instance' },
-    { name: 'Conversas / Chats da Instância', method: 'GET', path: `/instance/${myTenant}/chats` },
-    { name: 'Contatos / Agenda da Instância', method: 'GET', path: `/instance/${myTenant}/contacts` },
+    { name: 'Motor Health Check & Build Metadata', method: 'GET', path: '/debug/healthz' },
+    { name: 'Identidade & Nó do Servidor', method: 'GET', path: '/api/v1/system/info' },
+    { name: 'Telemetria Event Loop & Sessões Baileys', method: 'GET', path: '/api/v1/diagnostics/telemetry' },
+    { name: 'Buffer Live de Erros Recentes', method: 'GET', path: '/api/v1/system/logs/recent-errors' },
   ];
 
   const releases = serverMeta?.baileysHistory || FALLBACK_BAILEYS_HISTORY;
@@ -212,7 +212,7 @@ export const DevLoggerMetaModals: React.FC<DevLoggerMetaModalsProps> = ({
       <DevLoggerModalShell
         isOpen={showChangelog}
         onClose={onCloseChangelog}
-        title={`Novidades no Motor & App (v${serverMeta?.engineVersion || '8.1.3'})`}
+        title={`Novidades no Motor & App (v${serverMeta?.engineVersion || appVersion})`}
         subtitle={
           <span>
             Deploy de{' '}

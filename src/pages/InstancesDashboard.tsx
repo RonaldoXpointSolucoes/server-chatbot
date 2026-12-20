@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useWaCallsStore } from '../store/useWaCallsStore';
 import QRCode from 'react-qr-code';
 import { useDevStore } from '../store/devStore';
+import { persistCompanyColumnsUpdate } from '../telemetry/supabaseGuard';
 import { Smartphone, CheckCircle, Loader2, AlertCircle, RefreshCw, Key, Shield, MessageSquare, Terminal, Eye, Link, Unlink, Activity, ShieldAlert, Cpu, Network, FileDown, Lock, Server, Users, StopCircle, QrCode, RefreshCcw, LogOut, Download, Clock, Zap, Building2, HelpCircle, Archive, Trash2, Edit3, Save, X, PlusCircle, Maximize2, MoreVertical, Copy, ArrowRight, Settings, CheckCircle2, ChevronRight, Phone, UserCircle2, Signal, Plus, EyeOff, EyeIcon, User, ExternalLink, BrainCircuit } from 'lucide-react';
 
 interface WhatsAppInstance {
@@ -593,15 +594,16 @@ export default function InstancesDashboard() {
   const handleSetAsActive = async (id: string) => {
     try {
       const tenantId = (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id'));
+      if (!tenantId) throw new Error('Empresa ativa não identificada.');
       const companyBefore = useChatStore.getState().tenantInfo;
-      await supabase.from('companies').update({ evolution_api_instance: id }).eq('id', tenantId);
+      await persistCompanyColumnsUpdate(tenantId, { evolution_api_instance: id });
       const companyAfter = companyBefore ? { ...companyBefore, evolution_api_instance: id } : { evolution_api_instance: id };
       await useChatStore.getState().logOperation('UPDATE', 'companies', tenantId, companyBefore || null, companyAfter);
       setActiveInstanceId(id);
       alert('Instância definida como principal com sucesso!');
-    } catch(err) {
+    } catch (err: any) {
       console.error(err);
-      alert('Falha ao usar existente');
+      alert(`Falha ao definir instância principal: ${err?.message || 'Erro de permissão (RLS) ou conexão.'}`);
     }
   };
 

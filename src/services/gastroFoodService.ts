@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { buildEngineAuthHeaders } from '../utils/engineAuthHeaders';
 
 export interface ClientData {
   id?: string | number;
@@ -126,9 +127,7 @@ export class GastroFoodService {
 
     const response = await fetch(`${this.apiBaseUrl}/api/v1/utils/test-cardapio`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
+      headers: await buildEngineAuthHeaders(),
       body: JSON.stringify({
         url,
         token: token || '',

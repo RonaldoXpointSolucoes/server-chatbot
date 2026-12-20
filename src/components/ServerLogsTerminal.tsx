@@ -2,6 +2,9 @@ import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { Terminal as TerminalIcon, X, Trash2, Pause, Play, Maximize2, Minimize2, Copy, Check, Bug, AlertCircle, AlertTriangle, CheckCircle2, Info, Clock, RotateCcw, RefreshCw, Search } from 'lucide-react';
 import clsx from 'clsx';
 import { supabase } from '../services/supabase';
+import { shouldSuppressTelemetryNoise } from '../telemetry/noisePolicy.ts';
+import { APP_RELEASES } from '../data/releaseNotes';
+import { buildEngineAuthHeaders } from '../utils/engineAuthHeaders';
 
 interface LogEntry {
   id: string;
@@ -34,27 +37,7 @@ const getEngineUrl = (): string => {
 
 const isSpamLog = (msg: string) => {
   if (!msg) return false;
-  if (msg.includes('Mídia expirada/inacessível para JID') && msg.includes('Normal em History Sync')) return true;
-  if (msg.includes('stream errored out') && msg.includes('"reasonNode":{"tag":"conflict","attrs":{"type":"replaced"}}')) return true;
-  if (msg.includes('received error in ack') && (msg.includes('479') || msg.includes('475'))) return true;
-  if (msg.includes('Closing session:') || msg.includes('Closing session in favor of')) return true;
-  if (msg.includes('QR Code ou pareamento expirou por falta de leitura')) return true;
-  if (msg.includes('Aviso no DB Fallback') || msg.includes('Aviso transitório no DB Fallback') || msg.includes('[SessionManager/AuthQueue]')) return true;
-  if (msg.includes('Restabelecendo o socket com as credenciais preservadas')) return true;
-  if (msg.includes('Socket encerrado pelo WhatsApp: Connection Terminated')) return true;
-  if (msg.includes('Socket encerrado pelo WhatsApp: Stream Errored (unknown)')) return true;
-  if (msg.includes('Socket encerrado pelo WhatsApp: Stream Errored (ack)')) return true;
-  if (msg.includes('[handleMicClick]')) return true;
-  if (msg.includes('HTTP Error 404 em POST') || msg.includes('HTTP Error 404 em GET')) return true;
-  if (msg.includes("constava como 'connected' no banco mas está sem sessão ativa na RAM")) return true;
-  if (msg.includes('[SnoozeManager] Erro ao buscar conversas expiradas: TimeoutError')) return true;
-  if (msg.includes('Timeout ao inicializar sessão Baileys para')) return true;
-  if (msg.includes('[RealtimePublisher/Supabase] Falha ao publicar') || msg.includes('Tenant not found in database')) return true;
-  if (msg.includes('[PushService/ChecklistAlarm] Falha no envio push (400)')) return true;
-  if (msg.includes('[Baileys] connection errored') && (msg.includes('Connection Terminated') || msg.includes('Stream Errored'))) return true;
-  if (msg.includes('Evento connection_lost registrado com sucesso')) return true;
-  if (msg.includes('Lock adquirido com sucesso')) return true;
-  return false;
+  return shouldSuppressTelemetryNoise({ message: msg });
 };
 
 export const ServerLogsTerminal: React.FC<ServerLogsTerminalProps> = ({ onClose, isOpen }) => {
@@ -201,16 +184,8 @@ export const ServerLogsTerminal: React.FC<ServerLogsTerminalProps> = ({ onClose,
           'deduplicação gastrofood',
           'iniciando sincronização do cardápio',
           'baileys_message_receipt',
-          'restabelecendo o socket com as credenciais preservadas',
-          'socket encerrado pelo whatsapp: connection terminated',
-          'socket encerrado pelo whatsapp: stream errored (unknown)',
-          'socket encerrado pelo whatsapp: stream errored (ack)',
-          'handlemicclick',
-          'http error 404 em post',
-          'http error 404 em get',
           'evento connection_lost registrado com sucesso',
-          'lock adquirido com sucesso',
-          'connection terminated'
+          'lock adquirido com sucesso'
         ];
 
         if (msgLower.includes('gastrofood api') && (msgLower.includes('"status":200') || msgLower.includes('"status": 200') || (msgLower.includes('"error":null') && !msgLower.includes('error:')))) {
@@ -355,7 +330,8 @@ export const ServerLogsTerminal: React.FC<ServerLogsTerminalProps> = ({ onClose,
   const checkHealth = useCallback(async () => {
     try {
       const url = getEngineUrl();
-      const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(8000) });
+      const headers = await buildEngineAuthHeaders(undefined, { includeContentType: false, isProbe: true });
+      const res = await fetch(`${url}/health`, { headers, signal: AbortSignal.timeout(8000) });
       if (res.ok) {
         const data: ServerInfo = await res.json();
         if (data && (data.status === 'ok' || data.node || data.version)) {
@@ -414,7 +390,8 @@ export const ServerLogsTerminal: React.FC<ServerLogsTerminalProps> = ({ onClose,
   const fetchLogsRest = useCallback(async () => {
     try {
       const url = getEngineUrl();
-      const res = await fetch(`${url}/api/v1/system/logs/all`, { signal: AbortSignal.timeout(8000) });
+      const headers = await buildEngineAuthHeaders(undefined, { includeContentType: false, isProbe: true });
+      const res = await fetch(`${url}/api/v1/system/logs/all`, { headers, signal: AbortSignal.timeout(8000) });
       if (res.ok) {
         const json = await res.json();
         if (json.success && Array.isArray(json.logs)) {
@@ -668,7 +645,7 @@ export const ServerLogsTerminal: React.FC<ServerLogsTerminalProps> = ({ onClose,
                   </span>
                   {serverInfo && (
                     <span className="hidden xs:inline text-[9px] font-mono px-1.5 py-0.5 bg-white/5 border border-white/10 rounded text-slate-300">
-                      {serverInfo.node || 'NODE'} • v{serverInfo.version || '7.7.0'}
+                      {serverInfo.node || 'NODE'} • v{serverInfo.version || APP_RELEASES[0]?.version || '9.0.0'}
                     </span>
                   )}
                 </div>

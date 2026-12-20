@@ -4,6 +4,7 @@ import { LayoutDashboard, Building, CreditCard, ScrollText, LogOut, Search, Plus
 import { cn } from './ChatDashboard';
 import { Navigate } from 'react-router-dom';
 import { supabase, masterSupabase } from '../services/supabase';
+import { buildEngineAuthHeaders, XPOINT_PLATFORM_ADMIN_TENANT_ID } from '../utils/engineAuthHeaders';
 import ThemeToggle from '../components/ThemeToggle';
 import { BrlCurrencyInput } from '../components/ui/BrlCurrencyInput';
 import {
@@ -142,9 +143,10 @@ export default function AdminDashboard() {
       try {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 4000);
+        const adminHeaders = await buildEngineAuthHeaders(XPOINT_PLATFORM_ADMIN_TENANT_ID, { includeContentType: false });
         const [compRes, plansRes] = await Promise.all([
-          fetch(`${apiUrl}/api/v1/admin/companies`, { signal: controller.signal }).then(r => r.ok ? r.json() : null).catch(() => null),
-          fetch(`${apiUrl}/api/v1/admin/plans`, { signal: controller.signal }).then(r => r.ok ? r.json() : null).catch(() => null)
+          fetch(`${apiUrl}/api/v1/admin/companies`, { headers: adminHeaders, signal: controller.signal }).then(r => r.ok ? r.json() : null).catch(() => null),
+          fetch(`${apiUrl}/api/v1/admin/plans`, { headers: adminHeaders, signal: controller.signal }).then(r => r.ok ? r.json() : null).catch(() => null)
         ]);
         clearTimeout(timeoutId);
         if (compRes && Array.isArray(compRes)) setCompanies(compRes);
@@ -216,7 +218,7 @@ export default function AdminDashboard() {
     try {
       const res = await fetch(`${apiUrl}/api/v1/admin/economic-groups`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await buildEngineAuthHeaders(XPOINT_PLATFORM_ADMIN_TENANT_ID),
         body: JSON.stringify(newGroup)
       });
       if (res.ok) {
@@ -252,7 +254,7 @@ export default function AdminDashboard() {
     try {
       await fetch(`${apiUrl}/api/v1/admin/economic-groups/${groupId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await buildEngineAuthHeaders(XPOINT_PLATFORM_ADMIN_TENANT_ID),
         body: JSON.stringify({
           name: showEditGroup.name,
           owner_email: showEditGroup.owner_email
@@ -294,6 +296,7 @@ export default function AdminDashboard() {
     try {
       await fetch(`${apiUrl}/api/v1/admin/${endpoint}/${showDeleteModal.id}`, {
         method: 'DELETE',
+        headers: await buildEngineAuthHeaders(XPOINT_PLATFORM_ADMIN_TENANT_ID, { includeContentType: false })
       });
     } catch (err) {
       const table = showDeleteModal.type === 'company' ? 'companies' : 'economic_groups';
@@ -333,7 +336,7 @@ export default function AdminDashboard() {
     try {
       const res = await fetch(`${apiUrl}/api/v1/admin/companies`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await buildEngineAuthHeaders(XPOINT_PLATFORM_ADMIN_TENANT_ID),
         body: JSON.stringify(payload)
       });
       if (res.ok) {
@@ -445,7 +448,7 @@ export default function AdminDashboard() {
     try {
       await fetch(`${apiUrl}/api/v1/admin/companies/${companyId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await buildEngineAuthHeaders(XPOINT_PLATFORM_ADMIN_TENANT_ID),
         body: JSON.stringify({
           name: showEditCompany.name,
           plan_id: showEditCompany.plan_id,
@@ -522,7 +525,7 @@ export default function AdminDashboard() {
     
     await fetch(`${apiUrl}/api/v1/admin/plans`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: await buildEngineAuthHeaders(XPOINT_PLATFORM_ADMIN_TENANT_ID),
       body: JSON.stringify({
         name: newPlan.name,
         price: newPlan.price,

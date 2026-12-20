@@ -31,6 +31,15 @@ import {
   generateClientMessageId,
   hasOutboundMessageArrivedAfterAttempt
 } from '../utils/mediaUploadResilience.mjs';
+import {
+  registerTenantContextProvider,
+  primeTenantApiKeyCache
+} from '../utils/engineAuthHeaders';
+import {
+  persistCompanySettingsPatch,
+  persistCompanyColumnsUpdate
+} from '../telemetry/supabaseGuard';
+import { reportTelemetryEvent } from '../telemetry/devTelemetryBus';
 
 let isGlobalAiToggleInFlight = false;
 
@@ -2335,7 +2344,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       for (let i = 0; i < convIds.length; i += chunkSize) {
         const chunk = convIds.slice(i, i + chunkSize);
         await supabase.from('conversations')
-          .update({ assigned_to: null, status: 'resolved' })
+          .update({
+            assigned_to: null,
+            status: 'resolved',
+            snoozed_until: null,
+            snoozed_at: null,
+            snoozed_by: null,
+            unread_count: 0
+          })
           .in('id', chunk);
       }
 
@@ -2393,6 +2409,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
               ...c,
               assigned_to: null,
               conv_status: 'resolved',
+              unread: 0,
+              snoozed_until: null,
+              snoozed_at: null,
+              snoozed_by: null,
               last_message_preview: msgTypeObj.text,
               messages: [...c.messages, msgTypeObj].sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime())
             };
@@ -9047,15 +9067,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (!tenant) return;
 
     try {
-      const currentSettings = tenant.settings || {};
-      const mergedSettings = { ...currentSettings, ...newSettings };
-
-      const { error } = await supabase
-        .from('companies')
-        .update({ settings: mergedSettings })
-        .eq('id', tenant.id);
-
-      if (error) throw error;
+      const { settings: confirmedSettings, previousSettings } = await persistCompanySettingsPatch(
+        tenant.id,
+        newSettings || {},
+        tenant.settings || {}
+      );
 
       // Redige chaves de API nos logs de auditoria para nunca gravar segredos em texto puro
       const redactSettingsForAudit = (obj: any) => {
@@ -9071,11 +9087,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
         'UPDATE',
         'companies',
         tenant.id,
-        redactSettingsForAudit(currentSettings),
-        redactSettingsForAudit(mergedSettings)
+        redactSettingsForAudit(previousSettings),
+        redactSettingsForAudit(confirmedSettings)
       );
 
-      set({ tenantInfo: { ...tenant, settings: mergedSettings } });
+      set((state) => ({
+        tenantInfo: state.tenantInfo && state.tenantInfo.id === tenant.id
+          ? { ...state.tenantInfo, settings: confirmedSettings }
+          : { ...tenant, settings: confirmedSettings }
+      }));
     } catch (error) {
       console.error('Erro ao atualizar configurações da conta:', error);
       throw error;
@@ -9083,14 +9103,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   updateTenantInstance: async (newInst: string) => {
-    get().setEvolutionConnection(true, newInst);
+    await get().setEvolutionConnection(true, newInst);
   },
 
-  setEvolutionConnection: async (status, newInst) => {
+  setEvolutionConnection: async (_status, newInst) => {
     const tenant = get().tenantInfo;
     if (!tenant) return;
 
-    await supabase.from('companies').update({ evolution_api_instance: newInst }).eq('id', tenant.id);
+    await persistCompanyColumnsUpdate(tenant.id, { evolution_api_instance: newInst || null });
 
     set({
       connectedInstanceName: newInst || null,
@@ -10759,6 +10779,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const inboxChannelName = `tenant:${tenantId}:inbox`;
     const channelName = `realtime_chat_${tenantId}`;
     const auxChannelName = `realtime_aux_${tenantId}`;
+    const labelsChannelName = `realtime_labels_${tenantId}`;
     let isIntentionalTeardown = false;
     try {
       // Remove tanto canais duplicados do mesmo tenant quanto eventuais canais órfãos de empresas anteriores
@@ -10767,8 +10788,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ch.topic === `realtime:${inboxChannelName}` ||
           ch.topic === `realtime:${channelName}` ||
           ch.topic === `realtime:${auxChannelName}` ||
+          ch.topic === `realtime:${labelsChannelName}` ||
           ch.topic.startsWith('realtime:realtime_chat_') ||
           ch.topic.startsWith('realtime:realtime_aux_') ||
+          ch.topic.startsWith('realtime:realtime_labels_') ||
           (ch.topic.startsWith('realtime:tenant:') && ch.topic.endsWith(':inbox'))
         ) {
           (ch as any)._intentionalTeardown = true;
@@ -11120,6 +11143,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       .subscribe((subStatus) => {
         console.log('[Realtime Broadcast] Canal inbox status:', subStatus);
         if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT') {
+          reportTelemetryEvent({
+            level: 'warn',
+            subsystem: 'REALTIME',
+            code: `REALTIME_INBOX_${subStatus}`,
+            source: 'Supabase Realtime',
+            tenantId,
+            message: `[Realtime Inbox Broadcast] Canal ${inboxChannelName} retornou ${subStatus}. Reconectando em 4s...`
+          });
           setTimeout(() => {
             get().subscribeToNewMessages(true);
           }, 4000);
@@ -12241,7 +12272,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
             }
           }
 
-          console.error("[Realtime] Subscription critical error:", err);
+          reportTelemetryEvent({
+            level: 'error',
+            subsystem: 'REALTIME',
+            code: `REALTIME_SUBSCRIPTION_${status}`,
+            source: 'Supabase Realtime',
+            tenantId,
+            requiresAction: false,
+            message: `[Realtime Main Channel] Falha na subscrição (${status}): ${err?.message || String(err)}`,
+            details: { channelName, status, error: err?.message || String(err) }
+          });
           set({ isSubscribed: false, realtimeStatus: 'disconnected' } as any);
           // Rotina ativa de auto-reparo e reconexão silenciosa
           setTimeout(() => {
@@ -12261,6 +12301,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
             set({ isSubscribed: false, realtimeStatus: 'disconnected' } as any);
             const wasIntentional = isIntentionalTeardown || Boolean((channel as any)?._intentionalTeardown);
             if (!wasIntentional) {
+              reportTelemetryEvent({
+                level: 'warn',
+                subsystem: 'REALTIME',
+                code: 'REALTIME_MAIN_CLOSED',
+                source: 'Supabase Realtime',
+                tenantId,
+                message: `[Realtime Main Channel] Canal ${channelName} fechado inesperadamente; reconectando em 3s...`
+              });
               setTimeout(() => {
                 const curTenant = get().tenantInfo?.id;
                 if (curTenant) {
@@ -12270,6 +12318,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
               }, 3000);
             }
           } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            reportTelemetryEvent({
+              level: 'warn',
+              subsystem: 'REALTIME',
+              code: `REALTIME_MAIN_${status}`,
+              source: 'Supabase Realtime',
+              tenantId,
+              message: `[Realtime Main Channel] Canal ${channelName} em estado ${status}. Auto-reparo iniciado em 5s...`
+            });
             set({ isSubscribed: false, realtimeStatus: 'disconnected' } as any);
             // Rotina ativa de auto-reparo e reconexão silenciosa
             setTimeout(() => {
@@ -12349,6 +12405,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
           return { appointments: nextAppointments };
         });
       })
+      .subscribe((auxStatus) => {
+        if (auxStatus === 'CHANNEL_ERROR' || auxStatus === 'TIMED_OUT') {
+          reportTelemetryEvent({
+            level: 'warn',
+            subsystem: 'REALTIME',
+            code: `REALTIME_AUX_${auxStatus}`,
+            source: 'Supabase Realtime',
+            tenantId,
+            message: `[Realtime Aux Channel] Canal secundário (contact_notes/appointments) retornou ${auxStatus}; canal principal de mensagens permanece 100% ativo.`
+          });
+        }
+      });
+
+    // Canal Isolado Exclusivo para Etiquetas (tenant_labels):
+    // Jamais compartilha canal com contact_notes/appointments para que ausência em supabase_realtime nunca degrade notas ou agenda.
+    const labelsChannel = supabase.channel(labelsChannelName);
+    labelsChannel
       .on('postgres_changes', { event: '*', schema: 'public', table: 'tenant_labels', filter: `tenant_id=eq.${tenantId}` }, (payload) => {
         const { eventType, new: newLbl, old: oldLbl } = payload as any;
         set((s: any) => {
@@ -12368,9 +12441,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
           return { tenantLabels: nextLabels, contacts: updatedContacts };
         });
       })
-      .subscribe((auxStatus) => {
-        if (auxStatus === 'CHANNEL_ERROR') {
-          console.warn('[Realtime Aux Channel] Canal secundário (contact_notes/appointments) indisponível; canal principal de mensagens permanece 100% ativo.');
+      .subscribe((labelsStatus) => {
+        if (labelsStatus === 'CHANNEL_ERROR' || labelsStatus === 'TIMED_OUT') {
+          reportTelemetryEvent({
+            level: 'warn',
+            subsystem: 'REALTIME',
+            code: `REALTIME_LABELS_${labelsStatus}`,
+            source: 'Supabase Realtime',
+            tenantId,
+            message: `[Realtime Labels Channel] Canal isolado tenant_labels retornou ${labelsStatus} (notas CRM, agendamentos e mensagens permanecem 100% ativos).`
+          });
         }
       });
   },
@@ -12749,3 +12829,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   }
 }));
+
+registerTenantContextProvider(() => {
+  const st = useChatStore.getState();
+  const t = st.tenantInfo as any;
+  if (t?.id && typeof t?.global_api_key === 'string' && t.global_api_key) {
+    primeTenantApiKeyCache(t.id, t.global_api_key);
+  }
+  return {
+    id: t?.id || null,
+    name: t?.name || null,
+    global_api_key: t?.global_api_key || null,
+    evolution_api_key: t?.evolution_api_key || null,
+    rawInstances: st.rawInstances
+  };
+});

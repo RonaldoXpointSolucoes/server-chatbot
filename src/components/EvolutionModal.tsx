@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { useChatStore } from "../store/chatStore";
 import { useWaCallsStore } from "../store/useWaCallsStore";
 import { useDevStore } from "../store/devStore";
+import { persistCompanySettingsPatch } from "../telemetry/supabaseGuard";
 import { cn } from "../lib/utils";
 import {
   Smartphone,
@@ -1487,9 +1488,9 @@ export default function EvolutionModal({
       const cId = localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
       if (!cId) throw new Error("Tenant não encontrado");
 
-      const { data: tenantData } = await supabase.from('companies').select('settings').eq('id', cId).single();
-      let settings = tenantData?.settings || {};
-      let contactGroups = settings.contactGroups || [];
+      const { data: tenantData } = await supabase.from('companies').select('settings').eq('id', cId).maybeSingle();
+      const settings = tenantData?.settings || {};
+      const contactGroups = [...(settings.contactGroups || [])];
       
       const tagPrefix = `(Grupo WhatsApp) `;
       const expectedTagName = `${tagPrefix}${selectedGroup.subject}`;
@@ -1502,9 +1503,8 @@ export default function EvolutionModal({
           color: '#10b981'
         };
         contactGroups.push(targetTag);
-        settings.contactGroups = contactGroups;
         
-        await supabase.from('companies').update({ settings }).eq('id', cId);
+        await persistCompanySettingsPatch(cId, { contactGroups }, settings);
         useChatStore.getState().fetchTenantInfo(cId);
       }
 

@@ -1,6 +1,7 @@
 import { supabase, getSupabaseHealthStatus } from '../services/supabase';
 import { useChatStore } from '../store/chatStore';
 import { reportError } from './errorLogger';
+import { buildEngineAuthHeaders } from './engineAuthHeaders';
 
 export type AuditSeverity = 'critical' | 'warn' | 'ok';
 export type AuditCategory = 'database' | 'whatsapp' | 'outbox' | 'ai_vault' | 'store_realtime' | 'logs';
@@ -55,15 +56,20 @@ export const getContactBoxPhoneKey = (c: any): string => {
 /**
  * Executa um GET HTTP com timeout protegido para endpoints de diagnóstico do backend Node.
  */
-async function probeEndpointJson(url: string, timeoutMs = 4500): Promise<{ ok: boolean; status: number; latencyMs: number; data: any; error?: string }> {
+async function probeEndpointJson(url: string, timeoutMs = 4500, tenantId?: string | null): Promise<{ ok: boolean; status: number; latencyMs: number; data: any; error?: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const t0 = performance.now();
 
   try {
+    const headers = await buildEngineAuthHeaders(tenantId, {
+      includeContentType: false,
+      isProbe: true,
+      extraHeaders: { 'x-asts-test': 'true' }
+    });
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: { 'x-asts-test': 'true' }
+      headers
     });
     const latencyMs = Math.round(performance.now() - t0);
     let data: any = null;
@@ -111,7 +117,7 @@ export async function fetchRecentRealLogs(tenantId: string | null, engineUrl: st
 
   const [dbRes, nodeRes] = await Promise.all([
     dbQuery.then((r) => r, (err) => ({ data: null, error: err })),
-    probeEndpointJson(`${engineUrl}/api/v1/system/logs/recent-errors?since=0`, 4000)
+    probeEndpointJson(`${engineUrl}/api/v1/system/logs/recent-errors?since=0`, 4000, tenantId)
   ]);
 
   if (dbRes?.data && Array.isArray(dbRes.data)) {
@@ -368,9 +374,9 @@ async function auditOutboxAndEngineTelemetry(tenantId: string | null, engineUrl:
   }
 
   const [healthProbe, msgProbe, telemetryProbe, recentFailedRes] = await Promise.all([
-    probeEndpointJson(`${engineUrl}/debug/healthz`, 4000),
-    probeEndpointJson(`${engineUrl}/debug/messages-health`, 4500),
-    probeEndpointJson(`${engineUrl}/api/v1/diagnostics/telemetry`, 4500),
+    probeEndpointJson(`${engineUrl}/debug/healthz`, 4000, tenantId),
+    probeEndpointJson(`${engineUrl}/debug/messages-health`, 4500, tenantId),
+    probeEndpointJson(`${engineUrl}/api/v1/diagnostics/telemetry`, 4500, tenantId),
     recentFailedQuery.then((r) => r, (err) => ({ data: null, error: err }))
   ]);
 

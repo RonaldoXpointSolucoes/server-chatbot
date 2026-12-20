@@ -182,6 +182,7 @@ export default function App() {
       <PushNotificationManager />
       <NetworkStatusToast />
       <GlobalToast />
+      <ErrorBoundary>
       <Suspense fallback={<RouteLoadingFallback />}>
       <Routes>
         {/* Rota Raiz Inteligente (ChatBoot vs Portal Voucher Corporativo vs Totem Cozinha PWA) */}
@@ -286,6 +287,7 @@ export default function App() {
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       </Suspense>
+      </ErrorBoundary>
     </BrowserRouter>
   );
 }

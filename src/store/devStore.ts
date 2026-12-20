@@ -2,7 +2,13 @@ import { create } from 'zustand';
 import { v4 as uuidv4 } from 'uuid';
 import { persist } from 'zustand/middleware';
 import { supabase } from '../services/supabase';
-import { isExternalClientPollingFaultNoise, shouldSkipDuplicateServerLog } from '../utils/devLoggerNetworkFilter';
+import { shouldSkipDuplicateServerLog } from '../utils/devLoggerNetworkFilter';
+import {
+  shouldSuppressTelemetryNoise,
+  inferSubsystem,
+  buildTelemetryFingerprint
+} from '../telemetry/noisePolicy.ts';
+import type { TelemetrySubsystem } from '../telemetry/noisePolicy.ts';
 
 const seenServerLogIds = new Set<string>();
 
@@ -12,6 +18,19 @@ export interface LogEntry {
   message: string;
   source: string;
   timestamp: string;
+  firstSeen?: string;
+  lastSeen?: string;
+  occurrences?: number;
+  fingerprint?: string;
+  subsystem?: TelemetrySubsystem;
+  code?: string;
+  httpStatus?: number;
+  endpoint?: string;
+  method?: string;
+  nodeId?: string;
+  waPlatform?: string;
+  traceId?: string;
+  origin?: string;
   details?: any;
   tenantId?: string;
   instanceId?: string;
@@ -25,12 +44,17 @@ export interface LogEntry {
   };
 }
 
+export type AddLogInput = Omit<LogEntry, 'id' | 'timestamp'> & {
+  timestamp?: string;
+  skipPersist?: boolean;
+};
+
 interface DevStore {
   logs: LogEntry[];
   isVisible: boolean;
   isEnabled: boolean;
   showServerLogs: boolean;
-  addLog: (log: Omit<LogEntry, 'id' | 'timestamp'> & { timestamp?: string; skipPersist?: boolean }) => void;
+  addLog: (log: AddLogInput) => void;
   addBreadcrumb: (
     stepIndex: number,
     totalSteps: number,
@@ -39,11 +63,42 @@ interface DevStore {
     details?: any,
     status?: 'active' | 'success' | 'error' | 'timeout'
   ) => void;
-  log: (type: 'log' | 'info' | 'warn' | 'error' | 'success', message: string, details?: any, source?: string) => void;
+  log: (
+    type: 'log' | 'info' | 'warn' | 'error' | 'success',
+    message: string,
+    details?: any,
+    source?: string
+  ) => void;
   clearLogs: () => void;
   toggleVisibility: () => void;
   toggleEnabled: () => void;
   setShowServerLogs: (val: boolean) => void;
+}
+
+function sanitizeLogDetails(rawDetails: any): any {
+  if (rawDetails === undefined || rawDetails === null) return rawDetails;
+  try {
+    if (typeof rawDetails === 'string') {
+      if (rawDetails.includes('data:image') || rawDetails.length > 2000) {
+        return rawDetails.substring(0, 600) + '... [Truncado para performance]';
+      }
+      return rawDetails;
+    }
+    if (typeof rawDetails === 'object') {
+      const copy: Record<string, any> = Array.isArray(rawDetails) ? [] : {};
+      for (const [k, v] of Object.entries(rawDetails)) {
+        if (typeof v === 'string' && (v.includes('data:image') || v.length > 2000)) {
+          copy[k] = v.substring(0, 250) + '... [Imagem/Texto Extenso Omitido]';
+        } else {
+          copy[k] = v;
+        }
+      }
+      return copy;
+    }
+    return rawDetails;
+  } catch {
+    return '[Dados omitidos]';
+  }
 }
 
 export const useDevStore = create<DevStore>()(
@@ -52,52 +107,29 @@ export const useDevStore = create<DevStore>()(
       logs: [],
       isVisible: false,
       isEnabled: false,
+      showServerLogs: false,
+
       addLog: (log) => {
-        const msg = log.message || '';
+        const msg = String(log.message || '').trim();
         const lowerMsg = msg.toLowerCase();
+        const rawUrl = log.endpoint || log.details?.url || log.details?.endpoint || undefined;
+        const rawCode = log.code || log.details?.code || log.details?.errorCode || undefined;
 
-        // 1. Filtragem e supressão de ruídos operacionais irrelevantes (INFO ou WARN que não exigem ação)
-        const isIrrelevantNoise =
-          isExternalClientPollingFaultNoise(msg) ||
-          lowerMsg.includes('telemetria temporariamente') ||
-          lowerMsg.includes('telemetria em espera') ||
-          lowerMsg.includes('mensagens processadas: 0') ||
-          lowerMsg.includes('closing open session in favor of incoming prekey bundle') ||
-          lowerMsg.includes('history sync is disabled') ||
-          lowerMsg.includes('usync fetch yielded no results') ||
-          lowerMsg.includes('pertence ao ambiente de testes') ||
-          lowerMsg.includes('não pertence ao escopo deste nó') ||
-          lowerMsg.includes('sent retry receipt') ||
-          lowerMsg.includes('error in sending keep alive') ||
-          lowerMsg.includes('keep alive called when ws not open') ||
-          lowerMsg.includes('[autoragtrainer]') ||
-          lowerMsg.includes('[process safe guard]') ||
-          lowerMsg.includes('[queueprocessor/ttl]') ||
-          lowerMsg.includes('[internalrouting]') ||
-          lowerMsg.includes('aviso no upload background de mídia') ||
-          lowerMsg.includes('mmg.whatsapp.net') ||
-          lowerMsg.includes('handshake transitório') ||
-          lowerMsg.includes('timeout_socket_wake_fastfail') ||
-          lowerMsg.includes('wa_outgoing_messages') ||
-          lowerMsg.includes('sessionmanager - antiban') ||
-          lowerMsg.includes('[baileys] connection errored') ||
-          lowerMsg.includes('evento connection_lost registrado com sucesso') ||
-          lowerMsg.includes('lock adquirido com sucesso') ||
-          lowerMsg.includes('evictando connectingstate órfão/travado') ||
-          lowerMsg.includes('evictando instancemutex órfão/travado') ||
-          lowerMsg.includes('request aborted') ||
-          lowerMsg.includes('make-middleware.js') ||
-          lowerMsg.includes('schema cache') ||
-          lowerMsg.includes('could not query the database') ||
-          lowerMsg.includes('[queueprocessor/loop] oscilação temporária') ||
-          (lowerMsg.includes('[cardapiosync]') && lowerMsg.includes('timeouterror')) ||
-          (lowerMsg.includes('supabase media upload error') && lowerMsg.includes('timeout')) ||
-          lowerMsg.includes('signal is aborted without reason') || lowerMsg.includes('aviso no db fallback') || lowerMsg.includes('aviso transitório no db fallback') || lowerMsg.includes('whatsapp solicitou reinicialização/estabilização de socket') || lowerMsg.includes('desativando e destruindo socket anterior') || lowerMsg.includes('oscilação transitória na fila de escrita') || lowerMsg.includes('auth writequeue operation timed out') || lowerMsg.includes('failed to sync regular_') || lowerMsg.includes('invalid wire type') || lowerMsg.includes('supabase node circuitbreaker') || lowerMsg.includes('aviso ao gravar wa_incoming_messages') || lowerMsg.includes('contato não validado no banco') || lowerMsg.includes('inserção de novos contatos em lote') || lowerMsg.includes('contato não pôde ser inserido nem recuperado') || lowerMsg.includes('erro ao buscar instâncias válidas') || (lowerMsg.includes('erro ao buscar config da instância') && lowerMsg.includes('timeouterror')) || lowerMsg.includes('restabelecendo o socket com as credenciais preservadas') || lowerMsg.includes('socket encerrado pelo whatsapp: connection terminated') || lowerMsg.includes('socket encerrado pelo whatsapp: stream errored (unknown)') || lowerMsg.includes('[handlemicclick]') || lowerMsg.includes("constava como 'connected' no banco mas está sem") || (lowerMsg.includes('[snoozemanager] erro ao buscar conversas expiradas') && lowerMsg.includes('timeouterror')) || lowerMsg.includes('nodesupabasecircuitbreaker.canexecute is not a function') || lowerMsg.includes('.catch is not a function') || lowerMsg.includes('anti-spam ativado para convid') || lowerMsg.includes('enoent: no such file or directory, open \'/tmp/') || lowerMsg.includes('timeout ao inicializar sessão baileys para') || lowerMsg.includes('[realtimepublisher/supabase] falha ao publicar') || lowerMsg.includes('tenant not found in database') || lowerMsg.includes('[pushservice/checklistalarm] falha no envio push (400)') || lowerMsg.includes('http error 404 em post');
-
-        if (isIrrelevantNoise) {
-          return; // Suprime avisos cosméticos e oscilações transitórias de CircuitBreaker
+        // 1. Canonical Anchored-Regex Noise Policy (single source of truth across frontend)
+        if (
+          shouldSuppressTelemetryNoise({
+            message: msg,
+            stackOrSource: `${log.source || ''} ${log.details?.stack || ''}`,
+            level: log.type,
+            subsystem: log.subsystem,
+            code: rawCode,
+            url: rawUrl
+          })
+        ) {
+          return;
         }
 
+        // 2. Skip exact duplicate backend logEntry.id across SSE init + /recent-errors polling
         if (
           shouldSkipDuplicateServerLog({
             existingLogs: get().logs,
@@ -109,118 +141,264 @@ export const useDevStore = create<DevStore>()(
           return;
         }
 
-        // 2. Detecção e Priorização de Erros Críticos e Ação Requerida
+        // 3. Classify subsystem, timeout & severity
         const isTimeoutError =
+          rawCode === 'HTTP_TIMEOUT' ||
           msg.includes('MIGALHA ERRO TIMEOUT') ||
+          lowerMsg.includes('tempo limite excedido') ||
+          lowerMsg.includes('tempo limite esgotado') ||
           lowerMsg.includes('demorou mais de 3 minutos') ||
           lowerMsg.includes('timeout de 3 minutos');
 
-        const isActionRequired =
+        const finalType = isTimeoutError && log.type !== 'warn' ? 'error' : log.type;
+        const resolvedSubsystem = inferSubsystem({
+          explicitSubsystem: log.subsystem || log.details?.subsystem,
+          message: msg,
+          source: log.source,
+          url: rawUrl,
+          code: rawCode
+        });
+
+        const isActionRequired = Boolean(
           log.requiresAction ||
-          isTimeoutError ||
-          lowerMsg.includes('requires_action') ||
-          lowerMsg.includes('ação requerida') ||
-          lowerMsg.includes('acao requerida') ||
-          lowerMsg.includes('watchdog') ||
-          lowerMsg.includes('presa em status \'connecting\'') ||
-          lowerMsg.includes('gateway http lento ou inacessível') ||
-          lowerMsg.includes('erro ao editar mensagem') ||
-          lowerMsg.includes('falha ao comunicar com motor');
+            isTimeoutError ||
+            finalType === 'error' &&
+              (resolvedSubsystem === 'SUPABASE_RLS' ||
+                resolvedSubsystem === 'BAILEYS_XMPP' ||
+                resolvedSubsystem === 'GASTROFOOD' ||
+                resolvedSubsystem === 'PIX') ||
+            lowerMsg.includes('requires_action') ||
+            lowerMsg.includes('ação requerida') ||
+            lowerMsg.includes('acao requerida') ||
+            lowerMsg.includes('watchdog') ||
+            lowerMsg.includes("presa em status 'connecting'") ||
+            lowerMsg.includes('gateway http lento ou inacessível') ||
+            lowerMsg.includes('falha ao comunicar com motor')
+        );
 
-        const finalType = isTimeoutError ? 'error' : log.type;
         const finalSeverity = isTimeoutError
-          ? 'critical'
-          : log.severity || (finalType === 'error' ? 'high' : finalType === 'warn' ? 'medium' : 'low');
+          ? log.severity || 'high'
+          : log.severity ||
+            (finalType === 'error' ? 'high' : finalType === 'warn' ? 'medium' : 'low');
 
-        // 3. Sanitizar details para evitar sobrecarga de memória
-        let sanitizedDetails = log.details;
-        if (sanitizedDetails) {
-          try {
-            if (typeof sanitizedDetails === 'string') {
-              if (sanitizedDetails.includes('data:image') || sanitizedDetails.length > 1500) {
-                sanitizedDetails = sanitizedDetails.substring(0, 500) + '... [Truncado para performance]';
-              }
-            } else if (typeof sanitizedDetails === 'object') {
-              const copy: Record<string, any> = Array.isArray(sanitizedDetails) ? [] : {};
-              for (const [k, v] of Object.entries(sanitizedDetails)) {
-                if (typeof v === 'string' && (v.includes('data:image') || v.length > 1500)) {
-                  copy[k] = v.substring(0, 200) + '... [Imagem/Texto Extenso Omitido]';
-                } else {
-                  copy[k] = v;
-                }
-              }
-              sanitizedDetails = copy;
-            }
-          } catch {
-            sanitizedDetails = '[Dados omitidos]';
-          }
-        }
+        const sanitizedDetails = sanitizeLogDetails(log.details);
 
-        // 4. Extração e Correlação Automática de tenantId e instanceId
+        const storageTenant =
+          typeof window !== 'undefined'
+            ? localStorage.getItem('current_tenant_id') ||
+              sessionStorage.getItem('current_tenant_id')
+            : null;
+
         const extractedTenant =
           log.tenantId ||
           sanitizedDetails?.tenantId ||
+          sanitizedDetails?.tenant_id ||
           sanitizedDetails?.company_id ||
-          (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id')) ||
+          storageTenant ||
           undefined;
 
         const extractedInstance =
           log.instanceId ||
           sanitizedDetails?.instanceId ||
           sanitizedDetails?.instance_id ||
-          (msg.match(/instância\s+([a-zA-Z0-9_-]+)/i)?.[1]) ||
+          msg.match(/instância\s+([a-zA-Z0-9_-]+)/i)?.[1] ||
+          (typeof rawUrl === 'string'
+            ? rawUrl.match(/\/instances\/([0-9a-fA-F-]{8,})\//)?.[1]
+            : undefined) ||
           undefined;
 
-        const { skipPersist, timestamp: customTimestamp, ...restLog } = log;
+        const resolvedMethod =
+          log.method ||
+          sanitizedDetails?.method ||
+          msg.match(/\bem\s+(GET|POST|PUT|PATCH|DELETE)\b/i)?.[1]?.toUpperCase() ||
+          undefined;
+
+        const resolvedHttpStatus =
+          log.httpStatus ??
+          (typeof sanitizedDetails?.status === 'number' ? sanitizedDetails.status : undefined) ??
+          (typeof sanitizedDetails?.httpStatus === 'number'
+            ? sanitizedDetails.httpStatus
+            : undefined);
+
+        const resolvedNodeId =
+          log.nodeId ||
+          sanitizedDetails?.nodeId ||
+          sanitizedDetails?.node ||
+          (typeof rawUrl === 'string'
+            ? rawUrl.includes('wh1ss8sy848ufj6zh8t492y7') || rawUrl.includes('api-alpha')
+              ? 'ALFA-A'
+              : rawUrl.includes('owckk0k8w8soo40w40owc4ss')
+                ? 'PROD-C'
+                : undefined
+            : undefined);
+
+        const resolvedWaPlatform =
+          log.waPlatform || sanitizedDetails?.waPlatform || undefined;
+
+        const resolvedTraceId = log.traceId || sanitizedDetails?.traceId || undefined;
+
+        const nowIso = log.timestamp || new Date().toISOString();
+        const fingerprint =
+          log.fingerprint ||
+          (!log.step
+            ? buildTelemetryFingerprint({
+                subsystem: resolvedSubsystem,
+                level: finalType,
+                method: resolvedMethod,
+                url: rawUrl,
+                httpStatus: resolvedHttpStatus,
+                code: rawCode,
+                message: msg,
+                source: log.source
+              })
+            : undefined);
+
+        const state = get();
+
+        // 4. Per-Fingerprint In-Place Deduplication (occurrences counter + firstSeen/lastSeen)
+        if (fingerprint) {
+          const existingIdx = state.logs.findIndex((item) => item.fingerprint === fingerprint);
+          if (existingIdx !== -1) {
+            const existing = state.logs[existingIdx];
+            const prevLastMs = new Date(existing.lastSeen || existing.timestamp).getTime();
+            const nextMs = new Date(nowIso).getTime();
+            // Coalesce simultaneous fetch_interceptor + ui_handler reports of the exact same click (<500ms)
+            const isCrossLayerSameEvent =
+              Boolean(existing.origin && log.origin && existing.origin !== log.origin) &&
+              Math.abs(nextMs - prevLastMs) < 500;
+
+            const incomingOccurrences = Math.max(1, Number(log.occurrences || 1));
+            const nextOccurrences = isCrossLayerSameEvent
+              ? Math.max(existing.occurrences || 1, incomingOccurrences)
+              : (existing.occurrences || 1) + incomingOccurrences;
+
+            const firstSeen =
+              existing.firstSeen && existing.firstSeen < nowIso ? existing.firstSeen : nowIso;
+            const lastSeen =
+              (existing.lastSeen || existing.timestamp) > nowIso
+                ? existing.lastSeen || existing.timestamp
+                : nowIso;
+
+            const mergedDetails =
+              sanitizedDetails && typeof sanitizedDetails === 'object' &&
+              existing.details && typeof existing.details === 'object' &&
+              !Array.isArray(sanitizedDetails) && !Array.isArray(existing.details)
+                ? { ...existing.details, ...sanitizedDetails }
+                : sanitizedDetails ?? existing.details;
+
+            const updatedEntry: LogEntry = {
+              ...existing,
+              message: isCrossLayerSameEvent && log.origin === 'ui_handler' ? msg : existing.message,
+              timestamp: lastSeen,
+              firstSeen,
+              lastSeen,
+              occurrences: nextOccurrences,
+              details: mergedDetails,
+              code: rawCode || existing.code,
+              httpStatus: resolvedHttpStatus ?? existing.httpStatus,
+              endpoint: rawUrl || existing.endpoint,
+              method: resolvedMethod || existing.method,
+              nodeId: resolvedNodeId || existing.nodeId,
+              waPlatform: resolvedWaPlatform || existing.waPlatform,
+              traceId: resolvedTraceId || existing.traceId,
+              tenantId: extractedTenant || existing.tenantId,
+              instanceId: extractedInstance || existing.instanceId,
+              requiresAction: existing.requiresAction || isActionRequired,
+              severity:
+                existing.severity === 'critical' || finalSeverity === 'critical'
+                  ? 'critical'
+                  : existing.severity === 'high' || finalSeverity === 'high'
+                    ? 'high'
+                    : finalSeverity
+            };
+
+            set((curr) => {
+              const remaining = curr.logs.filter((_, idx) => idx !== existingIdx);
+              return { logs: [updatedEntry, ...remaining].slice(0, 250) };
+            });
+            return;
+          }
+        }
+
+        const { skipPersist, timestamp: _customTs, ...restLog } = log;
 
         const newLog: LogEntry = {
           ...restLog,
+          message: msg,
           type: finalType,
+          subsystem: resolvedSubsystem,
+          code: rawCode,
+          httpStatus: resolvedHttpStatus,
+          endpoint: rawUrl,
+          method: resolvedMethod,
+          nodeId: resolvedNodeId,
+          waPlatform: resolvedWaPlatform,
+          traceId: resolvedTraceId,
+          fingerprint,
+          occurrences: Math.max(1, Number(log.occurrences || 1)),
+          firstSeen: log.firstSeen || nowIso,
+          lastSeen: log.lastSeen || nowIso,
           details: sanitizedDetails,
           id: uuidv4(),
-          timestamp: customTimestamp || new Date().toISOString(),
+          timestamp: nowIso,
           tenantId: extractedTenant,
           instanceId: extractedInstance,
           requiresAction: isActionRequired,
           severity: finalSeverity
         };
 
-        const state = get();
-        if (state.isEnabled && !skipPersist) {
-          const rawTenantId = extractedTenant || localStorage.getItem('tenantId');
-          const isValidUuid = typeof rawTenantId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawTenantId);
+        // 5. Async background persistence to system_logs (only warn/error, avoiding self-recursion on system_logs / backend mirrors)
+        if (
+          state.isEnabled &&
+          !skipPersist &&
+          (finalType === 'error' || finalType === 'warn')
+        ) {
+          const rawTenantId =
+            extractedTenant ||
+            (typeof window !== 'undefined' ? localStorage.getItem('tenantId') : null);
+          const isValidUuid =
+            typeof rawTenantId === 'string' &&
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawTenantId);
           const tenantId = isValidUuid ? rawTenantId : null;
 
-          // Evitar loops recursivos e duplicação: não envia ao banco erros gerados pelo próprio Supabase, DevLogger ou rotas de diagnóstico
-          const isExcludedCall =
-            (log.source && (
-              log.source.toLowerCase().includes('supabase') ||
-              log.source.toLowerCase().includes('devlogger') ||
-              log.source.toLowerCase().includes('servidor node.js')
-            )) ||
-            (log.message && (
-              log.message.toLowerCase().includes('supabase.co') ||
-              log.message.toLowerCase().includes('analyze-logs') ||
-              log.message.includes('received error in ack') ||
-              log.message.includes('Closing session')
-            ));
+          const lowerSrc = String(log.source || '').toLowerCase();
+          const isRecursiveOrAlreadyBackendPersisted =
+            lowerSrc.includes('devlogger') ||
+            lowerSrc.includes('servidor node') ||
+            lowerSrc.includes('auditoria preventiva') ||
+            (typeof rawUrl === 'string' &&
+              (rawUrl.includes('/system_logs') || rawUrl.includes('/api/v1/system/logs'))) ||
+            lowerMsg.includes('system_logs') ||
+            lowerMsg.includes('analyze-logs');
 
-          if (!isExcludedCall) {
-            // Background async save to db com objeto JSONB válido e limitado (nunca string truncada inválida)
+          if (!isRecursiveOrAlreadyBackendPersisted) {
             let safePayload: Record<string, unknown> | null = null;
             try {
               const basePayload: Record<string, unknown> = {
                 source: 'frontend',
                 log_source: log.source || 'Frontend',
+                subsystem: resolvedSubsystem,
+                code: rawCode || null,
+                http_status: resolvedHttpStatus ?? null,
+                endpoint: rawUrl || null,
+                node_id: resolvedNodeId || null,
+                wa_platform: resolvedWaPlatform || null,
                 requires_action: isActionRequired,
                 severity: finalSeverity,
                 instance_id: extractedInstance || null
               };
-              if (sanitizedDetails && typeof sanitizedDetails === 'object' && !Array.isArray(sanitizedDetails)) {
+              if (
+                sanitizedDetails &&
+                typeof sanitizedDetails === 'object' &&
+                !Array.isArray(sanitizedDetails)
+              ) {
                 for (const [k, v] of Object.entries(sanitizedDetails)) {
                   const serializedVal = typeof v === 'string' ? v : JSON.stringify(v);
                   if (serializedVal && serializedVal.length > 600) {
-                    basePayload[k] = typeof v === 'string' ? v.slice(0, 600) + '...' : serializedVal.slice(0, 600) + '...';
+                    basePayload[k] =
+                      typeof v === 'string'
+                        ? v.slice(0, 600) + '...'
+                        : serializedVal.slice(0, 600) + '...';
                   } else if (v !== undefined) {
                     basePayload[k] = v;
                   }
@@ -229,83 +407,95 @@ export const useDevStore = create<DevStore>()(
                 basePayload.raw_details = String(sanitizedDetails).slice(0, 800);
               }
               const checkLen = JSON.stringify(basePayload).length;
-              safePayload = checkLen <= 3500
-                ? basePayload
-                : {
-                    source: 'frontend',
-                    log_source: log.source || 'Frontend',
-                    requires_action: isActionRequired,
-                    severity: finalSeverity,
-                    instance_id: extractedInstance || null,
-                    summary: JSON.stringify(basePayload).slice(0, 1800) + '...'
-                  };
+              safePayload =
+                checkLen <= 3500
+                  ? basePayload
+                  : {
+                      source: 'frontend',
+                      log_source: log.source || 'Frontend',
+                      subsystem: resolvedSubsystem,
+                      code: rawCode || null,
+                      requires_action: isActionRequired,
+                      severity: finalSeverity,
+                      instance_id: extractedInstance || null,
+                      summary: JSON.stringify(basePayload).slice(0, 1800) + '...'
+                    };
             } catch {
               safePayload = null;
             }
 
-            supabase.from('system_logs').insert([{
-              type: log.source || 'Frontend',
-              message: (log.message || '').substring(0, 1000),
-              level: finalType,
-              payload: safePayload,
-              company_id: tenantId,
-              tenant_id: tenantId,
-            }]).then(({ error }) => {
-              if (error && log.source !== 'Fetch API: undefined') {
-                // Ignore to prevent loop
-              }
-            }).catch(() => {
-              // Ignore silent network errors
-            });
+            supabase
+              .from('system_logs')
+              .insert([
+                {
+                  type: log.source || 'Frontend',
+                  message: msg.substring(0, 1000),
+                  level: finalType,
+                  payload: safePayload,
+                  company_id: tenantId,
+                  tenant_id: tenantId
+                }
+              ])
+              .then(() => {})
+              .catch(() => {});
           }
         }
 
-        set((state) => ({ logs: [newLog, ...state.logs].slice(0, 200) }));
+        set((curr) => ({ logs: [newLog, ...curr.logs].slice(0, 250) }));
       },
-          addBreadcrumb: (stepIndex, totalSteps, title, source = 'WhatsApp Flow', details, status = 'active') => {
-            const isTimeout = status === 'timeout' || title.toLowerCase().includes('timeout');
-            const isError = status === 'error' || isTimeout;
-            const emoji = isTimeout ? '⏰❌' : isError ? '❌' : status === 'success' ? '✅' : '📍';
-            const message = `[MIGALHA ${stepIndex}/${totalSteps}] ${emoji} ${title}`;
 
-            const extractedTenant = details?.tenantId || details?.company_id || undefined;
-            const extractedInstance = details?.instanceId || details?.instance_id || undefined;
+      addBreadcrumb: (
+        stepIndex,
+        totalSteps,
+        title,
+        source = 'WhatsApp Flow',
+        details,
+        status = 'active'
+      ) => {
+        const isTimeout = status === 'timeout' || title.toLowerCase().includes('timeout');
+        const isError = status === 'error' || isTimeout;
+        const emoji = isTimeout ? '⏰❌' : isError ? '❌' : status === 'success' ? '✅' : '📍';
+        const message = `[MIGALHA ${stepIndex}/${totalSteps}] ${emoji} ${title}`;
 
-            get().addLog({
-              type: isTimeout ? 'error' : isError ? 'error' : status === 'success' ? 'success' : 'info',
-              message,
-              source,
-              details: {
-                ...details,
-                breadcrumb: { stepIndex, totalSteps, title, status }
-              },
-              tenantId: extractedTenant,
-              instanceId: extractedInstance,
-              requiresAction: isTimeout || isError,
-              severity: isTimeout ? 'critical' : isError ? 'high' : 'low',
-              step: { current: stepIndex, total: totalSteps, title, status }
-            });
+        const extractedTenant = details?.tenantId || details?.company_id || undefined;
+        const extractedInstance = details?.instanceId || details?.instance_id || undefined;
+
+        get().addLog({
+          type: isTimeout ? 'error' : isError ? 'error' : status === 'success' ? 'success' : 'info',
+          message,
+          source,
+          details: {
+            ...details,
+            breadcrumb: { stepIndex, totalSteps, title, status }
           },
-            log: (type, message, details, source = 'Sistema') => {
-              get().addLog({
-                type,
-                message,
-                source,
-                details
-              });
-            },
-              showServerLogs: false,
-                clearLogs: () => {
-                  seenServerLogIds.clear();
-                  set({ logs: [] });
-                },
-                  toggleVisibility: () => set((state) => ({ isVisible: !state.isVisible })),
-                    toggleEnabled: () => set((state) => ({ isEnabled: !state.isEnabled })),
-                      setShowServerLogs: (val) => set({ showServerLogs: val })
-        }),
+          tenantId: extractedTenant,
+          instanceId: extractedInstance,
+          requiresAction: isTimeout || isError,
+          severity: isTimeout ? 'critical' : isError ? 'high' : 'low',
+          step: { current: stepIndex, total: totalSteps, title, status }
+        });
+      },
+
+      log: (type, message, details, source = 'Sistema') => {
+        get().addLog({
+          type,
+          message,
+          source,
+          details
+        });
+      },
+
+      clearLogs: () => {
+        seenServerLogIds.clear();
+        set({ logs: [] });
+      },
+      toggleVisibility: () => set((state) => ({ isVisible: !state.isVisible })),
+      toggleEnabled: () => set((state) => ({ isEnabled: !state.isEnabled })),
+      setShowServerLogs: (val) => set({ showServerLogs: val })
+    }),
     {
       name: 'dev-logger-config',
-      partialize: (state) => ({ isEnabled: state.isEnabled }),
+      partialize: (state) => ({ isEnabled: state.isEnabled })
     }
   )
 );

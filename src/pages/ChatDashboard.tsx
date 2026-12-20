@@ -27,6 +27,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { MessageBubble } from '../components/chat/MessageBubble';
 import { OrderLifecycleBadge } from '../components/chat/OrderLifecycleBadge';
 import { resolveOrderLifecycleBadge } from '../utils/orderLifecycleBadge';
+import { buildEngineAuthHeaders } from '../utils/engineAuthHeaders';
 import { AddRagModal } from '../components/chat/AddRagModal';
 import { BaileysInstanceHubModal } from '../components/modals/BaileysInstanceHubModal';
 import { InboxDeepAnalysisModal } from '../components/modals/InboxDeepAnalysisModal';
@@ -5719,23 +5720,23 @@ export default function ChatDashboard() {
           const ENGINE_URL = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || 'http://localhost:9000';
 
           setIsCrmCopilotThinking(true);
-          fetch(`${ENGINE_URL}/api/v1/crm-copilot/interact`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-tenant-id': tid
-            },
-            body: JSON.stringify({
-              tenantId: tid,
-              contactId: realCid,
-              conversationId: targetChatSnapshot?.conv_id || null,
-              operatorName,
-              text: textToSend,
-              mediaUrl: uploadedMediaUrl || null,
-              mediaType: noteAttachedType || null,
-              sourceNoteId: createdNote?.id || null
-            })
-          })
+          buildEngineAuthHeaders(tid)
+            .then((copilotHeaders) =>
+              fetch(`${ENGINE_URL}/api/v1/crm-copilot/interact`, {
+                method: 'POST',
+                headers: copilotHeaders,
+                body: JSON.stringify({
+                  tenantId: tid,
+                  contactId: realCid,
+                  conversationId: targetChatSnapshot?.conv_id || null,
+                  operatorName,
+                  text: textToSend,
+                  mediaUrl: uploadedMediaUrl || null,
+                  mediaType: noteAttachedType || null,
+                  sourceNoteId: createdNote?.id || null
+                })
+              })
+            )
             .then(async (res) => {
               const payload = await res.json().catch(() => ({}));
               if (!res.ok || !payload?.ok) {

@@ -1,12 +1,13 @@
 import { supabase } from './supabase';
 import { getCurrentEnvironment, ENVIRONMENTS } from './environmentService';
 import { generateClientMessageId } from '../utils/mediaUploadResilience.mjs';
+import { buildEngineAuthHeaders } from '../utils/engineAuthHeaders';
 
 export { generateClientMessageId };
 
 const ALPHA_OWNED_INSTANCES = new Set([
   'cc4efe36-f391-4b3d-a24c-ddcd8a293cf6', // FoodNext
-  '5c78d358-d449-41c4-b396-a04ab20a39e4'  // Ronaldo-Web
+  '5c78d358-d449-41c4-b396-a04ab20a39e4' // Ronaldo-Web
 ]);
 
 export const getInstanceApiUrl = (instanceId?: string): string => {
@@ -18,8 +19,10 @@ export const getInstanceApiUrl = (instanceId?: string): string => {
 
 export const getInstanceFallbackApiUrl = (instanceId?: string): string | null => {
   const primary = getInstanceApiUrl(instanceId);
-  const prodUrl = ENVIRONMENTS.production.url || 'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io';
-  const alphaUrl = ENVIRONMENTS.alpha.url || 'https://wh1ss8sy848ufj6zh8t492y7.69.62.92.212.sslip.io';
+  const prodUrl =
+    ENVIRONMENTS.production.url || 'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io';
+  const alphaUrl =
+    ENVIRONMENTS.alpha.url || 'https://wh1ss8sy848ufj6zh8t492y7.69.62.92.212.sslip.io';
   if (primary === alphaUrl) return prodUrl;
   return null;
 };
@@ -30,6 +33,23 @@ export const getApiUrl = () => {
 
 export const API_URL = getApiUrl();
 
+async function buildInstanceHeaders(
+  tenantId: string,
+  apiKey?: string,
+  includeContentType = true
+): Promise<Record<string, string>> {
+  const effectiveKey =
+    !apiKey || apiKey === 'INTERNAL_KEY'
+      ? (import.meta as any)?.env?.VITE_EVOLUTION_GLOBAL_API_KEY ||
+        '356c087d9-4073-4ceb-986a-09083992518c'
+      : apiKey;
+  return buildEngineAuthHeaders(tenantId, {
+    includeContentType,
+    explicitApiKey: effectiveKey,
+    extraHeaders: { apikey: effectiveKey }
+  });
+}
+
 export const createInstance = async (
   tenantId: string,
   instanceId: string,
@@ -38,24 +58,21 @@ export const createInstance = async (
   forceReset = false
 ) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  if (!apiUrl) throw new Error("URL do motor Antigravity não definida (.env)");
+  if (!apiUrl) throw new Error('URL do motor Antigravity não definida (.env)');
 
   const shouldForceNew = Boolean(forceNew || forceReset);
   const url = `${apiUrl}/api/v1/instances/${instanceId}/connect${shouldForceNew ? '?force_new=true' : ''}`;
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 
-      'Content-Type': 'application/json',
-      'x-tenant-id': tenantId,
-      'apikey': apiKey
-    },
+    headers,
     body: JSON.stringify({
       forceNew: shouldForceNew,
       resetSession: shouldForceNew,
       forceReset: Boolean(forceReset)
     })
   });
-  
+
   if (!res.ok) {
     let errMsg = 'Falha ao acionar a ignição do motor do Whatsapp.';
     try {
@@ -68,7 +85,13 @@ export const createInstance = async (
 };
 
 export interface MessageSendDiagnostic {
-  code: 'TIMEOUT' | 'NETWORK_ERROR' | 'INSTANCE_DISCONNECTED' | 'SERVER_ERROR' | 'GATEWAY_ERROR' | 'UNKNOWN';
+  code:
+    | 'TIMEOUT'
+    | 'NETWORK_ERROR'
+    | 'INSTANCE_DISCONNECTED'
+    | 'SERVER_ERROR'
+    | 'GATEWAY_ERROR'
+    | 'UNKNOWN';
   reason: string;
   durationMs: number;
   status?: number;
@@ -81,7 +104,7 @@ export interface MessageSendDiagnostic {
 
 export class EngineMessageError extends Error {
   diagnostic: MessageSendDiagnostic;
-  
+
   constructor(message: string, diagnostic: MessageSendDiagnostic) {
     super(message);
     this.name = 'EngineMessageError';
@@ -90,10 +113,10 @@ export class EngineMessageError extends Error {
 }
 
 export const sendNativeMessage = async (
-  tenantId: string, 
-  instanceId: string, 
-  number: string, 
-  text: string, 
+  tenantId: string,
+  instanceId: string,
+  number: string,
+  text: string,
   apiKey: string,
   timeoutMs = 25000,
   meta?: { operatorName?: string; operatorId?: string; clientMessageId?: string; isRetry?: boolean }
@@ -104,6 +127,7 @@ export const sendNativeMessage = async (
   const fallbackUrl = getInstanceFallbackApiUrl(instanceId);
   const clientMessageId = meta?.clientMessageId || generateClientMessageId();
   const effectiveMeta = { ...(meta || {}), clientMessageId };
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
 
   let res: Response;
   const controller = new AbortController();
@@ -112,11 +136,7 @@ export const sendNativeMessage = async (
   try {
     res = await fetch(targetUrl, {
       method: 'POST',
-      headers: { 
-        'Content-Type': 'application/json',
-        'x-tenant-id': tenantId,
-        'apikey': apiKey
-      },
+      headers,
       body: JSON.stringify({ method: 'sendMessage', args: [number, { text }], meta: effectiveMeta }),
       signal: controller.signal
     });
@@ -129,12 +149,12 @@ export const sendNativeMessage = async (
       try {
         const fbRes = await fetch(`${fallbackUrl}/api/v1/instances/${instanceId}/invoke`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-tenant-id': tenantId,
-            'apikey': apiKey
-          },
-          body: JSON.stringify({ method: 'sendMessage', args: [number, { text }], meta: effectiveMeta })
+          headers,
+          body: JSON.stringify({
+            method: 'sendMessage',
+            args: [number, { text }],
+            meta: effectiveMeta
+          })
         });
         if (fbRes.ok) {
           return await fbRes.json();
@@ -146,7 +166,7 @@ export const sendNativeMessage = async (
 
     const diagnostic: MessageSendDiagnostic = {
       code: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
-      reason: isTimeout 
+      reason: isTimeout
         ? `Tempo limite esgotado (${timeoutMs / 1000}s). O servidor Baileys demorou para responder à requisição.`
         : `Falha de conexão com a VPS/Gateway (${fetchErr?.message || 'Failed to fetch'}). Verifique a conexão de rede ou status do servidor.`,
       durationMs,
@@ -158,7 +178,7 @@ export const sendNativeMessage = async (
     };
 
     throw new EngineMessageError(
-      isTimeout 
+      isTimeout
         ? `Tempo limite excedido (${timeoutMs / 1000}s) ao comunicar com o servidor.`
         : `Falha de rede ao conectar com o servidor WhatsApp: ${fetchErr?.message || 'Falha de conexão'}`,
       diagnostic
@@ -171,21 +191,29 @@ export const sendNativeMessage = async (
   let resJson: any = {};
   try {
     resJson = await res.json();
-  } catch (e) {
+  } catch {
     resJson = {};
   }
 
   if (!res.ok || resJson.ok === false) {
-    const isDisconnected = resJson.code === 'INSTANCE_DISCONNECTED' || (res.status === 400 && typeof resJson.error === 'string' && resJson.error.includes('desconectada'));
+    const isDisconnected =
+      resJson.code === 'INSTANCE_DISCONNECTED' ||
+      (res.status === 400 &&
+        typeof resJson.error === 'string' &&
+        resJson.error.includes('desconectada'));
     let errorDetail = resJson.error || resJson.message || `Status HTTP ${res.status}`;
     if (errorDetail && typeof errorDetail === 'object') {
       errorDetail = errorDetail.message || errorDetail.error || JSON.stringify(errorDetail);
     }
 
     const diagnostic: MessageSendDiagnostic = {
-      code: isDisconnected ? 'INSTANCE_DISCONNECTED' : (res.status >= 500 ? 'SERVER_ERROR' : 'GATEWAY_ERROR'),
-      reason: isDisconnected 
-        ? 'A instância do WhatsApp está desconectada ou requer novo pareamento QR Code.' 
+      code: isDisconnected
+        ? 'INSTANCE_DISCONNECTED'
+        : res.status >= 500
+          ? 'SERVER_ERROR'
+          : 'GATEWAY_ERROR',
+      reason: isDisconnected
+        ? 'A instância do WhatsApp está desconectada ou requer novo pareamento QR Code.'
         : `Servidor retornou erro: ${errorDetail}`,
       durationMs,
       status: res.status,
@@ -198,7 +226,9 @@ export const sendNativeMessage = async (
 
     throw new EngineMessageError(
       isDisconnected
-        ? (typeof resJson.error === 'string' ? resJson.error : 'A instância do WhatsApp está desconectada. Clique em Conectar para gerar um novo QR Code.')
+        ? typeof resJson.error === 'string'
+          ? resJson.error
+          : 'A instância do WhatsApp está desconectada. Clique em Conectar para gerar um novo QR Code.'
         : `Falha ao injetar mensagem nativa: ${errorDetail}`,
       diagnostic
     );
@@ -209,71 +239,82 @@ export const sendNativeMessage = async (
 
 export const sendTextMessage = sendNativeMessage;
 
-export const editNativeMessage = async (tenantId: string, instanceId: string, number: string, newText: string, messageKey: any, apiKey: string) => {
+export const editNativeMessage = async (
+  tenantId: string,
+  instanceId: string,
+  number: string,
+  newText: string,
+  messageKey: any,
+  apiKey: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
   const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, {
     method: 'POST',
-    headers: { 
-      'Content-Type': 'application/json',
-      'x-tenant-id': tenantId,
-      'apikey': apiKey
-    },
-    body: JSON.stringify({ method: 'sendMessage', args: [number, { text: newText, edit: messageKey }] })
+    headers,
+    body: JSON.stringify({
+      method: 'sendMessage',
+      args: [number, { text: newText, edit: messageKey }]
+    })
   });
-  
-  let resJson;
+
+  let resJson: any;
   try {
     resJson = await res.json();
-  } catch(e) {
+  } catch {
     resJson = {};
   }
 
   if (!res.ok || resJson.ok === false) {
-     let errorDetail = resJson.error || resJson.message || `Status: ${res.status}`;
-     if (errorDetail && typeof errorDetail === 'object') {
-        errorDetail = errorDetail.message || errorDetail.error || JSON.stringify(errorDetail);
-     }
-     throw new Error(`Falha ao editar mensagem nativa: ${errorDetail}`);
+    let errorDetail = resJson.error || resJson.message || `Status: ${res.status}`;
+    if (errorDetail && typeof errorDetail === 'object') {
+      errorDetail = errorDetail.message || errorDetail.error || JSON.stringify(errorDetail);
+    }
+    throw new Error(`Falha ao editar mensagem nativa: ${errorDetail}`);
   }
-  
+
   return resJson;
 };
 
-export const deleteNativeMessage = async (tenantId: string, instanceId: string, number: string, messageKey: any, apiKey: string) => {
+export const deleteNativeMessage = async (
+  tenantId: string,
+  instanceId: string,
+  number: string,
+  messageKey: any,
+  apiKey: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
   const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, {
     method: 'POST',
-    headers: { 
-      'Content-Type': 'application/json',
-      'x-tenant-id': tenantId,
-      'apikey': apiKey
-    },
+    headers,
     body: JSON.stringify({ method: 'sendMessage', args: [number, { delete: messageKey }] })
   });
-  
-  let resJson;
+
+  let resJson: any;
   try {
     resJson = await res.json();
-  } catch(e) {
+  } catch {
     resJson = {};
   }
 
   if (!res.ok || resJson.ok === false) {
-     let errorDetail = resJson.error || resJson.message || `Status: ${res.status}`;
-     if (errorDetail && typeof errorDetail === 'object') {
-        errorDetail = errorDetail.message || errorDetail.error || JSON.stringify(errorDetail);
-     }
-     throw new Error(`Falha ao apagar mensagem nativa: ${errorDetail}`);
+    let errorDetail = resJson.error || resJson.message || `Status: ${res.status}`;
+    if (errorDetail && typeof errorDetail === 'object') {
+      errorDetail = errorDetail.message || errorDetail.error || JSON.stringify(errorDetail);
+    }
+    throw new Error(`Falha ao apagar mensagem nativa: ${errorDetail}`);
   }
-  
+
   return resJson;
 };
 
 export const logoutEngine = async (tenantId: string, instanceId: string, apiKey: string) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/disconnect`, { 
+  const headers = await buildInstanceHeaders(tenantId, apiKey, false);
+  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/disconnect`, {
     method: 'POST',
-    headers: { 'x-tenant-id': tenantId, 'apikey': apiKey }
+    headers
   });
   if (!res.ok) throw new Error('Falha no logout nativo');
   return res.json();
@@ -281,9 +322,10 @@ export const logoutEngine = async (tenantId: string, instanceId: string, apiKey:
 
 export const reconnectEngine = async (tenantId: string, instanceId: string, apiKey: string) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/connect`, { 
+  const headers = await buildInstanceHeaders(tenantId, apiKey, false);
+  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/connect`, {
     method: 'POST',
-    headers: { 'x-tenant-id': tenantId, 'apikey': apiKey }
+    headers
   });
   if (!res.ok) throw new Error('Falha no reconnect nativo');
   return res.json();
@@ -291,8 +333,9 @@ export const reconnectEngine = async (tenantId: string, instanceId: string, apiK
 
 export const fetchEngineStatus = async (tenantId: string, instanceId: string, apiKey: string) => {
   const apiUrl = getInstanceApiUrl(instanceId);
+  const headers = await buildInstanceHeaders(tenantId, apiKey, false);
   const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/status`, {
-    headers: { 'x-tenant-id': tenantId, 'apikey': apiKey }
+    headers
   });
   if (!res.ok) throw new Error('Falha ao checar status');
   return res.json();
@@ -300,9 +343,10 @@ export const fetchEngineStatus = async (tenantId: string, instanceId: string, ap
 
 export const syncEngineContacts = async (tenantId: string, instanceId: string, apiKey: string) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, { 
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
+  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
+    headers,
     body: JSON.stringify({ method: 'syncContacts', args: [] })
   });
   if (!res.ok) throw new Error('Falha no sync');
@@ -311,9 +355,10 @@ export const syncEngineContacts = async (tenantId: string, instanceId: string, a
 
 export const clearEngineStore = async (tenantId: string, instanceId: string, apiKey: string) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, { 
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
+  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
+    headers,
     body: JSON.stringify({ method: 'clearStore', args: [] })
   });
   if (!res.ok) throw new Error('Falha no limpar store');
@@ -322,9 +367,10 @@ export const clearEngineStore = async (tenantId: string, instanceId: string, api
 
 export const forceEnginePresence = async (tenantId: string, instanceId: string, apiKey: string) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, { 
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
+  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
+    headers,
     body: JSON.stringify({ method: 'sendPresenceUpdate', args: ['available'] })
   });
   if (!res.ok) throw new Error('Falha na presenca');
@@ -333,165 +379,280 @@ export const forceEnginePresence = async (tenantId: string, instanceId: string, 
 
 export const fetchEngineGroups = async (tenantId: string, instanceId: string, apiKey: string) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups`, { 
+  const headers = await buildInstanceHeaders(tenantId, apiKey, false);
+  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups`, {
     method: 'GET',
-    headers: { 'x-tenant-id': tenantId, 'apikey': apiKey }
+    headers
   });
   if (!res.ok) throw new Error('Falha ao buscar grupos');
   return res.json();
 };
 
-export const fetchEngineGroupMetadata = async (tenantId: string, instanceId: string, apiKey: string, groupId: string) => {
+export const fetchEngineGroupMetadata = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  groupId: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}`, { 
+  const headers = await buildInstanceHeaders(tenantId, apiKey, false);
+  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}`, {
     method: 'GET',
-    headers: { 'x-tenant-id': tenantId, 'apikey': apiKey }
+    headers
   });
   if (!res.ok) throw new Error('Falha ao buscar metadados do grupo');
   return res.json();
 };
 
-export const createEngineGroup = async (tenantId: string, instanceId: string, apiKey: string, subject: string, participants: string[]) => {
+export const createEngineGroup = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  subject: string,
+  participants: string[]
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
   const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
+    headers,
     body: JSON.stringify({ subject, participants })
   });
   if (!res.ok) throw new Error('Falha ao criar grupo');
   return res.json();
 };
 
-export const updateEngineGroupSubject = async (tenantId: string, instanceId: string, apiKey: string, groupId: string, subject: string) => {
+export const updateEngineGroupSubject = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  groupId: string,
+  subject: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
   const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/subject`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
+    headers,
     body: JSON.stringify({ subject })
   });
   if (!res.ok) throw new Error('Falha ao atualizar nome do grupo');
   return res.json();
 };
 
-export const updateEngineGroupDescription = async (tenantId: string, instanceId: string, apiKey: string, groupId: string, description: string) => {
+export const updateEngineGroupDescription = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  groupId: string,
+  description: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/description`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
-    body: JSON.stringify({ description })
-  });
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
+  const res = await fetch(
+    `${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/description`,
+    {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ description })
+    }
+  );
   if (!res.ok) throw new Error('Falha ao atualizar descrição do grupo');
   return res.json();
 };
 
-export const updateEngineGroupSettings = async (tenantId: string, instanceId: string, apiKey: string, groupId: string, setting: 'announcement' | 'not_announcement' | 'locked' | 'unlocked') => {
+export const updateEngineGroupSettings = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  groupId: string,
+  setting: 'announcement' | 'not_announcement' | 'locked' | 'unlocked'
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
   const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/settings`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
+    headers,
     body: JSON.stringify({ setting })
   });
   if (!res.ok) throw new Error('Falha ao atualizar configurações do grupo');
   return res.json();
 };
 
-export const updateEngineGroupParticipants = async (tenantId: string, instanceId: string, apiKey: string, groupId: string, participants: string[], action: 'add' | 'remove' | 'promote' | 'demote') => {
+export const updateEngineGroupParticipants = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  groupId: string,
+  participants: string[],
+  action: 'add' | 'remove' | 'promote' | 'demote'
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/participants`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
-    body: JSON.stringify({ participants, action })
-  });
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
+  const res = await fetch(
+    `${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/participants`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ participants, action })
+    }
+  );
   if (!res.ok) throw new Error(`Falha na ação ${action} para os participantes do grupo`);
   return res.json();
 };
 
-export const leaveEngineGroup = async (tenantId: string, instanceId: string, apiKey: string, groupId: string) => {
+export const leaveEngineGroup = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  groupId: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
+  const headers = await buildInstanceHeaders(tenantId, apiKey, false);
   const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/leave`, {
     method: 'DELETE',
-    headers: { 'x-tenant-id': tenantId, 'apikey': apiKey }
+    headers
   });
   if (!res.ok) throw new Error('Falha ao sair do grupo');
   return res.json();
 };
 
-export const getEngineGroupInviteCode = async (tenantId: string, instanceId: string, apiKey: string, groupId: string) => {
+export const getEngineGroupInviteCode = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  groupId: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/invite-code`, {
-    method: 'GET',
-    headers: { 'x-tenant-id': tenantId, 'apikey': apiKey }
-  });
+  const headers = await buildInstanceHeaders(tenantId, apiKey, false);
+  const res = await fetch(
+    `${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/invite-code`,
+    {
+      method: 'GET',
+      headers
+    }
+  );
   if (!res.ok) throw new Error('Falha ao obter código de convite do grupo');
   return res.json();
 };
 
-export const revokeEngineGroupInvite = async (tenantId: string, instanceId: string, apiKey: string, groupId: string) => {
+export const revokeEngineGroupInvite = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  groupId: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/revoke-invite`, {
-    method: 'POST',
-    headers: { 'x-tenant-id': tenantId, 'apikey': apiKey }
-  });
+  const headers = await buildInstanceHeaders(tenantId, apiKey, false);
+  const res = await fetch(
+    `${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/revoke-invite`,
+    {
+      method: 'POST',
+      headers
+    }
+  );
   if (!res.ok) throw new Error('Falha ao revogar código de convite do grupo');
   return res.json();
 };
 
-export const acceptEngineGroupInvite = async (tenantId: string, instanceId: string, apiKey: string, code: string) => {
+export const acceptEngineGroupInvite = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  code: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/accept-invite/${code}`, {
-    method: 'POST',
-    headers: { 'x-tenant-id': tenantId, 'apikey': apiKey }
-  });
+  const headers = await buildInstanceHeaders(tenantId, apiKey, false);
+  const res = await fetch(
+    `${apiUrl}/api/v1/instances/${instanceId}/groups/accept-invite/${code}`,
+    {
+      method: 'POST',
+      headers
+    }
+  );
   if (!res.ok) throw new Error('Falha ao aceitar convite do grupo');
   return res.json();
 };
 
-export const fetchEngineGroupProfilePicture = async (tenantId: string, instanceId: string, apiKey: string, groupId: string) => {
+export const fetchEngineGroupProfilePicture = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  groupId: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/profile-picture`, {
-    method: 'GET',
-    headers: { 'x-tenant-id': tenantId, 'apikey': apiKey }
-  });
+  const headers = await buildInstanceHeaders(tenantId, apiKey, false);
+  const res = await fetch(
+    `${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/profile-picture`,
+    {
+      method: 'GET',
+      headers
+    }
+  );
   if (!res.ok) throw new Error('Falha ao obter foto do grupo');
   return res.json();
 };
 
-export const updateEngineGroupProfilePicture = async (tenantId: string, instanceId: string, apiKey: string, groupId: string, url: string) => {
+export const updateEngineGroupProfilePicture = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  groupId: string,
+  url: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/profile-picture`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
-    body: JSON.stringify({ url })
-  });
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
+  const res = await fetch(
+    `${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/profile-picture`,
+    {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ url })
+    }
+  );
   if (!res.ok) throw new Error('Falha ao atualizar foto do grupo');
   return res.json();
 };
 
-export const toggleEngineGroupEphemeral = async (tenantId: string, instanceId: string, apiKey: string, groupId: string, ephemeralExpiration: number) => {
+export const toggleEngineGroupEphemeral = async (
+  tenantId: string,
+  instanceId: string,
+  apiKey: string,
+  groupId: string,
+  ephemeralExpiration: number
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
   const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/groups/${groupId}/ephemeral`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
+    headers,
     body: JSON.stringify({ ephemeralExpiration })
   });
   if (!res.ok) throw new Error('Falha ao configurar mensagens temporárias');
   return res.json();
 };
 
-export const sendEnginePresenceUpdate = async (tenantId: string, instanceId: string, jid: string, presence: 'composing' | 'recording' | 'paused' | 'available' | 'unavailable', apiKey: string) => {
+export const sendEnginePresenceUpdate = async (
+  tenantId: string,
+  instanceId: string,
+  jid: string,
+  presence: 'composing' | 'recording' | 'paused' | 'available' | 'unavailable',
+  apiKey: string
+) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  if (!apiUrl) return { ok: false, error: "URL do motor Antigravity não definida (.env)" };
+  if (!apiUrl) return { ok: false, error: 'URL do motor Antigravity não definida (.env)' };
   try {
-    const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, { 
+    const headers = await buildInstanceHeaders(tenantId, apiKey, true);
+    const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId, 'apikey': apiKey },
+      headers,
       body: JSON.stringify({ method: 'sendPresenceUpdate', args: [presence, jid] })
     });
-    
-    let resJson;
+
+    let resJson: any;
     try {
       resJson = await res.json();
-    } catch (e) {
+    } catch {
       resJson = { ok: false };
     }
     return resJson;
@@ -501,17 +662,17 @@ export const sendEnginePresenceUpdate = async (tenantId: string, instanceId: str
 };
 
 export const sendContactMessage = async (
-  tenantId: string, 
-  instanceId: string, 
-  number: string, 
-  contactName: string, 
-  contactPhone: string, 
+  tenantId: string,
+  instanceId: string,
+  number: string,
+  contactName: string,
+  contactPhone: string,
   apiKey: string
 ) => {
   const apiUrl = getInstanceApiUrl(instanceId);
-  if (!apiUrl) throw new Error("URL do motor Antigravity não definida (.env)");
+  if (!apiUrl) throw new Error('URL do motor Antigravity não definida (.env)');
   const cleanPhone = contactPhone.replace(/\D/g, '');
-  const vcard = 
+  const vcard =
     'BEGIN:VCARD\n' +
     'VERSION:3.0\n' +
     `N:;${contactName};;;\n` +
@@ -526,27 +687,24 @@ export const sendContactMessage = async (
     }
   };
 
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
   const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, {
     method: 'POST',
-    headers: { 
-      'Content-Type': 'application/json',
-      'x-tenant-id': tenantId,
-      'apikey': apiKey
-    },
+    headers,
     body: JSON.stringify({ method: 'sendMessage', args: [number, payload] })
   });
 
-  let resJson;
+  let resJson: any;
   try {
     resJson = await res.json();
-  } catch (e) {
+  } catch {
     resJson = {};
   }
 
   if (!res.ok || resJson.ok === false) {
     let errorDetail = resJson.error || resJson.message || `Status: ${res.status}`;
     if (errorDetail && typeof errorDetail === 'object') {
-       errorDetail = errorDetail.message || errorDetail.error || JSON.stringify(errorDetail);
+      errorDetail = errorDetail.message || errorDetail.error || JSON.stringify(errorDetail);
     }
     throw new Error(`Falha ao compartilhar contato: ${errorDetail}`);
   }
@@ -557,7 +715,9 @@ export const sendContactMessage = async (
 export const migrateInstanceHistory = async (oldInstanceId: string, newInstanceId: string) => {
   if (!oldInstanceId || !newInstanceId || oldInstanceId === newInstanceId) return;
 
-  console.log(`[migrateInstanceHistory] Migrando histórico da instância ${oldInstanceId} -> ${newInstanceId}...`);
+  console.log(
+    `[migrateInstanceHistory] Migrando histórico da instância ${oldInstanceId} -> ${newInstanceId}...`
+  );
 
   // 1. Atualizar conversas
   const { error: convErr } = await supabase
@@ -594,9 +754,10 @@ export const migrateInstanceHistory = async (oldInstanceId: string, newInstanceI
     .eq('evolution_api_instance', oldInstanceId);
   if (companyErr) console.error('[migrateInstanceHistory] Erro ao atualizar empresa:', companyErr);
 
-  console.log(`[migrateInstanceHistory] Sucesso na migração de ${oldInstanceId} para ${newInstanceId}.`);
+  console.log(
+    `[migrateInstanceHistory] Sucesso na migração de ${oldInstanceId} para ${newInstanceId}.`
+  );
 };
-
 
 /**
  * Invoca qualquer macro ou método avançado da Baileys no motor da instância.
@@ -611,25 +772,18 @@ export const invokeBaileysAction = async (
   const apiUrl = getInstanceApiUrl(instanceId);
   if (!apiUrl) throw new Error('URL do motor Antigravity não definida (.env)');
   const args = Array.isArray(payloadOrArgs) ? payloadOrArgs : [payloadOrArgs];
-  const effectiveKey =
-    !apiKey || apiKey === 'INTERNAL_KEY'
-      ? import.meta.env.VITE_EVOLUTION_GLOBAL_API_KEY || '356c087d9-4073-4ceb-986a-09083992518c'
-      : apiKey;
+  const headers = await buildInstanceHeaders(tenantId, apiKey, true);
 
   const res = await fetch(`${apiUrl}/api/v1/instances/${instanceId}/invoke`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-tenant-id': tenantId,
-      'apikey': effectiveKey
-    },
+    headers,
     body: JSON.stringify({ method, args })
   });
 
   let resJson: any = {};
   try {
     resJson = await res.json();
-  } catch (e) {
+  } catch {
     resJson = { ok: false, error: `HTTP ${res.status}` };
   }
 

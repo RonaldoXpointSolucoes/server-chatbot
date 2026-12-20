@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
-import { setupGlobalErrorLogging } from './utils/errorLogger'
+import { initDevTelemetryBus } from './telemetry/devTelemetryBus'
 
 // Polyfill defensivo para WebKit/Safari no iOS (previne crash em EmptyRanges no media controller interno)
 if (typeof window !== 'undefined' && !(window as any).EmptyRanges) {
@@ -22,8 +22,8 @@ if (import.meta.env.DEV && typeof window !== 'undefined' && 'serviceWorker' in n
   }
 }
 
-// Inicializa a captura centralizada de erros no frontend
-setupGlobalErrorLogging();
+// Inicializa o barramento centralizado 360° de telemetria e erros no frontend (idempotente)
+initDevTelemetryBus();
 
 createRoot(document.getElementById('root')!).render(
   <App />

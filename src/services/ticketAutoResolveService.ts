@@ -6,6 +6,11 @@ import {
   isPostgrestUpdateConfirmed
 } from '../utils/globalAiPersistence.mjs';
 import {
+  buildEngineAuthHeaders as buildSharedEngineAuthHeaders,
+  primeTenantApiKeyCache
+} from '../utils/engineAuthHeaders';
+import { persistCompanySettingsPatch } from '../telemetry/supabaseGuard';
+import {
   mergeTicketAutoResolveIntoCompanySettings,
   normalizeTicketAutoResolveConfig
 } from '../utils/ticketAutoResolveConfig';
@@ -104,28 +109,13 @@ async function resolveTenantGlobalApiKey(tenantId: string): Promise<string | nul
 }
 
 async function buildEngineAuthHeaders(tenantId: string): Promise<Record<string, string>> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'x-tenant-id': tenantId
-  };
-  let token: string | null = null;
-  try {
-    const { data } = await supabase.auth.getSession();
-    token = data?.session?.access_token || null;
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-  } catch {
-    // fallback relies on x-api-key + x-tenant-id when Supabase Auth JWT is absent
-  }
-
-  if (!token) {
+  const headers = await buildSharedEngineAuthHeaders(tenantId);
+  if (!headers['x-api-key']) {
     const tenantApiKey = await resolveTenantGlobalApiKey(tenantId);
     if (tenantApiKey) {
       headers['x-api-key'] = tenantApiKey;
     }
   }
-
   return headers;
 }
 
@@ -164,6 +154,7 @@ export async function loadTicketAutoResolveContext(
 
   if (typeof companyRow?.global_api_key === 'string' && companyRow.global_api_key.trim()) {
     tenantApiKeyCache.set(tenantId, companyRow.global_api_key.trim());
+    primeTenantApiKeyCache(tenantId, companyRow.global_api_key.trim());
   }
 
   let inboxRows: any[] | null = instRowsPrimary;
@@ -287,35 +278,12 @@ export async function saveTicketAutoResolveSettings(params: {
     settings: baseSettings as Record<string, unknown>
   });
 
-  // 2. Persiste em `companies.settings` com confirmação estrita PostgREST e fallback seguro
-  const { data: updatedRow, error: updateErr } = await supabase
-    .from('companies')
-    .update({ settings: mergedSettings })
-    .eq('id', tenantId)
-    .select('id, settings')
-    .maybeSingle();
-
-  let confirmedSettings: Record<string, any> = mergedSettings;
-
-  if (isPostgrestUpdateConfirmed({ updatedRow, error: updateErr })) {
-    confirmedSettings = (updatedRow?.settings as Record<string, any>) || mergedSettings;
-  } else {
-    const { data: fallbackRow, error: fallbackErr } = await masterSupabase
-      .from('companies')
-      .update({ settings: mergedSettings })
-      .eq('id', tenantId)
-      .select('id, settings')
-      .maybeSingle();
-
-    if (!isPostgrestUpdateConfirmed({ updatedRow: fallbackRow, error: fallbackErr })) {
-      throw (
-        fallbackErr ||
-        updateErr ||
-        new Error('Não foi possível confirmar a gravação de ticket_auto_resolve no Supabase.')
-      );
-    }
-    confirmedSettings = (fallbackRow?.settings as Record<string, any>) || mergedSettings;
-  }
+  // 2. Persiste em `companies.settings` com confirmação estrita PostgREST, PUT /api/v1/companies/:id/settings e fallback masterSupabase + telemetria RLS
+  const { settings: confirmedSettings } = await persistCompanySettingsPatch(
+    tenantId,
+    { ticket_auto_resolve: mergedSettings.ticket_auto_resolve },
+    baseSettings as Record<string, any>
+  );
 
   const savedConfig = normalizeTicketAutoResolveConfig(confirmedSettings.ticket_auto_resolve, {
     name: effectiveCompanyName,

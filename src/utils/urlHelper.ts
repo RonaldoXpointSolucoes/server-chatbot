@@ -8,7 +8,7 @@ export const URL_REGEX = /(https?:\/\/[^\s<>'"]+|www\.[a-zA-Z0-9-]+\.[^\s<>'"]+|
 
 // Regex para detecção e blindagem de payloads BCB Pix EMV (BRCode Copia e Cola — estático ou dinâmico)
 // Também captura eventual prefixo acidental http(s):// antes de 000201 para sanitização automática.
-export const PIX_EMV_REGEX = /(?:https?:\/\/)?000201[\x20-\x7E]{25,}6304[0-9A-Fa-f]{4}/gi;
+export const PIX_EMV_REGEX = /(?:https?:\/\/)?000201[\x20-\x7E]{25,}?6304[0-9A-Fa-f]{4}(?![0-9A-Za-z])/gi;
 
 const UUID_IN_URL_REGEX = /([0-9a-fA-F]{8})(?:-|%(?:2d|2D))([0-9a-fA-F]{4})(?:-|%(?:2d|2D))([0-9a-fA-F]{4})(?:-|%(?:2d|2D))([0-9a-fA-F]{4})(?:-|%(?:2d|2D))([0-9a-fA-F]{12})/g;
 
@@ -26,7 +26,7 @@ export function sanitizePixEmvPayload(emv: string): string {
  */
 export function containsPixEmvPayload(text: string): boolean {
   if (!text || typeof text !== 'string') return false;
-  return /(?:https?:\/\/)?000201[\x20-\x7E]{25,}6304[0-9A-Fa-f]{4}/i.test(text);
+  return /(?:https?:\/\/)?000201[\x20-\x7E]{25,}?6304[0-9A-Fa-f]{4}(?![0-9A-Za-z])/i.test(text);
 }
 
 export interface ExtractedUrlInfo {

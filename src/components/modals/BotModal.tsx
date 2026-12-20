@@ -3,6 +3,7 @@ import { Bot, Save, X, Settings2, BrainCircuit, Network, Sparkles, UploadCloud, 
 import { cn } from '../../lib/utils';
 import { BotTemplate, BOT_CATEGORIES, BOT_INDUSTRIES, BOT_TEMPLATES } from '../../lib/botTemplates';
 import { supabase } from '../../services/supabase';
+import { buildEngineAuthHeaders } from '../../utils/engineAuthHeaders';
 
 
 
@@ -165,9 +166,7 @@ export function BotModal({ isOpen, onClose, onSave, botToEdit, availableBots = [
       const apiBase = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || window.location.origin;
       const res = await fetch(`${apiBase}/api/v1/utils/test-cardapio`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
+        headers: await buildEngineAuthHeaders(tenantId),
         body: JSON.stringify({
           url: testEndpointUrl,
           token: testEndpointToken,
@@ -548,9 +547,7 @@ export function BotModal({ isOpen, onClose, onSave, botToEdit, availableBots = [
       const apiBase = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || window.location.origin;
       const res = await fetch(`${apiBase}/api/v1/utils/test-cardapio`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
+        headers: await buildEngineAuthHeaders(tenantId),
         body: JSON.stringify({
           url: pedidoJsonUrl,
           token: pedidoJsonToken,

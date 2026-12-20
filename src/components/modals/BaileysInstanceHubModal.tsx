@@ -1,12 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X, Shield, Store, ShoppingBag, Zap, PhoneOff, Lock, RefreshCw, Check,
   Sparkles, User, Image as ImageIcon, Globe, Mail, MapPin, Tag, MessageSquare,
-  Ban, PhoneCall, Video, Copy, ExternalLink, AlertTriangle, CheckCircle2, Send
+  Ban, PhoneCall, Video, Copy, AlertTriangle, CheckCircle2, Send, Info
 } from 'lucide-react';
 import { invokeBaileysAction } from '../../services/whatsappEngine';
 import { supabase } from '../../services/supabase';
 import { useChatStore } from '../../store/chatStore';
+import { reportTelemetryEvent } from '../../telemetry/devTelemetryBus';
 
 interface BaileysInstanceHubModalProps {
   isOpen: boolean;
@@ -19,28 +20,185 @@ interface BaileysInstanceHubModalProps {
   initialTab?: 'profile' | 'business' | 'catalog' | 'shortcuts' | 'security';
 }
 
+interface DetectedPlatformState {
+  isBusinessAccount: boolean | null;
+  waPlatform: string | null;
+}
+
+function inferIsBusinessFromPlatform(
+  waPlatform?: string | null,
+  explicitIsBusiness?: boolean | null
+): boolean | null {
+  if (typeof explicitIsBusiness === 'boolean') return explicitIsBusiness;
+  if (!waPlatform || typeof waPlatform !== 'string') return null;
+  const lower = waPlatform.trim().toLowerCase();
+  if (lower === 'smba' || lower === 'smbi' || lower.includes('business')) return true;
+  if (lower === 'android' || lower === 'iphone' || lower === 'ios' || lower === 'web') {
+    return false;
+  }
+  return null;
+}
+
+function formatPlatformDisplayLabel(waPlatform?: string | null): string {
+  const lower = String(waPlatform || '').trim().toLowerCase();
+  if (lower === 'smba') return 'Android Business (SMBA)';
+  if (lower === 'smbi') return 'iPhone Business (SMBI)';
+  if (lower === 'android') return 'Android Messenger';
+  if (lower === 'iphone' || lower === 'ios') return 'iPhone Messenger';
+  if (lower === 'web') return 'WhatsApp Web';
+  return waPlatform ? String(waPlatform) : '';
+}
+
+function filterInstancesForOperatorRbac(rawList: any[]): any[] {
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  if (typeof window === 'undefined') return rawList;
+
+  const userEmail = (
+    sessionStorage.getItem('current_user_email') ||
+    localStorage.getItem('current_user_email') ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  const isRonaldo = userEmail === 'ronaldo.xpointsolucoes@gmail.com';
+  if (isRonaldo) return rawList;
+
+  let filtered = rawList.filter(
+    (d) =>
+      d.id !== '5c78d358-d449-41c4-b396-a04ab20a39e4' &&
+      !String(d.display_name || '')
+        .toLowerCase()
+        .includes('ronaldo')
+  );
+
+  const allowedStr =
+    sessionStorage.getItem('allowed_instances') ||
+    localStorage.getItem('allowed_instances') ||
+    null;
+  const currentUserRole =
+    sessionStorage.getItem('current_user_role') ||
+    localStorage.getItem('current_user_role') ||
+    null;
+
+  if (allowedStr) {
+    try {
+      const allowed = JSON.parse(allowedStr);
+      if (Array.isArray(allowed) && allowed.length > 0) {
+        filtered = filtered.filter((d) => allowed.includes(d.id));
+      } else if (currentUserRole === 'agent' || currentUserRole === 'Agente') {
+        filtered = [];
+      }
+    } catch {
+      if (currentUserRole === 'agent' || currentUserRole === 'Agente') {
+        filtered = [];
+      }
+    }
+  } else if (currentUserRole === 'agent' || currentUserRole === 'Agente') {
+    filtered = [];
+  }
+
+  return filtered;
+}
+
 export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = ({
   isOpen,
   onClose,
   tenantId,
   instanceId,
-  instanceName,
   activeChatJid,
   embedded = false,
   initialTab
 }) => {
   const tenantInfo = useChatStore((state) => state.tenantInfo);
   const [fetchedMenuLink, setFetchedMenuLink] = useState<string>('');
-  const configuredMenuLink = tenantInfo?.id === tenantId
-    ? String(tenantInfo?.settings?.link_cardapio || '').trim()
-    : fetchedMenuLink;
+  const configuredMenuLink =
+    tenantInfo?.id === tenantId
+      ? String(tenantInfo?.settings?.link_cardapio || '').trim()
+      : fetchedMenuLink;
   const hasGlobalMenuLink = configuredMenuLink.length > 0;
 
-  const [activeTab, setActiveTab] = useState<'profile' | 'business' | 'catalog' | 'shortcuts' | 'security'>(() => {
-    const initialHasMenu = Boolean(String(useChatStore.getState().tenantInfo?.settings?.link_cardapio || '').trim());
+  const [activeTab, setActiveTab] = useState<
+    'profile' | 'business' | 'catalog' | 'shortcuts' | 'security'
+  >(() => {
+    const initialHasMenu = Boolean(
+      String(useChatStore.getState().tenantInfo?.settings?.link_cardapio || '').trim()
+    );
     if (initialTab && (initialTab !== 'catalog' || initialHasMenu)) return initialTab;
     return initialHasMenu ? 'catalog' : 'business';
   });
+
+  const [selectedInstanceId, setSelectedInstanceId] = useState<string>(instanceId || '');
+  const [instancesList, setInstancesList] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    type: 'success' | 'warn' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Aba 1: Perfil & Privacidade (Itens 17 e 18)
+  const [profileName, setProfileName] = useState('');
+  const [profileStatus, setProfileStatus] = useState('');
+  const [profilePicUrl, setProfilePicUrl] = useState('');
+  const [privacy, setPrivacy] = useState<any>({
+    lastSeen: 'all',
+    online: 'all',
+    readReceipts: 'all',
+    callAdd: 'all',
+    profilePicture: 'all',
+    groupsAdd: 'all'
+  });
+
+  // Aba 2: Perfil Comercial & Capa (Item 8)
+  const [bizDescription, setBizDescription] = useState('');
+  const [bizAddress, setBizAddress] = useState('');
+  const [bizEmail, setBizEmail] = useState('');
+  const [bizWebsite, setBizWebsite] = useState('');
+  const [bizCoverUrl, setBizCoverUrl] = useState('');
+  const [bizPlatformInfo, setBizPlatformInfo] = useState<DetectedPlatformState>({
+    isBusinessAccount: null,
+    waPlatform: null
+  });
+
+  // Aba 3: Catálogo & GastroFood Sync (Item 7)
+  const [catalogProducts, setCatalogProducts] = useState<any[]>([]);
+  const [syncingCatalog, setSyncingCatalog] = useState(false);
+  const [syncStats, setSyncStats] = useState<any>(null);
+
+  // Aba 4: Respostas Rápidas & Etiquetas CRM (Itens 9 e 10)
+  const [syncedLabels, setSyncedLabels] = useState<any[]>([]);
+  const [quickRepliesCount, setQuickRepliesCount] = useState<number | null>(null);
+
+  // Aba 5: Saúde do Chip, Chamadas & Bloqueios (Itens 14, 15, 16)
+  const [healthData, setHealthData] = useState<any>(null);
+  const [rejectCalls, setRejectCalls] = useState(false);
+  const [rejectMessage, setRejectMessage] = useState(
+    'Olá! 🤖 Não atendemos chamadas de voz ou vídeo por este número. Por favor, envie uma mensagem de texto ou áudio que responderemos em instantes!'
+  );
+  const [generatedCallLink, setGeneratedCallLink] = useState<string | null>(null);
+  const [blocklist, setBlocklist] = useState<string[]>([]);
+  const [newBlockJid, setNewBlockJid] = useState('');
+
+  const loadRequestSeqRef = useRef(0);
+
+  const resetInstanceFormFields = (nextDisplayName = '') => {
+    setFeedback(null);
+    setBizDescription('');
+    setBizAddress('');
+    setBizEmail('');
+    setBizWebsite('');
+    setBizCoverUrl('');
+    setBizPlatformInfo({ isBusinessAccount: null, waPlatform: null });
+    setProfileName(nextDisplayName);
+    setProfileStatus('');
+    setProfilePicUrl('');
+    setCatalogProducts([]);
+    setSyncStats(null);
+    setSyncedLabels([]);
+    setQuickRepliesCount(null);
+    setHealthData(null);
+    setGeneratedCallLink(null);
+    setBlocklist([]);
+  };
 
   useEffect(() => {
     if (!isOpen && !embedded) return;
@@ -83,77 +241,97 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
       setActiveTab('business');
     }
   }, [hasGlobalMenuLink, activeTab]);
-  const [selectedInstanceId, setSelectedInstanceId] = useState<string>(instanceId || '');
-  const [instancesList, setInstancesList] = useState<any[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Aba 1: Perfil & Privacidade (Itens 17 e 18)
-  const [profileName, setProfileName] = useState('');
-  const [profileStatus, setProfileStatus] = useState('');
-  const [profilePicUrl, setProfilePicUrl] = useState('');
-  const [privacy, setPrivacy] = useState<any>({
-    lastSeen: 'all',
-    online: 'all',
-    readReceipts: 'all',
-    callAdd: 'all',
-    profilePicture: 'all',
-    groupsAdd: 'all'
-  });
-
-  // Aba 2: Perfil Comercial & Capa (Item 8)
-  const [bizDescription, setBizDescription] = useState('');
-  const [bizAddress, setBizAddress] = useState('');
-  const [bizEmail, setBizEmail] = useState('');
-  const [bizWebsite, setBizWebsite] = useState('');
-  const [bizCoverUrl, setBizCoverUrl] = useState('');
-
-  // Aba 3: Catálogo & GastroFood Sync (Item 7)
-  const [catalogProducts, setCatalogProducts] = useState<any[]>([]);
-  const [syncingCatalog, setSyncingCatalog] = useState(false);
-  const [syncStats, setSyncStats] = useState<any>(null);
-
-  // Aba 4: Respostas Rápidas & Etiquetas CRM (Itens 9 e 10)
-  const [syncedLabels, setSyncedLabels] = useState<any[]>([]);
-  const [quickRepliesCount, setQuickRepliesCount] = useState<number | null>(null);
-
-  // Aba 5: Saúde do Chip, Chamadas & Bloqueios (Itens 14, 15, 16)
-  const [healthData, setHealthData] = useState<any>(null);
-  const [rejectCalls, setRejectCalls] = useState(false);
-  const [rejectMessage, setRejectMessage] = useState(
-    'Olá! 🤖 Não atendemos chamadas de voz ou vídeo por este número. Por favor, envie uma mensagem de texto ou áudio que responderemos em instantes!'
-  );
-  const [generatedCallLink, setGeneratedCallLink] = useState<string | null>(null);
-  const [blocklist, setBlocklist] = useState<string[]>([]);
-  const [newBlockJid, setNewBlockJid] = useState('');
-
+  // Clear stale fields immediately whenever tenantId changes so previous company data never leaks
   useEffect(() => {
-    if (instanceId) setSelectedInstanceId(instanceId);
-  }, [instanceId]);
+    loadRequestSeqRef.current += 1;
+    setInstancesList([]);
+    resetInstanceFormFields('');
+    if (!instanceId) {
+      setSelectedInstanceId('');
+    }
+  }, [tenantId]);
 
+  // Sync explicit instanceId prop when it belongs to the active tenant's list
+  useEffect(() => {
+    if (!instanceId) return;
+    if (instancesList.length === 0 || instancesList.some((i) => i.id === instanceId)) {
+      setSelectedInstanceId(instanceId);
+    }
+  }, [instanceId, instancesList]);
+
+  // Strictly load & RBAC-filter instances for active tenantId and reset stale selectedInstanceId
   useEffect(() => {
     if (!isOpen && !embedded) return;
+    let cancelled = false;
+
     const loadInstances = async () => {
-      if (!tenantId) return;
+      if (!tenantId || tenantId === '00000000-0000-0000-0000-000000000000') {
+        setInstancesList([]);
+        setSelectedInstanceId('');
+        resetInstanceFormFields('');
+        return;
+      }
+
       const { data } = await supabase
         .from('whatsapp_instances')
-        .select('id, display_name, phone_number, status')
+        .select('id, display_name, phone_number, status, tenant_id, settings, assigned_node_id')
         .eq('tenant_id', tenantId)
         .order('created_at', { ascending: true });
-      if (data && data.length > 0) {
-        setInstancesList(data);
-        if (!selectedInstanceId) {
-          const connected = data.find(d => d.status === 'connected') || data[0];
-          setSelectedInstanceId(connected.id);
-          setProfileName(connected.display_name || '');
-        }
+
+      if (cancelled) return;
+
+      const strictTenantRows = (data || []).filter((row: any) => row.tenant_id === tenantId);
+      const finalInstances = filterInstancesForOperatorRbac(strictTenantRows);
+      setInstancesList(finalInstances);
+
+      if (finalInstances.length === 0) {
+        setSelectedInstanceId('');
+        resetInstanceFormFields('');
+        return;
       }
+
+      setSelectedInstanceId((prevId) => {
+        if (instanceId && finalInstances.some((i) => i.id === instanceId)) {
+          const matchedProp = finalInstances.find((i) => i.id === instanceId);
+          if (prevId !== instanceId) {
+            resetInstanceFormFields(matchedProp?.display_name || '');
+          }
+          return instanceId;
+        }
+        if (prevId && finalInstances.some((i) => i.id === prevId)) {
+          return prevId;
+        }
+        const fallback =
+          finalInstances.find((d) => d.status === 'connected' || d.status === 'open') ||
+          finalInstances[0];
+        resetInstanceFormFields(fallback?.display_name || '');
+        return fallback.id;
+      });
     };
+
     loadInstances();
-  }, [isOpen, embedded, tenantId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, embedded, tenantId, instanceId]);
+
+  // Clear form fields and reload active tab whenever selectedInstanceId changes
+  useEffect(() => {
+    loadRequestSeqRef.current += 1;
+    const currentInst = instancesList.find((i) => i.id === selectedInstanceId);
+    resetInstanceFormFields(currentInst?.display_name || '');
+  }, [selectedInstanceId]);
 
   useEffect(() => {
     if ((!isOpen && !embedded) || !selectedInstanceId || !tenantId) return;
+    if (
+      instancesList.length > 0 &&
+      !instancesList.some((inst) => inst.id === selectedInstanceId)
+    ) {
+      return;
+    }
+
     if (activeTab === 'profile') {
       loadPrivacySettings();
     } else if (activeTab === 'business') {
@@ -163,17 +341,56 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
     } else if (activeTab === 'security') {
       loadSecurityAndCalls();
     }
-  }, [activeTab, selectedInstanceId, isOpen, embedded, hasGlobalMenuLink]);
+  }, [activeTab, selectedInstanceId, tenantId, isOpen, embedded, hasGlobalMenuLink, instancesList]);
 
-  const showToast = (type: 'success' | 'error', text: string) => {
+  const showToast = (type: 'success' | 'warn' | 'error', text: string) => {
     setFeedback({ type, text });
-    setTimeout(() => setFeedback(null), 5000);
+    setTimeout(() => setFeedback(null), 7000);
+  };
+
+  const reportHubActionFailure = (
+    action: string,
+    res: any,
+    fallbackMessage: string,
+    level: 'warn' | 'error' = 'error'
+  ) => {
+    const rawError = String(res?.error || res?.message || fallbackMessage);
+    const errorCode =
+      res?.code ||
+      (/forbidden|not-authorized/i.test(rawError)
+        ? 'WABIZ_FORBIDDEN_NON_BUSINESS'
+        : 'BAILEYS_HUB_ACTION_FAILED');
+
+    reportTelemetryEvent({
+      level,
+      subsystem: 'BAILEYS_XMPP',
+      code: errorCode,
+      origin: 'ui_handler',
+      source: 'BaileysInstanceHubModal',
+      tenantId,
+      instanceId: selectedInstanceId,
+      waPlatform: res?.waPlatform || bizPlatformInfo.waPlatform || undefined,
+      severity: level === 'warn' ? 'medium' : 'high',
+      requiresAction: level === 'error',
+      message: `[Central Baileys • ${action}] ${rawError}`,
+      details: {
+        action,
+        tenantId,
+        instanceId: selectedInstanceId,
+        savedLocally: Boolean(res?.savedLocally),
+        isBusinessAccount: res?.isBusinessAccount ?? bizPlatformInfo.isBusinessAccount,
+        waPlatform: res?.waPlatform ?? bizPlatformInfo.waPlatform,
+        response: res
+      }
+    });
   };
 
   const loadPrivacySettings = async () => {
+    const reqSeq = ++loadRequestSeqRef.current;
     setLoading(true);
     try {
       const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'getPrivacySettings', {});
+      if (reqSeq !== loadRequestSeqRef.current) return;
       if (res?.ok && res.settings) {
         setPrivacy({
           lastSeen: res.settings.last || 'all',
@@ -184,34 +401,82 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
           groupsAdd: res.settings.groupadd || 'all'
         });
       }
-    } catch (e) {
-      // silent
+    } catch {
+      // non-fatal read
     } finally {
-      setLoading(false);
+      if (reqSeq === loadRequestSeqRef.current) setLoading(false);
     }
   };
 
   const loadBusinessProfile = async () => {
+    const reqSeq = ++loadRequestSeqRef.current;
+    const targetTenant = tenantId;
+    const targetInstance = selectedInstanceId;
+
+    setBizDescription('');
+    setBizAddress('');
+    setBizEmail('');
+    setBizWebsite('');
+    setBizCoverUrl('');
+    setBizPlatformInfo({ isBusinessAccount: null, waPlatform: null });
     setLoading(true);
+
     try {
-      const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'getBusinessProfile', {});
-      if (res?.ok && res.result) {
-        setBizDescription(res.result.description || '');
-        setBizAddress(res.result.address || '');
-        setBizEmail(res.result.email || '');
-        setBizWebsite(Array.isArray(res.result.website) ? res.result.website[0] || '' : '');
-      }
-    } catch (e) {
-      // silent
+      const res = await invokeBaileysAction(
+        targetTenant,
+        targetInstance,
+        'getBusinessProfile',
+        {}
+      );
+      if (reqSeq !== loadRequestSeqRef.current) return;
+
+      const selectedInstRow = instancesList.find((i) => i.id === targetInstance);
+      const localSaved =
+        (res?.savedProfile && typeof res.savedProfile === 'object' ? res.savedProfile : null) ||
+        (selectedInstRow?.settings?.business_profile &&
+        typeof selectedInstRow.settings.business_profile === 'object'
+          ? selectedInstRow.settings.business_profile
+          : null);
+
+      const detectedPlatform =
+        res?.waPlatform || selectedInstRow?.settings?.wa_platform || null;
+      const detectedIsBusiness = inferIsBusinessFromPlatform(
+        detectedPlatform,
+        typeof res?.isBusinessAccount === 'boolean' ? res.isBusinessAccount : null
+      );
+
+      setBizPlatformInfo({
+        isBusinessAccount: detectedIsBusiness,
+        waPlatform: detectedPlatform
+      });
+
+      const metaProfile = res?.ok && res?.result && typeof res.result === 'object' ? res.result : null;
+      const resolvedWebsite =
+        (Array.isArray(metaProfile?.website) ? metaProfile.website[0] : metaProfile?.website) ||
+        (Array.isArray(localSaved?.websites) ? localSaved.websites[0] : localSaved?.website) ||
+        '';
+
+      setBizDescription(String(metaProfile?.description ?? localSaved?.description ?? ''));
+      setBizAddress(String(metaProfile?.address ?? localSaved?.address ?? ''));
+      setBizEmail(String(metaProfile?.email ?? localSaved?.email ?? ''));
+      setBizWebsite(String(resolvedWebsite || ''));
+      setBizCoverUrl(String(localSaved?.coverUrl ?? localSaved?.coverPhotoUrl ?? ''));
+    } catch {
+      // keep cleared defaults on network error
     } finally {
-      setLoading(false);
+      if (reqSeq === loadRequestSeqRef.current) setLoading(false);
     }
   };
 
   const loadCatalog = async () => {
+    const reqSeq = ++loadRequestSeqRef.current;
     setLoading(true);
     try {
-      const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'getCatalog', { limit: 40 });
+      const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'getCatalog', {
+        limit: 40
+      });
+      if (reqSeq !== loadRequestSeqRef.current) return;
+
       if (res?.ok && Array.isArray(res.result?.products) && res.result.products.length > 0) {
         setCatalogProducts(res.result.products);
       } else if (tenantId && tenantId !== '00000000-0000-0000-0000-000000000000') {
@@ -222,20 +487,22 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
           .or('ativo.eq.true,ativo.is.null')
           .order('name', { ascending: true })
           .limit(40);
+        if (reqSeq !== loadRequestSeqRef.current) return;
         if (localProds) {
           setCatalogProducts(localProds.map((p: any) => ({ ...p, _fromCardapioDb: true })));
         }
       } else {
         setCatalogProducts([]);
       }
-    } catch (e) {
-      // silent
+    } catch {
+      if (reqSeq === loadRequestSeqRef.current) setCatalogProducts([]);
     } finally {
-      setLoading(false);
+      if (reqSeq === loadRequestSeqRef.current) setLoading(false);
     }
   };
 
   const loadSecurityAndCalls = async () => {
+    const reqSeq = ++loadRequestSeqRef.current;
     setLoading(true);
     try {
       const [healthRes, callRes, blockRes] = await Promise.all([
@@ -243,6 +510,8 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
         invokeBaileysAction(tenantId, selectedInstanceId, 'getCallSettings', {}),
         invokeBaileysAction(tenantId, selectedInstanceId, 'fetchBlocklist', {})
       ]);
+      if (reqSeq !== loadRequestSeqRef.current) return;
+
       if (healthRes?.ok) setHealthData(healthRes);
       if (callRes?.ok) {
         setRejectCalls(Boolean(callRes.rejectCalls));
@@ -251,10 +520,10 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
       if (blockRes?.ok && Array.isArray(blockRes.blocklist)) {
         setBlocklist(blockRes.blocklist.filter(Boolean));
       }
-    } catch (e) {
-      // silent
+    } catch {
+      // non-fatal
     } finally {
-      setLoading(false);
+      if (reqSeq === loadRequestSeqRef.current) setLoading(false);
     }
   };
 
@@ -270,10 +539,13 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
       if (res?.ok) {
         showToast('success', 'Nome, Recado (Bio) e Foto atualizados no aparelho WhatsApp!');
       } else {
-        showToast('error', res?.error || 'Não foi possível atualizar o perfil.');
+        const msg = res?.error || 'Não foi possível atualizar o perfil.';
+        reportHubActionFailure('updateInstanceProfile', res, msg);
+        showToast('error', msg);
       }
     } catch (e: any) {
-      showToast('error', e.message);
+      reportHubActionFailure('updateInstanceProfile', { error: e?.message }, 'Erro ao salvar perfil');
+      showToast('error', e?.message || 'Erro ao atualizar perfil.');
     } finally {
       setLoading(false);
     }
@@ -282,21 +554,30 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
   const handleSavePrivacy = async () => {
     setLoading(true);
     try {
-      const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'updatePrivacySettings', privacy);
+      const res = await invokeBaileysAction(
+        tenantId,
+        selectedInstanceId,
+        'updatePrivacySettings',
+        privacy
+      );
       if (res?.ok) {
         showToast('success', 'Configurações de privacidade do chip atualizadas no WhatsApp!');
       } else {
-        showToast('error', res?.error || 'Falha ao salvar privacidade.');
+        const msg = res?.error || 'Falha ao salvar privacidade.';
+        reportHubActionFailure('updatePrivacySettings', res, msg);
+        showToast('error', msg);
       }
     } catch (e: any) {
-      showToast('error', e.message);
+      reportHubActionFailure('updatePrivacySettings', { error: e?.message }, 'Erro de privacidade');
+      showToast('error', e?.message || 'Falha ao salvar privacidade.');
     } finally {
       setLoading(false);
     }
   };
 
-  // Handlers Aba 2
+  // Handlers Aba 2 — Perfil Comercial & Capa com Diagnóstico de Plataforma Pessoal vs Business
   const handleSaveBusinessProfile = async () => {
+    if (!selectedInstanceId) return;
     setLoading(true);
     try {
       const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'updateBusinessProfile', {
@@ -306,13 +587,62 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
         websites: bizWebsite ? [bizWebsite] : [],
         coverPhotoUrl: bizCoverUrl || undefined
       });
+
+      if (res?.waPlatform || typeof res?.isBusinessAccount === 'boolean') {
+        setBizPlatformInfo((prev) => ({
+          waPlatform: res?.waPlatform ?? prev.waPlatform,
+          isBusinessAccount: inferIsBusinessFromPlatform(
+            res?.waPlatform ?? prev.waPlatform,
+            typeof res?.isBusinessAccount === 'boolean' ? res.isBusinessAccount : prev.isBusinessAccount
+          )
+        }));
+      }
+
       if (res?.ok) {
-        showToast('success', 'Perfil comercial e capa do WhatsApp Business atualizados!');
+        showToast('success', 'Perfil comercial e capa do WhatsApp Business atualizados com sucesso!');
       } else {
-        showToast('error', res?.error || 'Nota: Recursos comerciais exigem conta WhatsApp Business.');
+        const rawErr = String(res?.error || '').trim();
+        const isRawForbidden =
+          /^forbidden$/i.test(rawErr) ||
+          /^not-authorized$/i.test(rawErr) ||
+          res?.code === 'WABIZ_FORBIDDEN_NON_BUSINESS';
+
+        const effectiveIsBiz = inferIsBusinessFromPlatform(
+          res?.waPlatform ?? bizPlatformInfo.waPlatform,
+          typeof res?.isBusinessAccount === 'boolean'
+            ? res.isBusinessAccount
+            : bizPlatformInfo.isBusinessAccount
+        );
+
+        const friendlyError =
+          rawErr && !/^forbidden$/i.test(rawErr) && !/^not-authorized$/i.test(rawErr)
+            ? rawErr
+            : isRawForbidden
+              ? effectiveIsBiz === false
+                ? 'O WhatsApp recusou sincronizar o Perfil Comercial na Meta (forbidden): este chip está conectado no WhatsApp Pessoal (Messenger) e não no aplicativo WhatsApp Business.'
+                : 'A Meta recusou alterar o Perfil Comercial/Capa a partir de um dispositivo vinculado (forbidden). Caso este número use WhatsApp Pessoal (Messenger), migre para o app WhatsApp Business ou edite direto no celular principal.'
+              : 'Não foi possível atualizar o Perfil Comercial na Meta. Recursos comerciais nativos exigem o aplicativo WhatsApp Business.';
+
+        const isSavedLocally = Boolean(res?.savedLocally);
+        reportHubActionFailure(
+          'updateBusinessProfile',
+          {
+            ...res,
+            code:
+              res?.code ||
+              (isRawForbidden ? 'WABIZ_FORBIDDEN_NON_BUSINESS' : 'WABIZ_UPDATE_FAILED'),
+            error: friendlyError
+          },
+          friendlyError,
+          isSavedLocally ? 'warn' : 'error'
+        );
+
+        showToast(isSavedLocally ? 'warn' : 'error', friendlyError);
       }
     } catch (e: any) {
-      showToast('error', e.message);
+      const msg = e?.message || 'Falha de conexão ao salvar Perfil Comercial.';
+      reportHubActionFailure('updateBusinessProfile', { error: msg }, msg, 'error');
+      showToast('error', msg);
     } finally {
       setLoading(false);
     }
@@ -322,16 +652,27 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
   const handleSyncGastrofoodToCatalog = async () => {
     setSyncingCatalog(true);
     try {
-      const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'syncGastrofoodCatalog', { limit: 40 });
+      const res = await invokeBaileysAction(
+        tenantId,
+        selectedInstanceId,
+        'syncGastrofoodCatalog',
+        { limit: 40 }
+      );
       if (res?.ok) {
         setSyncStats(res);
-        showToast('success', res.message || 'Cardápio GastroFood sincronizado com a vitrine do WhatsApp!');
+        showToast(
+          'success',
+          res.message || 'Cardápio GastroFood sincronizado com a vitrine do WhatsApp!'
+        );
         await loadCatalog();
       } else {
-        showToast('error', res?.error || 'Falha ao sincronizar catálogo.');
+        const msg = res?.error || 'Falha ao sincronizar catálogo.';
+        reportHubActionFailure('syncGastrofoodCatalog', res, msg);
+        showToast('error', msg);
       }
     } catch (e: any) {
-      showToast('error', e.message);
+      reportHubActionFailure('syncGastrofoodCatalog', { error: e?.message }, 'Erro no catálogo');
+      showToast('error', e?.message || 'Falha ao sincronizar catálogo.');
     } finally {
       setSyncingCatalog(false);
     }
@@ -349,7 +690,11 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
           id: prod.id,
           title: prod.name || prod.nome,
           description: prod.description || prod.descricao || '',
-          price: isLocalDbProd ? Number(prod.price ?? prod.preco ?? 0) : (prod.price ? Number(prod.price) / 1000 : Number(prod.preco || 0)),
+          price: isLocalDbProd
+            ? Number(prod.price ?? prod.preco ?? 0)
+            : prod.price
+              ? Number(prod.price) / 1000
+              : Number(prod.preco || 0),
           imageUrl: prod.imageUrls?.original || prod.image || prod.imagem_url || prod.imageUrl,
           url: prod.url
         }
@@ -357,10 +702,13 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
       if (res?.ok) {
         showToast('success', `Card do produto "${prod.name || prod.nome}" enviado na conversa!`);
       } else {
-        showToast('error', res?.error || 'Falha ao enviar card do produto.');
+        const msg = res?.error || 'Falha ao enviar card do produto.';
+        reportHubActionFailure('sendProduct', res, msg);
+        showToast('error', msg);
       }
     } catch (e: any) {
-      showToast('error', e.message);
+      reportHubActionFailure('sendProduct', { error: e?.message }, 'Erro ao enviar produto');
+      showToast('error', e?.message || 'Falha ao enviar card do produto.');
     } finally {
       setLoading(false);
     }
@@ -375,10 +723,13 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
         setQuickRepliesCount(res.synced || 0);
         showToast('success', res.message || 'Respostas rápidas sincronizadas com o celular!');
       } else {
-        showToast('error', res?.error || 'Erro ao sincronizar respostas rápidas.');
+        const msg = res?.error || 'Erro ao sincronizar respostas rápidas.';
+        reportHubActionFailure('syncQuickReplies', res, msg);
+        showToast('error', msg);
       }
     } catch (e: any) {
-      showToast('error', e.message);
+      reportHubActionFailure('syncQuickReplies', { error: e?.message }, 'Erro em atalhos');
+      showToast('error', e?.message || 'Erro ao sincronizar respostas rápidas.');
     } finally {
       setLoading(false);
     }
@@ -390,12 +741,18 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
       const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'syncLabelsWithCrm', {});
       if (res?.ok) {
         setSyncedLabels(res.syncedLabels || []);
-        showToast('success', 'Etiquetas do Kanban CRM sincronizadas com as Etiquetas do WhatsApp Business!');
+        showToast(
+          'success',
+          'Etiquetas do Kanban CRM sincronizadas com as Etiquetas do WhatsApp Business!'
+        );
       } else {
-        showToast('error', res?.error || 'Falha ao sincronizar etiquetas.');
+        const msg = res?.error || 'Falha ao sincronizar etiquetas.';
+        reportHubActionFailure('syncLabelsWithCrm', res, msg);
+        showToast('error', msg);
       }
     } catch (e: any) {
-      showToast('error', e.message);
+      reportHubActionFailure('syncLabelsWithCrm', { error: e?.message }, 'Erro em etiquetas');
+      showToast('error', e?.message || 'Falha ao sincronizar etiquetas.');
     } finally {
       setLoading(false);
     }
@@ -412,10 +769,13 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
       if (res?.ok) {
         showToast('success', 'Configuração de Rejeição Automática de Chamadas salva com sucesso!');
       } else {
-        showToast('error', res?.error || 'Falha ao salvar configuração de chamadas.');
+        const msg = res?.error || 'Falha ao salvar configuração de chamadas.';
+        reportHubActionFailure('updateCallSettings', res, msg);
+        showToast('error', msg);
       }
     } catch (e: any) {
-      showToast('error', e.message);
+      reportHubActionFailure('updateCallSettings', { error: e?.message }, 'Erro em anti-chamadas');
+      showToast('error', e?.message || 'Falha ao salvar configuração de chamadas.');
     } finally {
       setLoading(false);
     }
@@ -424,16 +784,21 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
   const handleCreateCallLink = async (media: 'audio' | 'video') => {
     setLoading(true);
     try {
-      const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'createCallLink', { media });
+      const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'createCallLink', {
+        media
+      });
       if (res?.ok && res.url) {
         setGeneratedCallLink(res.url);
         navigator.clipboard?.writeText(res.url).catch(() => {});
         showToast('success', 'Link de chamada gerado e copiado para a área de transferência!');
       } else {
-        showToast('error', res?.error || 'Não foi possível gerar o link de chamada.');
+        const msg = res?.error || 'Não foi possível gerar o link de chamada.';
+        reportHubActionFailure('createCallLink', res, msg);
+        showToast('error', msg);
       }
     } catch (e: any) {
-      showToast('error', e.message);
+      reportHubActionFailure('createCallLink', { error: e?.message }, 'Erro em link de chamada');
+      showToast('error', e?.message || 'Não foi possível gerar o link de chamada.');
     } finally {
       setLoading(false);
     }
@@ -443,16 +808,27 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
     if (!jid) return;
     setLoading(true);
     try {
-      const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'updateBlockStatus', { jid, action });
+      const res = await invokeBaileysAction(tenantId, selectedInstanceId, 'updateBlockStatus', {
+        jid,
+        action
+      });
       if (res?.ok) {
-        showToast('success', action === 'block' ? `Contato ${jid} bloqueado no WhatsApp!` : `Contato ${jid} desbloqueado!`);
+        showToast(
+          'success',
+          action === 'block'
+            ? `Contato ${jid} bloqueado no WhatsApp!`
+            : `Contato ${jid} desbloqueado!`
+        );
         setNewBlockJid('');
         await loadSecurityAndCalls();
       } else {
-        showToast('error', res?.error || 'Falha ao alterar status de bloqueio.');
+        const msg = res?.error || 'Falha ao alterar status de bloqueio.';
+        reportHubActionFailure('updateBlockStatus', res, msg);
+        showToast('error', msg);
       }
     } catch (e: any) {
-      showToast('error', e.message);
+      reportHubActionFailure('updateBlockStatus', { error: e?.message }, 'Erro em bloqueio');
+      showToast('error', e?.message || 'Falha ao alterar status de bloqueio.');
     } finally {
       setLoading(false);
     }
@@ -461,7 +837,11 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
   if (!isOpen && !embedded) return null;
 
   const content = (
-    <div className={`${embedded ? 'w-full' : 'max-w-5xl w-full max-h-[90vh]'} bg-slate-900/95 border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden flex flex-col text-slate-100 backdrop-blur-xl`}>
+    <div
+      className={`${
+        embedded ? 'w-full' : 'max-w-5xl w-full max-h-[90vh]'
+      } bg-slate-900/95 border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden flex flex-col text-slate-100 backdrop-blur-xl`}
+    >
       {/* Header */}
       <div className="px-6 py-4 bg-gradient-to-r from-emerald-950/80 via-slate-900 to-indigo-950/80 border-b border-slate-800 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
@@ -469,11 +849,27 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
             <Sparkles className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-base font-bold text-white flex items-center gap-2">
-              Central Nativa WhatsApp Business & Baileys v7
+            <h2 className="text-base font-bold text-white flex items-center gap-2 flex-wrap">
+              <span>Central Nativa WhatsApp Business & Baileys v7</span>
               <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold">
                 18 Superpoderes Ativos
               </span>
+              {bizPlatformInfo.isBusinessAccount === true && (
+                <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 font-bold">
+                  🏢 WhatsApp Business
+                  {bizPlatformInfo.waPlatform
+                    ? ` • ${formatPlatformDisplayLabel(bizPlatformInfo.waPlatform)}`
+                    : ''}
+                </span>
+              )}
+              {bizPlatformInfo.isBusinessAccount === false && (
+                <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-200 border border-amber-400/40 font-bold">
+                  📱 WhatsApp Pessoal (Messenger)
+                  {bizPlatformInfo.waPlatform
+                    ? ` • ${formatPlatformDisplayLabel(bizPlatformInfo.waPlatform)}`
+                    : ''}
+                </span>
+              )}
             </h2>
             <p className="text-xs text-slate-400">
               {hasGlobalMenuLink
@@ -484,7 +880,7 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
         </div>
 
         <div className="flex items-center gap-3">
-          {instancesList.length > 0 && (
+          {instancesList.length > 0 ? (
             <select
               value={selectedInstanceId}
               onChange={(e) => setSelectedInstanceId(e.target.value)}
@@ -496,6 +892,10 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                 </option>
               ))}
             </select>
+          ) : (
+            <span className="text-xs text-amber-300 bg-amber-950/50 border border-amber-500/30 rounded-xl px-3 py-1.5">
+              Nenhuma caixa conectada neste workspace
+            </span>
           )}
           {!embedded && (
             <button
@@ -510,16 +910,26 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
 
       {/* Toast Feedback */}
       {feedback && (
-        <div className={`mx-6 mt-4 px-4 py-2.5 rounded-xl border text-xs font-medium flex items-center justify-between ${
-          feedback.type === 'success'
-            ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
-            : 'bg-rose-950/60 border-rose-500/40 text-rose-200'
-        }`}>
+        <div
+          className={`mx-6 mt-4 px-4 py-2.5 rounded-xl border text-xs font-medium flex items-center justify-between gap-3 ${
+            feedback.type === 'success'
+              ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
+              : feedback.type === 'warn'
+                ? 'bg-amber-950/60 border-amber-500/45 text-amber-100'
+                : 'bg-rose-950/60 border-rose-500/40 text-rose-200'
+          }`}
+        >
           <span className="flex items-center gap-2">
-            {feedback.type === 'success' ? <CheckCircle2 className="w-4 h-4 text-emerald-400" /> : <AlertTriangle className="w-4 h-4 text-rose-400" />}
-            {feedback.text}
+            {feedback.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : feedback.type === 'warn' ? (
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            )}
+            <span>{feedback.text}</span>
           </span>
-          <button onClick={() => setFeedback(null)} className="text-slate-400 hover:text-white">
+          <button onClick={() => setFeedback(null)} className="text-slate-400 hover:text-white shrink-0">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -528,7 +938,9 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
       {/* Navigation Tabs */}
       <div className="px-6 pt-3 border-b border-slate-800 flex items-center gap-2 overflow-x-auto scrollbar-none bg-slate-950/40">
         {[
-          ...(hasGlobalMenuLink ? [{ id: 'catalog', label: 'Catálogo & GastroFood', icon: ShoppingBag }] : []),
+          ...(hasGlobalMenuLink
+            ? [{ id: 'catalog', label: 'Catálogo & GastroFood', icon: ShoppingBag }]
+            : []),
           { id: 'business', label: 'Perfil Comercial & Capa', icon: Store },
           { id: 'profile', label: 'Perfil & Privacidade do Chip', icon: Shield },
           { id: 'shortcuts', label: 'Atalhos / & Etiquetas CRM', icon: Tag },
@@ -583,11 +995,13 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                 </button>
                 <button
                   onClick={handleSyncGastrofoodToCatalog}
-                  disabled={syncingCatalog}
-                  className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-emerald-600/25 transition-all cursor-pointer"
+                  disabled={syncingCatalog || !selectedInstanceId}
+                  className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-emerald-600/25 transition-all cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className={`w-4 h-4 ${syncingCatalog ? 'animate-spin' : ''}`} />
-                  {syncingCatalog ? 'Sincronizando Catálogo...' : 'Sincronizar Cardápio GastroFood Agora'}
+                  {syncingCatalog
+                    ? 'Sincronizando Catálogo...'
+                    : 'Sincronizar Cardápio GastroFood Agora'}
                 </button>
               </div>
             </div>
@@ -599,11 +1013,15 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                   <div className="text-[11px] text-slate-400">Produtos Processados</div>
                 </div>
                 <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/30 text-center">
-                  <div className="text-lg font-bold text-emerald-400">{syncStats.createdCount || 0}</div>
+                  <div className="text-lg font-bold text-emerald-400">
+                    {syncStats.createdCount || 0}
+                  </div>
                   <div className="text-[11px] text-emerald-300">Criados no WhatsApp</div>
                 </div>
                 <div className="p-3 rounded-xl bg-indigo-950/40 border border-indigo-500/30 text-center">
-                  <div className="text-lg font-bold text-indigo-400">{syncStats.updatedCount || 0}</div>
+                  <div className="text-lg font-bold text-indigo-400">
+                    {syncStats.updatedCount || 0}
+                  </div>
                   <div className="text-[11px] text-indigo-300">Atualizados no WhatsApp</div>
                 </div>
               </div>
@@ -617,20 +1035,33 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
               </div>
               {catalogProducts.length === 0 ? (
                 <div className="p-8 rounded-2xl border border-dashed border-slate-800 text-center text-xs text-slate-400">
-                  Nenhum produto carregado ainda. Clique em <b>"Sincronizar Cardápio GastroFood Agora"</b> acima para popular a vitrine!
+                  Nenhum produto carregado ainda. Clique em{' '}
+                  <b>"Sincronizar Cardápio GastroFood Agora"</b> acima para popular a vitrine!
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[340px] overflow-y-auto pr-1">
                   {catalogProducts.map((prod, idx) => {
                     const isLocalDbProd = Boolean(prod._fromCardapioDb || 'grupo_id' in prod);
                     const title = prod.name || prod.nome || 'Produto';
-                    const price = isLocalDbProd ? Number(prod.price ?? prod.preco ?? 0) : (prod.price ? Number(prod.price) / 1000 : Number(prod.preco || 0));
-                    const img = prod.imageUrls?.original || prod.image || prod.imagem_url || prod.imageUrl;
+                    const price = isLocalDbProd
+                      ? Number(prod.price ?? prod.preco ?? 0)
+                      : prod.price
+                        ? Number(prod.price) / 1000
+                        : Number(prod.preco || 0);
+                    const img =
+                      prod.imageUrls?.original || prod.image || prod.imagem_url || prod.imageUrl;
                     return (
-                      <div key={prod.id || idx} className="p-3 rounded-xl bg-slate-800/50 border border-slate-700/60 flex items-center justify-between gap-3 hover:border-emerald-500/40 transition-all">
+                      <div
+                        key={prod.id || idx}
+                        className="p-3 rounded-xl bg-slate-800/50 border border-slate-700/60 flex items-center justify-between gap-3 hover:border-emerald-500/40 transition-all"
+                      >
                         <div className="flex items-center gap-3 min-w-0">
                           {img ? (
-                            <img src={img} alt={title} className="w-12 h-12 rounded-lg object-cover bg-slate-900 shrink-0" />
+                            <img
+                              src={img}
+                              alt={title}
+                              className="w-12 h-12 rounded-lg object-cover bg-slate-900 shrink-0"
+                            />
                           ) : (
                             <div className="w-12 h-12 rounded-lg bg-slate-900 flex items-center justify-center text-slate-500 shrink-0">
                               <ShoppingBag className="w-5 h-5" />
@@ -663,6 +1094,51 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
         {/* ABA 2: PERFIL COMERCIAL WHATSAPP BUSINESS & CAPA (ITEM 8) */}
         {activeTab === 'business' && (
           <div className="space-y-4">
+            {/* Platform Status Bar & Personal Account Friendly Amber Notice */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                {bizPlatformInfo.isBusinessAccount === true ? (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 text-xs font-bold">
+                    🏢 WhatsApp Business
+                    {bizPlatformInfo.waPlatform && (
+                      <span className="text-emerald-300/80 font-normal">
+                        ({formatPlatformDisplayLabel(bizPlatformInfo.waPlatform)})
+                      </span>
+                    )}
+                  </span>
+                ) : bizPlatformInfo.isBusinessAccount === false ? (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs font-bold">
+                    📱 WhatsApp Pessoal (Messenger)
+                    {bizPlatformInfo.waPlatform && (
+                      <span className="text-amber-300/80 font-normal">
+                        ({formatPlatformDisplayLabel(bizPlatformInfo.waPlatform)})
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-300 text-xs font-semibold">
+                    📲 Verificando plataforma do aparelho conectado...
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {bizPlatformInfo.isBusinessAccount === false && (
+              <div className="p-3.5 rounded-xl bg-amber-950/45 border border-amber-500/40 text-amber-100 text-xs leading-relaxed flex items-start gap-2.5">
+                <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <strong className="text-amber-300 font-bold">
+                    Conta WhatsApp Pessoal (Messenger) detectada:
+                  </strong>{' '}
+                  Seus dados comerciais (descrição, endereço, site/cardápio, e-mail e foto de capa)
+                  continuam salvos normalmente no <b>ChatBoot CRM &amp; IA</b>, porém a Meta
+                  restringe a sincronização nativa de vitrine, capa e perfil comercial no aparelho
+                  exclusivamente para números conectados via aplicativo{' '}
+                  <b>WhatsApp Business</b>.
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
                 <label className="text-xs font-bold text-slate-300 mb-1.5 flex items-center gap-1.5">
@@ -739,11 +1215,13 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
             <div className="flex justify-end pt-2">
               <button
                 onClick={handleSaveBusinessProfile}
-                disabled={loading}
-                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-emerald-600/20 cursor-pointer"
+                disabled={loading || !selectedInstanceId}
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-emerald-600/20 cursor-pointer disabled:opacity-50"
               >
                 <Check className="w-4 h-4" />
-                Salvar Perfil Comercial & Capa no WhatsApp
+                {bizPlatformInfo.isBusinessAccount === false
+                  ? 'Salvar Dados Comerciais no ChatBoot'
+                  : 'Salvar Perfil Comercial & Capa no WhatsApp'}
               </button>
             </div>
           </div>
@@ -759,7 +1237,9 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                 17. Identidade Pública do Chip WhatsApp
               </h3>
               <div>
-                <label className="text-xs font-semibold text-slate-300 block mb-1">Nome de Exibição (PushName)</label>
+                <label className="text-xs font-semibold text-slate-300 block mb-1">
+                  Nome de Exibição (PushName)
+                </label>
                 <input
                   type="text"
                   value={profileName}
@@ -769,7 +1249,9 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                 />
               </div>
               <div>
-                <label className="text-xs font-semibold text-slate-300 block mb-1">Recado / Bio do Status</label>
+                <label className="text-xs font-semibold text-slate-300 block mb-1">
+                  Recado / Bio do Status
+                </label>
                 <input
                   type="text"
                   value={profileStatus}
@@ -779,7 +1261,9 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                 />
               </div>
               <div>
-                <label className="text-xs font-semibold text-slate-300 block mb-1">URL da Nova Foto de Perfil</label>
+                <label className="text-xs font-semibold text-slate-300 block mb-1">
+                  URL da Nova Foto de Perfil
+                </label>
                 <input
                   type="url"
                   value={profilePicUrl}
@@ -790,8 +1274,8 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
               </div>
               <button
                 onClick={handleSaveInstanceProfile}
-                disabled={loading}
-                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+                disabled={loading || !selectedInstanceId}
+                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               >
                 <Check className="w-4 h-4" />
                 Atualizar Perfil no Aparelho
@@ -829,7 +1313,9 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                   </select>
                 </div>
                 <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">Confirmação de Leitura (Tique Azul)</label>
+                  <label className="text-[11px] text-slate-400 block mb-1">
+                    Confirmação de Leitura (Tique Azul)
+                  </label>
                   <select
                     value={privacy.readReceipts}
                     onChange={(e) => setPrivacy({ ...privacy, readReceipts: e.target.value })}
@@ -863,7 +1349,9 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                   </select>
                 </div>
                 <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">Adicionar em Grupos</label>
+                  <label className="text-[11px] text-slate-400 block mb-1">
+                    Adicionar em Grupos
+                  </label>
                   <select
                     value={privacy.groupsAdd}
                     onChange={(e) => setPrivacy({ ...privacy, groupsAdd: e.target.value })}
@@ -876,8 +1364,8 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
               </div>
               <button
                 onClick={handleSavePrivacy}
-                disabled={loading}
-                className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center justify-center gap-2 mt-2 cursor-pointer"
+                disabled={loading || !selectedInstanceId}
+                className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center justify-center gap-2 mt-2 cursor-pointer disabled:opacity-50"
               >
                 <Shield className="w-4 h-4" />
                 Aplicar Privacidade no Chip
@@ -895,12 +1383,13 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                 9. Respostas Rápidas Nativas do Aparelho (/)
               </div>
               <p className="text-xs text-slate-300 leading-relaxed">
-                Envia todas as Respostas Rápidas cadastradas no ChatBoot diretamente para a memória nativa do aparelho WhatsApp Business (atalhos acionados ao digitar <code>/</code> no celular).
+                Envia todas as Respostas Rápidas cadastradas no ChatBoot diretamente para a memória nativa do aparelho WhatsApp Business (atalhos acionados ao digitar{' '}
+                <code>/</code> no celular).
               </p>
               <button
                 onClick={handleSyncQuickReplies}
-                disabled={loading}
-                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+                disabled={loading || !selectedInstanceId}
+                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                 Sincronizar Atalhos "/" com Aparelho Agora
@@ -922,8 +1411,8 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
               </p>
               <button
                 onClick={handleSyncLabelsWithCrm}
-                disabled={loading}
-                className="w-full py-3 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+                disabled={loading || !selectedInstanceId}
+                className="w-full py-3 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                 Sincronizar Etiquetas CRM ➔ WhatsApp Business
@@ -931,7 +1420,10 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
               {syncedLabels.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 pt-2">
                   {syncedLabels.map((lbl) => (
-                    <span key={lbl.id} className="px-2.5 py-1 rounded-full bg-purple-500/20 border border-purple-500/40 text-purple-200 text-[11px] font-semibold">
+                    <span
+                      key={lbl.id}
+                      className="px-2.5 py-1 rounded-full bg-purple-500/20 border border-purple-500/40 text-purple-200 text-[11px] font-semibold"
+                    >
                       🏷️ {lbl.name}
                     </span>
                   ))}
@@ -944,7 +1436,6 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
         {/* ABA 5: SAÚDE DO CHIP, ANTI-CHAMADAS & BLOQUEIOS (ITENS 14, 15, 16) */}
         {activeTab === 'security' && (
           <div className="space-y-6">
-            {/* Item 14: Reachout Timelock & NewChatMessageCap */}
             <div className="p-4 rounded-2xl bg-slate-800/40 border border-slate-700/60 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
               <div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-2">
@@ -956,25 +1447,28 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                 </p>
                 {healthData && (
                   <div className="flex flex-wrap items-center gap-3 mt-3">
-                    <span className={`px-3 py-1 rounded-lg text-xs font-bold border ${
-                      healthData.reachoutTimelock?.isActive
-                        ? 'bg-rose-950/60 border-rose-500/40 text-rose-300'
-                        : 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
-                    }`}>
+                    <span
+                      className={`px-3 py-1 rounded-lg text-xs font-bold border ${
+                        healthData.reachoutTimelock?.isActive
+                          ? 'bg-rose-950/60 border-rose-500/40 text-rose-300'
+                          : 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
+                      }`}
+                    >
                       {healthData.reachoutTimelock?.isActive
                         ? '⚠️ Timelock Ativo (Restrição Temporária)'
                         : '✅ Sem Restrição de Abordagem (Timelock Livre)'}
                     </span>
                     <span className="px-3 py-1 rounded-lg text-xs font-semibold bg-slate-900 border border-slate-700 text-slate-200">
-                      📊 Cota de Novas Conversas: {healthData.newChatMessageCap?.cap ?? 'Ilimitada / Normal'}
+                      📊 Cota de Novas Conversas:{' '}
+                      {healthData.newChatMessageCap?.cap ?? 'Ilimitada / Normal'}
                     </span>
                   </div>
                 )}
               </div>
               <button
                 onClick={loadSecurityAndCalls}
-                disabled={loading}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white border border-slate-700 flex items-center gap-2 shrink-0 cursor-pointer"
+                disabled={loading || !selectedInstanceId}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white border border-slate-700 flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                 Consultar Agora
@@ -982,7 +1476,6 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {/* Item 16: Rejeição Automática de Chamadas & Link de Chamada */}
               <div className="p-4 rounded-2xl bg-slate-800/40 border border-slate-700/60 space-y-4">
                 <div className="flex items-center justify-between">
                   <h4 className="text-xs font-bold uppercase tracking-wider text-amber-400 flex items-center gap-2">
@@ -1014,24 +1507,28 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
 
                 <button
                   onClick={handleSaveCallSettings}
-                  disabled={loading}
-                  className="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold cursor-pointer"
+                  disabled={loading || !selectedInstanceId}
+                  className="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
                 >
                   Salvar Regra Anti-Chamadas
                 </button>
 
                 <div className="pt-3 border-t border-slate-800 space-y-2">
-                  <div className="text-[11px] font-bold text-slate-300">Gerar Link Oficial de Chamada WhatsApp:</div>
+                  <div className="text-[11px] font-bold text-slate-300">
+                    Gerar Link Oficial de Chamada WhatsApp:
+                  </div>
                   <div className="flex gap-2">
                     <button
                       onClick={() => handleCreateCallLink('audio')}
-                      className="flex-1 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-emerald-300 flex items-center justify-center gap-1.5 cursor-pointer"
+                      disabled={!selectedInstanceId}
+                      className="flex-1 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-emerald-300 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       <PhoneCall className="w-3.5 h-3.5" /> Link de Voz
                     </button>
                     <button
                       onClick={() => handleCreateCallLink('video')}
-                      className="flex-1 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-sky-300 flex items-center justify-center gap-1.5 cursor-pointer"
+                      disabled={!selectedInstanceId}
+                      className="flex-1 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-sky-300 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       <Video className="w-3.5 h-3.5" /> Link de Vídeo
                     </button>
@@ -1053,7 +1550,6 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                 </div>
               </div>
 
-              {/* Item 15: Bloquear / Desbloquear Contatos */}
               <div className="p-4 rounded-2xl bg-slate-800/40 border border-slate-700/60 space-y-4">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-rose-400 flex items-center gap-2">
                   <Ban className="w-4 h-4" />
@@ -1069,7 +1565,8 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                   />
                   <button
                     onClick={() => handleBlockUnblock(newBlockJid, 'block')}
-                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+                    disabled={!selectedInstanceId}
+                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
                   >
                     Bloquear
                   </button>
@@ -1081,7 +1578,10 @@ export const BaileysInstanceHubModal: React.FC<BaileysInstanceHubModalProps> = (
                     </div>
                   ) : (
                     blocklist.map((bJid) => (
-                      <div key={bJid} className="px-3 py-2 rounded-lg bg-slate-950/80 border border-slate-800 flex items-center justify-between text-xs">
+                      <div
+                        key={bJid}
+                        className="px-3 py-2 rounded-lg bg-slate-950/80 border border-slate-800 flex items-center justify-between text-xs"
+                      >
                         <span className="font-mono text-slate-300">{bJid.split('@')[0]}</span>
                         <button
                           onClick={() => handleBlockUnblock(bJid, 'unblock')}

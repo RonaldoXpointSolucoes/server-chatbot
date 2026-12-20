@@ -1,0 +1,594 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  shouldSuppressTelemetryNoise,
+  inferSubsystem,
+  buildTelemetryFingerprint,
+  matchesSubsystemGroup,
+  SUBSYSTEM_FILTER_PILLS
+} from './noisePolicy.ts';
+import {
+  createInstrumentedFetch,
+  classifyFetchAbort,
+  inspectLogicalApiJsonBody,
+  upsertFingerprintedEvent
+} from './fetchInterceptorCore.ts';
+import {
+  formatSingleDiagnosticBlock,
+  formatBulkDiagnosticReport,
+  redactDiagnosticValue
+} from './diagnosticFormatter.ts';
+import {
+  PIX_EMV_REGEX,
+  containsPixEmvPayload,
+  normalizeUrlsInText,
+  extractUrlsFromText,
+  parseTextToSegments
+} from '../utils/urlHelper.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const repoRoot = path.resolve(__dirname, '../..');
+
+test('noisePolicy: NEVER suppresses real production bugs previously hidden by substring blacklists', () => {
+  const realErrorsThatMustBeCaptured = [
+    'forbidden',
+    '[WABIZ_FORBIDDEN_NON_BUSINESS] updateBusinessProfile failed: forbidden',
+    'Query to Supabase took 479ms and failed with status 500',
+    'Falha ao enviar para telefone +55 11 94775-8860 (timeout)',
+    'TypeError: promise.catch is not a function',
+    'TypeError: nodeSupabaseCircuitBreaker.canExecute is not a function',
+    '[Gastrofood] Falha ao sincronizar GetCardapioCompleto: HTTP 502',
+    'Gastrofood order firewall rejected malformed items payload',
+    'Erro ao gravar em wa_outgoing_messages: 23503 foreign key violation',
+    '[QueueProcessor] Falha permanente após 5 tentativas na caixa FoodNext',
+    'PGRST204: Could not find the media_type column of messages in the schema cache',
+    'could not query the database for the schema cache',
+    'HTTP Error 404 em POST /api/v1/companies/settings',
+    '[RealtimePublisher/Supabase] Falha ao publicar evento conversation.resolved',
+    'Tenant not found in database: 6685f96a-1d2f-43d3-b94c-b42e0880279e',
+    "ENOENT: no such file or directory, open '/tmp/upload_99812.ogg'",
+    'Erro detalhado Supabase: new row violates row-level security policy for table "companies"'
+  ];
+
+  for (const msg of realErrorsThatMustBeCaptured) {
+    assert.equal(
+      shouldSuppressTelemetryNoise({ message: msg, level: 'error' }),
+      false,
+      `Expected real error NOT to be suppressed: "${msg}"`
+    );
+  }
+});
+
+test('noisePolicy: suppresses ONLY genuine anchored protocol & dev-server chatter (ack 475/479, libsignal, Vite HMR, external ClientFault)', () => {
+  const genuineHarmlessChatter = [
+    '[Baileys] received error in ack {"tag":"ack","attrs":{"error":"479"}}',
+    'received error in ack from s.whatsapp.net code 475',
+    'Closing session: SessionEntry {_chains:{}}',
+    'Closing open session in favor of incoming prekey bundle',
+    'History sync is disabled',
+    'USync fetch yielded no results',
+    '[vite] failed to connect to websocket',
+    '[API Gateway] [ClientFault] [INVALID_APIKEY] External legacy client jmrfood rejected',
+    '[API Gateway] [ClientFault] [INSTANCE_DISCONNECTED] Polling on logged-out instance'
+  ];
+
+  for (const chatter of genuineHarmlessChatter) {
+    assert.equal(
+      shouldSuppressTelemetryNoise({ message: chatter, level: 'warn' }),
+      true,
+      `Expected genuine chatter to be suppressed: "${chatter}"`
+    );
+  }
+
+  // API Gateway 500 without ClientFault tag must NOT be suppressed
+  assert.equal(
+    shouldSuppressTelemetryNoise({
+      message: '[API Gateway] Unhandled error 500 in /api/v1/instances/invoke',
+      level: 'error'
+    }),
+    false
+  );
+});
+
+test('inferSubsystem & SUBSYSTEM_FILTER_PILLS classify all 360° ecosystem layers accurately', () => {
+  assert.equal(SUBSYSTEM_FILTER_PILLS.length, 7);
+  assert.equal(
+    inferSubsystem({
+      code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+      message: 'forbidden',
+      url: 'https://wh1ss8sy848ufj6zh8t492y7.69.62.92.212.sslip.io/api/v1/instances/5c78d358/invoke'
+    }),
+    'BAILEYS_XMPP'
+  );
+  assert.equal(
+    inferSubsystem({
+      message: 'PGRST204: Could not find media_type in schema cache',
+      url: 'https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/messages'
+    }),
+    'SUPABASE_RLS'
+  );
+  assert.equal(
+    inferSubsystem({
+      message: 'Falha ao consultar GetCardapioCompleto no GastroFood',
+      url: '/api/v1/utils/test-cardapio'
+    }),
+    'GASTROFOOD'
+  );
+  assert.equal(
+    inferSubsystem({
+      message: 'Erro ao gerar cobrança em pix_payment_links',
+      url: '/api/v1/pix/public/abc'
+    }),
+    'PIX'
+  );
+  assert.equal(
+    inferSubsystem({
+      message: 'Falha ao notificar entregador na ponte PDV/KDS'
+    }),
+    'PDV_BRIDGE'
+  );
+  assert.equal(
+    inferSubsystem({
+      message: 'Erro na Luna Copiloto',
+      url: '/api/v1/crm-copilot/interact'
+    }),
+    'AUTOMATION_AI'
+  );
+  assert.equal(
+    inferSubsystem({
+      message: 'Canal realtime_labels retornou CHANNEL_ERROR'
+    }),
+    'REALTIME'
+  );
+
+  assert.equal(matchesSubsystemGroup('BAILEYS_XMPP', 'whatsapp_baileys'), true);
+  assert.equal(matchesSubsystemGroup('OUTBOX_QUEUE', 'whatsapp_baileys'), true);
+  assert.equal(matchesSubsystemGroup('GASTROFOOD', 'gastrofood_pix'), true);
+  assert.equal(matchesSubsystemGroup('PIX', 'gastrofood_pix'), true);
+  assert.equal(matchesSubsystemGroup('SUPABASE_RLS', 'supabase_db'), true);
+  assert.equal(matchesSubsystemGroup('BAILEYS_XMPP', 'supabase_db'), false);
+});
+
+test('createInstrumentedFetch captures HTTP 200 { ok: false, error: "forbidden" }, 4xx/5xx on /invoke & relative /api/*, and real AbortController timeouts while skipping x-devlogger-probe and { skipped: true }', async () => {
+  const captured = [];
+  let simulatedClock = 1_000_000;
+
+  const mockFetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.url;
+
+    // 1. HTTP 200 logical failure from /invoke (`{ ok: false, error: 'forbidden' }`)
+    if (url.includes('/invoke') && String(init?.body || '').includes('updateBusinessProfile')) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+          waPlatform: 'android',
+          error: 'forbidden',
+          method: 'updateBusinessProfile'
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+
+    // 2. HTTP 200 benign presence no-op (`{ ok: false, skipped: true }`) -> MUST BE SKIPPED
+    if (url.includes('/invoke') && String(init?.body || '').includes('sendPresenceUpdate')) {
+      return new Response(JSON.stringify({ ok: false, skipped: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+
+    // 3. HTTP 404 on /invoke (previously swallowed by isExpectedOfflineError!)
+    if (url.includes('/invoke-404')) {
+      return new Response(JSON.stringify({ error: 'Instance not found or unauthorized' }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+
+    // 4. Relative same-origin `/api/v1/utils/test-cardapio` returning HTTP 200 with proxy `{ status: 502 }`
+    if (url === '/api/v1/utils/test-cardapio') {
+      return new Response(
+        JSON.stringify({ status: 502, error: 'Bad Gateway upstream GastroFood' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+
+    // 5. Supabase PostgREST PGRST204 400 error
+    if (url.includes('supabase.co/rest/v1/messages')) {
+      return new Response(
+        JSON.stringify({
+          code: 'PGRST204',
+          message: "Could not find the 'media_type' column of 'messages' in the schema cache"
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } }
+      );
+    }
+
+    // 6. Real AbortController timeout (elapsed 25,000ms)
+    if (url.includes('/slow-timeout')) {
+      simulatedClock += 25000;
+      const abortErr = new DOMException('The operation was aborted.', 'AbortError');
+      throw abortErr;
+    }
+
+    // 7. Instant navigation unmount abort (<100ms with unmount reason)
+    if (url.includes('/quick-unmount')) {
+      simulatedClock += 30;
+      const abortErr = new DOMException('signal is aborted without reason', 'AbortError');
+      throw abortErr;
+    }
+
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+
+  const instrumentedFetch = createInstrumentedFetch(mockFetch, (ev) => captured.push(ev), {
+    now: () => simulatedClock
+  });
+
+  // Case 1: HTTP 200 `{ ok: false, error: 'forbidden' }`
+  const bizRes = await instrumentedFetch(
+    'https://wh1ss8sy848ufj6zh8t492y7.69.62.92.212.sslip.io/api/v1/instances/5c78d358-d449-41c4-b396-a04ab20a39e4/invoke',
+    {
+      method: 'POST',
+      body: JSON.stringify({ method: 'updateBusinessProfile', args: [{}] })
+    }
+  );
+  assert.equal(bizRes.status, 200);
+  // Confirm body is still readable by caller after clone()
+  const bizBody = await bizRes.json();
+  assert.equal(bizBody.ok, false);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].subsystem, 'BAILEYS_XMPP');
+  assert.equal(captured[0].code, 'WABIZ_FORBIDDEN_NON_BUSINESS');
+  assert.equal(captured[0].waPlatform, 'android');
+  assert.match(captured[0].message, /forbidden/i);
+
+  // Case 2: `{ skipped: true }` presence no-op is NOT logged as an error
+  await instrumentedFetch('https://prod.engine/api/v1/instances/5c78d358/invoke', {
+    method: 'POST',
+    body: JSON.stringify({ method: 'sendPresenceUpdate', args: ['composing'] })
+  });
+  assert.equal(captured.length, 1);
+
+  // Case 3: `x-devlogger-probe: 1` probe failure is skipped so probes never self-loop
+  await instrumentedFetch('https://prod.engine/api/v1/instances/5c78d358/invoke-404', {
+    method: 'POST',
+    headers: { 'x-devlogger-probe': '1' }
+  });
+  assert.equal(captured.length, 1);
+
+  // Case 4: Real `/invoke-404` without probe header IS captured
+  await instrumentedFetch('https://prod.engine/api/v1/instances/5c78d358/invoke-404', {
+    method: 'POST'
+  });
+  assert.equal(captured.length, 2);
+  assert.equal(captured[1].httpStatus, 404);
+
+  // Case 5: Relative `/api/v1/utils/test-cardapio` HTTP 200 proxy `{ status: 502 }` IS captured as GASTROFOOD
+  await instrumentedFetch('/api/v1/utils/test-cardapio', { method: 'POST' });
+  assert.equal(captured.length, 3);
+  assert.equal(captured[2].subsystem, 'GASTROFOOD');
+  assert.equal(captured[2].httpStatus, 502);
+
+  // Case 6: Supabase PGRST204 IS captured as SUPABASE_RLS
+  await instrumentedFetch('https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/messages?select=media_type', {
+    method: 'GET'
+  });
+  assert.equal(captured.length, 4);
+  assert.equal(captured[3].subsystem, 'SUPABASE_RLS');
+  assert.equal(captured[3].code, 'PGRST204');
+
+  // Case 7: Real AbortController HTTP timeout (25s) IS captured as HTTP_TIMEOUT (NOT swallowed!)
+  const timeoutCtrl = new AbortController();
+  timeoutCtrl.abort();
+  await assert.rejects(
+    () =>
+      instrumentedFetch('https://prod.engine/api/v1/instances/5c78d358/slow-timeout', {
+        method: 'POST',
+        signal: timeoutCtrl.signal
+      }),
+    /aborted/i
+  );
+  assert.equal(captured.length, 5);
+  assert.equal(captured[4].code, 'HTTP_TIMEOUT');
+  assert.equal(captured[4].severity, 'high');
+  assert.equal(captured[4].requiresAction, true);
+
+  // Case 8: Instant GET navigation unmount abort (30ms) is NOT logged as a timeout
+  const navCtrl = new AbortController();
+  navCtrl.abort('navigation');
+  await assert.rejects(() =>
+    instrumentedFetch('https://prod.engine/api/v1/quick-unmount', {
+      method: 'GET',
+      signal: navCtrl.signal
+    })
+  );
+  assert.equal(captured.length, 5);
+
+  // Direct unit checks on classifyFetchAbort & inspectLogicalApiJsonBody
+  assert.deepEqual(
+    classifyFetchAbort({
+      error: new DOMException('Timed out', 'TimeoutError'),
+      elapsedMs: 100
+    }),
+    { isAbort: true, isTimeout: true }
+  );
+  assert.equal(
+    inspectLogicalApiJsonBody('/api/v1/instances/abc/invoke', {
+      ok: false,
+      error: 'forbidden',
+      code: 'WABIZ_FORBIDDEN_NON_BUSINESS'
+    }).isLogicalError,
+    true
+  );
+  assert.equal(
+    inspectLogicalApiJsonBody('/api/v1/instances/abc/invoke', {
+      ok: false,
+      skipped: true
+    }).isLogicalError,
+    false
+  );
+});
+
+test('per-fingerprint deduplication increments occurrences + preserves firstSeen/lastSeen while keeping distinct Supabase errors separate', () => {
+  let records = [];
+
+  // Same error fired 3 times across different timestamps -> 1 record with occurrences = 3
+  records = upsertFingerprintedEvent(records, {
+    level: 'error',
+    subsystem: 'BAILEYS_XMPP',
+    code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+    method: 'POST',
+    endpoint: 'https://alpha/api/v1/instances/5c78d358/invoke',
+    httpStatus: 200,
+    message: '[WABIZ_FORBIDDEN_NON_BUSINESS] POST /invoke: forbidden',
+    timestamp: '2026-12-20T22:00:01.000Z'
+  });
+  records = upsertFingerprintedEvent(records, {
+    level: 'error',
+    subsystem: 'BAILEYS_XMPP',
+    code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+    method: 'POST',
+    endpoint: 'https://alpha/api/v1/instances/5c78d358/invoke?ts=999',
+    httpStatus: 200,
+    message: '[WABIZ_FORBIDDEN_NON_BUSINESS] POST /invoke: forbidden',
+    timestamp: '2026-12-20T22:00:05.000Z'
+  });
+  records = upsertFingerprintedEvent(records, {
+    level: 'error',
+    subsystem: 'BAILEYS_XMPP',
+    code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+    method: 'POST',
+    endpoint: 'https://alpha/api/v1/instances/5c78d358/invoke',
+    httpStatus: 200,
+    message: '[WABIZ_FORBIDDEN_NON_BUSINESS] POST /invoke: forbidden',
+    timestamp: '2026-12-20T22:00:12.000Z'
+  });
+
+  assert.equal(records.length, 1);
+  assert.equal(records[0].occurrences, 3);
+  assert.equal(records[0].firstSeen, '2026-12-20T22:00:01.000Z');
+  assert.equal(records[0].lastSeen, '2026-12-20T22:00:12.000Z');
+
+  // Two DIFFERENT Supabase errors 50ms apart (previously muted by 5s global cooldown!) are BOTH kept
+  records = upsertFingerprintedEvent(records, {
+    level: 'error',
+    subsystem: 'SUPABASE_RLS',
+    code: 'PGRST204',
+    method: 'GET',
+    endpoint: 'https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/messages',
+    httpStatus: 400,
+    message: 'Could not find media_type in schema cache',
+    timestamp: '2026-12-20T22:00:12.050Z'
+  });
+  records = upsertFingerprintedEvent(records, {
+    level: 'error',
+    subsystem: 'SUPABASE_RLS',
+    code: '42501',
+    method: 'PATCH',
+    endpoint: 'https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/companies',
+    httpStatus: 403,
+    message: 'new row violates row-level security policy for table companies',
+    timestamp: '2026-12-20T22:00:12.100Z'
+  });
+
+  assert.equal(records.length, 3);
+
+  // Cross-layer report (fetch_interceptor + ui_handler within 200ms for the exact same click) coalesces without double-counting
+  let crossLayer = [];
+  crossLayer = upsertFingerprintedEvent(crossLayer, {
+    level: 'error',
+    subsystem: 'BAILEYS_XMPP',
+    code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+    method: 'POST',
+    endpoint: '/api/v1/instances/123/invoke',
+    message: 'forbidden',
+    origin: 'fetch_interceptor',
+    timestamp: '2026-12-20T22:01:00.000Z'
+  });
+  crossLayer = upsertFingerprintedEvent(crossLayer, {
+    level: 'error',
+    subsystem: 'BAILEYS_XMPP',
+    code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+    method: 'POST',
+    endpoint: '/api/v1/instances/123/invoke',
+    message: 'forbidden',
+    origin: 'ui_handler',
+    timestamp: '2026-12-20T22:01:00.120Z'
+  });
+  assert.equal(crossLayer.length, 1);
+  assert.equal(crossLayer[0].occurrences, 1);
+
+  // Fingerprint strips volatile timestamps and ms latencies
+  const fp1 = buildTelemetryFingerprint({
+    subsystem: 'API_GATEWAY',
+    level: 'error',
+    method: 'POST',
+    url: 'https://prod/api/v1/test?ts=1',
+    message: 'Timeout at 2026-12-20T22:00:01.123Z after 479ms'
+  });
+  const fp2 = buildTelemetryFingerprint({
+    subsystem: 'API_GATEWAY',
+    level: 'error',
+    method: 'POST',
+    url: 'https://prod/api/v1/test?ts=2',
+    message: 'Timeout at 2026-12-20T22:05:59.999Z after 512ms'
+  });
+  assert.equal(fp1, fp2);
+});
+
+test('diagnosticFormatter redacts secrets/JWTs and formats 1-click diagnostic blocks with occurrences & context', () => {
+  const redacted = redactDiagnosticValue({
+    authorization: 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secretpayload',
+    'x-api-key': '356c087d9-secret',
+    note: 'Header Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.inlineToken failed',
+    safeField: 'burguer-plus'
+  });
+  assert.equal(redacted.authorization, '[REDACTED]');
+  assert.equal(redacted['x-api-key'], '[REDACTED]');
+  assert.match(redacted.note, /Bearer \[REDACTED_JWT\]/);
+  assert.equal(redacted.safeField, 'burguer-plus');
+
+  const report = formatBulkDiagnosticReport(
+    [
+      {
+        id: '1',
+        type: 'error',
+        subsystem: 'BAILEYS_XMPP',
+        code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+        message: 'WhatsApp Pessoal não suporta Perfil Comercial na Meta',
+        source: 'BaileysInstanceHubModal',
+        timestamp: '2026-12-20T22:10:00.000Z',
+        firstSeen: '2026-12-20T22:09:00.000Z',
+        lastSeen: '2026-12-20T22:10:00.000Z',
+        occurrences: 4,
+        severity: 'high',
+        nodeId: 'ALFA-A',
+        waPlatform: 'android',
+        tenantId: '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21',
+        instanceId: '5c78d358-d449-41c4-b396-a04ab20a39e4',
+        httpStatus: 200,
+        endpoint: '/api/v1/instances/5c78d358/invoke',
+        method: 'POST'
+      }
+    ],
+    {
+      appVersion: '9.0.0',
+      serverVersion: '8.7.2',
+      nodeId: 'PROD-C',
+      route: '/chat',
+      tenantId: '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21',
+      companyName: 'X-Point Soluções'
+    }
+  );
+
+  assert.match(report, /x4/);
+  assert.match(report, /WABIZ_FORBIDDEN_NON_BUSINESS/);
+  assert.match(report, /ALFA-A/);
+  assert.match(report, /"waPlatform": "android"/);
+  assert.match(report, /App `v9\.0\.0`/);
+
+  const single = formatSingleDiagnosticBlock(
+    {
+      id: '2',
+      type: 'error',
+      subsystem: 'SUPABASE_RLS',
+      code: 'COMPANY_SETTINGS_RLS_ZERO_ROWS',
+      message: '0 rows updated',
+      source: 'Supabase RLS Guard',
+      timestamp: '2026-12-20T22:10:00.000Z'
+    },
+    { appVersion: '9.0.0' }
+  );
+  assert.match(single, /SUPABASE_RLS/);
+});
+
+test('urlHelper lazy PIX_EMV_REGEX parses multiple Pix EMV codes on the same line without greedy over-matching', () => {
+  const emv1 =
+    '00020126580014br.gov.bcb.pix0136123e4567-e89b-12d3-a456-4266141740005204000053039865802BR5913BURGUER PLUS6009SAO PAULO62070503***6304A1B2';
+  const emv2 =
+    '00020126580014br.gov.bcb.pix0136987e6543-e21b-12d3-a456-4266141749995204000053039865802BR5913XPOINT TESTE6009SAO PAULO62070503***6304C3D4';
+
+  const combinedLine = `Pague o pedido 1: ${emv1} ou veja https://menu.burguerplus.com.br/pedido e o pedido 2: ${emv2} ref 6304FFFFFim`;
+
+  assert.equal(containsPixEmvPayload(combinedLine), true);
+
+  const matches = combinedLine.match(PIX_EMV_REGEX) || [];
+  assert.equal(
+    matches.length,
+    2,
+    'Lazy PIX_EMV_REGEX must match each EMV code individually instead of greedily merging them'
+  );
+  assert.equal(matches[0], emv1);
+  assert.equal(matches[1], emv2);
+
+  // URL between the two EMV codes MUST be preserved and extracted!
+  const extractedUrls = extractUrlsFromText(combinedLine);
+  assert.equal(extractedUrls.length, 1);
+  assert.equal(extractedUrls[0].normalized, 'https://menu.burguerplus.com.br/pedido');
+
+  const segments = parseTextToSegments(combinedLine);
+  const urlSegments = segments.filter((s) => s.type === 'url');
+  assert.equal(urlSegments.length, 1);
+  assert.equal(urlSegments[0].href, 'https://menu.burguerplus.com.br/pedido');
+
+  // Accidental https:// prefix on two EMV codes on same line are both stripped cleanly
+  const normalized = normalizeUrlsInText(`Pix A: https://${emv1} Link: menu.burguerplus.com.br/ok Pix B: http://${emv2}`);
+  assert.ok(normalized.includes(`Pix A: ${emv1}`));
+  assert.ok(normalized.includes('https://menu.burguerplus.com.br/ok'));
+  assert.ok(normalized.includes(`Pix B: ${emv2}`));
+});
+
+test('codebase structural guards: Monkey QA removed, top-level ErrorBoundary active, tenant_labels Realtime isolated, and batch resolve clears snooze', () => {
+  const devLoggerSrc = fs.readFileSync(path.join(repoRoot, 'src/components/DevLogger.tsx'), 'utf8');
+  assert.equal(
+    devLoggerSrc.includes('executeMonkeyAction'),
+    false,
+    'Monkey QA DOM clicker must be completely removed from DevLogger.tsx'
+  );
+  assert.equal(
+    devLoggerSrc.includes('ASTS Diagnóstico Temporário'),
+    false,
+    'Live production dummy contact insert must be completely removed from DevLogger.tsx'
+  );
+  assert.ok(
+    devLoggerSrc.includes('Copiar Diagnóstico'),
+    'DevLogger.tsx must expose 1-click Copiar Diagnóstico action'
+  );
+
+  const appSrc = fs.readFileSync(path.join(repoRoot, 'src/App.tsx'), 'utf8');
+  const devLoggerIdx = appSrc.indexOf('<DevLogger />');
+  const boundaryIdx = appSrc.indexOf('<ErrorBoundary>\n      <Suspense') !== -1
+    ? appSrc.indexOf('<ErrorBoundary>\n      <Suspense')
+    : appSrc.indexOf('<ErrorBoundary>\r\n      <Suspense');
+  const routesIdx = appSrc.indexOf('<Routes>');
+  assert.ok(devLoggerIdx !== -1 && boundaryIdx !== -1 && routesIdx !== -1);
+  assert.ok(
+    devLoggerIdx < boundaryIdx && boundaryIdx < routesIdx,
+    '<DevLogger /> must remain outside top-level <ErrorBoundary> wrapping <Routes>'
+  );
+
+  const chatStoreSrc = fs.readFileSync(path.join(repoRoot, 'src/store/chatStore.ts'), 'utf8');
+  assert.ok(
+    chatStoreSrc.includes('realtime_labels_${tenantId}'),
+    'chatStore.ts must isolate tenant_labels into its own Realtime channel'
+  );
+  assert.ok(
+    chatStoreSrc.includes('persistCompanySettingsPatch('),
+    'chatStore.ts updateTenantSettings must use persistCompanySettingsPatch with 1-row verification'
+  );
+  assert.ok(
+    chatStoreSrc.includes("snoozed_until: null,\n            snoozed_at: null,\n            snoozed_by: null,\n            unread_count: 0") ||
+      chatStoreSrc.includes("snoozed_until: null,\r\n            snoozed_at: null,\r\n            snoozed_by: null,\r\n            unread_count: 0"),
+    'chatStore.ts batch resolve must clear snoozed_until, snoozed_at, snoozed_by, and unread_count'
+  );
+});

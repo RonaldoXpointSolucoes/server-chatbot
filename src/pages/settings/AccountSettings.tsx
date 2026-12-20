@@ -3,6 +3,7 @@ import { useChatStore } from '../../store/chatStore';
 import { Settings2, Save, Link as LinkIcon, Briefcase, Store, MapPin, Clock, Plus, Trash2, Camera, Video, Utensils, Smartphone, Wifi, Battery, Signal, Home, Search, ClipboardList, User, ChevronLeft, ArrowLeft, Minus, ChevronDown, ChevronUp, Sparkles, QrCode, UserPlus, Truck, BookOpen, GripVertical, ArrowUpDown, RotateCcw, FileText, Copy, Check, Loader2, AlertCircle, X, ExternalLink, CheckCircle2, HelpCircle, Printer } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { supabase } from '../../services/supabase';
+import { buildEngineAuthHeaders } from '../../utils/engineAuthHeaders';
 import { GastrofoodAPIDocumentationModal } from '../../components/GastrofoodAPIDocumentationModal';
 
 export type SectionId = 
@@ -765,11 +766,10 @@ export default function AccountSettings() {
       }
 
       const apiBase = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || window.location.origin;
+      const activeTid = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
       const res = await fetch(`${apiBase}/api/v1/utils/test-cardapio`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
+        headers: await buildEngineAuthHeaders(activeTid),
         body: JSON.stringify({
           url,
           token,
@@ -835,11 +835,10 @@ export default function AccountSettings() {
     setIsScanningStoreId(true);
     try {
       const apiBase = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || window.location.origin;
+      const activeTid = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
       const res = await fetch(`${apiBase}/api/v1/utils/test-cardapio`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
+        headers: await buildEngineAuthHeaders(activeTid),
         body: JSON.stringify({
           url: targetUrl,
           method: 'GET'
@@ -1049,11 +1048,10 @@ export default function AccountSettings() {
 
       addLog('Buscando grupos e produtos do servidor externo Gastrofood...');
       const apiBase = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || window.location.origin;
+      const activeTid = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
       const res = await fetch(`${apiBase}/api/v1/utils/test-cardapio`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
+        headers: await buildEngineAuthHeaders(activeTid),
         body: JSON.stringify({
           url: cardapioJsonUrl,
           token: cardapioJsonToken,
@@ -1170,9 +1168,7 @@ export default function AccountSettings() {
         try {
           const resSteps = await fetch(`${apiBase}/api/v1/utils/test-cardapio`, {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json'
-            },
+            headers: await buildEngineAuthHeaders(currentTenantId),
             body: JSON.stringify({
               url: stepsUrl,
               token: cardapioJsonToken,
@@ -1296,11 +1292,15 @@ export default function AccountSettings() {
         
         // Limpa cache no backend para refletir o novo mapeamento imediatamente
         const apiBase = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || window.location.origin;
-        fetch(`${apiBase}/api/v1/utils/clear-cardapio-cache`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tenantId: currentTenantId })
-        }).catch(err => console.error('Erro ao invalidar cache do cardápio:', err));
+        buildEngineAuthHeaders(currentTenantId)
+          .then((hdrs) =>
+            fetch(`${apiBase}/api/v1/utils/clear-cardapio-cache`, {
+              method: 'POST',
+              headers: hdrs,
+              body: JSON.stringify({ tenantId: currentTenantId })
+            })
+          )
+          .catch(err => console.error('Erro ao invalidar cache do cardápio:', err));
 
         await loadCardapioFromSupabase(currentTenantId);
         setLoadSource('supabase');
@@ -1447,19 +1447,24 @@ export default function AccountSettings() {
       const apiBase = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || window.location.origin;
       const currentTenantId = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
       if (currentTenantId) {
-        fetch(`${apiBase}/api/v1/utils/clear-cardapio-cache`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tenantId: currentTenantId })
-        }).catch(err => console.error('Erro ao invalidar cache do cardápio:', err));
+        buildEngineAuthHeaders(currentTenantId)
+          .then((hdrs) =>
+            fetch(`${apiBase}/api/v1/utils/clear-cardapio-cache`, {
+              method: 'POST',
+              headers: hdrs,
+              body: JSON.stringify({ tenantId: currentTenantId })
+            })
+          )
+          .catch(err => console.error('Erro ao invalidar cache do cardápio:', err));
       }
 
       setTimeout(() => setSuccess(false), 3000);
-    } catch (error) {
+    } catch (error: any) {
       console.error('Erro ao salvar as configurações:', error);
+      setSuccess(false);
       window.dispatchEvent(new CustomEvent('toast', { 
         detail: { 
-          message: 'Erro ao salvar as configurações. Verifique sua conexão.', 
+          message: `Não foi possível salvar as configurações: ${error?.message || 'Falha de permissão (RLS) ou conexão.'}`, 
           type: 'error' 
         } 
       }));
@@ -1486,11 +1491,10 @@ export default function AccountSettings() {
       }
 
       const apiBase = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || window.location.origin;
+      const activeTid = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
       const res = await fetch(`${apiBase}/api/v1/utils/test-cardapio`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
+        headers: await buildEngineAuthHeaders(activeTid),
         body: JSON.stringify({
           url: cardapioJsonUrl,
           token: cardapioJsonToken,
@@ -1639,11 +1643,10 @@ export default function AccountSettings() {
       }
 
       const apiBase = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || window.location.origin;
+      const activeTid = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
       const res = await fetch(`${apiBase}/api/v1/utils/test-cardapio`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
+        headers: await buildEngineAuthHeaders(activeTid),
         body: JSON.stringify({
           url: stepsUrl,
           token: cardapioJsonToken,
