@@ -58,7 +58,9 @@ export function clampAutoResolveMinutes(
 
 /**
  * Infere o preset padrão ideal para empresas que ainda não salvaram
- * explicitamente `companies.settings.ticket_auto_resolve`.
+ * explicitamente `companies.settings.ticket_auto_resolve`, espelhando 100%
+ * os sinais de `domain-capabilities.js` (`selectedCategory`, `totem_pro_enabled`,
+ * `siteUrl`/`documentationLink`/`totem_site_url`, `link_cardapio`/`cardapio_json_url`).
  */
 export function inferDefaultPresetForCompany(
   companyMeta?: CompanyDomainContext | null
@@ -66,6 +68,43 @@ export function inferDefaultPresetForCompany(
   if (!companyMeta) return 'fast_food';
 
   const settings = isPlainRecord(companyMeta.settings) ? companyMeta.settings : null;
+  const selectedCategory = String(settings?.selectedCategory || '')
+    .trim()
+    .toLowerCase();
+  const isExplicitNonFoodCategory = Boolean(
+    selectedCategory && selectedCategory !== 'gastronomia'
+  );
+
+  const totemExplicitUrl = String(settings?.totem_site_url || '')
+    .replace(/\/+$/, '')
+    .trim();
+  const institutionalSiteUrl = String(
+    settings?.siteUrl || settings?.documentationLink || ''
+  )
+    .replace(/\/+$/, '')
+    .trim();
+  const hasTotemOrXpointSignal =
+    Boolean(settings?.totem_pro_enabled) ||
+    /totem\.xpoint|xpointsolucoes/i.test(totemExplicitUrl) ||
+    /totem\.xpoint|xpointsolucoes/i.test(institutionalSiteUrl);
+
+  if (isExplicitNonFoodCategory || hasTotemOrXpointSignal) {
+    return 'b2b_commercial';
+  }
+
+  const rawLinkCardapio = String(settings?.link_cardapio || '')
+    .replace(/\/+$/, '')
+    .trim();
+  const rawCardapioJsonUrl = String(settings?.cardapio_json_url || '').trim();
+  const hasFoodTenantSignals =
+    selectedCategory === 'gastronomia' ||
+    Boolean(rawLinkCardapio) ||
+    Boolean(rawCardapioJsonUrl);
+
+  if (hasFoodTenantSignals) {
+    return 'fast_food';
+  }
+
   const rawCategory = [
     companyMeta.category,
     companyMeta.businessType,
@@ -395,23 +434,29 @@ export function resolveEffectiveInboxAutoResolveConfig(
   return {
     ...config,
     topic_completion_enabled:
-      typeof override.topic_completion_enabled === 'boolean'
-        ? override.topic_completion_enabled
+      override.topic_completion_enabled !== undefined &&
+      override.topic_completion_enabled !== null
+        ? toBoolean(override.topic_completion_enabled, config.topic_completion_enabled)
         : config.topic_completion_enabled,
     inactivity_enabled:
-      typeof override.inactivity_enabled === 'boolean'
-        ? override.inactivity_enabled
+      override.inactivity_enabled !== undefined && override.inactivity_enabled !== null
+        ? toBoolean(override.inactivity_enabled, config.inactivity_enabled)
         : config.inactivity_enabled,
     inactivity_minutes:
-      typeof override.inactivity_minutes === 'number'
+      override.inactivity_minutes !== undefined && override.inactivity_minutes !== null
         ? clampAutoResolveMinutes(override.inactivity_minutes, config.inactivity_minutes)
         : config.inactivity_minutes,
     apply_inactivity_to_human_replies:
-      typeof override.apply_inactivity_to_human_replies === 'boolean'
-        ? override.apply_inactivity_to_human_replies
+      override.apply_inactivity_to_human_replies !== undefined &&
+      override.apply_inactivity_to_human_replies !== null
+        ? toBoolean(
+            override.apply_inactivity_to_human_replies,
+            config.apply_inactivity_to_human_replies
+          )
         : config.apply_inactivity_to_human_replies,
     human_inactivity_minutes:
-      typeof override.human_inactivity_minutes === 'number'
+      override.human_inactivity_minutes !== undefined &&
+      override.human_inactivity_minutes !== null
         ? clampAutoResolveMinutes(override.human_inactivity_minutes, config.human_inactivity_minutes)
         : config.human_inactivity_minutes
   };

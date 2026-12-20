@@ -39,6 +39,72 @@ test('inferDefaultPresetForCompany selects fast_food (15m) for food/delivery ten
     'b2b_commercial'
   );
 
+  // Domain-capabilities parity: settings.selectedCategory, totem_pro_enabled, siteUrl/documentationLink/totem_site_url, link_cardapio/cardapio_json_url
+  assert.equal(
+    inferDefaultPresetForCompany({
+      name: 'Alfa Geral Ltda',
+      settings: { selectedCategory: 'tecnologia' }
+    }),
+    'b2b_commercial'
+  );
+  assert.equal(
+    inferDefaultPresetForCompany({
+      name: 'Clínica São Lucas',
+      settings: { selectedCategory: 'clinica' }
+    }),
+    'b2b_commercial'
+  );
+  assert.equal(
+    inferDefaultPresetForCompany({
+      name: 'Mega Store',
+      settings: { selectedCategory: 'varejo' }
+    }),
+    'b2b_commercial'
+  );
+  assert.equal(
+    inferDefaultPresetForCompany({
+      name: 'Operação Totem',
+      settings: { totem_pro_enabled: true }
+    }),
+    'b2b_commercial'
+  );
+  assert.equal(
+    inferDefaultPresetForCompany({
+      name: 'Portal Institucional',
+      settings: { siteUrl: 'https://xpointsolucoes.com.br' }
+    }),
+    'b2b_commercial'
+  );
+  assert.equal(
+    inferDefaultPresetForCompany({
+      name: 'Totem Landing',
+      settings: { totem_site_url: 'https://totem.xpointsolucoes.com.br/' }
+    }),
+    'b2b_commercial'
+  );
+  assert.equal(
+    inferDefaultPresetForCompany({
+      name: 'Casa Nova',
+      settings: { selectedCategory: 'gastronomia' }
+    }),
+    'fast_food'
+  );
+  assert.equal(
+    inferDefaultPresetForCompany({
+      name: 'Cantina Sem Keyword',
+      settings: { link_cardapio: 'https://menu.exemplo.com.br' }
+    }),
+    'fast_food'
+  );
+  // Explicit non-food selectedCategory takes precedence over stale link_cardapio
+  assert.equal(
+    inferDefaultPresetForCompany({
+      name: 'Servicos Gerais',
+      settings: { selectedCategory: 'servicos', link_cardapio: 'https://menu.exemplo.com.br' }
+    }),
+    'b2b_commercial'
+  );
+
   const burguerDefault = normalizeTicketAutoResolveConfig(undefined, { name: 'Burguer Plus' });
   assert.equal(burguerDefault.enabled, true);
   assert.equal(burguerDefault.preset, 'fast_food');
@@ -172,6 +238,32 @@ test('resolveEffectiveInboxAutoResolveConfig resolves inherit, custom, and disab
 
   const disabled = resolveEffectiveInboxAutoResolveConfig(base, 'inst-disabled');
   assert.equal(disabled.enabled, false);
+
+  // Raw unnormalized override object with string numbers & null/undefined handling
+  const rawOverrideCfg = {
+    ...base,
+    inbox_overrides: {
+      'inst-raw-str': {
+        mode: 'custom',
+        inactivity_minutes: '40',
+        human_inactivity_minutes: '75',
+        apply_inactivity_to_human_replies: 'true'
+      },
+      'inst-raw-null': {
+        mode: 'custom',
+        inactivity_minutes: null,
+        human_inactivity_minutes: undefined
+      }
+    }
+  };
+  const resolvedStr = resolveEffectiveInboxAutoResolveConfig(rawOverrideCfg, 'inst-raw-str');
+  assert.equal(resolvedStr.inactivity_minutes, 40);
+  assert.equal(resolvedStr.human_inactivity_minutes, 75);
+  assert.equal(resolvedStr.apply_inactivity_to_human_replies, true);
+
+  const resolvedNull = resolveEffectiveInboxAutoResolveConfig(rawOverrideCfg, 'inst-raw-null');
+  assert.equal(resolvedNull.inactivity_minutes, 15);
+  assert.equal(resolvedNull.human_inactivity_minutes, 45);
 });
 
 test('formatTicketAutoResolveStatusBadge generates clear live status labels in full and compact modes', () => {
@@ -306,6 +398,16 @@ test('frontend integration wiring: Realtime conversation.resolved, right-pane au
     sidebarSrc.includes('title="Auto-Resolução (Tickets)"') &&
       sidebarSrc.includes("navigate('/settings/ticket-auto-resolve')"),
     'MainSidebar must include Auto-Resolução (Tickets) under Configurações'
+  );
+
+  const serviceSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/services/ticketAutoResolveService.ts'),
+    'utf8'
+  );
+  assert.ok(
+    serviceSrc.includes("headers['x-api-key']") &&
+      serviceSrc.includes('global_api_key'),
+    'ticketAutoResolveService must attach x-api-key fallback from global_api_key when Supabase Auth JWT is absent'
   );
 });
 

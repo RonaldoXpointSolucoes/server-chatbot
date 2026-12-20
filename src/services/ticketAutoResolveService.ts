@@ -45,10 +45,62 @@ export function resolveActiveTenantId(): string | null {
   return null;
 }
 
+const tenantApiKeyCache = new Map<string, string>();
+
 function resolveEngineBaseUrl(): string {
   const envUrl = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim();
   const activeUrl = getActiveEngineUrl()?.trim();
   return (envUrl || activeUrl || 'http://localhost:9000').replace(/\/+$/, '');
+}
+
+async function resolveTenantGlobalApiKey(tenantId: string): Promise<string | null> {
+  if (!tenantId) return null;
+
+  const storeTenant = useChatStore.getState().tenantInfo as any;
+  if (storeTenant?.id === tenantId && typeof storeTenant?.global_api_key === 'string') {
+    const key = storeTenant.global_api_key.trim();
+    if (key) {
+      tenantApiKeyCache.set(tenantId, key);
+      return key;
+    }
+  }
+
+  const cached = tenantApiKeyCache.get(tenantId);
+  if (cached) return cached;
+
+  try {
+    const { data: compPrimary } = await supabase
+      .from('companies')
+      .select('global_api_key')
+      .eq('id', tenantId)
+      .maybeSingle();
+    const primaryKey =
+      typeof compPrimary?.global_api_key === 'string' ? compPrimary.global_api_key.trim() : '';
+    if (primaryKey) {
+      tenantApiKeyCache.set(tenantId, primaryKey);
+      return primaryKey;
+    }
+  } catch {
+    // fallback to masterSupabase below
+  }
+
+  try {
+    const { data: compFallback } = await masterSupabase
+      .from('companies')
+      .select('global_api_key')
+      .eq('id', tenantId)
+      .maybeSingle();
+    const fallbackKey =
+      typeof compFallback?.global_api_key === 'string' ? compFallback.global_api_key.trim() : '';
+    if (fallbackKey) {
+      tenantApiKeyCache.set(tenantId, fallbackKey);
+      return fallbackKey;
+    }
+  } catch {
+    // ignore transient lookup failure
+  }
+
+  return null;
 }
 
 async function buildEngineAuthHeaders(tenantId: string): Promise<Record<string, string>> {
@@ -56,15 +108,24 @@ async function buildEngineAuthHeaders(tenantId: string): Promise<Record<string, 
     'Content-Type': 'application/json',
     'x-tenant-id': tenantId
   };
+  let token: string | null = null;
   try {
     const { data } = await supabase.auth.getSession();
-    const token = data?.session?.access_token;
+    token = data?.session?.access_token || null;
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
     }
   } catch {
-    // fallback relies on x-tenant-id when session fetch fails transiently
+    // fallback relies on x-api-key + x-tenant-id when Supabase Auth JWT is absent
   }
+
+  if (!token) {
+    const tenantApiKey = await resolveTenantGlobalApiKey(tenantId);
+    if (tenantApiKey) {
+      headers['x-api-key'] = tenantApiKey;
+    }
+  }
+
   return headers;
 }
 
@@ -81,7 +142,7 @@ export async function loadTicketAutoResolveContext(
   const [{ data: compPrimary }, { data: instRowsPrimary }] = await Promise.all([
     supabase
       .from('companies')
-      .select('id, name, settings')
+      .select('id, name, settings, global_api_key')
       .eq('id', tenantId)
       .maybeSingle(),
     supabase
@@ -95,10 +156,14 @@ export async function loadTicketAutoResolveContext(
   if (!companyRow) {
     const { data: compFallback } = await masterSupabase
       .from('companies')
-      .select('id, name, settings')
+      .select('id, name, settings, global_api_key')
       .eq('id', tenantId)
       .maybeSingle();
     companyRow = compFallback;
+  }
+
+  if (typeof companyRow?.global_api_key === 'string' && companyRow.global_api_key.trim()) {
+    tenantApiKeyCache.set(tenantId, companyRow.global_api_key.trim());
   }
 
   let inboxRows: any[] | null = instRowsPrimary;
