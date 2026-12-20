@@ -22,7 +22,8 @@ import {
   createCompanyAndCardapioRouter
 } from '../src/api-gateway/company-and-cardapio-routes.js';
 import {
-  XPOINT_MASTER_TENANT_ID
+  XPOINT_MASTER_TENANT_ID,
+  createRequireTenantMiddleware
 } from '../src/api-gateway/auth-guard.js';
 import {
   executeCrmCopilotInteraction,
@@ -1217,4 +1218,91 @@ test('9. Adversarial Seam 2, Seam 3 & Seam 4 Regression Guards: VITE_EVOLUTION_G
   assert.equal(offlineRead.waPlatform, 'android');
   assert.equal(offlineRead.isBusinessAccount, false);
   assert.equal('error' in offlineRead, false);
+});
+
+test('10. requireTenant on /api/v1/instances/:instanceId/* accepts per-instance api_key AND own-company global_api_key in apikey/x-api-key while rejecting cross-tenant or invalid apikey with 401', async (t) => {
+  const tenantA = '9057ca36-0b29-4fe5-89fb-be5e13387030';
+  const tenantB = '22222222-3333-4444-8555-666666666666';
+  const instA = 'bbf0e8d4-d9e5-4eb9-934a-dd76f09e29aa';
+
+  const db = createMockSupabase({
+    companies: [
+      { id: tenantA, name: 'Burguer Plus', global_api_key: 'company-global-key-a', settings: {} },
+      { id: tenantB, name: 'Outra Empresa', global_api_key: 'company-global-key-b', settings: {} }
+    ],
+    whatsapp_instances: [
+      {
+        id: instA,
+        tenant_id: tenantA,
+        display_name: 'iPhone',
+        api_key: 'per-instance-unique-key-a'
+      }
+    ]
+  });
+
+  const app = express();
+  app.use(express.json());
+  const requireTenant = createRequireTenantMiddleware({ supabaseClient: db, cache: new Map() });
+  app.post('/api/v1/instances/:instanceId/invoke', requireTenant, (req, res) => {
+    res.json({ ok: true, instanceId: req.params.instanceId, tenantId: req.tenantId });
+  });
+
+  const baseUrl = await startTestApp(t, app);
+
+  // A) Per-instance `whatsapp_instances.api_key` in `apikey` -> 200 OK
+  const resInstKey = await fetch(`${baseUrl}/api/v1/instances/${instA}/invoke`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', apikey: 'per-instance-unique-key-a' },
+    body: JSON.stringify({ method: 'getBusinessProfile' })
+  });
+  assert.equal(resInstKey.status, 200);
+
+  // B) Own-company `companies.global_api_key` sent in BOTH `apikey` and `x-api-key` (different from `inst.api_key`!) -> 200 OK
+  const resCompanyKeyInApikey = await fetch(`${baseUrl}/api/v1/instances/${instA}/invoke`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-tenant-id': tenantA,
+      'x-api-key': 'company-global-key-a',
+      apikey: 'company-global-key-a'
+    },
+    body: JSON.stringify({ method: 'getBusinessProfile' })
+  });
+  assert.equal(resCompanyKeyInApikey.status, 200);
+
+  // C) External integrator sending own-company `companies.global_api_key` in `apikey` even without `x-tenant-id` -> 200 OK
+  const resExternalCompanyKey = await fetch(`${baseUrl}/api/v1/instances/${instA}/invoke`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: 'company-global-key-a'
+    },
+    body: JSON.stringify({ method: 'getBusinessProfile' })
+  });
+  assert.equal(resExternalCompanyKey.status, 200);
+
+  // D) Cross-tenant `companies.global_api_key` (Tenant B key against Tenant A instance, even with spoofed `x-tenant-id: tenantA`) -> 401
+  const resCrossTenantKey = await fetch(`${baseUrl}/api/v1/instances/${instA}/invoke`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-tenant-id': tenantA,
+      apikey: 'company-global-key-b',
+      'x-api-key': 'company-global-key-b'
+    },
+    body: JSON.stringify({ method: 'getBusinessProfile' })
+  });
+  assert.equal(resCrossTenantKey.status, 401);
+
+  // E) Invalid/random `apikey` with `x-tenant-id: tenantA` -> 401
+  const resInvalidKey = await fetch(`${baseUrl}/api/v1/instances/${instA}/invoke`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-tenant-id': tenantA,
+      apikey: 'completely-wrong-key'
+    },
+    body: JSON.stringify({ method: 'getBusinessProfile' })
+  });
+  assert.equal(resInvalidKey.status, 401);
 });

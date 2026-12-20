@@ -12,6 +12,7 @@ import {
     handleUpdateBusinessProfileInvoke,
     isXmppBusinessForbiddenError
 } from './business-profile-helper.js';
+import { createRequireTenantMiddleware } from './auth-guard.js';
 import { sessionConnectionDiagnostics, hasPairedCreds } from '../session-manager/socket-state.js';
 import { forwardInternalInstanceRequest, forwardInternalMultipartRequest } from './external-message-routing.js';
 import AutomationWorker from '../automation-worker/agent.js';
@@ -46,81 +47,11 @@ const connectionSnapshot = instanceId => sessionConnectionDiagnostics(sessionMan
 const instanceAuthCache = new BoundedMap(2000);
 const INSTANCE_AUTH_CACHE_TTL_MS = 120 * 1000;
 
-const requireTenant = async (req, res, next) => {
-    const tenantId = req.headers['x-tenant-id'];
-    const apiKey = req.headers['apikey'];
-    const configuredMasterKeys = [
-        process.env.VITE_EVOLUTION_GLOBAL_API_KEY,
-        process.env.INTERNAL_MASTER_API_KEY,
-        process.env.SUPABASE_SERVICE_ROLE_KEY
-    ].filter(Boolean);
-    const isMasterKey = Boolean(apiKey && configuredMasterKeys.includes(apiKey));
-    const isLegacyTenantKey = apiKey === 'chatboot-secret-key' || apiKey === '356c087d9-4073-4ceb-986a-09083992518c';
-
-    const instanceId = req.params.instanceId;
-    if (instanceId) {
-        const now = Date.now();
-        const cachedEntry = instanceAuthCache.get(instanceId);
-        let data = (cachedEntry && (now - cachedEntry.ts < INSTANCE_AUTH_CACHE_TTL_MS)) ? cachedEntry.data : null;
-        let error = null;
-
-        if (!data) {
-            const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(instanceId);
-            let query = supabase
-                .from('whatsapp_instances')
-                .select('id, api_key, tenant_id, display_name');
-
-            if (isUuid) {
-                query = query.eq('id', instanceId);
-            } else {
-                query = query.or(`display_name.eq.${instanceId},whatsapp_name.eq.${instanceId}`);
-            }
-
-            const queryRes = await query.limit(1).maybeSingle();
-            data = queryRes.data;
-            error = queryRes.error;
-
-            if (data && !error) {
-                const entry = { data, ts: now };
-                instanceAuthCache.set(instanceId, entry);
-                if (data.id) instanceAuthCache.set(data.id, entry);
-                if (data.display_name) instanceAuthCache.set(data.display_name, entry);
-            }
-        }
-            
-        if (error || !data) {
-            if (req.body?.method === 'sendPresenceUpdate') {
-                return res.status(200).json({ ok: false, skipped: true, message: 'Instance not active for presence update' });
-            }
-            return res.status(404).json({ error: 'Instance not found or unauthorized' });
-        }
-
-        const isStandalone = !data.tenant_id || data.tenant_id === '00000000-0000-0000-0000-000000000000';
-        const hasValidInstanceApiKey = Boolean(apiKey && data.api_key && data.api_key === apiKey);
-        const matchesTenant = Boolean(tenantId && data.tenant_id === tenantId);
-
-        if (!isMasterKey && !hasValidInstanceApiKey && !isStandalone && !matchesTenant) {
-            if (req.body?.method === 'sendPresenceUpdate') {
-                return res.status(200).json({ ok: false, skipped: true, message: 'Presence update ignored across tenant boundary' });
-            }
-            return res.status(404).json({ error: 'Instance not found or unauthorized' });
-        }
-
-        req.params.instanceId = data.id;
-        req.tenantId = data.tenant_id || tenantId || (isStandalone ? '00000000-0000-0000-0000-000000000000' : '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21');
-
-        // Se a chamada enviar a chave API (integração externa), valida com a api_key da instância.
-        if (apiKey && data.api_key) {
-             const allowLegacyScoped = isLegacyTenantKey && (matchesTenant || isStandalone);
-             if (data.api_key !== apiKey && !isMasterKey && !allowLegacyScoped) return res.status(401).json({ error: 'Invalid API Key provided for this instance' });
-        }
-    } else {
-        if (!tenantId && !isMasterKey) return res.status(400).json({ error: 'x-tenant-id header missing' });
-        req.tenantId = tenantId || '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21';
-    }
-
-    next();
-};
+const requireTenant = createRequireTenantMiddleware({
+    supabaseClient: supabase,
+    cache: instanceAuthCache,
+    cacheTtlMs: INSTANCE_AUTH_CACHE_TTL_MS
+});
 
 router.post('/instances/:instanceId/connect', requireTenant, async (req, res) => {
     const { instanceId } = req.params;

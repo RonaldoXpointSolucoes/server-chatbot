@@ -478,3 +478,132 @@ export function redactCompanyRecordForClient(company) {
   }
   return safeCompany;
 }
+
+/**
+ * Factory for `instances.js` `requireTenant` middleware with defense-in-depth support for both
+ * per-instance `whatsapp_instances.api_key` AND tenant/superadmin credentials (`verifyTenantOrAdminRequest`)
+ * when callers send `companies.global_api_key` / `evolution_api_key` in `apikey` or `x-api-key`.
+ */
+export function createRequireTenantMiddleware({
+  supabaseClient = defaultSupabase,
+  cache = new Map(),
+  cacheTtlMs = 120 * 1000
+} = {}) {
+  return async function requireTenant(req, res, next) {
+    const tenantId = req.headers['x-tenant-id'];
+    const apiKey = req.headers['apikey'];
+    const isMasterKey = isMasterServerKey(apiKey);
+    const isLegacyTenantKey =
+      apiKey === 'chatboot-secret-key' ||
+      apiKey === '356c087d9-4073-4ceb-986a-09083992518c' ||
+      Boolean(
+        process.env.VITE_EVOLUTION_GLOBAL_API_KEY &&
+          apiKey === process.env.VITE_EVOLUTION_GLOBAL_API_KEY
+      );
+
+    const instanceId = req.params.instanceId;
+    if (instanceId) {
+      const now = Date.now();
+      const cachedEntry = cache.get(instanceId);
+      let data = cachedEntry && now - cachedEntry.ts < cacheTtlMs ? cachedEntry.data : null;
+      let error = null;
+
+      if (!data) {
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+          instanceId
+        );
+        let query = supabaseClient
+          .from('whatsapp_instances')
+          .select('id, api_key, tenant_id, display_name');
+
+        if (isUuid) {
+          query = query.eq('id', instanceId);
+        } else {
+          query = query.or(`display_name.eq.${instanceId},whatsapp_name.eq.${instanceId}`);
+        }
+
+        const queryRes = await query.limit(1).maybeSingle();
+        data = queryRes.data;
+        error = queryRes.error;
+
+        if (data && !error) {
+          const entry = { data, ts: now };
+          cache.set(instanceId, entry);
+          if (data.id) cache.set(data.id, entry);
+          if (data.display_name) cache.set(data.display_name, entry);
+        }
+      }
+
+      if (error || !data) {
+        if (req.body?.method === 'sendPresenceUpdate') {
+          return res
+            .status(200)
+            .json({ ok: false, skipped: true, message: 'Instance not active for presence update' });
+        }
+        return res.status(404).json({ error: 'Instance not found or unauthorized' });
+      }
+
+      const isStandalone =
+        !data.tenant_id || data.tenant_id === '00000000-0000-0000-0000-000000000000';
+      const hasValidInstanceApiKey = Boolean(apiKey && data.api_key && data.api_key === apiKey);
+      const matchesTenant = Boolean(tenantId && data.tenant_id === tenantId);
+
+      let verifiedByTenantAuth = false;
+      const checkTenantOrAdminAuth = async () => {
+        if (verifiedByTenantAuth) return true;
+        if (isStandalone || !data.tenant_id) return false;
+        try {
+          await verifyTenantOrAdminRequest({
+            req,
+            targetTenantId: data.tenant_id,
+            supabaseClient
+          });
+          verifiedByTenantAuth = true;
+          return true;
+        } catch (_) {
+          return false;
+        }
+      };
+
+      if (!isMasterKey && !hasValidInstanceApiKey && !isStandalone && !matchesTenant) {
+        const authorizedByTenantKeyOrJwt = await checkTenantOrAdminAuth();
+        if (!authorizedByTenantKeyOrJwt) {
+          if (req.body?.method === 'sendPresenceUpdate') {
+            return res.status(200).json({
+              ok: false,
+              skipped: true,
+              message: 'Presence update ignored across tenant boundary'
+            });
+          }
+          return res.status(404).json({ error: 'Instance not found or unauthorized' });
+        }
+      }
+
+      req.params.instanceId = data.id;
+      req.tenantId =
+        data.tenant_id ||
+        tenantId ||
+        (isStandalone
+          ? '00000000-0000-0000-0000-000000000000'
+          : XPOINT_MASTER_TENANT_ID);
+
+      // Se a chamada enviar `apikey`, aceita `whatsapp_instances.api_key` OU credencial autenticada do tenant dono (`companies.global_api_key` / `evolution_api_key` / JWT).
+      if (apiKey && data.api_key) {
+        const allowLegacyScoped = isLegacyTenantKey && (matchesTenant || isStandalone);
+        if (data.api_key !== apiKey && !isMasterKey && !allowLegacyScoped) {
+          const authorizedByTenantKeyOrJwt = await checkTenantOrAdminAuth();
+          if (!authorizedByTenantKeyOrJwt) {
+            return res.status(401).json({ error: 'Invalid API Key provided for this instance' });
+          }
+        }
+      }
+    } else {
+      if (!tenantId && !isMasterKey) {
+        return res.status(400).json({ error: 'x-tenant-id header missing' });
+      }
+      req.tenantId = tenantId || XPOINT_MASTER_TENANT_ID;
+    }
+
+    return next();
+  };
+}
