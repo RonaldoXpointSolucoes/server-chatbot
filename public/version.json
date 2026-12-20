@@ -1,5 +1,5 @@
 {
-  "version": "8.9.7",
-  "buildDate": "2026-12-19T19:58:07.766Z",
-  "summary": "Menu Flutuante de Avisos Sonoros 2.0 (Portal sem sobreposição + Bottom Sheet Mobile + Modo Claro/Escuro), Continuidade Inteligente de Contexto no Mesmo Dia Pós-Resolvido, Leitura de Mensagens Citadas do WhatsApp, Adiantamento para Consumo no Salão e Resiliência Anti-Silêncio contra Timeouts Transientes do Supabase / Servidor v8.6.8 (v8.9.7)"
+  "version": "8.9.8",
+  "buildDate": "2026-12-20T11:45:20.980Z",
+  "summary": "Link Público Pix em 1 Toque (/pix/:code) com Abertura de Banco Android e QR Code, Política Zero-CPF (LGPD), Guardião Automático de Fechamento da Cozinha (2 Camadas), Comando Direto ao Cliente via Copiloto CRM (NOTIFY_CUSTOMER), Deduplicação Multi-Conta DataDivas PDV e Correção do Banner de Busca / Servidor v8.7.0 (v8.9.8)"
 }

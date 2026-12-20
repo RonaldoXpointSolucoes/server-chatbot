@@ -712,6 +712,190 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '8.9.8',
+    date: '20/12/2026',
+    summary:
+      'Link Público Pix em 1 Toque (/pix/:code) com Abertura de Banco Android e QR Code, Política Zero-CPF (LGPD), Guardião Automático de Fechamento da Cozinha (2 Camadas), Comando Direto ao Cliente via Copiloto CRM (NOTIFY_CUSTOMER), Deduplicação Multi-Conta DataDivas PDV e Correção do Banner de Busca / Servidor v8.7.0 (v8.9.8)',
+    notes: [
+      {
+        id: 'v8-9-8-public-one-click-pix-checkout',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Link Público de Pagamento Pix em 1 Toque (/pix/:code) + Abrir Aplicativo do Banco (Android) & QR Code',
+        description:
+          'Página fintech dedicada sem login (/pix/:code) enviada automaticamente junto com a cobrança Pix no WhatsApp: permite copiar o código EMV validado por CRC16 em 1 toque, abrir diretamente os 10 principais bancos no Android (Nubank, Itaú, Bradesco, Santander, Banco do Brasil, Inter, PicPay, Mercado Pago, Caixa e C6 Bank), escanear QR Code na tela ou copiar a Chave Pix fallback configurada pela loja.',
+        guide: {
+          moduleGroup: 'chat-bubble',
+          moduleLabel: 'Checkout Público Pix (/pix/:code) & Bolhas do Chat (/chat)',
+          purpose:
+            'Eliminar erros ao copiar códigos Pix longos no WhatsApp e acelerar a conversão do pagamento com página pública rápida sem login, cópia validada por CRC16 em 1 toque, atalho direto para o app do banco no Android, QR Code escaneável e contingência de Chave Pix da loja.',
+          whereToAccess: [
+            '1. Automático no WhatsApp do cliente: ao escolher Pix, a IA gera o pedido e envia o link curto /pix/:code junto com o código Copia e Cola',
+            '2. No Chat ao Vivo (/chat): toda mensagem contendo código Pix EMV (000201...) exibe o bloco visual "Pix Copia e Cola" com botão de cópia em 1 clique',
+            '3. Chave Pix Fallback opcional: Menu Lateral ➔ Robôs de IA (/bots) ➔ Editar Robô ➔ Seção GastroFood / Pagamento Pix'
+          ],
+          howToTest: [
+            '1. Simule um pedido com pagamento via Pix no WhatsApp da loja (sem precisar informar CPF) e abra o link /pix/:code enviado pela IA.',
+            '2. Clique em "Copiar Código Pix" para validar o feedback instantâneo "Copiado!" com integridade CRC16 verificada e confira o QR Code gerado na tela.',
+            '3. Em um celular Android, toque em "Abrir aplicativo do banco" e escolha seu banco para ir direto ao pagamento.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Pagamento Pix 1-Toque (/pix/:code) & Card Pix no Chat (/chat)',
+            contextElements: ['📱 QR Code Pix', '🏦 Abrir App do Banco (10 Bancos)', '🔑 Chave Pix Fallback'],
+            targetButtonLabel: '📋 Copiar Código Pix (1 Toque)',
+            targetButtonPosition:
+              'Botão principal esmeralda no topo da página pública /pix/:code e no bloco Pix Copia e Cola dentro da conversa em /chat',
+            visualPreviewVariant: 'chat-order-cart'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v8-9-8-kitchen-closing-guard-two-layer',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title:
+          'Guardião Automático de Fechamento Próximo da Cozinha (2 Camadas Multi-Tenant)',
+        description:
+          'Monitora automaticamente o horário real de encerramento de cada restaurante (GastroFood BnuHorarioAtendimento ou horarios_estrutura do Tenant em America/Sao_Paulo). Nos 30 minutos finais do turno, injeta aviso natural de fechamento próximo nas respostas da IA (Camada 1) e dispara um lembrete único de "última chamada" para pedidos em montagem parados (Camada 2) com 8 travas rígidas anti-spam.',
+        guide: {
+          moduleGroup: 'baileys-hub-business',
+          moduleLabel: 'Motor Multi-Tenant de Horários • IA & Fechamento de Turno',
+          purpose:
+            'Evitar frustração de clientes montando carrinho nos minutos finais do expediente, avisando de forma educada sobre o horário limite da cozinha e enviando no máximo 1 lembrete seguro para quem deixou pedido pendente perto de fechar.',
+          whereToAccess: [
+            '1. Ativação 100% automática por empresa com base nos turnos ativos do GastroFood (BnuHorarioAtendimento) ou nos horários cadastrados da unidade',
+            '2. Para consultar/ajustar horários comerciais no painel: Topo do Chat (/chat) ➔ Botão "⚡ Baileys v7" ➔ 2ª Aba "🏪 Perfil Business"',
+            '3. No Chat ao Vivo (/chat), acompanhe os avisos automáticos nas conversas ativas durante os 30 minutos finais do expediente'
+          ],
+          howToTest: [
+            '1. Nos 30 minutos anteriores ao fechamento do turno da loja, envie uma mensagem iniciando ou alterando um pedido no WhatsApp.',
+            '2. Confirme que a IA responde normalmente e acrescenta o aviso amigável informando quantos minutos restam até o encerramento da cozinha.',
+            '3. Caso o cliente pare no meio da montagem nos 25 a 5 minutos finais (sem pedido já confirmado e sem pausa humana), verifique o envio único do lembrete de última chamada.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) & Central Baileys v7 ➔ Horários de Atendimento',
+            contextElements: ['🕒 Janela <= 30 min', '🛡️ 8 Travas Anti-Spam', '🏪 Turno Multi-Tenant'],
+            targetButtonLabel: '⏰ Guardião de Fechamento Ativo',
+            targetButtonPosition:
+              'Atuação automática nas respostas da IA em /chat nos 30 minutos finais do turno configurado por restaurante',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Conferir Perfil & Horários no Hub',
+            openBaileysHubTab: 'business'
+          }
+        }
+      },
+      {
+        id: 'v8-9-8-crm-copilot-notify-customer',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Comando Direto ao Cliente via Copiloto na Anotação CRM (NOTIFY_CUSTOMER)',
+        description:
+          'Na aba interna "✏️ Anotação CRM", o operador agora pode pedir diretamente ao Copiloto Luna IA para avisar ou orientar o cliente no WhatsApp (ex: "avise o cliente que encerramos às 22:45 e pergunte se deseja fechar o pedido"). A Luna redige e envia a mensagem natural ao cliente mesmo quando a última mensagem da conversa já foi da IA, registrando confirmação auditável na nota interna sem vazar regras internas.',
+        guide: {
+          moduleGroup: 'chat-composer',
+          moduleLabel: 'Chat ao Vivo • Aba Anotação CRM ➔ Copiloto Luna IA',
+          purpose:
+            'Permitir que o atendente comande a Luna IA por texto ou voz na Anotação CRM para enviar avisos operacionais personalizados ao cliente (fechamento próximo, item em falta, ajuste de entrega) mantendo o tom natural da assistente.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) ➔ Abra a conversa do cliente',
+            '2. Na caixa de digitação inferior, selecione a aba amarela "✏️ Anotação CRM"',
+            '3. Ative "🤖 Falar c/ Luna IA" (ou grave em "🎤 Áudio IA") e escreva o comando explícito (ex: "avise o cliente que a cozinha fecha às 22:45")'
+          ],
+          howToTest: [
+            '1. Abra uma conversa de teste em /chat (mesmo que a última mensagem tenha sido enviada pela IA) e mude para a aba "✏️ Anotação CRM".',
+            '2. Com "🤖 Falar c/ Luna IA" ativo, digite: "avise o cliente que hoje encerramos às 22:45 e pergunte se podemos confirmar o pedido" e envie.',
+            '3. Verifique que a Luna enviou a mensagem polida ao WhatsApp do cliente e registrou o card interno de confirmação na Anotação CRM.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Aba Interna "✏️ Anotação CRM"',
+            contextElements: ['✏️ Anotação CRM', '🧠 Ensinar Regra (RAG)', '🧾 Lançar Pedido', '▶️ Continuar IA'],
+            targetButtonLabel: '🤖 Falar c/ Luna IA (Avisar Cliente)',
+            targetButtonPosition:
+              'Barra superior do compositor de mensagens ao selecionar a aba "✏️ Anotação CRM" em /chat',
+            visualPreviewVariant: 'chat-header-modify'
+          },
+          quickAction: {
+            label: 'Abrir Chat (Testar Copiloto CRM)',
+            route: '/chat',
+            chatAction: 'highlight-composer'
+          }
+        }
+      },
+      {
+        id: 'v8-9-8-zero-cpf-lgpd-policy',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Política Inviolável Zero-CPF (LGPD) em Todos os Fluxos de Pedido e Pix Online',
+        description:
+          'Geração imediata do pedido e da cobrança Pix Online no mesmo turno da escolha de pagamento sem jamais solicitar, validar ou persistir CPF do cliente no WhatsApp, no prompt da IA ou no payload do GastroFood, reduzindo atrito na venda e garantindo conformidade LGPD.'
+      },
+      {
+        id: 'v8-9-8-datadivas-codigo-dedup-multi-account',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Vínculo Automático de Codigo (CdCliente) & Deduplicação Multi-Conta no DataDivas PDV',
+        description:
+          'Preserva e sincroniza automaticamente o código local do cliente no PDV (Codigo / CdCliente do BnuUsuario) no envio do pedido ao GastroFood e unifica o histórico quando o mesmo telefone possui múltiplos cadastros, garantindo que o cupom impresso na cozinha exiba a contagem real de pedidos do cliente.'
+      },
+      {
+        id: 'v8-9-8-pix-chat-block-fallback-settings',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
+        title:
+          'Bloco Visual Pix Copia e Cola no Chat + Campos Opcionais de Chave Pix Fallback nas Configurações',
+        description:
+          'Mensagens com código Pix EMV agora renderizam um card dedicado com fonte monoespaçada e cópia em 1 clique no ChatDashboard, acompanhado de novos campos opcionais nas configurações do robô (Tipo de Chave, Chave Pix, Recebedor e Cidade) para geração de Pix estático BCB e fallback na página pública /pix/:code.'
+      },
+      {
+        id: 'v8-9-8-emv-pix-anti-corruption-shield',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Blindagem Anti-Corrupção de Código Pix EMV (000201...) no Normalizador de Links',
+        description:
+          'Impede que o normalizador de URLs de saída injete indevidamente https:// dentro do domínio do PSP (ex: BCB.PIX / spi.psp.com) em payloads Pix EMV (000201...), preservando 100% do comprimento TLV e a assinatura CRC16 para aceitação imediata em todos os bancos.'
+      },
+      {
+        id: 'v8-9-8-chat-search-sticky-banner-fix',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Correção do Banner Preso "Mensagem encontrada em..." no ChatDashboard',
+        description:
+          'Elimina o reaparecimento indevido do banner azul de busca ao trocar de conversa com a pesquisa vazia, exclui logs internos de auditoria/sistema dos resultados de busca textual e garante fechamento definitivo ao clicar no ✕, em "Ver na conversa" ou pressionar Escape.'
+      },
+      {
+        id: 'v8-9-8-crm-copilot-eligible-bots-crash-fix',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Correção HTTP 500 "(eligibleBots || []).filter is not a function" no Copiloto CRM',
+        description:
+          'Corrigida a assinatura de chamada de selectTenantBotForInstance no controlador do Copiloto CRM (api.js) e adicionada guarda defensiva Array.isArray(eligibleBots), eliminando o erro HTTP 500 ao acionar a Luna IA em Anotação CRM.'
+      }
+    ]
+  },
+  {
     version: '8.9.7',
     date: '2026-12-19',
     summary:
