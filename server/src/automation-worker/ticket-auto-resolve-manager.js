@@ -193,24 +193,41 @@ export function buildAutoResolveSystemMessageText({
   return `✅ Resolvido por Automação (${mins}m sem retorno) dia ${formattedDate}`;
 }
 
+const B2B_COMPANY_NAME_SIGNAL_REGEX =
+  /\b(?:x-?point|solu[çc][õo]es|tecnologia|sistemas?|software|erp|consultoria|ag[êe]ncia|contabilidade|advocacia|cl[íi]nica|imobili[áa]ria|engenharia|b2b|corporativ[oa]|atacado|ind[úu]stria|automa[çc][ãa]o)\b/i;
+
 /**
  * Resolves effective tenant + per-inbox `ticket_auto_resolve` configuration with domain-aware defaults:
- * - Food / Delivery tenants: `inactivity_minutes = 15`, `preset = 'fast_food'`
- * - B2B / Non-Food tenants (e.g. X-Point Soluções): `inactivity_minutes = 60`, `preset = 'b2b_commercial'`
+ * - Food / Delivery tenants: `inactivity_minutes = 15`, `preset = 'fast_food'`, `resolve_on_pdv_order_completed = true`
+ * - B2B / Non-Food tenants (e.g. X-Point Soluções): `inactivity_minutes = 60`, `preset = 'b2b_commercial'`, `resolve_on_pdv_order_completed = false`
  */
 export function resolveEffectiveTicketAutoResolveConfig(
   companySettings = {},
   instanceId = null,
-  domainCaps = null
+  domainCaps = null,
+  companyName = ''
 ) {
   const cs = companySettings && typeof companySettings === 'object' ? companySettings : {};
   const caps = domainCaps || resolveBotDomainCapabilities({ companySettings: cs });
 
   const siteSignal = String(cs.siteUrl || cs.documentationLink || cs.totem_site_url || '');
+  const nameSignal = [
+    companyName,
+    caps?.companyName,
+    cs.corporateName,
+    cs.fantasyName,
+    cs.companyName,
+    cs.name
+  ]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .join(' ');
+  const hasFoodSignals = Boolean(caps?.hasFoodTenantSignals || cs.gfood_store_id);
+
   const isB2bDomain = Boolean(
     caps?.allowTotemProTools ||
       caps?.isExplicitNonFoodCategory ||
-      /xpointsolucoes/i.test(siteSignal)
+      /xpointsolucoes|totem\.xpoint/i.test(siteSignal) ||
+      (!hasFoodSignals && nameSignal && B2B_COMPANY_NAME_SIGNAL_REGEX.test(nameSignal))
   );
 
   const defaultPreset = isB2bDomain ? 'b2b_commercial' : 'fast_food';
@@ -232,6 +249,7 @@ export function resolveEffectiveTicketAutoResolveConfig(
       : defaultInactivityMinutes;
 
   const presetDefaultInactivityEnabled = preset === 'topic_only' ? false : true;
+  const presetDefaultResolveOnPdvCompleted = preset === 'b2b_commercial' ? false : true;
 
   const inboxOverrides =
     raw.inbox_overrides && typeof raw.inbox_overrides === 'object' && !Array.isArray(raw.inbox_overrides)
@@ -250,7 +268,7 @@ export function resolveEffectiveTicketAutoResolveConfig(
     resolve_on_pdv_order_completed:
       typeof raw.resolve_on_pdv_order_completed === 'boolean'
         ? raw.resolve_on_pdv_order_completed
-        : true,
+        : presetDefaultResolveOnPdvCompleted,
     inactivity_enabled:
       typeof raw.inactivity_enabled === 'boolean'
         ? raw.inactivity_enabled
@@ -261,7 +279,7 @@ export function resolveEffectiveTicketAutoResolveConfig(
         ? raw.apply_inactivity_to_human_replies
         : false,
     human_inactivity_minutes: clampInt(raw.human_inactivity_minutes, 45, 1, 1440),
-    pix_grace_minutes: clampInt(raw.pix_grace_minutes, 35, 1, 240),
+    pix_grace_minutes: clampInt(raw.pix_grace_minutes, 35, 1, 1440),
     protect_human_handoff:
       typeof raw.protect_human_handoff === 'boolean' ? raw.protect_human_handoff : true,
     protect_delivery_bridge:
@@ -644,6 +662,7 @@ export function evaluateAutoResolveEligibility({
   subRule = null,
   config = null,
   companySettings = {},
+  companyName = '',
   domainCaps = null,
   conversation = null,
   contact = null,
@@ -665,7 +684,8 @@ export function evaluateAutoResolveEligibility({
     resolveEffectiveTicketAutoResolveConfig(
       companySettings,
       conversation?.instance_id || contact?.instance_id || null,
-      domainCaps
+      domainCaps,
+      companyName
     );
 
   // GATE 1: Effective config `enabled` & specific rule toggle
@@ -1483,6 +1503,7 @@ export class TicketAutoResolveManager {
   async _getTenantContext(tenantId, { supabaseClient = null, forceRefresh = false } = {}) {
     if (!tenantId) {
       return {
+        companyName: '',
         companySettings: {},
         domainCaps: resolveBotDomainCapabilities({ companySettings: {} })
       };
@@ -1498,6 +1519,7 @@ export class TicketAutoResolveManager {
       }
     }
 
+    let companyName = '';
     let companySettings = {};
     try {
       const { data: comp } = await db
@@ -1506,6 +1528,9 @@ export class TicketAutoResolveManager {
         .eq('id', tenantId)
         .maybeSingle();
 
+      if (typeof comp?.name === 'string') {
+        companyName = comp.name.trim();
+      }
       if (comp?.settings && typeof comp.settings === 'object') {
         companySettings = comp.settings;
       }
@@ -1513,6 +1538,7 @@ export class TicketAutoResolveManager {
 
     const domainCaps = resolveBotDomainCapabilities({ companySettings });
     const ctx = {
+      companyName,
       companySettings,
       domainCaps,
       fetchedAt: Date.now()
@@ -1539,6 +1565,7 @@ export class TicketAutoResolveManager {
     outgoingBotReply = '',
     subRule = 'farewell_and_thanks',
     reasonLabel = 'Assunto finalizado',
+    companyName = '',
     companySettings = null,
     domainCaps = null,
     turnCoordinator = null,
@@ -1580,6 +1607,7 @@ export class TicketAutoResolveManager {
 
         const tenantCtx = companySettings
           ? {
+              companyName: String(companyName || '').trim(),
               companySettings,
               domainCaps: domainCaps || resolveBotDomainCapabilities({ companySettings })
             }
@@ -1636,7 +1664,8 @@ export class TicketAutoResolveManager {
         const effConfig = resolveEffectiveTicketAutoResolveConfig(
           tenantCtx.companySettings,
           conv.instance_id || instanceId,
-          tenantCtx.domainCaps
+          tenantCtx.domainCaps,
+          tenantCtx.companyName
         );
 
         const eligibility = evaluateAutoResolveEligibility({
@@ -1759,7 +1788,8 @@ export class TicketAutoResolveManager {
       const effConfig = resolveEffectiveTicketAutoResolveConfig(
         tenantCtx.companySettings,
         conv.instance_id || instanceId,
-        tenantCtx.domainCaps
+        tenantCtx.domainCaps,
+        tenantCtx.companyName
       );
 
       const { data: dbMsgs } = await db
@@ -1926,7 +1956,8 @@ export class TicketAutoResolveManager {
         const cfg = resolveEffectiveTicketAutoResolveConfig(
           tenantCtx.companySettings,
           conv.instance_id,
-          tenantCtx.domainCaps
+          tenantCtx.domainCaps,
+          tenantCtx.companyName
         );
 
         if (!cfg.enabled || !cfg.inactivity_enabled) continue;
@@ -2118,7 +2149,8 @@ export class TicketAutoResolveManager {
       const cfg = resolveEffectiveTicketAutoResolveConfig(
         tenantCtx.companySettings,
         conv.instance_id,
-        tenantCtx.domainCaps
+        tenantCtx.domainCaps,
+        tenantCtx.companyName
       );
 
       if (!cfg.enabled) continue;

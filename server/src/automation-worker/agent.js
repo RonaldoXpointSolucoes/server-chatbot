@@ -3435,7 +3435,8 @@ class AutomationWorker {
                     const effResolveCfg = resolveEffectiveTicketAutoResolveConfig(
                         latestSessionCtx?.companySettings || {},
                         job.params.instanceId,
-                        latestSessionCtx?.domainCaps || null
+                        latestSessionCtx?.domainCaps || null,
+                        latestSessionCtx?.companyName || ''
                     );
 
                     if (effResolveCfg.enabled && effResolveCfg.topic_completion_enabled) {
@@ -3475,6 +3476,7 @@ class AutomationWorker {
                                 outgoingBotReply: deliveredReplyText,
                                 subRule: effectiveSubRule,
                                 reasonLabel: effectiveReasonLabel,
+                                companyName: latestSessionCtx?.companyName || '',
                                 companySettings: latestSessionCtx?.companySettings || null,
                                 domainCaps: latestSessionCtx?.domainCaps || null,
                                 turnCoordinator: this.turnCoordinator,
@@ -3509,6 +3511,7 @@ class AutomationWorker {
         let isClosed = false;
         let isOngoingSessionFlag = false;
         let hasGreetingFlag = false;
+        let sawTopicCompletedTagInSeparateTool = false;
         let activeMessageType = messageType || 'text';
         let isCourierOperationalMode = false;
         let courierOperationalBag = { courierDeliveries: [], storeDeliveries: [] };
@@ -4662,7 +4665,8 @@ class AutomationWorker {
             const effAutoResolvePromptCfg = resolveEffectiveTicketAutoResolveConfig(
                 companySettings,
                 instanceId,
-                domainCaps
+                domainCaps,
+                companyName
             );
             const autoResolveTopicDirective =
                 !isCourierOperationalMode &&
@@ -5445,10 +5449,22 @@ class AutomationWorker {
                             functionResult = data && data.length > 0 ? { agendamentos: data } : { agendamentos: [] };
                         }
                         else if (call.name === "Enviar_texto_separado") {
-                            if (sock) {
-                                await sock.sendMessage(jid, { text: call.args.texto }, { isBot: true, botName: botSettings?.name || 'Luna IA', botId: botSettings?.id });
+                            const sepTagStrip = stripAiTopicCompletedTag(call.args?.texto);
+                            if (
+                                sepTagStrip.hasTopicCompletedTag &&
+                                !isCourierOperationalMode &&
+                                !postDeliveryComplaintRes?.escalated
+                            ) {
+                                sawTopicCompletedTagInSeparateTool = true;
                             }
-                            functionResult = { status: "Mensagem enviada com sucesso" };
+                            if (sock && sepTagStrip.cleanText) {
+                                await sock.sendMessage(jid, { text: sepTagStrip.cleanText }, { isBot: true, botName: botSettings?.name || 'Luna IA', botId: botSettings?.id });
+                            }
+                            functionResult = {
+                                status: sepTagStrip.cleanText
+                                    ? "Mensagem enviada com sucesso"
+                                    : "Tag de conclusão processada sem texto adicional"
+                            };
                         }
                         else if (call.name === "Acionar_cliente_entrega_motoboy") {
                             const rt = await getRealtimeLazy();
@@ -8570,7 +8586,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
             const preFwTagStrip = stripAiTopicCompletedTag(finalResponseText);
             finalResponseText = preFwTagStrip.cleanText;
             let hasAiTopicCompletedTag = Boolean(
-                preFwTagStrip.hasTopicCompletedTag &&
+                (preFwTagStrip.hasTopicCompletedTag || sawTopicCompletedTagInSeparateTool) &&
                 !usedContingencyFallback &&
                 !isCourierOperationalMode &&
                 !postDeliveryComplaintRes?.escalated
@@ -8656,6 +8672,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                         toolExecutionHistory,
                         topicCompletedByAi: hasAiTopicCompletedTag,
                         isStoreClosed: Boolean(isClosed),
+                        companyName,
                         companySettings,
                         domainCaps,
                         activeSessionMsgs

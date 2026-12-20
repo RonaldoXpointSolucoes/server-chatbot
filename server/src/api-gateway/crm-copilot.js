@@ -18,6 +18,9 @@ import {
 import {
   fetchTenantGastrofoodGroupAvailability
 } from '../automation-worker/gastrofood-group-schedule.js';
+import {
+  stripAiTopicCompletedTag
+} from '../automation-worker/ticket-auto-resolve-manager.js';
 
 const COPILOT_DOC_TITLE = 'Regras Operacionais da Casa (Copiloto CRM)';
 const COPILOT_BOT_AUTHOR = '🤖 Luna Copiloto IA';
@@ -487,7 +490,7 @@ function convertThirdPersonClauseToSecondPerson(clause = '') {
  * Higieniza qualquer rascunho de mensagem ao cliente para garantir 0% de vazamento de jargão interno do CRM.
  */
 export function sanitizeCustomerOutreachReply(rawReply = '') {
-  let text = String(rawReply || '').trim();
+  let text = stripAiTopicCompletedTag(String(rawReply || '')).cleanText.trim();
   if (!text) return '';
 
   text = text
@@ -497,7 +500,7 @@ export function sanitizeCustomerOutreachReply(rawReply = '') {
     .replace(/\bconforme\s+(?:instru[çc][ãa]o|orienta[çc][ãa]o|solicita[çc][ãa]o)\s+interna[,:\s]*/gi, '')
     .trim();
 
-  return text;
+  return stripAiTopicCompletedTag(text).cleanText.trim();
 }
 
 /**
@@ -1111,7 +1114,8 @@ async function defaultResumePausedAttendance({
     }
   }
 
-  if (replyText && String(replyText).trim()) {
+  const strippedOutreachReply = stripAiTopicCompletedTag(String(replyText || '')).cleanText.trim();
+  if (strippedOutreachReply) {
     const sendFinalFn =
       deps.sendFinalResponse || ((params, text, opts) => worker.sendFinalResponse(params, text, opts));
 
@@ -1130,7 +1134,7 @@ async function defaultResumePausedAttendance({
         botDelay: deps.botDelay ?? 1,
         supabaseClient: supabase
       },
-      replyText,
+      strippedOutreachReply,
       {
         attribution,
         forceDeliverIfNotCancelled: true,
@@ -1144,7 +1148,9 @@ async function defaultResumePausedAttendance({
       }
     );
 
-    const cleanSentText = String(replyText).trim();
+    const cleanSentText = String(
+      sent?.cleanText ?? stripAiTopicCompletedTag(strippedOutreachReply).cleanText
+    ).trim();
     return {
       ok: true,
       unpaused: true,

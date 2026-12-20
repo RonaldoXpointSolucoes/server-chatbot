@@ -121,17 +121,19 @@ export async function verifyTicketAutoResolveTenantAccess({
       }
     } catch (_) {}
 
-    // 3. Check `tenant_users` membership / `allowed_companies`
+    // 3. Check `tenant_users` membership / `allowed_companies` (including 1-Click Google-linked `settings.google_email`)
     try {
       const { data: tuRows } = await supabaseClient
         .from('tenant_users')
-        .select('tenant_id, allowed_companies, user_id, email');
+        .select('tenant_id, allowed_companies, user_id, email, settings');
 
       const hasTuAccess = (tuRows || []).some((tu) => {
         if (!tu) return false;
+        const tuGoogleEmail = String(tu.settings?.google_email || '').trim().toLowerCase();
         const matchesUser =
           (userId && tu.user_id === userId) ||
-          (userEmail && String(tu.email || '').trim().toLowerCase() === userEmail);
+          (userEmail && String(tu.email || '').trim().toLowerCase() === userEmail) ||
+          (userEmail && tuGoogleEmail && tuGoogleEmail === userEmail);
         if (!matchesUser) return false;
         if (tu.tenant_id === tenantId) return true;
         return Array.isArray(tu.allowed_companies) && tu.allowed_companies.includes(tenantId);

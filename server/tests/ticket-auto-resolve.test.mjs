@@ -14,7 +14,15 @@ import {
   resolveConversationAutomatically
 } from '../src/automation-worker/ticket-auto-resolve-manager.js';
 
-import { createTicketAutoResolveRouter } from '../src/api-gateway/ticket-auto-resolve.js';
+import {
+  createTicketAutoResolveRouter,
+  verifyTicketAutoResolveTenantAccess
+} from '../src/api-gateway/ticket-auto-resolve.js';
+
+import {
+  sanitizeCustomerOutreachReply,
+  executeCrmCopilotInteraction
+} from '../src/api-gateway/crm-copilot.js';
 
 import {
   processPdvKdsLifecycleEvent,
@@ -1559,4 +1567,236 @@ test('6. AutomationWorker.generateResponse E2E: injects [[TICKET_CONCLUIDO]] dir
     );
   }
 });
+
+test('7. Adversarial Regressions (#91): Enviar_texto_separado tag stripping, CRM Copilot outreach tag stripping, pix_grace_minutes 1..1440, B2B companyName inference & tenant_users.settings.google_email auth', async (t) => {
+  // 7A. `Enviar_texto_separado` tool call inside `generateResponse` must NEVER send `[[TICKET_CONCLUIDO]]` over sock.sendMessage
+  // and must skip empty-after-strip tool sends while preserving `topicCompletedByAi`!
+  const originalGetGenAI = AutomationWorker.getGenAI;
+  let chatStep = 0;
+
+  AutomationWorker.getGenAI = () => ({
+    getGenerativeModel() {
+      const nextStepResponse = async () => {
+        chatStep += 1;
+        if (chatStep === 1) {
+          return {
+            response: {
+              candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'Enviar_texto_separado', args: { texto: 'Segue o link da nota fiscal! [[TICKET_CONCLUIDO]]' } } }] } }],
+              functionCalls: () => [
+                {
+                  name: 'Enviar_texto_separado',
+                  args: { texto: 'Segue o link da nota fiscal! [[TICKET_CONCLUIDO]]' }
+                },
+                {
+                  name: 'Enviar_texto_separado',
+                  args: { texto: '   [[TICKET_CONCLUÍDO]]   ' }
+                }
+              ],
+              text: () => ''
+            }
+          };
+        }
+        return {
+          response: {
+            candidates: [{ content: { role: 'model', parts: [{ text: 'Qualquer dúvida, conte conosco!' }] } }],
+            functionCalls: () => [],
+            text: () => 'Qualquer dúvida, conte conosco!'
+          }
+        };
+      };
+
+      return {
+        generateContent: nextStepResponse,
+        startChat() {
+          return {
+            sendMessage: nextStepResponse
+          };
+        }
+      };
+    }
+  });
+
+  t.after(() => {
+    AutomationWorker.getGenAI = originalGetGenAI;
+  });
+
+  const sentSeparateTexts = [];
+  const mockSock = {
+    ws: { isOpen: true, readyState: 1 },
+    user: { id: '5511947758860:1@s.whatsapp.net' },
+    async sendMessage(jid, payload) {
+      sentSeparateTexts.push({ jid, text: payload?.text });
+      return { key: { id: `SEP_${sentSeparateTexts.length}`, fromMe: true, remoteJid: jid } };
+    }
+  };
+
+  const mockSupabase = createStrictMockSupabase({
+    authTokens: {
+      'jwt-google-linked-operator': {
+        id: 'supa-google-uid-99',
+        email: 'operador.google1click@gmail.com'
+      }
+    },
+    companies: [
+      {
+        id: 'tenant-xpoint-unconfigured',
+        name: 'X-Point Soluções',
+        settings: {} // selectedCategory unset — must infer B2B from comp.name!
+      }
+    ],
+    tenant_users: [
+      {
+        id: 'tu-1',
+        tenant_id: 'tenant-xpoint-unconfigured',
+        user_id: 'legacy-uid-1',
+        email: 'operador@xpoint.com.br',
+        allowed_companies: ['tenant-xpoint-unconfigured'],
+        settings: {
+          google_email: 'Operador.Google1Click@gmail.com'
+        }
+      }
+    ],
+    contacts: [
+      {
+        id: 'cust-sep',
+        tenant_id: 'tenant-xpoint-unconfigured',
+        name: 'Cliente Fiscal',
+        phone: '5511966665555',
+        whatsapp_jid: '5511966665555@s.whatsapp.net',
+        bot_status: 'active',
+        customer_profile: {}
+      }
+    ],
+    conversations: [
+      {
+        id: 'conv-sep',
+        tenant_id: 'tenant-xpoint-unconfigured',
+        contact_id: 'cust-sep',
+        instance_id: 'inst-xp',
+        status: 'bot',
+        ai_paused: false
+      }
+    ]
+  });
+
+  let sepSessionCtx = null;
+  const finalReply = await AutomationWorker.generateResponse({
+    tenantId: 'tenant-xpoint-unconfigured',
+    instanceId: 'inst-xp',
+    conversationId: 'conv-sep',
+    contactId: 'cust-sep',
+    jid: '5511966665555@s.whatsapp.net',
+    textMessage: 'Obrigado pelo envio!',
+    botSettings: { id: 'bot-xp', name: 'Luna Comercial' },
+    sock: mockSock,
+    supabaseClient: mockSupabase,
+    realtimeClient: { publishInboxEvent: async () => true },
+    onSessionContext: (ctx) => {
+      sepSessionCtx = ctx;
+    }
+  });
+
+  assert.equal(
+    sentSeparateTexts.length,
+    1,
+    'Empty-after-strip Enviar_texto_separado call must be skipped cleanly'
+  );
+  assert.equal(sentSeparateTexts[0].text, 'Segue o link da nota fiscal!');
+  assert.equal(sentSeparateTexts[0].text.includes('TICKET_CONCLU'), false);
+  assert.equal(finalReply.includes('TICKET_CONCLU'), false);
+  assert.equal(
+    sepSessionCtx?.topicCompletedByAi,
+    true,
+    'Tag emitted in Enviar_texto_separado on valid customer turn must still signal topicCompletedByAi'
+  );
+
+  // 7B. CRM Copilot `sanitizeCustomerOutreachReply` & `executeCrmCopilotInteraction` tag stripping
+  assert.equal(
+    sanitizeCustomerOutreachReply('"[COPILOTO] Olá! Seu pedido já saiu 😊 [[TICKET_CONCLUIDO]]"'),
+    'Olá! Seu pedido já saiu 😊'
+  );
+  assert.equal(
+    sanitizeCustomerOutreachReply('Perfeito, encerramos por aqui! [[TICKET_CONCLUÍDO]]'),
+    'Perfeito, encerramos por aqui!'
+  );
+
+  const copilotSentTexts = [];
+  const copilotRes = await executeCrmCopilotInteraction({
+    supabase: mockSupabase,
+    tenantId: 'tenant-xpoint-unconfigured',
+    conversationId: 'conv-sep',
+    contactId: 'cust-sep',
+    instanceId: 'inst-xp',
+    operatorName: 'Ronaldo',
+    instructionText: 'Continue o atendimento avisando que está tudo certo',
+    deps: {
+      generateResponse: async () => 'Tudo certo por aqui, conte conosco! [[TICKET_CONCLUIDO]]',
+      sendFinalResponse: async (_params, text) => {
+        const stripped = stripAiTopicCompletedTag(text);
+        copilotSentTexts.push(stripped.cleanText);
+        return { sent: true, cleanText: stripped.cleanText };
+      }
+    }
+  });
+  assert.equal(copilotRes.ok, true);
+  assert.equal(copilotSentTexts.some((txt) => txt.includes('TICKET_CONCLU')), false);
+  const copilotNotesJson = JSON.stringify(copilotRes);
+  assert.equal(
+    copilotNotesJson.includes('TICKET_CONCLU'),
+    false,
+    'CRM Copilot response/preview/notes must never quote raw [[TICKET_CONCLUIDO]]'
+  );
+
+  // 7C. Config Parity: `pix_grace_minutes` clamps 1..1440, B2B companyName ("X-Point Soluções") infers `b2b_commercial` (`60m` + `resolve_on_pdv_order_completed: false`)
+  const pixGrace720 = resolveEffectiveTicketAutoResolveConfig({
+    ticket_auto_resolve: { pix_grace_minutes: 720 }
+  });
+  assert.equal(pixGrace720.pix_grace_minutes, 720);
+
+  const pixGraceOver = resolveEffectiveTicketAutoResolveConfig({
+    ticket_auto_resolve: { pix_grace_minutes: 2500 }
+  });
+  assert.equal(pixGraceOver.pix_grace_minutes, 1440);
+
+  const xpointByNameCfg = resolveEffectiveTicketAutoResolveConfig(
+    {},
+    'inst-xp',
+    null,
+    'X-Point Soluções'
+  );
+  assert.equal(xpointByNameCfg.preset, 'b2b_commercial');
+  assert.equal(xpointByNameCfg.inactivity_minutes, 60);
+  assert.equal(xpointByNameCfg.resolve_on_pdv_order_completed, false);
+
+  const mgr = new TicketAutoResolveManager({ supabase: mockSupabase });
+  const fetchedCtx = await mgr._getTenantContext('tenant-xpoint-unconfigured', {
+    supabaseClient: mockSupabase,
+    forceRefresh: true
+  });
+  assert.equal(fetchedCtx.companyName, 'X-Point Soluções');
+  const resolvedFromDbCtx = resolveEffectiveTicketAutoResolveConfig(
+    fetchedCtx.companySettings,
+    'inst-xp',
+    fetchedCtx.domainCaps,
+    fetchedCtx.companyName
+  );
+  assert.equal(resolvedFromDbCtx.preset, 'b2b_commercial');
+  assert.equal(resolvedFromDbCtx.inactivity_minutes, 60);
+  assert.equal(resolvedFromDbCtx.resolve_on_pdv_order_completed, false);
+  mgr.stop();
+
+  // 7D. 1-Click Google-linked `tenant_users.settings.google_email` authorization
+  const authCheck = await verifyTicketAutoResolveTenantAccess({
+    req: {
+      headers: {
+        authorization: 'Bearer jwt-google-linked-operator'
+      }
+    },
+    targetTenantId: 'tenant-xpoint-unconfigured',
+    supabaseClient: mockSupabase
+  });
+  assert.equal(authCheck.ok, true);
+  assert.equal(authCheck.authMethod, 'jwt-tenant-user');
+});
+
 
