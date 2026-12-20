@@ -4,7 +4,7 @@ import { pipeline } from '../embeddings/pipeline.js';
 import { AsyncLocalStorage } from 'async_hooks';
 import { getBrPhoneVariations, getCanonicalBrPhone } from '../event-processor/helpers.js';
 import { gastrofoodCache } from './gastrofood-cache.js';
-import { normalizeUrlsInText } from '../flow-runtime/url-helper.js';
+import { normalizeUrlsInText, maskPixEmvSpans } from '../flow-runtime/url-helper.js';
 import { decryptGeminiKey } from '../utils/geminiVault.js';
 import { BoundedMap, BoundedSet } from '../utils/boundedCache.js';
 import {
@@ -87,8 +87,15 @@ import {
 } from './gastrofood-order-firewall.js';
 import {
   buildGastrofoodPixPayload,
-  classifyGastrofoodPixError
+  classifyGastrofoodPixError,
+  sanitizePixEmvPayload,
+  parsePixEmvMetadata,
+  GLOBAL_ZERO_CPF_GUARDRAIL
 } from './pix-payment-helper.js';
+import {
+  createPixPaymentLink,
+  markPixPaymentLinksPaid
+} from '../pix/pix-link-service.js';
 import {
   resolveAndHydrateContactAddress,
   evaluateContactAddressStatus,
@@ -398,6 +405,10 @@ function formatAiMessageForWhatsApp(text) {
         formatted = formatted.slice(1, -1).trim();
     }
 
+    // Protege códigos Pix EMV (000201...6304XXXX) contra injeção acidental de quebras de linha ou https://
+    const emvMask = maskPixEmvSpans(formatted);
+    formatted = emvMask.maskedText;
+
     // 2. Garante quebra de linha dupla entre emojis no fim de frases e início do próximo parágrafo (ex: "😊Agradecemos" -> "😊\n\nAgradecemos")
     formatted = formatted.replace(/([\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}])([A-ZÀ-Ú])/gu, '$1\n\n$2');
 
@@ -411,8 +422,8 @@ function formatAiMessageForWhatsApp(text) {
     // 5. Normaliza quebras de linha excessivas (mais de 2 \n seguidos viram exatamente 2 \n)
     formatted = formatted.replace(/\n{3,}/g, '\n\n');
 
-    // 6. Normaliza URLs e protege chaves GUID (%2D) para evitar quebra de link no WhatsApp Mobile
-    formatted = normalizeUrlsInText(formatted);
+    // 6. Restaura códigos Pix EMV intactos e normaliza URLs reais protegendo chaves GUID (%2D)
+    formatted = normalizeUrlsInText(emvMask.restore(formatted));
 
     return formatted.trim();
 }
@@ -3760,6 +3771,9 @@ class AutomationWorker {
             basePrompt += buildImageUnderstandingPrompt();
             basePrompt += buildDocumentUnderstandingPrompt();
 
+            // Regra Global Inviolável LGPD — Zero CPF (aplica-se a TODOS os tenants e robôs: Food, Totem Pro B2B, SDR, Suporte)
+            basePrompt += `\n\n### DIRETRIZ GLOBAL DE PRIVACIDADE & LGPD (ZERO CPF) ###\n${GLOBAL_ZERO_CPF_GUARDRAIL}\n`;
+
             // Regra Global de Humanização do Atendimento (WhatsApp Brasil)
             basePrompt += `\n\n### DIRETRIZES DE HUMANIZAÇÃO, FOCO CONTEXTUAL E TOM DE VOZ (ESTRITAS) ###\n` +
                           `1. Você deve soar como um ser humano extremamente caloroso, empático, educado e prestativo no WhatsApp, não como um assistente corporativo frio ou robótico.\n` +
@@ -3880,9 +3894,12 @@ class AutomationWorker {
                               `• ETAPA 4 — RESUMO COMPLETO, CONFIRMAÇÃO EXPLÍCITA E PAGAMENTO PIX (ENVIO ESTRUTURADO EM itemsCuston):\n` +
                               `  - Exiba o resumo organizado (Itens + Acompanhamentos/Sabores selecionados + Descartáveis, Endereço/Retirada, Forma de Pagamento, Taxa de Entrega validada por Calcular_taxa_entrega_gastrofood e Total correto considerando "qtd_gratis") e aguarde o "sim/ok/pode confirmar" explícito antes de chamar "Enviar_pedido_gastrofood".\n` +
                               `  - Ao chamar "Enviar_pedido_gastrofood", envie apenas o objeto "jsOrder" limpo com TODAS as opções de passos em "itemsCuston" (códigos/passos retornados por "Consultar_adicionais_produto"), mantendo em "complement" apenas observações livres (ex: "sem tomate, com bastante queijo, deixar na portaria"). Quando o pagamento for PIX com geração de QR Code / Copia e Cola online ("Iniciar_transacao_pix"), utilize "pagto": "Pix Online" (e "Pix" apenas se for pagamento presencial na entrega).\n` +
-                              `  - Ao gerar PIX automático com "Iniciar_transacao_pix", se a ferramenta retornar "precisa_cpf: true", peça educadamente o CPF do cliente (apenas dígitos) e acione APENAS "Iniciar_transacao_pix" novamente informando "cpf_pagador".\n` +
+                              `  - ENTREGA DO PAGAMENTO PIX (ZERO CPF • OPÇÃO 1 PRINCIPAL & OPÇÃO 2 FALLBACK):\n` +
+                              `    * NUNCA peça CPF ao cliente para gerar PIX! Acione "Iniciar_transacao_pix" imediatamente após "Enviar_pedido_gastrofood".\n` +
+                              `    * OPÇÃO 1 (PADRÃO PRINCIPAL): Envie ao cliente o link limpo e clicável "link_pagamento_pix" (https://.../pix/CODIGO) retornado por "Iniciar_transacao_pix", explicando que com 1 toque ele copia o código Pix, abre o app do banco ou lê o QR Code, e peça o comprovante quando concluir. NUNCA cole a string bruta "000201..." dentro do balão principal de confirmação (pois o WhatsApp transforma domínios ".com/" internos do EMV em links azuis quebrados!).\n` +
+                              `    * OPÇÃO 2 (FALLBACK SOB DEMANDA NO CHAT): Somente se o cliente disser que não conseguiu abrir o link, relatar erro ou pedir o código/chave escrito diretamente na conversa, envie 1 mensagem curta de orientação e envie o "codigo_pix_copia_e_cola" puro em mensagem isolada própria usando "Enviar_texto_separado" (e/ou informe a "chave_pix_estatica" oficial da loja + o valor exato do pedido, quando disponível).\n` +
                               `  - COMPROVANTE PIX ENVIADO PELO CLIENTE: Se o cliente enviar um comprovante de pagamento PIX (imagem ou PDF), verifique se ele é um SUPER CLIENTE (> 2 pedidos na casa). Se for SUPER CLIENTE, chame "Confirmar_comprovante_pix_cliente_antigo" para validar o valor, liberar o pedido na cozinha e imprimir o aviso de conferência no caixa SEM chamar humano! Se for cliente novo (<= 2 pedidos), chame "Escalar_humano" para um operador validar o comprovante.\n` +
-                              `  - PROIBIÇÃO ABSOLUTA DE DUPLICAR PEDIDO JÁ CRIADO (ESPECIALMENTE PIX): Uma vez que "Enviar_pedido_gastrofood" já tenha criado o pedido (ou enquanto houver um pedido PIX aguardando pagamento / já pago), JAMAIS chame "Enviar_pedido_gastrofood" uma segunda vez quando o cliente enviar o CPF, enviar o comprovante ou avisar que pagou o PIX! Use exclusivamente "Iniciar_transacao_pix", "Confirmar_comprovante_pix_cliente_antigo" ou "Buscar_status_pedido".\n`;
+                              `  - PROIBIÇÃO ABSOLUTA DE DUPLICAR PEDIDO JÁ CRIADO (ESPECIALMENTE PIX): Uma vez que "Enviar_pedido_gastrofood" já tenha criado o pedido (ou enquanto houver um pedido PIX aguardando pagamento / já pago), JAMAIS chame "Enviar_pedido_gastrofood" uma segunda vez quando o cliente pedir o código Pix novamente, enviar o comprovante ou avisar que pagou o PIX! Use exclusivamente "Iniciar_transacao_pix", "Confirmar_comprovante_pix_cliente_antigo" ou "Buscar_status_pedido".\n`;
             }
 
             if (isFirstMessage) {
@@ -3932,9 +3949,9 @@ class AutomationWorker {
                           `   - Na sua resposta ao cliente no WhatsApp, avise-o cordialmente com brevidade:\n` +
                           `     "Vou chamar uma pessoa responsável para te atender e tirar sua dúvida! Um momento, por favor. 😊"\n` +
                           `   - Não prolongue o assunto nem faça perguntas adicionais após informar que chamará o atendente humano.\n` +
-                          `2. REGRA INVIOLÁVEL DE FECHAMENTO DE PEDIDO (NÃO INTERROMPER):\n` +
+                          `2. REGRA INVIOLÁVEL DE FECHAMENTO DE PEDIDO (NÃO INTERROMPER E ZERO CPF):\n` +
                           `   - Quando o cliente confirmar o resumo do pedido (ex: "Sim", "Pode confirmar"), você DEVE finalizar o lançamento com "Enviar_pedido_gastrofood" (e "Iniciar_transacao_pix" quando for PIX).\n` +
-                          `   - Se precisar do CPF para gerar o QR Code PIX, apenas peça o CPF educadamente ao cliente — JAMAIS chame "Escalar_humano" nem diga "vou chamar um atendente" durante o fechamento de um pedido!\n` +
+                          `   - NUNCA solicite CPF ao cliente para gerar PIX ou fechar pedido — JAMAIS chame "Escalar_humano" nem diga "vou chamar um atendente" durante o fechamento de um pedido!\n` +
                           `   - Caso alguma integração retorne instabilidade técnica no lançamento, o próprio sistema já emite automaticamente um Aviso na Impressora Térmica do caixa e registra uma Anotação CRM interna para o time — portanto mantenha a conversa ativa sem chamar "Escalar_humano".\n` +
                           `3. ANOTAÇÃO CRM INTERNA ("Registrar_anotacao_crm_interna"):\n` +
                           `   - Sempre que enfrentar qualquer anomalia de processo, divergência inesperada ou dificuldade para avançar, utilize "Registrar_anotacao_crm_interna" para deixar documentado internamente para o operador qual foi a dificuldade encontrada e o motivo. Essa anotação fica apenas no CRM interno e NUNCA é enviada ao WhatsApp do cliente.\n`;
@@ -4007,7 +4024,7 @@ class AutomationWorker {
                                   `- PROIBIÇÃO ABSOLUTA DE MANDAR O CLIENTE CONFERIR PREÇO NO SITE:\n` +
                                   `  • NUNCA peça para o cliente "entrar no configurador para conferir se o valor está certo" nem envie o link genérico da tela 1 quando você mesmo deve responder os valores validados pela API.\n` +
                                   `  • Os valores retornados pelas ferramentas ao vivo SÃO 100% oficiais e auditados: apresente-os com segurança, envie opcionalmente o Orçamento em PDF (\`Enviar_orcamento_pdf_totem\`) ou monte diretamente o Carrinho Pronto (\`Criar_carrinho_pronto_totem\`) com link de revisão/pagamento (/montagem/CODIGO — já pré-preenchido com o cadastro do cliente se você já tiver os dados via chat ou PDF!).\n` +
-                                  `  • Se o cliente já enviou ficha cadastral, CNPJ/CPF ou CEP (inclusive por PDF!), chame \`Pre_cadastrar_cliente_totem\` e/ou informe \`cliente\` + \`endereco\` em \`Criar_carrinho_pronto_totem\`.\n` +
+                                  `  • Se uma empresa B2B já enviou espontaneamente ficha cadastral com CNPJ ou CEP (inclusive por PDF!), chame \`Pre_cadastrar_cliente_totem\` e/ou informe \`cliente\` + \`endereco\` em \`Criar_carrinho_pronto_totem\` (NUNCA solicite CPF ao cliente!).\n` +
                                   `- FECHAMENTO NATURAL DA VENDA:\n` +
                                   `  • Após apresentar o orçamento validado (ou o Carrinho Pronto / PDF), conduza objetivamente perguntando se o cliente prefere fechar à vista no **PIX** ou parcelado no **Cartão (até 10x)** para concluir o pedido (\`Criar_pedido_totem\` ou checkout do carrinho pronto)!\n` +
                                   `- REGRA FAIL-CLOSED (BLOQUEIO AUTOMÁTICO ANTI-ALUCINAÇÃO DE PREÇO E PIX):\n` +
@@ -4160,7 +4177,12 @@ class AutomationWorker {
                 }
             }
 
-            const systemPrompt = replaceTokens(basePrompt + contextText + correctionsText);
+            const systemPrompt = replaceTokens(
+                basePrompt +
+                contextText +
+                correctionsText +
+                `\n\n### REGRA SOBERANA DE PRIVACIDADE (PRECEDÊNCIA SOBRE QUALQUER TRECHO RAG ANTIGO) ###\n${GLOBAL_ZERO_CPF_GUARDRAIL}\n`
+            );
             
             // 3. Obtem histórico da conversa
             let history = passedHistory ? [...passedHistory] : await this.getConversationHistory(tenantId, conversationId, 12);
@@ -4451,7 +4473,7 @@ class AutomationWorker {
                 },
                 {
                     name: "Iniciar_transacao_pix",
-                    description: "Gera e busca o QR Code e o copia e cola do PIX para o pagamento de um pedido no Gastrofood. Requer CPF/CNPJ válido do pagador (fornecido no parâmetro cpf_pagador ou previamente salvo na ficha do cliente).",
+                    description: "Gera a cobrança PIX oficial (link de pagamento em 1 clique /pix/CODIGO com QR Code e Copia e Cola) para o pagamento de um pedido no Gastrofood. NÃO requer nem solicita CPF do cliente.",
                     parameters: {
                         type: "OBJECT",
                         properties: {
@@ -4462,10 +4484,6 @@ class AutomationWorker {
                             id_estab: {
                                 type: "STRING",
                                 description: "O ID do estabelecimento/loja no formato UUID (opcional, usa o padrão se omitido)."
-                            },
-                            cpf_pagador: {
-                                type: "STRING",
-                                description: "CPF (11 dígitos) ou CNPJ (14 dígitos) válido do pagador exigido pelo gateway PIX quando o cliente ainda não possui documento salvo."
                             },
                             nome_pagador: {
                                 type: "STRING",
@@ -4548,14 +4566,14 @@ class AutomationWorker {
                 },
                 {
                     name: "Criar_pedido_totem",
-                    description: "Lança um pedido oficial real na plataforma Totem Pro com cálculo soberano de frete e geração imediata de código PIX copia-e-cola ou Link de Cartão Mercado Pago + URL de acompanhamento.",
+                    description: "Lança um pedido oficial real na plataforma Totem Pro com cálculo soberano de frete e geração imediata de código PIX copia-e-cola ou Link de Cartão Mercado Pago + URL de acompanhamento. NUNCA peça CPF ao cliente.",
                     parameters: {
                         type: "OBJECT",
                         properties: {
                             nome: { type: "STRING", description: "Nome completo do comprador ou empresa." },
                             email: { type: "STRING", description: "E-mail do comprador para envio do comprovante." },
                             whatsapp: { type: "STRING", description: "WhatsApp do comprador com DDD." },
-                            cpf_cnpj: { type: "STRING", description: "CPF (11 dígitos) ou CNPJ (14 dígitos) sem pontuação." },
+                            cnpj: { type: "STRING", description: "Opcional: CNPJ (14 dígitos) exclusivamente para empresas B2B se já informado espontaneamente. NUNCA solicite CPF de pessoa física." },
                             cep: { type: "STRING", description: "CEP do endereço de entrega (8 dígitos)." },
                             rua: { type: "STRING", description: "Logradouro/Rua de entrega." },
                             numero: { type: "STRING", description: "Número do endereço." },
@@ -4577,7 +4595,7 @@ class AutomationWorker {
                             cupom: { type: "STRING", description: "Opcional: cupom de desconto." },
                             observacoes: { type: "STRING", description: "Observações técnicas de furação ou customização." }
                         },
-                        required: ["nome", "email", "whatsapp", "cpf_cnpj", "cep", "rua", "numero", "bairro", "cidade", "estado", "modelo", "metodo_pagamento"]
+                        required: ["nome", "email", "whatsapp", "cep", "rua", "numero", "bairro", "cidade", "estado", "modelo", "metodo_pagamento"]
                     }
                 },
                 {
@@ -4588,7 +4606,7 @@ class AutomationWorker {
                         properties: {
                             numero_pedido: { type: "STRING", description: "Número do pedido (ex: TOT-2026-...) ou ID." },
                             whatsapp: { type: "STRING", description: "WhatsApp do cliente." },
-                            cpf_cnpj: { type: "STRING", description: "CPF ou CNPJ cadastrado no pedido." },
+                            cnpj: { type: "STRING", description: "Opcional: CNPJ corporativo cadastrado no pedido (NUNCA peça CPF ao cliente)." },
                             email: { type: "STRING", description: "E-mail cadastrado no pedido." },
                             token: { type: "STRING", description: "Token de acompanhamento opcional." }
                         }
@@ -4596,12 +4614,12 @@ class AutomationWorker {
                 },
                 {
                     name: "Pre_cadastrar_cliente_totem",
-                    description: "Pré-cadastra ou atualiza os dados do cliente (nome/razão social, CPF/CNPJ, WhatsApp, e-mail e endereço/CEP, inclusive os lidos de PDFs enviados) diretamente no site Totem Pro para agilizar carrinho pronto ou fechamento.",
+                    description: "Pré-cadastra ou atualiza os dados do cliente (nome/razão social, CNPJ B2B opcional se já enviado espontaneamente, WhatsApp, e-mail e endereço/CEP, inclusive os lidos de PDFs enviados) diretamente no site Totem Pro para agilizar carrinho pronto ou fechamento. NUNCA solicite CPF.",
                     parameters: {
                         type: "OBJECT",
                         properties: {
                             nome: { type: "STRING", description: "Nome completo ou Razão Social." },
-                            cpf_cnpj: { type: "STRING", description: "CPF ou CNPJ (somente números ou formatado)." },
+                            cnpj: { type: "STRING", description: "Opcional: CNPJ da empresa B2B se já informado espontaneamente (NUNCA solicite CPF)." },
                             email: { type: "STRING", description: "E-mail do cliente (opcional)." },
                             whatsapp: { type: "STRING", description: "WhatsApp com DDD (opcional)." },
                             cep: { type: "STRING", description: "CEP de entrega com 8 dígitos (opcional)." },
@@ -4645,7 +4663,7 @@ class AutomationWorker {
                             titulo: { type: "STRING", description: "Opcional: título amigável do carrinho/projeto." },
                             metodo_pagamento: { type: "STRING", description: "Opcional: 'pix' ou 'credit_card'." },
                             nome: { type: "STRING", description: "Opcional: nome/empresa do cliente p/ pré-cadastro no carrinho." },
-                            cpf_cnpj: { type: "STRING", description: "Opcional: CPF ou CNPJ do cliente p/ pré-cadastro no carrinho." },
+                            cnpj: { type: "STRING", description: "Opcional: CNPJ da empresa B2B p/ pré-cadastro no carrinho (NUNCA peça CPF)." },
                             email: { type: "STRING", description: "Opcional: e-mail do cliente." },
                             whatsapp: { type: "STRING", description: "Opcional: WhatsApp do cliente." },
                             rua: { type: "STRING", description: "Opcional: logradouro de entrega." },
@@ -4689,7 +4707,7 @@ class AutomationWorker {
                             cep: { type: "STRING", description: "Opcional: CEP para incluir o frete calculado no PDF." },
                             cupom: { type: "STRING", description: "Opcional: cupom promocional." },
                             nome: { type: "STRING", description: "Opcional: nome/empresa do cliente no PDF." },
-                            cpf_cnpj: { type: "STRING", description: "Opcional: CPF/CNPJ do cliente no PDF." },
+                            cnpj: { type: "STRING", description: "Opcional: CNPJ da empresa B2B no PDF (NUNCA peça CPF)." },
                             email: { type: "STRING", description: "Opcional: e-mail." },
                             whatsapp: { type: "STRING", description: "Opcional: WhatsApp." },
                             cidade: { type: "STRING", description: "Opcional: cidade." },
@@ -5014,6 +5032,12 @@ class AutomationWorker {
 
                             if (releaseOutcome.ok) {
                                 onIrreversibleSideEffect?.();
+                                await markPixPaymentLinksPaid({
+                                    conversationId,
+                                    orderId: call.args?.id_pedido || sessionOrderContext.lastCreatedOrderId || pendingPix?.pedidoId || '',
+                                    orderNumber: releaseOutcome.cdPedido || sessionOrderContext.lastCreatedOrderNumber || pendingPix?.cdPedido || '',
+                                    supabaseClient: supabase
+                                }).catch(() => {});
                                 functionResult = {
                                     sucesso: true,
                                     ok: true,
@@ -6318,6 +6342,12 @@ class AutomationWorker {
                                                     storeId: companySettings?.gfood_store_id || '',
                                                     phone: contactInfo?.phone || ''
                                                 });
+                                                await markPixPaymentLinksPaid({
+                                                    conversationId,
+                                                    orderId: cleanIdPedido,
+                                                    orderNumber: finalData.CdPedido || sessionOrderContext.lastCreatedOrderNumber || '',
+                                                    supabaseClient: supabase
+                                                }).catch(() => {});
                                                 orientacaoStatus = 'Pagamento confirmado / pedido em andamento no restaurante! JAMAIS chame Enviar_pedido_gastrofood novamente para não duplicar na cozinha.';
                                             }
                                             functionResult = {
@@ -6365,6 +6395,29 @@ class AutomationWorker {
                                     const pixPayloadTemplate = companySettings.pagamento_pix_json_payload || DEFAULT_PAGAMENTO_PIX_PAYLOAD;
                                     const effectiveStoreId = companySettings?.gfood_store_id || idEstab || "6D0187D9-E905-4479-AB15-B908F0222607";
 
+                                    const pendingPixForOrder = getPendingGastrofoodPixOrder({
+                                        tenantId,
+                                        conversationId,
+                                        storeId: effectiveStoreId,
+                                        phone: contactInfo?.phone || ''
+                                    });
+                                    const resolvedOrderTotal = Number(
+                                        sessionOrderContext.lastCreatedOrderTotal ||
+                                        pendingPixForOrder?.total ||
+                                        0
+                                    );
+                                    const resolvedOrderNumber = String(
+                                        sessionOrderContext.lastCreatedOrderNumber ||
+                                        pendingPixForOrder?.cdPedido ||
+                                        ''
+                                    ).replace(/^#/, '').trim();
+                                    const resolvedStoreWhatsapp =
+                                        String(sock?.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '') ||
+                                        companySettings?.whatsapp ||
+                                        companySettings?.telefone_whatsapp ||
+                                        companySettings?.phone ||
+                                        '';
+
                                     // Garante bloqueio anti-repost de pedido PIX já criado na conversa
                                     recordPendingGastrofoodPixOrder({
                                         tenantId,
@@ -6372,8 +6425,9 @@ class AutomationWorker {
                                         storeId: effectiveStoreId,
                                         phone: contactInfo?.phone || '',
                                         pagto: 'Pix Online',
-                                        cdPedido: sessionOrderContext.lastCreatedOrderNumber || '',
+                                        cdPedido: resolvedOrderNumber,
                                         pedidoId: idPedido,
+                                        total: resolvedOrderTotal || undefined,
                                         status: 1
                                     });
                                     onIrreversibleSideEffect?.();
@@ -6381,7 +6435,7 @@ class AutomationWorker {
                                     const builtPix = buildGastrofoodPixPayload({
                                         idPedido,
                                         storeId: effectiveStoreId,
-                                        cpfPagador: call.args.cpf_pagador,
+                                        transactionAmount: resolvedOrderTotal > 0 ? resolvedOrderTotal : undefined,
                                         nomePagador: call.args.nome_pagador || sessionOrderContext.lastOrderCustomerName,
                                         emailPagador: call.args.email_pagador,
                                         orderCpf: sessionOrderContext.lastOrderCpf,
@@ -6390,119 +6444,191 @@ class AutomationWorker {
                                         pixPayloadTemplate
                                     });
 
-                                    if (!builtPix.ready) {
-                                        console.warn(`[AutomationWorker - Pagamento PIX] Pré-validação bloqueou chamada sem payer.identification (pedido ${idPedido}).`);
-                                        functionResult = {
-                                            ...builtPix.aiErrorResult,
-                                            id_pedido_ja_criado: idPedido,
-                                            orientacao_anti_duplicidade: 'ATENÇÃO: O pedido JÁ FOI CRIADO no GastroFood! Quando o cliente informar o CPF, chame APENAS Iniciar_transacao_pix com id_pedido e cpf_pagador — JAMAIS chame Enviar_pedido_gastrofood novamente!'
-                                        };
-                                    } else {
-                                        let bodyObj = injectStoreId(builtPix.bodyObj, effectiveStoreId);
+                                    let bodyObj = injectStoreId(builtPix.bodyObj, effectiveStoreId);
 
-                                        if (contactInfo?.id && builtPix.cpfDigits && !contactInfo.document_number) {
-                                            contactInfo.document_number = builtPix.cpfDigits;
-                                            contactInfo.document_type = builtPix.docType;
-                                            supabase.from('contacts').update({
-                                                document_number: builtPix.cpfDigits,
-                                                document_type: builtPix.docType
-                                            }).eq('id', contactInfo.id).then(() => {}, () => {});
-                                        }
+                                    const headers = { 'Content-Type': 'application/json' };
+                                    if (pixToken) {
+                                        headers['Authorization'] = pixToken.startsWith('Bearer ') ? pixToken : `Bearer ${pixToken}`;
+                                    }
 
-                                        const headers = { 'Content-Type': 'application/json' };
-                                        if (pixToken) {
-                                            headers['Authorization'] = pixToken.startsWith('Bearer ') ? pixToken : `Bearer ${pixToken}`;
-                                        }
+                                    console.log(`[AutomationWorker - Pagamento PIX] Iniciando transação PIX para pedido ${idPedido}...`);
+                                    logGastrofoodCall({
+                                        direction: 'request',
+                                        action: 'Iniciar Pix',
+                                        method: 'POST',
+                                        url: pixUrl,
+                                        payload: bodyObj
+                                    });
 
-                                        console.log(`[AutomationWorker - Pagamento PIX] Iniciando transação PIX para pedido ${idPedido}...`);
+                                    const response = await fetch(pixUrl, {
+                                        method: 'POST',
+                                        headers,
+                                        body: JSON.stringify(bodyObj),
+                                        signal: AbortSignal.timeout(20000)
+                                    });
+
+                                    if (response.ok) {
+                                        const resData = await response.json();
                                         logGastrofoodCall({
-                                            direction: 'request',
+                                            direction: 'response',
                                             action: 'Iniciar Pix',
                                             method: 'POST',
                                             url: pixUrl,
-                                            payload: bodyObj
+                                            status: response.status,
+                                            response: resData
                                         });
 
-                                        const response = await fetch(pixUrl, {
-                                            method: 'POST',
-                                            headers,
-                                            body: JSON.stringify(bodyObj),
-                                            signal: AbortSignal.timeout(20000)
+                                        const rawDataObj = (resData && typeof resData === 'object') ? (resData.data || resData) : {};
+                                        const rawQrCode =
+                                            rawDataObj?.qr_code ||
+                                            rawDataObj?.qrCode ||
+                                            rawDataObj?.emv ||
+                                            rawDataObj?.brcode ||
+                                            rawDataObj?.pixCopiaECola ||
+                                            '';
+                                        const rawExpiresAt =
+                                            rawDataObj?.expires_at ||
+                                            rawDataObj?.expiresAt ||
+                                            rawDataObj?.date_of_expiration ||
+                                            null;
+
+                                        const cleanEmv = sanitizePixEmvPayload(rawQrCode);
+                                        const emvMeta = cleanEmv ? parsePixEmvMetadata(cleanEmv) : null;
+                                        const effectiveAmount = resolvedOrderTotal > 0
+                                            ? resolvedOrderTotal
+                                            : Number(emvMeta?.amount || rawDataObj?.transaction_amount || 0);
+
+                                        const pixLinkRes = await createPixPaymentLink({
+                                            tenantId,
+                                            conversationId,
+                                            orderId: idPedido,
+                                            orderNumber: resolvedOrderNumber || null,
+                                            amount: effectiveAmount,
+                                            dynamicEmvPayload: cleanEmv || rawQrCode || null,
+                                            expiresAt: rawExpiresAt,
+                                            companyName: companyName || vars?.nomeIa || 'Loja',
+                                            companySettings,
+                                            storeWhatsapp: resolvedStoreWhatsapp,
+                                            supabaseClient: supabase
                                         });
 
-                                        if (response.ok) {
-                                            const resData = await response.json();
-                                            logGastrofoodCall({
-                                                direction: 'response',
-                                                action: 'Iniciar Pix',
-                                                method: 'POST',
-                                                url: pixUrl,
-                                                status: response.status,
-                                                response: resData
-                                            });
+                                        // Strip qr_code_base64 / huge binary blobs from Gemini functionResult to prevent token bloat
+                                        const { qr_code_base64: _strippedB64, qrCodeBase64: _strippedB64Camel, ...sanitizedGatewayData } =
+                                            (rawDataObj && typeof rawDataObj === 'object') ? rawDataObj : {};
+                                        if (cleanEmv && sanitizedGatewayData.qr_code) {
+                                            sanitizedGatewayData.qr_code = cleanEmv;
+                                        }
 
+                                        if (pixLinkRes.ok && pixLinkRes.charge) {
                                             functionResult = {
                                                 sucesso: true,
                                                 status_http: response.status,
-                                                dados: resData.data || resData,
-                                                orientacao_anti_duplicidade: 'ATENÇÃO: O pedido já está criado e aguardando pagamento PIX (Status = 1). JAMAIS chame Enviar_pedido_gastrofood uma segunda vez, mesmo quando o cliente avisar que pagou ou enviar comprovante! Para verificar compensação do pagamento, utilize apenas Buscar_status_pedido.'
+                                                valor: pixLinkRes.charge.amount,
+                                                valor_formatado: pixLinkRes.charge.amountFormatted,
+                                                pedido_numero: pixLinkRes.charge.orderNumber || resolvedOrderNumber || undefined,
+                                                link_pagamento_pix: pixLinkRes.publicUrl,
+                                                codigo_pix_copia_e_cola: pixLinkRes.charge.emvPayload || pixLinkRes.charge.staticEmvPayload || cleanEmv,
+                                                titular_pix: pixLinkRes.charge.beneficiaryName || undefined,
+                                                chave_pix_estatica: pixLinkRes.charge.staticPixKey || undefined,
+                                                expira_em: pixLinkRes.charge.expiresAt || rawExpiresAt || undefined,
+                                                orientacao_envio: 'OPÇÃO 1 (PADRÃO PRINCIPAL): Envie ao cliente o link clicável "link_pagamento_pix" em linha destacada, explicando que com 1 toque ele copia o código Pix, abre o app do banco ou lê o QR Code, e peça o comprovante quando concluir. NÃO cole a string bruta "000201..." dentro da mensagem principal (pois o WhatsApp transforma trechos ".com/" internos do código em links azuis quebrados!). OPÇÃO 2 (FALLBACK): Somente se o cliente pedir o código escrito no chat ou relatar erro ao abrir o link, envie 1 mensagem curta de orientação e envie o "codigo_pix_copia_e_cola" puro em mensagem isolada usando Enviar_texto_separado.',
+                                                orientacao_anti_duplicidade: 'ATENÇÃO: O pedido já está criado e aguardando pagamento PIX (Status = 1). JAMAIS chame Enviar_pedido_gastrofood uma segunda vez, mesmo quando o cliente avisar que pagou ou enviar comprovante! Para verificar compensação do pagamento, utilize apenas Buscar_status_pedido ou Confirmar_comprovante_pix_cliente_antigo.'
                                             };
                                         } else {
-                                            const errText = await response.text();
-                                            console.error(`[AutomationWorker - Pagamento PIX] Falha HTTP ao iniciar PIX (Status: ${response.status}). Detalhes: ${errText}`);
-                                            logGastrofoodCall({
-                                                direction: 'error',
-                                                action: 'Iniciar Pix',
-                                                method: 'POST',
-                                                url: pixUrl,
-                                                status: response.status,
-                                                error: errText
-                                            });
-                                            const classifiedPixErr = classifyGastrofoodPixError(response.status, errText);
-                                            if (!classifiedPixErr.precisa_cpf) {
-                                                sessionOrderContext.orderAlertHandledWithoutPause = true;
-                                                const pixAlertMsg = buildOrderFailurePrinterMessage({
-                                                    finalPayload: {
-                                                        jsOrder: {
-                                                            pagto: 'Pix Online',
-                                                            received: sessionOrderContext.lastCreatedOrderTotal || 0,
-                                                            custumer: { NomeRazao: sessionOrderContext.lastOrderCustomerName || contactInfo?.name || '' }
-                                                        }
-                                                    },
-                                                    contactInfo,
-                                                    errorReason: 'pix_gateway_error',
-                                                    orderNumber: sessionOrderContext.lastCreatedOrderNumber || idPedido
-                                                });
-                                                const pixPrintRes = await dispatchAvisoImpressao({
-                                                    companySettings,
-                                                    message: pixAlertMsg,
-                                                    action: 'Aviso Impressao Alerta PIX IA',
-                                                    tenantId,
-                                                    logFn: logGastrofoodCall
-                                                });
-                                                await recordAiCrmInternalNote({
-                                                    supabase,
-                                                    tenantId,
-                                                    contactId: contactId || contactInfo?.id,
-                                                    conversationId,
-                                                    category: 'pix_gateway_failure',
-                                                    title: 'Pedido criado no GastroFood, mas geração automática de QR PIX falhou',
-                                                    difficulty: 'O pedido JÁ FOI CRIADO com sucesso no GastroFood (Status = 1), porém o gateway PIX retornou erro ao gerar o código Copia e Cola.',
-                                                    technicalReason: `HTTP ${response.status}: ${String(errText || '').slice(0, 300)}`,
-                                                    escalationReason: 'NÃO recriar o pedido! Apenas enviar a chave/código PIX ao cliente e confirmar pagamento quando receber o comprovante.',
-                                                    printerAlertDispatched: Boolean(pixPrintRes?.dispatched),
-                                                    orderNumber: sessionOrderContext.lastCreatedOrderNumber || '',
-                                                    orderId: idPedido,
-                                                    clientLastMessage: textMessage
-                                                });
-                                            }
+                                            functionResult = {
+                                                sucesso: true,
+                                                status_http: response.status,
+                                                dados: sanitizedGatewayData,
+                                                codigo_pix_copia_e_cola: cleanEmv || sanitizedGatewayData.qr_code || undefined,
+                                                orientacao_anti_duplicidade: 'ATENÇÃO: O pedido já está criado e aguardando pagamento PIX (Status = 1). JAMAIS chame Enviar_pedido_gastrofood uma segunda vez, mesmo quando o cliente avisar que pagou ou enviar comprovante! Para verificar compensação do pagamento, utilize apenas Buscar_status_pedido.'
+                                            };
+                                        }
+                                    } else {
+                                        const errText = await response.text();
+                                        console.error(`[AutomationWorker - Pagamento PIX] Falha HTTP ao iniciar PIX (Status: ${response.status}). Detalhes: ${errText}`);
+                                        logGastrofoodCall({
+                                            direction: 'error',
+                                            action: 'Iniciar Pix',
+                                            method: 'POST',
+                                            url: pixUrl,
+                                            status: response.status,
+                                            error: errText
+                                        });
+                                        const classifiedPixErr = classifyGastrofoodPixError(response.status, errText);
+
+                                        // Fallback automático para Checkout Pix 1-Clique com EMV Estático se a loja tiver chave_pix explícita configurada
+                                        const staticFallbackLink = await createPixPaymentLink({
+                                            tenantId,
+                                            conversationId,
+                                            orderId: idPedido,
+                                            orderNumber: resolvedOrderNumber || null,
+                                            amount: resolvedOrderTotal,
+                                            dynamicEmvPayload: null,
+                                            companyName: companyName || vars?.nomeIa || 'Loja',
+                                            companySettings,
+                                            storeWhatsapp: resolvedStoreWhatsapp,
+                                            supabaseClient: supabase
+                                        });
+
+                                        sessionOrderContext.orderAlertHandledWithoutPause = true;
+                                        const pixAlertMsg = buildOrderFailurePrinterMessage({
+                                            finalPayload: {
+                                                jsOrder: {
+                                                    pagto: 'Pix Online',
+                                                    received: resolvedOrderTotal || 0,
+                                                    custumer: { NomeRazao: sessionOrderContext.lastOrderCustomerName || contactInfo?.name || '' }
+                                                }
+                                            },
+                                            contactInfo,
+                                            errorReason: 'pix_gateway_error',
+                                            orderNumber: resolvedOrderNumber || idPedido
+                                        });
+                                        const pixPrintRes = await dispatchAvisoImpressao({
+                                            companySettings,
+                                            message: pixAlertMsg,
+                                            action: 'Aviso Impressao Alerta PIX IA',
+                                            tenantId,
+                                            logFn: logGastrofoodCall
+                                        });
+                                        await recordAiCrmInternalNote({
+                                            supabase,
+                                            tenantId,
+                                            contactId: contactId || contactInfo?.id,
+                                            conversationId,
+                                            category: 'pix_gateway_failure',
+                                            title: 'Pedido criado no GastroFood, mas geração automática de QR PIX dinâmico falhou',
+                                            difficulty: 'O pedido JÁ FOI CRIADO com sucesso no GastroFood (Status = 1), porém o gateway PIX retornou erro ao gerar o código dinâmico.',
+                                            technicalReason: `HTTP ${response.status}: ${String(errText || '').slice(0, 300)}`,
+                                            escalationReason: staticFallbackLink.ok
+                                                ? 'Contingência automática ativada com sucesso: link Pix estático oficial da loja enviado ao cliente! Apenas conferir comprovante.'
+                                                : 'NÃO recriar o pedido! Apenas enviar a chave/código PIX ao cliente e confirmar pagamento quando receber o comprovante.',
+                                            printerAlertDispatched: Boolean(pixPrintRes?.dispatched),
+                                            orderNumber: resolvedOrderNumber || '',
+                                            orderId: idPedido,
+                                            clientLastMessage: textMessage
+                                        });
+
+                                        if (staticFallbackLink.ok && staticFallbackLink.charge) {
+                                            functionResult = {
+                                                sucesso: true,
+                                                modo_contingencia_estatico: true,
+                                                valor: staticFallbackLink.charge.amount,
+                                                valor_formatado: staticFallbackLink.charge.amountFormatted,
+                                                pedido_numero: staticFallbackLink.charge.orderNumber || resolvedOrderNumber || undefined,
+                                                link_pagamento_pix: staticFallbackLink.publicUrl,
+                                                codigo_pix_copia_e_cola: staticFallbackLink.charge.emvPayload || staticFallbackLink.charge.staticEmvPayload,
+                                                titular_pix: staticFallbackLink.charge.beneficiaryName || undefined,
+                                                chave_pix_estatica: staticFallbackLink.charge.staticPixKey || undefined,
+                                                orientacao_envio: 'Envie ao cliente o link clicável "link_pagamento_pix" para que ele copie o Pix em 1 toque ou leia o QR Code com o valor exato do pedido, e peça o comprovante quando concluir. NUNCA peça CPF ao cliente.',
+                                                orientacao_anti_duplicidade: 'ATENÇÃO: O pedido JÁ FOI CRIADO no GastroFood. JAMAIS chame Enviar_pedido_gastrofood novamente!'
+                                            };
+                                        } else {
                                             functionResult = {
                                                 ...classifiedPixErr,
+                                                precisa_cpf: false,
                                                 id_pedido_ja_criado: idPedido,
-                                                numero_pedido_ja_criado: sessionOrderContext.lastCreatedOrderNumber || undefined,
-                                                orientacao_anti_duplicidade: classifiedPixErr.precisa_cpf
-                                                    ? 'O pedido já foi criado no GastroFood; peça apenas o CPF ao cliente (sem chamar Escalar_humano) e chame Iniciar_transacao_pix com cpf_pagador. NÃO chame Enviar_pedido_gastrofood novamente.'
-                                                    : 'O pedido JÁ FOI CRIADO no GastroFood e o caixa já foi alertado na impressora e na Anotação CRM interna para auxiliar com o PIX. NÃO chame Enviar_pedido_gastrofood novamente e NÃO chame Escalar_humano; confirme ao cliente o número do pedido criado e informe que o código/chave PIX já está sendo enviado em instantes.'
+                                                numero_pedido_ja_criado: resolvedOrderNumber || undefined,
+                                                orientacao_anti_duplicidade: 'O pedido JÁ FOI CRIADO no GastroFood e o caixa já foi alertado na impressora e na Anotação CRM interna para auxiliar com o PIX. NUNCA peça CPF ao cliente, NÃO chame Enviar_pedido_gastrofood novamente e NÃO chame Escalar_humano; confirme ao cliente o número do pedido criado e informe que o código/chave PIX já está sendo enviado em instantes.'
                                             };
                                         }
                                     }
@@ -6515,18 +6641,37 @@ class AutomationWorker {
                                         url: companySettings.pagamento_pix_json_url || PAGAMENTO_PIX_DEFAULT_URL,
                                         error: errPix.message
                                     });
+                                    const fallbackTotalOnCatch = Number(sessionOrderContext.lastCreatedOrderTotal || 0);
+                                    const fallbackOrderNumOnCatch = String(sessionOrderContext.lastCreatedOrderNumber || '').replace(/^#/, '').trim();
+                                    const fallbackWhatsappOnCatch =
+                                        String(sock?.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '') ||
+                                        companySettings?.whatsapp ||
+                                        '';
+                                    const staticCatchLink = await createPixPaymentLink({
+                                        tenantId,
+                                        conversationId,
+                                        orderId: idPedido,
+                                        orderNumber: fallbackOrderNumOnCatch || null,
+                                        amount: fallbackTotalOnCatch,
+                                        dynamicEmvPayload: null,
+                                        companyName: companyName || vars?.nomeIa || 'Loja',
+                                        companySettings,
+                                        storeWhatsapp: fallbackWhatsappOnCatch,
+                                        supabaseClient: supabase
+                                    }).catch(() => ({ ok: false }));
+
                                     sessionOrderContext.orderAlertHandledWithoutPause = true;
                                     const pixAlertMsg = buildOrderFailurePrinterMessage({
                                         finalPayload: {
                                             jsOrder: {
                                                 pagto: 'Pix Online',
-                                                received: sessionOrderContext.lastCreatedOrderTotal || 0,
+                                                received: fallbackTotalOnCatch,
                                                 custumer: { NomeRazao: sessionOrderContext.lastOrderCustomerName || contactInfo?.name || '' }
                                             }
                                         },
                                         contactInfo,
                                         errorReason: 'pix_network_timeout',
-                                        orderNumber: sessionOrderContext.lastCreatedOrderNumber || idPedido
+                                        orderNumber: fallbackOrderNumOnCatch || idPedido
                                     });
                                     const pixPrintRes = await dispatchAvisoImpressao({
                                         companySettings,
@@ -6544,15 +6689,34 @@ class AutomationWorker {
                                         title: 'Pedido criado no GastroFood, mas serviço PIX sofreu timeout',
                                         difficulty: 'O pedido JÁ FOI CRIADO no GastroFood (Status = 1), porém houve falha de conexão/timeout ao gerar o QR Code PIX.',
                                         technicalReason: errPix?.message || String(errPix),
-                                        escalationReason: 'NÃO recriar o pedido! Apenas enviar a chave/código PIX ao cliente no chat.',
+                                        escalationReason: staticCatchLink?.ok
+                                            ? 'Contingência automática ativada: link Pix estático oficial da loja enviado ao cliente!'
+                                            : 'NÃO recriar o pedido! Apenas enviar a chave/código PIX ao cliente no chat.',
                                         printerAlertDispatched: Boolean(pixPrintRes?.dispatched),
-                                        orderNumber: sessionOrderContext.lastCreatedOrderNumber || '',
+                                        orderNumber: fallbackOrderNumOnCatch,
                                         orderId: idPedido,
                                         clientLastMessage: textMessage
                                     });
-                                    functionResult = {
-                                        erro: `O pedido JÁ FOI CRIADO no GastroFood, porém o serviço de QR PIX demorou a responder (${errPix.message}). O caixa já foi alertado na impressora térmica e na Anotação CRM interna! NÃO chame Enviar_pedido_gastrofood novamente nem Escalar_humano; confirme o pedido ao cliente e informe que o código PIX será confirmado por aqui em instantes.`
-                                    };
+                                    if (staticCatchLink?.ok && staticCatchLink.charge) {
+                                        functionResult = {
+                                            sucesso: true,
+                                            modo_contingencia_estatico: true,
+                                            valor: staticCatchLink.charge.amount,
+                                            valor_formatado: staticCatchLink.charge.amountFormatted,
+                                            pedido_numero: staticCatchLink.charge.orderNumber || fallbackOrderNumOnCatch || undefined,
+                                            link_pagamento_pix: staticCatchLink.publicUrl,
+                                            codigo_pix_copia_e_cola: staticCatchLink.charge.emvPayload || staticCatchLink.charge.staticEmvPayload,
+                                            titular_pix: staticCatchLink.charge.beneficiaryName || undefined,
+                                            chave_pix_estatica: staticCatchLink.charge.staticPixKey || undefined,
+                                            orientacao_envio: 'Envie ao cliente o link clicável "link_pagamento_pix" para copiar o Pix em 1 toque ou ler o QR Code, e peça o comprovante quando concluir. NUNCA peça CPF ao cliente.',
+                                            orientacao_anti_duplicidade: 'ATENÇÃO: O pedido JÁ FOI CRIADO no GastroFood. JAMAIS chame Enviar_pedido_gastrofood novamente!'
+                                        };
+                                    } else {
+                                        functionResult = {
+                                            precisa_cpf: false,
+                                            erro: `O pedido JÁ FOI CRIADO no GastroFood, porém o serviço de QR PIX demorou a responder (${errPix.message}). O caixa já foi alertado na impressora térmica e na Anotação CRM interna! NUNCA peça CPF ao cliente, NÃO chame Enviar_pedido_gastrofood novamente nem Escalar_humano; confirme o pedido ao cliente e informe que o código PIX será confirmado por aqui em instantes.`
+                                        };
+                                    }
                                 }
                             }
                         }
@@ -7151,6 +7315,7 @@ class AutomationWorker {
                                     apiKey,
                                     payload: {
                                         ...call.args,
+                                        cpf_cnpj: call.args?.cnpj || call.args?.cpf_cnpj || '',
                                         whatsapp: call.args?.whatsapp || contactInfo?.phone || ''
                                     }
                                 });
@@ -7202,7 +7367,7 @@ class AutomationWorker {
                                     orderId: fallbackOrderId,
                                     orderNumber: call.args?.numero_pedido || '',
                                     whatsapp: call.args?.whatsapp || contactInfo?.phone || '',
-                                    document: call.args?.cpf_cnpj || '',
+                                    document: call.args?.cnpj || call.args?.cpf_cnpj || '',
                                     email: call.args?.email || '',
                                     token: fallbackToken
                                 });
@@ -7220,7 +7385,7 @@ class AutomationWorker {
                                     apiKey,
                                     cliente: {
                                         nome: call.args?.nome || contactInfo?.name || '',
-                                        cpf_cnpj: call.args?.cpf_cnpj || '',
+                                        cpf_cnpj: call.args?.cnpj || call.args?.cpf_cnpj || '',
                                         email: call.args?.email || '',
                                         whatsapp: call.args?.whatsapp || contactInfo?.phone || ''
                                     },
@@ -7243,7 +7408,8 @@ class AutomationWorker {
                             try {
                                 const baseUrl = domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings);
                                 const apiKey = resolveTotemApiKey(companySettings, botSettings);
-                                const hasCustFields = Boolean(call.args?.nome || call.args?.cpf_cnpj || call.args?.email);
+                                const docArgCart = call.args?.cnpj || call.args?.cpf_cnpj || '';
+                                const hasCustFields = Boolean(call.args?.nome || docArgCart || call.args?.email);
                                 functionResult = await createSharedCartTotem({
                                     baseUrl,
                                     apiKey,
@@ -7255,7 +7421,7 @@ class AutomationWorker {
                                     observacoes: call.args?.observacoes || '',
                                     cliente: hasCustFields ? {
                                         nome: call.args?.nome || contactInfo?.name || '',
-                                        cpf_cnpj: call.args?.cpf_cnpj || '',
+                                        cpf_cnpj: docArgCart,
                                         email: call.args?.email || '',
                                         whatsapp: call.args?.whatsapp || contactInfo?.phone || ''
                                     } : null,
@@ -7278,6 +7444,7 @@ class AutomationWorker {
                             try {
                                 const baseUrl = domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings);
                                 const apiKey = resolveTotemApiKey(companySettings, botSettings);
+                                const docArgPdf = call.args?.cnpj || call.args?.cpf_cnpj || '';
                                 const verifiedCart = await createSharedCartTotem({
                                     baseUrl,
                                     apiKey,
@@ -7286,9 +7453,9 @@ class AutomationWorker {
                                     cupom: call.args?.cupom || '',
                                     titulo: call.args?.titulo || 'Orçamento Oficial Totem Pro',
                                     observacoes: call.args?.observacoes || '',
-                                    cliente: (call.args?.nome || call.args?.cpf_cnpj || call.args?.email) ? {
+                                    cliente: (call.args?.nome || docArgPdf || call.args?.email) ? {
                                         nome: call.args?.nome || contactInfo?.name || '',
-                                        cpf_cnpj: call.args?.cpf_cnpj || '',
+                                        cpf_cnpj: docArgPdf,
                                         email: call.args?.email || '',
                                         whatsapp: call.args?.whatsapp || contactInfo?.phone || ''
                                     } : null,
@@ -7314,7 +7481,7 @@ class AutomationWorker {
                                         shareCode: verifiedCart.shareCode || '',
                                         customer: {
                                             name: call.args?.nome || contactInfo?.name || '',
-                                            document: call.args?.cpf_cnpj || '',
+                                            document: docArgPdf,
                                             whatsapp: call.args?.whatsapp || contactInfo?.phone || '',
                                             email: call.args?.email || ''
                                         },
@@ -7625,7 +7792,7 @@ Estrutura JSON de exemplo:
   }
 }
 
-Preencha apenas os campos que você conseguir identificar na conversa. Mantenha os outros vazios ou com valores padrão de forma segura. Responda APENAS com o JSON puro, seguindo estritamente a estrutura exemplificada.`;
+Preencha apenas os campos que você conseguir identificar na conversa. Mantenha "cpf" e "CpfCnpj" sempre vazios ("") sem jamais solicitar CPF. Responda APENAS com o JSON puro, seguindo estritamente a estrutura exemplificada.`;
 
                         const draftResult = await callWithGeminiRetry(
                             () => draftModel.generateContent(draftPrompt),

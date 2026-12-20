@@ -4,6 +4,7 @@ import messageRoutes from './messages.js';
 import knowledgeRoutes from './knowledge.js';
 import wacallsRoutes from './wacalls.js';
 import voucherRoutes from './vouchers.js';
+import pixPublicRoutes from './pix-public.js';
 import diagnosticsRoutes from './diagnostics.js';
 import crmApiRoutes from './crm-api.js';
 import crmCopilotRoutes from './crm-copilot.js';
@@ -22,6 +23,10 @@ import { resolveServerOrTenantGeminiKey, decryptGeminiKey } from '../utils/gemin
 import { createAnalyzeLogsHandler } from './analyze-logs-handler.js';
 
 const router = express.Router();
+
+// Rota pública não-autenticada de Checkout Pix em 1 Clique (/api/v1/pix/public/:code)
+router.use('/v1/pix', pixPublicRoutes);
+router.use('/pix', pixPublicRoutes);
 
 // Rotas de logs e diagnóstico em tempo real do sistema (SSE e REST)
 router.use('/v1/system/logs', systemLogger);

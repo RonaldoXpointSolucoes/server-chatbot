@@ -21,6 +21,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import apiGateway from './api-gateway/index.js';
+import pixPublicRoutes from './api-gateway/pix-public.js';
 import publicRestRoutes from './api-gateway/public-rest.js';
 import { createExternalApiAudit } from './api-gateway/external-api-audit.js';
 import crmApiRoutes from './api-gateway/crm-api.js';
@@ -39,6 +40,7 @@ import { startWaCallsListener } from './wacalls-listener.js';
 import { buildInboxKnowledgeMigrationSql } from './db/inboxKnowledgeMigrationsSql.js';
 import { loadVoucherV3MigrationSql } from './db/voucherV3MigrationsSql.js';
 import { loadCustomerProfileMigrationSql } from './db/customerProfileMigrationsSql.js';
+import { buildPixPaymentLinksMigrationSql } from './pix/pix-link-service.js';
 import { buildCashErpMigrationSql } from '../../src/utils/cashErpSchema.mjs';
 import { startWaCallsProcess } from './wacalls-process.js';
 import { dispatchWebhookTriggers } from './event-processor/index.js';
@@ -455,6 +457,10 @@ app.get('/debug/recent-errors', async (req, res) => {
 
 // Setup Swagger UI (/swagger/teste.html)
 setupSwagger(app);
+
+// Rota pública não-autenticada de Checkout Pix em 1 Clique (GET /api/v1/pix/public/:code e /v1/pix/public/:code)
+app.use('/api/v1/pix', pixPublicRoutes);
+app.use('/v1/pix', pixPublicRoutes);
 
 // Rotas públicas formato REST (Evolution API style)
 app.use('/', publicRestRoutes);
@@ -1071,6 +1077,8 @@ async function runMigrations() {
           ${buildInboxKnowledgeMigrationSql()}
 
           ${buildCashErpMigrationSql()}
+
+          ${buildPixPaymentLinksMigrationSql()}
 
           NOTIFY pgrst, 'reload schema';
         `;

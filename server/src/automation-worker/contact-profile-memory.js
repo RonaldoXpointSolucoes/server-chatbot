@@ -788,7 +788,7 @@ export function buildCustomerProfilePromptSection(contactInfo = {}) {
     if (profile.trusted_pix_receipt === true) {
         lines.push(
             `- 🟢 PROTOCOLO ESPECIAL DE COMPROVANTE PIX PARA SUPER CLIENTE (> 2 PEDIDOS NA CASA):\n` +
-            `  • Se este cliente enviar uma imagem ou PDF de COMPROVANTE DE PAGAMENTO PIX (mesmo que você tenha acabado de pedir o CPF para gerar QR Code e ele tenha preferido pagar direto na chave PIX da loja):\n` +
+            `  • Se este cliente enviar uma imagem ou PDF de COMPROVANTE DE PAGAMENTO PIX (seja após pagar pelo link Pix / Copia e Cola ou diretamente na chave PIX da loja):\n` +
             `  • NÃO chame "Escalar_humano" e NÃO diga "Vou chamar uma pessoa responsável"! Em vez disso, chame IMEDIATAMENTE a ferramenta "Confirmar_comprovante_pix_cliente_antigo" passando o valor esperado do pedido e o resumo OCR do comprovante.\n` +
             `  • Se a ferramenta confirmar "ok: true", agradeça o envio do comprovante com carinho e avise que, como ele já é cliente especial da casa, o pedido já foi liberado diretamente para preparo na cozinha! (Somente chame "Escalar_humano" se a ferramenta retornar divergência de valor ou comprovante inválido).`
         );
