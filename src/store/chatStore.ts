@@ -9538,23 +9538,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
             try {
               const { getInstanceApiUrl, getInstanceFallbackApiUrl } = await import('../services/whatsappEngine');
+              const { buildEngineAuthHeaders } = await import('../utils/engineAuthHeaders');
               const syncInstanceId = resolvedInstanceId || targetInstanceId || conv?.instance_id || activeContactObj?.instance_id || '';
               const primaryApiUrl = getInstanceApiUrl(syncInstanceId);
               const fallbackApiUrl = getInstanceFallbackApiUrl(syncInstanceId);
               const fetchedKey = syncInstanceId ? await getOrFetchApiKey(syncInstanceId) : '';
-              const apiKey = (!fetchedKey || fetchedKey === 'INTERNAL_KEY')
-                ? (import.meta.env.VITE_EVOLUTION_GLOBAL_API_KEY || '356c087d9-4073-4ceb-986a-09083992518c')
-                : fetchedKey;
+              const syncHeaders = await buildEngineAuthHeaders(tenant.id, {
+                explicitApiKey: fetchedKey || null
+              });
               const targetConvId = conv?.id || targetContactUuid || contactId;
 
               const performSyncFetch = (baseUrl: string) =>
                 fetch(`${baseUrl}/api/v1/conversations/${targetConvId}/sync-history`, {
                   method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    'x-tenant-id': tenant.id,
-                    'apikey': apiKey
-                  },
+                  headers: syncHeaders,
                   body: JSON.stringify({ instanceId: syncInstanceId, count: 50, limit: 50 })
                 });
 

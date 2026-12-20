@@ -1,4 +1,5 @@
 import { supabase } from '../services/supabase';
+import { buildEngineAuthHeaders, resolveEngineBaseUrl } from './engineAuthHeaders';
 
 export interface CustomerRecentOrder {
   order_number: string;
@@ -181,18 +182,14 @@ export async function syncContactProfile360(rawContactId: string, tenantId: stri
   const realId = extractRealContactUuid(rawContactId);
   if (!realId || !tenantId) return null;
 
-  const engineBase = String(import.meta.env.VITE_WHATSAPP_ENGINE_URL || '').replace(/\/$/, '');
-  const apiKey = String(import.meta.env.VITE_EVOLUTION_GLOBAL_API_KEY || '').trim();
+  const engineBase = String(import.meta.env.VITE_WHATSAPP_ENGINE_URL || resolveEngineBaseUrl() || '').replace(/\/$/, '');
 
   if (engineBase) {
     try {
+      const headers = await buildEngineAuthHeaders(tenantId);
       const res = await fetch(`${engineBase}/api/v1/contacts/${realId}/sync-profile`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-tenant-id': tenantId,
-          ...(apiKey ? { apikey: apiKey } : {})
-        },
+        headers,
         body: JSON.stringify({ tenantId }),
         signal: AbortSignal.timeout(12000)
       });

@@ -38,15 +38,13 @@ async function buildInstanceHeaders(
   apiKey?: string,
   includeContentType = true
 ): Promise<Record<string, string>> {
-  const effectiveKey =
-    !apiKey || apiKey === 'INTERNAL_KEY'
-      ? (import.meta as any)?.env?.VITE_EVOLUTION_GLOBAL_API_KEY ||
-        '356c087d9-4073-4ceb-986a-09083992518c'
-      : apiKey;
+  const cleanExplicitKey =
+    typeof apiKey === 'string' && apiKey.trim() && apiKey.trim() !== 'INTERNAL_KEY'
+      ? apiKey.trim()
+      : null;
   return buildEngineAuthHeaders(tenantId, {
     includeContentType,
-    explicitApiKey: effectiveKey,
-    extraHeaders: { apikey: effectiveKey }
+    explicitApiKey: cleanExplicitKey
   });
 }
 

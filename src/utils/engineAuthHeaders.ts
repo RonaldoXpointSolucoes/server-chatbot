@@ -39,6 +39,10 @@ export function primeTenantApiKeyCache(tenantId?: string | null, apiKey?: string
   }
 }
 
+export function clearTenantApiKeyCache(): void {
+  tenantApiKeyCache.clear();
+}
+
 export function isPlatformAdminSession(): boolean {
   if (typeof window === 'undefined') return false;
   try {
@@ -150,7 +154,7 @@ export async function resolveTenantGlobalApiKey(tenantId?: string | null): Promi
   try {
     const { data: compFallback } = await masterSupabase
       .from('companies')
-      .select('global_api_key, evolution_api_key')
+      .select('id, global_api_key, evolution_api_key')
       .eq('id', resolvedId)
       .maybeSingle();
     const fallbackKey =
@@ -162,16 +166,56 @@ export async function resolveTenantGlobalApiKey(tenantId?: string | null): Promi
       tenantApiKeyCache.set(resolvedId, fallbackKey);
       return fallbackKey;
     }
+
+    // Auto-heal legacy company rows that have NULL/empty global_api_key & evolution_api_key
+    if (compFallback && resolvedId !== '00000000-0000-0000-0000-000000000000') {
+      const generatedKey = crypto.randomUUID();
+      let persistedKey = '';
+
+      if (compFallback.global_api_key === null || compFallback.global_api_key === undefined) {
+        const { data: healedRow } = await masterSupabase
+          .from('companies')
+          .update({ global_api_key: generatedKey })
+          .eq('id', resolvedId)
+          .is('global_api_key', null)
+          .select('global_api_key')
+          .maybeSingle();
+        persistedKey =
+          typeof healedRow?.global_api_key === 'string' ? healedRow.global_api_key.trim() : '';
+      } else if (typeof compFallback.global_api_key === 'string') {
+        const { data: healedEmptyRow } = await masterSupabase
+          .from('companies')
+          .update({ global_api_key: generatedKey })
+          .eq('id', resolvedId)
+          .eq('global_api_key', compFallback.global_api_key)
+          .select('global_api_key')
+          .maybeSingle();
+        persistedKey =
+          typeof healedEmptyRow?.global_api_key === 'string'
+            ? healedEmptyRow.global_api_key.trim()
+            : '';
+      }
+
+      if (!persistedKey) {
+        const { data: racedRow } = await masterSupabase
+          .from('companies')
+          .select('global_api_key')
+          .eq('id', resolvedId)
+          .maybeSingle();
+        persistedKey =
+          typeof racedRow?.global_api_key === 'string' ? racedRow.global_api_key.trim() : '';
+      }
+
+      if (persistedKey) {
+        tenantApiKeyCache.set(resolvedId, persistedKey);
+        return persistedKey;
+      }
+    }
   } catch {
     // ignore transient lookup failure
   }
 
-  const viteEnv = (import.meta as any)?.env;
-  const fallbackEnvKey =
-    typeof viteEnv?.VITE_EVOLUTION_GLOBAL_API_KEY === 'string'
-      ? viteEnv.VITE_EVOLUTION_GLOBAL_API_KEY.trim()
-      : '';
-  return fallbackEnvKey || null;
+  return null;
 }
 
 export interface BuildEngineAuthHeadersOptions {
@@ -184,7 +228,7 @@ export interface BuildEngineAuthHeadersOptions {
 /**
  * Builds authenticated headers for Backend Node.js API Gateway requests:
  * - `Authorization: Bearer <jwt>` from `supabase.auth.getSession()` (when active)
- * - `x-api-key: <global_api_key>` (from tenantInfo / cached `companies` lookup / explicitApiKey)
+ * - `x-api-key: <global_api_key>` (from tenantInfo / cached `companies` lookup / auto-healed per-tenant key)
  * - `x-tenant-id: <tenantId>`
  */
 export async function buildEngineAuthHeaders(
@@ -212,11 +256,17 @@ export async function buildEngineAuthHeaders(
     // continue with x-api-key
   }
 
+  const publicBundleKey =
+    typeof (import.meta as any)?.env?.VITE_EVOLUTION_GLOBAL_API_KEY === 'string'
+      ? (import.meta as any).env.VITE_EVOLUTION_GLOBAL_API_KEY.trim()
+      : '';
+  const trimmedExplicit = typeof explicitApiKey === 'string' ? explicitApiKey.trim() : '';
   const cleanExplicitKey =
-    typeof explicitApiKey === 'string' &&
-    explicitApiKey.trim() &&
-    explicitApiKey.trim() !== 'INTERNAL_KEY'
-      ? explicitApiKey.trim()
+    trimmedExplicit &&
+    trimmedExplicit !== 'INTERNAL_KEY' &&
+    trimmedExplicit !== '356c087d9-4073-4ceb-986a-09083992518c' &&
+    (!publicBundleKey || trimmedExplicit !== publicBundleKey)
+      ? trimmedExplicit
       : null;
 
   const resolvedApiKey =
@@ -225,10 +275,6 @@ export async function buildEngineAuthHeaders(
 
   if (resolvedApiKey) {
     headers['x-api-key'] = resolvedApiKey;
-  }
-  if (cleanExplicitKey) {
-    headers['apikey'] = cleanExplicitKey;
-  } else if (resolvedApiKey) {
     headers['apikey'] = resolvedApiKey;
   }
 

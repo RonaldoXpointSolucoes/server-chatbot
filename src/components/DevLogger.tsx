@@ -40,10 +40,14 @@ import {
   initDevTelemetryBus,
   reportTelemetryEvent,
   syncBackendRecentErrors,
-  getMonitoredEngineNodes
+  getMonitoredEngineNodes,
+  extractLogItemTenantId,
+  isLogItemAllowedForTenant
 } from '../telemetry/devTelemetryBus';
 import {
   buildEngineAuthHeaders,
+  isPlatformAdminSession,
+  resolveActiveTenantId,
   resolveEngineBaseUrl
 } from '../utils/engineAuthHeaders';
 
@@ -401,16 +405,32 @@ export default function DevLogger() {
       return null;
     };
 
+    const activeSseTenantId = resolveActiveTenantId(tenantInfo?.id);
+    const streamTenantQuery =
+      !isPlatformAdminSession() && activeSseTenantId
+        ? `?tenantId=${encodeURIComponent(activeSseTenantId)}`
+        : '';
+
     for (const node of nodes) {
       try {
-        const sse = new EventSource(`${node.baseUrl}/api/v1/system/logs/stream`);
+        const sse = new EventSource(`${node.baseUrl}/api/v1/system/logs/stream${streamTenantQuery}`);
         sse.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
             const processItem = (logItem: any) => {
+              const isAdminNow = isPlatformAdminSession();
+              if (!isLogItemAllowedForTenant(logItem, activeSseTenantId, isAdminNow)) {
+                return;
+              }
+              const itemTenantId = extractLogItemTenantId(logItem);
+
               const msg = String(logItem?.message || '');
               const parsedGf = parseGastrofoodMsg(msg, logItem?.timestamp);
               if (parsedGf) {
+                if (!isLogItemAllowedForTenant(parsedGf, activeSseTenantId, isAdminNow)) {
+                  return;
+                }
+                const gfTenantId = extractLogItemTenantId(parsedGf) || itemTenantId;
                 setGastrofoodLogs((prev) => {
                   if (
                     prev.some(
@@ -432,7 +452,7 @@ export default function DevLogger() {
                     code: parsedGf.status ? `GASTROFOOD_${parsedGf.status}` : 'GASTROFOOD_API_ERROR',
                     nodeId: node.nodeId,
                     source: `Servidor Node.js (${node.nodeId})`,
-                    tenantId: parsedGf.tenant_id || undefined,
+                    tenantId: gfTenantId || activeSseTenantId || undefined,
                     origin: 'backend_sync',
                     skipPersist: true,
                     timestamp: logItem?.timestamp,
@@ -459,11 +479,22 @@ export default function DevLogger() {
                   code: logItem?.code,
                   nodeId: logItem?.nodeId || node.nodeId,
                   source: `Servidor Node.js (${node.nodeId})`,
-                  tenantId: logItem?.tenantId || logItem?.tenant_id || logItem?.company_id,
-                  instanceId: logItem?.instanceId || logItem?.instance_id,
-                  waPlatform: logItem?.waPlatform,
+                  tenantId: itemTenantId || activeSseTenantId || undefined,
+                  instanceId:
+                    logItem?.instanceId ||
+                    logItem?.instance_id ||
+                    logItem?.details?.instanceId,
+                  waPlatform: logItem?.waPlatform || logItem?.details?.waPlatform,
                   traceId: logItem?.traceId,
                   httpStatus: logItem?.httpStatus,
+                  requiresAction: Boolean(
+                    logItem?.requiresAction ??
+                      logItem?.requires_action ??
+                      (lvl === 'error' || lvl === 'fatal')
+                  ),
+                  occurrences: logItem?.occurrences || logItem?.count || 1,
+                  firstSeen: logItem?.firstSeen,
+                  lastSeen: logItem?.lastSeen,
                   origin: 'backend_sync',
                   skipPersist: true,
                   timestamp: logItem?.timestamp,

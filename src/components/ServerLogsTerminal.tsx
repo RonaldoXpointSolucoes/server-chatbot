@@ -3,8 +3,14 @@ import { Terminal as TerminalIcon, X, Trash2, Pause, Play, Maximize2, Minimize2,
 import clsx from 'clsx';
 import { supabase } from '../services/supabase';
 import { shouldSuppressTelemetryNoise } from '../telemetry/noisePolicy.ts';
+import { isLogItemAllowedForTenant } from '../telemetry/fetchInterceptorCore.ts';
 import { APP_RELEASES } from '../data/releaseNotes';
-import { buildEngineAuthHeaders } from '../utils/engineAuthHeaders';
+import {
+  buildEngineAuthHeaders,
+  isPlatformAdminSession,
+  resolveActiveTenantId,
+  resolveEngineBaseUrl
+} from '../utils/engineAuthHeaders';
 
 interface LogEntry {
   id: string;
@@ -27,13 +33,7 @@ interface ServerLogsTerminalProps {
   isOpen: boolean;
 }
 
-const getEngineUrl = (): string => {
-  const envUrl = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim();
-  if (envUrl && envUrl.startsWith('http')) {
-    return envUrl.replace(/\/+$/, '');
-  }
-  return 'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io';
-};
+const getEngineUrl = (): string => resolveEngineBaseUrl();
 
 const isSpamLog = (msg: string) => {
   if (!msg) return false;
@@ -447,10 +447,15 @@ export const ServerLogsTerminal: React.FC<ServerLogsTerminalProps> = ({ onClose,
       }
     });
 
-    // 2. Conexão SSE para streaming em tempo real do Node
+    // 2. Conexão SSE para streaming em tempo real do Node (com isolamento multi-tenant)
     let sse: EventSource | null = null;
+    const activeStreamTenant = resolveActiveTenantId();
+    const streamTenantQs =
+      !isPlatformAdminSession() && activeStreamTenant
+        ? `?tenantId=${encodeURIComponent(activeStreamTenant)}`
+        : '';
     try {
-      sse = new EventSource(`${url}/api/v1/system/logs/stream`);
+      sse = new EventSource(`${url}/api/v1/system/logs/stream${streamTenantQs}`);
       
       sse.onopen = () => {
         if (isSubscribed) {
@@ -481,7 +486,9 @@ export const ServerLogsTerminal: React.FC<ServerLogsTerminalProps> = ({ onClose,
 
           if (data.type === 'init') {
             const cutoff = clearCutoffRef.current;
+            const isAdminNow = isPlatformAdminSession();
             const filteredLogs = (data.logs || []).filter((log: LogEntry) => {
+              if (!isLogItemAllowedForTenant(log, activeStreamTenant, isAdminNow)) return false;
               if (isSpamLog(log.message)) return false;
               if (cutoff) {
                 const logTime = new Date(log.timestamp).getTime();
@@ -492,6 +499,7 @@ export const ServerLogsTerminal: React.FC<ServerLogsTerminalProps> = ({ onClose,
             setLogs(filteredLogs);
             setIsConnected(true);
           } else if (data.message) {
+            if (!isLogItemAllowedForTenant(data, activeStreamTenant, isPlatformAdminSession())) return;
             if (isSpamLog(data.message)) return;
 
             const cutoff = clearCutoffRef.current;

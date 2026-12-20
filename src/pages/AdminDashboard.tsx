@@ -4,7 +4,7 @@ import { LayoutDashboard, Building, CreditCard, ScrollText, LogOut, Search, Plus
 import { cn } from './ChatDashboard';
 import { Navigate } from 'react-router-dom';
 import { supabase, masterSupabase } from '../services/supabase';
-import { buildEngineAuthHeaders, XPOINT_PLATFORM_ADMIN_TENANT_ID } from '../utils/engineAuthHeaders';
+import { buildEngineAuthHeaders, resolveEngineBaseUrl, XPOINT_PLATFORM_ADMIN_TENANT_ID } from '../utils/engineAuthHeaders';
 import ThemeToggle from '../components/ThemeToggle';
 import { BrlCurrencyInput } from '../components/ui/BrlCurrencyInput';
 import {
@@ -121,7 +121,7 @@ export default function AdminDashboard() {
     }
   }, [activeTab, hasAdminToken]);
 
-  const apiUrl = import.meta.env.VITE_API_URL || 'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io';
+  const apiUrl = import.meta.env.VITE_API_URL || resolveEngineBaseUrl();
 
   const fetchData = async () => {
     setLoading(true);
@@ -323,6 +323,7 @@ export default function AdminDashboard() {
       evolution_api_instance: selectedInst,
       email: newCompany.email,
       password: newCompany.password,
+      global_api_key: crypto.randomUUID(),
       economic_group_id: newCompany.economic_group_id || null,
       status: 'active',
       settings: {

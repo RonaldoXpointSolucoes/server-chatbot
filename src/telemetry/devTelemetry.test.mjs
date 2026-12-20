@@ -15,7 +15,10 @@ import {
   createInstrumentedFetch,
   classifyFetchAbort,
   inspectLogicalApiJsonBody,
-  upsertFingerprintedEvent
+  upsertFingerprintedEvent,
+  runBackendErrorSync,
+  resetBackendSyncCursors,
+  isLogItemAllowedForTenant
 } from './fetchInterceptorCore.ts';
 import {
   formatSingleDiagnosticBlock,
@@ -590,5 +593,216 @@ test('codebase structural guards: Monkey QA removed, top-level ErrorBoundary act
     chatStoreSrc.includes("snoozed_until: null,\n            snoozed_at: null,\n            snoozed_by: null,\n            unread_count: 0") ||
       chatStoreSrc.includes("snoozed_until: null,\r\n            snoozed_at: null,\r\n            snoozed_by: null,\r\n            unread_count: 0"),
     'chatStore.ts batch resolve must clear snoozed_until, snoozed_at, snoozed_by, and unread_count'
+  );
+});
+
+test('backend sync cursor contract: full /recent hydration runs WITHOUT since after an earlier includeFullRecent=false poll, then incremental on subsequent open polls', async () => {
+  resetBackendSyncCursors();
+
+  const requestedUrls = [];
+  const capturedEvents = [];
+  const tenantA = '6685f96a-1d2f-43d3-b94c-b42e0880279e';
+  const tenantB = '11111111-2222-3333-4444-555555555555';
+  const nodes = [{ nodeId: 'PROD-C', label: 'Produção (PROD-C)', baseUrl: 'https://prod.example.com' }];
+  const headers = { 'x-devlogger-probe': '1', 'x-tenant-id': tenantA };
+
+  const fakeFetch = async (url) => {
+    const urlStr = String(url);
+    requestedUrls.push(urlStr);
+
+    if (urlStr.includes('/api/v1/system/logs/recent-errors')) {
+      // Simulate empty in-memory errorBuffer at boot (advances nodeLastSyncCursor to Date.now())
+      return new Response(JSON.stringify({ ok: true, errors: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+
+    if (urlStr.includes('/api/v1/system/logs/recent?')) {
+      const parsedUrl = new URL(urlStr);
+      const sinceParam = parsedUrl.searchParams.get('since');
+      if (!sinceParam) {
+        // Historical DB system_logs older than boot timestamp MUST be returned and ingested!
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            logs: [
+              {
+                id: 'hist-1',
+                level: 'warn',
+                subsystem: 'BAILEYS_XMPP',
+                code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+                message: '[WABIZ_FORBIDDEN_NON_BUSINESS] Meta bloqueou catálogo nativo em chip pessoal',
+                tenant_id: tenantA,
+                requires_action: true,
+                count: 4,
+                waPlatform: 'iphone',
+                created_at: '2026-12-20T15:00:00.000Z'
+              },
+              {
+                id: 'hist-2',
+                level: 'error',
+                subsystem: 'API_GATEWAY',
+                message: 'Non-actionable historical error with requires_action=false',
+                tenant_id: tenantA,
+                requires_action: false,
+                created_at: '2026-12-20T15:05:00.000Z'
+              },
+              {
+                id: 'cross-tenant-leak',
+                level: 'error',
+                subsystem: 'GASTROFOOD',
+                message: '[Gastrofood API] Falha de outro cliente',
+                tenant_id: tenantB,
+                requires_action: true,
+                created_at: '2026-12-20T15:06:00.000Z'
+              }
+            ]
+          }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          }
+        );
+      }
+
+      // Subsequent incremental poll WITH since
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          logs: [
+            {
+              id: 'inc-1',
+              level: 'error',
+              subsystem: 'SUPABASE_RLS',
+              code: 'COMPANY_SETTINGS_RLS_ZERO_ROWS',
+              message: 'Incremental RLS error after boot',
+              tenantId: tenantA,
+              requiresAction: true,
+              occurrences: 2,
+              timestamp: new Date(Date.now() + 1000).toISOString()
+            }
+          ]
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        }
+      );
+    }
+
+    return new Response('Not Found', { status: 404 });
+  };
+
+  // 1. Boot background poll with drawer closed (includeFullRecent: false)
+  const bootIngested = await runBackendErrorSync({
+    activeTenantId: tenantA,
+    includeFullRecent: false,
+    nodes,
+    headers,
+    isPlatformAdmin: false,
+    fetchImpl: fakeFetch,
+    onEvent: (ev) => capturedEvents.push(ev)
+  });
+
+  assert.equal(bootIngested, 0);
+  assert.equal(requestedUrls.length, 1);
+  assert.match(requestedUrls[0], /\/api\/v1\/system\/logs\/recent-errors\?since=0&tenantId=/);
+
+  // 2. User opens DevLogger drawer (includeFullRecent: true) -> MUST fetch /recent WITHOUT `since`!
+  const firstOpenIngested = await runBackendErrorSync({
+    activeTenantId: tenantA,
+    includeFullRecent: true,
+    nodes,
+    headers,
+    isPlatformAdmin: false,
+    fetchImpl: fakeFetch,
+    onEvent: (ev) => capturedEvents.push(ev)
+  });
+
+  assert.equal(requestedUrls.length, 2);
+  const firstRecentUrl = new URL(requestedUrls[1]);
+  assert.equal(firstRecentUrl.pathname, '/api/v1/system/logs/recent');
+  assert.equal(
+    firstRecentUrl.searchParams.get('since'),
+    null,
+    'First includeFullRecent=true hydration MUST NOT pass boot `since` cursor so historical system_logs are loaded'
+  );
+  assert.equal(firstRecentUrl.searchParams.get('tenantId'), tenantA);
+
+  // Cross-tenant row (`tenantB`) filtered out; 2 rows for `tenantA` ingested!
+  assert.equal(firstOpenIngested, 2);
+  assert.equal(capturedEvents.length, 2);
+  assert.equal(capturedEvents[0].code, 'WABIZ_FORBIDDEN_NON_BUSINESS');
+  assert.equal(capturedEvents[0].requiresAction, true, 'snake_case requires_action=true on warn must map to requiresAction=true');
+  assert.equal(capturedEvents[0].occurrences, 4, 'count=4 must map to occurrences=4');
+  assert.equal(capturedEvents[0].waPlatform, 'iphone');
+  assert.equal(capturedEvents[1].requiresAction, false, 'explicit requires_action=false on error must be preserved');
+
+  // 3. Second poll with drawer open (includeFullRecent: true) -> MUST NOW pass `since=<cursor>`!
+  const secondOpenIngested = await runBackendErrorSync({
+    activeTenantId: tenantA,
+    includeFullRecent: true,
+    nodes,
+    headers,
+    isPlatformAdmin: false,
+    fetchImpl: fakeFetch,
+    onEvent: (ev) => capturedEvents.push(ev)
+  });
+
+  assert.equal(requestedUrls.length, 3);
+  const secondRecentUrl = new URL(requestedUrls[2]);
+  assert.equal(secondRecentUrl.pathname, '/api/v1/system/logs/recent');
+  assert.ok(
+    Number(secondRecentUrl.searchParams.get('since')) > 0,
+    'Subsequent includeFullRecent=true polls MUST pass `since` cursor for incremental fetching'
+  );
+  assert.equal(secondOpenIngested, 1);
+  assert.equal(capturedEvents[2].occurrences, 2);
+
+  resetBackendSyncCursors();
+});
+
+test('multi-tenant SSE filter & Seam 2 global_api_key security guards (no public VITE_EVOLUTION_GLOBAL_API_KEY fallback)', () => {
+  const tenantA = '6685f96a-1d2f-43d3-b94c-b42e0880279e';
+  const tenantB = '99999999-8888-7777-6666-555555555555';
+
+  assert.equal(isLogItemAllowedForTenant({ tenantId: tenantA }, tenantA, false), true);
+  assert.equal(isLogItemAllowedForTenant({ tenant_id: tenantB }, tenantA, false), false);
+  assert.equal(isLogItemAllowedForTenant({ details: { company_id: tenantB } }, tenantA, false), false);
+  assert.equal(isLogItemAllowedForTenant({ tenant_id: tenantB }, tenantA, true), true);
+  assert.equal(isLogItemAllowedForTenant({ message: 'global server boot event' }, tenantA, false), true);
+
+  const engineAuthSrc = fs.readFileSync(path.join(repoRoot, 'src/utils/engineAuthHeaders.ts'), 'utf8');
+  assert.equal(
+    engineAuthSrc.includes('return fallbackEnvKey || null'),
+    false,
+    'resolveTenantGlobalApiKey must NEVER fall back to public VITE_EVOLUTION_GLOBAL_API_KEY'
+  );
+  assert.ok(
+    engineAuthSrc.includes('.update({ global_api_key: generatedKey })') &&
+      engineAuthSrc.includes(".is('global_api_key', null)"),
+    'resolveTenantGlobalApiKey must self-heal missing per-tenant global_api_key via masterSupabase'
+  );
+
+  const adminDashSrc = fs.readFileSync(path.join(repoRoot, 'src/pages/AdminDashboard.tsx'), 'utf8');
+  assert.ok(
+    adminDashSrc.includes('global_api_key: crypto.randomUUID()') &&
+      adminDashSrc.includes('import.meta.env.VITE_API_URL || resolveEngineBaseUrl()'),
+    'AdminDashboard.tsx must generate global_api_key on new companies and use resolveEngineBaseUrl()'
+  );
+
+  const clientLoginSrc = fs.readFileSync(path.join(repoRoot, 'src/pages/ClientLogin.tsx'), 'utf8');
+  assert.ok(
+    clientLoginSrc.includes('global_api_key: crypto.randomUUID()'),
+    'ClientLogin.tsx must generate global_api_key on newly created Google companies'
+  );
+
+  const devLoggerSrc = fs.readFileSync(path.join(repoRoot, 'src/components/DevLogger.tsx'), 'utf8');
+  assert.ok(
+    devLoggerSrc.includes('/api/v1/system/logs/stream${streamTenantQuery}') &&
+      devLoggerSrc.includes('isLogItemAllowedForTenant(logItem, activeSseTenantId, isAdminNow)') &&
+      devLoggerSrc.includes('logItem?.requiresAction ??'),
+    'DevLogger.tsx must scope SSE /stream by tenantId for non-admins and read requiresAction ?? requires_action'
   );
 });

@@ -711,6 +711,7 @@ export default function ClientLogin() {
         name: googleLinkModal.newCompanyName.trim(),
         email: googleLinkModal.email,
         password: crypto.randomUUID().slice(0, 12),
+        global_api_key: crypto.randomUUID(),
         status: 'active',
         settings: { google_email: googleLinkModal.email },
         current_period_end: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)

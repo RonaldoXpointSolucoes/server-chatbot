@@ -3,6 +3,7 @@ import {
   isSupabaseRetryScopeActive
 } from '../utils/devLoggerNetworkFilter.mjs';
 import {
+  shouldSuppressTelemetryNoise,
   inferSubsystem,
   buildTelemetryFingerprint
 } from './noisePolicy.ts';
@@ -609,4 +610,201 @@ export function upsertFingerprintedEvent(
   };
 
   return [created, ...existing];
+}
+
+// ============================================================================
+// 5. BACKEND RECENT ERRORS & HISTORICAL `system_logs` HYDRATION CORE
+// ============================================================================
+
+export interface BackendSyncNodeSpec {
+  nodeId: 'PROD-C' | 'ALFA-A';
+  label: string;
+  baseUrl: string;
+}
+
+export interface BackendErrorSyncParams {
+  activeTenantId: string | null;
+  includeFullRecent?: boolean;
+  nodes: BackendSyncNodeSpec[];
+  headers: Record<string, string>;
+  isPlatformAdmin?: boolean;
+  fetchImpl?: typeof fetch;
+  onEvent: (event: Record<string, any>) => void;
+}
+
+const nodeLastSyncCursor: Record<string, string> = {};
+const nodeFullRecentHydrated: Record<string, boolean> = {};
+
+export function resetBackendSyncCursors(): void {
+  for (const key of Object.keys(nodeLastSyncCursor)) {
+    delete nodeLastSyncCursor[key];
+  }
+  for (const key of Object.keys(nodeFullRecentHydrated)) {
+    delete nodeFullRecentHydrated[key];
+  }
+}
+
+export function extractLogItemTenantId(item: any): string | null {
+  const raw =
+    item?.tenantId ||
+    item?.tenant_id ||
+    item?.company_id ||
+    item?.details?.tenantId ||
+    item?.details?.tenant_id ||
+    item?.details?.company_id ||
+    null;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+}
+
+export function isLogItemAllowedForTenant(
+  item: any,
+  activeTenantId: string | null | undefined,
+  isPlatformAdmin: boolean
+): boolean {
+  if (isPlatformAdmin) return true;
+  if (!activeTenantId) return true;
+  const itemTenant = extractLogItemTenantId(item);
+  if (!itemTenant) return true;
+  return itemTenant === activeTenantId;
+}
+
+export async function runBackendErrorSync(params: BackendErrorSyncParams): Promise<number> {
+  const {
+    activeTenantId,
+    includeFullRecent = false,
+    nodes,
+    headers,
+    isPlatformAdmin = false,
+    fetchImpl = fetch,
+    onEvent
+  } = params;
+
+  let ingestedCount = 0;
+
+  await Promise.all(
+    nodes.map(async (node) => {
+      const cursorKey = `${node.nodeId}:${activeTenantId || 'global'}`;
+      const since = nodeLastSyncCursor[cursorKey] || '0';
+      const fullRecentHydrated = Boolean(nodeFullRecentHydrated[cursorKey]);
+
+      const endpointsToTry: Array<{ url: string; isFullRecent: boolean }> = [];
+      if (includeFullRecent) {
+        const qs = new URLSearchParams({ limit: '60' });
+        if (activeTenantId) qs.set('tenantId', activeTenantId);
+        // Only attach `since` AFTER the first full historical `/recent` hydration succeeds for this cursorKey!
+        if (fullRecentHydrated && since !== '0') {
+          qs.set('since', since);
+        }
+        endpointsToTry.push({
+          url: `${node.baseUrl}/api/v1/system/logs/recent?${qs.toString()}`,
+          isFullRecent: true
+        });
+      }
+
+      endpointsToTry.push({
+        url: `${node.baseUrl}/api/v1/system/logs/recent-errors?since=${encodeURIComponent(since)}${
+          activeTenantId ? `&tenantId=${encodeURIComponent(activeTenantId)}` : ''
+        }`,
+        isFullRecent: false
+      });
+
+      for (const candidate of endpointsToTry) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        try {
+          const resp = await fetchImpl(candidate.url, {
+            method: 'GET',
+            headers,
+            signal: controller.signal
+          });
+          clearTimeout(timer);
+          if (!resp.ok) continue;
+
+          const data = await resp.json().catch(() => null);
+          const rawItems: any[] = Array.isArray(data?.logs)
+            ? data.logs
+            : Array.isArray(data?.errors)
+              ? data.errors
+              : [];
+
+          let maxTs = Number(since) || 0;
+
+          for (const item of rawItems) {
+            const rawLevel = String(item?.level || 'error').toLowerCase();
+            if (rawLevel !== 'error' && rawLevel !== 'warn' && rawLevel !== 'fatal') {
+              continue;
+            }
+            const msg = String(item?.message || '').trim();
+            if (!msg) continue;
+
+            if (!isLogItemAllowedForTenant(item, activeTenantId, isPlatformAdmin)) {
+              continue;
+            }
+
+            if (
+              shouldSuppressTelemetryNoise({
+                message: msg,
+                level: rawLevel,
+                subsystem: item?.subsystem,
+                code: item?.code
+              })
+            ) {
+              continue;
+            }
+
+            const itemTimeMs = new Date(item?.timestamp || item?.created_at || Date.now()).getTime();
+            if (Number.isFinite(itemTimeMs) && itemTimeMs > maxTs) {
+              maxTs = itemTimeMs;
+            }
+
+            const itemTenant = extractLogItemTenantId(item);
+            onEvent({
+              level: rawLevel === 'warn' ? 'warn' : 'error',
+              subsystem: item?.subsystem,
+              code: item?.code,
+              message: msg,
+              source: `Servidor Node.js (${node.nodeId})`,
+              nodeId: item?.nodeId || node.nodeId,
+              tenantId: itemTenant || activeTenantId,
+              instanceId: item?.instanceId || item?.instance_id || item?.details?.instanceId,
+              waPlatform: item?.waPlatform || item?.details?.waPlatform,
+              httpStatus: item?.httpStatus,
+              traceId: item?.traceId,
+              origin: 'backend_sync',
+              requiresAction: Boolean(
+                item?.requiresAction ??
+                  item?.requires_action ??
+                  (rawLevel === 'error' || rawLevel === 'fatal')
+              ),
+              severity:
+                item?.severity ||
+                (rawLevel === 'fatal' ? 'critical' : rawLevel === 'error' ? 'high' : 'medium'),
+              timestamp: item?.timestamp || item?.created_at,
+              firstSeen: item?.firstSeen,
+              lastSeen: item?.lastSeen,
+              occurrences: item?.occurrences || item?.count || 1,
+              skipPersist: true,
+              details: item
+            });
+            ingestedCount++;
+          }
+
+          if (candidate.isFullRecent) {
+            nodeFullRecentHydrated[cursorKey] = true;
+          }
+
+          if (maxTs > 0) {
+            nodeLastSyncCursor[cursorKey] = String(maxTs);
+          } else if (!nodeLastSyncCursor[cursorKey]) {
+            nodeLastSyncCursor[cursorKey] = String(Date.now());
+          }
+          break; // Succeeded on primary endpoint for this node
+        } catch {
+          clearTimeout(timer);
+        }
+      }
+    })
+  );
+
+  return ingestedCount;
 }
