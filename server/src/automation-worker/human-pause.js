@@ -106,7 +106,7 @@ export async function fetchRecentHumanConversationGuard({
     windowMs = DEFAULT_HUMAN_CONVERSATION_WINDOW_MS
 } = {}) {
     if (!supabase || !conversationId) {
-        return { blocked: false, reason: 'missing_params' };
+        return { blocked: false, reason: 'missing_params', messages: [] };
     }
     try {
         const { data, error } = await supabase
@@ -118,12 +118,14 @@ export async function fetchRecentHumanConversationGuard({
 
         if (error) {
             console.warn('[HumanPause] Aviso ao checar histórico humano recente:', error.message);
-            return { blocked: false, reason: 'query_error' };
+            return { blocked: false, reason: 'query_error', messages: [] };
         }
-        return evaluateRecentHumanConversationGuard(data || [], { nowMs, windowMs });
+        const rows = Array.isArray(data) ? data : [];
+        const guard = evaluateRecentHumanConversationGuard(rows, { nowMs, windowMs });
+        return { ...guard, messages: rows };
     } catch (err) {
         console.warn('[HumanPause] Exceção ao checar histórico humano recente:', err?.message || err);
-        return { blocked: false, reason: 'exception' };
+        return { blocked: false, reason: 'exception', messages: [] };
     }
 }
 

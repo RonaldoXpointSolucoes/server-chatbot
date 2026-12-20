@@ -1013,6 +1013,123 @@ export async function handleCourierInboundOperationalTurn({
 }
 
 /**
+ * Resolves and clears any active delivery bridge in RAM + DB on BOTH customer and courier
+ * when an order transitions to `CONCLUIDO` or `CANCELADO`, preventing stale Leg B hijacking
+ * of post-delivery complaints and clearing the courier's active bridge badge.
+ */
+export async function resolveDeliveryBridgeOnOrderClosed({
+  supabase,
+  realtime = null,
+  tenantId,
+  customerContactId,
+  customerConvId = null,
+  customerProfile = null,
+  fallbackCourierContactId = null,
+  orderNumber = null,
+  timestamp = new Date()
+} = {}) {
+  if (!tenantId || !customerContactId) return { resolved: false };
+
+  const tsDate = timestamp instanceof Date ? timestamp : new Date(timestamp);
+  const isoTs = Number.isNaN(tsDate.getTime()) ? new Date().toISOString() : tsDate.toISOString();
+
+  const custKey = `${tenantId}:${customerContactId}`;
+  const memCustBridge = activeBridgesByCustomerKey.get(custKey) || null;
+  const dbCustBridge = customerProfile?.active_delivery_bridge || null;
+  const activeBridgeRef = memCustBridge || dbCustBridge || null;
+
+  // Always evict customer bridge from RAM
+  activeBridgesByCustomerKey.delete(custKey);
+
+  const courierContactId =
+    activeBridgeRef?.courier_contact_id ||
+    fallbackCourierContactId ||
+    null;
+  const targetBridgeId = activeBridgeRef?.bridge_id || null;
+
+  let resolvedCustomerBridge = null;
+  if (
+    activeBridgeRef &&
+    (activeBridgeRef.status === 'AWAITING_CUSTOMER' || activeBridgeRef.status === 'RELAYED')
+  ) {
+    resolvedCustomerBridge = {
+      ...activeBridgeRef,
+      role: 'customer',
+      status: 'RESOLVED',
+      updated_at: isoTs
+    };
+  }
+
+  if (courierContactId) {
+    const courierKey = `${tenantId}:${courierContactId}`;
+    const memCourierBridge = activeBridgesByCourierKey.get(courierKey) || null;
+    const matchesCourierMem =
+      memCourierBridge &&
+      ((targetBridgeId && memCourierBridge.bridge_id === targetBridgeId) ||
+        memCourierBridge.customer_contact_id === customerContactId ||
+        (orderNumber && String(memCourierBridge.order_number || '') === String(orderNumber)));
+    if (matchesCourierMem || !memCourierBridge?.customer_contact_id) {
+      activeBridgesByCourierKey.delete(courierKey);
+    }
+
+    if (supabase && typeof supabase.from === 'function') {
+      try {
+        const { data: courierRow } = await supabase
+          .from('contacts')
+          .select('id, customer_profile')
+          .eq('id', courierContactId)
+          .maybeSingle();
+        const cProf =
+          courierRow?.customer_profile && typeof courierRow.customer_profile === 'object'
+            ? { ...courierRow.customer_profile }
+            : null;
+        const dbCourierBridge = cProf?.active_delivery_bridge || null;
+        const shouldResolveCourierDb =
+          dbCourierBridge &&
+          (dbCourierBridge.status === 'AWAITING_CUSTOMER' || dbCourierBridge.status === 'RELAYED') &&
+          ((targetBridgeId && dbCourierBridge.bridge_id === targetBridgeId) ||
+            dbCourierBridge.customer_contact_id === customerContactId ||
+            (orderNumber && String(dbCourierBridge.order_number || '') === String(orderNumber)));
+
+        if (shouldResolveCourierDb) {
+          const resolvedCourierBridge = {
+            ...dbCourierBridge,
+            role: 'courier',
+            status: 'RESOLVED',
+            updated_at: isoTs
+          };
+          const nextCourierProf = {
+            ...cProf,
+            active_delivery_bridge: resolvedCourierBridge
+          };
+          await supabase
+            .from('contacts')
+            .update({ customer_profile: nextCourierProf })
+            .eq('id', courierContactId);
+
+          if (realtime && typeof realtime.publishInboxEvent === 'function') {
+            realtime.publishInboxEvent(tenantId, 'contact.updated', {
+              id: courierContactId,
+              contact_id: courierContactId,
+              conversation_id: dbCourierBridge.courier_conv_id || null,
+              customer_profile: nextCourierProf
+            }).catch(() => {});
+          }
+        }
+      } catch (err) {
+        console.warn('[CourierCustomerBridge] Aviso ao resolver ponte no contato do entregador:', err?.message || err);
+      }
+    }
+  }
+
+  return {
+    resolved: Boolean(resolvedCustomerBridge || courierContactId),
+    resolvedCustomerBridge,
+    customerConvId
+  };
+}
+
+/**
  * Resolves an active delivery bridge (or proactive GPS pin on `SAIU_PARA_ENTREGA`) for a customer contact.
  */
 export function resolveActiveBridgeForCustomer(
@@ -1020,9 +1137,36 @@ export function resolveActiveBridgeForCustomer(
   { tenantId = null, contactId = null, rawPayload = null, mediaItems = [], messageType = 'text', textMessage = '', now = new Date() } = {}
 ) {
   const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  const todayKey = getSaoPauloDateKey(nowMs);
   const cid = customerContact?.id || contactId || null;
-  const memBridge = (tenantId && cid) ? activeBridgesByCustomerKey.get(`${tenantId}:${cid}`) : null;
+  const custKey = (tenantId && cid) ? `${tenantId}:${cid}` : null;
+
+  // Guard 1: If customer's same-day active_order is already CONCLUIDO or CANCELADO, evict stale RAM bridge and return null
+  // so post-delivery messages (e.g. complaints) are never hijacked by Leg B!
+  const memActiveOrder = (tenantId && cid)
+    ? getTenantActiveOrdersInMemory(tenantId, { maxAgeMs: 6 * 60 * 60 * 1000, nowMs }).find((e) => e.contact_id === cid)?.active_order
+    : null;
+  const currentActiveOrder = customerContact?.customer_profile?.active_order || memActiveOrder || null;
+  if (
+    currentActiveOrder &&
+    (!currentActiveOrder.date_key || currentActiveOrder.date_key === todayKey) &&
+    (currentActiveOrder.stage === 'CONCLUIDO' || currentActiveOrder.stage === 'CANCELADO')
+  ) {
+    if (custKey) activeBridgesByCustomerKey.delete(custKey);
+    return null;
+  }
+
+  let memBridge = custKey ? activeBridgesByCustomerKey.get(custKey) : null;
   const dbBridge = customerContact?.customer_profile?.active_delivery_bridge || null;
+
+  // Guard 2: If DB explicitly marked the bridge RESOLVED or EXPIRED, evict stale in-memory copy
+  if (dbBridge && (dbBridge.status === 'RESOLVED' || dbBridge.status === 'EXPIRED')) {
+    if (!memBridge || !memBridge.bridge_id || memBridge.bridge_id === dbBridge.bridge_id) {
+      if (custKey) activeBridgesByCustomerKey.delete(custKey);
+      memBridge = null;
+    }
+  }
+
   const bridge = memBridge || dbBridge;
 
   if (bridge && (bridge.role === 'customer' || !bridge.role)) {

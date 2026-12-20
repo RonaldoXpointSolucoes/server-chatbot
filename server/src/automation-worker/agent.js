@@ -3137,6 +3137,32 @@ class AutomationWorker {
         return true;
     }
 
+    _buildBridgeTurnContext(jobOrParams = null) {
+        if (!jobOrParams) return null;
+        if (jobOrParams.params) {
+            const items = Array.isArray(jobOrParams.inboundItems) ? jobOrParams.inboundItems : [];
+            const hasLoc = items.some((it) => it?.messageType === 'location') || jobOrParams.params?.messageType === 'location';
+            const latestRaw = [...items].reverse().find((it) => it?.rawPayload)?.rawPayload || jobOrParams.params?.rawPayload || null;
+            const combinedTxt = Array.isArray(jobOrParams.textMessages)
+                ? jobOrParams.textMessages.filter(Boolean).join('\n')
+                : (jobOrParams.params?.textMessage || '');
+            return {
+                tenantId: jobOrParams.params?.tenantId || null,
+                rawPayload: latestRaw,
+                mediaItems: items.length > 0 ? items : (jobOrParams.params?.mediaItems || []),
+                messageType: hasLoc ? 'location' : (jobOrParams.params?.messageType || 'text'),
+                textMessage: combinedTxt
+            };
+        }
+        return {
+            tenantId: jobOrParams.tenantId || null,
+            rawPayload: jobOrParams.rawPayload || null,
+            mediaItems: Array.isArray(jobOrParams.mediaItems) ? jobOrParams.mediaItems : [],
+            messageType: jobOrParams.messageType || 'text',
+            textMessage: jobOrParams.textMessage || ''
+        };
+    }
+
     async triggerGeneration(key, expectedJob = null) {
         const job = expectedJob || this.pendingJobs?.get(key);
         if (!job || job.cancelled || this.pendingJobs?.get(key) !== job) return;
@@ -3149,7 +3175,14 @@ class AutomationWorker {
             if (job.cancelled || this.pendingJobs?.get(key) !== job) return;
 
             // Pre-generation check: abort immediately if a human operator replied during the debounce window
-            const preCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid, supabase, job.params.instanceId);
+            const preCheck = await this.checkCanSendAiResponse(
+                job.params.conversationId,
+                job.params.contactId,
+                job.params.jid,
+                supabase,
+                job.params.instanceId,
+                this._buildBridgeTurnContext(job)
+            );
             if (!preCheck.allowed) {
                 if (this._rescheduleJobAfterTransientGuardFailure(key, job, preCheck, 'pre_generation')) return;
                 console.log(`[AutomationWorker] Geração abortada antes de chamar IA para ${key}: ${preCheck.reason}`);
@@ -3219,7 +3252,14 @@ class AutomationWorker {
                     return;
                 }
 
-                const postGenCheck = await this.checkCanSendAiResponse(job.params.conversationId, job.params.contactId, job.params.jid, supabase, job.params.instanceId);
+                const postGenCheck = await this.checkCanSendAiResponse(
+                    job.params.conversationId,
+                    job.params.contactId,
+                    job.params.jid,
+                    supabase,
+                    job.params.instanceId,
+                    this._buildBridgeTurnContext(job)
+                );
                 if (!postGenCheck.allowed) {
                     if (!hadIrreversibleSideEffect) {
                         job.generating = false;
@@ -8439,7 +8479,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
         });
     }
 
-    async checkCanSendAiResponse(conversationId, contactId, jid = null, supabaseClient = supabase, instanceId = null) {
+    async checkCanSendAiResponse(conversationId, contactId, jid = null, supabaseClient = supabase, instanceId = null, turnContext = null) {
         try {
             const recentPauseReason = this.isRecentlyHumanPaused({ conversationId, instanceId, contactId, jid });
             if (recentPauseReason) {
@@ -8456,20 +8496,20 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 conversationId
                     ? supabaseClient
                         .from('conversations')
-                        .select('id, status, ai_paused, ai_paused_manually, snoozed_until, updated_at')
+                        .select('id, tenant_id, status, ai_paused, ai_paused_manually, snoozed_until, updated_at')
                         .eq('id', conversationId)
                         .maybeSingle()
                     : Promise.resolve({ data: null, error: null }),
                 contactId
                     ? supabaseClient
                         .from('contacts')
-                        .select('id, bot_status, bot_paused_until, customer_profile')
+                        .select('id, tenant_id, bot_status, bot_paused_until, customer_profile')
                         .eq('id', contactId)
                         .maybeSingle()
                     : Promise.resolve({ data: null, error: null }),
                 conversationId
                     ? fetchRecentHumanConversationGuard({ supabase: supabaseClient, conversationId, nowMs })
-                    : Promise.resolve({ blocked: false })
+                    : Promise.resolve({ blocked: false, messages: [] })
             ]);
 
             if (convRes?.error) {
@@ -8484,6 +8524,11 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 
             const currentConv = convRes?.data || null;
             const currentContact = contactRes?.data || null;
+            const effectiveTenantId =
+                turnContext?.tenantId ||
+                currentConv?.tenant_id ||
+                currentContact?.tenant_id ||
+                null;
 
             // 🛵 Entregador Ativo em Turno: ignora `bot_status === 'paused'` legado (usado para bloquear cardápio),
             // respeitando rigorosamente intervenção humana nos últimos 20 min ou pausa manual na conversa durante o turno!
@@ -8501,7 +8546,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 const courierRoute = evaluateCourierOperationalRouting({
                     contact: currentContact,
                     conversation: currentConv,
-                    recentMessages: [],
+                    recentMessages: Array.isArray(humanGuard?.messages) ? humanGuard.messages : [],
                     isMemHumanPaused: false,
                     nowMs
                 });
@@ -8521,8 +8566,19 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 };
             }
 
-            // 🛵 Ponte Motoboy ↔ Cliente Ativa: permite resposta/repasse imediato do cliente ao motoboy quando não há humano ativo
-            if (hasActiveCustomerDeliveryBridge(currentContact, { contactId, now: new Date(nowMs) })) {
+            // 🛵 Ponte Motoboy ↔ Cliente Ativa (incluindo Pino GPS proativo em SAIU_PARA_ENTREGA):
+            // permite resposta/repasse imediato do cliente ao motoboy mesmo em conversa `open` sem humano ativo!
+            if (
+                hasActiveCustomerDeliveryBridge(currentContact, {
+                    tenantId: effectiveTenantId,
+                    contactId,
+                    rawPayload: turnContext?.rawPayload || null,
+                    mediaItems: Array.isArray(turnContext?.mediaItems) ? turnContext.mediaItems : [],
+                    messageType: turnContext?.messageType || 'text',
+                    textMessage: turnContext?.textMessage || '',
+                    now: new Date(nowMs)
+                })
+            ) {
                 return { allowed: true, isDeliveryBridgeMode: true };
             }
             const pauseExpiry = currentContact?.bot_paused_until || null;
@@ -8591,7 +8647,8 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 
         try {
             // DOUBLE CHECK 1: Validação no banco de dados ANTES de simular digitação
-            const check1 = await this.checkCanSendAiResponse(conversationId, contactId, jid, db, instanceId);
+            const bridgeTurnCtx = this._buildBridgeTurnContext(coordOpts?.job || params);
+            const check1 = await this.checkCanSendAiResponse(conversationId, contactId, jid, db, instanceId, bridgeTurnCtx);
             if (!check1.allowed) {
                 console.log(`[AutomationWorker] Envio de IA abortado no Double-Check 1 para conversa ${conversationId}: ${check1.reason}`);
                 this.pendingHandoffConvs?.delete(conversationId);
@@ -8640,7 +8697,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 }
 
                 // DOUBLE CHECK 2: Validação no banco de dados APÓS a digitação e IMEDIATAMENTE ANTES do envio
-                const check2 = await this.checkCanSendAiResponse(conversationId, contactId, jid, db, instanceId);
+                const check2 = await this.checkCanSendAiResponse(conversationId, contactId, jid, db, instanceId, bridgeTurnCtx);
                 if (!check2.allowed) {
                     console.log(`[AutomationWorker] Envio de IA abortado no Double-Check 2 (pós-digitação) para conversa ${conversationId}: ${check2.reason}`);
                     this.pendingHandoffConvs?.delete(conversationId);
@@ -8967,8 +9024,8 @@ const defaultAutomationWorker = new AutomationWorker();
 closingSoonNudgeManager.configure({
     supabase,
     nodeId: NODE_ID,
-    checkCanSendAiResponseFn: (conversationId, contactId, jid, dbClient, instanceId) =>
-        defaultAutomationWorker.checkCanSendAiResponse(conversationId, contactId, jid, dbClient || supabase, instanceId),
+    checkCanSendAiResponseFn: (conversationId, contactId, jid, dbClient, instanceId, turnContext = null) =>
+        defaultAutomationWorker.checkCanSendAiResponse(conversationId, contactId, jid, dbClient || supabase, instanceId, turnContext),
     sendNudgeFn: async ({ candidate, messageText, nudgeKey, closingStatus }) => {
         let liveSock = null;
         try {

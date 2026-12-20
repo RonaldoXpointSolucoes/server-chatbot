@@ -21,6 +21,7 @@ import {
 } from './courier-roster-service.js';
 import { syncContactAutoLabelsFromConversationPdv } from './contact-auto-labels.js';
 import { recordAiCrmInternalNote } from './crm-internal-note-helper.js';
+import { resolveDeliveryBridgeOnOrderClosed } from './courier-customer-bridge.js';
 import { getBrPhoneVariations } from '../event-processor/helpers.js';
 import { BoundedMap } from '../utils/boundedCache.js';
 
@@ -615,18 +616,32 @@ export async function processPdvKdsLifecycleEvent({
     active_order: nextActiveOrder
   };
 
-  // Auto-resolve any open delivery bridge on this customer when order completes or cancels
-  if (
-    (stage === 'CONCLUIDO' || stage === 'CANCELADO') &&
-    nextProfile.active_delivery_bridge &&
-    (nextProfile.active_delivery_bridge.status === 'AWAITING_CUSTOMER' ||
-      nextProfile.active_delivery_bridge.status === 'RELAYED')
-  ) {
-    nextProfile.active_delivery_bridge = {
-      ...nextProfile.active_delivery_bridge,
-      status: 'RESOLVED',
-      updated_at: isoTs
-    };
+  // Auto-resolve any open delivery bridge (in RAM + DB on BOTH customer and courier) when order completes or cancels
+  if (stage === 'CONCLUIDO' || stage === 'CANCELADO') {
+    const bridgeCloseRes = await resolveDeliveryBridgeOnOrderClosed({
+      supabase,
+      realtime,
+      tenantId,
+      customerContactId: resolvedContactId,
+      customerConvId: conversationId,
+      customerProfile: nextProfile,
+      fallbackCourierContactId: prevCourierContactId || nextCourierContactId,
+      orderNumber: mergedOrderNumber,
+      timestamp: tsDate
+    });
+    if (bridgeCloseRes?.resolvedCustomerBridge) {
+      nextProfile.active_delivery_bridge = bridgeCloseRes.resolvedCustomerBridge;
+    } else if (
+      nextProfile.active_delivery_bridge &&
+      (nextProfile.active_delivery_bridge.status === 'AWAITING_CUSTOMER' ||
+        nextProfile.active_delivery_bridge.status === 'RELAYED')
+    ) {
+      nextProfile.active_delivery_bridge = {
+        ...nextProfile.active_delivery_bridge,
+        status: 'RESOLVED',
+        updated_at: isoTs
+      };
+    }
   }
 
   // Persist customer_profile

@@ -579,6 +579,7 @@ export function buildCustomerProfileFromSources({
     ).trim().slice(0, 20);
 
     return {
+        ...prev,
         version: 1,
         ...(gastrofoodCodigo ? { gastrofood_codigo: gastrofoodCodigo } : {}),
         customer_tier: loyalty.tier,

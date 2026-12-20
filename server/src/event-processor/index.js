@@ -2839,13 +2839,11 @@ class EventProcessor {
                               return;
                           }
                           console.log(`[EventProcessor] Sandbox Ativo: Forçando resposta da IA em chat 'open' para o celular homologado (${b.phone}).`);
-                      } else if (!b.isCourierOperationalAllowed && !b.hasActiveDeliveryBridge) {
-                          // Para status 'bot' ou 'teste_robo', se houver whitelist de testes configurada, o cliente precisa estar nela
-                          if (testNumbers.length > 0 && !isTestAllowed) {
-                              console.log(`[EventProcessor] Sandbox da Instância Ativo: Mensagem do celular (${b.phone}) não está na whitelist de testes da instância. Silenciando robô.`);
-                              releaseTriggerBuffers();
-                              return;
-                          }
+                      } else if (testNumbers.length > 0 && !isTestAllowed) {
+                          // Se houver whitelist de testes configurada na instância (Sandbox), todo celular precisa estar nela
+                          console.log(`[EventProcessor] Sandbox da Instância Ativo: Mensagem do celular (${b.phone}) não está na whitelist de testes da instância. Silenciando robô.`);
+                          releaseTriggerBuffers();
+                          return;
                       }
 
                       try {
@@ -2876,8 +2874,13 @@ class EventProcessor {
                           const { companyData, botsData } = cachedTenantAi;
 
                           // 1. Prioridade do Flow Engine (Typebot Visual): executa independentemente do toggle de IA Generativa (`global_ai_enabled`),
-                          // pois possui controle próprio de publicação (`active_version_id` em `flows`).
-                          if (b.tenantId && b.tenantId !== '00000000-0000-0000-0000-000000000000') {
+                          // exceto em Modo Logística do Entregador ou Ponte Motoboy ↔ Cliente (evita disparar menu comercial ao motoboy ou engolir retorno da ponte!).
+                          if (
+                              b.tenantId &&
+                              b.tenantId !== '00000000-0000-0000-0000-000000000000' &&
+                              !b.isCourierOperationalAllowed &&
+                              !b.hasActiveDeliveryBridge
+                          ) {
                               try {
                                   const handledByFlow = await FlowEngine.processIncomingMessage({
                                       tenantId: b.tenantId,

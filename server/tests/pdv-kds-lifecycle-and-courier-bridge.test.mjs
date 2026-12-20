@@ -771,8 +771,8 @@ test('4. 4-Tier Courier Matching (Leo Boy Burguer / Leo🙃 ↔ Leonardo De Jesu
   assert.equal(routeBlockedByHuman.allowed, false);
   assert.equal(routeBlockedByHuman.reason, 'recent_human_operator_20m');
 
-  // Operator manually pauses conversation during current shift AFTER courier enrollment -> MUST block
-  const routeBlockedByShiftPause = evaluateCourierOperationalRouting({
+  // 2nd KDS ping of the shift bumps conversations.updated_at while preserving legacy ai_paused/bot_status='paused' -> MUST STAY ALLOWED!
+  const routeStillAllowedAfter2ndKdsPing = evaluateCourierOperationalRouting({
     contact: leoAfterEnroll,
     conversation: {
       ...convLeoRow,
@@ -783,8 +783,29 @@ test('4. 4-Tier Courier Matching (Leo Boy Burguer / Leo🙃 ↔ Leonardo De Jesu
     recentMessages: [],
     nowMs: new Date('2026-12-20T22:16:00.000Z').getTime()
   });
-  assert.equal(routeBlockedByShiftPause.allowed, false);
-  assert.equal(routeBlockedByShiftPause.reason, 'manual_conversation_pause_during_shift');
+  assert.equal(routeStillAllowedAfter2ndKdsPing.allowed, true, '2nd KDS ping bumping updated_at must NEVER silence Leo Boy Burguer');
+
+  // Real UI manual pause during current shift ("IA Luna Pausada" system message or explicit manual_paused_at) -> MUST block!
+  const routeBlockedByShiftSystemPause = evaluateCourierOperationalRouting({
+    contact: leoAfterEnroll,
+    conversation: {
+      ...convLeoRow,
+      ai_paused: true,
+      ai_paused_manually: true,
+      updated_at: '2026-12-20T22:15:00.000Z'
+    },
+    recentMessages: [
+      {
+        sender_type: 'system',
+        direction: 'outbound',
+        text_content: '⏸️ IA Luna Pausada manualmente por Ronaldo Clemente',
+        timestamp: '2026-12-20T22:15:00.000Z'
+      }
+    ],
+    nowMs: new Date('2026-12-20T22:16:00.000Z').getTime()
+  });
+  assert.equal(routeBlockedByShiftSystemPause.allowed, false);
+  assert.equal(routeBlockedByShiftSystemPause.reason, 'manual_system_pause_during_shift');
 });
 
 test('5. Totem Senha N°: 5 -> Pronto lifecycle, Salão / Totem auto-label, and Same-Day Order Context enrichment', async () => {
@@ -1382,4 +1403,249 @@ test('8. AutomationWorker.generateResponse E2E integration: Courier Mode Leg A, 
   assert.match(sentPackets[1].payload.text, /https:\/\/www\.google\.com\/maps\?q=-23\.600974,-46\.765252/);
   assert.equal(sentPackets[2].targetJid, '5511987690289@s.whatsapp.net');
   assert.equal(sentPackets[2].payload.location.degreesLatitude, -23.600974);
+
+  // 3. Adversarial Regression #2: Order completes (`🎉 SEU PEDIDO FOI CONCLUÍDO 🎉`) ->
+  // MUST resolve bridge in RAM + DB on BOTH customer and courier, AND subsequent complaint ("Faltou a batata frita!")
+  // MUST NOT be hijacked by Leg B (zero messages to Leo) and MUST trigger post-delivery complaint escalation!
+  const completedAtIso = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+  const realtimeUpdates = [];
+  const trackingRealtime = {
+    async publishInboxEvent(tId, ev, payload) {
+      realtimeUpdates.push({ tId, ev, payload });
+    }
+  };
+
+  await processPdvKdsLifecycleEvent({
+    supabase: mockSupabase,
+    realtime: trackingRealtime,
+    tenantId: 'tenant-bp',
+    instanceId: 'inst-bp',
+    conversationId: 'dddd4444-4444-4444-8444-444444444444',
+    contactId: 'bbbb2222-2222-4222-8222-222222222222',
+    text: '🎉 *SEU PEDIDO FOI CONCLUÍDO* 🎉\n🖊️ *Avalie sua experiência*\nObrigado pela preferência!',
+    timestamp: completedAtIso
+  });
+
+  const mariaAfterClose = mockSupabase.db.contacts.find((c) => c.id === 'bbbb2222-2222-4222-8222-222222222222');
+  const leoAfterClose = mockSupabase.db.contacts.find((c) => c.id === 'aaaa1111-1111-4111-8111-111111111111');
+  assert.equal(mariaAfterClose.customer_profile.active_order.stage, 'CONCLUIDO');
+  assert.equal(mariaAfterClose.customer_profile.active_delivery_bridge.status, 'RESOLVED', 'Customer bridge must be RESOLVED');
+  assert.equal(leoAfterClose.customer_profile.active_delivery_bridge.status, 'RESOLVED', 'Courier bridge must ALSO be RESOLVED');
+  assert.ok(
+    realtimeUpdates.some((u) => u.ev === 'contact.updated' && u.payload.contact_id === 'aaaa1111-1111-4111-8111-111111111111'),
+    'Must emit contact.updated for courier when order closes active bridge'
+  );
+
+  const packetsBeforeComplaint = sentPackets.length;
+  const complaintReply = await AutomationWorker.generateResponse({
+    tenantId: 'tenant-bp',
+    instanceId: 'inst-bp',
+    conversationId: 'dddd4444-4444-4444-8444-444444444444',
+    contactId: 'bbbb2222-2222-4222-8222-222222222222',
+    jid: '5511998887766@s.whatsapp.net',
+    textMessage: 'Oi, faltou a batata frita no meu pedido!',
+    botSettings: { id: 'bot-1', name: 'Luna Recepção' },
+    sock: mockSock,
+    supabaseClient: mockSupabase,
+    realtimeClient: trackingRealtime
+  });
+
+  assert.equal(sentPackets.length, packetsBeforeComplaint, 'Post-delivery complaint after CONCLUIDO must NOT be forwarded to motoboy via Leg B!');
+  assert.match(complaintReply, /sinto muito/i);
+  assert.match(complaintReply, /#14453/);
+  const mariaAfterComplaint = mockSupabase.db.contacts.find((c) => c.id === 'bbbb2222-2222-4222-8222-222222222222');
+  assert.equal(mariaAfterComplaint.customer_profile.active_order.has_post_delivery_issue, true);
+  assert.ok(
+    mockSupabase.db.contact_notes.some(
+      (n) => n.contact_id === 'bbbb2222-2222-4222-8222-222222222222' && n.content.includes('🚨 [OCORRÊNCIA PÓS-ENTREGA — ANOTAÇÃO CRM]')
+    ),
+    'Must record post-delivery CRM internal note after CONCLUIDO'
+  );
+});
+
+test('9. Adversarial Regressions #1 & #3: Leo Boy Burguer survives 2nd KDS ping in EventProcessor, checkCanSendAiResponse honors UI "IA Luna Pausada" system msg, and proactive GPS pin passes checkCanSendAiResponse on open chats', async () => {
+  resetPdvKdsLifecycleCacheForTests();
+  resetCourierRosterCacheForTests();
+  resetCourierCustomerBridgeCacheForTests();
+
+  const instId = '99990000-0000-4000-8000-000000000001';
+  const leoId = '99990000-0000-4000-8000-000000000002';
+  const leoConvId = '99990000-0000-4000-8000-000000000003';
+  const custId = '99990000-0000-4000-8000-000000000004';
+  const custConvId = '99990000-0000-4000-8000-000000000005';
+
+  const t1Sec = Math.floor(Date.now() / 1000) - 600; // 10m ago
+  const t2Sec = Math.floor(Date.now() / 1000) - 300; // 5m ago
+  const todayKey = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
+
+  const mockSupabase = createInMemorySupabase({
+    whatsapp_instances: [{ id: instId, tenant_id: 'tenant-bp', settings: {} }],
+    contacts: [
+      {
+        id: leoId,
+        tenant_id: 'tenant-bp',
+        instance_id: instId,
+        phone: '5511987690289',
+        name: 'Leo🙃',
+        custom_name: 'Leo Boy Burguer',
+        whatsapp_jid: '5511987690289@s.whatsapp.net',
+        bot_status: 'paused', // Legacy contact pause
+        tags: [],
+        customer_profile: {}
+      },
+      {
+        id: custId,
+        tenant_id: 'tenant-bp',
+        instance_id: instId,
+        phone: '5511966665555',
+        name: 'Carlos Mendes',
+        whatsapp_jid: '5511966665555@s.whatsapp.net',
+        bot_status: 'active',
+        tags: [],
+        customer_profile: {
+          active_order: {
+            order_key: `order:14499:${todayKey}`,
+            order_number: '14499',
+            modality: 'delivery',
+            stage: 'SAIU_PARA_ENTREGA',
+            date_key: todayKey,
+            dispatched_at: new Date().toISOString(),
+            courier_name: 'Leonardo De Jesus Rocha',
+            courier_contact_id: leoId,
+            courier_phone: '5511987690289',
+            address_summary: 'Rua X, 50'
+          }
+        }
+      }
+    ],
+    conversations: [
+      {
+        id: leoConvId,
+        tenant_id: 'tenant-bp',
+        instance_id: instId,
+        contact_id: leoId,
+        status: 'open',
+        ai_paused: true,
+        ai_paused_manually: true,
+        updated_at: new Date(Date.now() - 86400000).toISOString()
+      },
+      {
+        id: custConvId,
+        tenant_id: 'tenant-bp',
+        instance_id: instId,
+        contact_id: custId,
+        status: 'open',
+        ai_paused: true,
+        ai_paused_manually: false,
+        updated_at: new Date().toISOString()
+      }
+    ]
+  });
+
+  const ep = new EventProcessor({
+    startBackgroundLoops: false,
+    autoFlushOnEnqueue: false,
+    supabase: mockSupabase,
+    realtime: { publishInboxEvent: async () => {} }
+  });
+  ep.validInstancesCache.set(instId, Date.now());
+
+  // 1st KDS ping ("Pedido 1 aguardando retirada!") enrolls Leo at T-10m
+  await ep.handleMessageUpsert(
+    'tenant-bp',
+    instId,
+    { user: { id: '5511947758860:1@s.whatsapp.net' } },
+    {
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'KDS_PING_1', fromMe: true, remoteJid: '5511987690289@s.whatsapp.net' },
+          messageTimestamp: t1Sec,
+          message: { conversation: 'Pedido 1 aguardando retirada!' }
+        }
+      ]
+    }
+  );
+  await ep.flushQueue();
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 2nd KDS ping ("Pedido 2 aguardando retirada!") arrives 5 minutes later, bumping conversations.updated_at!
+  await ep.handleMessageUpsert(
+    'tenant-bp',
+    instId,
+    { user: { id: '5511947758860:1@s.whatsapp.net' } },
+    {
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'KDS_PING_2', fromMe: true, remoteJid: '5511987690289@s.whatsapp.net' },
+          messageTimestamp: t2Sec,
+          message: { conversation: 'Pedido 2 aguardando retirada!' }
+        }
+      ]
+    }
+  );
+  await ep.flushQueue();
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Regression #1a: checkCanSendAiResponse MUST still allow Leo after 2nd KDS ping!
+  const leoCheckAfter2ndPing = await AutomationWorker.checkCanSendAiResponse(
+    leoConvId,
+    leoId,
+    '5511987690289@s.whatsapp.net',
+    mockSupabase,
+    instId
+  );
+  assert.equal(leoCheckAfter2ndPing.allowed, true, 'Leo MUST NOT be blocked after 2nd KDS ping bumps updated_at');
+  assert.equal(leoCheckAfter2ndPing.isCourierMode, true);
+
+  // Regression #1b: Operator clicks UI Pause -> inserts system message "⏸️ IA Luna Pausada..." during current shift
+  mockSupabase.db.messages.push({
+    id: 'sys-pause-1',
+    conversation_id: leoConvId,
+    sender_type: 'system',
+    direction: 'outbound',
+    text_content: '⏸️ IA Luna Pausada manualmente por Ronaldo',
+    timestamp: new Date().toISOString()
+  });
+  const leoCheckAfterUiPause = await AutomationWorker.checkCanSendAiResponse(
+    leoConvId,
+    leoId,
+    '5511987690289@s.whatsapp.net',
+    mockSupabase,
+    instId
+  );
+  assert.equal(leoCheckAfterUiPause.allowed, false, 'checkCanSendAiResponse must see UI system pause message via humanGuard.messages');
+  assert.match(leoCheckAfterUiPause.reason, /manual_system_pause_during_shift/);
+
+  // Regression #3: Customer on `open` chat (`SAIU_PARA_ENTREGA`, no prior Leg A) sends proactive GPS pin -> checkCanSendAiResponse allows!
+  const gpsPayload = {
+    message: {
+      locationMessage: {
+        degreesLatitude: -23.605,
+        degreesLongitude: -46.761,
+        name: 'Portão Casa 50'
+      }
+    }
+  };
+  const proactiveGpsCheck = await AutomationWorker.checkCanSendAiResponse(
+    custConvId,
+    custId,
+    '5511966665555@s.whatsapp.net',
+    mockSupabase,
+    instId,
+    {
+      tenantId: 'tenant-bp',
+      messageType: 'location',
+      rawPayload: gpsPayload,
+      textMessage: '📍 Localização (-23.605, -46.761)'
+    }
+  );
+  assert.equal(proactiveGpsCheck.allowed, true, 'Proactive GPS pin on SAIU_PARA_ENTREGA must pass checkCanSendAiResponse on open chat');
+  assert.equal(proactiveGpsCheck.isDeliveryBridgeMode, true);
 });

@@ -266,16 +266,41 @@ export function evaluateCourierOperationalRouting({
     }
 
     if (conversation.ai_paused === true && conversation.ai_paused_manually === true) {
-      const pauseStamp = conversation.manual_paused_at || conversation.updated_at || null;
-      const pauseMs = pauseStamp ? new Date(pauseStamp).getTime() : NaN;
-      if (Number.isFinite(pauseMs)) {
-        if (getCourierSaoPauloDateKey(pauseMs) === todayKey && (!shiftAnchorMs || pauseMs > shiftAnchorMs + 1000)) {
+      const isLegacyContactBotPaused = String(contact?.bot_status || '').trim().toLowerCase() === 'paused';
+
+      // (a) Explicit manual_paused_at timestamp set during the current shift after enrollment
+      if (conversation.manual_paused_at) {
+        const manualPauseMs = new Date(conversation.manual_paused_at).getTime();
+        if (
+          Number.isFinite(manualPauseMs) &&
+          getCourierSaoPauloDateKey(manualPauseMs) === todayKey &&
+          (!shiftAnchorMs || manualPauseMs > shiftAnchorMs + 1000)
+        ) {
           return { isCourierMode: true, allowed: false, reason: 'manual_conversation_pause_during_shift' };
         }
-      } else if (String(contact?.bot_status || '').toLowerCase() !== 'paused') {
-        // Conversation explicitly marked ai_paused_manually without legacy contact.bot_status='paused'
-        return { isCourierMode: true, allowed: false, reason: 'manual_conversation_pause_explicit' };
+      } else if (!isLegacyContactBotPaused) {
+        // (e) Contact does NOT have legacy `bot_status === 'paused'`, so `ai_paused_manually` came from
+        // direct conversation pause (guarding against `updated_at` bumps caused by KDS pings)
+        const updMs = conversation.updated_at ? new Date(conversation.updated_at).getTime() : NaN;
+        const lastKdsMs = cp.last_kds_ping_at ? new Date(cp.last_kds_ping_at).getTime() : NaN;
+        const bumpedByLastKdsPing =
+          Number.isFinite(updMs) && Number.isFinite(lastKdsMs) && Math.abs(updMs - lastKdsMs) <= 5000;
+
+        if (!Number.isFinite(updMs)) {
+          return { isCourierMode: true, allowed: false, reason: 'manual_conversation_pause_explicit' };
+        }
+        if (
+          !bumpedByLastKdsPing &&
+          getCourierSaoPauloDateKey(updMs) === todayKey &&
+          (!shiftAnchorMs || updMs > shiftAnchorMs + 1000)
+        ) {
+          return { isCourierMode: true, allowed: false, reason: 'manual_conversation_pause_during_shift' };
+        }
       }
+      // Note: When `contact.bot_status === 'paused'` (like `Leo Boy Burguer`), `conversations.updated_at`
+      // is bumped on every KDS `"Pedido X aguardando retirada!"` broadcast while preserving `ai_paused: true`.
+      // Never treat `conversation.updated_at` as a manual pause timestamp in that state; real UI pauses
+      // during the shift are caught via `manual_paused_at`, `"IA Luna Pausada"` system messages, `bot_paused_until`, or 20m human takeover.
     }
   }
 
