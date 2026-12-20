@@ -802,3 +802,120 @@ test('Scenario 4 — Launching order from history prefers Order-Capable Speciali
   assert.match(askPreview, /Oi, Ettore!/);
   assert.match(askPreview, /você vai querer pedir algum lanche\?/i);
 });
+
+test('Scenario 5 (Adversarial Conditional RAG Rules via Live Express POST /interact) — prefixless, compound-verb, "se o cliente..." & subjectless plural conditional rules teach RAG ONLY and send ZERO WhatsApp messages', async () => {
+  const tenantId = 'tenant-adversarial-rag';
+  const instanceId = 'inst-adversarial-rag';
+  const contactId = 'contact-ettore-rag';
+  const conversationId = 'conv-ettore-rag';
+
+  const db = createInMemorySupabase({
+    companies: [{ id: tenantId, name: 'True Burguer', settings: {} }],
+    whatsapp_instances: [{ id: instanceId, tenant_id: tenantId, settings: {} }],
+    bots: createTrueBurguerMultiBotRoster(tenantId, instanceId),
+    contacts: [{ id: contactId, tenant_id: tenantId, instance_id: instanceId, name: 'Ettore Santana', phone: '5511988887777', whatsapp_jid: '5511988887777@s.whatsapp.net' }],
+    conversations: [{ id: conversationId, tenant_id: tenantId, instance_id: instanceId, contact_id: contactId, status: 'open', ai_paused: true }],
+    messages: [
+      {
+        id: 'm-ettore-rag-1',
+        tenant_id: tenantId,
+        instance_id: instanceId,
+        conversation_id: conversationId,
+        sender_type: 'bot',
+        direction: 'outbound',
+        text_content: 'Boa noite, Ettore! Segue nosso cardápio digital.',
+        timestamp: '2026-12-19T22:29:18.000Z'
+      }
+    ]
+  });
+
+  const sentWirePayloads = [];
+  const committedRagPayloads = [];
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api/v1/crm-copilot',
+    createCrmCopilotRouter({
+      supabase: db,
+      deps: {
+        genAI: null,
+        botDelay: 0,
+        skipGastrofoodScheduleFetch: true,
+        sessionManager: {
+          getSocketOrWake: async () => ({
+            ws: { isOpen: true, readyState: 1 },
+            user: { id: '5511940001111:1@s.whatsapp.net' },
+            sendMessage: async (jid, content, opts) => {
+              sentWirePayloads.push({ jid, content, opts });
+              return { key: { id: `MSG_${sentWirePayloads.length}`, fromMe: true, remoteJid: jid } };
+            }
+          })
+        },
+        resolveTargetJid: async (_sock, rawJid) => rawJid,
+        commitTenantRagRule: async (payload) => {
+          committedRagPayloads.push(payload);
+          return { committed: true, documentId: `doc-rag-${committedRagPayloads.length}`, chunksInserted: 1 };
+        }
+      }
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  const conditionalPureRagPrompts = [
+    'quando o cliente perguntar sobre estacionamento, responda que temos convênio gratuito',
+    'quando o cliente perguntar sobre taxa mínima, avise que pedidos a partir de R$ 50 têm entrega reduzida',
+    'quando o cliente perguntar sobre maionese verde, informe que vai 1 potinho cortesia por lanche',
+    'quando o cliente perguntar sobre reserva, diga que atendemos por ordem de chegada',
+    'sempre que o cliente pedir desconto, informe que os preços do cardápio já são promocionais',
+    'se o cliente perguntar se aceitamos VR, responda ao cliente que aceitamos apenas cartão e Pix',
+    'Anote na base: quando o cliente perguntar sobre entrega, envie o cardápio e informe a taxa',
+    'quando perguntarem sobre estacionamento, responda que temos convênio'
+  ];
+
+  try {
+    const { port } = server.address();
+
+    for (const promptText of conditionalPureRagPrompts) {
+      // Verifica também que normalizeCopilotPlan preserva ['LEARN_RAG_RULE'] mesmo quando o Gemini retorna ['LEARN_RAG_RULE'] ou tenta vazar ['NOTIFY_CUSTOMER']
+      const normalizedFromGeminiRag = normalizeCopilotPlan({ actions: ['LEARN_RAG_RULE'] }, promptText);
+      assert.deepEqual(normalizedFromGeminiRag.actions, ['LEARN_RAG_RULE'], `Gemini LEARN_RAG_RULE preserved for: ${promptText}`);
+
+      const normalizedFromHallucinatedNotify = normalizeCopilotPlan({ actions: ['NOTIFY_CUSTOMER', 'RESUME_PAUSED_CONVERSATION'] }, promptText);
+      assert.deepEqual(normalizedFromHallucinatedNotify.actions, ['LEARN_RAG_RULE'], `Hallucinated NOTIFY_CUSTOMER stripped for: ${promptText}`);
+
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/crm-copilot/interact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenantId },
+        body: JSON.stringify({
+          tenantId,
+          contactId,
+          conversationId,
+          operatorName: 'Ronaldo Clemente',
+          text: promptText
+        })
+      });
+      const body = await res.json();
+      assert.equal(res.status, 200);
+      assert.equal(body.ok, true);
+      assert.deepEqual(body.actions, ['LEARN_RAG_RULE'], `Expected pure LEARN_RAG_RULE for: "${promptText}"`);
+    }
+
+    assert.equal(committedRagPayloads.length, conditionalPureRagPrompts.length, 'Every conditional rule committed to RAG');
+    assert.equal(sentWirePayloads.length, 0, 'ZERO WhatsApp messages leaked across all 8 conditional RAG rules');
+    assert.equal(db.tables.messages.length, 1, 'Customer chat messages untouched');
+
+    // Agora testa ponte explícita de turno atual ("este cliente agora"): deve gravar RAG E avisar o cliente atual
+    const explicitBridgePrompt =
+      'Quando o cliente perguntar sobre entrega, informe a taxa pelo CEP; e avise este cliente agora que encerramos as 22:45';
+    const bridgeSignals = analyzeOperatorIntentSignals(explicitBridgePrompt);
+    assert.equal(bridgeSignals.isConditionalRule, true);
+    assert.equal(bridgeSignals.hasExplicitCurrentChatBridge, true);
+    assert.equal(bridgeSignals.hasExplicitRagTeach, true);
+    assert.equal(bridgeSignals.hasCustomerOutreach, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

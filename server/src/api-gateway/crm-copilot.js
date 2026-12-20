@@ -288,49 +288,64 @@ export function analyzeOperatorIntentSignals(combinedInput = '') {
     .toLowerCase()
     .trim();
 
-  const hasOrderLaunch = /\b(lanc[ea]r?\s+(?:o\s+)?pedido|crie?\s+(?:o\s+)?pedido|(?:envie?|mande?)\s+(?:o\s+)?pedido(?:\s+(?:no|para\s+o|pro)\s+(?:sistema|gastrofood|erp|pdv))?|finaliz[ea]r?\s+(?:o\s+)?pedido)\b/.test(norm);
-
   const isAskingCopilotInternally =
     /\bme\s+(?:dig[aa]|fal[ea]|inform[ea]|avis[ea]|expliqu[ea]|mostr[ea]|resum[aa])\b/.test(norm) &&
     !/\b(?:ao\s+cliente|para\s+o\s+cliente|pro\s+cliente|para\s+el[ea]|pra\s+el[ea])\b/.test(norm);
 
-  const isConditionalRule = /\b(sempre\s+que|toda\s+vez\s+que|quando\s+(?:o\s+|um\s+|algum\s+)?cliente)\b/.test(norm);
+  const isConditionalRule =
+    /\b(?:sempre\s+que|toda\s+vez\s+que|toda\s+hora\s+que)\b/.test(norm) ||
+    /\bquando\s+(?:(?:o|os|um|uns|algum|alguns)\s+clientes?|alguem)\b/.test(norm) ||
+    /\bquando\s+(?:alguem\s+)?(?:perguntarem|pedirem|questionarem|solicitarem|falarem|quiserem|reclamarem|mandarem|enviarem|disserem|chamarem|entrarem\s+em\s+contato)\b/.test(norm) ||
+    /\b(?:se|caso)\s+(?:(?:o|os|um|uns|algum|alguns)\s+clientes?|alguem)\s+(?:perguntar(?:em)?|pergunte(?:m)?|pedir(?:em)?|peca(?:m)?|questionar(?:em)?|questione(?:m)?|solicitar(?:em)?|solicite(?:m)?|falar(?:em)?|fale(?:m)?|quiser(?:em)?|queira(?:m)?|reclamar(?:em)?|reclame(?:m)?|mandar(?:em)?|mande(?:m)?|enviar(?:em)?|envie(?:m)?|disser(?:em)?|diga(?:m)?|tiver(?:em)?|tenha(?:m)?)\b/.test(norm) ||
+    /\b(?:se|caso)\s+(?:perguntarem|perguntem|pedirem|pecam|questionarem|questionem|solicitarem|solicitem|falarem|falem|quiserem|queiram|reclamarem|reclamem)\b/.test(norm);
 
+  // Dentro de uma regra condicional, só permite disparo na conversa atual se houver marcador explícito de turno/conversa atual
   const hasExplicitCurrentChatBridge =
-    /\b(?:e\s+(?:agora\s+)?(?:avis[ea]|inform[ea]|fal[ea]|dig[aa]|respond[aa]|pergunt[ea]|continu[ea]|retom[ea]|mand[ea]|envi[ea])|(?:avis[ea]|inform[ea]|fal[ea]|dig[aa]|pergunt[ea])\s+agora\s+(?:a\s+el[ea]|ao\s+cliente|para\s+el[ea]|pra\s+el[ea]|o\s+cliente))\b/.test(norm);
+    /\b(?:(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|pergunt[ea](?:r)?|continu[ea](?:r)?|retom[ea](?:r)?|mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:agora\b|(?:a\s+|ao\s+|para\s+|pra\s+|pro\s+|o\s+)?(?:est[ea]|ess[ea])\s+cliente\b|(?:ao\s+|para\s+o\s+|pro\s+|o\s+)?cliente\s+atual\b|(?:para\s+|pra\s+)?el[ea]\s+agora\b)|agora\s+(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|pergunt[ea](?:r)?|continu[ea](?:r)?|retom[ea](?:r)?)\b|(?:nest[ea]|ness[ea])\s+(?:conversa|chat|atendimento)\b)/.test(norm);
+
+  const isBlockedByConditionalRuleOnly = isConditionalRule && !hasExplicitCurrentChatBridge;
+
+  const rawOrderLaunch =
+    /\b(lanc[ea]r?\s+(?:o\s+)?pedido|crie?\s+(?:o\s+)?pedido|(?:envie?|mande?)\s+(?:o\s+)?pedido(?:\s+(?:no|para\s+o|pro)\s+(?:sistema|gastrofood|erp|pdv))?|finaliz[ea]r?\s+(?:o\s+)?pedido)\b/.test(norm);
+  const hasOrderLaunch = rawOrderLaunch && !isBlockedByConditionalRuleOnly;
 
   const startsWithOutreachVerb =
     /^(?:(?:luna|copiloto|ia)[\s,:-]+)?(?:por\s+favor[\s,]+|pfv[\s,]+|gentileza[\s,]+)?(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|pergunt[ea](?:r)?|lembr[ea](?:r)?|comuniqu[ea](?:r)?|oferec[aa](?:r)?|peca\s+(?:para\s+el[ea]|pra\s+el[ea]|ao\s+cliente))\b/.test(norm);
 
+  // Impede falso positivo onde "cliente/alguém perguntar sobre/se..." tem o cliente como sujeito do subjuntivo, não comando do operador
   const containsTargetedOutreachClause =
-    /\b(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|pergunt[ea](?:r)?|lembr[ea](?:r)?)\s+(?:a\s+el[ea]|ao\s+cliente|para\s+el[ea]|pra\s+el[ea]|para\s+o\s+cliente|pro\s+cliente|o\s+cliente|ele\b|ela\b|que\b|se\b|sobre\b)/.test(norm) ||
+    /(?:^|\b(?:e|ou|mas|entao|por\s+favor|pfv|luna|copiloto)\s+|[,;:]\s*)(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|pergunt[ea]|lembr[ea](?:r)?)\s+(?:a\s+el[ea]|ao\s+cliente|para\s+el[ea]|pra\s+el[ea]|para\s+o\s+cliente|pro\s+cliente|o\s+cliente|(?:(?:a|ao|para|pra|pro|o)\s+)?(?:est[ea]|ess[ea])\s+cliente|cliente\s+atual|agora\b|ele\b|ela\b|que\b|se\b|sobre\b)/.test(norm) ||
     /\b(?:mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:uma?\s+)?(?:mensagem|msg|recado|aviso|whats(?:app)?)\b/.test(norm) ||
-    /\b(?:mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:para\s+el[ea]|pra\s+el[ea]|ao\s+cliente|para\s+o\s+cliente|pro\s+cliente)\s+(?:avisando|dizendo|informando|perguntando|falando|que\b)/.test(norm);
+    /\b(?:mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:para\s+el[ea]|pra\s+el[ea]|ao\s+cliente|para\s+o\s+cliente|pro\s+cliente|(?:para\s+|pra\s+|a\s+)?(?:est[ea]|ess[ea])\s+cliente)\s+(?:avisando|dizendo|informando|perguntando|falando|que\b)/.test(norm);
 
-  const rawCustomerOutreach = (startsWithOutreachVerb || containsTargetedOutreachClause) && !isAskingCopilotInternally;
+  const rawCustomerOutreach =
+    (startsWithOutreachVerb || containsTargetedOutreachClause) && !isAskingCopilotInternally;
+
+  const hasCustomerOutreach = rawCustomerOutreach && !isBlockedByConditionalRuleOnly;
+
+  const rawResume =
+    /\b(continu[ea](?:r)?\s+(?:o\s+)?atendimento|retom[ea](?:r)?\s+(?:o\s+)?atendimento|despaus[ea](?:r)?|assum[ai](?:r)?\s+(?:a\s+conversa|o\s+atendimento)|respond[aa](?:r)?\s+(?:o\s+cliente|ao\s+cliente|ele\b|ela\b|a\s+mensagem)|volt[ea](?:r)?\s+a\s+atender)\b/.test(norm);
+  const hasResume = rawResume && !isBlockedByConditionalRuleOnly;
 
   const hasExplicitRagKeyword =
     /\b(rag|base\s+de\s+conhecimento|(?:salve|grave|anote|adicione|registre|inclua|insira|cadastre|atualize)\s+(?:isso\s+|essa\s+regra\s+)?na\s+base|atualize\s+(?:a\s+|sua\s+)?base|aprenda|memorize|nova\s+regra|regra\s+da\s+casa|regras?\s+operaciona(?:l|is)|treine)\b/.test(norm) ||
-    (/\b(regra|regras)\b/.test(norm) && !rawCustomerOutreach && !hasOrderLaunch);
+    (/\b(regra|regras)\b/.test(norm) && !hasCustomerOutreach && !hasOrderLaunch);
 
   const hasImplicitPermanentPolicyOnly =
-    !rawCustomerOutreach &&
+    !hasCustomerOutreach &&
     !hasOrderLaunch &&
     /\b(a\s+partir\s+de\s+hoje|nao\s+trabalhamos\s+mais|de\s+segunda\s+a\s+(?:sexta|sabado|domingo))\b/.test(norm);
 
-  const hasExplicitRagTeach = hasExplicitRagKeyword || hasImplicitPermanentPolicyOnly;
-
-  const hasCustomerOutreach =
-    rawCustomerOutreach &&
-    !(hasExplicitRagTeach && isConditionalRule && !hasExplicitCurrentChatBridge);
-
-  const hasResume =
-    /\b(continu[ea](?:r)?\s+(?:o\s+)?atendimento|retom[ea](?:r)?\s+(?:o\s+)?atendimento|despaus[ea](?:r)?|assum[ai](?:r)?\s+(?:a\s+conversa|o\s+atendimento)|respond[aa](?:r)?\s+(?:o\s+cliente|ao\s+cliente|ele\b|ela\b|a\s+mensagem)|volt[ea](?:r)?\s+a\s+atender)\b/.test(norm);
+  const hasExplicitRagTeach =
+    hasExplicitRagKeyword ||
+    (isConditionalRule && !isAskingCopilotInternally) ||
+    hasImplicitPermanentPolicyOnly;
 
   return {
     norm,
     hasExplicitRagTeach,
     isConditionalRule,
+    hasExplicitCurrentChatBridge,
     hasOrderLaunch,
     hasCustomerOutreach,
     hasResume,
@@ -694,8 +709,8 @@ Analise a mensagem/instrução do atendente (que pode vir de texto, transcriçã
 }
 
 REGRAS DE DECISÃO:
-1. Inclua "NOTIFY_CUSTOMER" sempre que o atendente pedir para avisar, informar, falar, dizer, perguntar, lembrar ou mandar mensagem para o cliente desta conversa no WhatsApp (ex: "avise que encerramos as 22:45", "diga para ele que o motoboy saiu", "pergunte se ele vai querer pedir") — MESMO QUE a última mensagem do WhatsApp já tenha sido enviada pela loja/IA! NÃO inclua "LEARN_RAG_RULE" para avisos pontuais ao cliente a menos que o atendente TAMBÉM peça explicitamente para salvar/gravar/anotar na base de conhecimento/RAG.
-2. Inclua "LEARN_RAG_RULE" somente quando o atendente pedir para ensinar, gravar, salvar ou atualizar uma regra permanente na Base RAG / base de conhecimento da casa (ex: "Anote na base que refeições encerram às 22h", "Aprenda essa regra..."). Quando for apenas treino de regra sem pedir para falar com o cliente atual, use APENAS ["LEARN_RAG_RULE"] sem enviar mensagem ao cliente.
+1. Inclua "NOTIFY_CUSTOMER" somente quando o atendente pedir uma comunicação IMEDIATA para o cliente DESTA conversa atual no WhatsApp (ex: "avise que encerramos as 22:45", "diga para ele que o motoboy saiu", "pergunte se ele vai querer pedir") — MESMO QUE a última mensagem do WhatsApp já tenha sido enviada pela loja/IA! NÃO inclua "LEARN_RAG_RULE" para avisos pontuais ao cliente atual a menos que o atendente TAMBÉM peça explicitamente para salvar/gravar/anotar na base de conhecimento/RAG.
+2. Inclua "LEARN_RAG_RULE" (e NUNCA "NOTIFY_CUSTOMER" nem "RESUME_PAUSED_CONVERSATION") sempre que o atendente ensinar uma regra permanente ou condicional para atendimentos futuros — COM OU SEM prefixo "Anote na base" (ex: "Anote na base que refeições encerram às 22h", "quando o cliente perguntar sobre estacionamento, responda que temos convênio gratuito", "sempre que pedirem X, informe Y", "se o cliente perguntar se aceitamos VR, diga que não"). Regras condicionais ("quando o cliente...", "sempre que...", "se o cliente perguntar...", "quando perguntarem...") são 100% internas de treinamento RAG e JAMAIS devem enviar mensagem ao cliente atual!
 3. Inclua "LAUNCH_ORDER_FROM_HISTORY" somente quando o atendente pedir explicitamente para lançar/enviar/criar o pedido do cliente no sistema/GastroFood com base no histórico da conversa.
 4. Inclua "RESUME_PAUSED_CONVERSATION" quando o atendente pedir para continuar, retomar, despausar ou responder o atendimento do cliente no WhatsApp.
 5. Se o atendente apenas fizer uma pergunta interna para você (ex: "me diga o resumo", "qual o endereço dele?"), use ["ANSWER_OR_ADVISE_OPERATOR"] e responda em "operatorReply".
