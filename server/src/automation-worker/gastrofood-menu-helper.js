@@ -1710,12 +1710,16 @@ function buildOfficialAddressObject(rawAddress = {}, client = {}) {
   };
 }
 
-function buildOfficialCustumerObject(jsOrder = {}, client = {}) {
+export function buildOfficialCustumerObject(jsOrder = {}, client = {}) {
   const srcCust = jsOrder.custumer || jsOrder.customer || {};
   const candidateUuid =
     extractValidGastrofoodUuid(srcCust.IdUsuario || srcCust.idUsuario || srcCust.id) ||
     extractValidGastrofoodUuid(jsOrder.fkCustomer || client.id) ||
     GUEST_DUMMY_CUSTOMER_UUID;
+
+  const codigo = String(
+    srcCust.Codigo ?? srcCust.codigo ?? client.Codigo ?? client.codigo ?? ''
+  ).trim().slice(0, 20);
 
   const nomeRazao = String(
     srcCust.NomeRazao ?? srcCust.nomeRazao ?? srcCust.name ?? jsOrder.name ?? client.name ?? 'Cliente'
@@ -1729,6 +1733,7 @@ function buildOfficialCustumerObject(jsOrder = {}, client = {}) {
 
   return {
     IdUsuario: candidateUuid,
+    ...(codigo ? { Codigo: codigo } : {}),
     NomeRazao: nomeRazao,
     Fantasia: fantasia,
     CpfCnpj: cpfCnpj,
@@ -2219,6 +2224,13 @@ export function compactGastrofoodPayloadForVarcharRetry(payload, options = {}) {
   jsOrder.estimatedDeliveryInMinutes = sanitizeEstimatedDeliveryInMinutes(jsOrder.estimatedDeliveryInMinutes, jsOrder.module);
 
   if (jsOrder.custumer && typeof jsOrder.custumer === 'object') {
+    const compactCodigo = String(jsOrder.custumer.Codigo ?? jsOrder.custumer.codigo ?? '').trim().slice(0, 20);
+    if (compactCodigo) {
+      jsOrder.custumer.Codigo = compactCodigo;
+    } else {
+      delete jsOrder.custumer.Codigo;
+    }
+    delete jsOrder.custumer.codigo;
     jsOrder.custumer.Ddi = String(jsOrder.custumer.Ddi || '55').replace(/\D/g, '').slice(0, 4) || '55';
     jsOrder.custumer.Telefone = normalizePhoneDigitsWithoutDdi(jsOrder.custumer.Telefone || '').slice(0, 15);
     jsOrder.custumer.CpfCnpj = String(jsOrder.custumer.CpfCnpj || '').replace(/\D/g, '').slice(0, 14);

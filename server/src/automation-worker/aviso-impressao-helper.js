@@ -3,6 +3,8 @@
  * (40-column thermal printer messages + order review banners).
  */
 
+import { parseGastrofoodFinalizeOrderIds } from './gastrofood-order-firewall.js';
+
 export const DEFAULT_AVISO_IMPRESSAO_URL =
   'https://service.xpointsolucoes.com.br:8443/v6/server/nuvem/GestorPedidosService/EnviarMensagemAtendente';
 
@@ -37,21 +39,13 @@ export function extractGastrofoodOrderMeta(resData, finalPayload, contactInfo) {
     ? finalPayload.jsOrder
     : (finalPayload || {});
 
-  const orderId = String(
+  const parsedIds = parseGastrofoodFinalizeOrderIds(res);
+  const rawOrderIdFallback = String(
     res.id || res.Id || res.idPedido || res.AIdPedido || res.Guid ||
     nested.id || nested.Id || nested.idPedido || ''
   ).trim();
-
-  let orderNumber = String(
-    res.CdPedido || res.cdPedido || res.numeroPedido || res.NumeroPedido ||
-    res.numeroExibicao || res.displayNumber || res.NumberOrder || res.orderNumber ||
-    nested.CdPedido || nested.numeroPedido || ''
-  ).replace(/^#/, '').trim();
-
-  if (!orderNumber && typeof res.ARetorno === 'string') {
-    const m = res.ARetorno.match(/(?:pedido|ordem)\s*(?:n[º°o]?|#)?\s*[:=]?\s*(\d{2,})/i);
-    if (m) orderNumber = m[1];
-  }
+  const orderId = parsedIds.pedidoId || rawOrderIdFallback;
+  const orderNumber = parsedIds.cdPedido;
 
   const rawCustomer = String(
     jsOrder?.customer?.NomeRazao || jsOrder?.custumer?.NomeRazao || contactInfo?.name || ''
@@ -60,7 +54,13 @@ export function extractGastrofoodOrderMeta(resData, finalPayload, contactInfo) {
     ? rawCustomer
     : '';
 
-  const totalNum = Number(jsOrder?.total ?? res?.total ?? 0);
+  const fallbackNet =
+    Number(jsOrder?.subTotal || 0) +
+    Number(jsOrder?.txDelivery || 0) -
+    Number(jsOrder?.discount || 0);
+  const totalNum = Number(
+    jsOrder?.total ?? res?.total ?? jsOrder?.received ?? (fallbackNet > 0 ? fallbackNet : 0)
+  );
   const total = Number.isNaN(totalNum) ? 0 : totalNum;
   const pagto = String(jsOrder?.pagto || '').trim();
 

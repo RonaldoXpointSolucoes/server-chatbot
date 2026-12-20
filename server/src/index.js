@@ -36,6 +36,7 @@ import queueProcessor from './session-manager/queue-processor.js';
 import autoRagTrainer from './automation-worker/auto-rag-trainer.js';
 import weeklyRagSyncScheduler from './automation-worker/weekly-rag-sync-scheduler.js';
 import AutomationWorker from './automation-worker/agent.js';
+import { closingSoonNudgeManager } from './automation-worker/store-closing-guard.js';
 import { startWaCallsListener } from './wacalls-listener.js';
 import { buildInboxKnowledgeMigrationSql } from './db/inboxKnowledgeMigrationsSql.js';
 import { loadVoucherV3MigrationSql } from './db/voucherV3MigrationsSql.js';
@@ -1277,9 +1278,30 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
             voucherEngine.startMonthlyRenewalScheduler();
             console.log("[Worker Boot] Inicializando Agendador Automático Semanal do RAG 3.0...");
             weeklyRagSyncScheduler.start();
+            closingSoonNudgeManager.configure({
+                supabase,
+                nodeId: NODE_ID,
+                isInstanceAllowedForNodeFn: isInstanceAllowedForNode,
+                hasActiveSessionLeaseFn: async ({ instanceId }) => {
+                    if (!instanceId) return false;
+                    if (sessionManager?.sessions?.has(instanceId)) return true;
+                    try {
+                        const { data: instRow } = await supabase
+                            .from('whatsapp_instances')
+                            .select('status, assigned_node_id')
+                            .eq('id', instanceId)
+                            .maybeSingle();
+                        if (!instRow || instRow.status !== 'connected') return false;
+                        return !instRow.assigned_node_id || instRow.assigned_node_id === NODE_ID;
+                    } catch {
+                        return false;
+                    }
+                }
+            });
+            closingSoonNudgeManager.start();
         }
     } catch(err) {
-        console.error("[Worker Boot] Erro ao iniciar Schedulers Recorrentes (Vouchers/RAG):", err.message);
+        console.error("[Worker Boot] Erro ao iniciar Schedulers Recorrentes (Vouchers/RAG/ClosingGuard):", err.message);
     }
 
     try {
@@ -1331,6 +1353,7 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
                     }
 
                     if (newConv && newConv.status === 'resolved') {
+                        closingSoonNudgeManager.clearCandidate({ tenantId: newConv.tenant_id, conversationId: newConv.id });
                         if (oldConv && oldConv.status !== 'resolved' && !notifiedResolvedConvs.has(newConv.id)) {
                             notifiedResolvedConvs.add(newConv.id);
                             console.log(`[AutoRagTrainer] Conversa ${newConv.id} marcada como RESOLVIDA. Iniciando auto-aprendizado multimodal (áudios, imagens e texto) para o RAG 2.0.`);
@@ -1361,6 +1384,7 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
                     }
 
                     if (newConv && newConv.ai_paused === true) {
+                        closingSoonNudgeManager.clearCandidate({ tenantId: newConv.tenant_id, conversationId: newConv.id });
                         if (oldConv && oldConv.ai_paused === false && !notifiedAiPausedConvs.has(newConv.id)) {
                             notifiedAiPausedConvs.add(newConv.id);
                             console.log(`[WebhookTrigger] Conversa ${newConv.id} teve a IA pausada. Iniciando disparo de webhook.`);
@@ -1431,6 +1455,7 @@ const gracefulShutdown = async (signal) => {
         const { flushAllPendingWrites } = await import('./session-manager/auth.js');
         await flushAllPendingWrites();
         weeklyRagSyncScheduler.stop();
+        closingSoonNudgeManager.stop();
         const { stopEmbeddingWorker } = await import('./embeddings/pipeline.js');
         await stopEmbeddingWorker();
         console.log(`[Antigravity Boot] Sincronização de chaves e encerramento de sockets concluídos com sucesso.`);

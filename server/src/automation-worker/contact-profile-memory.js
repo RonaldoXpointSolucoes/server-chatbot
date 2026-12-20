@@ -18,6 +18,8 @@
 import {
     cleanGastrofoodUuid,
     normalizeGastrofoodPhone,
+    fetchGastrofoodCustomerWithAddresses,
+    resolveGastrofoodOrderNumberFromUuid,
     getPendingGastrofoodPixOrder,
     clearPendingGastrofoodPixOrder
 } from './gastrofood-order-firewall.js';
@@ -467,13 +469,26 @@ export function buildCustomerProfileFromSources({
         });
     }
 
-    // Preserva pedidos recentes já salvos na ficha que não vieram neste lote
+    // Preserva pedidos recentes já salvos na ficha que não vieram neste lote (evitando duplicatas UUID vs inteiro CdPedido)
+    const knownOrderIds = new Set(
+        recentOrders.map((ro) => cleanGastrofoodUuid(ro.order_id)).filter(Boolean)
+    );
     const prevRecent = Array.isArray(prev.recent_orders) ? prev.recent_orders : [];
     for (const pr of prevRecent) {
         if (!pr?.order_number) continue;
-        distinctOrderNumbers.add(String(pr.order_number));
-        if (!recentOrders.some((ro) => ro.order_number === String(pr.order_number))) {
+        const prNumStr = String(pr.order_number).trim();
+        const prNumAsUuid = cleanGastrofoodUuid(prNumStr);
+        const prOrderId = cleanGastrofoodUuid(pr.order_id || '') || prNumAsUuid;
+
+        if (prOrderId && knownOrderIds.has(prOrderId)) {
+            continue;
+        }
+        if (!prNumAsUuid) {
+            distinctOrderNumbers.add(prNumStr);
+        }
+        if (!recentOrders.some((ro) => ro.order_number === prNumStr || (prOrderId && cleanGastrofoodUuid(ro.order_id) === prOrderId))) {
             recentOrders.push(pr);
+            if (prOrderId) knownOrderIds.add(prOrderId);
         }
     }
     recentOrders.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
@@ -556,8 +571,13 @@ export function buildCustomerProfileFromSources({
         ? Number(Math.max(totalSpentSum, Number(prev.total_spent || 0)).toFixed(2))
         : Number(prev.total_spent || 0);
 
+    const gastrofoodCodigo = String(
+        gastrofoodUser?.Codigo ?? gastrofoodUser?.codigo ?? prev.gastrofood_codigo ?? ''
+    ).trim().slice(0, 20);
+
     return {
         version: 1,
+        ...(gastrofoodCodigo ? { gastrofood_codigo: gastrofoodCodigo } : {}),
         customer_tier: loyalty.tier,
         customer_tier_label: loyalty.label,
         total_orders_count: totalOrdersCount,
@@ -1119,38 +1139,34 @@ export async function syncAndPersistContactProfile({
     if (hasGastrofoodIntegration && normPhone.length >= 10) {
         try {
             const clienteUrl = companySettings?.cliente_json_url || `${BASE_USUARIO_URL}/LoginService/ValidaTelefone`;
-            const valRes = await fetchImpl(clienteUrl, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({ ATelefone: normPhone }),
-                signal: AbortSignal.timeout(7000)
+            const lookup = await fetchGastrofoodCustomerWithAddresses({
+                rawPhone: normPhone,
+                clienteUrl,
+                storeId,
+                companySettings,
+                token,
+                fetchImpl
             });
-            if (valRes.ok) {
-                const valJson = await valRes.json();
-                const userObj = valJson?.IdUsuario ? valJson : (valJson?.value?.IdUsuario ? valJson.value : null);
-                if (userObj?.IdUsuario) {
-                    gastrofoodUser = userObj;
-                    const cleanUserId = cleanGastrofoodUuid(userObj.IdUsuario);
 
-                    if (Array.isArray(userObj.ListaEndereco)) {
-                        listaEndereco = userObj.ListaEndereco;
-                    } else if (cleanUserId) {
-                        try {
-                            const endRes = await fetchImpl(`${BASE_USUARIO_URL}/BnuUsuario(${cleanUserId})/ListaEndereco`, {
-                                method: 'GET',
-                                headers: { Authorization: headers.Authorization, Accept: 'application/json' },
-                                signal: AbortSignal.timeout(6000)
-                            });
-                            if (endRes.ok) {
-                                const endJson = await endRes.json();
-                                listaEndereco = Array.isArray(endJson?.value) ? endJson.value : [];
-                            }
-                        } catch {}
-                    }
+            if (lookup?.cadastrado && lookup.idUsuario) {
+                gastrofoodUser = lookup.dados_cadastro || { IdUsuario: lookup.idUsuario };
+                listaEndereco = Array.isArray(gastrofoodUser.ListaEndereco) ? gastrofoodUser.ListaEndereco : [];
 
-                    if (cleanUserId) {
-                        try {
-                            const filterParts = [`FkUsuarioCliente eq ${cleanUserId}`];
+                const siblingIds = Array.isArray(lookup.siblingUserIds) && lookup.siblingUserIds.length > 0
+                    ? lookup.siblingUserIds
+                    : [cleanGastrofoodUuid(lookup.idUsuario)].filter(Boolean);
+
+                if (siblingIds.length > 0) {
+                    try {
+                        let rawOrders = Array.isArray(lookup.storeOrders) && lookup.storeOrders.length > 0
+                            ? lookup.storeOrders
+                            : null;
+
+                        if (!rawOrders) {
+                            const userClause = siblingIds.length === 1
+                                ? `FkUsuarioCliente eq ${siblingIds[0]}`
+                                : `(${siblingIds.map((id) => `FkUsuarioCliente eq ${id}`).join(' or ')})`;
+                            const filterParts = [userClause];
                             if (storeId) filterParts.push(`FkUsuarioEstab eq ${storeId}`);
                             const bnUrl =
                                 `${BASE_NUVEM_URL}/BnPedido?$filter=${encodeURIComponent(filterParts.join(' and '))}` +
@@ -1162,72 +1178,75 @@ export async function syncAndPersistContactProfile({
                             });
                             if (bnRes.ok) {
                                 const bnJson = await bnRes.json();
-                                const rawOrders = Array.isArray(bnJson?.value) ? bnJson.value : [];
-                                // Enriquece até os 5 pedidos concluídos mais recentes com itens + customizações + pagamento
-                                const validTop = rawOrders.filter((r) => Number(r?.Status) !== 9 && Number(r?.Status) !== 1).slice(0, 5);
-                                gastrofoodOrders = await Promise.all(
-                                    validTop.map(async (ord) => {
-                                        const pid = cleanGastrofoodUuid(ord.PedidoId || ord.IdPedido || '');
-                                        if (!pid) return ord;
-                                        const [itemsRes, pagRes] = await Promise.all([
-                                            fetchImpl(`${BASE_NUVEM_URL}/BnPedido(${pid})/ListaPedidoItem`, {
-                                                method: 'GET',
-                                                headers: { Authorization: headers.Authorization, Accept: 'application/json' },
-                                                signal: AbortSignal.timeout(6000)
-                                            }).catch(() => null),
-                                            fetchImpl(`${BASE_NUVEM_URL}/BnPedido(${pid})/ListaPedidoPagamento`, {
-                                                method: 'GET',
-                                                headers: { Authorization: headers.Authorization, Accept: 'application/json' },
-                                                signal: AbortSignal.timeout(6000)
-                                            }).catch(() => null)
-                                        ]);
-
-                                        let items = [];
-                                        if (itemsRes?.ok) {
-                                            const ij = await itemsRes.json().catch(() => ({}));
-                                            const rawItems = Array.isArray(ij?.value) ? ij.value : [];
-                                            items = await Promise.all(
-                                                rawItems.map(async (it, idx) => {
-                                                    const idItem = cleanGastrofoodUuid(it?.IdPedidoItem || '');
-                                                    if (!idItem || idx >= 4) return it;
-                                                    try {
-                                                        const custRes = await fetchImpl(
-                                                            `${BASE_NUVEM_URL}/BnPedidoItem(${idItem})/ListaItemCustomizado`,
-                                                            {
-                                                                method: 'GET',
-                                                                headers: { Authorization: headers.Authorization, Accept: 'application/json' },
-                                                                signal: AbortSignal.timeout(5000)
-                                                            }
-                                                        );
-                                                        if (custRes.ok) {
-                                                            const cj = await custRes.json().catch(() => ({}));
-                                                            return {
-                                                                ...it,
-                                                                customItems: Array.isArray(cj?.value) ? cj.value : []
-                                                            };
-                                                        }
-                                                    } catch {}
-                                                    return it;
-                                                })
-                                            );
-                                        }
-                                        let payments = [];
-                                        if (pagRes?.ok) {
-                                            const pj = await pagRes.json().catch(() => ({}));
-                                            payments = Array.isArray(pj?.value) ? pj.value : [];
-                                        }
-                                        const fallbackAddr = listaEndereco[0] || null;
-                                        return {
-                                            ...ord,
-                                            items,
-                                            payments,
-                                            ...(fallbackAddr && Number(ord.Modulo ?? 1) === 1 ? { address: fallbackAddr } : {})
-                                        };
-                                    })
-                                );
+                                rawOrders = Array.isArray(bnJson?.value) ? bnJson.value : [];
+                            } else {
+                                rawOrders = [];
                             }
-                        } catch {}
-                    }
+                        }
+
+                        // Enriquece até os 5 pedidos concluídos mais recentes com itens + customizações + pagamento
+                        const validTop = rawOrders.filter((r) => Number(r?.Status) !== 9 && Number(r?.Status) !== 1).slice(0, 5);
+                        gastrofoodOrders = await Promise.all(
+                            validTop.map(async (ord) => {
+                                const pid = cleanGastrofoodUuid(ord.PedidoId || ord.IdPedido || '');
+                                if (!pid) return ord;
+                                const [itemsRes, pagRes] = await Promise.all([
+                                    fetchImpl(`${BASE_NUVEM_URL}/BnPedido(${pid})/ListaPedidoItem`, {
+                                        method: 'GET',
+                                        headers: { Authorization: headers.Authorization, Accept: 'application/json' },
+                                        signal: AbortSignal.timeout(6000)
+                                    }).catch(() => null),
+                                    fetchImpl(`${BASE_NUVEM_URL}/BnPedido(${pid})/ListaPedidoPagamento`, {
+                                        method: 'GET',
+                                        headers: { Authorization: headers.Authorization, Accept: 'application/json' },
+                                        signal: AbortSignal.timeout(6000)
+                                    }).catch(() => null)
+                                ]);
+
+                                let items = [];
+                                if (itemsRes?.ok) {
+                                    const ij = await itemsRes.json().catch(() => ({}));
+                                    const rawItems = Array.isArray(ij?.value) ? ij.value : [];
+                                    items = await Promise.all(
+                                        rawItems.map(async (it, idx) => {
+                                            const idItem = cleanGastrofoodUuid(it?.IdPedidoItem || '');
+                                            if (!idItem || idx >= 4) return it;
+                                            try {
+                                                const custRes = await fetchImpl(
+                                                    `${BASE_NUVEM_URL}/BnPedidoItem(${idItem})/ListaItemCustomizado`,
+                                                    {
+                                                        method: 'GET',
+                                                        headers: { Authorization: headers.Authorization, Accept: 'application/json' },
+                                                        signal: AbortSignal.timeout(5000)
+                                                    }
+                                                );
+                                                if (custRes.ok) {
+                                                    const cj = await custRes.json().catch(() => ({}));
+                                                    return {
+                                                        ...it,
+                                                        customItems: Array.isArray(cj?.value) ? cj.value : []
+                                                    };
+                                                }
+                                            } catch {}
+                                            return it;
+                                        })
+                                    );
+                                }
+                                let payments = [];
+                                if (pagRes?.ok) {
+                                    const pj = await pagRes.json().catch(() => ({}));
+                                    payments = Array.isArray(pj?.value) ? pj.value : [];
+                                }
+                                const fallbackAddr = listaEndereco[0] || null;
+                                return {
+                                    ...ord,
+                                    items,
+                                    payments,
+                                    ...(fallbackAddr && Number(ord.Modulo ?? 1) === 1 ? { address: fallbackAddr } : {})
+                                };
+                            })
+                        );
+                    } catch {}
                 }
             }
         } catch (err) {
@@ -1277,7 +1296,6 @@ export async function syncAndPersistContactProfile({
         cleanGastrofoodUuid(gastrofoodUser?.IdUsuario || contactInfo.id_gastro_food || '') ||
         contactInfo.id_gastro_food ||
         null;
-    const gfCpf = String(gastrofoodUser?.CpfCnpj || '').replace(/\D/g, '');
     const updatePayload = {
         customer_profile: nextProfile,
         ...(mergedAddresses.length > 0 ? {
@@ -1294,11 +1312,7 @@ export async function syncAndPersistContactProfile({
             latitude: primaryAddr.latitude || contactInfo.latitude || null,
             longitude: primaryAddr.longitude || contactInfo.longitude || null
         } : {}),
-        ...(resolvedGastroId ? { id_gastro_food: resolvedGastroId } : {}),
-        ...(!contactInfo.document_number && gfCpf.length >= 11 ? {
-            document_number: gfCpf,
-            document_type: gfCpf.length === 14 ? 'cnpj' : 'cpf'
-        } : {})
+        ...(resolvedGastroId ? { id_gastro_food: resolvedGastroId } : {})
     };
 
     try {
@@ -1341,7 +1355,10 @@ export async function recordOrderInCustomerProfile({
     contactInfo,
     finalPayload = {},
     resData = {},
-    computedTotal = 0
+    computedTotal = 0,
+    companySettings = {},
+    token = '',
+    fetchImpl = fetch
 } = {}) {
     if (!supabase || !contactInfo?.id) return null;
 
@@ -1350,8 +1367,14 @@ export async function recordOrderInCustomerProfile({
         ? contactInfo.customer_profile
         : {};
 
-    const cdPedido = String(resData?.ACdPedido ?? resData?.CdPedido ?? '').replace(/[{}#\s]/g, '').trim();
-    const pedidoId = cleanGastrofoodUuid(resData?.AIdPedido || resData?.PedidoId || '');
+    const resolvedIds = await resolveGastrofoodOrderNumberFromUuid({
+        resData,
+        token,
+        companySettings,
+        fetchImpl
+    });
+    const cdPedido = resolvedIds.cdPedido;
+    const pedidoId = resolvedIds.pedidoId;
     const moduleNum = Number(jsOrder.module ?? 1);
     const items = Array.isArray(jsOrder.items) ? jsOrder.items : [];
 
@@ -1388,7 +1411,16 @@ export async function recordOrderInCustomerProfile({
     }
 
     const prevRecent = Array.isArray(prev.recent_orders) ? prev.recent_orders : [];
-    const alreadyListed = cdPedido && prevRecent.some((r) => String(r.order_number) === cdPedido);
+    const matchesExistingEntry = (r) => {
+        if (!r) return false;
+        if (cdPedido && String(r.order_number || '').trim() === cdPedido) return true;
+        if (pedidoId) {
+            const existingId = cleanGastrofoodUuid(r.order_id || r.order_number || '');
+            if (existingId && existingId === pedidoId) return true;
+        }
+        return false;
+    };
+    const alreadyListed = Boolean((cdPedido || pedidoId) && prevRecent.some(matchesExistingEntry));
     const nextCount = alreadyListed
         ? Math.max(1, Number(prev.total_orders_count || 1))
         : Number(prev.total_orders_count || 0) + 1;
@@ -1413,7 +1445,7 @@ export async function recordOrderInCustomerProfile({
 
     const mergedRecent = [
         newOrderEntry,
-        ...prevRecent.filter((r) => !cdPedido || String(r.order_number) !== cdPedido)
+        ...prevRecent.filter((r) => !matchesExistingEntry(r))
     ].slice(0, 10);
 
     const nextTotalSpent = Number((Number(prev.total_spent || 0) + (alreadyListed ? 0 : newOrderEntry.total)).toFixed(2));

@@ -563,10 +563,15 @@ export function recordVerifiedGastrofoodCustomer({ tenantId, conversationId, cus
 
     const key = buildSessionKey(tenantId, conversationId);
     const prev = sessionCustomerStore.get(key)?.customer || {};
+    const codigo = String(
+        customer.Codigo ?? customer.codigo ?? prev.Codigo ?? prev.codigo ?? ''
+    ).trim().slice(0, 20);
+
     sessionCustomerStore.set(key, {
         timestamp: Date.now(),
         customer: {
             IdUsuario: idUsuario,
+            Codigo: codigo,
             NomeRazao: String(customer.NomeRazao || customer.nomeRazao || customer.name || prev.NomeRazao || '').trim(),
             Fantasia: String(customer.Fantasia || customer.fantasia || prev.Fantasia || '').trim(),
             Telefone: normalizeGastrofoodPhone(customer.Telefone || customer.telefone || customer.phone || prev.Telefone || ''),
@@ -581,9 +586,133 @@ export function getVerifiedGastrofoodCustomer({ tenantId, conversationId }) {
     return sessionCustomerStore.get(buildSessionKey(tenantId, conversationId))?.customer || null;
 }
 
+function extractGroupUuidFromUserEntity(userObj = {}) {
+    if (!userObj || typeof userObj !== 'object') return '';
+    const fkGrupo = userObj.FkGrupoEstabelecimento || userObj.fkGrupoEstabelecimento || null;
+    if (fkGrupo && typeof fkGrupo === 'object') {
+        return cleanGastrofoodUuid(fkGrupo.IdGrupoEstabelecimento || fkGrupo.IdGrupo || fkGrupo.id || '');
+    }
+    if (typeof fkGrupo === 'string') {
+        const direct = cleanGastrofoodUuid(fkGrupo);
+        if (direct) return direct;
+        const parenMatch = fkGrupo.match(/\(([0-9a-fA-F-]{36})\)/);
+        if (parenMatch) return cleanGastrofoodUuid(parenMatch[1]);
+    }
+    const refStr = String(userObj['FkGrupoEstabelecimento@xdata.ref'] || '');
+    const refMatch = refStr.match(/\(([0-9a-fA-F-]{36})\)/);
+    return refMatch ? cleanGastrofoodUuid(refMatch[1]) : '';
+}
+
+function extractCustomerUuidFromOrderRow(ord = {}) {
+    if (!ord || typeof ord !== 'object') return '';
+    const rawFk = ord.FkUsuarioCliente ?? ord.fkUsuarioCliente ?? '';
+    if (rawFk && typeof rawFk === 'object') {
+        return cleanGastrofoodUuid(rawFk.IdUsuario || rawFk.id || '');
+    }
+    const direct = cleanGastrofoodUuid(rawFk);
+    if (direct) return direct;
+    const refStr = String(rawFk || ord['FkUsuarioCliente@xdata.ref'] || '');
+    const m = refStr.match(/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/);
+    return m ? cleanGastrofoodUuid(m[1]) : '';
+}
+
+export function deduplicateGastrofoodAddressList(addressLists = []) {
+    const merged = [];
+    for (const list of addressLists) {
+        if (!Array.isArray(list)) continue;
+        for (const addr of list) {
+            if (!addr || typeof addr !== 'object') continue;
+            const addrId = cleanGastrofoodUuid(addr.IdEndereco || addr.idEndereco || '');
+            const cep = String(addr.Cep || addr.cep || '').replace(/\D/g, '').slice(0, 8);
+            const street = normalizeCoreStreetName(addr.Logradouro || addr.logradouro || addr.rua || addr.street || '');
+            const num = normalizeStreetNumber(addr.Numero || addr.numero || addr.number || '');
+            const apNorm = String(addr.Ap || addr.ap || addr.Complemento || addr.complemento || '').trim().toLowerCase();
+
+            if (!street && !cep && (!addrId || addrId === ZERO_GUID)) continue;
+
+            const existingIdx = merged.findIndex((ex) => {
+                const exId = cleanGastrofoodUuid(ex.IdEndereco || ex.idEndereco || '');
+                if (addrId && addrId !== ZERO_GUID && exId && exId !== ZERO_GUID && addrId === exId) {
+                    return true;
+                }
+                const exNum = normalizeStreetNumber(ex.Numero || ex.numero || ex.number || '');
+                if (!num || !exNum || num !== exNum) return false;
+
+                const exApNorm = String(ex.Ap || ex.ap || ex.Complemento || ex.complemento || '').trim().toLowerCase();
+                if (apNorm && exApNorm && apNorm !== exApNorm) return false;
+
+                const exCep = String(ex.Cep || ex.cep || '').replace(/\D/g, '').slice(0, 8);
+                if (cep.length === 8 && exCep.length === 8 && cep === exCep) {
+                    return true;
+                }
+                const exStreet = normalizeCoreStreetName(ex.Logradouro || ex.logradouro || ex.rua || ex.street || '');
+                if (street && exStreet && (street === exStreet || (street.length >= 5 && exStreet.includes(street)) || (exStreet.length >= 5 && street.includes(exStreet)))) {
+                    return true;
+                }
+                return false;
+            });
+
+            if (existingIdx >= 0) {
+                const cur = merged[existingIdx];
+                merged[existingIdx] = {
+                    ...addr,
+                    ...cur,
+                    IdEndereco: (cleanGastrofoodUuid(cur.IdEndereco) && cleanGastrofoodUuid(cur.IdEndereco) !== ZERO_GUID)
+                        ? cur.IdEndereco
+                        : (addr.IdEndereco || cur.IdEndereco || ZERO_GUID),
+                    Cep: cur.Cep || addr.Cep || '',
+                    Logradouro: cur.Logradouro || addr.Logradouro || '',
+                    Numero: cur.Numero || addr.Numero || '',
+                    Bairro: cur.Bairro || addr.Bairro || '',
+                    Cidade: cur.Cidade || addr.Cidade || '',
+                    Uf: cur.Uf || addr.Uf || 'SP',
+                    Complemento: cur.Complemento || addr.Complemento || '',
+                    Referencia: cur.Referencia || addr.Referencia || '',
+                    Bloco: cur.Bloco || addr.Bloco || '',
+                    Ap: cur.Ap || addr.Ap || '',
+                    Latitude: (!isInvalidOrFakeCoordinate(cur.Latitude, cur.Longitude) ? cur.Latitude : addr.Latitude) || '',
+                    Longitude: (!isInvalidOrFakeCoordinate(cur.Latitude, cur.Longitude) ? cur.Longitude : addr.Longitude) || ''
+                };
+            } else {
+                merged.push({ ...addr });
+            }
+        }
+    }
+    return merged;
+}
+
+function deriveXDataServiceBases({ clienteUrl = '', companySettings = {} } = {}) {
+    const candidates = [
+        clienteUrl,
+        companySettings?.cliente_json_url,
+        companySettings?.pedido_json_url,
+        companySettings?.horario_json_url,
+        companySettings?.cardapio_json_url
+    ].filter(Boolean);
+
+    for (const rawUrl of candidates) {
+        try {
+            const parsed = new URL(String(rawUrl));
+            if (parsed.origin && parsed.origin !== 'null') {
+                return {
+                    usuarioBaseUrl: `${parsed.origin}/v6/usuario_2.0`,
+                    nuvemBaseUrl: `${parsed.origin}/v6/server/nuvem`
+                };
+            }
+        } catch {}
+    }
+
+    return {
+        usuarioBaseUrl: BASE_USUARIO_URL,
+        nuvemBaseUrl: BASE_NUVEM_URL
+    };
+}
+
 export async function fetchGastrofoodCustomerWithAddresses({
     rawPhone,
     clienteUrl,
+    storeId = '',
+    companySettings = {},
     token,
     fetchImpl = fetch
 }) {
@@ -592,11 +721,239 @@ export async function fetchGastrofoodCustomerWithAddresses({
         return { cadastrado: false, normalizedPhone: '' };
     }
 
-    const url = clienteUrl || `${BASE_USUARIO_URL}/LoginService/ValidaTelefone`;
+    const cleanStoreId = cleanGastrofoodUuid(storeId || companySettings?.gfood_store_id || '');
+    const effectiveToken =
+        token ||
+        companySettings?.cliente_json_token ||
+        companySettings?.pedido_json_token ||
+        DEFAULT_GASTROFOOD_TOKEN;
+    const url = clienteUrl || companySettings?.cliente_json_url || `${BASE_USUARIO_URL}/LoginService/ValidaTelefone`;
     const headers = {
-        Authorization: buildAuthHeader(token),
+        Authorization: buildAuthHeader(effectiveToken),
         'Content-Type': 'application/json'
     };
+    const { usuarioBaseUrl, nuvemBaseUrl } = deriveXDataServiceBases({ clienteUrl: url, companySettings });
+
+    // Multi-Account BnuUsuario Deduplication quando storeId é conhecido:
+    // Consulta BnuUsuarioTelefone?$filter=Telefone eq '<10or11digits>'&$expand=FkUsuario (com fallback seguro para ValidaTelefone!)
+    if (cleanStoreId) {
+        try {
+            const filterParam = encodeURIComponent(`Telefone eq '${normalizedPhone}'`);
+            const richExpandUrl =
+                `${usuarioBaseUrl}/BnuUsuarioTelefone?$filter=${filterParam}` +
+                `&$expand=${encodeURIComponent('FkUsuario/FkGrupoEstabelecimento,FkUsuario/ListaEndereco')}`;
+            let telRes = await fetchImpl(richExpandUrl, {
+                method: 'GET',
+                headers: { Authorization: headers.Authorization, Accept: 'application/json' },
+                signal: AbortSignal.timeout(8000)
+            });
+
+            if (telRes && telRes.status === 400) {
+                const basicExpandUrl = `${usuarioBaseUrl}/BnuUsuarioTelefone?$filter=${filterParam}&$expand=FkUsuario`;
+                telRes = await fetchImpl(basicExpandUrl, {
+                    method: 'GET',
+                    headers: { Authorization: headers.Authorization, Accept: 'application/json' },
+                    signal: AbortSignal.timeout(8000)
+                });
+            }
+
+            if (telRes && telRes.ok) {
+                const telJson = await telRes.json().catch(() => null);
+                const rawTelRows = Array.isArray(telJson?.value)
+                    ? telJson.value
+                    : (Array.isArray(telJson) ? telJson : []);
+
+                const candidateMap = new Map();
+                for (const row of rawTelRows) {
+                    const u = (row?.FkUsuario && typeof row.FkUsuario === 'object') ? row.FkUsuario : row;
+                    if (!u || typeof u !== 'object') continue;
+                    if (u.IsEstabelecimento === true || u.Bloqueado === true) continue;
+                    const uid = cleanGastrofoodUuid(u.IdUsuario || u.idUsuario || u.id || '');
+                    if (!uid || uid === GUEST_DUMMY_GUID) continue;
+
+                    const prevCand = candidateMap.get(uid);
+                    const verificado = Boolean(row?.Verificado === true || prevCand?.verificado);
+                    const identificador = Number(row?.Identificador ?? prevCand?.identificador ?? 0);
+                    candidateMap.set(uid, {
+                        idUsuario: uid,
+                        user: { ...(prevCand?.user || {}), ...u, IdUsuario: uid },
+                        verificado,
+                        identificador,
+                        groupGuid: extractGroupUuidFromUserEntity(u) || prevCand?.groupGuid || '',
+                        hasInlineAddresses: Array.isArray(u.ListaEndereco),
+                        addresses: Array.isArray(u.ListaEndereco)
+                            ? u.ListaEndereco
+                            : (prevCand?.addresses || [])
+                    });
+                }
+
+                const candidates = [...candidateMap.values()];
+                if (candidates.length > 0) {
+                    // Hidrata ListaEndereco dos candidatos caso o endpoint não tenha expandido inline
+                    if (candidates.length <= 6) {
+                        await Promise.all(
+                            candidates.map(async (cand) => {
+                                if (cand.hasInlineAddresses && cand.addresses.length > 0) return;
+                                if (cand.hasInlineAddresses) return;
+                                try {
+                                    const endRes = await fetchImpl(`${usuarioBaseUrl}/BnuUsuario(${cand.idUsuario})/ListaEndereco`, {
+                                        method: 'GET',
+                                        headers: { Authorization: headers.Authorization, Accept: 'application/json' },
+                                        signal: AbortSignal.timeout(6000)
+                                    });
+                                    if (endRes.ok) {
+                                        const endJson = await endRes.json().catch(() => ({}));
+                                        cand.addresses = Array.isArray(endJson?.value)
+                                            ? endJson.value
+                                            : (Array.isArray(endJson) ? endJson : []);
+                                    }
+                                } catch {}
+                            })
+                        );
+                    }
+
+                    let storeGroupGuid = '';
+                    let storeOrders = [];
+                    const storeOrderStatsByUser = new Map();
+
+                    if (candidates.length > 1) {
+                        const candidateIds = candidates.map((c) => c.idUsuario);
+                        const orFilter = candidateIds.map((id) => `FkUsuarioCliente eq ${id}`).join(' or ');
+                        const bnFilter = `(${orFilter}) and FkUsuarioEstab eq ${cleanStoreId}`;
+                        const bnUrl =
+                            `${nuvemBaseUrl}/BnPedido?$filter=${encodeURIComponent(bnFilter)}` +
+                            `&$orderby=${encodeURIComponent('DataHora desc')}&$top=20`;
+
+                        const [storeMeta, bnRes] = await Promise.all([
+                            fetchStoreGastrofoodMetadata({
+                                storeId: cleanStoreId,
+                                token: effectiveToken,
+                                fetchImpl
+                            }).catch(() => null),
+                            fetchImpl(bnUrl, {
+                                method: 'GET',
+                                headers: { Authorization: headers.Authorization, Accept: 'application/json' },
+                                signal: AbortSignal.timeout(7000)
+                            }).catch(() => null)
+                        ]);
+
+                        storeGroupGuid = cleanGastrofoodUuid(storeMeta?.guidGrupo || '');
+
+                        if (bnRes?.ok) {
+                            const bnJson = await bnRes.json().catch(() => ({}));
+                            const rows = Array.isArray(bnJson?.value)
+                                ? bnJson.value
+                                : (Array.isArray(bnJson) ? bnJson : []);
+                            storeOrders = rows.filter((r) => r && Number(r.Status) !== 9);
+
+                            for (const ord of storeOrders) {
+                                const custUid = extractCustomerUuidFromOrderRow(ord);
+                                if (!custUid) continue;
+                                const curStat = storeOrderStatsByUser.get(custUid) || { count: 0, latestMs: 0 };
+                                curStat.count += 1;
+                                const ordMs = parseGastrofoodBrtDateMs(ord.DataHora || ord.dataHora) || 0;
+                                if (ordMs > curStat.latestMs) curStat.latestMs = ordMs;
+                                storeOrderStatsByUser.set(custUid, curStat);
+                            }
+                        }
+                    }
+
+                    const scoredCandidates = candidates.map((cand) => {
+                        const stat = storeOrderStatsByUser.get(cand.idUsuario) || { count: 0, latestMs: 0 };
+                        const codigo = String(cand.user.Codigo ?? cand.user.codigo ?? '').trim().slice(0, 20);
+                        const qtdPedidos = Math.max(0, Number(cand.user.QtdPedidos ?? cand.user.qtdPedidos ?? 0) || 0);
+                        const inStoreGroup = Boolean(storeGroupGuid && cand.groupGuid && cand.groupGuid === storeGroupGuid);
+                        const inForeignGroup = Boolean(storeGroupGuid && cand.groupGuid && cand.groupGuid !== storeGroupGuid);
+
+                        let score = 0;
+                        if (stat.count > 0) score += 6000 + Math.min(stat.count, 50) * 100;
+                        if (inStoreGroup) score += 5000;
+                        else if (inForeignGroup) score -= 500;
+                        if (codigo) score += 200;
+                        score += Math.min(qtdPedidos, 100) * 10;
+                        if (cand.verificado) score += 25;
+                        if (cand.addresses.length > 0) score += 15;
+
+                        return {
+                            ...cand,
+                            codigo,
+                            qtdPedidos,
+                            inStoreGroup,
+                            storeOrdersCount: stat.count,
+                            latestStoreOrderMs: stat.latestMs,
+                            score
+                        };
+                    });
+
+                    scoredCandidates.sort((a, b) => {
+                        if (b.score !== a.score) return b.score - a.score;
+                        if (b.latestStoreOrderMs !== a.latestStoreOrderMs) return b.latestStoreOrderMs - a.latestStoreOrderMs;
+                        return b.qtdPedidos - a.qtdPedidos;
+                    });
+
+                    const winner = scoredCandidates[0];
+                    const codigoDonor =
+                        scoredCandidates.find((c) => c.idUsuario === winner.idUsuario && c.codigo) ||
+                        [...scoredCandidates]
+                            .filter((c) => Boolean(c.codigo))
+                            .sort((a, b) => {
+                                if (Number(b.inStoreGroup) !== Number(a.inStoreGroup)) {
+                                    return Number(b.inStoreGroup) - Number(a.inStoreGroup);
+                                }
+                                return b.qtdPedidos - a.qtdPedidos;
+                            })[0] ||
+                        null;
+
+                    const mergedCodigo = String(winner.codigo || codigoDonor?.codigo || '').trim().slice(0, 20);
+
+                    const mergedCpfCnpj = (() => {
+                        for (const c of scoredCandidates) {
+                            const digits = String(c.user.CpfCnpj ?? c.user.cpfCnpj ?? '').replace(/\D/g, '');
+                            if (digits.length === 11 || digits.length === 14) return digits;
+                        }
+                        return String(winner.user.CpfCnpj ?? winner.user.cpfCnpj ?? '').replace(/\D/g, '');
+                    })();
+
+                    const mergedAddresses = deduplicateGastrofoodAddressList(
+                        scoredCandidates.map((c) => c.addresses)
+                    );
+
+                    const distinctStoreOrderKeys = new Set();
+                    for (const ord of storeOrders) {
+                        const key = ord.CdPedido
+                            ? `cd:${ord.CdPedido}`
+                            : `id:${cleanGastrofoodUuid(ord.PedidoId || ord.IdPedido || '')}`;
+                        if (key !== 'id:') distinctStoreOrderKeys.add(key);
+                    }
+                    const maxSiblingQtdPedidos = Math.max(...scoredCandidates.map((c) => c.qtdPedidos), 0);
+                    const mergedQtdPedidos = Math.max(maxSiblingQtdPedidos, distinctStoreOrderKeys.size);
+                    const siblingUserIds = scoredCandidates.map((c) => c.idUsuario);
+
+                    return {
+                        cadastrado: true,
+                        status: 200,
+                        normalizedPhone,
+                        idUsuario: winner.idUsuario,
+                        siblingUserIds,
+                        storeOrders,
+                        deduplicatedSiblingsCount: scoredCandidates.length,
+                        dados_cadastro: {
+                            ...winner.user,
+                            IdUsuario: winner.idUsuario,
+                            Codigo: mergedCodigo,
+                            CpfCnpj: mergedCpfCnpj,
+                            QtdPedidos: mergedQtdPedidos,
+                            TelefoneNormalizado: normalizedPhone,
+                            ListaEndereco: mergedAddresses,
+                            SiblingUserIds: siblingUserIds
+                        }
+                    };
+                }
+            }
+        } catch {
+            // Fallback seguro e silencioso para LoginService/ValidaTelefone para jamais interromper o checkout
+        }
+    }
 
     const res = await fetchImpl(url, {
         method: 'POST',
@@ -621,7 +978,7 @@ export async function fetchGastrofoodCustomerWithAddresses({
     let enderecosSalvos = Array.isArray(data.ListaEndereco) ? data.ListaEndereco : [];
     if (cadastrado && enderecosSalvos.length === 0) {
         try {
-            const endRes = await fetchImpl(`${BASE_USUARIO_URL}/BnuUsuario(${idUsuario})/ListaEndereco`, {
+            const endRes = await fetchImpl(`${usuarioBaseUrl}/BnuUsuario(${idUsuario})/ListaEndereco`, {
                 method: 'GET',
                 headers,
                 signal: AbortSignal.timeout(8000)
@@ -635,14 +992,19 @@ export async function fetchGastrofoodCustomerWithAddresses({
         }
     }
 
+    const singleCodigo = String(data.Codigo ?? data.codigo ?? '').trim().slice(0, 20);
+
     return {
         cadastrado,
         status: res.status,
         normalizedPhone,
         idUsuario,
+        siblingUserIds: idUsuario ? [idUsuario] : [],
+        storeOrders: [],
         dados_cadastro: {
             ...data,
             IdUsuario: idUsuario || data.IdUsuario,
+            ...(singleCodigo ? { Codigo: singleCodigo } : {}),
             TelefoneNormalizado: normalizedPhone,
             ListaEndereco: enderecosSalvos
         }
@@ -1358,14 +1720,198 @@ function buildPixPendingKeys({ tenantId, conversationId, storeId, phone }) {
     return keys;
 }
 
-function extractResponseOrderIds(response = {}) {
+/**
+ * Extrai de forma determinística `pedidoId` (UUID) e `cdPedido` (inteiro/código de exibição)
+ * da resposta do XData `FinalizeOrder(jsOrder, OUT ARetorno, OUT ACdPedido, OUT AQlubRedirectUrl)`.
+ *
+ * No contrato real do XData (`$model`), `ACdPedido` frequentemente retorna o UUID do pedido
+ * (ex: `"{CBDBC361-7BD1-4248-91EA-30C084D2F0F7}"`), enquanto mocks/versões antigas podem retornar `"{14341}"`.
+ */
+export function parseGastrofoodFinalizeOrderIds(response = {}) {
     if (!response || typeof response !== 'object') {
         return { cdPedido: '', pedidoId: '' };
     }
-    const rawCd = response.ACdPedido ?? response.CdPedido ?? response.cdPedido ?? response.numeroPedido ?? '';
-    const cdPedido = String(rawCd || '').replace(/[{}#\s]/g, '').trim();
-    const pedidoId = cleanGastrofoodUuid(response.AIdPedido || response.PedidoId || response.idPedido || response.id || '');
+    const nested = (response.data && typeof response.data === 'object') ? response.data : {};
+
+    const explicitUuid = cleanGastrofoodUuid(
+        response.AIdPedido ||
+        response.PedidoId ||
+        response.IdPedido ||
+        response.idPedido ||
+        response.id ||
+        response.Id ||
+        response.Guid ||
+        nested.AIdPedido ||
+        nested.PedidoId ||
+        nested.IdPedido ||
+        nested.idPedido ||
+        nested.id ||
+        nested.Id ||
+        ''
+    );
+
+    const rawACd = response.ACdPedido ?? nested.ACdPedido ?? '';
+    const uuidFromACd = cleanGastrofoodUuid(rawACd);
+    const pedidoId = explicitUuid || uuidFromACd || '';
+
+    const explicitNumCandidates = [
+        response.CdPedido,
+        response.cdPedido,
+        response.numeroPedido,
+        response.NumeroPedido,
+        response.numeroExibicao,
+        response.displayNumber,
+        response.NumberOrder,
+        response.orderNumber,
+        nested.CdPedido,
+        nested.cdPedido,
+        nested.numeroPedido,
+        nested.NumeroPedido
+    ];
+
+    let cdPedido = '';
+    for (const cand of explicitNumCandidates) {
+        if (cand === null || cand === undefined || cand === '') continue;
+        if (cleanGastrofoodUuid(cand)) continue;
+        const cleaned = String(cand).replace(/[{}#\s]/g, '').trim();
+        if (cleaned) {
+            cdPedido = cleaned;
+            break;
+        }
+    }
+
+    if (!cdPedido && !uuidFromACd && rawACd !== null && rawACd !== undefined && rawACd !== '') {
+        const cleanedACd = String(rawACd).replace(/[{}#\s]/g, '').trim();
+        if (cleanedACd && !UUID_REGEX.test(cleanedACd)) {
+            cdPedido = cleanedACd;
+        }
+    }
+
+    if (!cdPedido && typeof response.ARetorno === 'string') {
+        const m = response.ARetorno.match(/(?:pedido|ordem)\s*(?:n[º°o]?|#)?\s*[:=]?\s*(\d{2,})/i);
+        if (m && m[1]) cdPedido = m[1];
+    }
+
     return { cdPedido, pedidoId };
+}
+
+/**
+ * Quando `FinalizeOrder` retorna um UUID dentro de `ACdPedido` (ex: `"{CBDBC361-7BD1-4248-91EA-30C084D2F0F7}"`)
+ * sem o número inteiro `CdPedido` (`14453`), consulta rapidamente
+ * `GET /v6/server/nuvem/BnPedido(<uuid>)?$select=CdPedido` (com timeout curto e fallback não-bloqueante).
+ */
+export async function resolveGastrofoodOrderNumberFromUuid({
+    resData = {},
+    orderUuid = '',
+    token = '',
+    companySettings = {},
+    nuvemBaseUrl = '',
+    timeoutMs = 4500,
+    fetchImpl = fetch
+} = {}) {
+    const baseRes = (resData && typeof resData === 'object') ? resData : {};
+    let { cdPedido, pedidoId } = parseGastrofoodFinalizeOrderIds(baseRes);
+    if (!pedidoId && orderUuid) {
+        pedidoId = cleanGastrofoodUuid(orderUuid);
+    }
+
+    if (pedidoId && !cdPedido && typeof fetchImpl === 'function') {
+        const effectiveToken =
+            token ||
+            companySettings?.pedido_json_token ||
+            companySettings?.status_pedido_json_token ||
+            DEFAULT_GASTROFOOD_TOKEN;
+        const resolvedBase =
+            nuvemBaseUrl ||
+            deriveXDataServiceBases({ companySettings }).nuvemBaseUrl ||
+            BASE_NUVEM_URL;
+        const selectUrl = `${resolvedBase.replace(/\/+$/, '')}/BnPedido(${pedidoId})?$select=CdPedido`;
+
+        try {
+            const res = await fetchImpl(selectUrl, {
+                method: 'GET',
+                headers: {
+                    Authorization: buildAuthHeader(effectiveToken),
+                    Accept: 'application/json'
+                },
+                signal: AbortSignal.timeout(timeoutMs)
+            });
+            if (res && res.ok) {
+                const json = await res.json().catch(() => null);
+                const rawResolved =
+                    json?.CdPedido ??
+                    json?.cdPedido ??
+                    (Array.isArray(json?.value) ? json.value[0]?.CdPedido : undefined);
+                if (rawResolved !== null && rawResolved !== undefined && String(rawResolved).trim() !== '') {
+                    const cleanedNum = String(rawResolved).replace(/[{}#\s]/g, '').trim();
+                    if (cleanedNum && !cleanGastrofoodUuid(cleanedNum)) {
+                        cdPedido = cleanedNum;
+                    }
+                }
+            }
+        } catch {
+            // Fallback seguro: nunca interrompe o fluxo pós-pedido caso o SELECT rápido oscile
+        }
+    }
+
+    const numericCd = cdPedido && /^\d+$/.test(cdPedido) ? Number(cdPedido) : undefined;
+    const enrichedResData = {
+        ...baseRes,
+        ...(pedidoId && !baseRes.PedidoId ? { PedidoId: pedidoId } : {}),
+        ...(pedidoId && !baseRes.AIdPedido ? { AIdPedido: `{${pedidoId}}` } : {}),
+        ...(cdPedido ? { CdPedido: numericCd !== undefined ? numericCd : cdPedido } : {})
+    };
+
+    return {
+        pedidoId,
+        cdPedido,
+        enrichedResData
+    };
+}
+
+function extractResponseOrderIds(response = {}) {
+    return parseGastrofoodFinalizeOrderIds(response);
+}
+
+export function hasRecentSubmittedOrInFlightGastrofoodOrder({
+    tenantId,
+    conversationId,
+    storeId = '',
+    phone = ''
+} = {}) {
+    pruneExpiredMap(submittedOrdersStore, ORDER_DEDUP_TTL_MS);
+    pruneExpiredMap(cartStateStore, ORDER_DEDUP_TTL_MS);
+    pruneExpiredMap(pendingPixOrdersStore, PIX_PENDING_TTL_MS);
+
+    const cleanStore = cleanGastrofoodUuid(storeId);
+    const normPhone = normalizeGastrofoodPhone(phone);
+    const sessPrefix = buildSessionKey(tenantId, conversationId);
+
+    for (const lockKey of inFlightOrderLocks.keys()) {
+        if (normPhone && lockKey === `gf_lock:${cleanStore || String(tenantId || 'default').trim()}:${normPhone}`) {
+            return true;
+        }
+        if ((tenantId || conversationId) && lockKey === `gf_lock_sess:${sessPrefix}`) {
+            return true;
+        }
+    }
+
+    if (findPendingGastrofoodPixOrder({ tenantId, conversationId, storeId: cleanStore, phone: normPhone })) {
+        return true;
+    }
+
+    for (const [k, v] of cartStateStore.entries()) {
+        if (!v) continue;
+        if (normPhone && cleanStore && k.startsWith(`cart:${cleanStore}:${normPhone}:`)) return true;
+        if ((tenantId || conversationId) && k.startsWith(`cart_sess:${sessPrefix}:`)) return true;
+    }
+
+    for (const [k, v] of submittedOrdersStore.entries()) {
+        if (!v) continue;
+        if ((tenantId || conversationId) && k.startsWith(`${sessPrefix}:`)) return true;
+    }
+
+    return false;
 }
 
 export function markGastrofoodCartProcessing({
@@ -1926,6 +2472,8 @@ export async function enforceGastrofoodPreOrderFirewall({
             const lookup = await fetchGastrofoodCustomerWithAddresses({
                 rawPhone: normalizedContactPhone,
                 clienteUrl: companySettings.cliente_json_url,
+                storeId: cleanStoreId,
+                companySettings,
                 token: companySettings.cliente_json_token || companySettings.pedido_json_token,
                 fetchImpl
             });
@@ -1935,6 +2483,7 @@ export async function enforceGastrofoodPreOrderFirewall({
                     conversationId,
                     customer: {
                         IdUsuario: lookup.idUsuario,
+                        Codigo: lookup.dados_cadastro?.Codigo ?? lookup.dados_cadastro?.codigo ?? '',
                         NomeRazao: lookup.dados_cadastro?.NomeRazao || contactInfo?.name || '',
                         Fantasia: lookup.dados_cadastro?.Fantasia || '',
                         Telefone: normalizedContactPhone,
@@ -1956,11 +2505,17 @@ export async function enforceGastrofoodPreOrderFirewall({
             'Cliente'
         ).trim().slice(0, 60);
         const cleanPhone = verifiedCustomer.Telefone || normalizedContactPhone;
-        const resolvedCpf = String(jsOrder.cpf || verifiedCustomer.CpfCnpj || existingCust.CpfCnpj || '').replace(/\D/g, '').slice(0, 14);
+        const resolvedCodigo = String(
+            verifiedCustomer.Codigo ?? verifiedCustomer.codigo ?? existingCust.Codigo ?? existingCust.codigo ?? ''
+        ).trim().slice(0, 20);
+        const resolvedCpf = String(
+            jsOrder.cpf || verifiedCustomer.CpfCnpj || verifiedCustomer.cpfCnpj || existingCust.CpfCnpj || existingCust.cpfCnpj || ''
+        ).replace(/\D/g, '').slice(0, 14);
 
         jsOrder.fkCustomer = verifiedCustomer.IdUsuario;
         jsOrder.custumer = {
             IdUsuario: verifiedCustomer.IdUsuario,
+            ...(resolvedCodigo ? { Codigo: resolvedCodigo } : {}),
             NomeRazao: cleanCustomerName,
             Fantasia: String(verifiedCustomer.Fantasia || existingCust.Fantasia || '').trim().slice(0, 60),
             CpfCnpj: resolvedCpf,
@@ -1977,12 +2532,14 @@ export async function enforceGastrofoodPreOrderFirewall({
             contactInfo?.name ||
             'Cliente'
         ).trim().slice(0, 60);
-        const fallbackCpf = String(jsOrder.cpf || existingCust.CpfCnpj || '').replace(/\D/g, '').slice(0, 14);
+        const fallbackCodigo = String(existingCust.Codigo ?? existingCust.codigo ?? '').trim().slice(0, 20);
+        const fallbackCpf = String(jsOrder.cpf || existingCust.CpfCnpj || existingCust.cpfCnpj || '').replace(/\D/g, '').slice(0, 14);
         const fallbackPhone = normalizedContactPhone || normalizeGastrofoodPhone(existingCust.Telefone || '');
 
         jsOrder.fkCustomer = fallbackId;
         jsOrder.custumer = {
             IdUsuario: fallbackId,
+            ...(fallbackCodigo ? { Codigo: fallbackCodigo } : {}),
             NomeRazao: fallbackName,
             Fantasia: String(existingCust.Fantasia || '').trim().slice(0, 60),
             CpfCnpj: fallbackCpf,

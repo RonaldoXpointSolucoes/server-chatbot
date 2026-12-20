@@ -82,9 +82,16 @@ import {
   getPendingGastrofoodPixOrder,
   clearPendingGastrofoodPixOrder,
   checkRecentGastrofoodOrderAfterTimeout,
+  resolveGastrofoodOrderNumberFromUuid,
+  hasRecentSubmittedOrInFlightGastrofoodOrder,
   enforceGastrofoodPreOrderFirewall,
   withGastrofoodOrderLock
 } from './gastrofood-order-firewall.js';
+import {
+  resolveTenantShiftClosingStatus,
+  buildClosingSoonPromptDirective,
+  closingSoonNudgeManager
+} from './store-closing-guard.js';
 import {
   buildGastrofoodPixPayload,
   classifyGastrofoodPixError,
@@ -1745,6 +1752,7 @@ class AutomationWorker {
         this.pendingHandoffConvs = new Set();
         this.turnCoordinator = new ConversationTurnCoordinator();
         this.recentInboundMsgIds = new BoundedSet(2000);
+        this.recentOrderByConversation = new BoundedMap(500);
     }
 
     _buildHumanPauseKeys({ conversationId = null, instanceId = null, contactId = null, jid = null, phone = null } = {}) {
@@ -1763,6 +1771,9 @@ class AutomationWorker {
     }
 
     markHumanPause({ conversationId = null, instanceId = null, contactId = null, jid = null, phone = null, reason = 'envio_operador', ttlMs = DEFAULT_HUMAN_CONVERSATION_WINDOW_MS } = {}) {
+        if (conversationId) {
+            closingSoonNudgeManager.clearCandidateByConversationId(conversationId);
+        }
         if (!this.recentHumanPauseMap) this.recentHumanPauseMap = new Map();
         const now = Date.now();
         if (this.recentHumanPauseMap.size > 2000) {
@@ -3473,6 +3484,19 @@ class AutomationWorker {
                 }
             }
 
+            let tenantShiftClosingStatus = null;
+            try {
+                tenantShiftClosingStatus = await resolveTenantShiftClosingStatus({
+                    tenantId,
+                    storeId: companySettings?.gfood_store_id,
+                    companySettings,
+                    domainCaps,
+                    gastrofoodLiveStoreStatus
+                });
+            } catch (errClosingStatus) {
+                console.warn('[AutomationWorker - StoreClosingGuard] Aviso ao resolver turno/fechamento:', errClosingStatus?.message || errClosingStatus);
+            }
+
             const replaceTokens = (text) => {
                 if (!text || typeof text !== 'string') return text;
                 return text
@@ -3957,9 +3981,38 @@ class AutomationWorker {
                           `   - Sempre que enfrentar qualquer anomalia de processo, divergência inesperada ou dificuldade para avançar, utilize "Registrar_anotacao_crm_interna" para deixar documentado internamente para o operador qual foi a dificuldade encontrada e o motivo. Essa anotação fica apenas no CRM interno e NUNCA é enviada ao WhatsApp do cliente.\n`;
 
 
+            const sameDayOrdersCtx = (tenantId && conversationId)
+                ? await fetchSameDayOrderContextForConversation({
+                    supabase,
+                    tenantId,
+                    conversationId,
+                    currentText: textMessage,
+                    resolveText: resolveMessageTextForAi
+                })
+                : { orders: [], promptSection: '', continuitySection: '', todayMessages: [] };
+
+            const priorConvOrderRaw = (conversationId && this.recentOrderByConversation)
+                ? this.recentOrderByConversation.get(conversationId)
+                : null;
+            const priorRecentConvOrder = (priorConvOrderRaw && (Date.now() - Number(priorConvOrderRaw.timestamp || 0)) < 2 * 60 * 60 * 1000)
+                ? priorConvOrderRaw
+                : null;
+            const pendingPixPreTurn = getPendingGastrofoodPixOrder({
+                tenantId,
+                conversationId,
+                storeId: companySettings?.gfood_store_id || '',
+                phone: contactInfo?.phone || ''
+            });
+            const hasInMemOrderPreTurn = hasRecentSubmittedOrInFlightGastrofoodOrder({
+                tenantId,
+                conversationId,
+                storeId: companySettings?.gfood_store_id || '',
+                phone: contactInfo?.phone || ''
+            });
+
             // Diretrizes de Horário de Funcionamento / Autoatendimento 24/7
             let storeStatusText = '';
-            if (domainCaps.is24x7SelfServiceAi) {
+            if (domainCaps.is24x7SelfServiceAi && companySettings?.closing_soon_alert_enabled !== true) {
                 storeStatusText = `\n\n### DISPONIBILIDADE COMERCIAL & AUTOATENDIMENTO 24/7 ###\n` +
                                   `- Modo Operacional Atual: ATIVO 24 HORAS (Autoatendimento Digital e Vendas Online Contínuas)\n` +
                                   `- Horário de Brasília Atual: ${currentTimeStr} (${nomeDiaAtual})\n` +
@@ -3994,6 +4047,59 @@ class AutomationWorker {
                     }
                 } else if (isClosed) {
                     storeStatusText += `\n⚠️ DIRETRIZ CRÍTICA (ESTRITA): A empresa está FECHADA neste momento. Você deve responder ao cliente de forma extremamente calorosa, empática e amigável informando que estamos fora do horário de atendimento. Indique os horários de funcionamento normais (acima) e convide-o com carinho a entrar em contato novamente quando reabrirmos. NUNCA faça anotações de pedidos, agendamento de turnos ou promessas de atendimento imediato se a casa estiver fechada.\n`;
+                }
+
+                // Camada 1 — Alerta imediato de fechamento próximo da cozinha (<= 30 min) para TODOS os robôs (Recepção, Menu, Pedido, Unificado)
+                if (!isClosed && tenantShiftClosingStatus?.applicable) {
+                    const closingDirective = buildClosingSoonPromptDirective({
+                        closingStatus: tenantShiftClosingStatus,
+                        activeSessionMsgs,
+                        sameDayOrders: sameDayOrdersCtx.orders,
+                        sessionOrderContext: priorRecentConvOrder,
+                        pendingPixOrder: pendingPixPreTurn,
+                        hasInMemoryOrder: hasInMemOrderPreTurn
+                    });
+                    if (closingDirective.injected) {
+                        storeStatusText += closingDirective.promptText;
+                    }
+
+                    // Camada 2 — Registro/limpeza orientada a eventos para última chamada proativa (<= 45 min antes do fechamento)
+                    const alreadyOrderedNow = Boolean(
+                        priorRecentConvOrder ||
+                        pendingPixPreTurn ||
+                        hasInMemOrderPreTurn ||
+                        closingDirective.reason === 'same_day_order_in_current_shift'
+                    );
+                    if (alreadyOrderedNow) {
+                        closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                    } else if (
+                        tenantShiftClosingStatus.inActiveShift &&
+                        tenantShiftClosingStatus.minutesRemaining > 0 &&
+                        tenantShiftClosingStatus.minutesRemaining <= 45 &&
+                        instanceId &&
+                        instanceId !== 'simulador' &&
+                        !botSettings?.is_simulation &&
+                        jid
+                    ) {
+                        closingSoonNudgeManager.registerCandidate({
+                            tenantId,
+                            instanceId,
+                            conversationId,
+                            contactId: contactInfo?.id || contactId || null,
+                            jid,
+                            phone: contactInfo?.phone || jid,
+                            contactName: contactInfo?.name || '',
+                            gastrofoodCustomerId: contactInfo?.id_gastro_food || '',
+                            companySettings,
+                            botSettings,
+                            domainCaps,
+                            closingStatus: tenantShiftClosingStatus,
+                            lastClientText: textMessage,
+                            lastClientAtMs: Date.now()
+                        });
+                    }
+                } else if (isClosed && conversationId) {
+                    closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
                 }
             }
 
@@ -4113,13 +4219,6 @@ class AutomationWorker {
             }
 
             if (tenantId && conversationId) {
-                const sameDayOrdersCtx = await fetchSameDayOrderContextForConversation({
-                    supabase,
-                    tenantId,
-                    conversationId,
-                    currentText: textMessage,
-                    resolveText: resolveMessageTextForAi
-                });
                 if (sameDayOrdersCtx.promptSection) {
                     basePrompt += sameDayOrdersCtx.promptSection;
                 }
@@ -4777,10 +4876,10 @@ class AutomationWorker {
                 lastOrderCpf: null,
                 lastOrderCustomerName: null,
                 validatedGastrofoodCpf: null,
-                lastCreatedOrderId: null,
-                lastCreatedOrderNumber: null,
-                lastCreatedOrderPagto: null,
-                lastCreatedOrderTotal: null
+                lastCreatedOrderId: priorRecentConvOrder?.lastCreatedOrderId || null,
+                lastCreatedOrderNumber: priorRecentConvOrder?.lastCreatedOrderNumber || null,
+                lastCreatedOrderPagto: priorRecentConvOrder?.lastCreatedOrderPagto || null,
+                lastCreatedOrderTotal: priorRecentConvOrder?.lastCreatedOrderTotal || null
             };
 
             const collectRecentReceiptAndExpectedTotal = (explicitSummary = '', explicitExpectedTotal = null) => {
@@ -4984,6 +5083,7 @@ class AutomationWorker {
                                     if (conversationId) {
                                         if (!this.pendingHandoffConvs) this.pendingHandoffConvs = new Set();
                                         this.pendingHandoffConvs.add(conversationId);
+                                        closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
                                     }
                                     const printerTriggered = await this.triggerAvisoImpressaoSeAtivo({
                                         tenantId,
@@ -5032,6 +5132,7 @@ class AutomationWorker {
 
                             if (releaseOutcome.ok) {
                                 onIrreversibleSideEffect?.();
+                                closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
                                 await markPixPaymentLinksPaid({
                                     conversationId,
                                     orderId: call.args?.id_pedido || sessionOrderContext.lastCreatedOrderId || pendingPix?.pedidoId || '',
@@ -5462,6 +5563,8 @@ class AutomationWorker {
                                         const lookupForAddr = await fetchGastrofoodCustomerWithAddresses({
                                             rawPhone: normPhoneForAddr,
                                             clienteUrl: companySettings.cliente_json_url || CLIENTE_DEFAULT_URL,
+                                            storeId: companySettings?.gfood_store_id,
+                                            companySettings,
                                             token: companySettings.cliente_json_token || companySettings.pedido_json_token || GASTROFOOD_DEFAULT_TOKEN
                                         });
                                         if (lookupForAddr.cadastrado && lookupForAddr.idUsuario) {
@@ -5472,6 +5575,7 @@ class AutomationWorker {
                                                 conversationId,
                                                 customer: {
                                                     IdUsuario: lookupForAddr.idUsuario,
+                                                    Codigo: lookupForAddr.dados_cadastro?.Codigo ?? lookupForAddr.dados_cadastro?.codigo ?? '',
                                                     NomeRazao: lookupForAddr.dados_cadastro?.NomeRazao || contactInfo?.name || '',
                                                     Fantasia: lookupForAddr.dados_cadastro?.Fantasia || '',
                                                     Telefone: normPhoneForAddr,
@@ -5584,6 +5688,8 @@ class AutomationWorker {
                                     const lookup = await fetchGastrofoodCustomerWithAddresses({
                                         rawPhone: normalizedPhone,
                                         clienteUrl,
+                                        storeId: companySettings?.gfood_store_id,
+                                        companySettings,
                                         token: clienteToken
                                     });
 
@@ -5598,7 +5704,9 @@ class AutomationWorker {
                                             conversationId,
                                             customer: {
                                                 IdUsuario: lookup.idUsuario,
+                                                Codigo: data.Codigo ?? data.codigo ?? '',
                                                 NomeRazao: data.NomeRazao || data.nome || contactInfo?.name || '',
+                                                Fantasia: data.Fantasia || '',
                                                 Telefone: normalizedPhone,
                                                 CpfCnpj: fetchedDoc,
                                                 ListaEndereco: data.ListaEndereco || []
@@ -5747,6 +5855,16 @@ class AutomationWorker {
                                         sessionOrderContext.lastCreatedOrderId = recovery.pedidoId || null;
                                         sessionOrderContext.lastCreatedOrderNumber = recovery.cdPedido || null;
                                         sessionOrderContext.lastCreatedOrderPagto = finalPayload?.jsOrder?.pagto || null;
+                                        if (conversationId) {
+                                            this.recentOrderByConversation?.set(conversationId, {
+                                                lastCreatedOrderId: sessionOrderContext.lastCreatedOrderId,
+                                                lastCreatedOrderNumber: sessionOrderContext.lastCreatedOrderNumber,
+                                                lastCreatedOrderPagto: sessionOrderContext.lastCreatedOrderPagto,
+                                                lastCreatedOrderTotal: computedOrderTotal,
+                                                timestamp: Date.now()
+                                            });
+                                            closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                                        }
 
                                         const avisoImpressaoDisparado = this.triggerAvisoImpressaoPedidoIA({
                                             tenantId,
@@ -6017,6 +6135,14 @@ class AutomationWorker {
                                             }
 
                                             if (sucessoLogico) {
+                                                // Se FinalizeOrder retornou UUID dentro de ACdPedido (ex: "{CBDBC361-...}"), resolve imediatamente o inteiro CdPedido (ex: 14453)
+                                                const resolvedOrderIds = await resolveGastrofoodOrderNumberFromUuid({
+                                                    resData,
+                                                    token: pedidoToken,
+                                                    companySettings
+                                                });
+                                                resData = resolvedOrderIds.enrichedResData;
+
                                                 recordSubmittedGastrofoodOrder({
                                                     tenantId,
                                                     conversationId,
@@ -6038,10 +6164,21 @@ class AutomationWorker {
                                                     sessionOrderContext.lastOrderCustomerName = resolvedCustName;
                                                 }
                                                 const createdMeta = extractGastrofoodOrderMeta(resData, finalPayload, contactInfo);
-                                                sessionOrderContext.lastCreatedOrderId = createdMeta.orderId || null;
-                                                sessionOrderContext.lastCreatedOrderNumber = createdMeta.orderNumber || null;
+                                                sessionOrderContext.lastCreatedOrderId = createdMeta.orderId || resolvedOrderIds.pedidoId || null;
+                                                sessionOrderContext.lastCreatedOrderNumber = createdMeta.orderNumber || resolvedOrderIds.cdPedido || null;
                                                 sessionOrderContext.lastCreatedOrderPagto = finalPayload?.jsOrder?.pagto || null;
                                                 sessionOrderContext.lastCreatedOrderTotal = computedOrderTotal;
+
+                                                if (conversationId) {
+                                                    this.recentOrderByConversation?.set(conversationId, {
+                                                        lastCreatedOrderId: sessionOrderContext.lastCreatedOrderId,
+                                                        lastCreatedOrderNumber: sessionOrderContext.lastCreatedOrderNumber,
+                                                        lastCreatedOrderPagto: sessionOrderContext.lastCreatedOrderPagto,
+                                                        lastCreatedOrderTotal: computedOrderTotal,
+                                                        timestamp: Date.now()
+                                                    });
+                                                    closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                                                }
 
                                                 // Atualiza imediatamente o perfil de compra 360º do cliente na Ficha do Contato
                                                 recordOrderInCustomerProfile({
@@ -6049,7 +6186,9 @@ class AutomationWorker {
                                                     contactInfo,
                                                     finalPayload,
                                                     resData,
-                                                    computedTotal: computedOrderTotal
+                                                    computedTotal: computedOrderTotal,
+                                                    companySettings,
+                                                    token: pedidoToken
                                                 }).catch((errRec) => {
                                                     console.warn('[AutomationWorker - Perfil] Aviso ao gravar pedido no customer_profile:', errRec?.message || errRec);
                                                 });
@@ -6068,6 +6207,8 @@ class AutomationWorker {
                                                 return {
                                                     sucesso: true,
                                                     status: response.status,
+                                                    ...(sessionOrderContext.lastCreatedOrderNumber ? { numero_pedido: sessionOrderContext.lastCreatedOrderNumber } : {}),
+                                                    ...(sessionOrderContext.lastCreatedOrderId ? { id_pedido: sessionOrderContext.lastCreatedOrderId } : {}),
                                                     taxa_entrega_aplicada: finalPayload?.jsOrder?.txDelivery ?? 0,
                                                     distancia_aplicada: finalPayload?.jsOrder?.address?.Distancia || '',
                                                     subtotal_itens: finalPayload?.jsOrder?.subTotal ?? 0,
@@ -6734,6 +6875,8 @@ class AutomationWorker {
                                     const existingLookup = await fetchGastrofoodCustomerWithAddresses({
                                         rawPhone: telefone,
                                         clienteUrl: companySettings.cliente_json_url || CLIENTE_DEFAULT_URL,
+                                        storeId: companySettings?.gfood_store_id,
+                                        companySettings,
                                         token: companySettings.cliente_json_token || cadastrarToken
                                     });
                                     if (existingLookup.cadastrado && existingLookup.idUsuario) {
@@ -6742,7 +6885,9 @@ class AutomationWorker {
                                             conversationId,
                                             customer: {
                                                 IdUsuario: existingLookup.idUsuario,
+                                                Codigo: existingLookup.dados_cadastro?.Codigo ?? existingLookup.dados_cadastro?.codigo ?? '',
                                                 NomeRazao: existingLookup.dados_cadastro?.NomeRazao || nome,
+                                                Fantasia: existingLookup.dados_cadastro?.Fantasia || '',
                                                 Telefone: telefone,
                                                 CpfCnpj: existingLookup.dados_cadastro?.CpfCnpj || '',
                                                 ListaEndereco: existingLookup.dados_cadastro?.ListaEndereco || []
@@ -6822,6 +6967,7 @@ class AutomationWorker {
                                                     conversationId,
                                                     customer: {
                                                         IdUsuario: createdUserId,
+                                                        Codigo: createdData.Codigo ?? createdData.codigo ?? '',
                                                         NomeRazao: nome,
                                                         Telefone: telefone
                                                     }
@@ -7321,6 +7467,7 @@ class AutomationWorker {
                                 });
                                 functionResult = created;
                                 if (created?.ok && conversationId && created.orderId) {
+                                    closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
                                     const { data: convMeta } = await supabase
                                         .from('conversations')
                                         .select('metadata')
@@ -8152,9 +8299,14 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 }
 
                 // Simulação de digitação interruptível (Atraso Humano) baseada no botDelay
-                let delaySec = Number(botDelay) || 0;
-                if (delaySec < 5) {
-                    delaySec = Math.floor(Math.random() * 6) + 5; // Gera valor entre 5 e 10 segundos
+                let delaySec = Number(botDelay);
+                if (!coordOpts?.allowShortDelay) {
+                    delaySec = delaySec || 0;
+                    if (delaySec < 5) {
+                        delaySec = Math.floor(Math.random() * 6) + 5; // Gera valor entre 5 e 10 segundos
+                    }
+                } else if (!Number.isFinite(delaySec) || delaySec < 0) {
+                    delaySec = 0;
                 }
 
                 if (delaySec > 0) {
@@ -8248,16 +8400,22 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 }
 
                 let msgResult = null;
+                const extraRawPayload = (coordOpts?.extraRawPayload && typeof coordOpts.extraRawPayload === 'object')
+                    ? coordOpts.extraRawPayload
+                    : {};
                 const attribution = coordOpts?.attribution || this.lastAttributionByConv?.get(conversationId || convKey) || null;
-                const attributionPayloadFields = attribution ? {
-                    response_source: attribution.response_source,
-                    rag_sources: attribution.rag_sources,
-                    tools_used: attribution.tools_used,
-                    grounding_audit: attribution.grounding_audit,
-                    multimodal_context: attribution.multimodal_context,
-                    retrieved_chunks_count: attribution.retrieved_chunks_count,
-                    grounded_chunks_count: attribution.grounded_chunks_count
-                } : {};
+                const attributionPayloadFields = {
+                    ...(attribution ? {
+                        response_source: attribution.response_source,
+                        rag_sources: attribution.rag_sources,
+                        tools_used: attribution.tools_used,
+                        grounding_audit: attribution.grounding_audit,
+                        multimodal_context: attribution.multimodal_context,
+                        retrieved_chunks_count: attribution.retrieved_chunks_count,
+                        grounded_chunks_count: attribution.grounded_chunks_count
+                    } : {}),
+                    ...extraRawPayload
+                };
                 const { isSocketOpen: sManagerIsOpen } = await import('../session-manager/index.js').catch(() => ({}));
                 const isReady = isSockReady(activeSock) || (sManagerIsOpen && sManagerIsOpen(activeSock));
 
@@ -8459,6 +8617,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 
                 if (conversationId && this.pendingHandoffConvs?.has(conversationId)) {
                     this.pendingHandoffConvs.delete(conversationId);
+                    closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
                     await supabase.from('conversations').update({
                         status: 'open',
                         ai_paused: true,
@@ -8467,6 +8626,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     console.log(`[AutomationWorker] Transferência humana efetivada APÓS envio da resposta na conversa ${conversationId}.`);
                 }
 
+                closingSoonNudgeManager.touchStoreReply({ tenantId, conversationId, atMs: Date.now() });
                 this.turnCoordinator?.recordSentReply(convKey, finalResponseText);
                 return { sent: true, reason: null };
             }
@@ -8480,4 +8640,47 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 
 export const AutomationAgent = AutomationWorker;
 export { AutomationWorker, GeminiCircuitBreakerManager, normalizeGastrofoodPayloadWithValidation };
-export default new AutomationWorker();
+const defaultAutomationWorker = new AutomationWorker();
+
+closingSoonNudgeManager.configure({
+    supabase,
+    nodeId: NODE_ID,
+    checkCanSendAiResponseFn: (conversationId, contactId, jid, dbClient, instanceId) =>
+        defaultAutomationWorker.checkCanSendAiResponse(conversationId, contactId, jid, dbClient || supabase, instanceId),
+    sendNudgeFn: async ({ candidate, messageText, nudgeKey, closingStatus }) => {
+        let liveSock = null;
+        try {
+            const { default: sManager } = await import('../session-manager/index.js');
+            if (sManager) {
+                liveSock = await sManager.getSocketOrWake(candidate.tenantId, candidate.instanceId, false).catch(() => null);
+                if (!liveSock && sManager.sessions?.has(candidate.instanceId)) {
+                    liveSock = sManager.sessions.get(candidate.instanceId)?.sock || null;
+                }
+            }
+        } catch {}
+
+        return defaultAutomationWorker.sendFinalResponse(
+            {
+                tenantId: candidate.tenantId,
+                instanceId: candidate.instanceId,
+                conversationId: candidate.conversationId,
+                contactId: candidate.contactId,
+                jid: candidate.jid,
+                botSettings: candidate.botSettings || { name: 'Luna IA' },
+                sock: liveSock || { ws: { isClosed: true } },
+                botDelay: 2
+            },
+            messageText,
+            {
+                allowShortDelay: true,
+                extraRawPayload: {
+                    closing_soon_nudge_key: nudgeKey,
+                    closing_soon_shift_end: closingStatus.shiftEndHHMM,
+                    closing_soon_minutes_remaining: closingStatus.minutesRemaining
+                }
+            }
+        );
+    }
+});
+
+export default defaultAutomationWorker;
