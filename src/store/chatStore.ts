@@ -10998,6 +10998,125 @@ export const useChatStore = create<ChatState>((set, get) => ({
           return changed ? { contacts: nextContacts } : s;
         });
       })
+      .on('broadcast', { event: 'conversation.resolved' }, (rawPayload: any) => {
+        const data = rawPayload?.payload && typeof rawPayload.payload === 'object' ? rawPayload.payload : rawPayload;
+        if (!data) return;
+
+        const activeRealtimeTenantId =
+          get().tenantInfo?.id ||
+          (typeof window !== 'undefined'
+            ? (localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id'))
+            : tenantId);
+        const eventTenantId = data.tenantId || data.tenant_id;
+        if (eventTenantId && activeRealtimeTenantId && eventTenantId !== activeRealtimeTenantId) {
+          return;
+        }
+
+        const targetConvId: string | null = data.conversationId || data.conversation_id || null;
+        const targetContactUuid: string | null = data.contactId || data.contact_id || null;
+        const targetInstanceId: string | null = data.instanceId || data.instance_id || null;
+        if (!targetConvId && !targetContactUuid) return;
+
+        // Registra trava anti-eco tardio (<6s) para evitar falsos toasts de "Ticket Reaberto" caso um WAL antigo chegue fora de ordem
+        const resolveTs = Date.now();
+        if (targetConvId) {
+          recentlyResolvedConvAt.set(targetConvId, resolveTs);
+        }
+        if (targetContactUuid) {
+          const instKey = targetInstanceId
+            ? (instanceCache.getId(targetInstanceId) || targetInstanceId)
+            : 'default';
+          recentlyResolvedConvAt.set(`${getRealContactId(targetContactUuid)}_${instKey}`, resolveTs);
+        }
+
+        const incomingSysMsg = data.systemMessage || data.system_message || null;
+        const shouldUnpauseAi = data.aiPaused === false || data.ai_paused === false;
+
+        set((s) => {
+          let changed = false;
+          const targetInstUuid = targetInstanceId
+            ? (instanceCache.getId(targetInstanceId) || targetInstanceId)
+            : null;
+
+          const nextContacts = s.contacts.map((c) => {
+            const matchesConv = Boolean(targetConvId && c.conv_id && c.conv_id === targetConvId);
+            const cRealId = getRealContactId(c.id);
+            const contactInstRaw =
+              c.id && c.id.includes('_') && c.id.split('_')[1] !== 'default'
+                ? c.id.split('_')[1]
+                : (c.instance_id || 'default');
+            const cInstUuid = instanceCache.getId(contactInstRaw) || contactInstRaw;
+            const isSameInst =
+              !targetInstUuid ||
+              contactInstRaw === 'default' ||
+              cInstUuid === targetInstUuid ||
+              c.instance_id === targetInstanceId;
+            const matchesContactAndInst = Boolean(
+              targetContactUuid &&
+                cRealId === getRealContactId(targetContactUuid) &&
+                isSameInst
+            );
+
+            if (!matchesConv && !matchesContactAndInst) return c;
+
+            changed = true;
+            let nextMessages = c.messages || [];
+            let sysPreviewText: string | null = null;
+
+            if (incomingSysMsg && typeof incomingSysMsg === 'object') {
+              const msgId = String(incomingSysMsg.id || '');
+              const msgText = String(incomingSysMsg.text_content ?? incomingSysMsg.text ?? '').trim();
+              if (msgText) {
+                sysPreviewText = msgText;
+              }
+              if (msgId && msgText) {
+                const normalizedSysMsg: MessageType = {
+                  id: msgId,
+                  text: msgText,
+                  sender: (incomingSysMsg.sender_type || incomingSysMsg.sender || 'system') as MessageType['sender'],
+                  status: incomingSysMsg.status || 'sent',
+                  timestamp: incomingSysMsg.timestamp
+                    ? new Date(incomingSysMsg.timestamp)
+                    : new Date(data.resolvedAt || Date.now())
+                };
+                const existingIdx = nextMessages.findIndex((m) => m.id === msgId);
+                if (existingIdx !== -1) {
+                  const copy = [...nextMessages];
+                  copy[existingIdx] = { ...copy[existingIdx], ...normalizedSysMsg };
+                  nextMessages = copy;
+                } else {
+                  nextMessages = sortMessagesChronologically([...nextMessages, normalizedSysMsg]);
+                }
+              }
+            }
+
+            const resolvedContact: ContactType = {
+              ...c,
+              ...(targetConvId && !c.conv_id ? { conv_id: targetConvId } : {}),
+              conv_status: 'resolved',
+              unread: 0,
+              assigned_to: null,
+              snoozed_until: null,
+              snoozed_at: null,
+              snoozed_by: null,
+              ...(shouldUnpauseAi
+                ? {
+                    ai_paused: false,
+                    ai_paused_manually: false,
+                    bot_status: 'active' as const,
+                    bot_paused_until: null
+                  }
+                : {}),
+              ...(sysPreviewText ? { last_message_preview: sysPreviewText } : {}),
+              messages: nextMessages
+            };
+            (resolvedContact as any).lastClientMsgAt = 0;
+            return resolvedContact;
+          });
+
+          return changed ? { contacts: nextContacts } : s;
+        });
+      })
       .subscribe((subStatus) => {
         console.log('[Realtime Broadcast] Canal inbox status:', subStatus);
         if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT') {

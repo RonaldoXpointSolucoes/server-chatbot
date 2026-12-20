@@ -1751,7 +1751,8 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                 <NavItem icon={<Inbox size={16} />} title="Caixas de Entrada" isSub onClick={() => navigate('/settings/inboxes')} />
                 <NavItem icon={<Tag size={16} />} title="Etiquetas" isSub onClick={() => navigate('/settings/labels')} />
                 <NavItem icon={<History size={16} />} title="Log de Operações" isSub onClick={() => navigate('/settings/logs')} />
-                <NavItem icon={<Repeat size={16} />} title="Automação" isSub onClick={() => navigate('/settings/automation')} />
+                <NavItem icon={<Repeat size={16} />} title="Automação" isSub onClick={() => navigate('/settings/automation')} isActive={window.location.pathname === '/settings/automation'} />
+                <NavItem icon={<Ticket size={16} />} title="Auto-Resolução (Tickets)" isSub onClick={() => navigate('/settings/ticket-auto-resolve')} isActive={window.location.pathname === '/settings/ticket-auto-resolve'} />
                 <NavItem icon={<Bot size={16} />} title="Robôs" isSub onClick={() => navigate('/settings/bots')} isActive={window.location.pathname === '/settings/bots'} />
                 <NavItem icon={<ScrollText size={16} />} title="Base de Conhecimento" isSub onClick={() => navigate('/knowledge')} isActive={window.location.pathname === '/knowledge'} />
                 <NavItem icon={<Puzzle size={16} />} title="Integrações" isSub onClick={() => navigate('/settings/integrations')} />

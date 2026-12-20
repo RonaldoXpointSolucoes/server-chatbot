@@ -33,6 +33,13 @@ import { InboxDeepAnalysisModal } from '../components/modals/InboxDeepAnalysisMo
 import { RagReferenceInspectorModal } from '../components/modals/RagReferenceInspectorModal';
 import type { RagOriginConversationRef } from '../utils/ragProvenanceUtils.mjs';
 import { ScheduleMessageModal, ContactScheduledMessagesBar, ScheduledMessageRow } from '../components/modals/ScheduleMessageModal';
+import { TicketAutoResolveModal } from '../components/tickets/TicketAutoResolveModal';
+import {
+  formatTicketAutoResolveStatusBadge,
+  normalizeTicketAutoResolveConfig,
+  resolveEffectiveInboxAutoResolveConfig,
+  shouldAutoAdvanceResolvedActiveChat
+} from '../utils/ticketAutoResolveConfig';
 import { invokeBaileysAction, getInstanceApiUrl } from '../services/whatsappEngine';
 import { shouldPreserveHumanAiPauseOnResolve } from '../utils/aiPause.mjs';
 import { isLocalContactAiPaused, isTemporaryPauseUiExpired } from '../utils/bulkAiResume.mjs';
@@ -2128,7 +2135,8 @@ export default function ChatDashboard() {
       navigate('/chat');
     }
   };
-  const isModalOpen = !!modalReason || isSettingsOpen || isAgentSettingsOpen || isTechDocsOpen || isSnoozedListOpen || isClosedTicketsOpen;
+  const [isTicketAutoResolveModalOpen, setIsTicketAutoResolveModalOpen] = useState(false);
+  const isModalOpen = !!modalReason || isSettingsOpen || isAgentSettingsOpen || isTechDocsOpen || isSnoozedListOpen || isClosedTicketsOpen || isTicketAutoResolveModalOpen;
   const [inputText, setInputText] = useState('');
   const [isSendingMessage, setIsSendingMessage] = useState(false);
   const [showQuickReplies, setShowQuickReplies] = useState(false);
@@ -4106,6 +4114,85 @@ export default function ChatDashboard() {
       useChatStore.setState({ activeChatId: null, activeTicket: null });
     }
   }, [activeChatId, activeChat, draftNewChat, isOpeningNotificationChat]);
+
+  // Badge vivo da Auto-Resolução Inteligente (respeita override da caixa selecionada quando aplicável)
+  const ticketAutoResolveBadgeInfo = useMemo(() => {
+    const baseCfg = normalizeTicketAutoResolveConfig(
+      tenantInfo?.settings?.ticket_auto_resolve,
+      { name: tenantInfo?.name, settings: tenantInfo?.settings }
+    );
+    const activeInstUuid =
+      activeChannelFilter && activeChannelFilter !== 'all'
+        ? (instanceCache.getId(activeChannelFilter) || activeChannelFilter)
+        : null;
+    const effectiveCfg = resolveEffectiveInboxAutoResolveConfig(baseCfg, activeInstUuid);
+    return {
+      enabled: effectiveCfg.enabled,
+      compactLabel: formatTicketAutoResolveStatusBadge(effectiveCfg, true)
+    };
+  }, [tenantInfo?.settings, tenantInfo?.name, activeChannelFilter]);
+
+  // Tela Clean 100% em Monitores Passivos: Quando o Modo Ticket está ativo e a conversa aberta no painel direito
+  // transita remotamente de aberta (bot/open/pending/unassigned) para resolvida/fechada (via Auto-Resolução ou outro operador),
+  // avança suavemente para o próximo ticket aberto da fila — ou limpa para `null` quando restam 0 tickets (Tickets 0)!
+  const prevActiveChatResolutionRef = useRef<{ chatKey: string | null; status: string | null }>({
+    chatKey: null,
+    status: null
+  });
+
+  useEffect(() => {
+    const currentChatKey = activeChat ? (activeChat.id || activeChat.conv_id || null) : null;
+    const currentStatus = activeChat ? (activeChat.conv_status || (activeChat as any).status || null) : null;
+    const prev = prevActiveChatResolutionRef.current;
+
+    const isPinnedFromSearch = Boolean(
+      activeChat &&
+        searchOpenedChatId &&
+        (activeChat.id === searchOpenedChatId ||
+          (activeChat.conv_id && activeChat.conv_id === searchOpenedChatId))
+    );
+
+    if (
+      shouldAutoAdvanceResolvedActiveChat({
+        ticketMode,
+        prevChatKey: prev.chatKey,
+        currentChatKey,
+        prevStatus: prev.status,
+        currentStatus,
+        hasDraftInput: Boolean(inputText.trim()),
+        isPinnedFromSearch,
+        hasActiveSearchTerm: Boolean(searchTerm.trim()),
+        isClosedTicketsView: Boolean(isClosedTicketsOpen)
+      })
+    ) {
+      const nextTicket = filteredContacts.find(
+        (c) =>
+          c.id !== activeChat?.id &&
+          (!activeChat?.conv_id || c.conv_id !== activeChat.conv_id)
+      );
+      const nextId = nextTicket?.id ?? null;
+      prevActiveChatResolutionRef.current = {
+        chatKey: nextId,
+        status: nextTicket ? (nextTicket.conv_status || (nextTicket as any).status || null) : null
+      };
+      setActiveChat(nextId);
+      return;
+    }
+
+    prevActiveChatResolutionRef.current = {
+      chatKey: currentChatKey,
+      status: currentStatus
+    };
+  }, [
+    activeChat,
+    ticketMode,
+    inputText,
+    searchOpenedChatId,
+    searchTerm,
+    isClosedTicketsOpen,
+    filteredContacts,
+    setActiveChat
+  ]);
 
   // Reconciliação Reativa Pós-Timeout: Se o servidor concluiu o envio em voo logo após o corte de timeout HTTP do navegador
   // e a bolha oficial chegou via Realtime na conversa, fecha automaticamente o banner de erro e limpa o texto restaurado
@@ -8867,16 +8954,16 @@ export default function ChatDashboard() {
             })()}
           </div>
 
-          {/* Botão Modo Ticket Ativo */}
+          {/* Botão Modo Ticket Ativo + Split Menu ⋮ (Sempre Acessível) */}
           <div className="flex-1 min-w-0 relative flex items-stretch">
             <button 
               onClick={() => setTicketMode(!ticketMode)}
               title={ticketMode ? `Modo Ticket Ativo: ${activeTicketsCount} pendente(s)` : "Ativar Modo Ticket"}
               className={cn(
-                "flex-1 min-w-0 px-2 sm:px-2.5 py-2 sm:py-2.5 backdrop-blur-md flex items-center justify-between gap-1 transition-all active:scale-[0.98] shadow-sm select-none border animate-in fade-in group",
+                "flex-1 min-w-0 px-2 sm:px-2.5 py-2 sm:py-2.5 backdrop-blur-md flex items-center justify-between gap-1 transition-all active:scale-[0.98] shadow-sm select-none border rounded-l-2xl rounded-r-none animate-in fade-in group",
                 ticketMode 
-                  ? "bg-violet-500/15 dark:bg-violet-500/25 border-violet-500/30 text-violet-700 dark:text-violet-300 font-semibold rounded-l-2xl rounded-r-none" 
-                  : "bg-white/40 dark:bg-black/20 border-gray-200/50 dark:border-white/5 text-gray-500 dark:text-gray-400 hover:bg-gray-100/50 dark:hover:bg-white/10 rounded-2xl"
+                  ? "bg-violet-500/15 dark:bg-violet-500/25 border-violet-500/30 text-violet-700 dark:text-violet-300 font-semibold" 
+                  : "bg-white/40 dark:bg-black/20 border-gray-200/50 dark:border-white/5 text-gray-500 dark:text-gray-400 hover:bg-gray-100/50 dark:hover:bg-white/10"
               )}
             >
               <div className="flex items-center gap-1.5 min-w-0">
@@ -8893,31 +8980,72 @@ export default function ChatDashboard() {
               )}
             </button>
             
-            {ticketMode && (
-              <div className="relative shrink-0 flex items-stretch">
-                <button 
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setActiveDropdown(activeDropdown === 'ticket-menu' ? null : 'ticket-menu');
-                  }}
-                  className="px-2 py-2.5 rounded-r-2xl border-y border-r border-l border-violet-500/30 bg-violet-500/15 dark:bg-violet-500/25 text-violet-700 dark:text-violet-400 hover:bg-violet-500/30 flex items-center justify-center transition-all"
-                  title="Opções do Ticket"
+            <div className="relative shrink-0 flex items-stretch">
+              <button 
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setActiveDropdown(activeDropdown === 'ticket-menu' ? null : 'ticket-menu');
+                }}
+                className={cn(
+                  "px-2 py-2.5 rounded-r-2xl border-y border-r flex items-center justify-center transition-all active:scale-95",
+                  ticketMode
+                    ? "border-l border-violet-500/30 bg-violet-500/15 dark:bg-violet-500/25 text-violet-700 dark:text-violet-400 hover:bg-violet-500/30"
+                    : "border-l-0 border-gray-200/50 dark:border-white/5 bg-white/40 dark:bg-black/20 text-gray-500 dark:text-gray-400 hover:bg-gray-100/60 dark:hover:bg-white/10"
+                )}
+                title="Opções de Tickets & Auto-Resolução Inteligente"
+              >
+                <MoreVertical size={13} />
+              </button>
+              
+              {activeDropdown === 'ticket-menu' && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute right-0 top-11 w-64 sm:w-72 bg-white/95 dark:bg-[#233138]/95 backdrop-blur-xl border border-gray-200/80 dark:border-[#304046] rounded-2xl shadow-2xl py-1.5 z-50 animate-in fade-in zoom-in-95 duration-100"
                 >
-                  <MoreVertical size={13} />
-                </button>
-                
-                {activeDropdown === 'ticket-menu' && (
-                  <div className="absolute right-0 top-11 w-52 bg-white dark:bg-[#233138] border border-gray-100 dark:border-[#304046] rounded-2xl shadow-xl py-1.5 z-50 animate-in fade-in zoom-in-95 duration-100">
-                    <button 
-                      onClick={() => {
-                        setTicketMode(false);
-                        setActiveDropdown(null);
-                      }}
-                      className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-700 dark:text-gray-200 hover:bg-violet-500/10 transition-colors flex items-center gap-2"
+                  <button
+                    onClick={() => {
+                      setIsTicketAutoResolveModalOpen(true);
+                      setActiveDropdown(null);
+                    }}
+                    className="w-full text-left px-3.5 py-2.5 text-xs font-extrabold text-violet-700 dark:text-violet-300 bg-violet-500/[0.07] dark:bg-violet-500/15 hover:bg-violet-500/15 dark:hover:bg-violet-500/25 transition-colors flex items-center justify-between gap-2"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <Zap size={14} className="text-amber-500 shrink-0" />
+                      <span className="truncate">Auto-Resolução Inteligente (IA)</span>
+                    </span>
+                    <span
+                      className={cn(
+                        "px-1.5 py-0.5 rounded-full text-[9px] font-extrabold shrink-0",
+                        ticketAutoResolveBadgeInfo.enabled
+                          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25"
+                          : "bg-gray-200/80 dark:bg-white/10 text-gray-600 dark:text-gray-400"
+                      )}
                     >
-                      <Ban size={13} className="text-gray-500 dark:text-gray-400" />
-                      Desativar Modo Ticket
-                    </button>
+                      {ticketAutoResolveBadgeInfo.compactLabel}
+                    </span>
+                  </button>
+
+                  <button 
+                    onClick={() => {
+                      setTicketMode(!ticketMode);
+                      setActiveDropdown(null);
+                    }}
+                    className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-700 dark:text-gray-200 hover:bg-violet-500/10 transition-colors flex items-center gap-2 border-t border-gray-100 dark:border-[#304046]"
+                  >
+                    {ticketMode ? (
+                      <>
+                        <Ban size={13} className="text-gray-500 dark:text-gray-400" />
+                        Desativar Modo Ticket
+                      </>
+                    ) : (
+                      <>
+                        <Ticket size={13} className="text-violet-500 dark:text-violet-400" />
+                        Ativar Modo Ticket
+                      </>
+                    )}
+                  </button>
+
+                  {ticketMode && (
                     <button 
                       onClick={() => {
                         setIsConfirmBatchResolveOpen(true);
@@ -8928,30 +9056,32 @@ export default function ChatDashboard() {
                       <CheckSquare size={13} className="text-violet-600 dark:text-violet-400" />
                       Fechar todos os tickets
                     </button>
-                     <button 
-                      onClick={() => {
-                        setIsSnoozedListOpen(true);
-                        setActiveDropdown(null);
-                      }}
-                      className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-700 dark:text-gray-200 hover:bg-violet-500/10 transition-colors flex items-center gap-2 border-t border-gray-100 dark:border-[#304046]"
-                    >
-                      <CalendarClock size={13} className="text-amber-500" />
-                      Conversas Adiadas
-                    </button>
-                    <button 
-                      onClick={() => {
-                        setIsClosedTicketsOpen(true);
-                        setActiveDropdown(null);
-                      }}
-                      className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-700 dark:text-gray-200 hover:bg-violet-500/10 transition-colors flex items-center gap-2 border-t border-gray-100 dark:border-[#304046]"
-                    >
-                      <FolderCheck size={13} className="text-emerald-500" />
-                      Ver tickets fechados
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
+                  )}
+
+                  <button 
+                    onClick={() => {
+                      setIsSnoozedListOpen(true);
+                      setActiveDropdown(null);
+                    }}
+                    className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-700 dark:text-gray-200 hover:bg-violet-500/10 transition-colors flex items-center gap-2 border-t border-gray-100 dark:border-[#304046]"
+                  >
+                    <CalendarClock size={13} className="text-amber-500" />
+                    Conversas Adiadas
+                  </button>
+
+                  <button 
+                    onClick={() => {
+                      setIsClosedTicketsOpen(true);
+                      setActiveDropdown(null);
+                    }}
+                    className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-700 dark:text-gray-200 hover:bg-violet-500/10 transition-colors flex items-center gap-2 border-t border-gray-100 dark:border-[#304046]"
+                  >
+                    <FolderCheck size={13} className="text-emerald-500" />
+                    Ver tickets fechados
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -16174,6 +16304,16 @@ export default function ChatDashboard() {
           />
         );
       })()}
+
+      <TicketAutoResolveModal
+        isOpen={isTicketAutoResolveModalOpen}
+        onClose={() => setIsTicketAutoResolveModalOpen(false)}
+        activeInstanceId={
+          activeChannelFilter && activeChannelFilter !== 'all'
+            ? (instanceCache.getId(activeChannelFilter) || activeChannelFilter)
+            : null
+        }
+      />
 
       <RagReferenceInspectorModal
         isOpen={Boolean(ragInspectorMessage)}

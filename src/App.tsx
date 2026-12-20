@@ -77,6 +77,7 @@ const FlowManager = lazyWithRetry(() => import('./pages/FlowManager'));
 const FlowBuilder = lazyWithRetry(() => import('./pages/FlowBuilder'));
 const PromptBuilder = lazyWithRetry(() => import('./pages/settings/PromptBuilder'));
 const AutomationSettings = lazyWithRetry(() => import('./pages/settings/AutomationSettings'));
+const TicketAutoResolveSettings = lazyWithRetry(() => import('./pages/settings/TicketAutoResolveSettings'));
 const OperationLogs = lazyWithRetry(() => import('./pages/settings/OperationLogs'));
 const CannedResponses = lazyWithRetry(() => import('./pages/CannedResponses').then(m => ({ default: m.CannedResponses })));
 const PortalApp = lazyWithRetry(() => import('./pages/PortalApp'));
@@ -219,6 +220,7 @@ export default function App() {
             <Route path="/conferencia-caixa" element={<ErrorBoundary><CashReconciliationPage /></ErrorBoundary>} />
             <Route path="/settings/prompt-builder" element={<PromptBuilder />} />
             <Route path="/settings/automation" element={<AutomationSettings />} />
+            <Route path="/settings/ticket-auto-resolve" element={<ErrorBoundary><TicketAutoResolveSettings /></ErrorBoundary>} />
             <Route path="/settings/logs" element={<OperationLogs />} />
             <Route path="/settings/account" element={<AccountSettings />} />
             <Route path="/settings/integrations" element={<Integrations />} />
