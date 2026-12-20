@@ -1277,11 +1277,41 @@ test('7. Post-Delivery Complaint Escalation detects missing/wrong/cold items, ma
   assert.match(postDeliveryNotes[0].content, /#14453/);
 });
 
-test('8. AutomationWorker.generateResponse E2E integration: Courier Mode Leg A, Customer GPS Pin Leg B, and Post-Delivery Recovery without sales menus', async () => {
+test('8. AutomationWorker.generateResponse E2E integration: Courier Mode Leg A, Customer GPS Pin Leg B, and Post-Delivery Recovery without sales menus (both !activeGenAI and throwing activeGenAI outage paths)', async (t) => {
   resetPdvKdsLifecycleCacheForTests();
   resetCourierRosterCacheForTests();
   resetCourierCustomerBridgeCacheForTests();
   resetCrmNoteDedupCacheForTests();
+
+  // Deterministic stub of AutomationWorker.getGenAI so tests never hit live Gemini network even when .env has GEMINI_API_KEY
+  const originalGetGenAI = AutomationWorker.getGenAI.bind(AutomationWorker);
+  let genAIMode = 'none'; // 'none' | 'throwing' | 'empty'
+  AutomationWorker.getGenAI = () => {
+    if (genAIMode === 'none') return null;
+    if (genAIMode === 'empty') {
+      return {
+        getGenerativeModel() {
+          return {
+            async generateContent() {
+              return { response: { candidates: [], functionCalls: () => [], text: () => '' } };
+            }
+          };
+        }
+      };
+    }
+    return {
+      getGenerativeModel() {
+        return {
+          async generateContent() {
+            throw new Error('Simulated Gemini Fatal Outage');
+          }
+        };
+      }
+    };
+  };
+  t.after(() => {
+    AutomationWorker.getGenAI = originalGetGenAI;
+  });
 
   const todayKey = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Sao_Paulo',
@@ -1461,6 +1491,56 @@ test('8. AutomationWorker.generateResponse E2E integration: Courier Mode Leg A, 
     ),
     'Must record post-delivery CRM internal note after CONCLUIDO'
   );
+
+  // 4. Adversarial Outage Check (`activeGenAI` truthy as on `main` with GEMINI_API_KEY, throwing 503 AND returning empty):
+  // BOTH post-delivery complaints AND active shift courier chats MUST remain 100% shielded from sales welcome greetings!
+  genAIMode = 'throwing';
+  const complaintDuringOutage = await AutomationWorker.generateResponse({
+    tenantId: 'tenant-bp',
+    instanceId: 'inst-bp',
+    conversationId: 'dddd4444-4444-4444-8444-444444444444',
+    contactId: 'bbbb2222-2222-4222-8222-222222222222',
+    jid: '5511998887766@s.whatsapp.net',
+    textMessage: 'E o lanche também chegou todo frio!',
+    botSettings: { id: 'bot-1', name: 'Luna Recepção' },
+    sock: mockSock,
+    supabaseClient: mockSupabase,
+    realtimeClient: trackingRealtime
+  });
+  assert.match(complaintDuringOutage, /sinto muito/i, 'Throwing activeGenAI catch path must still apologize empathetically');
+  assert.match(complaintDuringOutage, /#14453/);
+  assert.doesNotMatch(complaintDuringOutage, /fazer um pedido|cardápio|bem-vindo/i);
+
+  const courierGreetingDuringOutage = await AutomationWorker.generateResponse({
+    tenantId: 'tenant-bp',
+    instanceId: 'inst-bp',
+    conversationId: 'cccc3333-3333-4333-8333-333333333333',
+    contactId: 'aaaa1111-1111-4111-8111-111111111111',
+    jid: '5511987690289@s.whatsapp.net',
+    textMessage: 'Boa noite Luna, beleza?',
+    botSettings: { id: 'bot-1', name: 'Luna Recepção' },
+    sock: mockSock,
+    supabaseClient: mockSupabase,
+    realtimeClient: trackingRealtime
+  });
+  assert.match(courierGreetingDuringOutage, /apoio de logística/i, 'Throwing activeGenAI catch path must reply in logistics mode to courier');
+  assert.doesNotMatch(courierGreetingDuringOutage, /fazer um pedido|cardápio|bem-vindo/i);
+
+  genAIMode = 'empty';
+  const complaintOnEmptyModel = await AutomationWorker.generateResponse({
+    tenantId: 'tenant-bp',
+    instanceId: 'inst-bp',
+    conversationId: 'dddd4444-4444-4444-8444-444444444444',
+    contactId: 'bbbb2222-2222-4222-8222-222222222222',
+    jid: '5511998887766@s.whatsapp.net',
+    textMessage: 'O refrigerante veio errado também!',
+    botSettings: { id: 'bot-1', name: 'Luna Recepção' },
+    sock: mockSock,
+    supabaseClient: mockSupabase,
+    realtimeClient: trackingRealtime
+  });
+  assert.match(complaintOnEmptyModel, /sinto muito/i, 'Empty Gemini response fallback must still apologize empathetically');
+  assert.doesNotMatch(complaintOnEmptyModel, /fazer um pedido|cardápio|bem-vindo/i);
 });
 
 test('9. Adversarial Regressions #1 & #3: Leo Boy Burguer survives 2nd KDS ping in EventProcessor, checkCanSendAiResponse honors UI "IA Luna Pausada" system msg, and proactive GPS pin passes checkCanSendAiResponse on open chats', async () => {
