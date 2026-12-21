@@ -21,7 +21,9 @@ import {
   getBackendClearedWatermark,
   formatConsoleTelemetryArgs,
   extractLogItemTenantId,
-  isLogItemAllowedForTenant
+  isLogItemAllowedForTenant,
+  isActiveBeaconErrorLog,
+  DEFAULT_LIVE_LOOKBACK_MINUTES
 } from './fetchInterceptorCore.ts';
 import type { ClassifyFetchAbortInput, InspectApiJsonResult } from './fetchInterceptorCore.ts';
 import {
@@ -46,7 +48,9 @@ export {
   getBackendClearedWatermark,
   formatConsoleTelemetryArgs,
   extractLogItemTenantId,
-  isLogItemAllowedForTenant
+  isLogItemAllowedForTenant,
+  isActiveBeaconErrorLog,
+  DEFAULT_LIVE_LOOKBACK_MINUTES
 };
 export type { ClassifyFetchAbortInput, InspectApiJsonResult };
 
@@ -431,6 +435,7 @@ export async function syncBackendRecentErrors(options: {
   tenantId?: string | null;
   includeFullRecent?: boolean;
   includeGlobal?: boolean;
+  lookbackMinutes?: number;
   fetchImpl?: typeof fetch;
 } = {}): Promise<number> {
   const activeTenantId =
@@ -445,6 +450,7 @@ export async function syncBackendRecentErrors(options: {
     activeTenantId,
     includeFullRecent: Boolean(options.includeFullRecent),
     includeGlobal: Boolean(options.includeGlobal),
+    lookbackMinutes: options.lookbackMinutes ?? DEFAULT_LIVE_LOOKBACK_MINUTES,
     nodes,
     headers,
     isPlatformAdmin: isPlatformAdminSession(),

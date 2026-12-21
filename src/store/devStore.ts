@@ -116,6 +116,14 @@ export const useDevStore = create<DevStore>()(
         const rawUrl = log.endpoint || log.details?.url || log.details?.endpoint || undefined;
         const rawCode = log.code || log.details?.code || log.details?.errorCode || undefined;
 
+        // 0. Never ingest `{ skipped: true }` benign Personal WhatsApp catalog/presence responses
+        if (
+          log.details?.skipped === true ||
+          log.details?.response?.skipped === true
+        ) {
+          return;
+        }
+
         // 1. Canonical Anchored-Regex Noise Policy (single source of truth across frontend)
         if (
           shouldSuppressTelemetryNoise({
@@ -130,28 +138,43 @@ export const useDevStore = create<DevStore>()(
           return;
         }
 
-        // 2. Skip exact duplicate backend logEntry.id across SSE init + /recent-errors polling
+        // 2. Skip exact duplicate backend/DB logEntry.id across SSE init + /recent + /recent-errors polling
+        const backendCandidateId =
+          log.origin === 'backend_sync'
+            ? log.details?.dbLogId || log.details?.id || null
+            : null;
         if (
           shouldSkipDuplicateServerLog({
             existingLogs: get().logs,
             seenIds: seenServerLogIds,
             source: log.source,
-            details: log.details
+            details: log.details,
+            candidateId: backendCandidateId
           })
         ) {
           return;
         }
 
         // 3. Classify subsystem, timeout & severity
-        const isTimeoutError =
-          rawCode === 'HTTP_TIMEOUT' ||
-          msg.includes('MIGALHA ERRO TIMEOUT') ||
-          lowerMsg.includes('tempo limite excedido') ||
-          lowerMsg.includes('tempo limite esgotado') ||
-          lowerMsg.includes('demorou mais de 3 minutos') ||
-          lowerMsg.includes('timeout de 3 minutos');
+        const isSavedLocallyWabiz =
+          String(rawCode || '').toUpperCase() === 'WABIZ_FORBIDDEN_NON_BUSINESS' &&
+          Boolean(
+            log.details?.savedLocally ||
+              log.details?.saved_locally ||
+              log.details?.response?.savedLocally
+          );
 
-        const finalType = isTimeoutError && log.type !== 'warn' ? 'error' : log.type;
+        const isTimeoutError =
+          !isSavedLocallyWabiz &&
+          (rawCode === 'HTTP_TIMEOUT' ||
+            msg.includes('MIGALHA ERRO TIMEOUT') ||
+            lowerMsg.includes('tempo limite excedido') ||
+            lowerMsg.includes('tempo limite esgotado') ||
+            lowerMsg.includes('demorou mais de 3 minutos') ||
+            lowerMsg.includes('timeout de 3 minutos'));
+
+        const baseType = isSavedLocallyWabiz ? 'warn' : log.type;
+        const finalType = isTimeoutError && baseType !== 'warn' ? 'error' : baseType;
         const resolvedSubsystem = inferSubsystem({
           explicitSubsystem: log.subsystem || log.details?.subsystem,
           message: msg,
@@ -160,27 +183,32 @@ export const useDevStore = create<DevStore>()(
           code: rawCode
         });
 
-        const isActionRequired = Boolean(
-          log.requiresAction ||
-            isTimeoutError ||
-            finalType === 'error' &&
-              (resolvedSubsystem === 'SUPABASE_RLS' ||
-                resolvedSubsystem === 'BAILEYS_XMPP' ||
-                resolvedSubsystem === 'GASTROFOOD' ||
-                resolvedSubsystem === 'PIX') ||
-            lowerMsg.includes('requires_action') ||
-            lowerMsg.includes('ação requerida') ||
-            lowerMsg.includes('acao requerida') ||
-            lowerMsg.includes('watchdog') ||
-            lowerMsg.includes("presa em status 'connecting'") ||
-            lowerMsg.includes('gateway http lento ou inacessível') ||
-            lowerMsg.includes('falha ao comunicar com motor')
-        );
+        const isActionRequired = isSavedLocallyWabiz
+          ? false
+          : typeof log.requiresAction === 'boolean'
+            ? log.requiresAction
+            : Boolean(
+                isTimeoutError ||
+                  (finalType === 'error' &&
+                    (resolvedSubsystem === 'SUPABASE_RLS' ||
+                      resolvedSubsystem === 'BAILEYS_XMPP' ||
+                      resolvedSubsystem === 'GASTROFOOD' ||
+                      resolvedSubsystem === 'PIX')) ||
+                  lowerMsg.includes('requires_action') ||
+                  lowerMsg.includes('ação requerida') ||
+                  lowerMsg.includes('acao requerida') ||
+                  lowerMsg.includes('watchdog') ||
+                  lowerMsg.includes("presa em status 'connecting'") ||
+                  lowerMsg.includes('gateway http lento ou inacessível') ||
+                  lowerMsg.includes('falha ao comunicar com motor')
+              );
 
-        const finalSeverity = isTimeoutError
-          ? log.severity || 'high'
-          : log.severity ||
-            (finalType === 'error' ? 'high' : finalType === 'warn' ? 'medium' : 'low');
+        const finalSeverity = isSavedLocallyWabiz
+          ? 'medium'
+          : isTimeoutError
+            ? log.severity || 'high'
+            : log.severity ||
+              (finalType === 'error' ? 'high' : finalType === 'warn' ? 'medium' : 'low');
 
         const sanitizedDetails = sanitizeLogDetails(log.details);
 
@@ -293,6 +321,7 @@ export const useDevStore = create<DevStore>()(
 
             const updatedEntry: LogEntry = {
               ...existing,
+              type: isSavedLocallyWabiz ? 'warn' : existing.type,
               message: isCrossLayerSameEvent && log.origin === 'ui_handler' ? msg : existing.message,
               timestamp: lastSeen,
               firstSeen,
@@ -308,9 +337,12 @@ export const useDevStore = create<DevStore>()(
               traceId: resolvedTraceId || existing.traceId,
               tenantId: extractedTenant || existing.tenantId,
               instanceId: extractedInstance || existing.instanceId,
-              requiresAction: existing.requiresAction || isActionRequired,
-              severity:
-                existing.severity === 'critical' || finalSeverity === 'critical'
+              requiresAction: isSavedLocallyWabiz
+                ? false
+                : Boolean(existing.requiresAction || isActionRequired),
+              severity: isSavedLocallyWabiz
+                ? 'medium'
+                : existing.severity === 'critical' || finalSeverity === 'critical'
                   ? 'critical'
                   : existing.severity === 'high' || finalSeverity === 'high'
                     ? 'high'

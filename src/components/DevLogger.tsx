@@ -41,9 +41,12 @@ import {
   reportTelemetryEvent,
   syncBackendRecentErrors,
   acknowledgeBackendLogs,
+  getBackendClearedWatermark,
   getMonitoredEngineNodes,
   extractLogItemTenantId,
-  isLogItemAllowedForTenant
+  isLogItemAllowedForTenant,
+  isActiveBeaconErrorLog,
+  DEFAULT_LIVE_LOOKBACK_MINUTES
 } from '../telemetry/devTelemetryBus';
 import {
   buildEngineAuthHeaders,
@@ -130,6 +133,7 @@ export default function DevLogger() {
   const [searchQuery, setSearchQuery] = useState('');
   const [timeFilter, setTimeFilter] = useState<'all' | '15m' | '1h' | 'today'>('all');
   const [consoleGlobalScope, setConsoleGlobalScope] = useState<boolean>(false);
+  const hydratedTodayScopeRef = useRef<string | null>(null);
 
   // AI Diagnosis & Safe 2-Step Kanban Card Creation (never wipes logs before user confirmation!)
   const [isAnalyzingAiLogs, setIsAnalyzingAiLogs] = useState(false);
@@ -349,11 +353,12 @@ export default function DevLogger() {
   useEffect(() => {
     if (!isEnabled || isCustomerPixCheckout) return;
 
-    // Immediate sync on boot/enable or workspace change
+    // Immediate sync on boot/enable or workspace change (bounded to last 60 minutes so multi-day historical DB logs never light up the red beacon)
     syncBackendRecentErrors({
       tenantId: consoleGlobalScope ? null : tenantInfo?.id,
       includeFullRecent: isVisible,
-      includeGlobal: consoleGlobalScope
+      includeGlobal: consoleGlobalScope,
+      lookbackMinutes: DEFAULT_LIVE_LOOKBACK_MINUTES
     }).catch(() => {});
 
     const intervalId = setInterval(() => {
@@ -363,7 +368,8 @@ export default function DevLogger() {
       syncBackendRecentErrors({
         tenantId: consoleGlobalScope ? null : tenantInfo?.id,
         includeFullRecent: false,
-        includeGlobal: consoleGlobalScope
+        includeGlobal: consoleGlobalScope,
+        lookbackMinutes: DEFAULT_LIVE_LOOKBACK_MINUTES
       }).catch(() => {});
     }, 25000);
 
@@ -422,9 +428,29 @@ export default function DevLogger() {
         sse.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
-            const processItem = (logItem: any) => {
-              if (logItem?.resolved === true || logItem?.details?.resolved === true) {
+            const sseInitCutoffMs =
+              Date.now() - DEFAULT_LIVE_LOOKBACK_MINUTES * 60 * 1000;
+            const sseClearedWatermark = getBackendClearedWatermark(
+              consoleGlobalScope ? null : activeSseTenantId
+            );
+            const processItem = (logItem: any, isInitReplay = false) => {
+              if (
+                logItem?.resolved === true ||
+                logItem?.details?.resolved === true ||
+                logItem?.details?.acknowledged === true ||
+                logItem?.skipped === true ||
+                logItem?.details?.skipped === true ||
+                logItem?.details?.response?.skipped === true
+              ) {
                 return;
+              }
+              if (isInitReplay) {
+                const rawTs = logItem?.lastSeen || logItem?.timestamp || logItem?.created_at;
+                const itemTs = rawTs ? new Date(rawTs).getTime() : Date.now();
+                if (Number.isFinite(itemTs)) {
+                  if (itemTs < sseInitCutoffMs) return;
+                  if (sseClearedWatermark > 0 && itemTs <= sseClearedWatermark) return;
+                }
               }
               const isAdminNow = isPlatformAdminSession();
               if (
@@ -495,8 +521,20 @@ export default function DevLogger() {
                     ? String(logItem?.details?.log_source || 'Frontend (App Web)')
                     : `Servidor Node.js (${resolvedNode})`);
 
+                const codeUpper = String(logItem?.code || logItem?.details?.code || '').toUpperCase();
+                const isSavedLocallyWabiz =
+                  codeUpper === 'WABIZ_FORBIDDEN_NON_BUSINESS' &&
+                  Boolean(
+                    logItem?.savedLocally ||
+                      logItem?.details?.savedLocally ||
+                      logItem?.details?.saved_locally ||
+                      logItem?.details?.response?.savedLocally
+                  );
+                const effectiveLevel =
+                  lvl === 'warn' || isSavedLocallyWabiz ? 'warn' : 'error';
+
                 reportTelemetryEvent({
-                  level: lvl === 'warn' ? 'warn' : 'error',
+                  level: effectiveLevel,
                   subsystem: logItem?.subsystem,
                   code: logItem?.code,
                   nodeId: logItem?.isFrontend ? logItem?.nodeId : resolvedNode,
@@ -511,11 +549,13 @@ export default function DevLogger() {
                   method: logItem?.method || logItem?.details?.method || undefined,
                   traceId: logItem?.traceId,
                   httpStatus: logItem?.httpStatus,
-                  requiresAction: Boolean(
-                    logItem?.requiresAction ??
-                      logItem?.requires_action ??
-                      (lvl === 'error' || lvl === 'fatal')
-                  ),
+                  requiresAction: isSavedLocallyWabiz
+                    ? false
+                    : Boolean(
+                        logItem?.requiresAction ??
+                          logItem?.requires_action ??
+                          (effectiveLevel === 'error' && (lvl === 'error' || lvl === 'fatal'))
+                      ),
                   occurrences: logItem?.occurrences || logItem?.count || 1,
                   firstSeen: logItem?.firstSeen,
                   lastSeen: logItem?.lastSeen,
@@ -529,9 +569,9 @@ export default function DevLogger() {
             };
 
             if (data.type === 'init' && Array.isArray(data.logs)) {
-              data.logs.forEach(processItem);
+              data.logs.forEach((item: any) => processItem(item, true));
             } else if (data.message || data.level) {
-              processItem(data);
+              processItem(data, false);
             }
           } catch {
             // ignore malformed SSE chunk
@@ -779,9 +819,16 @@ export default function DevLogger() {
       ).length,
     [logs]
   );
+  const activeClearedWatermark = getBackendClearedWatermark(
+    consoleGlobalScope ? null : tenantInfo?.id
+  );
+  const activeErrorLogs = useMemo(
+    () => logs.filter((l) => isActiveBeaconErrorLog(l, activeClearedWatermark)),
+    [logs, activeClearedWatermark]
+  );
   const errorLogsCount = useMemo(
-    () => logs.reduce((acc, l) => acc + (l.type === 'error' ? Math.max(1, l.occurrences || 1) : 0), 0),
-    [logs]
+    () => activeErrorLogs.reduce((acc, l) => acc + Math.max(1, l.occurrences || 1), 0),
+    [activeErrorLogs]
   );
   const warnLogsCount = useMemo(() => logs.filter((l) => l.type === 'warn').length, [logs]);
 
@@ -929,27 +976,62 @@ export default function DevLogger() {
 
   // Non-destructive Preventive Audit & Sync
   const hydrateRealLogsIntoStore = (
-    pulledLogs: Awaited<ReturnType<typeof fetchRecentRealLogs>>
+    pulledLogs: Awaited<ReturnType<typeof fetchRecentRealLogs>>,
+    lookbackMinutes: number = DEFAULT_LIVE_LOOKBACK_MINUTES
   ): number => {
     let added = 0;
+    const cutoffMs = Date.now() - lookbackMinutes * 60 * 1000;
+    const watermarkMs = getBackendClearedWatermark(
+      consoleGlobalScope ? null : resolveAuditTenantId()
+    );
     pulledLogs.forEach((item) => {
-      if (item?.payload?.resolved === true || item?.payload?.acknowledged === true) return;
-      if (shouldSuppressTelemetryNoise({ message: item.message, level: item.level })) return;
+      if (
+        item?.payload?.resolved === true ||
+        item?.payload?.acknowledged === true ||
+        item?.payload?.skipped === true
+      ) {
+        return;
+      }
+      const itemTs = item.created_at ? new Date(item.created_at).getTime() : Date.now();
+      if (Number.isFinite(itemTs)) {
+        if (itemTs < cutoffMs) return;
+        if (watermarkMs > 0 && itemTs <= watermarkMs) return;
+      }
+      const itemCode = String(item?.payload?.code || '').toUpperCase();
+      if (
+        shouldSuppressTelemetryNoise({
+          message: item.message,
+          level: item.level,
+          code: itemCode || undefined
+        })
+      ) {
+        return;
+      }
+      const isSavedLocallyWabiz =
+        itemCode === 'WABIZ_FORBIDDEN_NON_BUSINESS' &&
+        Boolean(item?.payload?.savedLocally || item?.payload?.saved_locally);
+      const effectiveLevel =
+        item.level === 'warn' || isSavedLocallyWabiz ? 'warn' : 'error';
+
       added++;
       reportTelemetryEvent({
-        level: item.level === 'warn' ? 'warn' : 'error',
+        level: effectiveLevel,
+        code: item?.payload?.code,
         message: item.message,
         source: item.source,
         timestamp: item.created_at,
         details: item.payload,
         tenantId: item.company_id || undefined,
         origin: 'backend_sync',
-        requiresAction: Boolean(
-          item.payload?.requiresAction ??
-            item.payload?.requires_action ??
-            (item.level === 'error' || item.level === 'fatal')
-        ),
-        severity: item.level === 'error' || item.level === 'fatal' ? 'high' : 'medium',
+        requiresAction: isSavedLocallyWabiz
+          ? false
+          : Boolean(
+              item.payload?.requiresAction ??
+                item.payload?.requires_action ??
+                (effectiveLevel === 'error' &&
+                  (item.level === 'error' || item.level === 'fatal'))
+            ),
+        severity: effectiveLevel === 'error' ? 'high' : 'medium',
         skipPersist: true
       });
     });
@@ -1008,12 +1090,20 @@ export default function DevLogger() {
     if (isRunningPreventive) return;
     setIsRunningPreventive(true);
     try {
-      const [, pulled] = await Promise.all([
-        syncBackendRecentErrors({ tenantId: resolveAuditTenantId(), includeFullRecent: true }),
-        fetchRecentRealLogs(resolveAuditTenantId(), engineUrl)
+      const manualLookbackMinutes =
+        timeFilter === '15m' ? 15 : timeFilter === '1h' ? 60 : 1440;
+      const targetTenant = consoleGlobalScope ? null : resolveAuditTenantId();
+      const [synced, pulled] = await Promise.all([
+        syncBackendRecentErrors({
+          tenantId: targetTenant,
+          includeFullRecent: true,
+          includeGlobal: consoleGlobalScope,
+          lookbackMinutes: manualLookbackMinutes
+        }),
+        fetchRecentRealLogs(targetTenant, engineUrl)
       ]);
-      const added = hydrateRealLogsIntoStore(pulled);
-      showToastFeedback(`Sincronizados ${added} evento(s) recentes!`);
+      const added = hydrateRealLogsIntoStore(pulled, manualLookbackMinutes);
+      showToastFeedback(`Sincronizados ${synced + added} evento(s) recentes!`);
     } finally {
       setIsRunningPreventive(false);
     }
@@ -1738,6 +1828,7 @@ export default function DevLogger() {
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
+                    hydratedTodayScopeRef.current = null;
                     clearLogs();
                     acknowledgeBackendLogs({
                       tenantId: consoleGlobalScope ? null : tenantInfo?.id,
@@ -2461,7 +2552,7 @@ export default function DevLogger() {
                         {
                           id: 'error',
                           label: '🔴 Erros',
-                          count: logs.filter((l) => l.type === 'error').length,
+                          count: activeErrorLogs.length,
                           activeCls: 'bg-rose-500/20 text-rose-300 border-rose-500/50'
                         },
                         {
@@ -2508,6 +2599,7 @@ export default function DevLogger() {
                           type="button"
                           onClick={() => {
                             const nextScope = !consoleGlobalScope;
+                            hydratedTodayScopeRef.current = null;
                             clearLogs();
                             setConsoleGlobalScope(nextScope);
                           }}
@@ -2536,7 +2628,21 @@ export default function DevLogger() {
                           <button
                             key={tf.id}
                             type="button"
-                            onClick={() => setTimeFilter(tf.id as any)}
+                            onClick={() => {
+                              setTimeFilter(tf.id as any);
+                              if (tf.id === 'today') {
+                                const scopeKey = `${consoleGlobalScope ? 'global' : tenantInfo?.id || 'default'}`;
+                                if (hydratedTodayScopeRef.current !== scopeKey) {
+                                  hydratedTodayScopeRef.current = scopeKey;
+                                  syncBackendRecentErrors({
+                                    tenantId: consoleGlobalScope ? null : tenantInfo?.id,
+                                    includeFullRecent: true,
+                                    includeGlobal: consoleGlobalScope,
+                                    lookbackMinutes: 1440
+                                  }).catch(() => {});
+                                }
+                              }
+                            }}
                             className={`min-h-[24px] px-2 py-0.5 rounded-lg text-[10px] font-black uppercase cursor-pointer ${
                               timeFilter === tf.id
                                 ? 'bg-indigo-500 text-white'

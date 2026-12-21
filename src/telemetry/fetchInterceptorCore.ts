@@ -157,7 +157,11 @@ export function inspectLogicalApiJsonBody(url: string, body: any): InspectApiJso
     return { isLogicalError: false };
   }
 
-  if (body.skipped === true) {
+  if (
+    body.skipped === true ||
+    body.details?.skipped === true ||
+    body.data?.skipped === true
+  ) {
     return { isLogicalError: false };
   }
 
@@ -197,7 +201,9 @@ export function inspectLogicalApiJsonBody(url: string, body: any): InspectApiJso
     subsystem,
     httpStatus: typeof body.status === 'number' ? body.status : 200,
     waPlatform: typeof body.waPlatform === 'string' ? body.waPlatform : undefined,
-    savedLocally: Boolean(body.savedLocally)
+    savedLocally: Boolean(
+      body.savedLocally || body.details?.savedLocally || body.data?.savedLocally
+    )
   };
 }
 
@@ -309,6 +315,9 @@ export function createInstrumentedFetch(
           // ignore body clone failure
         }
 
+        if (parsedJson?.skipped === true) {
+          return response;
+        }
         if (response.status === 406 && detailsText.includes('PGRST116')) {
           return response;
         }
@@ -324,6 +333,10 @@ export function createInstrumentedFetch(
           parsedJson?.code ||
           detailsText.match(/\b(PGRST\d+|42703|42501|23503|23505|WABIZ_[A-Z_]+)\b/)?.[1] ||
           `HTTP_${response.status}`;
+
+        const isSavedLocallyFallback = Boolean(
+          parsedJson?.savedLocally || parsedJson?.details?.savedLocally
+        );
 
         const errDetailMsg =
           parsedJson?.error ||
@@ -344,7 +357,7 @@ export function createInstrumentedFetch(
             : 'Fetch HTTP';
 
         emit({
-          level: 'error',
+          level: isSavedLocallyFallback ? 'warn' : 'error',
           subsystem,
           code: errCode,
           httpStatus: response.status,
@@ -353,9 +366,14 @@ export function createInstrumentedFetch(
           origin: 'fetch_interceptor',
           source: sourceLabel,
           waPlatform: parsedJson?.waPlatform,
-          severity: response.status >= 500 ? 'critical' : 'high',
-          requiresAction:
-            response.status >= 500 || response.status === 401 || response.status === 403,
+          severity: isSavedLocallyFallback
+            ? 'medium'
+            : response.status >= 500
+              ? 'critical'
+              : 'high',
+          requiresAction: isSavedLocallyFallback
+            ? false
+            : response.status >= 500 || response.status === 401 || response.status === 403,
           message: `HTTP ${response.status} (${method} ${summarizePath(url)})${
             errDetailMsg ? `: ${errDetailMsg}` : ''
           }`,
@@ -622,10 +640,14 @@ export interface BackendSyncNodeSpec {
   baseUrl: string;
 }
 
+export const DEFAULT_LIVE_LOOKBACK_MINUTES = 60;
+
 export interface BackendErrorSyncParams {
   activeTenantId: string | null;
   includeFullRecent?: boolean;
   includeGlobal?: boolean;
+  lookbackMinutes?: number;
+  nowMs?: number;
   nodes: BackendSyncNodeSpec[];
   headers: Record<string, string>;
   isPlatformAdmin?: boolean;
@@ -634,8 +656,65 @@ export interface BackendErrorSyncParams {
 }
 
 const nodeLastSyncCursor: Record<string, string> = {};
-const nodeFullRecentHydrated: Record<string, boolean> = {};
+const nodeFullRecentHydratedLookback: Record<string, number> = {};
+const nodeSeenItemIds: Record<string, Set<string>> = {};
 const clearedWatermarkByScope: Record<string, number> = {};
+
+/**
+ * Determines whether a stored log entry is an active, unresolved error that should
+ * light up the closed-drawer floating red emergency beacon.
+ * Excludes warnings, informational notices, dismissed/resolved entries, `{ skipped: true }`
+ * catalog/presence responses, and `WABIZ_FORBIDDEN_NON_BUSINESS` local-save fallbacks.
+ */
+export function isActiveBeaconErrorLog(log: any, clearedWatermarkMs: number = 0): boolean {
+  if (!log || log.type !== 'error') return false;
+  if (
+    log.resolved === true ||
+    log.details?.resolved === true ||
+    log.details?.acknowledged === true
+  ) {
+    return false;
+  }
+  if (
+    log.skipped === true ||
+    log.details?.skipped === true ||
+    log.details?.response?.skipped === true
+  ) {
+    return false;
+  }
+
+  const code = String(log.code || log.details?.code || '').toUpperCase();
+  const savedLocally = Boolean(
+    log.savedLocally ||
+      log.details?.savedLocally ||
+      log.details?.saved_locally ||
+      log.details?.response?.savedLocally
+  );
+  if (code === 'WABIZ_FORBIDDEN_NON_BUSINESS' && savedLocally) {
+    return false;
+  }
+
+  if (
+    shouldSuppressTelemetryNoise({
+      message: log.message,
+      level: log.type,
+      subsystem: log.subsystem,
+      code: code || undefined,
+      url: log.endpoint || log.details?.url
+    })
+  ) {
+    return false;
+  }
+
+  if (clearedWatermarkMs > 0) {
+    const ts = new Date(log.lastSeen || log.timestamp || 0).getTime();
+    if (Number.isFinite(ts) && ts > 0 && ts <= clearedWatermarkMs) {
+      return false;
+    }
+  }
+
+  return true;
+}
 
 function buildWatermarkStorageKey(tenantId?: string | null): string {
   const scope = typeof tenantId === 'string' && tenantId.trim() ? tenantId.trim() : 'global';
@@ -681,8 +760,11 @@ export function resetBackendSyncCursors(): void {
   for (const key of Object.keys(nodeLastSyncCursor)) {
     delete nodeLastSyncCursor[key];
   }
-  for (const key of Object.keys(nodeFullRecentHydrated)) {
-    delete nodeFullRecentHydrated[key];
+  for (const key of Object.keys(nodeFullRecentHydratedLookback)) {
+    delete nodeFullRecentHydratedLookback[key];
+  }
+  for (const key of Object.keys(nodeSeenItemIds)) {
+    delete nodeSeenItemIds[key];
   }
   for (const key of Object.keys(clearedWatermarkByScope)) {
     delete clearedWatermarkByScope[key];
@@ -843,12 +925,22 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
     activeTenantId,
     includeFullRecent = false,
     includeGlobal = false,
+    lookbackMinutes = DEFAULT_LIVE_LOOKBACK_MINUTES,
+    nowMs,
     nodes,
     headers,
     isPlatformAdmin = false,
     fetchImpl = fetch,
     onEvent
   } = params;
+
+  const resolvedLookbackMinutes =
+    typeof lookbackMinutes === 'number' && Number.isFinite(lookbackMinutes) && lookbackMinutes > 0
+      ? Math.floor(lookbackMinutes)
+      : DEFAULT_LIVE_LOOKBACK_MINUTES;
+  const referenceNowMs =
+    typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const cutoffMs = referenceNowMs - resolvedLookbackMinutes * 60 * 1000;
 
   let ingestedCount = 0;
   const clearedWatermark = getBackendClearedWatermark(activeTenantId);
@@ -859,14 +951,18 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
       const rawSince = Number(nodeLastSyncCursor[cursorKey]) || 0;
       const effectiveSinceMs = Math.max(rawSince, clearedWatermark);
       const since = effectiveSinceMs > 0 ? String(effectiveSinceMs) : '0';
-      const fullRecentHydrated = Boolean(nodeFullRecentHydrated[cursorKey]);
+      const hydratedLookback = Number(nodeFullRecentHydratedLookback[cursorKey]) || 0;
+      const fullRecentHydrated = hydratedLookback >= resolvedLookbackMinutes;
 
       const endpointsToTry: Array<{ url: string; isFullRecent: boolean }> = [];
       // CRITICAL: Only fetch DB-backed `/api/v1/system/logs/recent` from the primary node (`nodeIndex === 0`, PROD-C).
       // Secondary nodes (`ALFA-A`) share the exact same Supabase `public.system_logs` table, so polling `/recent`
       // on `ALFA-A` duplicated `PROD-C` & `Frontend` rows and misattributed them to `ALFA-A`!
       if (includeFullRecent && nodeIndex === 0) {
-        const qs = new URLSearchParams({ limit: '60' });
+        const qs = new URLSearchParams({
+          limit: '60',
+          lookbackMinutes: String(resolvedLookbackMinutes)
+        });
         if (activeTenantId) qs.set('tenantId', activeTenantId);
         if (includeGlobal && isPlatformAdmin) qs.set('includeGlobal', 'true');
         if (fullRecentHydrated && since !== '0') {
@@ -912,7 +1008,10 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
             if (
               item?.resolved === true ||
               item?.details?.resolved === true ||
-              item?.details?.acknowledged === true
+              item?.details?.acknowledged === true ||
+              item?.skipped === true ||
+              item?.details?.skipped === true ||
+              item?.details?.response?.skipped === true
             ) {
               continue;
             }
@@ -939,13 +1038,51 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
               continue;
             }
 
-            const itemTimeMs = new Date(item?.timestamp || item?.created_at || Date.now()).getTime();
+            const rawItemTs = item?.lastSeen || item?.timestamp || item?.created_at;
+            const itemTimeMs = rawItemTs ? new Date(rawItemTs).getTime() : referenceNowMs;
+            if (Number.isFinite(itemTimeMs) && itemTimeMs < cutoffMs) {
+              continue;
+            }
             if (clearedWatermark > 0 && Number.isFinite(itemTimeMs) && itemTimeMs <= clearedWatermark) {
               continue;
             }
             if (Number.isFinite(itemTimeMs) && itemTimeMs > maxTs) {
               maxTs = itemTimeMs;
             }
+
+            const rawUniqueId = String(item?.dbLogId || item?.id || '').trim();
+            if (rawUniqueId) {
+              if (!nodeSeenItemIds[cursorKey]) {
+                nodeSeenItemIds[cursorKey] = new Set<string>();
+              }
+              if (nodeSeenItemIds[cursorKey].has(rawUniqueId)) {
+                continue;
+              }
+              if (nodeSeenItemIds[cursorKey].size >= 1000) {
+                const oldestKey = nodeSeenItemIds[cursorKey].values().next().value;
+                if (oldestKey !== undefined) nodeSeenItemIds[cursorKey].delete(oldestKey);
+              }
+              nodeSeenItemIds[cursorKey].add(rawUniqueId);
+            }
+
+            const itemCodeUpper = String(item?.code || item?.details?.code || '').toUpperCase();
+            const isSavedLocallyWabiz =
+              itemCodeUpper === 'WABIZ_FORBIDDEN_NON_BUSINESS' &&
+              Boolean(
+                item?.savedLocally ||
+                  item?.details?.savedLocally ||
+                  item?.details?.saved_locally ||
+                  item?.details?.response?.savedLocally
+              );
+            const effectiveLevel =
+              rawLevel === 'warn' || isSavedLocallyWabiz ? 'warn' : 'error';
+            const effectiveRequiresAction = isSavedLocallyWabiz
+              ? false
+              : Boolean(
+                  item?.requiresAction ??
+                    item?.requires_action ??
+                    (effectiveLevel === 'error' && (rawLevel === 'error' || rawLevel === 'fatal'))
+                );
 
             const itemTenant = extractLogItemTenantId(item);
             const isFrontendRow = Boolean(
@@ -1013,7 +1150,7 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
                 : `Servidor Node.js (${resolvedNodeId || node.nodeId})`);
 
             onEvent({
-              level: rawLevel === 'warn' ? 'warn' : 'error',
+              level: effectiveLevel,
               subsystem: item?.subsystem,
               code: item?.code,
               message: msg,
@@ -1034,14 +1171,15 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
               httpStatus: extractedHttpStatus,
               traceId: item?.traceId,
               origin: 'backend_sync',
-              requiresAction: Boolean(
-                item?.requiresAction ??
-                  item?.requires_action ??
-                  (rawLevel === 'error' || rawLevel === 'fatal')
-              ),
-              severity:
-                item?.severity ||
-                (rawLevel === 'fatal' ? 'critical' : rawLevel === 'error' ? 'high' : 'medium'),
+              requiresAction: effectiveRequiresAction,
+              severity: isSavedLocallyWabiz
+                ? 'medium'
+                : item?.severity ||
+                  (rawLevel === 'fatal'
+                    ? 'critical'
+                    : effectiveLevel === 'error'
+                      ? 'high'
+                      : 'medium'),
               timestamp: item?.timestamp || item?.created_at,
               firstSeen: item?.firstSeen,
               lastSeen: item?.lastSeen,
@@ -1056,13 +1194,16 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
           }
 
           if (candidate.isFullRecent) {
-            nodeFullRecentHydrated[cursorKey] = true;
+            nodeFullRecentHydratedLookback[cursorKey] = Math.max(
+              hydratedLookback,
+              resolvedLookbackMinutes
+            );
           }
 
           if (maxTs > 0) {
             nodeLastSyncCursor[cursorKey] = String(maxTs);
           } else if (!nodeLastSyncCursor[cursorKey]) {
-            nodeLastSyncCursor[cursorKey] = String(Date.now());
+            nodeLastSyncCursor[cursorKey] = String(referenceNowMs);
           }
           break; // Succeeded on primary endpoint for this node
         } catch {

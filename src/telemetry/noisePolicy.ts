@@ -219,7 +219,13 @@ const HARMLESS_NOISE_PATTERNS: readonly RegExp[] = [
 
   // 8. Routine React dev warning on controlled/uncontrolled input hydration & WaCalls local UI debug store
   /^Warning:\s*A component is changing an uncontrolled input/i,
-  /^\[useWaCallsStore\]/i
+  /^\[useWaCallsStore\]/i,
+
+  // 9. Routine self-healing workspace channel filters & background Auth-Refresh / Aux-Channel recovery notices
+  /\[ChatDashboard\]\s*(?:activeChannelFilter|selectedChannelFilters)\b[\s\S]*Resetando filtros/i,
+  /\[chatStore\]\s*Filtro de canal órfão de outro tenant detectado/i,
+  /\[Supabase Cloud\]\s*Oscilação de rede detectada no servidor Supabase \(Auth Refresh\)\. Auto-recuperando/i,
+  /\[Realtime Aux Channel\]\s*Canal secundário[\s\S]*permanece 100% ativo/i
 ];
 
 export interface NoiseCheckInput {
@@ -245,9 +251,10 @@ export function shouldSuppressTelemetryNoise(input: NoiseCheckInput | string): b
   if (!msg && !code) return true;
 
   // Never suppress explicit structured business/security/schema error codes
+  // (allow REALTIME_AUX_* self-healing secondary-channel notices to be checked against HARMLESS_NOISE_PATTERNS)
   if (
     code &&
-    /^(?:WABIZ_|PGRST(?:204|301|[45]\d\d)|42703|42501|23503|23505|HTTP_TIMEOUT|SUPABASE_RLS|COMPANY_SETTINGS|BAILEYS_|GASTROFOOD_|PIX_|PDV_|REALTIME_)/.test(
+    /^(?:WABIZ_|PGRST(?:204|301|[45]\d\d)|42703|42501|23503|23505|HTTP_TIMEOUT|SUPABASE_RLS|COMPANY_SETTINGS|BAILEYS_|GASTROFOOD_|PIX_|PDV_|REALTIME_(?!AUX_))/.test(
       code.toUpperCase()
     )
   ) {

@@ -21,7 +21,9 @@ import {
   setBackendClearedWatermark,
   formatConsoleTelemetryArgs,
   isLogItemAllowedForTenant,
-  resolveEngineApiKeyHeaderPair
+  resolveEngineApiKeyHeaderPair,
+  isActiveBeaconErrorLog,
+  DEFAULT_LIVE_LOOKBACK_MINUTES
 } from './fetchInterceptorCore.ts';
 import {
   formatSingleDiagnosticBlock,
@@ -624,8 +626,11 @@ test('backend sync cursor contract: full /recent hydration runs WITHOUT since af
     if (urlStr.includes('/api/v1/system/logs/recent?')) {
       const parsedUrl = new URL(urlStr);
       const sinceParam = parsedUrl.searchParams.get('since');
+      const recentTs1 = new Date(Date.now() - 25 * 60 * 1000).toISOString();
+      const recentTs2 = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+      const recentTs3 = new Date(Date.now() - 18 * 60 * 1000).toISOString();
       if (!sinceParam) {
-        // Historical DB system_logs older than boot timestamp MUST be returned and ingested!
+        // Recent (<60m) DB system_logs older than boot timestamp MUST be returned and ingested!
         return new Response(
           JSON.stringify({
             ok: true,
@@ -640,7 +645,7 @@ test('backend sync cursor contract: full /recent hydration runs WITHOUT since af
                 requires_action: true,
                 count: 4,
                 waPlatform: 'iphone',
-                created_at: '2026-12-20T15:00:00.000Z'
+                created_at: recentTs1
               },
               {
                 id: 'hist-2',
@@ -649,7 +654,7 @@ test('backend sync cursor contract: full /recent hydration runs WITHOUT since af
                 message: 'Non-actionable historical error with requires_action=false',
                 tenant_id: tenantA,
                 requires_action: false,
-                created_at: '2026-12-20T15:05:00.000Z'
+                created_at: recentTs2
               },
               {
                 id: 'cross-tenant-leak',
@@ -658,7 +663,7 @@ test('backend sync cursor contract: full /recent hydration runs WITHOUT since af
                 message: '[Gastrofood API] Falha de outro cliente',
                 tenant_id: tenantB,
                 requires_action: true,
-                created_at: '2026-12-20T15:06:00.000Z'
+                created_at: recentTs3
               }
             ]
           }),
@@ -726,6 +731,11 @@ test('backend sync cursor contract: full /recent hydration runs WITHOUT since af
   assert.equal(requestedUrls.length, 2);
   const firstRecentUrl = new URL(requestedUrls[1]);
   assert.equal(firstRecentUrl.pathname, '/api/v1/system/logs/recent');
+  assert.equal(
+    firstRecentUrl.searchParams.get('lookbackMinutes'),
+    '60',
+    'Automatic drawer-open hydration MUST pass lookbackMinutes=60 by default'
+  );
   assert.equal(
     firstRecentUrl.searchParams.get('since'),
     null,
@@ -963,9 +973,12 @@ test('multi-node PROD-C + ALFA-A sync: never polls shared /recent DB on ALFA-A, 
     throw new Error(`Unexpected URL fetched: ${u}`);
   };
 
+  const fixedNowMs = new Date('2026-12-20T10:30:00.000Z').getTime();
+
   await runBackendErrorSync({
     activeTenantId: tenantBp,
     includeFullRecent: true,
+    nowMs: fixedNowMs,
     nodes,
     headers: { 'x-devlogger-probe': '1' },
     isPlatformAdmin: true,
@@ -993,6 +1006,7 @@ test('multi-node PROD-C + ALFA-A sync: never polls shared /recent DB on ALFA-A, 
   await runBackendErrorSync({
     activeTenantId: tenantBp,
     includeFullRecent: true,
+    nowMs: fixedNowMs,
     nodes,
     headers: { 'x-devlogger-probe': '1' },
     isPlatformAdmin: true,
@@ -1044,4 +1058,284 @@ test('multi-node PROD-C + ALFA-A sync: never polls shared /recent DB on ALFA-A, 
   assert.equal(globalBlock.includes('"companyName": "Burguer Plus"'), false);
 
   resetBackendSyncCursors();
+});
+
+test('lookbackMinutes=60 default cutoff stops 2-day-old and 6-day-old historical system_logs from lighting up beacon while allowing on-demand 1440m (24h) sync', async () => {
+  resetBackendSyncCursors();
+  assert.equal(DEFAULT_LIVE_LOOKBACK_MINUTES, 60);
+
+  const tenantId = '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21';
+  const nowMs = new Date('2026-12-20T20:00:00.000Z').getTime();
+  const sixDaysOldIso = new Date(nowMs - 6 * 24 * 60 * 60 * 1000).toISOString(); // Dec 14
+  const twoDaysOldIso = new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString(); // Dec 18
+  const fiveHoursOldIso = new Date(nowMs - 5 * 60 * 60 * 1000).toISOString(); // Earlier today (15:00)
+  const twelveMinOldIso = new Date(nowMs - 12 * 60 * 1000).toISOString(); // Fresh (<60m)
+
+  const nodes = [{ nodeId: 'PROD-C', label: 'Produção (PROD-C)', baseUrl: 'https://prod.engine' }];
+  const requestedUrls = [];
+  const hydratedEvents = [];
+
+  const mockFetch = async (url) => {
+    const u = String(url);
+    requestedUrls.push(u);
+    // Simulate unpatched/legacy `/recent` endpoint returning ancient Dec 14 - Dec 18 DB rows alongside today's rows
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        logs: [
+          {
+            id: 'fresh-12m',
+            level: 'error',
+            subsystem: 'API_GATEWAY',
+            message: 'HTTP 502 Bad Gateway fresh error',
+            tenant_id: tenantId,
+            created_at: twelveMinOldIso
+          },
+          {
+            id: 'today-5h',
+            level: 'error',
+            subsystem: 'GASTROFOOD',
+            message: '[Gastrofood] Timeout 5 hours ago earlier today',
+            tenant_id: tenantId,
+            created_at: fiveHoursOldIso
+          },
+          {
+            id: 'ancient-2d',
+            level: 'error',
+            subsystem: 'SUPABASE_RLS',
+            message: '2-day-old historical DB error from Dec 18',
+            tenant_id: tenantId,
+            created_at: twoDaysOldIso
+          },
+          {
+            id: 'ancient-6d',
+            level: 'error',
+            subsystem: 'BAILEYS_XMPP',
+            message: '6-day-old historical DB error from Dec 14',
+            tenant_id: tenantId,
+            created_at: sixDaysOldIso
+          }
+        ]
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  };
+
+  // 1. Automatic drawer-open hydration (defaults to lookbackMinutes: 60)
+  const autoCount = await runBackendErrorSync({
+    activeTenantId: tenantId,
+    includeFullRecent: true,
+    nowMs,
+    nodes,
+    headers: { 'x-devlogger-probe': '1' },
+    isPlatformAdmin: false,
+    fetchImpl: mockFetch,
+    onEvent: (ev) => hydratedEvents.push(ev)
+  });
+
+  const autoUrl = new URL(requestedUrls[0]);
+  assert.equal(autoUrl.searchParams.get('lookbackMinutes'), '60');
+  assert.equal(autoCount, 1, 'Automatic 60m hydration must ingest ONLY the fresh <60m row');
+  assert.equal(hydratedEvents.length, 1);
+  assert.equal(hydratedEvents[0].message, 'HTTP 502 Bad Gateway fresh error');
+
+  // 2. User explicitly clicks "Hoje" or "Sincronizar Nós" (lookbackMinutes: 1440 / 24h)
+  const onDemandEvents = [];
+  const onDemandCount = await runBackendErrorSync({
+    activeTenantId: tenantId,
+    includeFullRecent: true,
+    lookbackMinutes: 1440,
+    nowMs,
+    nodes,
+    headers: { 'x-devlogger-probe': '1' },
+    isPlatformAdmin: false,
+    fetchImpl: mockFetch,
+    onEvent: (ev) => onDemandEvents.push(ev)
+  });
+
+  const onDemandUrl = new URL(requestedUrls[1]);
+  assert.equal(onDemandUrl.searchParams.get('lookbackMinutes'), '1440');
+  assert.equal(
+    onDemandUrl.searchParams.get('since'),
+    null,
+    'Expanding lookback from 60m to 1440m must fetch full 24h window without 60m since cursor'
+  );
+  assert.equal(
+    onDemandCount,
+    1,
+    '1440m (24h) sync ingests ONLY the newly uncovered earlier-today row without duplicating the <60m row or ingesting 2d/6d rows'
+  );
+  assert.equal(onDemandEvents.length, 1);
+  assert.equal(onDemandEvents[0].message, '[Gastrofood] Timeout 5 hours ago earlier today');
+  assert.equal(
+    onDemandEvents.some((e) => e.message.includes('Dec 18') || e.message.includes('Dec 14')),
+    false
+  );
+
+  resetBackendSyncCursors();
+});
+
+test('noisePolicy suppresses the 4 routine self-healing console/Realtime Aux patterns while keeping real Realtime & Supabase errors active', () => {
+  const routineSelfHealingMessages = [
+    {
+      message:
+        '[ChatDashboard] activeChannelFilter órfão de outra empresa detectado no carregamento. Resetando filtros...',
+      level: 'warn'
+    },
+    {
+      message:
+        '[ChatDashboard] selectedChannelFilters com canais órfãos detectado no carregamento. Resetando filtros...',
+      level: 'warn'
+    },
+    {
+      message:
+        '[chatStore] Filtro de canal órfão de outro tenant detectado. Higienizando para Todas as Caixas...',
+      level: 'warn'
+    },
+    {
+      message:
+        '[Supabase Cloud] Oscilação de rede detectada no servidor Supabase (Auth Refresh). Auto-recuperando em 1210ms...',
+      level: 'warn'
+    },
+    {
+      message:
+        '[Realtime Aux Channel] Canal secundário (contact_notes/appointments) retornou CHANNEL_ERROR; canal principal de mensagens permanece 100% ativo.',
+      level: 'warn',
+      code: 'REALTIME_AUX_CHANNEL_ERROR',
+      subsystem: 'REALTIME'
+    },
+    {
+      message:
+        '[Realtime Aux Channel] Canal secundário (contact_notes/appointments) retornou TIMED_OUT; canal principal de mensagens permanece 100% ativo.',
+      level: 'warn',
+      code: 'REALTIME_AUX_TIMED_OUT',
+      subsystem: 'REALTIME'
+    }
+  ];
+
+  for (const item of routineSelfHealingMessages) {
+    assert.equal(
+      shouldSuppressTelemetryNoise(item),
+      true,
+      `Expected routine self-healing chatter to be suppressed: "${item.message}"`
+    );
+  }
+
+  const realRealtimeAndSupabaseErrors = [
+    {
+      message: '[RealtimePublisher/Supabase] Falha ao publicar evento conversation.resolved',
+      level: 'error',
+      subsystem: 'REALTIME'
+    },
+    {
+      message: 'Canal realtime_labels retornou CHANNEL_ERROR',
+      level: 'warn',
+      code: 'REALTIME_LABELS_CHANNEL_ERROR',
+      subsystem: 'REALTIME'
+    },
+    {
+      message:
+        '[Supabase Cloud Network] Falha transitória de conexão com a API do Supabase após retentativas com backoff.',
+      level: 'warn',
+      subsystem: 'SUPABASE_RLS'
+    }
+  ];
+
+  for (const realErr of realRealtimeAndSupabaseErrors) {
+    assert.equal(
+      shouldSuppressTelemetryNoise(realErr),
+      false,
+      `Expected real Realtime/Supabase anomaly NOT to be suppressed: "${realErr.message}"`
+    );
+  }
+});
+
+test('floating red beacon & Personal WhatsApp catalog responses: { skipped: true } is skipped and WABIZ_FORBIDDEN_NON_BUSINESS with savedLocally=true is warn/non-beacon', async () => {
+  // Both `{ ok: true, skipped: true }` and `{ ok: false, skipped: true }` must be skipped cleanly
+  assert.equal(
+    inspectLogicalApiJsonBody('/api/v1/instances/5c78d358/invoke', {
+      ok: true,
+      skipped: true,
+      products: []
+    }).isLogicalError,
+    false
+  );
+  assert.equal(
+    inspectLogicalApiJsonBody('/api/v1/instances/5c78d358/invoke', {
+      ok: false,
+      skipped: true
+    }).isLogicalError,
+    false
+  );
+
+  // `WABIZ_FORBIDDEN_NON_BUSINESS` with `savedLocally: true` emits `warn` with `requiresAction: false`
+  const emitted = [];
+  const instrumented = createInstrumentedFetch(
+    async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+          savedLocally: true,
+          waPlatform: 'iphone',
+          error: 'Personal WhatsApp does not support Meta Business Profile; saved locally'
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      ),
+    (ev) => emitted.push(ev)
+  );
+
+  await instrumented('https://prod.engine/api/v1/instances/5c78d358/invoke', {
+    method: 'POST',
+    body: JSON.stringify({ method: 'updateBusinessProfile' })
+  });
+
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].level, 'warn');
+  assert.equal(emitted[0].requiresAction, false);
+
+  // Red floating beacon predicate (`isActiveBeaconErrorLog`) must ONLY count active unresolved errors
+  assert.equal(
+    isActiveBeaconErrorLog({
+      type: 'warn',
+      code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+      message: 'Saved locally on personal chip',
+      details: { savedLocally: true }
+    }),
+    false
+  );
+  assert.equal(
+    isActiveBeaconErrorLog({
+      type: 'error',
+      code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+      message: 'Legacy persisted DB row with savedLocally=true',
+      details: { savedLocally: true }
+    }),
+    false
+  );
+  assert.equal(
+    isActiveBeaconErrorLog({
+      type: 'error',
+      message: 'Skipped catalog call',
+      details: { skipped: true }
+    }),
+    false
+  );
+  assert.equal(
+    isActiveBeaconErrorLog({
+      type: 'error',
+      message: 'Archived error',
+      details: { resolved: true }
+    }),
+    false
+  );
+  assert.equal(
+    isActiveBeaconErrorLog({
+      type: 'error',
+      code: 'HTTP_500',
+      message: 'HTTP 500 (POST /api/v1/crm-copilot/interact): Internal Server Error',
+      timestamp: new Date().toISOString()
+    }),
+    true
+  );
 });
