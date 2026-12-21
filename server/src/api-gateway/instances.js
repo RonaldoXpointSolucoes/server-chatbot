@@ -8,8 +8,11 @@ import { beginConnectionAttempt, getConnectionDiagnostics, connectDecision, shou
 import { recordStructuredEvent } from '../diagnostics/telemetry.js';
 import StructuredLogger, { SUBSYSTEMS } from '../telemetry/StructuredLogger.js';
 import {
+    WABIZ_CATALOG_METHODS,
+    detectInstanceWaPlatform,
     handleGetBusinessProfileInvoke,
     handleUpdateBusinessProfileInvoke,
+    handleWabizCatalogInvoke,
     isXmppBusinessForbiddenError
 } from './business-profile-helper.js';
 import { createRequireTenantMiddleware } from './auth-guard.js';
@@ -1000,6 +1003,30 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
             }
         }
 
+        // Fast-path WABiz catalog platform check: evita acordar socket ou travar 12s em chips WhatsApp Pessoal (iphone/android)
+        if (WABIZ_CATALOG_METHODS.has(method)) {
+            const currentSock = sessionManager.getSocket?.(instanceId) || sessionManager.sessions?.get?.(instanceId)?.sock || null;
+            const platformInfo = await detectInstanceWaPlatform({
+                instanceId,
+                sock: currentSock,
+                supabaseClient: supabase
+            });
+            if (!platformInfo.isBusinessAccount) {
+                const fastOutcome = await handleWabizCatalogInvoke({
+                    instanceId,
+                    tenantId: req.tenantId,
+                    method,
+                    args: Array.isArray(args) ? args : [],
+                    macroArg: (args && args[0]) || {},
+                    sock: currentSock,
+                    platformInfo,
+                    supabaseClient: supabase,
+                    logger: StructuredLogger
+                });
+                return res.status(200).json(fastOutcome);
+            }
+        }
+
         const sock = await sessionManager.getSocketOrWake(req.tenantId, instanceId);
         if (!sock && method !== 'getBusinessProfile' && method !== 'updateBusinessProfile') {
             return res.status(200).json({ ok: false, error: 'Socket offline' });
@@ -1265,22 +1292,41 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
             }
 
             // 7. Catálogo WhatsApp Business & Sincronização com Cardápio GastroFood + Envio de Produto Único
-            if (method === 'getCatalog') {
-                const { jid, limit = 50 } = macroArg;
-                const safeLimit = Math.max(1, Math.min(100, Number(limit || 50)));
-                try {
-                    const catalog = await withBaileysTimeout(
-                        sock.getCatalog({ jid: jid || sock.user?.id, limit: safeLimit }),
-                        12000,
-                        'GET_CATALOG'
-                    );
-                    return res.json({ ok: true, result: catalog });
-                } catch (catErr) {
-                    return res.json({ ok: false, result: { products: [] }, error: catErr.message });
+            if (WABIZ_CATALOG_METHODS.has(method)) {
+                const outcome = await handleWabizCatalogInvoke({
+                    instanceId,
+                    tenantId: req.tenantId,
+                    method,
+                    args: Array.isArray(args) ? args : [],
+                    macroArg,
+                    sock,
+                    supabaseClient: supabase,
+                    logger: StructuredLogger,
+                    withTimeoutFn: withBaileysTimeout
+                });
+                if (outcome?.httpStatus === 400) {
+                    return res.status(400).json({ error: outcome.error });
                 }
+                return res.status(200).json(outcome);
             }
 
             if (method === 'syncGastrofoodCatalog') {
+                const syncPlatform = await detectInstanceWaPlatform({
+                    instanceId,
+                    sock,
+                    supabaseClient: supabase
+                });
+                if (!syncPlatform.isBusinessAccount) {
+                    return res.status(200).json({
+                        ok: false,
+                        skipped: false,
+                        code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+                        subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+                        waPlatform: syncPlatform.waPlatform,
+                        isBusinessAccount: false,
+                        error: 'Catálogo nativo exclusivo do aplicativo WhatsApp Business. Este chip usa WhatsApp Pessoal.'
+                    });
+                }
                 if (sessionManager.activeCatalogSyncs.has(instanceId)) {
                     return res.json({
                         ok: false,

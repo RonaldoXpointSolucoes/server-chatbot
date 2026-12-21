@@ -561,8 +561,14 @@ export function formatDbSystemLogRow(row = {}) {
     : `Servidor Node.js (${nodeId || APP_NODE})`;
 
   const explicitSub =
-    payload.subsystem === 'BACKEND_CORE' && endpoint ? '' : payload.subsystem || '';
-  const subsystem = inferSubsystem(`${msgStr} ${endpoint || ''}`, explicitSub);
+    payload.subsystem === 'BACKEND_CORE' && (endpoint || isFrontendRow)
+      ? ''
+      : payload.subsystem || '';
+  const inferredSub = inferSubsystem(`${msgStr} ${endpoint || ''}`, explicitSub);
+  const subsystem =
+    isFrontendRow && inferredSub === SUBSYSTEMS.BACKEND_CORE
+      ? SUBSYSTEMS.REACT_UI
+      : inferredSub;
   const code = inferErrorCode(msgStr, payload.code || '');
 
   const isResolved = Boolean(
@@ -711,7 +717,15 @@ export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = 
         req.query.tenantId || req.headers['x-tenant-id'] || ''
       ).trim();
       const safeLimit = Math.min(250, Math.max(1, parseInt(String(req.query.limit || '100'), 10) || 100));
-      const sinceMs = req.query.since ? parseInt(String(req.query.since), 10) : 0;
+      const rawSince = req.query.since ? parseInt(String(req.query.since), 10) : 0;
+      const sinceMs = Number.isFinite(rawSince) && rawSince > 0 ? rawSince : 0;
+      const lookbackMinutes = Math.min(
+        10080,
+        Math.max(5, parseInt(String(req.query.lookbackMinutes || '60'), 10) || 60)
+      );
+      const allHistory = req.query.allHistory === 'true';
+      const cutoffMs =
+        sinceMs <= 0 && !allHistory ? Date.now() - lookbackMinutes * 60 * 1000 : 0;
 
       const auth = await verifyTenantOrAdminRequest({
         req,
@@ -725,10 +739,12 @@ export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = 
       const includeResolved = req.query.includeResolved === 'true';
       const includeGlobal = req.query.includeGlobal === 'true' && isGlobalSuperAdmin;
 
-      // 1) In-memory `errorBuffer` filtered strictly by workspace tenant scope (unless global mode)
+      // 1) In-memory `errorBuffer` filtered strictly by workspace tenant scope & lookback window
       const memEntries = errorBuffer.filter((e) => {
         if (!includeResolved && e.resolved) return false;
-        if (sinceMs > 0 && new Date(e.timestamp).getTime() <= sinceMs) return false;
+        const entryTs = new Date(e.timestamp).getTime();
+        if (sinceMs > 0 && !(entryTs > sinceMs)) return false;
+        if (cutoffMs > 0 && !(entryTs >= cutoffMs)) return false;
         const entryTenant = e.tenantId || e.tenant_id || e.company_id || null;
         if (!effectiveTenantId && isGlobalSuperAdmin) return true;
         if (includeGlobal) {
@@ -737,16 +753,18 @@ export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = 
         return entryTenant === effectiveTenantId;
       });
 
-      // 2) Service-role `system_logs` fetch (only warn/error/fatal, excluding archived/resolved rows by default)
+      // 2) Service-role `system_logs` fetch (only warn/error/fatal, bounded by operational lookback window)
       let dbEntries = [];
       if (supabaseClient?.from) {
         try {
           let query = supabaseClient
             .from('system_logs')
             .select('id, type, message, level, payload, tenant_id, company_id, created_at')
-            .in('level', ['error', 'warn', 'fatal'])
-            .order('created_at', { ascending: false })
-            .limit(safeLimit);
+            .in('level', ['error', 'warn', 'fatal']);
+
+          if (cutoffMs > 0 && typeof query.gte === 'function') {
+            query = query.gte('created_at', new Date(cutoffMs).toISOString());
+          }
 
           if (effectiveTenantId && !includeGlobal) {
             query = query.or(`tenant_id.eq.${effectiveTenantId},company_id.eq.${effectiveTenantId}`);
@@ -756,13 +774,20 @@ export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = 
             );
           }
 
+          query = query.order('created_at', { ascending: false }).limit(safeLimit);
+
           const { data: rows } = await query;
           if (Array.isArray(rows)) {
             dbEntries = rows
               .map(formatDbSystemLogRow)
               .filter((item) => (includeResolved ? true : !item.resolved))
               .filter((item) => !shouldSuppressLogNoise(item))
-              .filter((item) => !(sinceMs > 0 && new Date(item.timestamp).getTime() <= sinceMs));
+              .filter((item) => {
+                const itemTs = new Date(item.timestamp).getTime();
+                if (sinceMs > 0 && !(itemTs > sinceMs)) return false;
+                if (cutoffMs > 0 && !(itemTs >= cutoffMs)) return false;
+                return true;
+              });
           }
         } catch (_) {}
       }

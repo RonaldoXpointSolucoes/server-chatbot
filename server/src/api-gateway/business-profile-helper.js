@@ -28,32 +28,22 @@ export function isXmppBusinessForbiddenError(err) {
   );
 }
 
-export async function resolveInstancePlatformAndSavedProfile({
+export async function detectInstanceWaPlatform({
   instanceId,
   sock = null,
   supabaseClient = defaultSupabase
 } = {}) {
   const sockCredsPlatform = sock?.authState?.creds?.platform || sock?.user?.platform || '';
   let dbPlatform = '';
-  let instanceSettings = {};
 
   if (instanceId && supabaseClient?.from) {
-    const [credsRes, instRes] = await Promise.all([
-      Promise.resolve(
-        supabaseClient
-          .from('wa_auth_credentials')
-          .select('creds_data')
-          .eq('instance_id', instanceId)
-          .maybeSingle()
-      ).catch(() => ({ data: null })),
-      Promise.resolve(
-        supabaseClient
-          .from('whatsapp_instances')
-          .select('id, settings')
-          .eq('id', instanceId)
-          .maybeSingle()
-      ).catch(() => ({ data: null }))
-    ]);
+    const credsRes = await Promise.resolve(
+      supabaseClient
+        .from('wa_auth_credentials')
+        .select('creds_data')
+        .eq('instance_id', instanceId)
+        .maybeSingle()
+    ).catch(() => ({ data: null }));
 
     const credsData = credsRes?.data?.creds_data;
     if (credsData && typeof credsData === 'object') {
@@ -64,14 +54,61 @@ export async function resolveInstancePlatformAndSavedProfile({
         dbPlatform = String(parsed?.platform || '').trim();
       } catch (_) {}
     }
-
-    if (instRes?.data?.settings && typeof instRes.data.settings === 'object' && !Array.isArray(instRes.data.settings)) {
-      instanceSettings = instRes.data.settings;
-    }
   }
 
   const effectiveRawPlatform = dbPlatform || sockCredsPlatform || '';
-  const { waPlatform, isBusinessAccount } = classifyWhatsAppPlatform(effectiveRawPlatform);
+  return classifyWhatsAppPlatform(effectiveRawPlatform);
+}
+
+export function isXmppCatalogEmptyOrForbiddenError(err) {
+  if (!err) return false;
+  if (isXmppBusinessForbiddenError(err)) return true;
+  const msg = String(err?.message || err || '').toLowerCase();
+  const status = Number(err?.data ?? err?.output?.statusCode ?? err?.statusCode ?? 0);
+  return (
+    status === 403 ||
+    status === 404 ||
+    msg.includes('403') ||
+    msg.includes('forbidden') ||
+    msg.includes('item-not-found') ||
+    msg.includes('item_not_found') ||
+    msg.includes('not-found')
+  );
+}
+
+export const WABIZ_CATALOG_METHODS = new Set([
+  'getCatalog',
+  'getCollections',
+  'productCreate',
+  'productUpdate',
+  'productDelete'
+]);
+
+export async function resolveInstancePlatformAndSavedProfile({
+  instanceId,
+  sock = null,
+  supabaseClient = defaultSupabase
+} = {}) {
+  let instanceSettings = {};
+
+  const [platformInfo, instRes] = await Promise.all([
+    detectInstanceWaPlatform({ instanceId, sock, supabaseClient }),
+    instanceId && supabaseClient?.from
+      ? Promise.resolve(
+          supabaseClient
+            .from('whatsapp_instances')
+            .select('id, settings')
+            .eq('id', instanceId)
+            .maybeSingle()
+        ).catch(() => ({ data: null }))
+      : Promise.resolve({ data: null })
+  ]);
+
+  if (instRes?.data?.settings && typeof instRes.data.settings === 'object' && !Array.isArray(instRes.data.settings)) {
+    instanceSettings = instRes.data.settings;
+  }
+
+  const { waPlatform, isBusinessAccount } = platformInfo;
   const savedProfile =
     instanceSettings.business_profile && typeof instanceSettings.business_profile === 'object'
       ? instanceSettings.business_profile
@@ -422,4 +459,212 @@ export async function handleUpdateBusinessProfileInvoke({
     coverUpdatedOnMeta,
     message: 'Perfil comercial WhatsApp Business atualizado com sucesso!'
   };
+}
+
+/**
+ * Handles WhatsApp Business native catalog operations (`getCatalog`, `getCollections`,
+ * `productCreate`, `productUpdate`, `productDelete`) on `/api/v1/instances/:instanceId/invoke`:
+ * - Fast-returns (`<10ms`) on WhatsApp Personal (`iphone` / `android`, `isBusinessAccount === false`)
+ *   so Meta's XMPP server never drops `w:biz:catalog` stanzas and hangs 12,000ms.
+ * - On WhatsApp Business accounts (`smba` / `smbi`), degrades `403` / `forbidden` / `item-not-found`
+ *   on `getCatalog` / `getCollections` to an empty `{ ok: true, result: { products: [] } }` response.
+ */
+export async function handleWabizCatalogInvoke({
+  instanceId,
+  tenantId = null,
+  method,
+  args = [],
+  macroArg = {},
+  sock = null,
+  platformInfo = null,
+  supabaseClient = defaultSupabase,
+  logger = StructuredLogger,
+  withTimeoutFn = defaultWithTimeout
+} = {}) {
+  const { waPlatform, isBusinessAccount } =
+    platformInfo && typeof platformInfo.isBusinessAccount === 'boolean'
+      ? platformInfo
+      : await detectInstanceWaPlatform({ instanceId, sock, supabaseClient });
+
+  const isReadMethod = method === 'getCatalog' || method === 'getCollections';
+
+  if (!isBusinessAccount) {
+    if (isReadMethod) {
+      return {
+        ok: true,
+        skipped: true,
+        isBusinessAccount: false,
+        waPlatform,
+        result: { products: [], collections: [] },
+        notice: 'Chip conectado no WhatsApp Pessoal (sem catálogo nativo na Meta).'
+      };
+    }
+
+    return {
+      ok: false,
+      skipped: false,
+      code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      waPlatform,
+      isBusinessAccount: false,
+      error: 'Catálogo nativo exclusivo do aplicativo WhatsApp Business. Este chip usa WhatsApp Pessoal.'
+    };
+  }
+
+  if (!sock) {
+    return {
+      ok: false,
+      isBusinessAccount: true,
+      waPlatform,
+      error: 'Socket offline'
+    };
+  }
+
+  if (method === 'getCatalog') {
+    if (typeof sock.getCatalog !== 'function') {
+      return {
+        ok: false,
+        isBusinessAccount: true,
+        waPlatform,
+        result: { products: [] },
+        error: 'Method getCatalog not found on Baileys socket'
+      };
+    }
+    const { jid, limit = 50, cursor } = macroArg || {};
+    const safeLimit = Math.max(1, Math.min(100, Number(limit || 50)));
+    try {
+      const catalog = await withTimeoutFn(
+        sock.getCatalog({
+          jid: jid || sock.user?.id,
+          limit: safeLimit,
+          ...(cursor ? { cursor } : {})
+        }),
+        12000,
+        'GET_CATALOG'
+      );
+      return {
+        ok: true,
+        isBusinessAccount: true,
+        waPlatform,
+        result: catalog || { products: [] }
+      };
+    } catch (catErr) {
+      if (isXmppCatalogEmptyOrForbiddenError(catErr)) {
+        return {
+          ok: true,
+          isBusinessAccount: true,
+          waPlatform,
+          result: { products: [] }
+        };
+      }
+      return {
+        ok: false,
+        isBusinessAccount: true,
+        waPlatform,
+        result: { products: [] },
+        error: catErr?.message || String(catErr)
+      };
+    }
+  }
+
+  if (method === 'getCollections') {
+    if (typeof sock.getCollections !== 'function') {
+      return {
+        ok: false,
+        isBusinessAccount: true,
+        waPlatform,
+        result: { collections: [] },
+        error: 'Method getCollections not found on Baileys socket'
+      };
+    }
+    try {
+      const hasPositionalJid =
+        Array.isArray(args) &&
+        args.length > 0 &&
+        (typeof args[0] === 'string' || args[0] === null || args[0] === undefined);
+      const targetJid = hasPositionalJid
+        ? args[0] || sock.user?.id
+        : macroArg?.jid || sock.user?.id;
+      const rawLimit = hasPositionalJid ? args[1] : macroArg?.limit;
+      const safeLimit = Math.max(1, Math.min(100, Number(rawLimit || 51)));
+
+      const collectionsRes = await withTimeoutFn(
+        sock.getCollections(targetJid, safeLimit),
+        12000,
+        'GET_COLLECTIONS'
+      );
+      const normalized =
+        collectionsRes && typeof collectionsRes === 'object' && !Array.isArray(collectionsRes)
+          ? collectionsRes
+          : { collections: Array.isArray(collectionsRes) ? collectionsRes : [] };
+      return {
+        ok: true,
+        isBusinessAccount: true,
+        waPlatform,
+        result: normalized
+      };
+    } catch (colErr) {
+      if (isXmppCatalogEmptyOrForbiddenError(colErr)) {
+        return {
+          ok: true,
+          isBusinessAccount: true,
+          waPlatform,
+          result: { collections: [] }
+        };
+      }
+      return {
+        ok: false,
+        isBusinessAccount: true,
+        waPlatform,
+        result: { collections: [] },
+        error: colErr?.message || String(colErr)
+      };
+    }
+  }
+
+  if (typeof sock[method] !== 'function') {
+    return {
+      httpStatus: 400,
+      ok: false,
+      error: `Method ${method} not found on Baileys socket`
+    };
+  }
+
+  try {
+    const result = await withTimeoutFn(
+      sock[method](...(Array.isArray(args) ? args : [])),
+      12000,
+      `RAW_${method}`
+    );
+    return {
+      ok: true,
+      isBusinessAccount: true,
+      waPlatform,
+      result
+    };
+  } catch (sockError) {
+    const errorMsg =
+      sockError?.message ||
+      (typeof sockError === 'string' ? sockError : 'Engine instruction failed');
+    const isForbidden = isXmppBusinessForbiddenError(sockError);
+    const code = isForbidden ? 'WABIZ_XMPP_FORBIDDEN' : 'BAILEYS_SOCKET_INVOKE_ERROR';
+    logger?.error?.({
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      code,
+      message: `[API Gateway / Invoke] Erro no método socket "${method}" para instância ${instanceId}: ${errorMsg}`,
+      tenantId,
+      instanceId,
+      httpStatus: isForbidden ? 403 : 500,
+      details: { method, waPlatform, isBusinessAccount: true, rawError: errorMsg }
+    });
+    return {
+      ok: false,
+      code,
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      waPlatform,
+      isBusinessAccount: true,
+      error: errorMsg,
+      method
+    };
+  }
 }

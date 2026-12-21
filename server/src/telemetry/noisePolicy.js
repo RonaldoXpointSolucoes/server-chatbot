@@ -56,7 +56,12 @@ const HARMLESS_PROTOCOL_NOISE_PATTERNS = [
   // Harmless Baileys WS keep-alive / retry receipt routine protocol chatter
   /\b(?:keep alive called when WS not open|error in sending keep alive|sent retry receipt)\b/i,
   // Disabled VoIP WaCalls sidecar localhost connection refused chatter
-  /^(?:\[[A-Z0-9_ -]+\])*\[WaCalls (?:SSE Proxy Error|Background Listener Error|Background Listener|REST Proxy Error)\][^\n]*(?:ECONNREFUSED|fetch failed|Connection refused)/i
+  /^(?:\[[A-Z0-9_ -]+\])*\[WaCalls (?:SSE Proxy Error|Background Listener Error|Background Listener|REST Proxy Error)\][^\n]*(?:ECONNREFUSED|fetch failed|Connection refused)/i,
+  // Routine frontend multi-tenant workspace-switch filter resets & self-healed auth/aux logs persisted by older clients
+  /\[ChatDashboard\]\s*(?:activeChannelFilter|selectedChannelFilters)\b[\s\S]*Resetando filtros/i,
+  /\[chatStore\]\s*Filtro de canal órfão de outro tenant detectado/i,
+  /\[Supabase Cloud\]\s*Oscilação de rede detectada no servidor Supabase \(Auth Refresh\)\. Auto-recuperando/i,
+  /\[Realtime Aux Channel\]\s*Canal secundário[\s\S]*permanece 100% ativo/i
 ];
 
 export function isSignalSessionDumpFastPath(firstArg) {

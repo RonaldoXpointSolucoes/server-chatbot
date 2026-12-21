@@ -16,9 +16,19 @@ import {
   resetSystemLoggerForTests
 } from '../src/system-logger.js';
 import {
+  detectInstanceWaPlatform,
   handleGetBusinessProfileInvoke,
-  handleUpdateBusinessProfileInvoke
+  handleUpdateBusinessProfileInvoke,
+  handleWabizCatalogInvoke
 } from '../src/api-gateway/business-profile-helper.js';
+import {
+  createCashErpRouter,
+  MAX_UPLOAD_FILES,
+  MAX_FILE_SIZE_BYTES
+} from '../src/api-gateway/cash-erp-routes.js';
+import {
+  PDV_API_CONFIG_RULE_PATTERN
+} from '../../src/utils/cashPdvApiHelper.mjs';
 import {
   createCompanyAndCardapioRouter
 } from '../src/api-gateway/company-and-cardapio-routes.js';
@@ -240,6 +250,10 @@ function createMockSupabase(initial = {}) {
               if (idx > 0) {
                 const col = p.slice(0, idx);
                 const val = p.slice(idx + 4);
+                if (col.includes('->>')) {
+                  const [jsonCol, jsonKey] = col.split('->>');
+                  return String(r?.[jsonCol]?.[jsonKey] ?? '') === val;
+                }
                 return String(r?.[col] ?? '') === val;
               }
               return false;
@@ -1345,7 +1359,7 @@ test('11. DevLogger 360° telemetry attribution, strict workspace isolation, POS
           node: 'PROD-C',
           requires_action: true
         },
-        created_at: '2026-12-19T23:41:44.874Z'
+        created_at: new Date(Date.now() - 12 * 60 * 1000).toISOString()
       },
       {
         id: 'frontend-fetch-500',
@@ -1361,7 +1375,7 @@ test('11. DevLogger 360° telemetry attribution, strict workspace isolation, POS
           response: '{"ok":false,"error":"(eligibleBots || []).filter is not a function"}',
           requires_action: false
         },
-        created_at: '2026-12-20T01:33:15.027Z'
+        created_at: new Date(Date.now() - 8 * 60 * 1000).toISOString()
       },
       {
         id: 'already-resolved-log',
@@ -1376,7 +1390,7 @@ test('11. DevLogger 360° telemetry attribution, strict workspace isolation, POS
           resolved: true,
           requires_action: false
         },
-        created_at: '2026-12-20T01:33:14.815Z'
+        created_at: new Date(Date.now() - 9 * 60 * 1000).toISOString()
       },
       {
         id: 'other-tenant-log',
@@ -1386,7 +1400,7 @@ test('11. DevLogger 360° telemetry attribution, strict workspace isolation, POS
         tenant_id: tenantOther,
         company_id: tenantOther,
         payload: { subsystem: 'GASTROFOOD', node: 'PROD-C', requires_action: true },
-        created_at: '2026-12-20T02:00:00.000Z'
+        created_at: new Date(Date.now() - 5 * 60 * 1000).toISOString()
       }
     ]
   });
@@ -1459,4 +1473,556 @@ test('11. DevLogger 360° telemetry attribution, strict workspace isolation, POS
   });
   const afterAckBody = await afterAckRes.json();
   assert.equal(afterAckBody.logs.length, 0, 'Cleared logs must NEVER return as zombies on reload');
+});
+
+test('12. WABiz catalog invoke guard: fast-returns (<10ms) on WhatsApp Personal (iphone/android) without 12s XMPP hang, blocks product mutations with WABIZ_FORBIDDEN_NON_BUSINESS, and gracefully handles 403/forbidden/item-not-found on Business chips', async () => {
+  const tenantId = '9057ca36-0b29-4fe5-89fb-be5e13387030';
+  const instIphone = 'bbf0e8d4-d9e5-4eb9-934a-dd76f09e29aa';
+  const instAndroid = '70be6e2e-a87a-4545-8d7d-46907c1cf327';
+  const instSmba = 'cc4efe36-f391-4b3d-a24c-ddcd8a293cf6';
+
+  const db = createMockSupabase({
+    wa_auth_credentials: [
+      { instance_id: instIphone, creds_data: { platform: 'iphone' } },
+      { instance_id: instAndroid, creds_data: JSON.stringify({ platform: 'android' }) },
+      { instance_id: instSmba, creds_data: { platform: 'smba' } }
+    ]
+  });
+
+  // A) detectInstanceWaPlatform identifies iphone/android as Personal and smba as Business
+  assert.deepEqual(
+    await detectInstanceWaPlatform({ instanceId: instIphone, supabaseClient: db }),
+    { waPlatform: 'iphone', isBusinessAccount: false }
+  );
+  assert.deepEqual(
+    await detectInstanceWaPlatform({ instanceId: instAndroid, supabaseClient: db }),
+    { waPlatform: 'android', isBusinessAccount: false }
+  );
+  assert.deepEqual(
+    await detectInstanceWaPlatform({ instanceId: instSmba, supabaseClient: db }),
+    { waPlatform: 'smba', isBusinessAccount: true }
+  );
+
+  // B) Personal chip (`iphone` & `android`) socket whose catalog XMPP queries would hang forever if invoked
+  let xmppStanzasSent = 0;
+  const hangingPersonalSock = {
+    user: { id: '5511943216659:1@s.whatsapp.net' },
+    getCatalog() {
+      xmppStanzasSent++;
+      return new Promise(() => {}); // Simulates Meta dropping w:biz:catalog on Personal chip
+    },
+    getCollections() {
+      xmppStanzasSent++;
+      return new Promise(() => {});
+    },
+    productCreate() {
+      xmppStanzasSent++;
+      return new Promise(() => {});
+    },
+    productUpdate() {
+      xmppStanzasSent++;
+      return new Promise(() => {});
+    },
+    productDelete() {
+      xmppStanzasSent++;
+      return new Promise(() => {});
+    }
+  };
+
+  for (const [instId, expectedPlatform] of [
+    [instIphone, 'iphone'],
+    [instAndroid, 'android']
+  ]) {
+    for (const readMethod of ['getCatalog', 'getCollections']) {
+      const t0 = performance.now();
+      const res = await handleWabizCatalogInvoke({
+        instanceId: instId,
+        tenantId,
+        method: readMethod,
+        macroArg: { limit: 40 },
+        sock: hangingPersonalSock,
+        supabaseClient: db
+      });
+      const elapsedMs = performance.now() - t0;
+
+      assert.ok(elapsedMs < 50, `Expected fast-return (<50ms) on ${expectedPlatform} ${readMethod}, took ${elapsedMs}ms`);
+      assert.deepEqual(res, {
+        ok: true,
+        skipped: true,
+        isBusinessAccount: false,
+        waPlatform: expectedPlatform,
+        result: { products: [], collections: [] },
+        notice: 'Chip conectado no WhatsApp Pessoal (sem catálogo nativo na Meta).'
+      });
+    }
+
+    for (const mutMethod of ['productCreate', 'productUpdate', 'productDelete']) {
+      const t0 = performance.now();
+      const res = await handleWabizCatalogInvoke({
+        instanceId: instId,
+        tenantId,
+        method: mutMethod,
+        args: [{ name: 'Plus Bacon', price: 35000 }],
+        sock: hangingPersonalSock,
+        supabaseClient: db
+      });
+      const elapsedMs = performance.now() - t0;
+
+      assert.ok(elapsedMs < 50, `Expected fast-fail (<50ms) on ${expectedPlatform} ${mutMethod}, took ${elapsedMs}ms`);
+      assert.deepEqual(res, {
+        ok: false,
+        skipped: false,
+        code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+        subsystem: 'BAILEYS_XMPP',
+        waPlatform: expectedPlatform,
+        isBusinessAccount: false,
+        error: 'Catálogo nativo exclusivo do aplicativo WhatsApp Business. Este chip usa WhatsApp Pessoal.'
+      });
+    }
+  }
+
+  assert.equal(
+    xmppStanzasSent,
+    0,
+    'Personal chips MUST NEVER send w:biz:catalog XMPP stanzas to Meta'
+  );
+
+  // C) Business chip (`smba`): `getCatalog` throwing `403` / `forbidden` / `item-not-found` degrades gracefully to `{ ok: true, result: { products: [] } }`
+  for (const simulatedErr of [
+    Object.assign(new Error('forbidden'), { data: 403 }),
+    new Error('item-not-found'),
+    Object.assign(new Error('Request failed with 403'), { statusCode: 403 })
+  ]) {
+    const emptyBizSock = {
+      user: { id: '5511947758860:1@s.whatsapp.net' },
+      async getCatalog() {
+        throw simulatedErr;
+      }
+    };
+
+    const gracefulRes = await handleWabizCatalogInvoke({
+      instanceId: instSmba,
+      tenantId,
+      method: 'getCatalog',
+      macroArg: { limit: 40 },
+      sock: emptyBizSock,
+      supabaseClient: db
+    });
+    assert.equal(gracefulRes.ok, true);
+    assert.equal(gracefulRes.isBusinessAccount, true);
+    assert.equal(gracefulRes.waPlatform, 'smba');
+    assert.deepEqual(gracefulRes.result, { products: [] });
+  }
+
+  // D) Business chip (`smba`): active catalog & product mutations execute normally
+  let createdPayload = null;
+  const activeBizSock = {
+    user: { id: '5511947758860:1@s.whatsapp.net' },
+    async getCatalog({ limit }) {
+      return { products: [{ id: 'prod-1', name: 'Combo Smash', limitUsed: limit }] };
+    },
+    async getCollections(_jid, limit) {
+      return { collections: [{ id: 'col-1', name: 'Hambúrgueres', limitUsed: limit }] };
+    },
+    async productCreate(payload) {
+      createdPayload = payload;
+      return { id: 'prod-created-99', ...payload };
+    }
+  };
+
+  const bizCat = await handleWabizCatalogInvoke({
+    instanceId: instSmba,
+    tenantId,
+    method: 'getCatalog',
+    macroArg: { limit: 25 },
+    sock: activeBizSock,
+    supabaseClient: db
+  });
+  assert.equal(bizCat.ok, true);
+  assert.equal(bizCat.result.products.length, 1);
+  assert.equal(bizCat.result.products[0].limitUsed, 25);
+
+  const bizCols = await handleWabizCatalogInvoke({
+    instanceId: instSmba,
+    tenantId,
+    method: 'getCollections',
+    macroArg: { limit: 20 },
+    sock: activeBizSock,
+    supabaseClient: db
+  });
+  assert.equal(bizCols.ok, true);
+  assert.equal(bizCols.result.collections.length, 1);
+
+  const bizCreate = await handleWabizCatalogInvoke({
+    instanceId: instSmba,
+    tenantId,
+    method: 'productCreate',
+    args: [{ name: 'Combo Duplo', price: 42000 }],
+    sock: activeBizSock,
+    supabaseClient: db
+  });
+  assert.equal(bizCreate.ok, true);
+  assert.equal(createdPayload.name, 'Combo Duplo');
+  assert.equal(bizCreate.result.id, 'prod-created-99');
+});
+
+test('13. POST /api/v1/cash-reconciliation/nfe/ingest accepts large monthly multipart batches (up to 300 files, 25MB/file) without HTTP 400 INVALID_MULTIPART_UPLOAD: Too many files', async (t) => {
+  assert.equal(MAX_UPLOAD_FILES, 300);
+  assert.equal(MAX_FILE_SIZE_BYTES, 25 * 1024 * 1024);
+
+  const tenantId = '9057ca36-0b29-4fe5-89fb-be5e13387030';
+  const cnpj = '39768487000192';
+  const pdvKey = 'xpt_cash_live_batch_300_test';
+
+  const db = createMockSupabase({
+    companies: [
+      {
+        id: tenantId,
+        name: 'Burguer Plus',
+        email: 'contato@burguerplus.com.br',
+        settings: { cnpj }
+      }
+    ]
+  });
+  db.state.cash_reconciliation_rules = [
+    {
+      id: 'rule-pdv-1',
+      tenant_id: tenantId,
+      pattern: PDV_API_CONFIG_RULE_PATTERN,
+      target_value: JSON.stringify({ enabled: true, key: pdvKey }),
+      is_active: true
+    }
+  ];
+  db.state.cash_nfe_invoices = [];
+  db.state.cash_products_catalog = [];
+  db.state.cash_supplier_product_mappings = [];
+
+  const app = express();
+  app.use('/api/v1/cash-reconciliation', createCashErpRouter({ dbClient: db }));
+  const baseUrl = await startTestApp(t, app);
+
+  const buildSampleNfeXml = (idx) => {
+    const nNF = String(1000 + idx);
+    const accessKey = `352612112223330001815500100000${nNF.padStart(9, '0')}10000${String(idx % 10)}`;
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+  <NFe>
+    <infNFe Id="NFe${accessKey}" versao="4.00">
+      <ide>
+        <nNF>${nNF}</nNF>
+        <serie>1</serie>
+        <mod>55</mod>
+        <dhEmi>2026-12-20T10:00:00-03:00</dhEmi>
+      </ide>
+      <emit>
+        <CNPJ>11222333000181</CNPJ>
+        <xNome>Distribuidora Alimentos Paulista LTDA</xNome>
+      </emit>
+      <dest>
+        <CNPJ>${cnpj}</CNPJ>
+        <xNome>Burguer Plus</xNome>
+      </dest>
+      <det nItem="1">
+        <prod>
+          <cProd>INS-${idx}</cProd>
+          <xProd>Pao Brioche Lote ${idx}</xProd>
+          <NCM>19059090</NCM>
+          <CFOP>5102</CFOP>
+          <uCom>UN</uCom>
+          <qCom>50.0000</qCom>
+          <vUnCom>2.0000</vUnCom>
+          <vProd>100.00</vProd>
+        </prod>
+      </det>
+      <total>
+        <ICMSTot>
+          <vProd>100.00</vProd>
+          <vNF>100.00</vNF>
+        </ICMSTot>
+      </total>
+    </infNFe>
+  </NFe>
+</nfeProc>`;
+  };
+
+  // Upload 45 NF-e XML files in one single multipart/form-data request (3x the previous 15-file limit!)
+  const form = new FormData();
+  form.append('cnpj', cnpj);
+  for (let i = 1; i <= 45; i++) {
+    const xmlBytes = Buffer.from(buildSampleNfeXml(i), 'utf8');
+    form.append('files', new Blob([xmlBytes], { type: 'application/xml' }), `nfe_lote_${i}.xml`);
+  }
+
+  const res = await fetch(`${baseUrl}/api/v1/cash-reconciliation/nfe/ingest?dry_run=true`, {
+    method: 'POST',
+    headers: { 'x-api-key': pdvKey },
+    body: form
+  });
+
+  assert.equal(res.status, 200, '45-file NF-e multipart upload must succeed without HTTP 400 Too many files');
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.created_count, 45);
+  assert.equal(body.files.length, 45);
+
+  // Exceeding 300 files (301 files) still cleanly enforces the 300-file Multer ceiling with HTTP 400 INVALID_MULTIPART_UPLOAD
+  const overLimitForm = new FormData();
+  overLimitForm.append('cnpj', cnpj);
+  const tinyXml = Buffer.from(buildSampleNfeXml(1), 'utf8');
+  for (let i = 1; i <= 301; i++) {
+    overLimitForm.append('files', new Blob([tinyXml], { type: 'application/xml' }), `nfe_over_${i}.xml`);
+  }
+  const overRes = await fetch(`${baseUrl}/api/v1/cash-reconciliation/nfe/ingest?dry_run=true`, {
+    method: 'POST',
+    headers: { 'x-api-key': pdvKey },
+    body: overLimitForm
+  });
+  assert.equal(overRes.status, 400);
+  const overBody = await overRes.json();
+  assert.equal(overBody.error_code, 'INVALID_MULTIPART_UPLOAD');
+});
+
+test('14. GET /api/v1/system/logs/recent enforces 60m default lookback window (with .gte pushdown + JS fallback, lookbackMinutes clamping, and allHistory=true override) and formatDbSystemLogRow maps generic frontend rows to REACT_UI', async (t) => {
+  resetSystemLoggerForTests();
+
+  const tenantId = '9057ca36-0b29-4fe5-89fb-be5e13387030';
+  const now = Date.now();
+  const ts10mAgo = new Date(now - 10 * 60 * 1000).toISOString();
+  const ts3hAgo = new Date(now - 180 * 60 * 1000).toISOString();
+  const ts7dAgo = new Date(now - 6.5 * 24 * 60 * 60 * 1000).toISOString();
+
+  // A) formatDbSystemLogRow maps generic frontend logs (`inferSubsystem === 'BACKEND_CORE'`) to `'REACT_UI'`
+  const frontendGenericRow = formatDbSystemLogRow({
+    id: 'fe-generic-1',
+    type: 'Frontend Error',
+    level: 'error',
+    message: 'Uncaught ReferenceError: activeModalRef is not defined',
+    tenant_id: tenantId,
+    payload: { source: 'frontend', subsystem: 'BACKEND_CORE' },
+    created_at: ts10mAgo
+  });
+  assert.equal(frontendGenericRow.isFrontend, true);
+  assert.equal(frontendGenericRow.subsystem, SUBSYSTEMS.REACT_UI);
+
+  const backendGenericRow = formatDbSystemLogRow({
+    id: 'be-generic-1',
+    type: 'Backend Error',
+    level: 'error',
+    message: 'Unexpected worker heap warning',
+    tenant_id: tenantId,
+    payload: { source: 'backend' },
+    created_at: ts10mAgo
+  });
+  assert.equal(backendGenericRow.isFrontend, false);
+  assert.equal(backendGenericRow.subsystem, SUBSYSTEMS.BACKEND_CORE);
+
+  // B) Seed both in-memory `errorBuffer` and mock DB `system_logs` (WITHOUT `.gte` on builder, verifying JS fallback!)
+  errorBuffer.push(
+    {
+      id: 'mem-fresh-10m',
+      timestamp: ts10mAgo,
+      level: 'error',
+      subsystem: SUBSYSTEMS.PIX,
+      code: 'MEM_FRESH_10M',
+      message: 'Erro recente em RAM (10m)',
+      tenantId,
+      resolved: false
+    },
+    {
+      id: 'mem-stale-3h',
+      timestamp: ts3hAgo,
+      level: 'error',
+      subsystem: SUBSYSTEMS.PIX,
+      code: 'MEM_STALE_3H',
+      message: 'Erro antigo em RAM (3h)',
+      tenantId,
+      resolved: false
+    }
+  );
+
+  const dbNoGte = createMockSupabase({
+    companies: [{ id: tenantId, name: 'Burguer Plus', global_api_key: 'bp-lookback-key' }],
+    system_logs: [
+      {
+        id: 'db-fresh-10m',
+        type: 'Backend Error',
+        level: 'error',
+        message: '[Gastrofood] Falha recente 10m no banco',
+        tenant_id: tenantId,
+        payload: { subsystem: 'GASTROFOOD', code: 'DB_FRESH_10M' },
+        created_at: ts10mAgo
+      },
+      {
+        id: 'db-medium-3h',
+        type: 'Backend Error',
+        level: 'warn',
+        message: '[Gastrofood] Aviso de 3 horas atrás no banco',
+        tenant_id: tenantId,
+        payload: { subsystem: 'GASTROFOOD', code: 'DB_MEDIUM_3H' },
+        created_at: ts3hAgo
+      },
+      {
+        id: 'db-ancient-7d',
+        type: 'Backend Warning',
+        level: 'warn',
+        message: '[Gastrofood] Aviso histórico de 14 de Dezembro (6.5 dias atrás)',
+        tenant_id: tenantId,
+        payload: { subsystem: 'GASTROFOOD', code: 'DB_ANCIENT_7D' },
+        created_at: ts7dAgo
+      }
+    ]
+  });
+
+  const app = express();
+  app.use('/api/v1/system/logs', createSystemLoggerRouter({ supabaseClient: dbNoGte }));
+  const baseUrl = await startTestApp(t, app);
+
+  // 1) Default call (60-minute lookback): ONLY 10m entries from RAM + DB are returned
+  const defaultRes = await fetch(`${baseUrl}/api/v1/system/logs/recent?tenantId=${tenantId}`, {
+    headers: { 'x-api-key': 'bp-lookback-key' }
+  });
+  assert.equal(defaultRes.status, 200);
+  const defaultBody = await defaultRes.json();
+  const defaultCodes = defaultBody.logs.map((l) => l.code);
+  assert.ok(defaultCodes.includes('MEM_FRESH_10M'));
+  assert.ok(defaultCodes.includes('DB_FRESH_10M'));
+  assert.equal(defaultCodes.includes('MEM_STALE_3H'), false, '3h RAM error must be excluded by default 60m lookback');
+  assert.equal(defaultCodes.includes('DB_MEDIUM_3H'), false, '3h DB log must be excluded by default 60m lookback');
+  assert.equal(defaultCodes.includes('DB_ANCIENT_7D'), false, '7d DB log must be excluded by default 60m lookback');
+
+  // 2) Explicit `lookbackMinutes=240` (4h): includes 10m + 3h entries, still excludes 6.5d entry
+  const fourHourRes = await fetch(
+    `${baseUrl}/api/v1/system/logs/recent?tenantId=${tenantId}&lookbackMinutes=240`,
+    { headers: { 'x-api-key': 'bp-lookback-key' } }
+  );
+  const fourHourBody = await fourHourRes.json();
+  const fourHourCodes = fourHourBody.logs.map((l) => l.code);
+  assert.ok(fourHourCodes.includes('MEM_FRESH_10M'));
+  assert.ok(fourHourCodes.includes('DB_FRESH_10M'));
+  assert.ok(fourHourCodes.includes('MEM_STALE_3H'));
+  assert.ok(fourHourCodes.includes('DB_MEDIUM_3H'));
+  assert.equal(fourHourCodes.includes('DB_ANCIENT_7D'), false);
+
+  // 3) `allHistory=true`: bypasses lookback cutoff and includes 6.5d historical row
+  const allHistRes = await fetch(
+    `${baseUrl}/api/v1/system/logs/recent?tenantId=${tenantId}&allHistory=true`,
+    { headers: { 'x-api-key': 'bp-lookback-key' } }
+  );
+  const allHistBody = await allHistRes.json();
+  const allHistCodes = allHistBody.logs.map((l) => l.code);
+  assert.ok(allHistCodes.includes('DB_ANCIENT_7D'));
+
+  // 4) Verify `.gte('created_at', cutoffIso)` pushdown & `[5, 10080]` clamping when builder supports `.gte`
+  const capturedGteCalls = [];
+  const baseFrom = dbNoGte.from.bind(dbNoGte);
+  const dbWithGte = {
+    ...dbNoGte,
+    from(table) {
+      const b = baseFrom(table);
+      if (table === 'system_logs') {
+        b.gte = (col, isoVal) => {
+          capturedGteCalls.push({ col, isoVal });
+          return b;
+        };
+      }
+      return b;
+    }
+  };
+
+  const appGte = express();
+  appGte.use('/api/v1/system/logs', createSystemLoggerRouter({ supabaseClient: dbWithGte }));
+  const gteUrl = await startTestApp(t, appGte);
+
+  // Clamp min (`lookbackMinutes=1` -> `5` minutes)
+  const beforeMinCall = Date.now();
+  await fetch(`${gteUrl}/api/v1/system/logs/recent?tenantId=${tenantId}&lookbackMinutes=1`, {
+    headers: { 'x-api-key': 'bp-lookback-key' }
+  });
+  assert.equal(capturedGteCalls.length, 1);
+  assert.equal(capturedGteCalls[0].col, 'created_at');
+  const minDeltaMin = (beforeMinCall - Date.parse(capturedGteCalls[0].isoVal)) / 60000;
+  assert.ok(minDeltaMin >= 4.9 && minDeltaMin <= 5.2, `Expected clamp to 5m, got ${minDeltaMin}m`);
+
+  // Clamp max (`lookbackMinutes=999999` -> `10080` minutes = 7 days)
+  const beforeMaxCall = Date.now();
+  await fetch(`${gteUrl}/api/v1/system/logs/recent?tenantId=${tenantId}&lookbackMinutes=999999`, {
+    headers: { 'x-api-key': 'bp-lookback-key' }
+  });
+  assert.equal(capturedGteCalls.length, 2);
+  const maxDeltaMin = (beforeMaxCall - Date.parse(capturedGteCalls[1].isoVal)) / 60000;
+  assert.ok(maxDeltaMin >= 10079.5 && maxDeltaMin <= 10080.5, `Expected clamp to 10080m, got ${maxDeltaMin}m`);
+});
+
+test('15. noisePolicy.js suppresses routine frontend workspace-switch & self-healed auth/aux logs persisted by old clients while preserving real Realtime/Supabase errors', async (t) => {
+  resetSystemLoggerForTests();
+
+  const routineSelfHealingLogs = [
+    '[ChatDashboard] activeChannelFilter órfão de outra empresa detectado no carregamento. Resetando filtros...',
+    '[ChatDashboard] selectedChannelFilters com canais órfãos detectado no carregamento. Resetando filtros...',
+    '[chatStore] Filtro de canal órfão de outro tenant detectado. Higienizando para Todas as Caixas...',
+    '[Supabase Cloud] Oscilação de rede detectada no servidor Supabase (Auth Refresh). Auto-recuperando em 3s...',
+    '[Realtime Aux Channel] Canal secundário (contact_notes/appointments) indisponível; canal principal de mensagens permanece 100% ativo.'
+  ];
+
+  for (const msg of routineSelfHealingLogs) {
+    assert.equal(
+      shouldSuppressLogNoise({ level: 'warn', message: msg }),
+      true,
+      `Routine self-healing log must be suppressed: ${msg}`
+    );
+  }
+
+  const actionableErrorsMustRemain = [
+    '[RealtimePublisher/Supabase] Falha ao publicar evento no canal',
+    '[Realtime] Canal realtime_labels retornou CHANNEL_ERROR',
+    '[ChatDashboard] Uncaught TypeError: Cannot read properties of undefined',
+    '[Supabase Cloud] HTTP 500 Internal Server Error querying messages'
+  ];
+
+  for (const msg of actionableErrorsMustRemain) {
+    assert.equal(
+      shouldSuppressLogNoise({ level: 'error', message: msg }),
+      false,
+      `Actionable error MUST NOT be suppressed: ${msg}`
+    );
+  }
+
+  // Also verify GET /api/v1/system/logs/recent filters out legacy persisted self-healing rows from system_logs
+  const tenantId = '9057ca36-0b29-4fe5-89fb-be5e13387030';
+  const nowIso = new Date().toISOString();
+  const db = createMockSupabase({
+    companies: [{ id: tenantId, name: 'Burguer Plus', global_api_key: 'bp-noise-key' }],
+    system_logs: [
+      ...routineSelfHealingLogs.map((msg, idx) => ({
+        id: `legacy-noise-${idx}`,
+        type: 'Frontend Warning',
+        level: 'warn',
+        message: msg,
+        tenant_id: tenantId,
+        payload: { source: 'frontend', log_source: 'Console (Frontend)' },
+        created_at: nowIso
+      })),
+      {
+        id: 'real-fe-err',
+        type: 'Frontend Error',
+        level: 'error',
+        message: '[Realtime] Canal realtime_labels retornou CHANNEL_ERROR',
+        tenant_id: tenantId,
+        payload: { source: 'frontend', log_source: 'Console (Frontend)' },
+        created_at: nowIso
+      }
+    ]
+  });
+
+  const app = express();
+  app.use('/api/v1/system/logs', createSystemLoggerRouter({ supabaseClient: db }));
+  const baseUrl = await startTestApp(t, app);
+
+  const res = await fetch(`${baseUrl}/api/v1/system/logs/recent?tenantId=${tenantId}`, {
+    headers: { 'x-api-key': 'bp-noise-key' }
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.logs.length, 1);
+  assert.equal(body.logs[0].id, 'real-fe-err');
 });

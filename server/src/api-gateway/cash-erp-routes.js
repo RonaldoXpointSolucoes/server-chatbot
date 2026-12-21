@@ -38,8 +38,8 @@ import {
 
 const XLSXLib = (XLSX?.read && XLSX?.SSF && XLSX?.utils) ? XLSX : (Reflect.get(XLSX, 'default') || XLSX);
 
-const MAX_UPLOAD_FILES = 15;
-const MAX_FILE_SIZE_BYTES = 30 * 1024 * 1024;
+export const MAX_UPLOAD_FILES = 300;
+export const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024;
 const DEFAULT_CMO_TARGET_PERCENT = 28;
 
 const erpUploadMiddleware = multer({
