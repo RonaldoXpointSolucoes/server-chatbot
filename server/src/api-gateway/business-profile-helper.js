@@ -167,8 +167,9 @@ export async function handleGetBusinessProfileInvoke({
     };
   }
 
-  const targetJid = macroArg?.jid || sock?.user?.id || '';
-  const basePart = String(targetJid || '').split(':')[0].split('@')[0];
+  const rawTargetJid =
+    typeof macroArg === 'string' ? macroArg : macroArg?.jid || sock?.user?.id || '';
+  const basePart = String(rawTargetJid || '').split(':')[0].split('@')[0];
   const finalJid = basePart ? `${basePart}@s.whatsapp.net` : '';
 
   let profile = null;
@@ -665,6 +666,188 @@ export async function handleWabizCatalogInvoke({
       isBusinessAccount: true,
       error: errorMsg,
       method
+    };
+  }
+}
+
+export const READONLY_CONTACT_INVOKE_METHODS = new Set([
+  'profilePictureUrl',
+  'fetchStatus',
+  'onWhatsApp'
+]);
+
+/**
+ * Classifies expected WhatsApp contact privacy / missing-avatar / unlinked-LID XMPP rejections
+ * (`not-authorized` 401/403, `item-not-found` 404, `forbidden` 403, `bad-request` 400,
+ * `no-profile-picture`, or remote avatar IQ timeout 408) while never masking JS programming bugs.
+ */
+export function isBenignContactLookupError(err) {
+  if (!err) return false;
+  if (
+    err instanceof TypeError ||
+    err instanceof ReferenceError ||
+    err instanceof SyntaxError
+  ) {
+    return false;
+  }
+
+  const status = Number(
+    err?.data ?? err?.output?.statusCode ?? err?.statusCode ?? err?.status ?? 0
+  );
+  if ([400, 401, 403, 404, 408, 410].includes(status)) {
+    return true;
+  }
+
+  const msg = [
+    err?.message,
+    err?.output?.payload?.error,
+    err?.output?.payload?.message,
+    typeof err === 'string' ? err : ''
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+
+  return /\b(?:not-authorized|not authorized|item-not-found|item_not_found|not-found|forbidden|bad-request|bad request|no-profile-picture|no profile picture|timed?\s*out|timeout_[a-z0-9_]+|401|403|404)\b/i.test(
+    msg
+  );
+}
+
+/**
+ * Executes a raw Baileys socket method on `/api/v1/instances/:instanceId/invoke`:
+ * - Degrades normal contact privacy / missing-avatar / remote timeout outcomes on
+ *   `profilePictureUrl` & `fetchStatus` cleanly to HTTP 200
+ *   `{ ok: true, result: null, skipped: true, reason: 'privacy_or_no_photo' }`
+ *   with ZERO `StructuredLogger.error` or `warn` emission.
+ * - Degrades benign contact lookup rejections on `onWhatsApp` cleanly to HTTP 200
+ *   `{ ok: true, result: [], skipped: true, reason: 'contact_lookup_unavailable' }`.
+ * - Preserves full `WABIZ_XMPP_FORBIDDEN` / `BAILEYS_SOCKET_INVOKE_ERROR` logging for all
+ *   other methods and genuine unexpected errors.
+ */
+export async function handleBaileysSocketMethodInvoke({
+  instanceId,
+  tenantId = null,
+  method,
+  args = [],
+  sock = null,
+  logger = StructuredLogger,
+  withTimeoutFn = defaultWithTimeout
+} = {}) {
+  const isAvatarOrStatusLookup = method === 'profilePictureUrl' || method === 'fetchStatus';
+  const isOnWhatsAppLookup = method === 'onWhatsApp';
+
+  if (!sock) {
+    if (isAvatarOrStatusLookup) {
+      return {
+        httpStatus: 200,
+        body: {
+          ok: true,
+          result: null,
+          skipped: true,
+          socketOffline: true,
+          reason: 'privacy_or_no_photo'
+        }
+      };
+    }
+    return {
+      httpStatus: 200,
+      body: { ok: false, error: 'Socket offline' }
+    };
+  }
+
+  if (typeof sock[method] !== 'function') {
+    return {
+      httpStatus: 400,
+      body: { error: `Method ${method} not found on Baileys socket` }
+    };
+  }
+
+  let normalizedArgs = Array.isArray(args) ? args : [];
+  if (
+    isAvatarOrStatusLookup &&
+    normalizedArgs.length === 1 &&
+    normalizedArgs[0] &&
+    typeof normalizedArgs[0] === 'object' &&
+    !Array.isArray(normalizedArgs[0]) &&
+    typeof normalizedArgs[0].jid === 'string'
+  ) {
+    normalizedArgs =
+      method === 'profilePictureUrl'
+        ? [normalizedArgs[0].jid, normalizedArgs[0].type || 'image']
+        : [normalizedArgs[0].jid];
+  }
+
+  const timeoutMs = isAvatarOrStatusLookup || isOnWhatsAppLookup ? 6000 : 12000;
+
+  try {
+    const invocationPromise = Promise.resolve().then(() => sock[method](...normalizedArgs));
+    invocationPromise.catch(() => {});
+    const result = await withTimeoutFn(invocationPromise, timeoutMs, `RAW_${method}`);
+
+    if (isAvatarOrStatusLookup && (result === undefined || result === null || result === '')) {
+      return {
+        httpStatus: 200,
+        body: {
+          ok: true,
+          result: null,
+          skipped: true,
+          reason: 'privacy_or_no_photo'
+        }
+      };
+    }
+
+    return {
+      httpStatus: 200,
+      body: { ok: true, result }
+    };
+  } catch (sockError) {
+    if (isAvatarOrStatusLookup && isBenignContactLookupError(sockError)) {
+      return {
+        httpStatus: 200,
+        body: {
+          ok: true,
+          result: null,
+          skipped: true,
+          reason: 'privacy_or_no_photo'
+        }
+      };
+    }
+
+    if (isOnWhatsAppLookup && isBenignContactLookupError(sockError)) {
+      return {
+        httpStatus: 200,
+        body: {
+          ok: true,
+          result: [],
+          skipped: true,
+          reason: 'contact_lookup_unavailable'
+        }
+      };
+    }
+
+    const errorMsg =
+      sockError?.message ||
+      (typeof sockError === 'string' ? sockError : 'Engine instruction failed');
+    const isForbidden = isXmppBusinessForbiddenError(sockError);
+    const code = isForbidden ? 'WABIZ_XMPP_FORBIDDEN' : 'BAILEYS_SOCKET_INVOKE_ERROR';
+    logger?.error?.({
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      code,
+      message: `[API Gateway / Invoke] Erro no método socket "${method}" para instância ${instanceId}: ${errorMsg}`,
+      tenantId,
+      instanceId,
+      httpStatus: isForbidden ? 403 : 500,
+      details: { method, rawError: errorMsg }
+    });
+    return {
+      httpStatus: 200,
+      body: {
+        ok: false,
+        code,
+        subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+        error: errorMsg,
+        method
+      }
     };
   }
 }

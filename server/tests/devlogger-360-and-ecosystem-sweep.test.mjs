@@ -19,7 +19,8 @@ import {
   detectInstanceWaPlatform,
   handleGetBusinessProfileInvoke,
   handleUpdateBusinessProfileInvoke,
-  handleWabizCatalogInvoke
+  handleWabizCatalogInvoke,
+  handleBaileysSocketMethodInvoke
 } from '../src/api-gateway/business-profile-helper.js';
 import {
   createCashErpRouter,
@@ -55,6 +56,9 @@ import {
 import {
   classifyGastrofoodPixError
 } from '../src/automation-worker/pix-payment-helper.js';
+import instancesRouter from '../src/api-gateway/instances.js';
+import sessionManager from '../src/session-manager/index.js';
+import { supabase as sharedSupabase } from '../src/supabase.js';
 
 async function startTestApp(t, app) {
   const server = http.createServer(app);
@@ -2025,4 +2029,395 @@ test('15. noisePolicy.js suppresses routine frontend workspace-switch & self-hea
   const body = await res.json();
   assert.equal(body.logs.length, 1);
   assert.equal(body.logs[0].id, 'real-fe-err');
+});
+
+test('16. /api/v1/instances/:instanceId/invoke degrades profilePictureUrl/fetchStatus privacy & missing-photo errors (not-authorized 401/403, item-not-found 404, forbidden, bad-request, timeout) to HTTP 200 { ok: true, result: null, skipped: true, reason: "privacy_or_no_photo" } with 0 errorBuffer entries, suppresses legacy profilePictureUrl WABIZ_XMPP_FORBIDDEN rows, and still logs real WABIZ_FORBIDDEN_NON_BUSINESS & non-profilePictureUrl WABIZ_XMPP_FORBIDDEN', async (t) => {
+  resetSystemLoggerForTests();
+
+  const tenantId = '9057ca36-0b29-4fe5-89fb-be5e13387030';
+  const instProdId = '9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8';
+  const instApiKey = 'prod-c-inst-secret-key';
+
+  const db = createMockSupabase({
+    companies: [{ id: tenantId, name: 'Burguer Plus', global_api_key: 'bp-global-key-16', settings: {} }],
+    whatsapp_instances: [
+      {
+        id: instProdId,
+        tenant_id: tenantId,
+        api_key: instApiKey,
+        status: 'connected',
+        display_name: 'Burguer Plus Principal',
+        settings: { chat_enabled: true }
+      }
+    ],
+    wa_auth_credentials: [
+      {
+        instance_id: instProdId,
+        creds_data: { platform: 'iphone', me: { id: '5511943216659:1@s.whatsapp.net' } }
+      }
+    ]
+  });
+
+  let nextProfilePicError = null;
+  let nextFetchStatusError = null;
+  let nextOnWhatsAppError = null;
+
+  const mockSock = {
+    user: { id: '5511943216659:1@s.whatsapp.net' },
+    authState: { creds: { platform: 'iphone', me: { id: '5511943216659:1@s.whatsapp.net' } } },
+    ws: { isOpen: true, readyState: 1 },
+    async profilePictureUrl(jid) {
+      if (nextProfilePicError) {
+        const err = nextProfilePicError;
+        nextProfilePicError = null;
+        throw err;
+      }
+      return `https://pps.whatsapp.net/v/${encodeURIComponent(jid)}.jpg`;
+    },
+    async fetchStatus(jid) {
+      if (nextFetchStatusError) {
+        const err = nextFetchStatusError;
+        nextFetchStatusError = null;
+        throw err;
+      }
+      return [{ id: jid, status: 'Disponível' }];
+    },
+    async onWhatsApp(jid) {
+      if (nextOnWhatsAppError) {
+        const err = nextOnWhatsAppError;
+        nextOnWhatsAppError = null;
+        throw err;
+      }
+      return [{ jid, exists: true }];
+    },
+    async updateBussinesProfile() {
+      const err = new Error('forbidden');
+      err.data = 403;
+      throw err;
+    },
+    async groupParticipantsUpdate() {
+      const err = new Error('not-authorized');
+      err.data = 403;
+      throw err;
+    }
+  };
+
+  const origFrom = sharedSupabase.from;
+  sharedSupabase.from = db.from.bind(db);
+  sessionManager.sessions.set(instProdId, { sock: mockSock, tenantId });
+
+  t.after(() => {
+    sessionManager.sessions.delete(instProdId);
+    sharedSupabase.from = origFrom;
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/v1', instancesRouter);
+  app.use('/api/v1/system/logs', createSystemLoggerRouter({ supabaseClient: db }));
+  const baseUrl = await startTestApp(t, app);
+
+  const invoke = async (method, args = []) => {
+    const res = await fetch(`${baseUrl}/api/v1/instances/${instProdId}/invoke`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-tenant-id': tenantId,
+        apikey: instApiKey
+      },
+      body: JSON.stringify({ method, args })
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  // A) All normal WhatsApp contact privacy / missing-avatar rejections on `profilePictureUrl` -> HTTP 200 `{ ok: true, result: null, skipped: true, reason: 'privacy_or_no_photo' }` + 0 errorBuffer entries
+  const privacyErrors = [
+    Object.assign(new Error('not-authorized'), { data: 401 }),
+    Object.assign(new Error('not-authorized'), { data: 403 }),
+    Object.assign(new Error('item-not-found'), { data: 404 }),
+    Object.assign(new Error('forbidden'), { output: { statusCode: 403 } }),
+    Object.assign(new Error('bad-request'), { data: 400 }),
+    new Error('no-profile-picture'),
+    Object.assign(new Error('Timed Out'), { output: { statusCode: 408 } })
+  ];
+
+  for (const simulatedErr of privacyErrors) {
+    nextProfilePicError = simulatedErr;
+    const outcome = await invoke('profilePictureUrl', ['5511988887777@s.whatsapp.net', 'image']);
+    assert.equal(outcome.status, 200);
+    assert.equal(outcome.body.ok, true);
+    assert.equal(outcome.body.result, null);
+    assert.equal(outcome.body.skipped, true);
+    assert.equal(outcome.body.reason, 'privacy_or_no_photo');
+  }
+
+  // B) `fetchStatus` throwing `not-authorized` (403) and `item-not-found` (404) -> HTTP 200 `{ ok: true, result: null, skipped: true, reason: 'privacy_or_no_photo' }`
+  for (const statusErr of [
+    Object.assign(new Error('not-authorized'), { data: 403 }),
+    Object.assign(new Error('item-not-found'), { data: 404 })
+  ]) {
+    nextFetchStatusError = statusErr;
+    const outcome = await invoke('fetchStatus', ['5511988887777@s.whatsapp.net']);
+    assert.equal(outcome.status, 200);
+    assert.equal(outcome.body.ok, true);
+    assert.equal(outcome.body.result, null);
+    assert.equal(outcome.body.skipped, true);
+    assert.equal(outcome.body.reason, 'privacy_or_no_photo');
+  }
+
+  // C) `onWhatsApp` throwing `bad-request` (400) -> HTTP 200 `{ ok: true, result: [], skipped: true }`
+  nextOnWhatsAppError = Object.assign(new Error('bad-request'), { data: 400 });
+  const onWaGraceful = await invoke('onWhatsApp', ['invalid-lid@lid']);
+  assert.equal(onWaGraceful.status, 200);
+  assert.equal(onWaGraceful.body.ok, true);
+  assert.deepEqual(onWaGraceful.body.result, []);
+  assert.equal(onWaGraceful.body.skipped, true);
+
+  // D) Normal `profilePictureUrl` when contact HAS a public photo still returns `{ ok: true, result: <url> }`
+  const okPic = await invoke('profilePictureUrl', ['5511977776666@s.whatsapp.net', 'image']);
+  assert.equal(okPic.status, 200);
+  assert.equal(okPic.body.ok, true);
+  assert.match(String(okPic.body.result), /^https:\/\/pps\.whatsapp\.net\/v\//);
+
+  // D2) Remote avatar IQ timeout (`TIMEOUT_RAW_profilePictureUrl`) & offline socket also degrade cleanly to `{ ok: true, result: null, skipped: true, reason: 'privacy_or_no_photo' }` with 0 errors
+  const timeoutPicOutcome = await handleBaileysSocketMethodInvoke({
+    instanceId: instProdId,
+    tenantId,
+    method: 'profilePictureUrl',
+    args: ['12345678901234@lid', 'image'],
+    sock: {
+      profilePictureUrl() {
+        return new Promise(() => {});
+      }
+    },
+    logger: StructuredLogger,
+    withTimeoutFn: (_promise, _ms, label) =>
+      Promise.reject(new Error(`TIMEOUT_${label} (6000ms)`))
+  });
+  assert.equal(timeoutPicOutcome.httpStatus, 200);
+  assert.deepEqual(timeoutPicOutcome.body, {
+    ok: true,
+    result: null,
+    skipped: true,
+    reason: 'privacy_or_no_photo'
+  });
+
+  sessionManager.sessions.delete(instProdId);
+  const offlinePic = await invoke('profilePictureUrl', ['5511977776666@s.whatsapp.net', 'image']);
+  assert.equal(offlinePic.status, 200);
+  assert.equal(offlinePic.body.ok, true);
+  assert.equal(offlinePic.body.result, null);
+  assert.equal(offlinePic.body.skipped, true);
+  assert.equal(offlinePic.body.reason, 'privacy_or_no_photo');
+  sessionManager.sessions.set(instProdId, { sock: mockSock, tenantId });
+
+  // Verify ZERO errors/warnings were emitted into `errorBuffer` or `system_logs` across all contact lookups!
+  assert.equal(
+    errorBuffer.length,
+    0,
+    `Expected 0 errorBuffer entries after privacy/no-photo profilePictureUrl & fetchStatus calls, got ${errorBuffer.length}`
+  );
+  assert.equal(db.state.system_logs.length, 0);
+
+  // D3) Genuine JS programming bug (`TypeError`) inside `profilePictureUrl` MUST NOT be masked as privacy_or_no_photo
+  nextProfilePicError = new TypeError('sock.query is not a function');
+  const bugPic = await invoke('profilePictureUrl', ['5511988887777@s.whatsapp.net', 'image']);
+  assert.equal(bugPic.body.ok, false);
+  assert.equal(bugPic.body.code, 'BAILEYS_SOCKET_INVOKE_ERROR');
+  assert.ok(
+    errorBuffer.some((e) => e.code === 'BAILEYS_SOCKET_INVOKE_ERROR' && e.message.includes('sock.query is not a function'))
+  );
+
+  // E) Real `WABIZ_FORBIDDEN_NON_BUSINESS` on `updateBusinessProfile` IS STILL logged into `errorBuffer`!
+  const bizForbidden = await invoke('updateBusinessProfile', [
+    { description: 'Tentativa em chip pessoal', address: 'Rua Teste, 100' }
+  ]);
+  assert.equal(bizForbidden.status, 200);
+  assert.equal(bizForbidden.body.ok, false);
+  assert.equal(bizForbidden.body.code, 'WABIZ_FORBIDDEN_NON_BUSINESS');
+  assert.ok(
+    errorBuffer.some((e) => e.code === 'WABIZ_FORBIDDEN_NON_BUSINESS'),
+    'Real WABIZ_FORBIDDEN_NON_BUSINESS on updateBusinessProfile MUST still be logged'
+  );
+
+  // F) Non-`profilePictureUrl` raw socket error (`groupParticipantsUpdate` throwing `not-authorized` 403) IS STILL logged as `WABIZ_XMPP_FORBIDDEN`!
+  const groupForbidden = await invoke('groupParticipantsUpdate', [
+    '120363000000000000@g.us',
+    ['5511988887777@s.whatsapp.net'],
+    'promote'
+  ]);
+  assert.equal(groupForbidden.status, 200);
+  assert.equal(groupForbidden.body.ok, false);
+  assert.equal(groupForbidden.body.code, 'WABIZ_XMPP_FORBIDDEN');
+  assert.ok(
+    errorBuffer.some(
+      (e) => e.code === 'WABIZ_XMPP_FORBIDDEN' && e.message.includes('"groupParticipantsUpdate"')
+    ),
+    'Non-profilePictureUrl WABIZ_XMPP_FORBIDDEN MUST still be logged'
+  );
+
+  // G) `noisePolicy.shouldSuppressLogNoise` & `/api/v1/system/logs/recent` suppress legacy persisted `profilePictureUrl` privacy rows (even with `code: "WABIZ_XMPP_FORBIDDEN"`), while NEVER suppressing `WABIZ_FORBIDDEN_NON_BUSINESS` or non-`profilePictureUrl` `WABIZ_XMPP_FORBIDDEN`
+  assert.equal(
+    shouldSuppressLogNoise({
+      level: 'error',
+      code: 'WABIZ_XMPP_FORBIDDEN',
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      message:
+        '[API Gateway / Invoke] Erro no método socket "profilePictureUrl" para instância 9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8: not-authorized'
+    }),
+    true
+  );
+  assert.equal(
+    shouldSuppressLogNoise({
+      level: 'error',
+      code: 'BAILEYS_SOCKET_INVOKE_ERROR',
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      message:
+        '[PRODUCTION][PROD-C][BAILEYS_XMPP] [API Gateway / Invoke] Erro no método socket "profilePictureUrl" para instância 9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8: item-not-found'
+    }),
+    true
+  );
+  assert.equal(
+    shouldSuppressLogNoise({
+      level: 'error',
+      code: 'WABIZ_XMPP_FORBIDDEN',
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      message:
+        '[API Gateway / Invoke] Erro no método socket "profilePictureUrl" para instância 9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8: forbidden'
+    }),
+    true
+  );
+  assert.equal(
+    shouldSuppressLogNoise({
+      level: 'error',
+      code: '',
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      message:
+        '[API Gateway / Invoke] Erro no método socket "profilePictureUrl" para instância 9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8: not-authorized'
+    }),
+    true
+  );
+  assert.equal(
+    shouldSuppressLogNoise({
+      level: 'error',
+      code: 'BAILEYS_SOCKET_INVOKE_ERROR',
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      message:
+        '[API Gateway / Invoke] Erro no método socket "profilePictureUrl" para instância 9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8: sock.query is not a function'
+    }),
+    false
+  );
+
+  // Must NEVER suppress `WABIZ_FORBIDDEN_NON_BUSINESS` or non-`profilePictureUrl` `WABIZ_XMPP_FORBIDDEN`
+  assert.equal(
+    shouldSuppressLogNoise({
+      level: 'error',
+      code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      message:
+        '[Baileys/w:biz] Dados salvos no ChatBoot, porém o WhatsApp recusou atualizar o Perfil Comercial na Meta (forbidden)'
+    }),
+    false
+  );
+  assert.equal(
+    shouldSuppressLogNoise({
+      level: 'error',
+      code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      message:
+        '[API Gateway / Invoke] Erro no método socket "profilePictureUrl" para instância 9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8: forbidden'
+    }),
+    false
+  );
+  assert.equal(
+    shouldSuppressLogNoise({
+      level: 'error',
+      code: 'WABIZ_XMPP_FORBIDDEN',
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      message:
+        '[API Gateway / Invoke] Erro no método socket "groupParticipantsUpdate" para instância 9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8: not-authorized'
+    }),
+    false
+  );
+  assert.equal(
+    shouldSuppressLogNoise({
+      level: 'error',
+      code: 'WABIZ_XMPP_FORBIDDEN',
+      subsystem: SUBSYSTEMS.BAILEYS_XMPP,
+      message:
+        '[API Gateway / Invoke] Erro no método socket "productCreate" para instância 9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8: forbidden'
+    }),
+    false
+  );
+
+  // Legacy persisted DB row in `system_logs` for `profilePictureUrl` `WABIZ_XMPP_FORBIDDEN` is filtered out by GET /api/v1/system/logs/recent
+  resetSystemLoggerForTests();
+  const nowIso = new Date().toISOString();
+  db.state.system_logs = [
+    {
+      id: 'legacy-prod-c-ppu-8x',
+      type: 'Backend Error',
+      level: 'error',
+      message:
+        '[API Gateway / Invoke] Erro no método socket "profilePictureUrl" para instância 9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8: not-authorized',
+      tenant_id: tenantId,
+      company_id: tenantId,
+      payload: {
+        subsystem: 'BAILEYS_XMPP',
+        code: 'WABIZ_XMPP_FORBIDDEN',
+        httpStatus: 403,
+        count: 8,
+        occurrences: 8,
+        details: { method: 'profilePictureUrl', rawError: 'not-authorized' }
+      },
+      created_at: nowIso
+    },
+    {
+      id: 'legacy-fe-echo-ppu',
+      type: 'Frontend Error',
+      level: 'error',
+      message:
+        '[WABIZ_XMPP_FORBIDDEN] POST /api/v1/instances/9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8/invoke: not-authorized',
+      tenant_id: tenantId,
+      company_id: tenantId,
+      payload: {
+        source: 'frontend',
+        subsystem: 'BAILEYS_XMPP',
+        code: 'WABIZ_XMPP_FORBIDDEN',
+        httpStatus: 200,
+        method: 'POST',
+        details: {
+          method: 'POST',
+          payload: { method: 'profilePictureUrl', args: ['5511988887777@s.whatsapp.net', 'image'] },
+          response: { ok: false, code: 'WABIZ_XMPP_FORBIDDEN', error: 'not-authorized', method: 'profilePictureUrl' }
+        }
+      },
+      created_at: nowIso
+    },
+    {
+      id: 'real-wabiz-non-business-row',
+      type: 'Action Required Error',
+      level: 'error',
+      message:
+        '[Baileys/w:biz] Dados salvos no ChatBoot, porém o WhatsApp recusou atualizar o Perfil Comercial na Meta (forbidden)',
+      tenant_id: tenantId,
+      company_id: tenantId,
+      payload: {
+        subsystem: 'BAILEYS_XMPP',
+        code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+        httpStatus: 403,
+        requiresAction: true
+      },
+      created_at: nowIso
+    }
+  ];
+
+  const recentRes = await fetch(`${baseUrl}/api/v1/system/logs/recent?tenantId=${tenantId}`, {
+    headers: { 'x-api-key': 'bp-global-key-16' }
+  });
+  assert.equal(recentRes.status, 200);
+  const recentBody = await recentRes.json();
+  assert.equal(recentBody.logs.length, 1);
+  assert.equal(recentBody.logs[0].id, 'real-wabiz-non-business-row');
+  assert.equal(recentBody.logs[0].code, 'WABIZ_FORBIDDEN_NON_BUSINESS');
 });

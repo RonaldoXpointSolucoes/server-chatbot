@@ -42,6 +42,9 @@ const SIGNAL_FAST_PATH_PREFIX_RE =
 const SIGNAL_RATCHET_JSON_DUMP_RE =
   /"_chains"\s*:[\s\S]{0,4000}"currentRatchet"\s*:|"currentRatchet"\s*:[\s\S]{0,4000}"pendingPreKey"\s*:/;
 
+const HARMLESS_CONTACT_PRIVACY_INVOKE_NOISE_RE =
+  /\bErro no método socket "(?:profilePictureUrl|fetchStatus)"[\s\S]*\b(?:not-authorized|not authorized|item-not-found|item_not_found|forbidden|bad-request|no-profile-picture)\b/i;
+
 /**
  * Strict protocol-only noise rules. Every pattern is anchored to the specific protocol phrase
  * so real application errors containing numbers like 475/479 or subsystem tags are NEVER dropped.
@@ -61,7 +64,9 @@ const HARMLESS_PROTOCOL_NOISE_PATTERNS = [
   /\[ChatDashboard\]\s*(?:activeChannelFilter|selectedChannelFilters)\b[\s\S]*Resetando filtros/i,
   /\[chatStore\]\s*Filtro de canal órfão de outro tenant detectado/i,
   /\[Supabase Cloud\]\s*Oscilação de rede detectada no servidor Supabase \(Auth Refresh\)\. Auto-recuperando/i,
-  /\[Realtime Aux Channel\]\s*Canal secundário[\s\S]*permanece 100% ativo/i
+  /\[Realtime Aux Channel\]\s*Canal secundário[\s\S]*permanece 100% ativo/i,
+  // Legacy persisted WhatsApp contact privacy / missing-avatar responses on profilePictureUrl & fetchStatus
+  HARMLESS_CONTACT_PRIVACY_INVOKE_NOISE_RE
 ];
 
 export function isSignalSessionDumpFastPath(firstArg) {
@@ -75,6 +80,31 @@ export function isExternalClientPollingFault(text = '') {
   return EXTERNAL_CLIENT_POLLING_FAULT_TAGS.some((tag) => str.includes(tag));
 }
 
+function isHarmlessContactPrivacyInvokeNoise(text = '', details = null) {
+  if (HARMLESS_CONTACT_PRIVACY_INVOKE_NOISE_RE.test(text)) {
+    return true;
+  }
+  if (!details || typeof details !== 'object') {
+    return false;
+  }
+  const candidateMethods = [
+    details?.method,
+    details?.payload?.method,
+    details?.response?.method,
+    details?.details?.method
+  ].map((m) => String(m || '').trim());
+  const isContactPrivacyLookupMethod = candidateMethods.some(
+    (m) => m === 'profilePictureUrl' || m === 'fetchStatus'
+  );
+  if (!isContactPrivacyLookupMethod) {
+    return false;
+  }
+  const combinedErr = `${text} ${details?.rawError || ''} ${details?.response?.error || ''}`;
+  return /\b(?:not-authorized|not authorized|item-not-found|item_not_found|forbidden|bad-request|no-profile-picture)\b/i.test(
+    combinedErr
+  );
+}
+
 /**
  * Determines whether a log event is genuine harmless protocol chatter that should be suppressed
  * from `errorBuffer`, SSE error alerts, and `system_logs`.
@@ -83,16 +113,31 @@ export function shouldSuppressLogNoise({
   level = 'error',
   message = '',
   code = '',
-  subsystem = ''
+  subsystem = '',
+  details = null
 } = {}) {
   const cleanCode = String(code || '').trim().toUpperCase();
+  const text = typeof message === 'string' ? message : JSON.stringify(message ?? '');
+  if (!text) {
+    return cleanCode && cleanCode !== 'UNKNOWN' ? false : true;
+  }
+
+  // Legacy persisted `profilePictureUrl` / `fetchStatus` contact-privacy rows carried
+  // `WABIZ_XMPP_FORBIDDEN`, `BAILEYS_SOCKET_INVOKE_ERROR`, or `API_LOGICAL_ERROR`; never allow
+  // `WABIZ_FORBIDDEN_NON_BUSINESS` or non-contact-privacy `WABIZ_XMPP_FORBIDDEN` errors to be suppressed.
+  if (
+    (cleanCode === 'WABIZ_XMPP_FORBIDDEN' ||
+      cleanCode === 'BAILEYS_SOCKET_INVOKE_ERROR' ||
+      cleanCode === 'API_LOGICAL_ERROR') &&
+    isHarmlessContactPrivacyInvokeNoise(text, details)
+  ) {
+    return true;
+  }
+
   // Explicit business/application error codes are NEVER suppressed
   if (cleanCode && cleanCode !== 'UNKNOWN') {
     return false;
   }
-
-  const text = typeof message === 'string' ? message : JSON.stringify(message ?? '');
-  if (!text) return true;
 
   if (isExternalClientPollingFault(text)) {
     return true;

@@ -13,6 +13,7 @@ import {
     handleGetBusinessProfileInvoke,
     handleUpdateBusinessProfileInvoke,
     handleWabizCatalogInvoke,
+    handleBaileysSocketMethodInvoke,
     isXmppBusinessForbiddenError
 } from './business-profile-helper.js';
 import { createRequireTenantMiddleware } from './auth-guard.js';
@@ -1027,6 +1028,21 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
             }
         }
 
+        // Passive read-only contact avatar/status lookup: use active in-memory socket without cold-spawning sessions,
+        // and degrade privacy / missing-photo / offline outcomes cleanly without StructuredLogger error noise.
+        if (method === 'profilePictureUrl' || method === 'fetchStatus') {
+            const passiveSock = sessionManager.getSocket?.(instanceId) || null;
+            const passiveOutcome = await handleBaileysSocketMethodInvoke({
+                instanceId,
+                tenantId: req.tenantId,
+                method,
+                args,
+                sock: passiveSock,
+                logger: StructuredLogger
+            });
+            return res.status(passiveOutcome.httpStatus).json(passiveOutcome.body);
+        }
+
         const sock = await sessionManager.getSocketOrWake(req.tenantId, instanceId);
         if (!sock && method !== 'getBusinessProfile' && method !== 'updateBusinessProfile') {
             return res.status(200).json({ ok: false, error: 'Socket offline' });
@@ -1895,26 +1911,16 @@ router.post('/instances/:instanceId/invoke', requireTenant, async (req, res) => 
             return res.status(200).json({ ok: false, code, subsystem: SUBSYSTEMS.BAILEYS_XMPP, error: safeMsg, method });
         }
 
-        if(typeof sock[method] !== 'function') return res.status(400).json({ error: `Method ${method} not found on Baileys socket` });
-
-        try {
-            const result = await withBaileysTimeout(sock[method](...(args || [])), 12000, `RAW_${method}`);
-            res.json({ ok: true, result });
-        } catch (sockError) {
-            const errorMsg = sockError?.message || (typeof sockError === 'string' ? sockError : 'Engine instruction failed');
-            const isForbidden = isXmppBusinessForbiddenError(sockError);
-            const code = isForbidden ? 'WABIZ_XMPP_FORBIDDEN' : 'BAILEYS_SOCKET_INVOKE_ERROR';
-            StructuredLogger.error({
-                subsystem: SUBSYSTEMS.BAILEYS_XMPP,
-                code,
-                message: `[API Gateway / Invoke] Erro no método socket "${method}" para instância ${instanceId}: ${errorMsg}`,
-                tenantId: req.tenantId,
-                instanceId,
-                httpStatus: isForbidden ? 403 : 500,
-                details: { method, rawError: errorMsg }
-            });
-            return res.status(200).json({ ok: false, code, subsystem: SUBSYSTEMS.BAILEYS_XMPP, error: errorMsg, method });
-        }
+        const rawOutcome = await handleBaileysSocketMethodInvoke({
+            instanceId,
+            tenantId: req.tenantId,
+            method,
+            args,
+            sock,
+            logger: StructuredLogger,
+            withTimeoutFn: withBaileysTimeout
+        });
+        return res.status(rawOutcome.httpStatus).json(rawOutcome.body);
     } catch(e) {
         res.status(500).json({ error: e.message });
     }
