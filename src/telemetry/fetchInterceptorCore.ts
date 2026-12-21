@@ -242,9 +242,383 @@ function summarizePath(rawUrl: string): string {
   return rawUrl.split('?')[0];
 }
 
+export type WakeTransitionReason =
+  | 'clock_jump'
+  | 'visibility_visible'
+  | 'network_online'
+  | 'pageshow';
+
+export interface WakeTransitionTrackerOptions {
+  now?: () => number;
+  heartbeatIntervalMs?: number;
+  clockJumpThresholdMs?: number;
+  graceWindowMs?: number;
+}
+
+export interface WakeAndNetworkTransitionTracker {
+  start: (targetWindow?: any, targetDocument?: any) => void;
+  stop: () => void;
+  tick: (nowMs?: number) => boolean;
+  recordTransition: (reason: WakeTransitionReason, nowMs?: number) => void;
+  isInGraceWindow: (nowMs?: number) => boolean;
+  didRequestSpanTransition: (requestStartMs: number, nowMs?: number) => boolean;
+  reset: () => void;
+  getSnapshot: () => {
+    isRunning: boolean;
+    lastTickMs: number;
+    lastClockJumpAtMs: number;
+    lastTransitionAtMs: number;
+    lastTransitionReason: WakeTransitionReason | null;
+    graceUntilMs: number;
+  };
+}
+
+/**
+ * Tracks OS wake-from-sleep wall-clock jumps (`> 5000ms` drift beyond a `2000ms` heartbeat)
+ * plus a `10000ms` grace window after `visibilitychange -> visible` or `online` network restoration.
+ */
+export function createWakeAndNetworkTransitionTracker(
+  options: WakeTransitionTrackerOptions = {}
+): WakeAndNetworkTransitionTracker {
+  const nowFn = options.now || Date.now;
+  const heartbeatIntervalMs =
+    typeof options.heartbeatIntervalMs === 'number' && options.heartbeatIntervalMs > 0
+      ? options.heartbeatIntervalMs
+      : 2000;
+  const clockJumpThresholdMs =
+    typeof options.clockJumpThresholdMs === 'number' && options.clockJumpThresholdMs > 0
+      ? options.clockJumpThresholdMs
+      : 5000;
+  const graceWindowMs =
+    typeof options.graceWindowMs === 'number' && options.graceWindowMs > 0
+      ? options.graceWindowMs
+      : 10000;
+
+  let isRunning = false;
+  let intervalHandle: any = null;
+  let cleanupListeners: (() => void) | null = null;
+  let lastTickMs = 0;
+  let lastClockJumpAtMs = 0;
+  let lastTransitionAtMs = 0;
+  let lastTransitionReason: WakeTransitionReason | null = null;
+  let graceUntilMs = 0;
+
+  const recordTransition = (reason: WakeTransitionReason, explicitNowMs?: number) => {
+    const currentMs = typeof explicitNowMs === 'number' ? explicitNowMs : nowFn();
+    lastTransitionAtMs = currentMs;
+    lastTransitionReason = reason;
+    if (reason === 'clock_jump') {
+      lastClockJumpAtMs = currentMs;
+    }
+    graceUntilMs = Math.max(graceUntilMs, currentMs + graceWindowMs);
+  };
+
+  const tick = (explicitNowMs?: number): boolean => {
+    const currentMs = typeof explicitNowMs === 'number' ? explicitNowMs : nowFn();
+    if (lastTickMs <= 0) {
+      lastTickMs = currentMs;
+      return false;
+    }
+    const elapsedSinceTick = currentMs - lastTickMs;
+    const wallClockJumpMs = elapsedSinceTick - heartbeatIntervalMs;
+    lastTickMs = currentMs;
+
+    if (wallClockJumpMs > clockJumpThresholdMs) {
+      recordTransition('clock_jump', currentMs);
+      return true;
+    }
+    return false;
+  };
+
+  const isInGraceWindow = (explicitNowMs?: number): boolean => {
+    const currentMs = typeof explicitNowMs === 'number' ? explicitNowMs : nowFn();
+    // Proactively detect wake-from-sleep clock jumps even if a fetch/WebSocket abort macrotask
+    // runs in the same wake-up event-loop turn before the 2s setInterval callback fires.
+    if (isRunning && lastTickMs > 0 && currentMs - lastTickMs - heartbeatIntervalMs > clockJumpThresholdMs) {
+      tick(currentMs);
+    }
+    return graceUntilMs > 0 && currentMs <= graceUntilMs;
+  };
+
+  const didRequestSpanTransition = (requestStartMs: number, explicitNowMs?: number): boolean => {
+    const currentMs = typeof explicitNowMs === 'number' ? explicitNowMs : nowFn();
+    if (isInGraceWindow(currentMs)) {
+      return true;
+    }
+    if (
+      lastClockJumpAtMs > 0 &&
+      Number.isFinite(requestStartMs) &&
+      requestStartMs <= lastClockJumpAtMs &&
+      currentMs >= lastClockJumpAtMs
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const start = (targetWindow?: any, targetDocument?: any) => {
+    if (isRunning) return;
+    isRunning = true;
+    lastTickMs = nowFn();
+
+    intervalHandle = setInterval(() => {
+      tick();
+    }, heartbeatIntervalMs);
+    if (intervalHandle && typeof intervalHandle.unref === 'function') {
+      intervalHandle.unref();
+    }
+
+    const win = targetWindow ?? (typeof window !== 'undefined' ? window : null);
+    const doc = targetDocument ?? (typeof document !== 'undefined' ? document : null);
+
+    const onVisibilityChange = () => {
+      if (!doc || doc.visibilityState === 'visible') {
+        recordTransition('visibility_visible');
+      }
+    };
+    const onOnline = () => {
+      recordTransition('network_online');
+    };
+    const onPageShow = (ev: any) => {
+      if (ev?.persisted) {
+        recordTransition('pageshow');
+      }
+    };
+
+    if (doc && typeof doc.addEventListener === 'function') {
+      doc.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (win && typeof win.addEventListener === 'function') {
+      win.addEventListener('online', onOnline);
+      win.addEventListener('pageshow', onPageShow);
+    }
+
+    cleanupListeners = () => {
+      if (doc && typeof doc.removeEventListener === 'function') {
+        doc.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (win && typeof win.removeEventListener === 'function') {
+        win.removeEventListener('online', onOnline);
+        win.removeEventListener('pageshow', onPageShow);
+      }
+    };
+  };
+
+  const stop = () => {
+    isRunning = false;
+    if (intervalHandle) {
+      clearInterval(intervalHandle);
+      intervalHandle = null;
+    }
+    if (cleanupListeners) {
+      cleanupListeners();
+      cleanupListeners = null;
+    }
+  };
+
+  const reset = () => {
+    lastTickMs = isRunning ? nowFn() : 0;
+    lastClockJumpAtMs = 0;
+    lastTransitionAtMs = 0;
+    lastTransitionReason = null;
+    graceUntilMs = 0;
+  };
+
+  return {
+    start,
+    stop,
+    tick,
+    recordTransition,
+    isInGraceWindow,
+    didRequestSpanTransition,
+    reset,
+    getSnapshot: () => ({
+      isRunning,
+      lastTickMs,
+      lastClockJumpAtMs,
+      lastTransitionAtMs,
+      lastTransitionReason,
+      graceUntilMs
+    })
+  };
+}
+
+export interface RealtimeFailureCheckInput {
+  channelKey: string;
+  channelLabel: string;
+  topicName: string;
+  status: string;
+  tenantId?: string | null;
+  isOnline?: boolean;
+  visibilityState?: string;
+  isInWakeGrace?: boolean;
+  errorDetail?: string;
+}
+
+export interface RealtimeFailureDecision {
+  consecutiveErrors: number;
+  shouldEmit: boolean;
+  telemetryEvent: CoreTelemetryEvent;
+}
+
+export interface RealtimeChannelErrorTracker {
+  recordSubscribed: (channelKey: string) => void;
+  recordFailure: (input: RealtimeFailureCheckInput) => RealtimeFailureDecision;
+  getConsecutiveErrors: (channelKey: string) => number;
+  reset: () => void;
+}
+
+/**
+ * Tracks consecutive Realtime channel failures per logical channel, resetting to 0 on `SUBSCRIBED`,
+ * and emitting `REALTIME_PERSISTENT_CHANNEL_ERROR` (`level: 'warn'`) ONLY when `consecutiveErrors >= 3`
+ * while online, tab visible, and outside a wake-from-sleep / network-transition grace window.
+ */
+export function createRealtimeChannelErrorTracker(
+  threshold: number = 3
+): RealtimeChannelErrorTracker {
+  const minThreshold = Math.max(1, Math.floor(threshold));
+  const consecutiveByChannel = new Map<string, number>();
+
+  return {
+    recordSubscribed(channelKey: string) {
+      if (!channelKey) return;
+      consecutiveByChannel.set(channelKey, 0);
+    },
+
+    recordFailure(input: RealtimeFailureCheckInput): RealtimeFailureDecision {
+      const key = String(input.channelKey || input.topicName || 'default');
+      const isOnline = input.isOnline !== false;
+      const visibilityState = input.visibilityState ?? 'visible';
+      const isInWakeGrace = Boolean(input.isInWakeGrace);
+
+      const prev = consecutiveByChannel.get(key) || 0;
+      // Do not inflate consecutive error debt while the browser reports navigator.onLine === false
+      const nextCount = isOnline ? prev + 1 : prev;
+      consecutiveByChannel.set(key, nextCount);
+
+      const shouldEmit =
+        nextCount >= minThreshold &&
+        isOnline &&
+        visibilityState === 'visible' &&
+        !isInWakeGrace;
+
+      const suffix = input.errorDetail ? `: ${input.errorDetail}` : '';
+      const telemetryEvent: CoreTelemetryEvent = {
+        level: 'warn',
+        subsystem: 'REALTIME',
+        code: 'REALTIME_PERSISTENT_CHANNEL_ERROR',
+        source: 'Supabase Realtime',
+        tenantId: input.tenantId ?? null,
+        requiresAction: false,
+        message: `[${input.channelLabel}] Canal ${input.topicName} acumulou ${nextCount} falhas consecutivas (${input.status})${suffix}. Auto-reparo em execução...`,
+        details: {
+          channel: input.topicName,
+          channelKey: key,
+          status: input.status,
+          consecutiveErrors: nextCount,
+          ...(input.errorDetail ? { error: input.errorDetail } : {})
+        }
+      };
+
+      return {
+        consecutiveErrors: nextCount,
+        shouldEmit,
+        telemetryEvent
+      };
+    },
+
+    getConsecutiveErrors(channelKey: string): number {
+      return consecutiveByChannel.get(channelKey) || 0;
+    },
+
+    reset() {
+      consecutiveByChannel.clear();
+    }
+  };
+}
+
+export interface ProfilePictureNegativeCache {
+  isCachedEmpty: (instanceId: string, jid: string, nowMs?: number) => boolean;
+  markEmpty: (instanceId: string, jid: string, nowMs?: number) => void;
+  clear: (instanceId: string, jid: string) => void;
+  clearAll: () => void;
+  size: () => number;
+}
+
+export const DEFAULT_PROFILE_PICTURE_NEGATIVE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+
+export function buildProfilePictureCacheKey(instanceId: string, jid: string): string {
+  return `${String(instanceId || '').trim()}:${String(jid || '').trim().toLowerCase()}`;
+}
+
+/**
+ * In-memory negative cache (`instanceId:jid` -> expiryMs) for contacts without public WhatsApp
+ * profile photos (`result: null`, `{ skipped: true }`, or privacy `not-authorized`/`item-not-found`),
+ * preventing repeated `/invoke` `profilePictureUrl` queries during a session.
+ */
+export function createProfilePictureNegativeCache(options: {
+  ttlMs?: number;
+  maxEntries?: number;
+  now?: () => number;
+} = {}): ProfilePictureNegativeCache {
+  const ttlMs =
+    typeof options.ttlMs === 'number' && options.ttlMs > 0
+      ? options.ttlMs
+      : DEFAULT_PROFILE_PICTURE_NEGATIVE_TTL_MS;
+  const maxEntries =
+    typeof options.maxEntries === 'number' && options.maxEntries > 0
+      ? Math.floor(options.maxEntries)
+      : 5000;
+  const nowFn = options.now || Date.now;
+  const expiresByKey = new Map<string, number>();
+
+  return {
+    isCachedEmpty(instanceId: string, jid: string, explicitNowMs?: number): boolean {
+      const key = buildProfilePictureCacheKey(instanceId, jid);
+      if (!instanceId || !jid) return false;
+      const expiresAt = expiresByKey.get(key);
+      if (expiresAt === undefined) return false;
+      const currentMs = typeof explicitNowMs === 'number' ? explicitNowMs : nowFn();
+      if (currentMs >= expiresAt) {
+        expiresByKey.delete(key);
+        return false;
+      }
+      return true;
+    },
+
+    markEmpty(instanceId: string, jid: string, explicitNowMs?: number): void {
+      if (!instanceId || !jid) return;
+      const key = buildProfilePictureCacheKey(instanceId, jid);
+      const currentMs = typeof explicitNowMs === 'number' ? explicitNowMs : nowFn();
+      if (!expiresByKey.has(key) && expiresByKey.size >= maxEntries) {
+        const oldestKey = expiresByKey.keys().next().value;
+        if (oldestKey !== undefined) {
+          expiresByKey.delete(oldestKey);
+        }
+      }
+      expiresByKey.set(key, currentMs + ttlMs);
+    },
+
+    clear(instanceId: string, jid: string): void {
+      const key = buildProfilePictureCacheKey(instanceId, jid);
+      expiresByKey.delete(key);
+    },
+
+    clearAll(): void {
+      expiresByKey.clear();
+    },
+
+    size(): number {
+      return expiresByKey.size;
+    }
+  };
+}
+
 export interface InstrumentedFetchOptions {
   onTransientNetworkAnomaly?: (ts: number) => void;
   now?: () => number;
+  wakeTracker?: WakeAndNetworkTransitionTracker;
+  isRetryScopeActive?: (method: string, url: string) => boolean;
 }
 
 /**
@@ -258,6 +632,7 @@ export function createInstrumentedFetch(
   options: InstrumentedFetchOptions = {}
 ): typeof fetch {
   const nowFn = options.now || Date.now;
+  const retryScopeCheck = options.isRetryScopeActive || isSupabaseRetryScopeActive;
 
   return async (...args: Parameters<typeof fetch>): Promise<Response> => {
     const firstArg = args[0] as any;
@@ -267,7 +642,9 @@ export function createInstrumentedFetch(
         ? firstArg
         : typeof firstArg?.url === 'string'
           ? firstArg.url
-          : '';
+          : firstArg instanceof URL
+            ? firstArg.toString()
+            : '';
     const method = String(
       requestOptions.method || (typeof firstArg?.method === 'string' ? firstArg.method : 'GET')
     ).toUpperCase();
@@ -294,7 +671,7 @@ export function createInstrumentedFetch(
         if (
           url.includes('supabase.co') &&
           response.status >= 500 &&
-          isSupabaseRetryScopeActive(method, url)
+          retryScopeCheck(method, url)
         ) {
           return response;
         }
@@ -438,10 +815,14 @@ export function createInstrumentedFetch(
 
       return response;
     } catch (err: any) {
-      const elapsedMs = Math.max(0, nowFn() - startMs);
+      const endMs = nowFn();
+      const elapsedMs = Math.max(0, endMs - startMs);
       if (url.includes('/wacalls/') || url.includes('/realtime/v1')) {
         throw err;
       }
+
+      const retryScopeActive =
+        url.includes('supabase.co') && retryScopeCheck(method, url);
 
       const abortClass = classifyFetchAbort({
         error: err,
@@ -455,7 +836,28 @@ export function createInstrumentedFetch(
         throw err;
       }
 
+      const isReadOnlyMethod = method === 'GET' || method === 'HEAD';
+      const isBrowserOffline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+      const spannedWakeOrTransition = Boolean(
+        options.wakeTracker?.didRequestSpanTransition(startMs, endMs)
+      );
+
       if (abortClass.isTimeout) {
+        // 1. Intermediate Supabase retry attempt: customFetch has remaining retries and is actively retrying.
+        // Never emit a premature HTTP_TIMEOUT on attempt 1/2 before customFetch exhausts its retry budget.
+        if (retryScopeActive) {
+          options.onTransientNetworkAnomaly?.(endMs);
+          throw err;
+        }
+
+        // 2. Pre-sleep in-flight GET/HEAD request aborting upon laptop wake-from-sleep / network transition
+        // or while browser is offline: suppress false HIGH HTTP_TIMEOUT crisis alert.
+        if (isReadOnlyMethod && (spannedWakeOrTransition || isBrowserOffline)) {
+          options.onTransientNetworkAnomaly?.(endMs);
+          throw err;
+        }
+
         const subsystem = inferSubsystem({
           message: `HTTP_TIMEOUT ${err?.message || ''}`,
           url,
@@ -486,10 +888,17 @@ export function createInstrumentedFetch(
       }
 
       const isTransientNet =
-        isTransientNetworkFetchMessage(err?.message) ||
-        (typeof navigator !== 'undefined' && navigator.onLine === false);
+        isTransientNetworkFetchMessage(err?.message) || isBrowserOffline;
       if (isTransientNet) {
-        options.onTransientNetworkAnomaly?.(nowFn());
+        options.onTransientNetworkAnomaly?.(endMs);
+      }
+
+      // Skip intermediate Supabase retry attempts and read-only wake/offline network transitions
+      if (
+        isTransientNet &&
+        (retryScopeActive || (isReadOnlyMethod && (spannedWakeOrTransition || isBrowserOffline)))
+      ) {
+        throw err;
       }
 
       const subsystem = inferSubsystem({

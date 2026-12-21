@@ -23,9 +23,24 @@ import {
   extractLogItemTenantId,
   isLogItemAllowedForTenant,
   isActiveBeaconErrorLog,
-  DEFAULT_LIVE_LOOKBACK_MINUTES
+  DEFAULT_LIVE_LOOKBACK_MINUTES,
+  createWakeAndNetworkTransitionTracker,
+  createRealtimeChannelErrorTracker,
+  createProfilePictureNegativeCache,
+  buildProfilePictureCacheKey,
+  DEFAULT_PROFILE_PICTURE_NEGATIVE_TTL_MS
 } from './fetchInterceptorCore.ts';
-import type { ClassifyFetchAbortInput, InspectApiJsonResult } from './fetchInterceptorCore.ts';
+import type {
+  ClassifyFetchAbortInput,
+  InspectApiJsonResult,
+  WakeAndNetworkTransitionTracker,
+  WakeTransitionTrackerOptions,
+  WakeTransitionReason,
+  RealtimeChannelErrorTracker,
+  RealtimeFailureCheckInput,
+  RealtimeFailureDecision,
+  ProfilePictureNegativeCache
+} from './fetchInterceptorCore.ts';
 import {
   buildEngineAuthHeaders,
   getRegisteredTenantContext,
@@ -50,9 +65,32 @@ export {
   extractLogItemTenantId,
   isLogItemAllowedForTenant,
   isActiveBeaconErrorLog,
-  DEFAULT_LIVE_LOOKBACK_MINUTES
+  DEFAULT_LIVE_LOOKBACK_MINUTES,
+  createWakeAndNetworkTransitionTracker,
+  createRealtimeChannelErrorTracker,
+  createProfilePictureNegativeCache,
+  buildProfilePictureCacheKey,
+  DEFAULT_PROFILE_PICTURE_NEGATIVE_TTL_MS
 };
-export type { ClassifyFetchAbortInput, InspectApiJsonResult };
+export type {
+  ClassifyFetchAbortInput,
+  InspectApiJsonResult,
+  WakeAndNetworkTransitionTracker,
+  WakeTransitionTrackerOptions,
+  WakeTransitionReason,
+  RealtimeChannelErrorTracker,
+  RealtimeFailureCheckInput,
+  RealtimeFailureDecision,
+  ProfilePictureNegativeCache
+};
+
+export const globalWakeTransitionTracker = createWakeAndNetworkTransitionTracker();
+export const globalRealtimeChannelErrorTracker = createRealtimeChannelErrorTracker(3);
+export const globalProfilePictureNegativeCache = createProfilePictureNegativeCache();
+
+export function isInWakeOrNetworkGraceWindow(nowMs?: number): boolean {
+  return globalWakeTransitionTracker.isInGraceWindow(nowMs);
+}
 
 export const ALPHA_HOMOLOG_INSTANCES = new Set([
   'cc4efe36-f391-4b3d-a24c-ddcd8a293cf6', // FoodNext
@@ -139,6 +177,12 @@ export function initDevTelemetryBus(): void {
   if (typeof window === 'undefined' || isBusInitialized) return;
   isBusInitialized = true;
 
+  // 0. Start global OS wake-from-sleep & network-transition tracker (2s heartbeat + 10s grace)
+  globalWakeTransitionTracker.start(
+    window,
+    typeof document !== 'undefined' ? document : undefined
+  );
+
   // 1. Unified Fetch Interceptor
   if (typeof window.fetch === 'function') {
     const nativeFetch = window.fetch.bind(window);
@@ -149,6 +193,7 @@ export function initDevTelemetryBus(): void {
         reportTelemetryEvent(ev);
       },
       {
+        wakeTracker: globalWakeTransitionTracker,
         onTransientNetworkAnomaly: (ts) => {
           lastNetworkAnomalyAt = ts;
         }

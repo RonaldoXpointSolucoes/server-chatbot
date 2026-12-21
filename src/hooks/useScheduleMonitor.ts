@@ -1,33 +1,52 @@
 import { useEffect, useRef } from 'react';
 import { useChatStore } from '../store/chatStore';
-import { supabase } from '../services/supabase';
+import { supabase, formatDetailedSupabaseError } from '../services/supabase';
 import { sendTextMessage } from '../services/whatsappEngine';
 import { isPttVoiceSchedule } from '../utils/scheduledAudioUtils.mjs';
 
+const SCHEDULED_MESSAGES_POLL_SELECT =
+  'id, tenant_id, instance_id, instance_name, conversation_id, contact_id, contact_name, contact_phone, chat_jid, message_text, media_url, media_type, media_name, scheduled_at, status, appointment_id';
+
 export function useScheduleMonitor() {
   const notifiedSet = useRef<Set<string>>(new Set());
+  const isPollingRef = useRef<boolean>(false);
   const isDispatchingScheduledRef = useRef<boolean>(false);
 
   // Motor de disparo automático de Mensagens Agendadas do WhatsApp (public.scheduled_messages)
   useEffect(() => {
+    let resumeTimeout: ReturnType<typeof setTimeout> | null = null;
+
     const processDueScheduledMessages = async () => {
-      if (isDispatchingScheduledRef.current) return;
+      if (isPollingRef.current || isDispatchingScheduledRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
       const tenantId = useChatStore.getState().tenantInfo?.id;
       if (!tenantId) return;
 
+      isPollingRef.current = true;
       isDispatchingScheduledRef.current = true;
       try {
         const nowIso = new Date().toISOString();
         const { data: dueRows, error } = await supabase
           .from('scheduled_messages')
-          .select('*')
+          .select(SCHEDULED_MESSAGES_POLL_SELECT)
           .eq('tenant_id', tenantId)
           .eq('status', 'pending')
           .lte('scheduled_at', nowIso)
           .order('scheduled_at', { ascending: true })
           .limit(10);
 
-        if (error || !dueRows || dueRows.length === 0) return;
+        if (error) {
+          const parsedErr = formatDetailedSupabaseError(error);
+          if (!parsedErr.shouldSkip) {
+            console.warn('[useScheduleMonitor] Erro PostgREST ao consultar fila agendada:', parsedErr.formatted);
+          } else {
+            console.debug('[useScheduleMonitor] Oscilação transitória ignorada na consulta de agendamentos:', parsedErr.formatted);
+          }
+          return;
+        }
+        if (!dueRows || dueRows.length === 0) return;
 
         for (const row of dueRows) {
           const { data: claimed } = await supabase
@@ -38,7 +57,7 @@ export function useScheduleMonitor() {
             })
             .eq('id', row.id)
             .eq('status', 'pending')
-            .select('*')
+            .select(SCHEDULED_MESSAGES_POLL_SELECT)
             .maybeSingle();
 
           if (!claimed) continue;
@@ -49,7 +68,7 @@ export function useScheduleMonitor() {
             const matchingContact = store.contacts.find(
               (c) =>
                 c.id === targetConvId ||
-                c.contact_id === claimed.contact_id ||
+                (c as any).contact_id === claimed.contact_id ||
                 (claimed.contact_phone && c.phone?.replace(/\D/g, '') === String(claimed.contact_phone).replace(/\D/g, ''))
             );
 
@@ -230,8 +249,14 @@ export function useScheduleMonitor() {
           }
         }
       } catch (err) {
-        console.warn('[useScheduleMonitor] Aviso ao verificar fila de mensagens agendadas:', err);
+        const parsedErr = formatDetailedSupabaseError(err);
+        if (!parsedErr.shouldSkip) {
+          console.warn('[useScheduleMonitor] Aviso ao verificar fila de mensagens agendadas:', parsedErr.formatted);
+        } else {
+          console.debug('[useScheduleMonitor] Retomada pós-oscilação na fila agendada:', parsedErr.formatted);
+        }
       } finally {
+        isPollingRef.current = false;
         isDispatchingScheduledRef.current = false;
       }
     };
@@ -241,11 +266,26 @@ export function useScheduleMonitor() {
     const handleTrigger = () => {
       processDueScheduledMessages();
     };
+    const scheduleResumeCheck = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (resumeTimeout) clearTimeout(resumeTimeout);
+      resumeTimeout = setTimeout(() => {
+        resumeTimeout = null;
+        processDueScheduledMessages();
+      }, 2500);
+    };
+
     window.addEventListener('scheduled-messages-trigger-check', handleTrigger);
+    window.addEventListener('online', scheduleResumeCheck);
+    document.addEventListener('visibilitychange', scheduleResumeCheck);
     return () => {
       clearInterval(timer);
       clearTimeout(initialTimeout);
+      if (resumeTimeout) clearTimeout(resumeTimeout);
       window.removeEventListener('scheduled-messages-trigger-check', handleTrigger);
+      window.removeEventListener('online', scheduleResumeCheck);
+      document.removeEventListener('visibilitychange', scheduleResumeCheck);
     };
   }, []);
 

@@ -225,8 +225,15 @@ const HARMLESS_NOISE_PATTERNS: readonly RegExp[] = [
   /\[ChatDashboard\]\s*(?:activeChannelFilter|selectedChannelFilters)\b[\s\S]*Resetando filtros/i,
   /\[chatStore\]\s*Filtro de canal órfão de outro tenant detectado/i,
   /\[Supabase Cloud\]\s*Oscilação de rede detectada no servidor Supabase \(Auth Refresh\)\. Auto-recuperando/i,
-  /\[Realtime Aux Channel\]\s*Canal secundário[\s\S]*permanece 100% ativo/i
+  /\[Realtime Aux Channel\]\s*Canal secundário[\s\S]*permanece 100% ativo/i,
+
+  // 10. Normal WhatsApp contact avatar/status privacy rejections (legacy persisted rows) & single-blip Realtime auto-reconnect notices
+  /Erro no método socket ["'](?:profilePictureUrl|fetchStatus)["'][\s\S]*\b(?:not-authorized|not authorized|item-not-found|item_not_found|forbidden|bad-request|no-profile-picture)\b/i,
+  /\[Realtime (?:Labels Channel|Inbox Broadcast|Main Channel)\][\s\S]*(?:CHANNEL_ERROR|TIMED_OUT)[\s\S]*(?:Reconectando em|Auto-reparo iniciado|permanecem 100% ativos)/i
 ];
+
+const PROFILE_PICTURE_PRIVACY_NOISE_RE =
+  /Erro no método socket ["'](?:profilePictureUrl|fetchStatus)["'][\s\S]*\b(?:not-authorized|not authorized|item-not-found|item_not_found|forbidden|bad-request|no-profile-picture)\b/i;
 
 export interface NoiseCheckInput {
   message?: string | null;
@@ -250,12 +257,25 @@ export function shouldSuppressTelemetryNoise(input: NoiseCheckInput | string): b
 
   if (!msg && !code) return true;
 
+  const upperCode = code.toUpperCase();
+
+  // Allow legacy persisted profilePictureUrl privacy rows (even when tagged WABIZ_XMPP_FORBIDDEN)
+  // to be suppressed without EVER suppressing WABIZ_FORBIDDEN_NON_BUSINESS or other WABIZ_* errors.
+  if (
+    upperCode !== 'WABIZ_FORBIDDEN_NON_BUSINESS' &&
+    PROFILE_PICTURE_PRIVACY_NOISE_RE.test(msg)
+  ) {
+    return true;
+  }
+
   // Never suppress explicit structured business/security/schema error codes
-  // (allow REALTIME_AUX_* self-healing secondary-channel notices to be checked against HARMLESS_NOISE_PATTERNS)
+  // (allow REALTIME_AUX_* and legacy single-blip REALTIME_{LABELS,INBOX,MAIN}_{CHANNEL_ERROR,TIMED_OUT}
+  // to be evaluated against the strict anchored auto-repair patterns in HARMLESS_NOISE_PATTERNS,
+  // while REALTIME_PERSISTENT_* and all other REALTIME_* codes immediately return false)
   if (
     code &&
-    /^(?:WABIZ_|PGRST(?:204|301|[45]\d\d)|42703|42501|23503|23505|HTTP_TIMEOUT|SUPABASE_RLS|COMPANY_SETTINGS|BAILEYS_|GASTROFOOD_|PIX_|PDV_|REALTIME_(?!AUX_))/.test(
-      code.toUpperCase()
+    /^(?:WABIZ_|PGRST(?:204|301|[45]\d\d)|42703|42501|23503|23505|HTTP_TIMEOUT|SUPABASE_RLS|COMPANY_SETTINGS|BAILEYS_|GASTROFOOD_|PIX_|PDV_|REALTIME_(?!AUX_|(?:LABELS|INBOX|MAIN)_(?:CHANNEL_ERROR|TIMED_OUT)$))/.test(
+      upperCode
     )
   ) {
     return false;

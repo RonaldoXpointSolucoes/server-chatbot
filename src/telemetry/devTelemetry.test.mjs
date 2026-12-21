@@ -23,8 +23,16 @@ import {
   isLogItemAllowedForTenant,
   resolveEngineApiKeyHeaderPair,
   isActiveBeaconErrorLog,
-  DEFAULT_LIVE_LOOKBACK_MINUTES
+  DEFAULT_LIVE_LOOKBACK_MINUTES,
+  createWakeAndNetworkTransitionTracker,
+  createRealtimeChannelErrorTracker,
+  createProfilePictureNegativeCache,
+  DEFAULT_PROFILE_PICTURE_NEGATIVE_TTL_MS
 } from './fetchInterceptorCore.ts';
+import {
+  enterSupabaseRetryScope,
+  exitSupabaseRetryScope
+} from '../utils/devLoggerNetworkFilter.mjs';
 import {
   formatSingleDiagnosticBlock,
   formatBulkDiagnosticReport,
@@ -1338,4 +1346,435 @@ test('floating red beacon & Personal WhatsApp catalog responses: { skipped: true
     }),
     true
   );
+});
+
+test('RealtimeChannelErrorTracker: tolerates 1st & 2nd transient CHANNEL_ERROR/TIMED_OUT blips, resets on SUBSCRIBED, suppresses during offline/hidden/wake-grace, and emits REALTIME_PERSISTENT_CHANNEL_ERROR on >=3 active failures', () => {
+  const tracker = createRealtimeChannelErrorTracker(3);
+  const tenantId = '8b1e427b-2321-4ea7-9d7e-90f7d5cbad21';
+
+  // Simulate simultaneous 13ms wake burst across all 3 channels (1st blip) -> 0 warnings emitted
+  for (const [key, label, topic] of [
+    [`inbox:${tenantId}`, 'Realtime Inbox Broadcast', `tenant:${tenantId}:inbox`],
+    [`main:${tenantId}`, 'Realtime Main Channel', `realtime_chat_${tenantId}`],
+    [`labels:${tenantId}`, 'Realtime Labels Channel', `realtime_labels_${tenantId}`]
+  ]) {
+    const firstBlip = tracker.recordFailure({
+      channelKey: key,
+      channelLabel: label,
+      topicName: topic,
+      status: 'CHANNEL_ERROR',
+      tenantId,
+      isOnline: true,
+      visibilityState: 'visible',
+      isInWakeGrace: false
+    });
+    assert.equal(firstBlip.consecutiveErrors, 1);
+    assert.equal(firstBlip.shouldEmit, false);
+  }
+
+  // 2nd transient blip on main channel -> still silent (console.debug only)
+  const secondMain = tracker.recordFailure({
+    channelKey: `main:${tenantId}`,
+    channelLabel: 'Realtime Main Channel',
+    topicName: `realtime_chat_${tenantId}`,
+    status: 'TIMED_OUT',
+    tenantId,
+    isOnline: true,
+    visibilityState: 'visible',
+    isInWakeGrace: false
+  });
+  assert.equal(secondMain.consecutiveErrors, 2);
+  assert.equal(secondMain.shouldEmit, false);
+
+  // Auto-reconnect succeeds (SUBSCRIBED) 4-5s later -> resets consecutiveErrors to 0!
+  tracker.recordSubscribed(`main:${tenantId}`);
+  assert.equal(tracker.getConsecutiveErrors(`main:${tenantId}`), 0);
+
+  const afterResetBlip = tracker.recordFailure({
+    channelKey: `main:${tenantId}`,
+    channelLabel: 'Realtime Main Channel',
+    topicName: `realtime_chat_${tenantId}`,
+    status: 'CHANNEL_ERROR',
+    tenantId,
+    isOnline: true,
+    visibilityState: 'visible',
+    isInWakeGrace: false
+  });
+  assert.equal(afterResetBlip.consecutiveErrors, 1);
+  assert.equal(afterResetBlip.shouldEmit, false);
+
+  // Now simulate 2nd & 3rd consecutive failures while inside wake/network grace, hidden, or offline -> suppressed!
+  tracker.recordFailure({
+    channelKey: `main:${tenantId}`,
+    channelLabel: 'Realtime Main Channel',
+    topicName: `realtime_chat_${tenantId}`,
+    status: 'CHANNEL_ERROR',
+    tenantId,
+    isOnline: true,
+    visibilityState: 'visible',
+    isInWakeGrace: false
+  }); // count = 2
+
+  const thirdInWakeGrace = tracker.recordFailure({
+    channelKey: `main:${tenantId}`,
+    channelLabel: 'Realtime Main Channel',
+    topicName: `realtime_chat_${tenantId}`,
+    status: 'CHANNEL_ERROR',
+    tenantId,
+    isOnline: true,
+    visibilityState: 'visible',
+    isInWakeGrace: true
+  });
+  assert.equal(thirdInWakeGrace.consecutiveErrors, 3);
+  assert.equal(thirdInWakeGrace.shouldEmit, false, 'Must NOT emit during wake/network transition grace');
+
+  const fourthWhileHidden = tracker.recordFailure({
+    channelKey: `main:${tenantId}`,
+    channelLabel: 'Realtime Main Channel',
+    topicName: `realtime_chat_${tenantId}`,
+    status: 'CHANNEL_ERROR',
+    tenantId,
+    isOnline: true,
+    visibilityState: 'hidden',
+    isInWakeGrace: false
+  });
+  assert.equal(fourthWhileHidden.shouldEmit, false, 'Must NOT emit while tab is hidden');
+
+  const whileOffline = tracker.recordFailure({
+    channelKey: `main:${tenantId}`,
+    channelLabel: 'Realtime Main Channel',
+    topicName: `realtime_chat_${tenantId}`,
+    status: 'CHANNEL_ERROR',
+    tenantId,
+    isOnline: false,
+    visibilityState: 'visible',
+    isInWakeGrace: false
+  });
+  assert.equal(whileOffline.shouldEmit, false, 'Must NOT emit while navigator.onLine is false');
+
+  // Genuine persistent failure (>=3) while online, tab visible, and outside wake grace -> MUST emit REALTIME_PERSISTENT_CHANNEL_ERROR!
+  const persistentActive = tracker.recordFailure({
+    channelKey: `main:${tenantId}`,
+    channelLabel: 'Realtime Main Channel',
+    topicName: `realtime_chat_${tenantId}`,
+    status: 'CHANNEL_ERROR',
+    tenantId,
+    isOnline: true,
+    visibilityState: 'visible',
+    isInWakeGrace: false
+  });
+  assert.equal(persistentActive.shouldEmit, true);
+  assert.equal(persistentActive.telemetryEvent.level, 'warn');
+  assert.equal(persistentActive.telemetryEvent.code, 'REALTIME_PERSISTENT_CHANNEL_ERROR');
+  assert.equal(persistentActive.telemetryEvent.subsystem, 'REALTIME');
+  assert.equal(
+    shouldSuppressTelemetryNoise({
+      message: persistentActive.telemetryEvent.message,
+      code: persistentActive.telemetryEvent.code,
+      level: 'warn',
+      subsystem: 'REALTIME'
+    }),
+    false,
+    'REALTIME_PERSISTENT_CHANNEL_ERROR must NEVER be suppressed by noisePolicy'
+  );
+});
+
+test('Supabase retry scope + WakeAndNetworkTransitionTracker: suppresses intermediate 8002ms scheduled_messages abort & laptop sleep clock-jump aborts while alerting on genuine active-session HTTP_TIMEOUT', async () => {
+  let clock = 50_000;
+  const wakeTracker = createWakeAndNetworkTransitionTracker({
+    now: () => clock,
+    heartbeatIntervalMs: 2000,
+    clockJumpThresholdMs: 5000,
+    graceWindowMs: 10000
+  });
+  wakeTracker.start({}, {});
+  try {
+    const captured = [];
+    const scheduledUrl =
+      'https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/scheduled_messages?select=id%2Cstatus&tenant_id=eq.8b1e427b&status=eq.pending&scheduled_at=lte.2026-12-21T12%3A16%3A19.000Z';
+
+    let attemptCounter = 0;
+    const baseFetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === scheduledUrl) {
+        attemptCounter++;
+        if (attemptCounter === 1) {
+          // Normal 2s ticks during active 8002ms intermediate attempt 1
+          clock += 2000;
+          wakeTracker.tick(clock);
+          clock += 2000;
+          wakeTracker.tick(clock);
+          clock += 2000;
+          wakeTracker.tick(clock);
+          clock += 2002;
+          wakeTracker.tick(clock);
+          throw new DOMException('signal is aborted without reason', 'AbortError');
+        }
+        if (attemptCounter === 2) {
+          clock += 120;
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+      }
+
+      if (url.includes('/sleep-inflight-get')) {
+        // Laptop goes to sleep for 4 minutes WITHOUT 2s heartbeat firing!
+        clock += 240_000;
+        throw new DOMException('signal is aborted without reason', 'AbortError');
+      }
+
+      if (url.includes('/genuine-final-timeout')) {
+        // Active session: 2s heartbeat ticks normally every 2000ms (NO clock jump!)
+        for (let i = 0; i < 4; i++) {
+          clock += 2000;
+          wakeTracker.tick(clock);
+        }
+        clock += 2;
+        throw new DOMException('signal is aborted without reason', 'AbortError');
+      }
+
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    const instrumented = createInstrumentedFetch(baseFetch, (ev) => captured.push(ev), {
+      now: () => clock,
+      wakeTracker
+    });
+
+    // 1. Intermediate attempt 1 inside enterSupabaseRetryScope aborts at 8002ms, attempt 2 succeeds -> 0 alerts!
+    enterSupabaseRetryScope('GET', scheduledUrl);
+    try {
+      await assert.rejects(() => instrumented(scheduledUrl, { method: 'GET' }), /aborted/i);
+    } finally {
+      exitSupabaseRetryScope('GET', scheduledUrl);
+    }
+    assert.equal(
+      captured.length,
+      0,
+      'Intermediate 8002ms timeout inside active Supabase retry scope must NOT emit premature HTTP_TIMEOUT'
+    );
+
+    const retryRes = await instrumented(scheduledUrl, { method: 'GET' });
+    assert.equal(retryRes.status, 200);
+    assert.equal(captured.length, 0);
+
+    // 2. Pre-sleep in-flight GET aborts upon laptop wake-up (240s wall-clock jump > 5000ms) -> 0 alerts!
+    // Notice baseFetch throws BEFORE any manual wakeTracker.tick(), testing synchronous clock-jump detection!
+    await assert.rejects(
+      () =>
+        instrumented('https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/sleep-inflight-get', {
+          method: 'GET'
+        }),
+      /aborted/i
+    );
+    assert.equal(
+      captured.length,
+      0,
+      'Pre-sleep in-flight GET aborting on laptop wake-up clock jump must NOT fire false HIGH HTTP_TIMEOUT'
+    );
+    assert.equal(wakeTracker.isInGraceWindow(clock), true);
+    for (const offset of [2000, 4000, 6000, 8000]) {
+      wakeTracker.tick(clock + offset);
+    }
+    assert.equal(wakeTracker.isInGraceWindow(clock + 9999), true);
+    wakeTracker.tick(clock + 10000);
+    assert.equal(wakeTracker.isInGraceWindow(clock + 10001), false);
+
+    // Advance past 10s wake grace window with normal 2s ticks
+    clock += 12000;
+    wakeTracker.tick(clock);
+
+    // 3. visibilitychange -> visible / online grants 10s grace window
+    wakeTracker.recordTransition('visibility_visible', clock);
+    wakeTracker.tick(clock + 2000);
+    wakeTracker.tick(clock + 4000);
+    assert.equal(wakeTracker.isInGraceWindow(clock + 5000), true);
+    wakeTracker.tick(clock + 6000);
+    wakeTracker.tick(clock + 8000);
+    wakeTracker.tick(clock + 10000);
+    assert.equal(wakeTracker.isInGraceWindow(clock + 10001), false);
+
+    // Advance past grace window with normal 2s ticks for active-session test
+    for (let step = 1; step <= 6; step++) {
+      clock += 2000;
+      wakeTracker.tick(clock);
+    }
+
+    // 4. Genuine active-session final GET timeout (outside retry scope & outside wake grace) MUST still alert!
+    await assert.rejects(
+      () =>
+        instrumented('https://yzbxsxabzncdzuxvlppt.supabase.co/rest/v1/genuine-final-timeout', {
+          method: 'GET'
+        }),
+      /aborted/i
+    );
+    assert.equal(captured.length, 1, 'Genuine active-session final HTTP_TIMEOUT must STILL alert');
+    assert.equal(captured[0].code, 'HTTP_TIMEOUT');
+    assert.equal(captured[0].severity, 'high');
+    assert.equal(captured[0].requiresAction, true);
+  } finally {
+    wakeTracker.stop();
+  }
+});
+
+test('ProfilePictureNegativeCache: caches null/empty profilePictureUrl results per instanceId:jid for 30 minutes and poller guards visibility/online', () => {
+  assert.equal(DEFAULT_PROFILE_PICTURE_NEGATIVE_TTL_MS, 30 * 60 * 1000);
+
+  let nowMs = 1_000_000;
+  const cache = createProfilePictureNegativeCache({
+    now: () => nowMs
+  });
+  const instA = '9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8';
+  const instB = 'cc4efe36-f391-4b3d-a24c-ddcd8a293cf6';
+  const jidNoPhoto = '5511988887777@s.whatsapp.net';
+
+  assert.equal(cache.isCachedEmpty(instA, jidNoPhoto), false);
+  cache.markEmpty(instA, jidNoPhoto);
+
+  // 8 repeat lookups across 9 minutes hit in-memory negative cache without re-querying /invoke
+  for (let minute = 1; minute <= 9; minute++) {
+    nowMs = 1_000_000 + minute * 60 * 1000;
+    assert.equal(cache.isCachedEmpty(instA, jidNoPhoto), true);
+    assert.equal(cache.isCachedEmpty(instA, '  5511988887777@S.WHATSAPP.NET '), true);
+  }
+
+  // Different instance is isolated
+  assert.equal(cache.isCachedEmpty(instB, jidNoPhoto), false);
+
+  // Still cached at 29m59s, expires cleanly at 30m00s
+  nowMs = 1_000_000 + 30 * 60 * 1000 - 1;
+  assert.equal(cache.isCachedEmpty(instA, jidNoPhoto), true);
+  nowMs = 1_000_000 + 30 * 60 * 1000;
+  assert.equal(cache.isCachedEmpty(instA, jidNoPhoto), false);
+
+  // Structural checks on useScheduleMonitor.ts and chatStore.ts
+  const scheduleMonitorSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/hooks/useScheduleMonitor.ts'),
+    'utf8'
+  );
+  assert.ok(
+    scheduleMonitorSrc.includes("document.visibilityState === 'hidden'") &&
+      scheduleMonitorSrc.includes('navigator.onLine === false') &&
+      scheduleMonitorSrc.includes('isPollingRef') &&
+      scheduleMonitorSrc.includes('SCHEDULED_MESSAGES_POLL_SELECT') &&
+      !scheduleMonitorSrc.includes(".select('*')"),
+    'useScheduleMonitor.ts must skip hidden/offline polls, guard overlapping polls with isPollingRef, and select explicit columns'
+  );
+
+  const chatStoreSrc = fs.readFileSync(path.join(repoRoot, 'src/store/chatStore.ts'), 'utf8');
+  assert.ok(
+    chatStoreSrc.includes('globalProfilePictureNegativeCache.isCachedEmpty') &&
+      chatStoreSrc.includes('globalProfilePictureNegativeCache.markEmpty') &&
+      chatStoreSrc.includes('globalRealtimeChannelErrorTracker.recordFailure') &&
+      chatStoreSrc.includes('globalRealtimeChannelErrorTracker.recordSubscribed'),
+    'chatStore.ts must wire globalProfilePictureNegativeCache and globalRealtimeChannelErrorTracker'
+  );
+});
+
+test('noisePolicy: suppresses legacy persisted profilePictureUrl privacy rows and single-blip auto-healing Realtime notices without hiding real WABIZ or persistent Realtime errors', () => {
+  const legacyPersistedNoise = [
+    {
+      message:
+        '[API Gateway / Invoke] Erro no método socket "profilePictureUrl" para instância 9ab9d8fa-d8d8-4d2f-9ad6-a56a21f311b8: not-authorized',
+      code: 'WABIZ_XMPP_FORBIDDEN',
+      level: 'error',
+      subsystem: 'BAILEYS_XMPP'
+    },
+    {
+      message:
+        '[WABIZ_XMPP_FORBIDDEN] POST /api/v1/instances/9ab9d8fa/invoke: Erro no método socket "profilePictureUrl" para instância 9ab9d8fa: item-not-found',
+      code: 'WABIZ_XMPP_FORBIDDEN',
+      level: 'error',
+      subsystem: 'BAILEYS_XMPP'
+    },
+    {
+      message: 'Erro no método socket "profilePictureUrl": forbidden',
+      level: 'error',
+      subsystem: 'BAILEYS_XMPP'
+    },
+    {
+      message:
+        '[Realtime Labels Channel] Canal isolado tenant_labels retornou CHANNEL_ERROR (notas CRM, agendamentos e mensagens permanecem 100% ativos).',
+      code: 'REALTIME_LABELS_CHANNEL_ERROR',
+      level: 'warn',
+      subsystem: 'REALTIME'
+    },
+    {
+      message:
+        '[Realtime Inbox Broadcast] Canal tenant:8b1e427b:inbox retornou CHANNEL_ERROR. Reconectando em 4s...',
+      code: 'REALTIME_INBOX_CHANNEL_ERROR',
+      level: 'warn',
+      subsystem: 'REALTIME'
+    },
+    {
+      message:
+        '[Realtime Main Channel] Canal realtime_chat_8b1e427b em estado CHANNEL_ERROR. Auto-reparo iniciado em 5s...',
+      code: 'REALTIME_MAIN_CHANNEL_ERROR',
+      level: 'warn',
+      subsystem: 'REALTIME'
+    }
+  ];
+
+  for (const row of legacyPersistedNoise) {
+    assert.equal(
+      shouldSuppressTelemetryNoise(row),
+      true,
+      `Expected legacy noise row to be suppressed: "${row.message}"`
+    );
+    assert.equal(
+      isActiveBeaconErrorLog({
+        type: row.level,
+        code: row.code,
+        subsystem: row.subsystem,
+        message: row.message,
+        timestamp: new Date().toISOString()
+      }),
+      false,
+      `Expected legacy noise row NOT to light up red beacon: "${row.message}"`
+    );
+  }
+
+  // Must NEVER suppress non-profilePictureUrl WABIZ_XMPP_FORBIDDEN, WABIZ_FORBIDDEN_NON_BUSINESS,
+  // REALTIME_PERSISTENT_CHANNEL_ERROR, or bare CHANNEL_ERROR without auto-repair suffix!
+  const realErrorsMustRemainVisible = [
+    {
+      message:
+        '[API Gateway / Invoke] Erro no método socket "updateBusinessProfile" para instância 9ab9d8fa: forbidden',
+      code: 'WABIZ_XMPP_FORBIDDEN',
+      level: 'error',
+      subsystem: 'BAILEYS_XMPP'
+    },
+    {
+      message: '[WABIZ_FORBIDDEN_NON_BUSINESS] updateBusinessProfile failed: forbidden',
+      code: 'WABIZ_FORBIDDEN_NON_BUSINESS',
+      level: 'error',
+      subsystem: 'BAILEYS_XMPP'
+    },
+    {
+      message:
+        '[Realtime Main Channel] Canal realtime_chat_8b1e427b acumulou 3 falhas consecutivas (CHANNEL_ERROR). Auto-reparo em execução...',
+      code: 'REALTIME_PERSISTENT_CHANNEL_ERROR',
+      level: 'warn',
+      subsystem: 'REALTIME'
+    },
+    {
+      message: 'Canal realtime_labels retornou CHANNEL_ERROR',
+      code: 'REALTIME_LABELS_CHANNEL_ERROR',
+      level: 'warn',
+      subsystem: 'REALTIME'
+    }
+  ];
+
+  for (const realRow of realErrorsMustRemainVisible) {
+    assert.equal(
+      shouldSuppressTelemetryNoise(realRow),
+      false,
+      `Expected genuine error/warning NOT to be suppressed: "${realRow.message}"`
+    );
+  }
 });

@@ -39,7 +39,15 @@ import {
   persistCompanySettingsPatch,
   persistCompanyColumnsUpdate
 } from '../telemetry/supabaseGuard';
-import { reportTelemetryEvent } from '../telemetry/devTelemetryBus';
+import {
+  reportTelemetryEvent,
+  globalWakeTransitionTracker,
+  globalRealtimeChannelErrorTracker,
+  globalProfilePictureNegativeCache,
+  buildProfilePictureCacheKey
+} from '../telemetry/devTelemetryBus';
+
+const inFlightProfilePictureKeys = new Set<string>();
 
 let isGlobalAiToggleInFlight = false;
 
@@ -5866,6 +5874,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   fetchContactPicture: async (contactId, jid, instanceName) => {
+    const cleanJid = typeof jid === 'string' ? jid.trim() : '';
+    if (!cleanJid) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
     const state = get();
     const now = Date.now();
     const lastFetch = state.pictureFetchLocks[contactId];
@@ -5873,7 +5885,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // Bloqueia e impede um novo fetch se tiver ocorrido nos últimos 60 minutos (3600000ms)
     // Isso evita o loop infinito de tentar puxar um avatar que realmente não existe ou a engine não conseguiu
     if (lastFetch && (now - lastFetch) < 3600000) {
-      console.log(`[Anti-Spam/Loop] Fetch picture para ${jid} (${contactId}) ignorado. Último sync foi há menos de 1h.`);
+      console.debug(`[Anti-Spam/Loop] Fetch picture para ${cleanJid} (${contactId}) ignorado. Último sync foi há menos de 1h.`);
       return;
     }
 
@@ -5884,89 +5896,121 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return; // Previne requisições 400 previsiveis caso o socket esteja offline
     }
 
+    // Cache negativo em memória por 30 minutos (instanceId:jid) para contatos sem foto pública ou privacidade restrita
+    if (globalProfilePictureNegativeCache.isCachedEmpty(resolvedInstanceId, cleanJid, Date.now())) {
+      return;
+    }
+
+    const picCacheKey = buildProfilePictureCacheKey(resolvedInstanceId, cleanJid);
+    if (inFlightProfilePictureKeys.has(picCacheKey)) {
+      return;
+    }
+
     // Atualiza o lock provisoriamente
     set((s) => ({ pictureFetchLocks: { ...s.pictureFetchLocks, [contactId]: now } }));
+    inFlightProfilePictureKeys.add(picCacheKey);
 
-    const maxRetries = 3;
+    const maxRetries = 2;
     let success = false;
     let isNetworkError = false;
 
-    for (let attempt = 0; attempt < maxRetries; attempt++) {
-      let timeoutId: any = null;
-      try {
-        const apiKey = await getOrFetchApiKey(resolvedInstanceId);
-        const { getInstanceApiUrl } = await import('../services/whatsappEngine');
-        const API_URL = getInstanceApiUrl(resolvedInstanceId);
+    try {
+      for (let attempt = 0; attempt < maxRetries; attempt++) {
+        let timeoutId: any = null;
+        try {
+          const apiKey = await getOrFetchApiKey(resolvedInstanceId);
+          const { getInstanceApiUrl } = await import('../services/whatsappEngine');
+          const API_URL = getInstanceApiUrl(resolvedInstanceId);
 
-        const controller = new AbortController();
-        timeoutId = setTimeout(() => controller.abort(), 8000);
+          const controller = new AbortController();
+          timeoutId = setTimeout(() => controller.abort(), 8000);
 
-        const res = await fetch(`${API_URL}/api/v1/instances/${resolvedInstanceId}/invoke`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-tenant-id': state.tenantInfo.id, 'apikey': apiKey },
-          body: JSON.stringify({ method: 'profilePictureUrl', args: [jid, 'image'] }),
-          signal: controller.signal
-        });
-        clearTimeout(timeoutId);
+          const res = await fetch(`${API_URL}/api/v1/instances/${resolvedInstanceId}/invoke`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-tenant-id': state.tenantInfo.id, 'apikey': apiKey },
+            body: JSON.stringify({ method: 'profilePictureUrl', args: [cleanJid, 'image'] }),
+            signal: controller.signal
+          });
+          clearTimeout(timeoutId);
 
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}: ${res.statusText}`);
-        }
-
-        const data = await res.json();
-        if (data.ok && data.result) {
-          const baileysUrl = data.result;
-          let finalUrl = baileysUrl;
-
-          try {
-            // Tenta baixar a imagem diretamente para contornar expirações futuras (WhatsApp CDN expiry)
-            const imgRes = await fetch(baileysUrl);
-            if (imgRes.ok) {
-              const blob = await imgRes.blob();
-              const fileName = `avatars/${state.tenantInfo.id}/${contactId}-${Date.now()}.jpg`;
-
-              const { data: uploadData, error: uploadError } = await supabase.storage
-                .from('chat_media')
-                .upload(fileName, blob, { upsert: true, contentType: blob.type || 'image/jpeg' });
-
-              if (!uploadError && uploadData) {
-                const { data: publicUrlData } = supabase.storage.from('chat_media').getPublicUrl(fileName);
-                finalUrl = publicUrlData.publicUrl;
-              } else {
-                console.warn("[fetchContactPicture] Erro no upload para o Supabase Storage:", uploadError);
-              }
+          if (!res.ok) {
+            if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) {
+              globalProfilePictureNegativeCache.markEmpty(resolvedInstanceId, cleanJid, Date.now());
+              success = true;
+              isNetworkError = false;
+              break;
             }
-          } catch (dlErr) {
-            console.debug("[fetchContactPicture] Falha ao baixar a imagem CDN (possível CORS ou expiração). Usando URL original Baileys.", dlErr);
+            throw new Error(`HTTP ${res.status}: ${res.statusText}`);
           }
 
-          await supabase.from('contacts').update({ profile_picture_url: finalUrl }).eq('id', getRealContactId(contactId));
-          set((s) => ({
-            contacts: s.contacts.map(c => c.id === contactId ? { ...c, avatar: finalUrl } : c)
-          }));
-        }
-        success = true;
-        break; // Sucesso na requisição à engine
-      } catch (err: any) {
-        if (timeoutId) clearTimeout(timeoutId);
-        const isAbort = err?.name === 'AbortError';
-        const isFetchFail = err?.name === 'TypeError' || (err?.message && err.message.includes('Failed to fetch'));
-        isNetworkError = isAbort || isFetchFail;
+          const data = await res.json();
+          if (data?.ok && typeof data.result === 'string' && data.result.trim().length > 0) {
+            globalProfilePictureNegativeCache.clear(resolvedInstanceId, cleanJid);
+            const baileysUrl = data.result.trim();
+            let finalUrl = baileysUrl;
 
-        if (attempt < maxRetries - 1 && isNetworkError) {
-          const backoffDelay = 800 * Math.pow(2, attempt);
-          console.debug(`[fetchContactPicture] Instabilidade de rede ao obter avatar de ${jid} (tentativa ${attempt + 1}/${maxRetries}). Retentando em ${backoffDelay}ms...`);
-          await new Promise(r => setTimeout(r, backoffDelay));
-        } else {
-          if (isAbort) {
-            console.debug(`[fetchContactPicture] Requisição para ${jid} cancelada por timeout de 8s (contato sem avatar ou rede lenta).`);
-          } else if (isFetchFail) {
-            console.info(`[fetchContactPicture] Servidor temporariamente inacessível para avatar de ${jid} após ${attempt + 1} tentativas (rede instável). Fallback ativo.`);
+            try {
+              // Tenta baixar a imagem diretamente para contornar expirações futuras (WhatsApp CDN expiry)
+              const imgRes = await fetch(baileysUrl);
+              if (imgRes.ok) {
+                const blob = await imgRes.blob();
+                const fileName = `avatars/${state.tenantInfo.id}/${contactId}-${Date.now()}.jpg`;
+
+                const { data: uploadData, error: uploadError } = await supabase.storage
+                  .from('chat_media')
+                  .upload(fileName, blob, { upsert: true, contentType: blob.type || 'image/jpeg' });
+
+                if (!uploadError && uploadData) {
+                  const { data: publicUrlData } = supabase.storage.from('chat_media').getPublicUrl(fileName);
+                  finalUrl = publicUrlData.publicUrl;
+                } else {
+                  console.warn("[fetchContactPicture] Erro no upload para o Supabase Storage:", uploadError);
+                }
+              }
+            } catch (dlErr) {
+              console.debug("[fetchContactPicture] Falha ao baixar a imagem CDN (possível CORS ou expiração). Usando URL original Baileys.", dlErr);
+            }
+
+            await supabase.from('contacts').update({ profile_picture_url: finalUrl }).eq('id', getRealContactId(contactId));
+            set((s) => ({
+              contacts: s.contacts.map(c => c.id === contactId ? { ...c, avatar: finalUrl } : c)
+            }));
           } else {
-            console.debug(`[fetchContactPicture] Retorno sem avatar para ${jid}:`, err?.message || err);
+            // Contato sem foto de perfil pública ou privacidade restrita: armazena no cache negativo por 30 minutos
+            globalProfilePictureNegativeCache.markEmpty(resolvedInstanceId, cleanJid, Date.now());
+          }
+          success = true;
+          isNetworkError = false;
+          break; // Sucesso na requisição à engine
+        } catch (err: any) {
+          if (timeoutId) clearTimeout(timeoutId);
+          const isAbort = err?.name === 'AbortError';
+          const isFetchFail = err?.name === 'TypeError' || (err?.message && err.message.includes('Failed to fetch'));
+
+          if (isAbort) {
+            // Contato sem resposta de avatar dentro de 8s: registra no cache negativo por 30m sem martelar novas tentativas
+            globalProfilePictureNegativeCache.markEmpty(resolvedInstanceId, cleanJid, Date.now());
+            isNetworkError = false;
+            console.debug(`[fetchContactPicture] Requisição para ${cleanJid} cancelada por timeout de 8s (cache negativo 30m aplicado).`);
+            break;
+          }
+
+          isNetworkError = isFetchFail;
+
+          if (attempt < maxRetries - 1 && isFetchFail) {
+            const backoffDelay = 800 * Math.pow(2, attempt);
+            console.debug(`[fetchContactPicture] Instabilidade de rede ao obter avatar de ${cleanJid} (tentativa ${attempt + 1}/${maxRetries}). Retentando em ${backoffDelay}ms...`);
+            await new Promise(r => setTimeout(r, backoffDelay));
+          } else if (isFetchFail) {
+            console.info(`[fetchContactPicture] Servidor temporariamente inacessível para avatar de ${cleanJid} após ${attempt + 1} tentativas (rede instável). Fallback ativo.`);
+          } else {
+            globalProfilePictureNegativeCache.markEmpty(resolvedInstanceId, cleanJid, Date.now());
+            console.debug(`[fetchContactPicture] Retorno sem avatar para ${cleanJid}:`, err?.message || err);
           }
         }
       }
+    } finally {
+      inFlightProfilePictureKeys.delete(picCacheKey);
     }
 
     // Se falhou por erro de rede transitória, reduz o lock para 3 minutos em vez de 60 minutos
@@ -8744,6 +8788,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           if (missingDataContacts.length > 0) {
             // Processa em background para não travar a UI
             setTimeout(() => {
+              if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+              if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
               const storeState = get();
               missingDataContacts.forEach(c => {
                 const jid = c.whatsapp_jid || (c.phone ? `${c.phone}@s.whatsapp.net` : null);
@@ -10727,6 +10773,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const win = window as any;
       if (!win._realtimeCheckInterval) {
         win._realtimeCheckInterval = setInterval(() => {
+          if (window.navigator?.onLine === false) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
           const currentTenantId = get().tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
           if (!currentTenantId || currentTenantId === 'undefined' || currentTenantId === 'null' || !currentTenantId.trim()) {
             return;
@@ -10738,7 +10786,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           const isDeadSocket = !mCh || (mCh.state !== 'joined' && mCh.state !== 'joining') || !iCh || (iCh.state !== 'joined' && iCh.state !== 'joining');
 
           if (currentStatus === 'disconnected' || isDeadSocket) {
-            console.log('[Realtime Monitor] Detectado canal desconectado ou inativo. Forçando auto-reparo do realtime...');
+            console.debug('[Realtime Monitor] Detectado canal desconectado ou inativo. Forçando auto-reparo do realtime...');
             get().subscribeToNewMessages(true);
           }
         }, 10000); // Checa a cada 10 segundos para reconexão super rápida
@@ -10748,6 +10796,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         win._hasRealtimeListeners = true;
 
         const triggerRepair = () => {
+          if (window.navigator?.onLine === false) return;
           const currentTenantId = get().tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
           if (!currentTenantId || currentTenantId === 'undefined' || currentTenantId === 'null' || !currentTenantId.trim()) {
             return;
@@ -10758,20 +10807,42 @@ export const useChatStore = create<ChatState>((set, get) => ({
           const isDeadSocket = !mCh || (mCh.state !== 'joined' && mCh.state !== 'joining');
           // Se estiver offline ou se não houver canais saudáveis no cliente Supabase
           if (currentStatus === 'disconnected' || chs.length === 0 || isDeadSocket) {
-            console.log('[Realtime Window Events] Foco ou rede restabelecidos, mas Realtime inativo. Reparando...');
+            console.debug('[Realtime Window Events] Foco ou rede restabelecidos, mas Realtime inativo. Reparando...');
             get().subscribeToNewMessages(true);
           }
         };
 
         window.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible') {
+            globalWakeTransitionTracker.recordTransition('visibility_visible');
             triggerRepair();
           }
         });
-        window.addEventListener('online', triggerRepair);
+        window.addEventListener('online', () => {
+          globalWakeTransitionTracker.recordTransition('network_online');
+          triggerRepair();
+        });
         window.addEventListener('focus', triggerRepair);
       }
     }
+
+    const scheduleCoalescedRealtimeReconnect = (delayMs: number) => {
+      if (typeof window === 'undefined') return;
+      const win = window as any;
+      if (win._realtimeReconnectTimer) return;
+      win._realtimeReconnectTimer = setTimeout(() => {
+        win._realtimeReconnectTimer = null;
+        if (window.navigator?.onLine === false) return;
+        const curTenant =
+          get().tenantInfo?.id ||
+          localStorage.getItem('current_tenant_id') ||
+          sessionStorage.getItem('current_tenant_id');
+        if (!curTenant || curTenant === 'undefined' || curTenant === 'null' || !curTenant.trim()) {
+          return;
+        }
+        get().subscribeToNewMessages(true);
+      }, delayMs);
+    };
 
     const inboxChannelName = `tenant:${tenantId}:inbox`;
     const channelName = `realtime_chat_${tenantId}`;
@@ -10783,6 +10854,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       if (typeof window !== 'undefined') {
         const win = window as any;
+        if (win._realtimeReconnectTimer) {
+          clearTimeout(win._realtimeReconnectTimer);
+          win._realtimeReconnectTimer = null;
+        }
         if (Array.isArray(win._realtimeAuxTimers)) {
           for (const t of win._realtimeAuxTimers) clearTimeout(t);
         }
@@ -11149,19 +11224,34 @@ export const useChatStore = create<ChatState>((set, get) => ({
         });
       })
       .subscribe((subStatus) => {
-        console.log('[Realtime Broadcast] Canal inbox status:', subStatus);
+        const wasIntentional = isIntentionalTeardown || Boolean((inboxChannel as any)?._intentionalTeardown);
+        if (wasIntentional && subStatus !== 'SUBSCRIBED') return;
+
+        if (subStatus === 'SUBSCRIBED') {
+          console.log('[Realtime Broadcast] Canal inbox status:', subStatus);
+          globalRealtimeChannelErrorTracker.recordSubscribed(`inbox:${tenantId}`);
+          return;
+        }
+
         if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT') {
-          reportTelemetryEvent({
-            level: 'warn',
-            subsystem: 'REALTIME',
-            code: `REALTIME_INBOX_${subStatus}`,
-            source: 'Supabase Realtime',
+          const decision = globalRealtimeChannelErrorTracker.recordFailure({
+            channelKey: `inbox:${tenantId}`,
+            channelLabel: 'Realtime Inbox Broadcast',
+            topicName: inboxChannelName,
+            status: subStatus,
             tenantId,
-            message: `[Realtime Inbox Broadcast] Canal ${inboxChannelName} retornou ${subStatus}. Reconectando em 4s...`
+            isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+            visibilityState: typeof document !== 'undefined' ? document.visibilityState : 'visible',
+            isInWakeGrace: globalWakeTransitionTracker.isInGraceWindow()
           });
-          setTimeout(() => {
-            get().subscribeToNewMessages(true);
-          }, 4000);
+          if (decision.shouldEmit) {
+            reportTelemetryEvent(decision.telemetryEvent);
+          } else {
+            console.debug(
+              `[Realtime Inbox Broadcast] Oscilação transitória (${subStatus}, tentativa ${decision.consecutiveErrors}/3) em ${inboxChannelName}. Reconectando em 4s...`
+            );
+          }
+          scheduleCoalescedRealtimeReconnect(4000);
         }
       });
 
@@ -12256,6 +12346,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       })
       .subscribe(async (status, err) => {
+        const wasIntentional = isIntentionalTeardown || Boolean((channel as any)?._intentionalTeardown);
+        if (wasIntentional && status !== 'SUBSCRIBED') return;
+
         if (err) {
           const errMsg = typeof err === 'string' ? err : ((err as any)?.message || JSON.stringify(err));
           const isJwtExpired = errMsg.includes('InvalidJWTToken') || errMsg.includes('Token has expired') || errMsg.includes('expired') || errMsg.includes('JWT');
@@ -12268,9 +12361,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               if (!refreshErr && refreshData?.session?.access_token) {
                 console.log("[Realtime] Sessão Supabase renovada com sucesso! Atualizando setAuth no Realtime...");
                 await supabase.realtime.setAuth(refreshData.session.access_token);
-                setTimeout(() => {
-                  get().subscribeToNewMessages(true);
-                }, 1000);
+                scheduleCoalescedRealtimeReconnect(1000);
                 return;
               } else {
                 console.warn("[Realtime] Falha ao renovar sessão:", refreshErr);
@@ -12280,25 +12371,48 @@ export const useChatStore = create<ChatState>((set, get) => ({
             }
           }
 
-          reportTelemetryEvent({
-            level: 'error',
-            subsystem: 'REALTIME',
-            code: `REALTIME_SUBSCRIPTION_${status}`,
-            source: 'Supabase Realtime',
-            tenantId,
-            requiresAction: false,
-            message: `[Realtime Main Channel] Falha na subscrição (${status}): ${err?.message || String(err)}`,
-            details: { channelName, status, error: err?.message || String(err) }
-          });
+          const isHardBindingOrAuthError =
+            /mismatch between server and client bindings|column .* does not exist|syntax error|permission denied|unauthorized|forbidden/i.test(
+              errMsg
+            );
+
+          if (isHardBindingOrAuthError) {
+            reportTelemetryEvent({
+              level: 'error',
+              subsystem: 'REALTIME',
+              code: `REALTIME_SUBSCRIPTION_${status}`,
+              source: 'Supabase Realtime',
+              tenantId,
+              requiresAction: true,
+              message: `[Realtime Main Channel] Falha estrutural na subscrição (${status}): ${err?.message || String(err)}`,
+              details: { channelName, status, error: err?.message || String(err) }
+            });
+          } else {
+            const decision = globalRealtimeChannelErrorTracker.recordFailure({
+              channelKey: `main:${tenantId}`,
+              channelLabel: 'Realtime Main Channel',
+              topicName: channelName,
+              status,
+              tenantId,
+              errorDetail: err?.message || String(err),
+              isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+              visibilityState: typeof document !== 'undefined' ? document.visibilityState : 'visible',
+              isInWakeGrace: globalWakeTransitionTracker.isInGraceWindow()
+            });
+            if (decision.shouldEmit) {
+              reportTelemetryEvent(decision.telemetryEvent);
+            } else {
+              console.debug(
+                `[Realtime Main Channel] Oscilação transitória (${status}, tentativa ${decision.consecutiveErrors}/3): ${errMsg}. Auto-reparo agendado em 5s...`
+              );
+            }
+          }
           set({ isSubscribed: false, realtimeStatus: 'disconnected' } as any);
-          // Rotina ativa de auto-reparo e reconexão silenciosa
-          setTimeout(() => {
-            console.log("[Realtime] Tentativa de auto-reparo após erro de subscrição...");
-            get().subscribeToNewMessages(true);
-          }, 5000);
+          scheduleCoalescedRealtimeReconnect(5000);
         } else {
           console.log(`[Realtime status]: ${status}`);
           if (status === 'SUBSCRIBED') {
+            globalRealtimeChannelErrorTracker.recordSubscribed(`main:${tenantId}`);
             const connectedOnce = get().hasRealtimeConnectedOnce;
             set({ isSubscribed: true, realtimeStatus: 'connected', hasRealtimeConnectedOnce: true } as any);
             if (connectedOnce) {
@@ -12307,39 +12421,46 @@ export const useChatStore = create<ChatState>((set, get) => ({
             }
           } else if (status === 'CLOSED') {
             set({ isSubscribed: false, realtimeStatus: 'disconnected' } as any);
-            const wasIntentional = isIntentionalTeardown || Boolean((channel as any)?._intentionalTeardown);
             if (!wasIntentional) {
-              reportTelemetryEvent({
-                level: 'warn',
-                subsystem: 'REALTIME',
-                code: 'REALTIME_MAIN_CLOSED',
-                source: 'Supabase Realtime',
+              const decision = globalRealtimeChannelErrorTracker.recordFailure({
+                channelKey: `main:${tenantId}`,
+                channelLabel: 'Realtime Main Channel',
+                topicName: channelName,
+                status,
                 tenantId,
-                message: `[Realtime Main Channel] Canal ${channelName} fechado inesperadamente; reconectando em 3s...`
+                isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+                visibilityState: typeof document !== 'undefined' ? document.visibilityState : 'visible',
+                isInWakeGrace: globalWakeTransitionTracker.isInGraceWindow()
               });
-              setTimeout(() => {
-                const curTenant = get().tenantInfo?.id;
-                if (curTenant) {
-                  console.log('[Realtime] Canal principal fechado inesperadamente; reconectando automaticamente...');
-                  get().subscribeToNewMessages(true);
-                }
-              }, 3000);
+              if (decision.shouldEmit) {
+                reportTelemetryEvent(decision.telemetryEvent);
+              } else {
+                console.debug(
+                  `[Realtime Main Channel] Canal ${channelName} fechado em transição (${decision.consecutiveErrors}/3); reconectando em 3s...`
+                );
+              }
+              scheduleCoalescedRealtimeReconnect(3000);
             }
           } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-            reportTelemetryEvent({
-              level: 'warn',
-              subsystem: 'REALTIME',
-              code: `REALTIME_MAIN_${status}`,
-              source: 'Supabase Realtime',
+            const decision = globalRealtimeChannelErrorTracker.recordFailure({
+              channelKey: `main:${tenantId}`,
+              channelLabel: 'Realtime Main Channel',
+              topicName: channelName,
+              status,
               tenantId,
-              message: `[Realtime Main Channel] Canal ${channelName} em estado ${status}. Auto-reparo iniciado em 5s...`
+              isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+              visibilityState: typeof document !== 'undefined' ? document.visibilityState : 'visible',
+              isInWakeGrace: globalWakeTransitionTracker.isInGraceWindow()
             });
+            if (decision.shouldEmit) {
+              reportTelemetryEvent(decision.telemetryEvent);
+            } else {
+              console.debug(
+                `[Realtime Main Channel] Oscilação transitória (${status}, tentativa ${decision.consecutiveErrors}/3) em ${channelName}. Auto-reparo em 5s...`
+              );
+            }
             set({ isSubscribed: false, realtimeStatus: 'disconnected' } as any);
-            // Rotina ativa de auto-reparo e reconexão silenciosa
-            setTimeout(() => {
-              console.log("[Realtime] Rotina ativa de auto-reparo iniciada...");
-              get().subscribeToNewMessages(true);
-            }, 5000);
+            scheduleCoalescedRealtimeReconnect(5000);
           }
         }
       });
@@ -12500,39 +12621,92 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     // Canal Isolado Exclusivo para Etiquetas (tenant_labels):
     // Jamais compartilha canal com contact_notes/appointments para que ausência em supabase_realtime nunca degrade notas ou agenda.
-    const labelsChannel = supabase.channel(labelsChannelName);
-    labelsChannel
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'tenant_labels', filter: `tenant_id=eq.${tenantId}` }, (payload) => {
-        const { eventType, new: newLbl, old: oldLbl } = payload as any;
-        set((s: any) => {
-          let nextLabels = [...(s.tenantLabels || [])];
-          if (eventType === 'INSERT' && newLbl?.id) {
-            if (!nextLabels.some((l: any) => l.id === newLbl.id)) nextLabels.push(newLbl);
-          } else if (eventType === 'UPDATE' && newLbl?.id) {
-            nextLabels = nextLabels.map((l: any) => (l.id === newLbl.id ? newLbl : l));
-          } else if (eventType === 'DELETE' && oldLbl?.id) {
-            nextLabels = nextLabels.filter((l: any) => l.id !== oldLbl.id);
-          }
-          const updatedContacts = (s.contacts || []).map((c: any) => {
-            if (!Array.isArray(c.tags) || c.tags.length === 0) return c;
-            const resolved = nextLabels.filter((tl: any) => c.tags.includes(tl.id));
-            return { ...c, conv_labels: resolved };
-          });
-          return { tenantLabels: nextLabels, contacts: updatedContacts };
-        });
-      })
-      .subscribe((labelsStatus) => {
-        if (labelsStatus === 'CHANNEL_ERROR' || labelsStatus === 'TIMED_OUT') {
-          reportTelemetryEvent({
-            level: 'warn',
-            subsystem: 'REALTIME',
-            code: `REALTIME_LABELS_${labelsStatus}`,
-            source: 'Supabase Realtime',
-            tenantId,
-            message: `[Realtime Labels Channel] Canal isolado tenant_labels retornou ${labelsStatus} (notas CRM, agendamentos e mensagens permanecem 100% ativos).`
-          });
+    const mountIsolatedLabelsChannel = (attempt = 0) => {
+      const waitMs = attempt === 0 ? 0 : Math.min(4000 * Math.pow(2, attempt - 1), 20000);
+      const attachLabels = () => {
+        if (isIntentionalTeardown) return;
+        const activeTenant =
+          get().tenantInfo?.id ||
+          (typeof window !== 'undefined'
+            ? localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id')
+            : null);
+        if (activeTenant !== tenantId) return;
+        if (attempt > 0 && typeof window !== 'undefined') {
+          if (window.navigator?.onLine === false) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         }
-      });
+
+        for (const existing of [...supabase.getChannels()]) {
+          if (existing.topic === `realtime:${labelsChannelName}`) {
+            (existing as any)._intentionalTeardown = true;
+            supabase.removeChannel(existing);
+          }
+        }
+
+        const labelsChannel = supabase.channel(labelsChannelName);
+        labelsChannel
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'tenant_labels', filter: `tenant_id=eq.${tenantId}` }, (payload) => {
+            const { eventType, new: newLbl, old: oldLbl } = payload as any;
+            set((s: any) => {
+              let nextLabels = [...(s.tenantLabels || [])];
+              if (eventType === 'INSERT' && newLbl?.id) {
+                if (!nextLabels.some((l: any) => l.id === newLbl.id)) nextLabels.push(newLbl);
+              } else if (eventType === 'UPDATE' && newLbl?.id) {
+                nextLabels = nextLabels.map((l: any) => (l.id === newLbl.id ? newLbl : l));
+              } else if (eventType === 'DELETE' && oldLbl?.id) {
+                nextLabels = nextLabels.filter((l: any) => l.id !== oldLbl.id);
+              }
+              const updatedContacts = (s.contacts || []).map((c: any) => {
+                if (!Array.isArray(c.tags) || c.tags.length === 0) return c;
+                const resolved = nextLabels.filter((tl: any) => c.tags.includes(tl.id));
+                return { ...c, conv_labels: resolved };
+              });
+              return { tenantLabels: nextLabels, contacts: updatedContacts };
+            });
+          })
+          .subscribe((labelsStatus) => {
+            const wasIntentional = isIntentionalTeardown || Boolean((labelsChannel as any)?._intentionalTeardown);
+            if (wasIntentional && labelsStatus !== 'SUBSCRIBED') return;
+
+            if (labelsStatus === 'SUBSCRIBED') {
+              globalRealtimeChannelErrorTracker.recordSubscribed(`labels:${tenantId}`);
+              return;
+            }
+
+            if (labelsStatus === 'CHANNEL_ERROR' || labelsStatus === 'TIMED_OUT') {
+              const decision = globalRealtimeChannelErrorTracker.recordFailure({
+                channelKey: `labels:${tenantId}`,
+                channelLabel: 'Realtime Labels Channel',
+                topicName: labelsChannelName,
+                status: labelsStatus,
+                tenantId,
+                isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+                visibilityState: typeof document !== 'undefined' ? document.visibilityState : 'visible',
+                isInWakeGrace: globalWakeTransitionTracker.isInGraceWindow()
+              });
+              if (decision.shouldEmit) {
+                reportTelemetryEvent(decision.telemetryEvent);
+              } else {
+                console.debug(
+                  `[Realtime Labels Channel] Oscilação transitória (${labelsStatus}, tentativa ${decision.consecutiveErrors}/3) em ${labelsChannelName}. Auto-reparo agendado...`
+                );
+              }
+              (labelsChannel as any)._intentionalTeardown = true;
+              supabase.removeChannel(labelsChannel);
+              mountIsolatedLabelsChannel(attempt + 1);
+            }
+          });
+      };
+
+      if (waitMs === 0) {
+        attachLabels();
+      } else {
+        const timer = setTimeout(attachLabels, waitMs);
+        registerAuxTimer(timer);
+      }
+    };
+
+    mountIsolatedLabelsChannel(0);
   },
 
   createInternalNote: async (contactId, text, mediaUrl, mediaType, mediaMetadata, isTask = false, assignedTo = null, checklistItems = []) => {

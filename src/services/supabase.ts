@@ -8,6 +8,7 @@ import {
   fetchWithTimeoutSignal
 } from '../utils/mediaUploadResilience.mjs';
 import { enterSupabaseRetryScope, exitSupabaseRetryScope } from '../utils/devLoggerNetworkFilter.mjs';
+import { isInWakeOrNetworkGraceWindow } from '../telemetry/devTelemetryBus';
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL?.trim();
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY?.trim();
@@ -55,10 +56,19 @@ const customFetch = async (
   delay = 800,
   policyOverride?: ReturnType<typeof resolveSupabaseCircuitPolicy>
 ): Promise<Response> => {
-  const urlStr = typeof input === 'string' ? input : input.toString();
+  const urlStr =
+    typeof input === 'string'
+      ? input
+      : typeof (input as Request)?.url === 'string'
+        ? (input as Request).url
+        : input.toString();
+  const method = String(
+    init?.method ||
+      (typeof (input as Request)?.method === 'string' ? (input as Request).method : 'GET')
+  ).toUpperCase();
   const policy = policyOverride ?? resolveSupabaseCircuitPolicy({
     url: urlStr,
-    method: init?.method || 'GET',
+    method,
     requestedRetries: retries,
     isOffline: isOfflineBrowser(),
     signalAborted: Boolean(init?.signal?.aborted)
@@ -66,7 +76,6 @@ const customFetch = async (
   const isAuthRequest = policy.isAuthRequest;
   const remainingRetries = policyOverride ? retries : policy.maxRetries;
 
-  const method = String(init?.method || 'GET').toUpperCase();
   const hasRetryBudget = remainingRetries > 0 && !isOfflineBrowser() && !init?.signal?.aborted;
 
   // Fail-fast real: quando o disjuntor está ABERTO (ex: queda IPv4/Supabase), bloqueia imediatamente
@@ -149,22 +158,36 @@ const customFetch = async (
 
     return response;
   } catch (error: any) {
-    const isNetworkError = isNetworkFetchError(error) || error?.isInternalFetchTimeout === true;
     const isOfflineNow = isOfflineBrowser();
     const signalAborted = Boolean(init?.signal?.aborted);
+    const isReadOnlyMethod = method === 'GET' || method === 'HEAD';
+    const isUnrequestedReadAbort =
+      !signalAborted &&
+      isReadOnlyMethod &&
+      (error?.name === 'AbortError' ||
+        error?.name === 'TimeoutError' ||
+        /\bsignal is aborted\b|\boperation was aborted\b|\btimed?\s*out\b/i.test(
+          String(error?.message || '')
+        ));
+    const isNetworkError =
+      isNetworkFetchError(error) ||
+      error?.isInternalFetchTimeout === true ||
+      isUnrequestedReadAbort;
+    const inWakeGrace = isInWakeOrNetworkGraceWindow();
 
     if (remainingRetries > 0 && isNetworkError && !isOfflineNow && !signalAborted && !supabaseCircuitBreaker.isCircuitOpen()) {
+      const baseDelay = inWakeGrace ? Math.max(delay, 1200) : delay;
       const jitter = Math.floor(Math.random() * 250);
-      const waitTime = delay + jitter;
+      const waitTime = baseDelay + jitter;
       
-      // Só alerta nos logs quando a aba estiver ativa e persistir até a última retentativa
+      // Só alerta nos logs quando a aba estiver ativa, fora da transição de wake/rede e persistir até a última retentativa
       const now = Date.now();
       const isTabHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-      if (policy.shouldEmitCloudWarning && !isTabHidden && remainingRetries === 1 && now - lastSupabaseOscillationLog > 60000) {
+      if (policy.shouldEmitCloudWarning && !isTabHidden && !inWakeGrace && remainingRetries === 1 && now - lastSupabaseOscillationLog > 60000) {
         lastSupabaseOscillationLog = now;
         console.debug(`[Supabase Cloud] Oscilação de rede detectada no servidor Supabase${isAuthRequest ? ' (Auth Refresh)' : ''}. Auto-recuperando em ${waitTime}ms...`);
       }
-      if (!policy.shouldBypassBreaker && remainingRetries <= 1) {
+      if (!policy.shouldBypassBreaker && !inWakeGrace && remainingRetries <= 1) {
         hasReportedServiceError = true;
       }
       await new Promise(resolve => setTimeout(resolve, waitTime));
@@ -172,12 +195,15 @@ const customFetch = async (
         emitSupabaseNetworkErrorToast(urlStr, error?.message || 'Timeout');
         throw error;
       }
-      return customFetch(input, init, remainingRetries - 1, Math.min(Math.round(delay * 1.5), 3000), policy);
+      return customFetch(input, init, remainingRetries - 1, Math.min(Math.round(baseDelay * 1.5), 3000), policy);
     }
     
     if (isNetworkError && !isOfflineNow && !signalAborted && !policy.shouldBypassBreaker) {
-      supabaseCircuitBreaker.recordFailure();
       const isTabHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      if (isReadOnlyMethod && (inWakeGrace || isTabHidden)) {
+        throw error;
+      }
+      supabaseCircuitBreaker.recordFailure();
       const now = Date.now();
       if (policy.shouldEmitCloudWarning && !isTabHidden && now - lastSupabaseOscillationLog > 60000) {
         lastSupabaseOscillationLog = now;
