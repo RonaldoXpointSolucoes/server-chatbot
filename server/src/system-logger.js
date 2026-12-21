@@ -456,25 +456,134 @@ export function resetSystemLoggerForTests() {
 
 interceptConsole();
 
-function formatDbSystemLogRow(row = {}) {
-  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
-  const tenantId = row.tenant_id || row.company_id || payload.tenantId || null;
-  const instanceId = payload.instanceId || payload.instance_id || null;
-  const conversationId = payload.conversationId || payload.conversation_id || null;
-  const subsystem = inferSubsystem(row.message || '', payload.subsystem || '');
-  const code = inferErrorCode(row.message || '', payload.code || '');
+function normalizeCanonicalNodeId(rawNode = '', rawUrl = '', rawMessage = '') {
+  const n = String(rawNode || '').trim();
+  if (n === 'PROD-C' || n === 'production-worker') return 'PROD-C';
+  if (n === 'ALFA-A' || n === 'alpha-worker') return 'ALFA-A';
+  if (n) return n;
 
-  const resolvedRequiresAction = Boolean(payload.requiresAction ?? payload.requires_action);
+  const u = String(rawUrl || '');
+  if (u.includes('wh1ss8sy848ufj6zh8t492y7') || u.includes('api-alpha')) return 'ALFA-A';
+  if (u.includes('owckk0k8w8soo40w40owc4ss')) return 'PROD-C';
+
+  const m = String(rawMessage || '');
+  if (m.includes('[ALFA-A]') || m.includes('[ALPHA]')) return 'ALFA-A';
+  if (m.includes('[PROD-C]') || m.includes('[PRODUCTION]')) return 'PROD-C';
+
+  return null;
+}
+
+export function formatDbSystemLogRow(row = {}) {
+  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
+  const nestedDetails =
+    payload.details && typeof payload.details === 'object' && !Array.isArray(payload.details)
+      ? payload.details
+      : null;
+
+  const rawTenant =
+    row.tenant_id ||
+    row.company_id ||
+    payload.tenantId ||
+    payload.tenant_id ||
+    payload.company_id ||
+    null;
+  const tenantId =
+    rawTenant && rawTenant !== '00000000-0000-0000-0000-000000000000' ? rawTenant : null;
+
+  const instanceId =
+    payload.instanceId ||
+    payload.instance_id ||
+    nestedDetails?.instanceId ||
+    nestedDetails?.instance_id ||
+    null;
+  const conversationId =
+    payload.conversationId ||
+    payload.conversation_id ||
+    nestedDetails?.conversationId ||
+    null;
+
+  const msgStr = String(row.message || '');
+  const endpoint =
+    payload.endpoint ||
+    payload.url ||
+    nestedDetails?.url ||
+    nestedDetails?.endpoint ||
+    null;
+  const method =
+    payload.method ||
+    nestedDetails?.method ||
+    msgStr.match(/\b(?:em|\()\s*(GET|POST|PUT|PATCH|DELETE)\b/i)?.[1]?.toUpperCase() ||
+    null;
+
+  const rawStatus =
+    payload.httpStatus ??
+    payload.http_status ??
+    payload.status ??
+    nestedDetails?.status ??
+    nestedDetails?.httpStatus ??
+    null;
+  const parsedStatus =
+    rawStatus !== null && rawStatus !== undefined && rawStatus !== ''
+      ? Number(rawStatus)
+      : msgStr.match(/\bHTTP(?: Error)?\s+(\d{3})\b/i)?.[1]
+      ? Number(msgStr.match(/\bHTTP(?: Error)?\s+(\d{3})\b/i)[1])
+      : null;
+  const httpStatus = Number.isFinite(parsedStatus) ? parsedStatus : null;
+
+  const waPlatform =
+    payload.waPlatform ||
+    payload.wa_platform ||
+    nestedDetails?.waPlatform ||
+    null;
+
+  const isFrontendRow =
+    payload.source === 'frontend' ||
+    /^frontend/i.test(String(row.type || '')) ||
+    Boolean(
+      payload.log_source &&
+        !String(payload.log_source).toLowerCase().includes('servidor node')
+    );
+
+  const detectedNodeId = normalizeCanonicalNodeId(
+    payload.nodeId || payload.node || payload.node_id || nestedDetails?.nodeId || nestedDetails?.node,
+    endpoint || '',
+    msgStr
+  );
+  const nodeId = isFrontendRow ? detectedNodeId : detectedNodeId || APP_NODE;
+  const environment = isFrontendRow
+    ? nodeId === 'ALFA-A'
+      ? 'ALPHA'
+      : 'PRODUCTION'
+    : payload.environment || (nodeId === 'ALFA-A' ? 'ALPHA' : APP_ENV);
+
+  const originSource = isFrontendRow
+    ? String(payload.log_source || row.type || 'Frontend (App Web)')
+    : `Servidor Node.js (${nodeId || APP_NODE})`;
+
+  const explicitSub =
+    payload.subsystem === 'BACKEND_CORE' && endpoint ? '' : payload.subsystem || '';
+  const subsystem = inferSubsystem(`${msgStr} ${endpoint || ''}`, explicitSub);
+  const code = inferErrorCode(msgStr, payload.code || '');
+
+  const isResolved = Boolean(
+    payload.resolved === true ||
+      payload.acknowledged === true ||
+      row.type === 'Archived Log'
+  );
+  const resolvedRequiresAction = isResolved
+    ? false
+    : Boolean(payload.requiresAction ?? payload.requires_action);
   const resolvedCount = Number(payload.occurrences ?? payload.count) || 1;
 
   return {
     type: 'log',
     id: String(row.id || `${row.created_at}-${Math.random().toString(36).slice(2, 6)}`),
+    dbLogId: row.id ? String(row.id) : null,
     timestamp: row.created_at || new Date().toISOString(),
     level: row.level || 'error',
     subsystem,
     code,
-    message: row.message || '',
+    message: msgStr,
     tenantId,
     tenant_id: tenantId,
     company_id: tenantId,
@@ -482,9 +591,15 @@ function formatDbSystemLogRow(row = {}) {
     instance_id: instanceId,
     conversationId,
     conversation_id: conversationId,
-    nodeId: payload.nodeId || payload.node || APP_NODE,
-    environment: payload.environment || APP_ENV,
-    httpStatus: payload.httpStatus ?? null,
+    nodeId,
+    environment,
+    endpoint,
+    method,
+    httpStatus,
+    waPlatform,
+    originSource,
+    isFrontend: isFrontendRow,
+    resolved: isResolved,
     requiresAction: resolvedRequiresAction,
     requires_action: resolvedRequiresAction,
     details: payload.details || payload,
@@ -559,7 +674,7 @@ export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = 
       const tenantFilter = String(req.query.tenantId || '').trim();
       const limit = Math.min(200, Math.max(1, parseInt(String(req.query.limit || MAX_ERRORS), 10) || MAX_ERRORS));
 
-      let items = [...errorBuffer];
+      let items = errorBuffer.filter((e) => !e.resolved);
       if (since) {
         const sinceTime = parseInt(String(since), 10);
         if (Number.isFinite(sinceTime) && sinceTime > 0) {
@@ -567,9 +682,11 @@ export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = 
         }
       }
       if (tenantFilter) {
-        items = items.filter(
-          (e) => !e.tenantId || e.tenantId === tenantFilter || e.tenant_id === tenantFilter
-        );
+        const includeGlobal = req.query.includeGlobal === 'true';
+        items = items.filter((e) => {
+          const entryTenant = e.tenantId || e.tenant_id || e.company_id || null;
+          return includeGlobal ? !entryTenant || entryTenant === tenantFilter : entryTenant === tenantFilter;
+        });
       }
 
       return res.json({
@@ -605,31 +722,35 @@ export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = 
 
       const effectiveTenantId = requestedTenantId || auth.tenantId || '';
       const isGlobalSuperAdmin = Boolean(auth.isSuperAdmin);
+      const includeResolved = req.query.includeResolved === 'true';
+      const includeGlobal = req.query.includeGlobal === 'true' && isGlobalSuperAdmin;
 
-      // 1) In-memory `errorBuffer` filtered by tenant scope
+      // 1) In-memory `errorBuffer` filtered strictly by workspace tenant scope (unless global mode)
       const memEntries = errorBuffer.filter((e) => {
+        if (!includeResolved && e.resolved) return false;
         if (sinceMs > 0 && new Date(e.timestamp).getTime() <= sinceMs) return false;
         const entryTenant = e.tenantId || e.tenant_id || e.company_id || null;
         if (!effectiveTenantId && isGlobalSuperAdmin) return true;
-        if (isGlobalSuperAdmin) {
+        if (includeGlobal) {
           return !entryTenant || entryTenant === effectiveTenantId;
         }
         return entryTenant === effectiveTenantId;
       });
 
-      // 2) Service-role `system_logs` fetch
+      // 2) Service-role `system_logs` fetch (only warn/error/fatal, excluding archived/resolved rows by default)
       let dbEntries = [];
       if (supabaseClient?.from) {
         try {
           let query = supabaseClient
             .from('system_logs')
             .select('id, type, message, level, payload, tenant_id, company_id, created_at')
+            .in('level', ['error', 'warn', 'fatal'])
             .order('created_at', { ascending: false })
             .limit(safeLimit);
 
-          if (effectiveTenantId && !isGlobalSuperAdmin) {
+          if (effectiveTenantId && !includeGlobal) {
             query = query.or(`tenant_id.eq.${effectiveTenantId},company_id.eq.${effectiveTenantId}`);
-          } else if (effectiveTenantId && isGlobalSuperAdmin) {
+          } else if (effectiveTenantId && includeGlobal) {
             query = query.or(
               `tenant_id.eq.${effectiveTenantId},company_id.eq.${effectiveTenantId},tenant_id.is.null`
             );
@@ -639,29 +760,55 @@ export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = 
           if (Array.isArray(rows)) {
             dbEntries = rows
               .map(formatDbSystemLogRow)
+              .filter((item) => (includeResolved ? true : !item.resolved))
               .filter((item) => !shouldSuppressLogNoise(item))
               .filter((item) => !(sinceMs > 0 && new Date(item.timestamp).getTime() <= sinceMs));
           }
         } catch (_) {}
       }
 
-      // 3) Deduplicated merge (newest first)
+      // 3) Deduplicated & cross-layer coalesced merge (newest first)
       const mergedMap = new Map();
       for (const item of [...memEntries, ...dbEntries]) {
-        const dedupKey = `${item.level}:${item.subsystem || ''}:${item.code || ''}:${item.tenantId || ''}:${normalizeMessageForFingerprint(item.message)}`;
+        const hasStructuredCode =
+          item.code &&
+          !/^HTTP_\d{3}$/i.test(String(item.code)) &&
+          item.code !== 'API_LOGICAL_ERROR';
+        const dedupKey = hasStructuredCode
+          ? `code:${item.subsystem || ''}:${item.code}:${item.tenantId || ''}:${item.instanceId || ''}`
+          : `${item.level}:${item.subsystem || ''}:${item.code || ''}:${item.tenantId || ''}:${normalizeMessageForFingerprint(item.message)}`;
         const prev = mergedMap.get(dedupKey);
         if (!prev) {
           mergedMap.set(dedupKey, { ...item });
         } else {
           const itemTime = new Date(item.timestamp).getTime() || 0;
           const prevTime = new Date(prev.timestamp).getTime() || 0;
-          if (Math.abs(itemTime - prevTime) <= RECENT_LOG_DEDUP_MS) {
-            const mergedCount = Math.max(item.count || 1, prev.count || 1);
+          const deltaMs = Math.abs(itemTime - prevTime);
+          if (deltaMs <= RECENT_LOG_DEDUP_MS) {
+            const isCrossLayerEcho =
+              deltaMs <= 3000 &&
+              (Boolean(item.isFrontend) !== Boolean(prev.isFrontend) ||
+                item.originSource !== prev.originSource);
+            const mergedCount = isCrossLayerEcho
+              ? Math.max(item.count || 1, prev.count || 1)
+              : Math.max(item.count || 1, prev.count || 1);
             if (item.source !== 'system_logs' && prev.source === 'system_logs') {
-              mergedMap.set(dedupKey, { ...item, count: mergedCount, occurrences: mergedCount });
+              mergedMap.set(dedupKey, {
+                ...prev,
+                ...item,
+                dbLogId: prev.dbLogId || item.dbLogId || null,
+                endpoint: item.endpoint || prev.endpoint || null,
+                httpStatus: item.httpStatus ?? prev.httpStatus ?? null,
+                waPlatform: item.waPlatform || prev.waPlatform || null,
+                count: mergedCount,
+                occurrences: mergedCount
+              });
             } else {
               prev.count = mergedCount;
               prev.occurrences = mergedCount;
+              prev.endpoint = prev.endpoint || item.endpoint || null;
+              prev.httpStatus = prev.httpStatus ?? item.httpStatus ?? null;
+              prev.waPlatform = prev.waPlatform || item.waPlatform || null;
             }
           } else {
             mergedMap.set(`${dedupKey}:${item.id}`, { ...item });
@@ -804,6 +951,127 @@ export function createSystemLoggerRouter({ supabaseClient = defaultSupabase } = 
       });
     } catch (err) {
       return res.status(500).json({ error: err.message });
+    }
+  });
+
+  /**
+   * Endpoint autenticado para arquivar / marcar como resolvidos logs ativos (`POST /api/v1/system/logs/ack`),
+   * limpando tanto o `errorBuffer` em RAM do nó quanto marcando `payload.resolved = true` em `public.system_logs`
+   * para que logs históricos limpos pelo operador nunca voltem como zumbis ao recarregar a página.
+   */
+  router.post('/ack', express.json({ limit: '512kb' }), async (req, res) => {
+    try {
+      const body = req.body || {};
+      const requestedTenantId = String(
+        body.tenantId || req.query.tenantId || req.headers['x-tenant-id'] || ''
+      ).trim();
+
+      const auth = await verifyTenantOrAdminRequest({
+        req,
+        targetTenantId: requestedTenantId,
+        supabaseClient,
+        allowAdminWithoutTenant: true
+      });
+
+      const effectiveTenantId = requestedTenantId || auth.tenantId || '';
+      const isGlobalSuperAdmin = Boolean(auth.isSuperAdmin);
+      const explicitIds = Array.isArray(body.ids)
+        ? body.ids.map((id) => String(id || '').trim()).filter(Boolean)
+        : [];
+      const clearAllForScope = Boolean(body.clearAllForScope) || explicitIds.length === 0;
+      const includeGlobal = Boolean(body.includeGlobal) && isGlobalSuperAdmin;
+      const nowIso = new Date().toISOString();
+
+      // 1) Clear matching items from in-memory `errorBuffer`
+      let clearedMemory = 0;
+      for (let i = errorBuffer.length - 1; i >= 0; i--) {
+        const entry = errorBuffer[i];
+        const entryTenant = entry.tenantId || entry.tenant_id || entry.company_id || null;
+        const matchesId = explicitIds.length > 0 && explicitIds.includes(String(entry.id));
+        const matchesScope =
+          clearAllForScope &&
+          (!effectiveTenantId && isGlobalSuperAdmin
+            ? true
+            : includeGlobal
+            ? !entryTenant || entryTenant === effectiveTenantId
+            : entryTenant === effectiveTenantId);
+
+        if (matchesId || matchesScope) {
+          entry.resolved = true;
+          errorBuffer.splice(i, 1);
+          clearedMemory++;
+        }
+      }
+      if (clearAllForScope && (!effectiveTenantId || clearedMemory > 0)) {
+        recentErrorFingerprintMap.clear();
+      }
+
+      // 2) Mark matching rows in `public.system_logs` as `resolved: true, requires_action: false`
+      let archivedDb = 0;
+      if (supabaseClient?.from) {
+        try {
+          let fetchQuery = supabaseClient
+            .from('system_logs')
+            .select('id, payload, tenant_id, company_id')
+            .in('level', ['error', 'warn', 'fatal'])
+            .order('created_at', { ascending: false })
+            .limit(200);
+
+          if (explicitIds.length > 0 && !clearAllForScope) {
+            fetchQuery = fetchQuery.in('id', explicitIds);
+          }
+
+          if (effectiveTenantId && !includeGlobal) {
+            fetchQuery = fetchQuery.or(
+              `tenant_id.eq.${effectiveTenantId},company_id.eq.${effectiveTenantId}`
+            );
+          } else if (effectiveTenantId && includeGlobal) {
+            fetchQuery = fetchQuery.or(
+              `tenant_id.eq.${effectiveTenantId},company_id.eq.${effectiveTenantId},tenant_id.is.null`
+            );
+          }
+
+          const { data: rowsToAck } = await fetchQuery;
+          if (Array.isArray(rowsToAck) && rowsToAck.length > 0) {
+            const unresolvedRows = rowsToAck.filter(
+              (r) => !(r?.payload && (r.payload.resolved === true || r.payload.acknowledged === true))
+            );
+            await Promise.all(
+              unresolvedRows.map(async (row) => {
+                const nextPayload = {
+                  ...(row.payload && typeof row.payload === 'object' ? row.payload : {}),
+                  resolved: true,
+                  acknowledged: true,
+                  requires_action: false,
+                  requiresAction: false,
+                  resolved_at: nowIso
+                };
+                const { error: upErr } = await supabaseClient
+                  .from('system_logs')
+                  .update({ payload: nextPayload })
+                  .eq('id', row.id);
+                if (!upErr) archivedDb++;
+              })
+            );
+          }
+        } catch (_) {}
+      }
+
+      return res.json({
+        ok: true,
+        success: true,
+        nodeId: APP_NODE,
+        tenantId: effectiveTenantId || null,
+        clearedMemory,
+        archivedDb,
+        resolvedAt: nowIso
+      });
+    } catch (err) {
+      const status = Number(err?.status) || 500;
+      return res.status(status).json({
+        ok: false,
+        error: err?.message || 'Falha ao arquivar logs do sistema.'
+      });
     }
   });
 

@@ -1,5 +1,5 @@
 {
-  "version": "9.0.1",
-  "buildDate": "2026-12-20T23:41:28.267Z",
-  "summary": "DevLogger 360° (Nova Central de Observabilidade e Alertas de Automação em Tempo Real nos Nós PROD-C e ALFA-A), Salvamento Blindado de Dados Comerciais & Selo WhatsApp Business vs WhatsApp Pessoal, Blindagem Multi-Tenant & Anti-SSRF no API Gateway e Correções do Copiloto CRM, Auto-Resolução de Tickets e Outbox Baileys v7 / Servidor v8.7.3 (v9.0.1)"
+  "version": "9.0.2",
+  "buildDate": "2026-12-21T02:03:14.356Z",
+  "summary": "DevLogger 360° com Arquivamento Persistente no Banco (Anti-Zumbi), Isolamento Estrito Empresa Atual ⇄ Global + Infra, Atribuição Fiel de Nó (PROD-C vs ALFA-A vs Frontend), Serialização Completa de Exceptions e Resiliência Não-Bloqueante em Auditorias do SessionManager / Servidor v8.7.4 (v9.0.2)"
 }

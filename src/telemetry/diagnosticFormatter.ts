@@ -21,6 +21,7 @@ export interface DiagnosticLogItem {
   traceId?: string;
   tenantId?: string;
   instanceId?: string;
+  origin?: string;
   requiresAction?: boolean;
   details?: any;
 }
@@ -32,6 +33,7 @@ export interface DiagnosticEnvironmentContext {
   route?: string;
   tenantId?: string | null;
   companyName?: string | null;
+  companiesById?: Record<string, string>;
   recentBreadcrumbs?: Array<{ timestamp: string; message: string }>;
 }
 
@@ -84,6 +86,53 @@ export function formatSingleDiagnosticBlock(
   const lastSeen = entry.lastSeen || entry.timestamp;
   const redactedDetails = redactDiagnosticValue(entry.details);
 
+  const isBackendSyncedEntry =
+    entry.origin === 'backend_sync' ||
+    String(entry.source || '').toLowerCase().includes('servidor node') ||
+    redactedDetails?.source === 'system_logs';
+
+  const resolvedTenantId =
+    entry.tenantId ||
+    redactedDetails?.tenantId ||
+    redactedDetails?.tenant_id ||
+    redactedDetails?.company_id ||
+    (isBackendSyncedEntry ? null : ctx.tenantId || null);
+
+  const resolvedCompanyName = resolvedTenantId
+    ? ctx.companiesById?.[resolvedTenantId] ||
+      (resolvedTenantId === ctx.tenantId ? ctx.companyName || null : null)
+    : isBackendSyncedEntry
+      ? 'Global / Infraestrutura'
+      : ctx.companyName || null;
+
+  const resolvedEndpoint =
+    entry.endpoint ||
+    redactedDetails?.endpoint ||
+    redactedDetails?.url ||
+    redactedDetails?.details?.url ||
+    redactedDetails?.details?.endpoint ||
+    null;
+
+  const resolvedMethod =
+    entry.method ||
+    redactedDetails?.method ||
+    redactedDetails?.details?.method ||
+    null;
+
+  const resolvedHttpStatus =
+    entry.httpStatus ??
+    redactedDetails?.httpStatus ??
+    redactedDetails?.status ??
+    redactedDetails?.http_status ??
+    redactedDetails?.details?.status ??
+    null;
+
+  const resolvedNodeId =
+    entry.nodeId ||
+    redactedDetails?.details?.node ||
+    redactedDetails?.nodeId ||
+    (isBackendSyncedEntry ? null : ctx.nodeId || null);
+
   const payload = {
     timestamp: lastSeen,
     firstSeen,
@@ -99,15 +148,24 @@ export function formatSingleDiagnosticBlock(
     source: entry.source,
     appVersion: ctx.appVersion,
     serverVersion: ctx.serverVersion || redactedDetails?.serverVersion || null,
-    nodeId: entry.nodeId || redactedDetails?.nodeId || ctx.nodeId || null,
-    route: redactedDetails?.route || ctx.route || null,
-    tenantId: entry.tenantId || ctx.tenantId || null,
-    companyName: ctx.companyName || null,
-    instanceId: entry.instanceId || redactedDetails?.instanceId || null,
-    waPlatform: entry.waPlatform || redactedDetails?.waPlatform || null,
-    endpoint: entry.endpoint || redactedDetails?.url || null,
-    method: entry.method || redactedDetails?.method || null,
-    httpStatus: entry.httpStatus ?? redactedDetails?.status ?? null,
+    nodeId: resolvedNodeId,
+    route: redactedDetails?.route || redactedDetails?.details?.route || ctx.route || null,
+    tenantId: resolvedTenantId,
+    companyName: resolvedCompanyName,
+    instanceId:
+      entry.instanceId ||
+      redactedDetails?.instanceId ||
+      redactedDetails?.instance_id ||
+      redactedDetails?.details?.instance_id ||
+      null,
+    waPlatform:
+      entry.waPlatform ||
+      redactedDetails?.waPlatform ||
+      redactedDetails?.details?.waPlatform ||
+      null,
+    endpoint: resolvedEndpoint,
+    method: resolvedMethod,
+    httpStatus: resolvedHttpStatus,
     traceId: entry.traceId || redactedDetails?.traceId || null,
     details: redactedDetails || null,
     ...(ctx.recentBreadcrumbs && ctx.recentBreadcrumbs.length > 0

@@ -560,7 +560,7 @@ export function upsertFingerprintedEvent(
     const nextMs = new Date(nowIso).getTime();
     const isCrossLayerSameClick =
       Boolean(prev.origin && event.origin && prev.origin !== event.origin) &&
-      Math.abs(nextMs - prevMs) < 500;
+      Math.abs(nextMs - prevMs) < 3000;
 
     const addCount = Math.max(1, Number(event.occurrences || 1));
     const occurrences = isCrossLayerSameClick
@@ -625,6 +625,7 @@ export interface BackendSyncNodeSpec {
 export interface BackendErrorSyncParams {
   activeTenantId: string | null;
   includeFullRecent?: boolean;
+  includeGlobal?: boolean;
   nodes: BackendSyncNodeSpec[];
   headers: Record<string, string>;
   isPlatformAdmin?: boolean;
@@ -634,6 +635,47 @@ export interface BackendErrorSyncParams {
 
 const nodeLastSyncCursor: Record<string, string> = {};
 const nodeFullRecentHydrated: Record<string, boolean> = {};
+const clearedWatermarkByScope: Record<string, number> = {};
+
+function buildWatermarkStorageKey(tenantId?: string | null): string {
+  const scope = typeof tenantId === 'string' && tenantId.trim() ? tenantId.trim() : 'global';
+  return `devlogger_cleared_at:${scope}`;
+}
+
+export function setBackendClearedWatermark(
+  tenantId?: string | null,
+  timestampMs: number = Date.now()
+): void {
+  const scopeKey = typeof tenantId === 'string' && tenantId.trim() ? tenantId.trim() : 'global';
+  clearedWatermarkByScope[scopeKey] = timestampMs;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(buildWatermarkStorageKey(scopeKey), String(timestampMs));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getBackendClearedWatermark(tenantId?: string | null): number {
+  const scopeKey = typeof tenantId === 'string' && tenantId.trim() ? tenantId.trim() : 'global';
+  const memVal = clearedWatermarkByScope[scopeKey] || 0;
+  let storedVal = 0;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw =
+        localStorage.getItem(buildWatermarkStorageKey(scopeKey)) ||
+        localStorage.getItem('devlogger_cleared_at:global');
+      if (raw) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed > 0) storedVal = parsed;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return Math.max(memVal, storedVal);
+}
 
 export function resetBackendSyncCursors(): void {
   for (const key of Object.keys(nodeLastSyncCursor)) {
@@ -641,6 +683,9 @@ export function resetBackendSyncCursors(): void {
   }
   for (const key of Object.keys(nodeFullRecentHydrated)) {
     delete nodeFullRecentHydrated[key];
+  }
+  for (const key of Object.keys(clearedWatermarkByScope)) {
+    delete clearedWatermarkByScope[key];
   }
 }
 
@@ -653,19 +698,110 @@ export function extractLogItemTenantId(item: any): string | null {
     item?.details?.tenant_id ||
     item?.details?.company_id ||
     null;
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  const trimmed = typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  if (!trimmed || trimmed === '00000000-0000-0000-0000-000000000000') {
+    return null;
+  }
+  return trimmed;
 }
 
 export function isLogItemAllowedForTenant(
   item: any,
   activeTenantId: string | null | undefined,
-  isPlatformAdmin: boolean
+  isPlatformAdmin: boolean,
+  allowGlobalUnscoped: boolean = false
 ): boolean {
-  if (isPlatformAdmin) return true;
-  if (!activeTenantId) return true;
+  const cleanActive =
+    typeof activeTenantId === 'string' && activeTenantId.trim() ? activeTenantId.trim() : null;
   const itemTenant = extractLogItemTenantId(item);
-  if (!itemTenant) return true;
-  return itemTenant === activeTenantId;
+
+  if (!cleanActive) {
+    return isPlatformAdmin || !itemTenant;
+  }
+  if (itemTenant === cleanActive) {
+    return true;
+  }
+  if (allowGlobalUnscoped && isPlatformAdmin) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Formats console.error / console.warn arguments so `Error` instances and `{ message, code, error }`
+ * objects NEVER serialize as `[object Object]` or `{}` and trailing error messages are appended
+ * to prefix labels like `"[CrmCopilot] Erro na interação:"`.
+ */
+export function formatConsoleTelemetryArgs(args: any[]): {
+  message: string;
+  serializedArgs: any[];
+  extractedCode?: string;
+} {
+  const messageParts: string[] = [];
+  let extractedCode: string | undefined;
+
+  const serializedArgs = (args || []).map((arg) => {
+    if (arg instanceof Error) {
+      if ((arg as any).code && !extractedCode) {
+        extractedCode = String((arg as any).code);
+      }
+      if (arg.message) {
+        messageParts.push(arg.message);
+      }
+      return {
+        name: arg.name || 'Error',
+        message: arg.message || String(arg),
+        ...((arg as any).code ? { code: (arg as any).code } : {}),
+        ...(arg.stack ? { stack: arg.stack } : {})
+      };
+    }
+
+    if (typeof arg === 'string') {
+      const trimmed = arg.trim();
+      if (trimmed) messageParts.push(trimmed);
+      return arg;
+    }
+
+    if (arg && typeof arg === 'object') {
+      const candidateCode = (arg as any).code || (arg as any).errorCode;
+      if (typeof candidateCode === 'string' && candidateCode.trim() && !extractedCode) {
+        extractedCode = candidateCode.trim();
+      }
+      const candidateMsg =
+        (typeof (arg as any).message === 'string' && (arg as any).message.trim()) ||
+        (typeof (arg as any).error === 'string' && (arg as any).error.trim()) ||
+        (typeof (arg as any).details === 'string' && (arg as any).details.trim()) ||
+        '';
+      if (candidateMsg) {
+        messageParts.push(candidateMsg);
+      }
+      try {
+        return JSON.parse(JSON.stringify(arg));
+      } catch {
+        return candidateMsg || '[Unserializable Object]';
+      }
+    }
+
+    if (arg !== undefined && arg !== null) {
+      messageParts.push(String(arg));
+    }
+    return arg;
+  });
+
+  // Deduplicate adjacent identical message parts (e.g. prefix already containing err.message)
+  const dedupedParts: string[] = [];
+  for (const part of messageParts) {
+    if (!dedupedParts.some((existing) => existing.includes(part))) {
+      dedupedParts.push(part);
+    }
+  }
+
+  const combined = dedupedParts.join(' ').replace(/:\s+:/g, ':').trim();
+  return {
+    message: combined || 'Erro App Frontend (Console)',
+    serializedArgs,
+    extractedCode
+  };
 }
 
 /**
@@ -706,6 +842,7 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
   const {
     activeTenantId,
     includeFullRecent = false,
+    includeGlobal = false,
     nodes,
     headers,
     isPlatformAdmin = false,
@@ -714,20 +851,28 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
   } = params;
 
   let ingestedCount = 0;
+  const clearedWatermark = getBackendClearedWatermark(activeTenantId);
 
   await Promise.all(
-    nodes.map(async (node) => {
-      const cursorKey = `${node.nodeId}:${activeTenantId || 'global'}`;
-      const since = nodeLastSyncCursor[cursorKey] || '0';
+    nodes.map(async (node, nodeIndex) => {
+      const cursorKey = `${node.nodeId}:${activeTenantId || 'global'}:${includeGlobal ? 'all' : 'scoped'}`;
+      const rawSince = Number(nodeLastSyncCursor[cursorKey]) || 0;
+      const effectiveSinceMs = Math.max(rawSince, clearedWatermark);
+      const since = effectiveSinceMs > 0 ? String(effectiveSinceMs) : '0';
       const fullRecentHydrated = Boolean(nodeFullRecentHydrated[cursorKey]);
 
       const endpointsToTry: Array<{ url: string; isFullRecent: boolean }> = [];
-      if (includeFullRecent) {
+      // CRITICAL: Only fetch DB-backed `/api/v1/system/logs/recent` from the primary node (`nodeIndex === 0`, PROD-C).
+      // Secondary nodes (`ALFA-A`) share the exact same Supabase `public.system_logs` table, so polling `/recent`
+      // on `ALFA-A` duplicated `PROD-C` & `Frontend` rows and misattributed them to `ALFA-A`!
+      if (includeFullRecent && nodeIndex === 0) {
         const qs = new URLSearchParams({ limit: '60' });
         if (activeTenantId) qs.set('tenantId', activeTenantId);
-        // Only attach `since` AFTER the first full historical `/recent` hydration succeeds for this cursorKey!
+        if (includeGlobal && isPlatformAdmin) qs.set('includeGlobal', 'true');
         if (fullRecentHydrated && since !== '0') {
           qs.set('since', since);
+        } else if (clearedWatermark > 0) {
+          qs.set('since', String(clearedWatermark));
         }
         endpointsToTry.push({
           url: `${node.baseUrl}/api/v1/system/logs/recent?${qs.toString()}`,
@@ -738,7 +883,7 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
       endpointsToTry.push({
         url: `${node.baseUrl}/api/v1/system/logs/recent-errors?since=${encodeURIComponent(since)}${
           activeTenantId ? `&tenantId=${encodeURIComponent(activeTenantId)}` : ''
-        }`,
+        }${includeGlobal && isPlatformAdmin ? '&includeGlobal=true' : ''}`,
         isFullRecent: false
       });
 
@@ -761,9 +906,17 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
               ? data.errors
               : [];
 
-          let maxTs = Number(since) || 0;
+          let maxTs = effectiveSinceMs;
 
           for (const item of rawItems) {
+            if (
+              item?.resolved === true ||
+              item?.details?.resolved === true ||
+              item?.details?.acknowledged === true
+            ) {
+              continue;
+            }
+
             const rawLevel = String(item?.level || 'error').toLowerCase();
             if (rawLevel !== 'error' && rawLevel !== 'warn' && rawLevel !== 'fatal') {
               continue;
@@ -771,7 +924,7 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
             const msg = String(item?.message || '').trim();
             if (!msg) continue;
 
-            if (!isLogItemAllowedForTenant(item, activeTenantId, isPlatformAdmin)) {
+            if (!isLogItemAllowedForTenant(item, activeTenantId, isPlatformAdmin, includeGlobal)) {
               continue;
             }
 
@@ -787,22 +940,98 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
             }
 
             const itemTimeMs = new Date(item?.timestamp || item?.created_at || Date.now()).getTime();
+            if (clearedWatermark > 0 && Number.isFinite(itemTimeMs) && itemTimeMs <= clearedWatermark) {
+              continue;
+            }
             if (Number.isFinite(itemTimeMs) && itemTimeMs > maxTs) {
               maxTs = itemTimeMs;
             }
 
             const itemTenant = extractLogItemTenantId(item);
+            const isFrontendRow = Boolean(
+              item?.isFrontend ||
+                item?.details?.source === 'frontend' ||
+                (item?.details?.log_source &&
+                  !String(item.details.log_source).toLowerCase().includes('servidor node'))
+            );
+
+            const extractedUrl =
+              item?.endpoint ||
+              item?.details?.url ||
+              item?.details?.endpoint ||
+              item?.details?.details?.url ||
+              undefined;
+            const extractedMethod =
+              item?.method ||
+              item?.details?.method ||
+              msg.match(/\b(?:em|\()\s*(GET|POST|PUT|PATCH|DELETE)\b/i)?.[1]?.toUpperCase() ||
+              undefined;
+            const rawHttpStatus =
+              item?.httpStatus ??
+              item?.details?.status ??
+              item?.details?.http_status ??
+              item?.details?.httpStatus ??
+              (msg.match(/\bHTTP(?: Error)?\s+(\d{3})\b/i)?.[1]
+                ? Number(msg.match(/\bHTTP(?: Error)?\s+(\d{3})\b/i)![1])
+                : undefined);
+            const extractedHttpStatus =
+              typeof rawHttpStatus === 'number' && Number.isFinite(rawHttpStatus)
+                ? rawHttpStatus
+                : undefined;
+
+            const rawExplicitNode =
+              item?.details?.node ||
+              item?.details?.nodeId ||
+              item?.details?.node_id ||
+              item?.details?.details?.node ||
+              (!isFrontendRow ? item?.nodeId : null) ||
+              null;
+            const urlNode =
+              typeof extractedUrl === 'string'
+                ? extractedUrl.includes('wh1ss8sy848ufj6zh8t492y7') ||
+                  extractedUrl.includes('api-alpha')
+                  ? 'ALFA-A'
+                  : extractedUrl.includes('owckk0k8w8soo40w40owc4ss')
+                    ? 'PROD-C'
+                    : null
+                : null;
+            const normalizedDetailNode =
+              rawExplicitNode === 'production-worker'
+                ? 'PROD-C'
+                : rawExplicitNode === 'alpha-worker'
+                  ? 'ALFA-A'
+                  : rawExplicitNode;
+
+            const resolvedNodeId = isFrontendRow
+              ? normalizedDetailNode || urlNode || undefined
+              : normalizedDetailNode || urlNode || node.nodeId;
+
+            const resolvedSource =
+              item?.originSource ||
+              (isFrontendRow
+                ? String(item?.details?.log_source || 'Frontend (App Web)')
+                : `Servidor Node.js (${resolvedNodeId || node.nodeId})`);
+
             onEvent({
               level: rawLevel === 'warn' ? 'warn' : 'error',
               subsystem: item?.subsystem,
               code: item?.code,
               message: msg,
-              source: `Servidor Node.js (${node.nodeId})`,
-              nodeId: item?.nodeId || node.nodeId,
-              tenantId: itemTenant || activeTenantId,
-              instanceId: item?.instanceId || item?.instance_id || item?.details?.instanceId,
-              waPlatform: item?.waPlatform || item?.details?.waPlatform,
-              httpStatus: item?.httpStatus,
+              source: resolvedSource,
+              nodeId: resolvedNodeId,
+              tenantId: itemTenant,
+              instanceId:
+                item?.instanceId ||
+                item?.instance_id ||
+                item?.details?.instanceId ||
+                item?.details?.instance_id,
+              waPlatform:
+                item?.waPlatform ||
+                item?.details?.waPlatform ||
+                item?.details?.wa_platform,
+              endpoint: extractedUrl,
+              method: extractedMethod,
+              httpStatus: extractedHttpStatus,
               traceId: item?.traceId,
               origin: 'backend_sync',
               requiresAction: Boolean(
@@ -818,7 +1047,10 @@ export async function runBackendErrorSync(params: BackendErrorSyncParams): Promi
               lastSeen: item?.lastSeen,
               occurrences: item?.occurrences || item?.count || 1,
               skipPersist: true,
-              details: item
+              details: {
+                ...item,
+                dbLogId: item?.dbLogId || (item?.source === 'system_logs' ? item?.id : undefined)
+              }
             });
             ingestedCount++;
           }

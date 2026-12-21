@@ -669,7 +669,7 @@ class QueueProcessor {
                         targetJid = resolvedTarget.jid;
                         if (resolvedTarget.exists === false) {
                             const notRegisteredReason = 'Este número de telefone não possui conta ativa no WhatsApp.';
-                            console.warn(`[QueueProcessor] Destinatário sem WhatsApp (${msg.chat_jid} -> ${targetJid}). Cancelando item ${msg.id} sem retentativa.`);
+                            console.info(`[QueueProcessor] Destinatário sem WhatsApp (${msg.chat_jid} -> ${targetJid}). Cancelando item ${msg.id} sem retentativa.`);
                             await supabase
                                 .from('wa_outgoing_messages')
                                 .update({

@@ -712,6 +712,72 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.0.2',
+    date: '20/12/2026',
+    summary:
+      'DevLogger 360° com Arquivamento Persistente no Banco (Anti-Zumbi), Isolamento Estrito Empresa Atual ⇄ Global + Infra, Atribuição Fiel de Nó (PROD-C vs ALFA-A vs Frontend), Serialização Completa de Exceptions e Resiliência Não-Bloqueante em Auditorias do SessionManager / Servidor v8.7.4 (v9.0.2)',
+    notes: [
+      {
+        id: 'v9-0-2-devlogger-persistent-ack-and-scope-toggle',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Arquivamento Definitivo no Banco (✓ Arquivar) & Seletor Empresa Atual ⇄ Global + Infra no DevLogger 360°',
+        description:
+          'Novo endpoint autenticado POST /api/v1/system/logs/ack integrado ao botão "✓ Arquivar" de cada card e à lixeira do DevLogger 360° — marcando incidentes resolvidos em RAM e em public.system_logs para nunca reaparecerem ao recarregar a tela, além de botão de escopo Empresa Atual vs Global + Infra.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Observabilidade SaaS • Cockpit Antigravity DevLogger 360°',
+          purpose:
+            'Permitir arquivar incidentes já tratados de forma definitiva no banco de dados (impedindo que erros históricos já corrigidos voltem após F5) e isolar 100% os logs da empresa selecionada sem misturar eventos globais de infraestrutura.',
+          whereToAccess: [
+            '1. Clique no botão flutuante do Terminal/Alerta no canto inferior direito para abrir o Cockpit DevLogger 360°',
+            '2. Na aba "🚨 Central 360°", localize a barra de filtros temporais à direita para alternar entre "🏢 Empresa Atual" e "🌐 Global + Infra"',
+            '3. Em qualquer card de evento, clique em "✓ Arquivar" (ou no ícone de Lixeira no topo direito) para limpar na hora e arquivar no Supabase'
+          ],
+          howToTest: [
+            '1. Abra o DevLogger 360° em qualquer empresa (ex.: Burguer Plus) e verifique que apenas eventos da própria empresa aparecem por padrão.',
+            '2. Clique em "✓ Arquivar" em um evento ou no botão de Lixeira no topo e recarregue a página (F5): o evento arquivado não voltará mais.',
+            '3. Se for SuperAdmin, clique em "🏢 Empresa Atual" para alternar para "🌐 Global + Infra" e inspecionar eventos globais rotulados como Global / Infraestrutura.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Cockpit DevLogger 360° ➔ Aba Central 360° (Cabeçalho do Card & Filtros)',
+            contextElements: ['🏢 Empresa Atual', '📋 Copiar Diagnóstico', '🗑️ Limpar & Arquivar'],
+            targetButtonLabel: '✓ Arquivar 👆 Clique Aqui',
+            targetButtonPosition:
+              'Canto superior direito de cada card de erro (ao lado de "📋 Copiar Diagnóstico") e seletor de escopo na barra de filtros',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Logs de Operação & Telemetria (/settings/logs)',
+            route: '/settings/logs'
+          }
+        }
+      },
+      {
+        id: 'v9-0-2-node-attribution-and-error-serialization',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Atribuição Fiel PROD-C vs ALFA-A vs Frontend e Fim de "[object Object]" em Logs do Console',
+        description:
+          'Elimina a duplicação de leitura histórica de system_logs pelo nó ALFA-A, preserva a origem real (Frontend vs PROD-C vs ALFA-A), extrai automaticamente endpoint/método/HTTP status de registros do banco e serializa objetos Error com mensagem e stack completos.'
+      },
+      {
+        id: 'v9-0-2-session-manager-audit-resilience',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Resiliência Não-Bloqueante de Auditoria no SessionManager (8s Timeout & Classificação SUPABASE_RLS)',
+        description:
+          'Gravações de auditoria em wa_connection_events agora operam com timeout curto de 8s, vinculam tenantId e instanceId reais da sessão e tratam oscilações transitórias de escrita no banco como aviso não-crítico sem gerar falso alarme de queda Baileys XMPP.'
+      }
+    ]
+  },
+  {
     version: '9.0.1',
     date: '20/12/2026',
     summary:

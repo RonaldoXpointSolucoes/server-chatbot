@@ -18,6 +18,8 @@ import {
   upsertFingerprintedEvent,
   runBackendErrorSync,
   resetBackendSyncCursors,
+  setBackendClearedWatermark,
+  formatConsoleTelemetryArgs,
   isLogItemAllowedForTenant,
   resolveEngineApiKeyHeaderPair
 } from './fetchInterceptorCore.ts';
@@ -771,8 +773,25 @@ test('multi-tenant SSE filter & Seam 2 global_api_key security guards (no public
   assert.equal(isLogItemAllowedForTenant({ tenantId: tenantA }, tenantA, false), true);
   assert.equal(isLogItemAllowedForTenant({ tenant_id: tenantB }, tenantA, false), false);
   assert.equal(isLogItemAllowedForTenant({ details: { company_id: tenantB } }, tenantA, false), false);
-  assert.equal(isLogItemAllowedForTenant({ tenant_id: tenantB }, tenantA, true), true);
-  assert.equal(isLogItemAllowedForTenant({ message: 'global server boot event' }, tenantA, false), true);
+  assert.equal(
+    isLogItemAllowedForTenant({ tenant_id: tenantB }, tenantA, true, false),
+    false,
+    'Scoped tenant view must NOT mix cross-tenant logs unless global scope is toggled on'
+  );
+  assert.equal(
+    isLogItemAllowedForTenant({ tenant_id: tenantB }, tenantA, true, true),
+    true,
+    'Platform admin with global scope enabled receives cross-tenant & global logs'
+  );
+  assert.equal(
+    isLogItemAllowedForTenant({ message: 'global server boot event' }, tenantA, false),
+    false,
+    'Unscoped tenant_id: null backend events must NOT leak into non-admin customer workspaces'
+  );
+  assert.equal(
+    isLogItemAllowedForTenant({ message: 'global server boot event' }, null, true),
+    true
+  );
 
   const engineAuthSrc = fs.readFileSync(path.join(repoRoot, 'src/utils/engineAuthHeaders.ts'), 'utf8');
   assert.equal(
@@ -802,9 +821,10 @@ test('multi-tenant SSE filter & Seam 2 global_api_key security guards (no public
   const devLoggerSrc = fs.readFileSync(path.join(repoRoot, 'src/components/DevLogger.tsx'), 'utf8');
   assert.ok(
     devLoggerSrc.includes('/api/v1/system/logs/stream${streamTenantQuery}') &&
-      devLoggerSrc.includes('isLogItemAllowedForTenant(logItem, activeSseTenantId, isAdminNow)') &&
+      devLoggerSrc.includes('isLogItemAllowedForTenant(') &&
+      devLoggerSrc.includes('acknowledgeBackendLogs(') &&
       devLoggerSrc.includes('logItem?.requiresAction ??'),
-    'DevLogger.tsx must scope SSE /stream by tenantId for non-admins and read requiresAction ?? requires_action'
+    'DevLogger.tsx must scope SSE /stream by tenantId, support permanent DB ack, and read requiresAction ?? requires_action'
   );
 });
 
@@ -869,4 +889,159 @@ test('engineAuthHeaders x-api-key vs apikey separation: never copies companies.g
       engineAuthSrc.includes("if (resolvedApiKey) {\r\n    headers['x-api-key'] = resolvedApiKey;\r\n  }\r\n  if (cleanExplicitKey) {\r\n    headers['apikey'] = cleanExplicitKey;\r\n  }"),
     "engineAuthHeaders.ts must strictly guard headers['apikey'] behind if (cleanExplicitKey)"
   );
+});
+
+test('multi-node PROD-C + ALFA-A sync: never polls shared /recent DB on ALFA-A, preserves Frontend/PROD-C source, honors cleared watermark, and formats Error args without [object Object]', async () => {
+  resetBackendSyncCursors();
+
+  const tenantBp = '9057ca36-0b29-4fe5-89fb-be5e13387030';
+  const nodes = [
+    { nodeId: 'PROD-C', label: 'Produção (PROD-C)', baseUrl: 'https://prod.engine' },
+    { nodeId: 'ALFA-A', label: 'Homologação (ALFA-A)', baseUrl: 'https://alpha.engine' }
+  ];
+
+  const calledUrls = [];
+  const emitted = [];
+
+  const mockFetch = async (url) => {
+    const u = String(url);
+    calledUrls.push(u);
+
+    if (u.startsWith('https://prod.engine/api/v1/system/logs/recent?')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          logs: [
+            {
+              id: 'prod-db-1',
+              level: 'error',
+              subsystem: 'AUTOMATION_AI',
+              code: 'JS_TYPE_ERROR',
+              message: '[CrmCopilot API] Erro no PROD-C',
+              tenantId: tenantBp,
+              nodeId: 'PROD-C',
+              originSource: 'Servidor Node.js (PROD-C)',
+              timestamp: '2026-12-20T10:00:00.000Z'
+            },
+            {
+              id: 'fe-db-1',
+              level: 'error',
+              subsystem: 'AUTOMATION_AI',
+              message: 'HTTP Error 500 em POST',
+              tenantId: tenantBp,
+              isFrontend: true,
+              originSource: 'Fetch (Node Server)',
+              nodeId: 'PROD-C',
+              endpoint: 'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io/api/v1/crm-copilot/interact',
+              method: 'POST',
+              httpStatus: 500,
+              timestamp: '2026-12-20T10:00:01.000Z'
+            },
+            {
+              id: 'resolved-db-1',
+              level: 'error',
+              subsystem: 'API_GATEWAY',
+              message: 'Já resolvido anteriormente',
+              tenantId: tenantBp,
+              resolved: true,
+              timestamp: '2026-12-20T10:00:02.000Z'
+            }
+          ]
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+
+    // ALFA-A should ONLY receive `/recent-errors` (RAM buffer), NEVER `/recent`!
+    if (u.startsWith('https://alpha.engine/api/v1/system/logs/recent-errors')) {
+      return new Response(JSON.stringify({ ok: true, errors: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+
+    throw new Error(`Unexpected URL fetched: ${u}`);
+  };
+
+  await runBackendErrorSync({
+    activeTenantId: tenantBp,
+    includeFullRecent: true,
+    nodes,
+    headers: { 'x-devlogger-probe': '1' },
+    isPlatformAdmin: true,
+    fetchImpl: mockFetch,
+    onEvent: (ev) => emitted.push(ev)
+  });
+
+  // Verify ALFA-A was NEVER queried on `/recent` (shared DB)
+  assert.equal(
+    calledUrls.some((u) => u.startsWith('https://alpha.engine/api/v1/system/logs/recent?')),
+    false,
+    'ALFA-A must NEVER be queried for shared DB `/recent` rows'
+  );
+  assert.equal(emitted.length, 2, 'Resolved row must be skipped; 2 active rows emitted');
+  assert.equal(emitted[0].source, 'Servidor Node.js (PROD-C)');
+  assert.equal(emitted[0].nodeId, 'PROD-C');
+  assert.equal(emitted[1].source, 'Fetch (Node Server)');
+  assert.equal(emitted[1].httpStatus, 500);
+  assert.match(emitted[1].endpoint, /\/api\/v1\/crm-copilot\/interact/);
+
+  // Verify cleared watermark blocks older historical logs on fresh hydration
+  resetBackendSyncCursors();
+  setBackendClearedWatermark(tenantBp, new Date('2026-12-20T12:00:00.000Z').getTime());
+  const emittedAfterClear = [];
+  await runBackendErrorSync({
+    activeTenantId: tenantBp,
+    includeFullRecent: true,
+    nodes,
+    headers: { 'x-devlogger-probe': '1' },
+    isPlatformAdmin: true,
+    fetchImpl: mockFetch,
+    onEvent: (ev) => emittedAfterClear.push(ev)
+  });
+  assert.equal(
+    emittedAfterClear.length,
+    0,
+    'Historical logs older than cleared watermark must never resurrect'
+  );
+
+  // Verify formatConsoleTelemetryArgs appends Error.message and never produces `[object Object]`
+  const formattedConsole = formatConsoleTelemetryArgs([
+    '[CrmCopilot] Erro na interação:',
+    new TypeError('(eligibleBots || []).filter is not a function')
+  ]);
+  assert.equal(
+    formattedConsole.message,
+    '[CrmCopilot] Erro na interação: (eligibleBots || []).filter is not a function'
+  );
+  assert.equal(formattedConsole.message.includes('[object Object]'), false);
+  assert.equal(formattedConsole.serializedArgs[1].name, 'TypeError');
+  assert.ok(formattedConsole.serializedArgs[1].stack);
+
+  // Verify diagnosticFormatter labels unscoped backend logs as 'Global / Infraestrutura' instead of active companyName
+  const globalBlock = formatSingleDiagnosticBlock(
+    {
+      id: 'g-1',
+      type: 'warn',
+      subsystem: 'SUPABASE_RLS',
+      code: 'WA_CONNECTION_EVENT_AUDIT_TIMEOUT',
+      message: '[SessionManager/LogEvent] Oscilação transitória',
+      source: 'Servidor Node.js (PROD-C)',
+      origin: 'backend_sync',
+      timestamp: '2026-12-20T23:00:00.000Z'
+    },
+    {
+      appVersion: '9.0.1',
+      serverVersion: '8.7.3',
+      nodeId: 'PROD-C',
+      route: '/chat',
+      tenantId: tenantBp,
+      companyName: 'Burguer Plus'
+    }
+  );
+  assert.match(globalBlock, /"tenantId": null/);
+  assert.match(globalBlock, /"companyName": "Global \/ Infraestrutura"/);
+  assert.equal(globalBlock.includes('"companyName": "Burguer Plus"'), false);
+
+  resetBackendSyncCursors();
 });

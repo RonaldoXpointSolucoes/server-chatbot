@@ -188,7 +188,11 @@ export function inferSubsystem(message = '', explicitSubsystem = '') {
     lower.includes('gemini') ||
     lower.includes('autoragtrainer') ||
     lower.includes('crmcopilot') ||
+    lower.includes('crm-copilot') ||
+    lower.includes('copilot') ||
     lower.includes('automationworker') ||
+    lower.includes('/api/v1/knowledge/') ||
+    lower.includes('/api/v1/bots/') ||
     lower.includes('totem') ||
     lower.includes('audiotranscriber') ||
     lower.includes('imageanalyzer') ||
@@ -196,7 +200,13 @@ export function inferSubsystem(message = '', explicitSubsystem = '') {
   ) {
     return SUBSYSTEMS.AUTOMATION_AI;
   }
-  if (lower.includes('api gateway') || lower.includes('ssrf') || lower.includes('[http ')) {
+  if (
+    lower.includes('api gateway') ||
+    lower.includes('ssrf') ||
+    lower.includes('[http ') ||
+    lower.includes('http error ') ||
+    lower.includes('/api/v1/')
+  ) {
     return SUBSYSTEMS.API_GATEWAY;
   }
 

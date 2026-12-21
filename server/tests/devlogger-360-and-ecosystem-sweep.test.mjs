@@ -11,6 +11,7 @@ import {
 import StructuredLogger from '../src/telemetry/StructuredLogger.js';
 import {
   errorBuffer,
+  formatDbSystemLogRow,
   createSystemLoggerRouter,
   resetSystemLoggerForTests
 } from '../src/system-logger.js';
@@ -1305,4 +1306,157 @@ test('10. requireTenant on /api/v1/instances/:instanceId/* accepts per-instance 
     body: JSON.stringify({ method: 'getBusinessProfile' })
   });
   assert.equal(resInvalidKey.status, 401);
+});
+
+test('11. DevLogger 360° telemetry attribution, strict workspace isolation, POST /ack permanent archival, and formatDbSystemLogRow lifting', async (t) => {
+  resetSystemLoggerForTests();
+
+  const tenantBp = '9057ca36-0b29-4fe5-89fb-be5e13387030';
+  const tenantOther = '22222222-3333-4444-8555-666666666666';
+
+  const db = createMockSupabase({
+    companies: [
+      {
+        id: XPOINT_MASTER_TENANT_ID,
+        name: 'X-Point Soluções',
+        email: 'ronaldo.xpointsolucoes@gmail.com',
+        global_api_key: 'xpoint-master-key'
+      },
+      {
+        id: tenantBp,
+        name: 'Burguer Plus',
+        email: 'bp@cliente.com',
+        global_api_key: 'bp-key-999'
+      }
+    ],
+    jwtUsers: {
+      'jwt-ronaldo': { id: 'u-ronaldo', email: 'ronaldo.xpointsolucoes@gmail.com' }
+    },
+    system_logs: [
+      {
+        id: 'global-unscoped-log',
+        type: 'Action Required Error',
+        level: 'error',
+        message: '[SessionManager/LogEvent] Erro ao gravar evento disconnected: Timeout em operação retryWithBackoff (20000ms)',
+        tenant_id: null,
+        company_id: null,
+        payload: {
+          subsystem: 'BAILEYS_XMPP',
+          node: 'PROD-C',
+          requires_action: true
+        },
+        created_at: '2026-12-19T23:41:44.874Z'
+      },
+      {
+        id: 'frontend-fetch-500',
+        type: 'Fetch (Node Server)',
+        level: 'error',
+        message: 'HTTP Error 500 em POST',
+        tenant_id: tenantBp,
+        company_id: tenantBp,
+        payload: {
+          source: 'frontend',
+          log_source: 'Fetch (Node Server)',
+          url: 'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io/api/v1/crm-copilot/interact',
+          response: '{"ok":false,"error":"(eligibleBots || []).filter is not a function"}',
+          requires_action: false
+        },
+        created_at: '2026-12-20T01:33:15.027Z'
+      },
+      {
+        id: 'already-resolved-log',
+        type: 'Backend Error',
+        level: 'error',
+        message: '[CrmCopilot API] Erro antigo já arquivado',
+        tenant_id: tenantBp,
+        company_id: tenantBp,
+        payload: {
+          subsystem: 'AUTOMATION_AI',
+          node: 'PROD-C',
+          resolved: true,
+          requires_action: false
+        },
+        created_at: '2026-12-20T01:33:14.815Z'
+      },
+      {
+        id: 'other-tenant-log',
+        type: 'Backend Error',
+        level: 'error',
+        message: '[Gastrofood] Erro de outro restaurante',
+        tenant_id: tenantOther,
+        company_id: tenantOther,
+        payload: { subsystem: 'GASTROFOOD', node: 'PROD-C', requires_action: true },
+        created_at: '2026-12-20T02:00:00.000Z'
+      }
+    ]
+  });
+
+  // A) formatDbSystemLogRow preserves Frontend source, extracts PROD-C from URL, and lifts endpoint + httpStatus=500
+  const formattedFrontend = formatDbSystemLogRow(db.state.system_logs[1]);
+  assert.equal(formattedFrontend.isFrontend, true);
+  assert.equal(formattedFrontend.originSource, 'Fetch (Node Server)');
+  assert.equal(formattedFrontend.nodeId, 'PROD-C');
+  assert.equal(
+    formattedFrontend.endpoint,
+    'https://owckk0k8w8soo40w40owc4ss.69.62.92.212.sslip.io/api/v1/crm-copilot/interact'
+  );
+  assert.equal(formattedFrontend.method, 'POST');
+  assert.equal(formattedFrontend.httpStatus, 500);
+  assert.equal(formattedFrontend.subsystem, 'AUTOMATION_AI');
+
+  const app = express();
+  app.use('/api/v1/system/logs', createSystemLoggerRouter({ supabaseClient: db }));
+  const baseUrl = await startTestApp(t, app);
+
+  // B) SuperAdmin viewing Burguer Plus workspace (`?tenantId=tenantBp` WITHOUT `includeGlobal=true`)
+  //    MUST NOT receive `tenant_id: null` global logs or `resolved: true` logs!
+  const scopedRes = await fetch(`${baseUrl}/api/v1/system/logs/recent?tenantId=${tenantBp}`, {
+    headers: { Authorization: 'Bearer jwt-ronaldo' }
+  });
+  assert.equal(scopedRes.status, 200);
+  const scopedBody = await scopedRes.json();
+  assert.equal(scopedBody.logs.length, 1);
+  assert.equal(scopedBody.logs[0].id, 'frontend-fetch-500');
+  assert.equal(
+    scopedBody.logs.some((l) => l.id === 'global-unscoped-log'),
+    false,
+    'Unscoped tenant_id: null logs must NOT pollute a specific tenant workspace view by default'
+  );
+  assert.equal(
+    scopedBody.logs.some((l) => l.id === 'already-resolved-log'),
+    false,
+    'Already resolved logs must be excluded by default'
+  );
+
+  // C) SuperAdmin with `?includeGlobal=true` DOES receive `global-unscoped-log` with `tenantId: null` preserved
+  const globalRes = await fetch(
+    `${baseUrl}/api/v1/system/logs/recent?tenantId=${tenantBp}&includeGlobal=true`,
+    { headers: { Authorization: 'Bearer jwt-ronaldo' } }
+  );
+  const globalBody = await globalRes.json();
+  const unscopedEntry = globalBody.logs.find((l) => l.id === 'global-unscoped-log');
+  assert.ok(unscopedEntry);
+  assert.equal(unscopedEntry.tenantId, null, 'Global log must keep tenantId === null');
+  assert.equal(unscopedEntry.nodeId, 'PROD-C');
+
+  // D) POST /api/v1/system/logs/ack permanently archives active logs for `tenantBp` in DB & RAM
+  const ackRes = await fetch(`${baseUrl}/api/v1/system/logs/ack`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': 'bp-key-999'
+    },
+    body: JSON.stringify({ tenantId: tenantBp, clearAllForScope: true })
+  });
+  assert.equal(ackRes.status, 200);
+  const ackBody = await ackRes.json();
+  assert.equal(ackBody.ok, true);
+  assert.equal(ackBody.archivedDb, 1);
+
+  // Subsequent GET /recent for `tenantBp` returns 0 zombie errors!
+  const afterAckRes = await fetch(`${baseUrl}/api/v1/system/logs/recent?tenantId=${tenantBp}`, {
+    headers: { 'x-api-key': 'bp-key-999' }
+  });
+  const afterAckBody = await afterAckRes.json();
+  assert.equal(afterAckBody.logs.length, 0, 'Cleared logs must NEVER return as zombies on reload');
 });

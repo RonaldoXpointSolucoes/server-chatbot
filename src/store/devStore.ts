@@ -70,6 +70,7 @@ interface DevStore {
     source?: string
   ) => void;
   clearLogs: () => void;
+  removeLog: (logId: string, fingerprint?: string) => void;
   toggleVisibility: () => void;
   toggleEnabled: () => void;
   setShowServerLogs: (val: boolean) => void;
@@ -189,13 +190,17 @@ export const useDevStore = create<DevStore>()(
               sessionStorage.getItem('current_tenant_id')
             : null;
 
+        const isBackendSynced =
+          log.origin === 'backend_sync' ||
+          String(log.source || '').toLowerCase().includes('servidor node') ||
+          sanitizedDetails?.source === 'system_logs';
+
         const extractedTenant =
           log.tenantId ||
           sanitizedDetails?.tenantId ||
           sanitizedDetails?.tenant_id ||
           sanitizedDetails?.company_id ||
-          storageTenant ||
-          undefined;
+          (isBackendSynced ? undefined : storageTenant || undefined);
 
         const extractedInstance =
           log.instanceId ||
@@ -265,7 +270,7 @@ export const useDevStore = create<DevStore>()(
             // Coalesce simultaneous fetch_interceptor + ui_handler reports of the exact same click (<500ms)
             const isCrossLayerSameEvent =
               Boolean(existing.origin && log.origin && existing.origin !== log.origin) &&
-              Math.abs(nextMs - prevLastMs) < 500;
+              Math.abs(nextMs - prevLastMs) < 3000;
 
             const incomingOccurrences = Math.max(1, Number(log.occurrences || 1));
             const nextOccurrences = isCrossLayerSameEvent
@@ -488,6 +493,13 @@ export const useDevStore = create<DevStore>()(
       clearLogs: () => {
         seenServerLogIds.clear();
         set({ logs: [] });
+      },
+      removeLog: (logId, fingerprint) => {
+        set((state) => ({
+          logs: state.logs.filter(
+            (l) => l.id !== logId && (!fingerprint || l.fingerprint !== fingerprint)
+          )
+        }));
       },
       toggleVisibility: () => set((state) => ({ isVisible: !state.isVisible })),
       toggleEnabled: () => set((state) => ({ isEnabled: !state.isEnabled })),

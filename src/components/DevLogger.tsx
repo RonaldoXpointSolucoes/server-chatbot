@@ -40,6 +40,7 @@ import {
   initDevTelemetryBus,
   reportTelemetryEvent,
   syncBackendRecentErrors,
+  acknowledgeBackendLogs,
   getMonitoredEngineNodes,
   extractLogItemTenantId,
   isLogItemAllowedForTenant
@@ -71,6 +72,7 @@ export default function DevLogger() {
     toggleVisibility,
     addLog,
     clearLogs,
+    removeLog,
     showServerLogs,
     setShowServerLogs
   } = useDevStore();
@@ -127,6 +129,7 @@ export default function DevLogger() {
   >('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [timeFilter, setTimeFilter] = useState<'all' | '15m' | '1h' | 'today'>('all');
+  const [consoleGlobalScope, setConsoleGlobalScope] = useState<boolean>(false);
 
   // AI Diagnosis & Safe 2-Step Kanban Card Creation (never wipes logs before user confirmation!)
   const [isAnalyzingAiLogs, setIsAnalyzingAiLogs] = useState(false);
@@ -348,8 +351,9 @@ export default function DevLogger() {
 
     // Immediate sync on boot/enable or workspace change
     syncBackendRecentErrors({
-      tenantId: tenantInfo?.id,
-      includeFullRecent: isVisible
+      tenantId: consoleGlobalScope ? null : tenantInfo?.id,
+      includeFullRecent: isVisible,
+      includeGlobal: consoleGlobalScope
     }).catch(() => {});
 
     const intervalId = setInterval(() => {
@@ -357,13 +361,14 @@ export default function DevLogger() {
         return;
       }
       syncBackendRecentErrors({
-        tenantId: tenantInfo?.id,
-        includeFullRecent: false
+        tenantId: consoleGlobalScope ? null : tenantInfo?.id,
+        includeFullRecent: false,
+        includeGlobal: consoleGlobalScope
       }).catch(() => {});
     }, 25000);
 
     return () => clearInterval(intervalId);
-  }, [isEnabled, isCustomerPixCheckout, tenantInfo?.id, isVisible]);
+  }, [isEnabled, isCustomerPixCheckout, tenantInfo?.id, isVisible, consoleGlobalScope]);
 
   // Live SSE & Node Telemetry when Cockpit Drawer is OPEN (across PROD-C & ALFA-A)
   useEffect(() => {
@@ -407,7 +412,7 @@ export default function DevLogger() {
 
     const activeSseTenantId = resolveActiveTenantId(tenantInfo?.id);
     const streamTenantQuery =
-      !isPlatformAdminSession() && activeSseTenantId
+      !consoleGlobalScope && activeSseTenantId
         ? `?tenantId=${encodeURIComponent(activeSseTenantId)}`
         : '';
 
@@ -418,8 +423,18 @@ export default function DevLogger() {
           try {
             const data = JSON.parse(event.data);
             const processItem = (logItem: any) => {
+              if (logItem?.resolved === true || logItem?.details?.resolved === true) {
+                return;
+              }
               const isAdminNow = isPlatformAdminSession();
-              if (!isLogItemAllowedForTenant(logItem, activeSseTenantId, isAdminNow)) {
+              if (
+                !isLogItemAllowedForTenant(
+                  logItem,
+                  consoleGlobalScope ? null : activeSseTenantId,
+                  isAdminNow,
+                  consoleGlobalScope
+                )
+              ) {
                 return;
               }
               const itemTenantId = extractLogItemTenantId(logItem);
@@ -473,18 +488,27 @@ export default function DevLogger() {
                   code: logItem?.code
                 })
               ) {
+                const resolvedNode = logItem?.nodeId || node.nodeId;
+                const resolvedSource =
+                  logItem?.originSource ||
+                  (logItem?.isFrontend || logItem?.details?.source === 'frontend'
+                    ? String(logItem?.details?.log_source || 'Frontend (App Web)')
+                    : `Servidor Node.js (${resolvedNode})`);
+
                 reportTelemetryEvent({
                   level: lvl === 'warn' ? 'warn' : 'error',
                   subsystem: logItem?.subsystem,
                   code: logItem?.code,
-                  nodeId: logItem?.nodeId || node.nodeId,
-                  source: `Servidor Node.js (${node.nodeId})`,
-                  tenantId: itemTenantId || activeSseTenantId || undefined,
+                  nodeId: logItem?.isFrontend ? logItem?.nodeId : resolvedNode,
+                  source: resolvedSource,
+                  tenantId: itemTenantId || undefined,
                   instanceId:
                     logItem?.instanceId ||
                     logItem?.instance_id ||
                     logItem?.details?.instanceId,
                   waPlatform: logItem?.waPlatform || logItem?.details?.waPlatform,
+                  endpoint: logItem?.endpoint || logItem?.details?.url || undefined,
+                  method: logItem?.method || logItem?.details?.method || undefined,
                   traceId: logItem?.traceId,
                   httpStatus: logItem?.httpStatus,
                   requiresAction: Boolean(
@@ -499,7 +523,7 @@ export default function DevLogger() {
                   skipPersist: true,
                   timestamp: logItem?.timestamp,
                   message: msg || 'Exceção/Alerta no Servidor Node.js',
-                  details: { ...logItem, nodeId: node.nodeId }
+                  details: { ...logItem, nodeId: resolvedNode }
                 });
               }
             };
@@ -592,7 +616,7 @@ export default function DevLogger() {
       sseList.forEach((s) => s.close());
       clearInterval(metricsTimer);
     };
-  }, [isVisible, isEnabled, engineUrl, tenantInfo?.id, activeTab, checkEngineStatus]);
+  }, [isVisible, isEnabled, engineUrl, tenantInfo?.id, activeTab, checkEngineStatus, consoleGlobalScope]);
 
   useEffect(() => {
     const resetModalScroll = () => {
@@ -806,6 +830,14 @@ export default function DevLogger() {
       .slice(0, 8)
       .map((b) => ({ timestamp: b.timestamp, message: b.message }));
 
+    const companiesById: Record<string, string> = {};
+    companies.forEach((c: any) => {
+      if (c?.id && c?.name) companiesById[String(c.id)] = String(c.name);
+    });
+    if (tenantInfo?.id && tenantInfo?.name) {
+      companiesById[String(tenantInfo.id)] = String(tenantInfo.name);
+    }
+
     return {
       appVersion,
       serverVersion: serverMeta?.engineVersion || serverMeta?.version || undefined,
@@ -813,9 +845,10 @@ export default function DevLogger() {
       route: typeof window !== 'undefined' ? window.location.pathname : '/',
       tenantId: tenantInfo?.id || resolveAuditTenantId(),
       companyName: tenantInfo?.name || null,
+      companiesById,
       recentBreadcrumbs: breadcrumbs
     };
-  }, [appVersion, serverMeta, tenantInfo, logs, resolveAuditTenantId]);
+  }, [appVersion, serverMeta, tenantInfo, logs, companies, resolveAuditTenantId]);
 
   const handleCopySingleDiagnostic = (log: any) => {
     const formatted = formatSingleDiagnosticBlock(
@@ -900,6 +933,7 @@ export default function DevLogger() {
   ): number => {
     let added = 0;
     pulledLogs.forEach((item) => {
+      if (item?.payload?.resolved === true || item?.payload?.acknowledged === true) return;
       if (shouldSuppressTelemetryNoise({ message: item.message, level: item.level })) return;
       added++;
       reportTelemetryEvent({
@@ -909,8 +943,13 @@ export default function DevLogger() {
         timestamp: item.created_at,
         details: item.payload,
         tenantId: item.company_id || undefined,
-        requiresAction: item.level === 'error' || item.level === 'fatal',
-        severity: item.level === 'error' || item.level === 'fatal' ? 'critical' : 'medium',
+        origin: 'backend_sync',
+        requiresAction: Boolean(
+          item.payload?.requiresAction ??
+            item.payload?.requires_action ??
+            (item.level === 'error' || item.level === 'fatal')
+        ),
+        severity: item.level === 'error' || item.level === 'fatal' ? 'high' : 'medium',
         skipPersist: true
       });
     });
@@ -1441,6 +1480,11 @@ export default function DevLogger() {
 
       if (clearLogsOnCardConfirm) {
         clearLogs();
+        acknowledgeBackendLogs({
+          tenantId: consoleGlobalScope ? null : tenantInfo?.id,
+          clearAllForScope: true,
+          includeGlobal: consoleGlobalScope
+        }).catch(() => {});
       }
 
       addLog({
@@ -1695,10 +1739,15 @@ export default function DevLogger() {
                   onClick={(e) => {
                     e.stopPropagation();
                     clearLogs();
-                    showToastFeedback('Histórico do DevLogger limpo!');
+                    acknowledgeBackendLogs({
+                      tenantId: consoleGlobalScope ? null : tenantInfo?.id,
+                      clearAllForScope: true,
+                      includeGlobal: consoleGlobalScope
+                    }).catch(() => {});
+                    showToastFeedback('Histórico limpo e arquivado no banco!');
                   }}
                   className="min-w-[40px] min-h-[40px] flex items-center justify-center text-[#94a3b8] hover:text-rose-300 bg-white/5 hover:bg-rose-500/15 border border-white/10 hover:border-rose-500/30 rounded-xl transition-all cursor-pointer active:scale-95"
-                  title="Limpar Histórico de Logs"
+                  title="Limpar & Arquivar Histórico de Logs (RAM + Banco)"
                 >
                   <Trash2 size={15} />
                 </button>
@@ -2453,26 +2502,51 @@ export default function DevLogger() {
                       })}
                     </div>
 
-                    <div className="flex items-center gap-0.5 bg-[#0e161d] p-0.5 rounded-xl border border-white/10 shrink-0">
-                      {[
-                        { id: 'all', label: 'Tudo' },
-                        { id: '15m', label: '15m' },
-                        { id: '1h', label: '1h' },
-                        { id: 'today', label: 'Hoje' }
-                      ].map((tf) => (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {isPlatformAdminSession() && (
                         <button
-                          key={tf.id}
                           type="button"
-                          onClick={() => setTimeFilter(tf.id as any)}
-                          className={`min-h-[24px] px-2 py-0.5 rounded-lg text-[10px] font-black uppercase cursor-pointer ${
-                            timeFilter === tf.id
-                              ? 'bg-indigo-500 text-white'
-                              : 'text-[#94a3b8] hover:text-white'
+                          onClick={() => {
+                            const nextScope = !consoleGlobalScope;
+                            clearLogs();
+                            setConsoleGlobalScope(nextScope);
+                          }}
+                          className={`min-h-[24px] px-2.5 py-0.5 rounded-xl text-[10px] font-black border transition-all cursor-pointer ${
+                            consoleGlobalScope
+                              ? 'bg-amber-500/20 text-amber-200 border-amber-400/50'
+                              : 'bg-[#0e161d] text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/10'
                           }`}
+                          title={
+                            consoleGlobalScope
+                              ? 'Mostrando todos os tenants + infraestrutura global. Clique para isolar apenas a empresa atual.'
+                              : 'Isolado estritamente na empresa atual. Clique para visão Global + Infraestrutura.'
+                          }
                         >
-                          {tf.label}
+                          {consoleGlobalScope ? '🌐 Global + Infra' : '🏢 Empresa Atual'}
                         </button>
-                      ))}
+                      )}
+
+                      <div className="flex items-center gap-0.5 bg-[#0e161d] p-0.5 rounded-xl border border-white/10 shrink-0">
+                        {[
+                          { id: 'all', label: 'Tudo' },
+                          { id: '15m', label: '15m' },
+                          { id: '1h', label: '1h' },
+                          { id: 'today', label: 'Hoje' }
+                        ].map((tf) => (
+                          <button
+                            key={tf.id}
+                            type="button"
+                            onClick={() => setTimeFilter(tf.id as any)}
+                            className={`min-h-[24px] px-2 py-0.5 rounded-lg text-[10px] font-black uppercase cursor-pointer ${
+                              timeFilter === tf.id
+                                ? 'bg-indigo-500 text-white'
+                                : 'text-[#94a3b8] hover:text-white'
+                            }`}
+                          >
+                            {tf.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -2646,6 +2720,31 @@ export default function DevLogger() {
                             </div>
 
                             <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const dbId =
+                                    log.details?.dbLogId ||
+                                    (log.details?.source === 'system_logs' ? log.details?.id : null);
+                                  removeLog(log.id, log.fingerprint);
+                                  if (dbId) {
+                                    acknowledgeBackendLogs({
+                                      tenantId: log.tenantId || tenantInfo?.id || null,
+                                      ids: [String(dbId)],
+                                      clearAllForScope: false,
+                                      includeGlobal: consoleGlobalScope
+                                    }).catch(() => {});
+                                  }
+                                  showToastFeedback('Evento arquivado como resolvido!');
+                                }}
+                                className="min-h-[28px] px-2 py-1 rounded-lg bg-white/5 hover:bg-emerald-500/20 border border-white/10 hover:border-emerald-500/35 text-[10px] font-bold text-slate-300 hover:text-emerald-200 flex items-center gap-1 cursor-pointer active:scale-95"
+                                title="Marcar este evento como resolvido e arquivá-lo no banco"
+                              >
+                                <CheckCircle2 size={11} />
+                                <span className="hidden sm:inline">Arquivar</span>
+                              </button>
+
                               <button
                                 type="button"
                                 onClick={(e) => {

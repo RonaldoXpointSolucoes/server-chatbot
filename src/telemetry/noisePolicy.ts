@@ -414,10 +414,20 @@ export function normalizeEndpointForFingerprint(rawUrl?: string | null): string 
 export function buildTelemetryFingerprint(input: FingerprintInput): string {
   const sub = String(input.subsystem || '').toUpperCase() || 'GENERIC';
   const lvl = String(input.level || 'error').toLowerCase();
+  const code = String(input.code || '').toUpperCase();
+
+  // Domain-specific business codes coalesce cleanly across fetch_interceptor, ui_handler, and backend_sync
+  const isDomainSpecificBusinessCode =
+    Boolean(code) &&
+    /^(?:WABIZ_|COMPANY_SETTINGS_|GASTROFOOD_|PIX_|WA_CONNECTION_EVENT_|DEVLOGGER_AI_)/.test(code);
+
+  if (isDomainSpecificBusinessCode) {
+    return [sub, 'DOMAIN_CODE', code].join('|');
+  }
+
   const method = String(input.method || '').toUpperCase();
   const path = normalizeEndpointForFingerprint(input.url);
   const status = input.httpStatus !== undefined && input.httpStatus !== null ? String(input.httpStatus) : '';
-  const code = String(input.code || '').toUpperCase();
 
   const cleanMsg = String(input.message || '')
     .trim()

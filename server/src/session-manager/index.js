@@ -12,6 +12,7 @@ import { useSupabaseAuthState, flushPendingWrites, sessionCaches, clearInstanceM
 import { BoundedMap } from '../utils/boundedCache.js';
 import eventProcessor, { EventProcessor } from '../event-processor/index.js';
 import { addLog } from '../system-logger.js';
+import StructuredLogger, { SUBSYSTEMS } from '../telemetry/StructuredLogger.js';
 import pino from 'pino';
 import { supabase, NODE_ID, retryWithBackoff, resolveTargetJid } from '../supabase.js';
 import { normalizeUrlsInText, ensureResilientUrlInfo } from '../flow-runtime/url-helper.js';
@@ -3759,22 +3760,50 @@ class SessionManager {
     }
 
     async logConnectionEvent(tenantId, instanceId, eventType, connectionStatus, disconnectReason, egressIp, egressCountry, payload = {}) {
+        const effectiveTenantId = this.getLiveTenantId(instanceId, tenantId) || null;
         try {
-            await retryWithBackoff(() =>
-                supabase.from('wa_connection_events').insert({
-                    instance_id: instanceId,
-                    tenant_id: tenantId,
-                    node_id: NODE_ID,
-                    event_type: eventType,
-                    connection_status: connectionStatus,
-                    disconnect_reason: disconnectReason,
-                    egress_ip: egressIp,
-                    egress_country: egressCountry,
-                    payload: payload
-                })
+            await retryWithBackoff(
+                () =>
+                    supabase.from('wa_connection_events').insert({
+                        instance_id: instanceId,
+                        tenant_id: effectiveTenantId,
+                        node_id: NODE_ID,
+                        event_type: eventType,
+                        connection_status: connectionStatus,
+                        disconnect_reason: disconnectReason,
+                        egress_ip: egressIp,
+                        egress_country: egressCountry,
+                        payload: payload
+                    }),
+                2,
+                500,
+                8000
             );
         } catch (err) {
-            console.error(`[SessionManager/LogEvent] Erro ao gravar evento ${eventType}:`, err.message);
+            const errMsg = err?.message || String(err);
+            const isTransientWriteTimeout =
+                /timeout|timed?\s*out|econnreset|etimedout|fetch failed|50[234]/i.test(errMsg);
+            const logFn = isTransientWriteTimeout
+                ? StructuredLogger.warn.bind(StructuredLogger)
+                : StructuredLogger.error.bind(StructuredLogger);
+            logFn({
+                subsystem: SUBSYSTEMS.SUPABASE_RLS,
+                code: isTransientWriteTimeout
+                    ? 'WA_CONNECTION_EVENT_AUDIT_TIMEOUT'
+                    : 'WA_CONNECTION_EVENT_AUDIT_ERROR',
+                tenantId: effectiveTenantId,
+                instanceId: instanceId || null,
+                requiresAction: !isTransientWriteTimeout,
+                message: `[SessionManager/LogEvent] ${
+                    isTransientWriteTimeout ? 'Oscilação transitória' : 'Erro'
+                } ao gravar auditoria ${eventType} (instância ${instanceId || 'N/A'}): ${errMsg}`,
+                details: {
+                    eventType,
+                    connectionStatus,
+                    disconnectReason: disconnectReason || null,
+                    isTransientWriteTimeout
+                }
+            });
         }
     }
 

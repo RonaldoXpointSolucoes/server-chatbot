@@ -17,6 +17,9 @@ import {
   createInstrumentedFetch,
   runBackendErrorSync,
   resetBackendSyncCursors,
+  setBackendClearedWatermark,
+  getBackendClearedWatermark,
+  formatConsoleTelemetryArgs,
   extractLogItemTenantId,
   isLogItemAllowedForTenant
 } from './fetchInterceptorCore.ts';
@@ -39,6 +42,9 @@ export {
   createInstrumentedFetch,
   runBackendErrorSync,
   resetBackendSyncCursors,
+  setBackendClearedWatermark,
+  getBackendClearedWatermark,
+  formatConsoleTelemetryArgs,
   extractLogItemTenantId,
   isLogItemAllowedForTenant
 };
@@ -119,6 +125,7 @@ export function reportTelemetryEvent(event: TelemetryEventInput): void {
 
 let isBusInitialized = false;
 let lastNetworkAnomalyAt = 0;
+let lastFetchErrorSnapshot: { text: string; at: number } | null = null;
 
 /**
  * Initializes global frontend 360° telemetry hooks ONCE (window.fetch, window.onerror,
@@ -131,11 +138,18 @@ export function initDevTelemetryBus(): void {
   // 1. Unified Fetch Interceptor
   if (typeof window.fetch === 'function') {
     const nativeFetch = window.fetch.bind(window);
-    window.fetch = createInstrumentedFetch(nativeFetch, reportTelemetryEvent, {
-      onTransientNetworkAnomaly: (ts) => {
-        lastNetworkAnomalyAt = ts;
+    window.fetch = createInstrumentedFetch(
+      nativeFetch,
+      (ev) => {
+        lastFetchErrorSnapshot = { text: String(ev.message || '').toLowerCase(), at: Date.now() };
+        reportTelemetryEvent(ev);
+      },
+      {
+        onTransientNetworkAnomaly: (ts) => {
+          lastNetworkAnomalyAt = ts;
+        }
       }
-    });
+    );
   }
 
   // 2. Unified window.onerror listener (single registration across the entire app)
@@ -235,22 +249,31 @@ export function initDevTelemetryBus(): void {
       if (args.some((a) => a && typeof a === 'object' && a.__reportedByDevTelemetry)) {
         return;
       }
-      const firstStr = typeof args[0] === 'string' ? args[0] : args[0]?.message || '';
-      if (firstStr.includes('[Conferência Caixa]')) return;
+      const { message: resolvedMsg, serializedArgs, extractedCode } =
+        formatConsoleTelemetryArgs(args);
+      if (resolvedMsg.includes('[Conferência Caixa]')) return;
 
-      const joined = args
-        .map((a) => (typeof a === 'string' ? a : a?.message || a?.stack || ''))
+      const joined = serializedArgs
+        .map((a) =>
+          typeof a === 'string'
+            ? a
+            : a?.stack || a?.message || JSON.stringify(a)
+        )
         .join(' ');
 
       if (
-        isDevHmrNoise(firstStr, joined) ||
-        shouldSuppressTelemetryNoise({ message: firstStr || joined, stackOrSource: joined })
+        isDevHmrNoise(resolvedMsg, joined) ||
+        shouldSuppressTelemetryNoise({
+          message: resolvedMsg,
+          stackOrSource: joined,
+          code: extractedCode
+        })
       ) {
         return;
       }
       if (
         shouldSuppressConsoleNetworkError({
-          message: firstStr || joined,
+          message: resolvedMsg,
           rawDetails: joined,
           navigatorOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
           lastNetworkLogAt: lastNetworkAnomalyAt,
@@ -260,19 +283,37 @@ export function initDevTelemetryBus(): void {
         return;
       }
 
-      const serialized = args.map((arg) =>
-        arg instanceof Error ? { name: arg.name, message: arg.message, stack: arg.stack } : arg
-      );
-      const resolvedMsg = firstStr || 'Erro App Frontend (Console)';
+      // Skip redundant `console.error('Erro na interação:', err)` wrapper when `fetch_interceptor`
+      // already captured the exact same underlying HTTP/API error `< 1500ms` ago
+      if (
+        lastFetchErrorSnapshot &&
+        Date.now() - lastFetchErrorSnapshot.at < 1500 &&
+        args.some((a) => {
+          const errText =
+            a instanceof Error
+              ? a.message
+              : a && typeof a === 'object' && typeof a.message === 'string'
+                ? a.message
+                : '';
+          return (
+            Boolean(errText && errText.length >= 6) &&
+            lastFetchErrorSnapshot!.text.includes(errText.toLowerCase())
+          );
+        })
+      ) {
+        return;
+      }
+
       const isNet = isTransientNetworkFetchMessage(resolvedMsg);
 
       reportTelemetryEvent({
         level: isNet ? 'warn' : 'error',
+        code: extractedCode,
         origin: 'global_trap',
         source: 'Console (Frontend)',
         severity: isNet ? 'low' : 'high',
         message: resolvedMsg,
-        details: { args: serialized, route: window.location.pathname }
+        details: { args: serializedArgs, route: window.location.pathname }
       });
     } catch {
       // ignore console hook errors
@@ -282,24 +323,36 @@ export function initDevTelemetryBus(): void {
   console.warn = (...args: any[]) => {
     originalConsoleWarn(...args);
     try {
-      const firstStr = typeof args[0] === 'string' ? args[0] : args[0]?.message || '';
-      if (!firstStr || firstStr.includes('[Conferência Caixa]') || firstStr.includes('[DevLogger]')) {
+      const { message: resolvedWarnMsg, serializedArgs, extractedCode } =
+        formatConsoleTelemetryArgs(args);
+      if (
+        !resolvedWarnMsg ||
+        resolvedWarnMsg.includes('[Conferência Caixa]') ||
+        resolvedWarnMsg.includes('[DevLogger]')
+      ) {
         return;
       }
-      const joined = args
-        .map((a) => (typeof a === 'string' ? a : a?.message || ''))
+      const joined = serializedArgs
+        .map((a) => (typeof a === 'string' ? a : a?.message || JSON.stringify(a)))
         .join(' ');
-      if (shouldSuppressTelemetryNoise({ message: firstStr || joined, stackOrSource: joined })) {
+      if (
+        shouldSuppressTelemetryNoise({
+          message: resolvedWarnMsg,
+          stackOrSource: joined,
+          code: extractedCode
+        })
+      ) {
         return;
       }
 
       reportTelemetryEvent({
         level: 'warn',
+        code: extractedCode,
         origin: 'global_trap',
         source: 'Console (Frontend)',
         severity: 'medium',
-        message: firstStr,
-        details: { args, route: window.location.pathname }
+        message: resolvedWarnMsg,
+        details: { args: serializedArgs, route: window.location.pathname }
       });
     } catch {
       // ignore console hook errors
@@ -377,9 +430,11 @@ export function getMonitoredEngineNodes(explicitTenantId?: string | null): Monit
 export async function syncBackendRecentErrors(options: {
   tenantId?: string | null;
   includeFullRecent?: boolean;
+  includeGlobal?: boolean;
   fetchImpl?: typeof fetch;
 } = {}): Promise<number> {
-  const activeTenantId = resolveActiveTenantId(options.tenantId);
+  const activeTenantId =
+    options.tenantId === null ? null : resolveActiveTenantId(options.tenantId);
   const nodes = getMonitoredEngineNodes(activeTenantId);
   const headers = await buildEngineAuthHeaders(activeTenantId, {
     includeContentType: false,
@@ -389,10 +444,55 @@ export async function syncBackendRecentErrors(options: {
   return runBackendErrorSync({
     activeTenantId,
     includeFullRecent: Boolean(options.includeFullRecent),
+    includeGlobal: Boolean(options.includeGlobal),
     nodes,
     headers,
     isPlatformAdmin: isPlatformAdminSession(),
     fetchImpl: options.fetchImpl || fetch,
     onEvent: (event) => reportTelemetryEvent(event as TelemetryEventInput)
   });
+}
+
+/**
+ * Permanently acknowledges / resolves logs in both `PROD-C` + `ALFA-A` RAM `errorBuffer`
+ * and Supabase `public.system_logs` (`payload.resolved = true`), plus records a local
+ * cleared-at watermark so cleared historical DB logs never resurrect on page reload.
+ */
+export async function acknowledgeBackendLogs(options: {
+  tenantId?: string | null;
+  ids?: string[];
+  clearAllForScope?: boolean;
+  includeGlobal?: boolean;
+  fetchImpl?: typeof fetch;
+} = {}): Promise<void> {
+  const activeTenantId =
+    options.tenantId === null ? null : resolveActiveTenantId(options.tenantId);
+  const clearAllForScope =
+    Boolean(options.clearAllForScope) || !options.ids || options.ids.length === 0;
+
+  if (clearAllForScope) {
+    setBackendClearedWatermark(activeTenantId, Date.now());
+  }
+
+  const nodes = getMonitoredEngineNodes(activeTenantId);
+  const headers = await buildEngineAuthHeaders(activeTenantId, {
+    includeContentType: true,
+    isProbe: true
+  });
+  const fetchFn = options.fetchImpl || fetch;
+
+  await Promise.allSettled(
+    nodes.map((node) =>
+      fetchFn(`${node.baseUrl}/api/v1/system/logs/ack`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          tenantId: activeTenantId,
+          ids: options.ids || [],
+          clearAllForScope,
+          includeGlobal: Boolean(options.includeGlobal)
+        })
+      })
+    )
+  );
 }
