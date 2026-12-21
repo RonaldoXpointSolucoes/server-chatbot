@@ -712,6 +712,93 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.0.4',
+    date: '21/12/2026',
+    summary:
+      'Auto-Recuperação Inteligente Pós-Hibernação (Wake-From-Sleep Realtime & Supabase Retry Guard), Cache Negativo de 30 Minutos para Avatares Privados do WhatsApp, Degradação Limpa HTTP 200 em profilePictureUrl/fetchStatus (Fim dos Falsos 403 WABIZ_XMPP_FORBIDDEN), Tolerância 3-Strikes nos Canais WebSocket e Pausa Offline/Aba Oculta no Monitor de Agendamentos / Servidor v8.7.6 (v9.0.4)',
+    notes: [
+      {
+        id: 'v9-0-4-wake-from-sleep-resilience-and-private-avatar-cache',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Auto-Recuperação Inteligente Pós-Hibernação (Wake-From-Sleep Realtime & Supabase) + Cache de 30 Minutos para Avatares Privados',
+        description:
+          'Novo motor global de detecção de transição de sono/rede (createWakeAndNetworkTransitionTracker com detecção síncrona de salto de relógio >5s, heartbeat de 2s e janela de estabilização de 10s) aliado ao cache negativo de 30 minutos (globalProfilePictureNegativeCache + deduplicação in-flight por instanceId:jid) para contatos com foto de perfil privada ou ausente no WhatsApp — reconectando sockets silenciosamente ao reabrir o notebook e zerando consultas repetidas de avatar.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Chat ao Vivo & Observabilidade • Resiliência Pós-Hibernação & Cache de Avatares',
+          purpose:
+            'Garantir que, ao reabrir a tampa do notebook ou recuperar o Wi-Fi, os canais Realtime e consultas de leitura do Supabase se auto-recuperem sem disparar falsos alarmes de timeout ou queda de canal, além de memorizar por 30 minutos contatos que ocultam a foto no WhatsApp para acelerar a navegação entre conversas.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) — o cache inteligente de 30m atua automaticamente ao carregar a lista e abrir conversas de contatos sem foto pública',
+            '2. Canto Inferior Direito ➔ Botão Flutuante do Cockpit DevLogger 360° ➔ Aba "🚨 Central 360°"',
+            '3. Clique em "🔄 Sincronizar Nós" (ou inspecione o farol em tempo real após suspender/retomar o computador) para validar a operação limpa sem alertas falsos'
+          ],
+          howToTest: [
+            '1. Abra o Chat ao Vivo (/chat) e clique em contatos que não exibem foto de perfil pública no WhatsApp: o avatar padrão é aplicado instantaneamente sem erros 403 e sem repetir chamadas nos próximos 30 minutos.',
+            '2. Suspenda/hiberne o computador (ou alterne a aba após período inativo) e retorne ao sistema: os canais Realtime (chat, inbox e etiquetas) reconectam silenciosamente em background.',
+            '3. Abra o Cockpit DevLogger 360° no canto inferior direito e confirme que nenhum falso erro WABIZ_XMPP_FORBIDDEN, REALTIME_*_CHANNEL_ERROR ou HTTP_TIMEOUT transitório foi disparado.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) & Cockpit DevLogger 360° (Monitor de Saúde Realtime)',
+            contextElements: ['👤 Avatar com Cache 30m', '🟢 Realtime Auto-Reconnect', '🏢 Empresa Atual'],
+            targetButtonLabel: '🔄 Sincronizar Nós 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra superior do Cockpit DevLogger 360° (canto inferior direito da tela) e carregamento automático de avatares no Chat (/chat)',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v9-0-4-profile-picture-privacy-clean-200-degradation',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Degradação Limpa HTTP 200 { result: null } em profilePictureUrl/fetchStatus — Fim dos Falsos Erros 403 WABIZ_XMPP_FORBIDDEN',
+        description:
+          'Roteia profilePictureUrl e fetchStatus passivamente no endpoint /api/v1/instances/:instanceId/invoke (timeout seguro de 6s sem forçar boot de sessão), convertendo recusas normais de privacidade do contato no WhatsApp (not-authorized, item-not-found, forbidden, 401/403/404) em HTTP 200 { ok: true, result: null, skipped: true, reason: "privacy_or_no_photo" } sem mascarar falhas reais de permissão em catálogo WABiz ou grupos.'
+      },
+      {
+        id: 'v9-0-4-supabase-retry-scope-abort-error-guard',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Respeito ao Escopo de Retry (isSupabaseRetryScopeActive) em AbortError Intermediários do Cliente Supabase',
+        description:
+          'Corrige o interceptador createInstrumentedFetch para honrar isSupabaseRetryScopeActive(method, url) e transições de sono/offline (didRequestSpanTransition) durante tentativas intermediárias de retry em leituras GET/HEAD, eliminando falsos alertas HTTP_TIMEOUT (8002ms) quando a retentativa automática do Supabase sucede ou cruza hibernação do sistema, mantendo alertas HIGH imediatos em falhas finais reais e mutações.'
+      },
+      {
+        id: 'v9-0-4-realtime-3-strike-channel-tolerance',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Tolerância de 3 Falhas Consecutivas (3-Strike) nos Canais WebSocket realtime_chat, inbox e tenant_labels',
+        description:
+          'Unifica o rastreamento de saúde dos canais Realtime (main/realtime_chat, inbox e tenant_labels) com reconexão coalescida, backoff progressivo e reset imediato ao atingir SUBSCRIBED, emitindo REALTIME_PERSISTENT_CHANNEL_ERROR apenas após 3 falhas consecutivas com aba visível e online fora da janela de retorno de sono, enquanto erros críticos de schema, RLS ou autenticação continuam reportados na hora.'
+      },
+      {
+        id: 'v9-0-4-schedule-monitor-hidden-offline-pause',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Pausa Inteligente em Aba Oculta/Offline e Projeção Indexada no useScheduleMonitor',
+        description:
+          'Suspende ticks periódicos de GET /rest/v1/scheduled_messages quando o navegador está offline ou com aba oculta, impede sobreposição de requisições concorrentes (isPollingRef), utiliza projeção enxuta de colunas (SCHEDULED_MESSAGES_POLL_SELECT apoiada por índice composto) e aplica debounce seguro ao retomar visibilidade ou conectividade.'
+      }
+    ]
+  },
+  {
     version: '9.0.3',
     date: '20/12/2026',
     summary:
