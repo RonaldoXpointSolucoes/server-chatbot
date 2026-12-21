@@ -712,6 +712,92 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.0.3',
+    date: '20/12/2026',
+    summary:
+      'Importação em Lote de até 300 NF-e (XML/PDF) em Chunks de 40 Arquivos com Progresso ao Vivo, Retorno Instantâneo (<10ms) de Catálogo WABiz em Chips WhatsApp Pessoal (Fim do TIMEOUT_GET_CATALOG 12s), Canais Auxiliares Realtime Isolados (contact_notes & appointments), Serializador PostgREST Detalhado e Janela Operacional ao Vivo de 60 Minutos no Farol DevLogger 360° / Servidor v8.7.5 (v9.0.3)',
+    notes: [
+      {
+        id: 'v9-0-3-nfe-batch-chunked-upload-300-files',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Importação em Lote de até 300 NF-e (XML/PDF) com Fatiamento Automático em Chunks de 40 Arquivos & Progresso ao Vivo',
+        description:
+          'Amplia a capacidade do motor ERP/Multer para até 300 arquivos por operação (25 MB/arquivo) e fatia automaticamente grandes remessas no frontend em lotes sequenciais de 40 arquivos (NFE_UPLOAD_BATCH_SIZE = 40), exibindo progresso em tempo real ("Importando lote X/Y") e consolidando contadores de notas criadas, duplicadas chNFe bloqueadas, vínculos automáticos e movimentações de estoque.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa & Gestão ERP • Aba "NF-e & Fila Manual"',
+          purpose:
+            'Permitir que o financeiro/estoque importe centenas de XMLs/PDFs de notas fiscais de compra de uma só vez (fechamento mensal ou carga retroativa de até 300 arquivos) sem estourar limites HTTP/Multer, acompanhando lote a lote com proteção anti-duplicidade pela chave chNFe de 44 dígitos.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conferência de Caixa (/conferencia-caixa)',
+            '2. Acesse a seção de Gestão ERP & Estoque e abra a 1ª aba "NF-e & Fila Manual"',
+            '3. No card "Importar XML(s) de NF-e", arraste seus arquivos ou clique no botão âmbar "+ Enviar XMLs NF-e"'
+          ],
+          howToTest: [
+            '1. Clique no botão de ação rápida abaixo para abrir a tela Conferência de Caixa (/conferencia-caixa).',
+            '2. Na aba "NF-e & Fila Manual", clique em "+ Enviar XMLs NF-e" e selecione múltiplos arquivos XML/PDF (ex.: mais de 40 arquivos de uma só vez, até 300).',
+            '3. Observe o botão exibir o progresso ao vivo "Importando lote 1/N (40/Total)..." e confira ao final o painel verde consolidado com notas importadas, duplicadas bloqueadas e movimentos de estoque.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência de Caixa & Gestão ERP (/conferencia-caixa) ➔ Aba "NF-e & Fila Manual"',
+            contextElements: ['📄 NF-e & Fila Manual', '📦 Estoque & Catálogo', '🛡️ Anti-Duplicidade chNFe'],
+            targetButtonLabel: '+ Enviar XMLs NF-e 👆 Clique Aqui',
+            targetButtonPosition:
+              'Canto direito do card superior "Importar XML(s) de NF-e" na aba NF-e & Fila Manual (botão âmbar com ícone de Upload)',
+            visualPreviewVariant: 'hub-catalog-gastrofood'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa & NF-e (/conferencia-caixa)',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v9-0-3-wabiz-personal-chip-catalog-fast-return',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Detecção Instantânea (<10ms) de Chip WhatsApp Pessoal no getCatalog — Fim do TIMEOUT_GET_CATALOG (12000ms)',
+        description:
+          'Detecta preventivamente chips WhatsApp Pessoal (iphone/android via detectInstanceWaPlatform) antes de abrir consulta XMPP WABiz, retornando HTTP 200 { ok: true, skipped: true, isBusinessAccount: false } em menos de 10ms com fallback imediato para cardapio_produtos no Hub Baileys v7 e degradação limpa em erros 403/item-not-found de contas Business sem poluir o DevLogger 360°.'
+      },
+      {
+        id: 'v9-0-3-postgrest-error-serializer-and-console-hygiene',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Serializador Detalhado de Erros PostgREST/Supabase & Higienização de Avisos Rotineiros de Troca de Empresa',
+        description:
+          'Novo formatDetailedSupabaseError extrai code, message, details e hint reais do PostgREST (eliminando logs "[object Object]"), ignora retornos benignos PGRST116/AbortError na barra lateral e rebaixa resets transitórios de filtro/refresh OAuth para console.debug.'
+      },
+      {
+        id: 'v9-0-3-isolated-staggered-realtime-aux-channels',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Isolamento Escalonado de Canais Auxiliares Realtime (contact_notes & appointments)',
+        description:
+          'Separa as assinaturas Realtime de contact_notes (160ms) e appointments (260ms) em canais independentes com cancelamento determinístico de timers ao alternar de empresa, guarda _intentionalTeardown e backoff controlado de 3 tentativas apenas com aba visível e online.'
+      },
+      {
+        id: 'v9-0-3-devlogger-60m-live-lookback-window',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Janela Operacional ao Vivo de 60 Minutos no Farol do DevLogger 360° & Filtro de Ruídos Auto-Curados',
+        description:
+          'Limita a hidratação automática de background e o farol vermelho fechado do DevLogger 360° aos últimos 60 minutos operacionais (lookbackMinutes = 60 via isActiveBeaconErrorLog), mantendo a expansão sob demanda de 24h (1440m) nos botões "Hoje" e "Sincronizar Nós" sem ressuscitar alertas históricos já superados.'
+      }
+    ]
+  },
+  {
     version: '9.0.2',
     date: '20/12/2026',
     summary:
