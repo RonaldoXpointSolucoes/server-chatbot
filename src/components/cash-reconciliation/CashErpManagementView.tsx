@@ -316,6 +316,12 @@ export function CashErpManagementView({
 
   // Aba 1: NF-e & Fila Manual
   const [isUploadingNfe, setIsUploadingNfe] = useState(false);
+  const [nfeBatchProgress, setNfeBatchProgress] = useState<{
+    currentBatch: number;
+    totalBatches: number;
+    processedFiles: number;
+    totalFiles: number;
+  } | null>(null);
   const [isDraggingNfe, setIsDraggingNfe] = useState(false);
   const [nfeUploadSummary, setNfeUploadSummary] = useState<{
     created: number;
@@ -557,12 +563,14 @@ export function CashErpManagementView({
     }
     const files = Array.from(fileList);
     setIsUploadingNfe(true);
+    setNfeBatchProgress(null);
     try {
       const res = await ingestNfeXmlFiles({
         tenantId,
         cnpj: cleanCnpj,
         apiKey: pdvApiKey,
-        files
+        files,
+        onBatchProgress: (progress) => setNfeBatchProgress(progress)
       });
       setNfeUploadSummary({
         created: res.created_count,
@@ -587,6 +595,7 @@ export function CashErpManagementView({
       emitToast(msg, 'error');
     } finally {
       setIsUploadingNfe(false);
+      setNfeBatchProgress(null);
       if (nfeInputRef.current) nfeInputRef.current.value = '';
     }
   };
@@ -1413,7 +1422,13 @@ export function CashErpManagementView({
                   className="px-4 py-2.5 min-h-[44px] rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-60 text-white text-xs sm:text-sm font-black inline-flex items-center justify-center gap-2 shadow-sm active:scale-95 transition-all shrink-0"
                 >
                   {isUploadingNfe ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />}
-                  <span>{isUploadingNfe ? 'Importando XMLs...' : '+ Enviar XMLs NF-e'}</span>
+                  <span>
+                    {isUploadingNfe
+                      ? nfeBatchProgress && nfeBatchProgress.totalBatches > 1
+                        ? `Importando lote ${nfeBatchProgress.currentBatch}/${nfeBatchProgress.totalBatches} (${nfeBatchProgress.processedFiles}/${nfeBatchProgress.totalFiles})...`
+                        : 'Importando XMLs...'
+                      : '+ Enviar XMLs NF-e'}
+                  </span>
                 </button>
               </div>
 

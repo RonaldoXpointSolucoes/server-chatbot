@@ -261,12 +261,30 @@ function toSafeEmployeeSummary(movements: HrEmployeeMovementRow[]): HrEmployeeDo
 // 1. NF-E XML & FILA MANUAL
 // ============================================================================
 
+export const NFE_UPLOAD_BATCH_SIZE = 40;
+
+export function chunkNfeUploadFiles<T>(files: readonly T[], maxBatchSize = NFE_UPLOAD_BATCH_SIZE): T[][] {
+  const safeBatchSize = Math.max(1, Math.min(NFE_UPLOAD_BATCH_SIZE, Math.floor(maxBatchSize || NFE_UPLOAD_BATCH_SIZE)));
+  const chunks: T[][] = [];
+  for (let i = 0; i < files.length; i += safeBatchSize) {
+    chunks.push(files.slice(i, i + safeBatchSize));
+  }
+  return chunks;
+}
+
 export async function ingestNfeXmlFiles(params: {
   tenantId: string;
   cnpj: string;
   apiKey?: string;
   files: File[];
   dryRun?: boolean;
+  batchSize?: number;
+  onBatchProgress?: (progress: {
+    currentBatch: number;
+    totalBatches: number;
+    processedFiles: number;
+    totalFiles: number;
+  }) => void;
 }): Promise<CashNfeIngestResponse> {
   const cleanCnpj = normalizeValidCnpj(params.cnpj);
   if (!params.files || params.files.length === 0) {
@@ -276,21 +294,92 @@ export async function ingestNfeXmlFiles(params: {
     });
   }
 
-  const form = new FormData();
-  form.append('cnpj', cleanCnpj);
-  if (params.dryRun) form.append('dry_run', 'true');
-  for (const f of params.files) {
-    form.append('files', f, f.name);
+  const chunks = chunkNfeUploadFiles(params.files, params.batchSize ?? NFE_UPLOAD_BATCH_SIZE);
+  const totalFiles = params.files.length;
+  const totalBatches = chunks.length;
+
+  const merged: CashNfeIngestResponse = {
+    ok: true,
+    dry_run: Boolean(params.dryRun),
+    cnpj: cleanCnpj,
+    tenant_id: String(params.tenantId || '').trim(),
+    tenant_name: undefined,
+    created_count: 0,
+    duplicates_skipped: 0,
+    manual_pending_count: 0,
+    auto_matched_count: 0,
+    movements_created: 0,
+    invoices: [],
+    duplicates: [],
+    items: [],
+    files: []
+  };
+
+  let processedFiles = 0;
+
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const batchFiles = chunks[idx];
+    params.onBatchProgress?.({
+      currentBatch: idx + 1,
+      totalBatches,
+      processedFiles,
+      totalFiles
+    });
+
+    const form = new FormData();
+    form.append('cnpj', cleanCnpj);
+    if (params.dryRun) form.append('dry_run', 'true');
+    for (const f of batchFiles) {
+      form.append('files', f, f.name);
+    }
+
+    const res = await requestErpJson<CashNfeIngestResponse>(
+      '/nfe/ingest',
+      { method: 'POST', body: form },
+      { tenantId: params.tenantId, apiKey: params.apiKey }
+    );
+
+    if (!res.ok) {
+      if (idx > 0 && (merged.created_count > 0 || merged.duplicates_skipped > 0)) {
+        throw new CashErpServiceError(
+          `Lote ${idx + 1}/${totalBatches} falhou após processar ${processedFiles}/${totalFiles} arquivo(s) (${merged.created_count} NF-e importada(s)): ${res.error.message}`,
+          {
+            status: res.error.status,
+            errorCode: res.error.errorCode,
+            needsServerDeploy: res.error.needsServerDeploy,
+            needsApiKeyOrLogin: res.error.needsApiKeyOrLogin
+          }
+        );
+      }
+      throw res.error;
+    }
+
+    const batch = res.data;
+    processedFiles += batchFiles.length;
+
+    merged.dry_run = Boolean(batch.dry_run ?? merged.dry_run);
+    merged.cnpj = batch.cnpj || merged.cnpj;
+    merged.tenant_id = batch.tenant_id || merged.tenant_id;
+    if (batch.tenant_name) merged.tenant_name = batch.tenant_name;
+    merged.created_count += Number(batch.created_count || 0);
+    merged.duplicates_skipped += Number(batch.duplicates_skipped || 0);
+    merged.manual_pending_count += Number(batch.manual_pending_count || 0);
+    merged.auto_matched_count += Number(batch.auto_matched_count || 0);
+    merged.movements_created += Number(batch.movements_created || 0);
+    if (Array.isArray(batch.invoices)) merged.invoices.push(...batch.invoices);
+    if (Array.isArray(batch.duplicates)) merged.duplicates.push(...batch.duplicates);
+    if (Array.isArray(batch.items)) merged.items.push(...batch.items);
+    if (Array.isArray(batch.files)) merged.files.push(...batch.files);
+
+    params.onBatchProgress?.({
+      currentBatch: idx + 1,
+      totalBatches,
+      processedFiles,
+      totalFiles
+    });
   }
 
-  const res = await requestErpJson<CashNfeIngestResponse>(
-    '/nfe/ingest',
-    { method: 'POST', body: form },
-    { tenantId: params.tenantId, apiKey: params.apiKey }
-  );
-
-  if (!res.ok) throw res.error;
-  return res.data;
+  return merged;
 }
 
 export async function fetchNfeInvoices(params: {

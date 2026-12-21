@@ -1252,7 +1252,7 @@ export default function ChatDashboard() {
     const hasOrphanSelected = currentSelected.length > 0 && currentSelected.some(id => !validIds.has(id));
 
     if (isCurrentActiveOrphan || hasOrphanSelected) {
-      console.warn('[ChatDashboard] Filtro de caixa órfão de outra empresa detectado! Higienizando filtros...', {
+      console.debug('[ChatDashboard] Filtro de caixa órfão de outra empresa detectado! Higienizando filtros...', {
         currentActive,
         currentSelected,
         validIds: Array.from(validIds)
@@ -5081,14 +5081,14 @@ export default function ChatDashboard() {
                 currentStore.setActiveChannelFilter(matchedInst.id, matchedInst.display_name);
               }
             } else if (availableInstances.length > 0) {
-              console.warn("[ChatDashboard] activeChannelFilter órfão de outra empresa detectado no carregamento. Resetando filtros...");
+              console.debug("[ChatDashboard] activeChannelFilter órfão de outra empresa detectado no carregamento. Resetando filtros...");
               currentStore.clearChannelFilters();
             }
           }
           if (currentStore.selectedChannelFilters && currentStore.selectedChannelFilters.length > 0 && availableInstances.length > 0) {
             const hasOrphan = currentStore.selectedChannelFilters.some(id => !availableInstances.some(i => i.id === id || i.display_name === id));
             if (hasOrphan) {
-              console.warn("[ChatDashboard] selectedChannelFilters com canais órfãos detectado no carregamento. Resetando filtros...");
+              console.debug("[ChatDashboard] selectedChannelFilters com canais órfãos detectado no carregamento. Resetando filtros...");
               currentStore.clearChannelFilters();
             }
           }

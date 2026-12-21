@@ -80,7 +80,7 @@ import {
   shouldFetchTenantOnAuthEvent
 } from '../utils/realtimeEditStability.mjs';
 import { filterInstancesForActiveTenant } from '../utils/tenantChatIsolation.mjs';
-import { supabase, masterSupabase } from '../services/supabase';
+import { supabase, masterSupabase, formatDetailedSupabaseError } from '../services/supabase';
 import { createPortal } from 'react-dom';
 import { WorkspaceSwitcherPopover } from './WorkspaceSwitcherPopover';
 import { getLocalNotificationPrefs, fetchUserInboxNotificationPreferences, toggleInboxNotification } from '../services/notificationPreferences';
@@ -538,7 +538,12 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
           let { data, error } = await query.order('created_at', { ascending: false });
             
           if (error) {
-             console.error('Erro detalhado Supabase:', error);
+             const supaDiag = formatDetailedSupabaseError(error);
+             if (!supaDiag.shouldSkip) {
+               console.error(`Erro detalhado Supabase: ${supaDiag.formatted}`);
+             } else if (supaDiag.formatted) {
+               console.debug(`[MainSidebar] Aviso transitório Supabase ignorado: ${supaDiag.formatted}`);
+             }
              return;
           }
 
@@ -615,10 +620,12 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
           .maybeSingle();
 
         if (currentError) {
-          console.warn("[DEBUG] MainSidebar fetchCompanies erro ao buscar empresa:", {
-            tenantId,
-            currentError
-          });
+          const supaDiag = formatDetailedSupabaseError(currentError);
+          if (!supaDiag.shouldSkip) {
+            console.error(`Erro detalhado Supabase: ${supaDiag.formatted}`);
+          } else if (supaDiag.formatted) {
+            console.debug(`[MainSidebar] Aviso transitório ao buscar empresa ignorado: ${supaDiag.formatted}`);
+          }
         } else if (currData) {
           currentCompany = currData;
         }
@@ -959,8 +966,11 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
         
       if (!error && data) {
          handleSwitchWorkspace(data);
-      } else {
-         console.error('Error creating workspace:', error);
+      } else if (error) {
+         const supaDiag = formatDetailedSupabaseError(error);
+         if (!supaDiag.shouldSkip) {
+           console.error(`Erro detalhado Supabase: ${supaDiag.formatted}`);
+         }
       }
     } catch(err) {
       console.error(err);

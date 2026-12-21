@@ -95,7 +95,7 @@ const customFetch = async (
         const jitter = Math.floor(Math.random() * 300);
         const waitTime = delay + jitter;
         if (policy.shouldEmitCloudWarning && remainingRetries <= 3) {
-          console.warn(`[Supabase Cloud] Instabilidade HTTP ${response.status} no servidor Supabase. Retentando em ${waitTime}ms... (Tentativas restantes: ${remainingRetries})`);
+          console.debug(`[Supabase Cloud] Instabilidade HTTP ${response.status} no servidor Supabase. Retentando em ${waitTime}ms... (Tentativas restantes: ${remainingRetries})`);
         }
         await new Promise(resolve => setTimeout(resolve, waitTime));
         return customFetch(input, init, remainingRetries - 1, Math.min(Math.round(delay * 1.5), 5000), policy);
@@ -162,7 +162,7 @@ const customFetch = async (
       const isTabHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
       if (policy.shouldEmitCloudWarning && !isTabHidden && remainingRetries === 1 && now - lastSupabaseOscillationLog > 60000) {
         lastSupabaseOscillationLog = now;
-        console.warn(`[Supabase Cloud] Oscilação de rede detectada no servidor Supabase${isAuthRequest ? ' (Auth Refresh)' : ''}. Auto-recuperando em ${waitTime}ms...`);
+        console.debug(`[Supabase Cloud] Oscilação de rede detectada no servidor Supabase${isAuthRequest ? ' (Auth Refresh)' : ''}. Auto-recuperando em ${waitTime}ms...`);
       }
       if (!policy.shouldBypassBreaker && remainingRetries <= 1) {
         hasReportedServiceError = true;
@@ -236,7 +236,7 @@ const customAuthLock = async (name: string, acquireTimeout: number, fn: () => Pr
     return await fn();
   } catch (err: any) {
     if (err?.message?.includes('Auth lock timeout')) {
-      console.warn(`[Supabase Auth Lock] Timeout ao aguardar lock '${name}'. Executando diretamente.`);
+      console.debug(`[Supabase Auth Lock] Timeout ao aguardar lock '${name}'. Executando diretamente.`);
       return await fn();
     }
     throw err;
@@ -316,7 +316,7 @@ supabase.auth.onAuthStateChange((event, session) => {
 
     // Se o evento SIGNED_OUT foi disparado por falha temporária de rede (Failed to fetch), refresh assíncrono ou sem um clique explícito em "Sair":
     if (!isExplicitLogout && (isOffline || hasReportedServiceError || hasLocalUser || isKeepLogged)) {
-      console.warn("[Supabase Auth] SIGNED_OUT automático por oscilação de rede ou refresh de token ignorado. Mantendo sessão local ativa.");
+      console.debug("[Supabase Auth] SIGNED_OUT automático por oscilação de rede ou refresh de token ignorado. Mantendo sessão local ativa.");
       return;
     }
 
@@ -389,9 +389,93 @@ if (typeof window !== 'undefined') {
         }
       }
     } catch (err) {
-      console.warn('[Supabase Auth] Erro ao renovar token de sessão proativamente:', err);
+      console.debug('[Supabase Auth] Erro ao renovar token de sessão proativamente:', err);
     }
   }, 5 * 60 * 1000);
+}
+
+/**
+ * Formata erros de consultas PostgREST/Supabase ({ code, message, details, hint }) em string legível,
+ * ignorando casos benignos (AbortError, PGRST116 de .maybeSingle() vazio) e evitando disparo duplicado
+ * quando a camada de transporte/fetch já reportou oscilação de rede ou CircuitBreaker.
+ */
+export function formatDetailedSupabaseError(err: unknown): {
+  shouldSkip: boolean;
+  formatted: string;
+} {
+  if (!err) {
+    return { shouldSkip: true, formatted: '' };
+  }
+
+  const obj = typeof err === 'object' && err !== null ? (err as Record<string, any>) : null;
+  if (obj?.__reportedByDevTelemetry === true) {
+    return { shouldSkip: true, formatted: '' };
+  }
+
+  const code = String(obj?.code ?? '').trim();
+  const name = String(obj?.name ?? '').trim();
+  const message = String(obj?.message ?? (typeof err === 'string' ? err : '')).trim();
+  const details = String(obj?.details ?? '').trim();
+  const hint = String(obj?.hint ?? '').trim();
+  const combined = `${name} ${code} ${message} ${details}`;
+
+  // 1. PGRST116: resultado vazio esperado em consultas .maybeSingle() / .single()
+  if (
+    code === 'PGRST116' ||
+    (/JSON object requested, multiple \(or no\) rows returned/i.test(message) &&
+      (!details || /\b0 rows\b/i.test(details)))
+  ) {
+    return { shouldSkip: true, formatted: '' };
+  }
+
+  // 2. AbortError / cancelamento de navegação ou troca rápida de tenant
+  if (
+    name === 'AbortError' ||
+    code === '20' ||
+    /\bAbortError\b|signal is aborted|The user aborted a request|aborted without reason|Fetch is aborted/i.test(
+      combined
+    )
+  ) {
+    return { shouldSkip: true, formatted: message || 'AbortError' };
+  }
+
+  // 3. Falha transitória de transporte / rede / CircuitBreaker já tratada pelo customFetch / interceptor
+  if (
+    isOfflineBrowser() ||
+    /Failed to fetch|NetworkError when attempting to fetch|Load failed|Supabase CircuitBreaker|Tempo limite HTTP esgotado/i.test(
+      combined
+    ) ||
+    (hasReportedServiceError && !code)
+  ) {
+    return { shouldSkip: true, formatted: message || details || 'Transient network error' };
+  }
+
+  const mainParts: string[] = [];
+  if (code) mainParts.push(`[code=${code}]`);
+  if (message) mainParts.push(message);
+
+  const extraParts: string[] = [];
+  if (details && details !== message) extraParts.push(`details: ${details}`);
+  if (hint) extraParts.push(`hint: ${hint}`);
+
+  let formatted = mainParts.join(' ').trim();
+  if (extraParts.length > 0) {
+    formatted = formatted ? `${formatted} (${extraParts.join(' | ')})` : extraParts.join(' | ');
+  }
+
+  if (!formatted) {
+    try {
+      formatted = JSON.stringify(err);
+    } catch {
+      formatted = String(err);
+    }
+  }
+
+  if (!formatted || formatted === '{}' || formatted === '[object Object]') {
+    return { shouldSkip: true, formatted: '' };
+  }
+
+  return { shouldSkip: false, formatted };
 }
 
 export type MessageRow = {

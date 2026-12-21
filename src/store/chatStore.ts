@@ -8998,7 +8998,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             const hasOrphanSelected = curSelected.length > 0 && curSelected.some(id => !validInstanceIds.has(id));
 
             if (hasOrphanActive || hasOrphanSelected) {
-              console.warn('[chatStore] Filtro de canal órfão de outro tenant detectado. Higienizando para Todas as Caixas...');
+              console.debug('[chatStore] Filtro de canal órfão de outro tenant detectado. Higienizando para Todas as Caixas...');
               get().clearChannelFilters();
             }
           }
@@ -10776,15 +10776,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const inboxChannelName = `tenant:${tenantId}:inbox`;
     const channelName = `realtime_chat_${tenantId}`;
     const auxChannelName = `realtime_aux_${tenantId}`;
+    const auxNotesChannelName = `realtime_aux_notes_${tenantId}`;
+    const auxAppointmentsChannelName = `realtime_aux_appointments_${tenantId}`;
     const labelsChannelName = `realtime_labels_${tenantId}`;
     let isIntentionalTeardown = false;
     try {
+      if (typeof window !== 'undefined') {
+        const win = window as any;
+        if (Array.isArray(win._realtimeAuxTimers)) {
+          for (const t of win._realtimeAuxTimers) clearTimeout(t);
+        }
+        win._realtimeAuxTimers = [];
+      }
       // Remove tanto canais duplicados do mesmo tenant quanto eventuais canais órfãos de empresas anteriores
       for (const ch of [...supabase.getChannels()]) {
         if (
           ch.topic === `realtime:${inboxChannelName}` ||
           ch.topic === `realtime:${channelName}` ||
           ch.topic === `realtime:${auxChannelName}` ||
+          ch.topic === `realtime:${auxNotesChannelName}` ||
+          ch.topic === `realtime:${auxAppointmentsChannelName}` ||
           ch.topic === `realtime:${labelsChannelName}` ||
           ch.topic.startsWith('realtime:realtime_chat_') ||
           ch.topic.startsWith('realtime:realtime_aux_') ||
@@ -10796,7 +10807,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       }
     } catch (e) {
-      console.warn('[Realtime] Erro ao limpar canais anteriores:', e);
+      console.debug('[Realtime] Erro ao limpar canais anteriores:', e);
     }
 
     const inboxChannel = supabase.channel(inboxChannelName);
@@ -12333,87 +12344,159 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       });
 
-    // Canal Auxiliar Isolado (Blast-Radius Zero): Anotações CRM (contact_notes) e Agendamentos (appointments)
-    // Isolado do canal crítico de mensagens/conversas/instâncias para que qualquer indisponibilidade de tabela secundária jamais derrube o chat em tempo real.
-    const auxChannel = supabase.channel(auxChannelName);
-    auxChannel
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'contact_notes', filter: `tenant_id=eq.${tenantId}` }, (payload) => {
-        const { eventType, new: newRec, old: oldRec } = payload as any;
-        if (eventType === 'DELETE' && oldRec?.id) {
-          set((s) => ({
-            contacts: s.contacts.map((c) =>
-              Array.isArray(c.messages) && c.messages.some((m) => m.id === oldRec.id)
-                ? { ...c, messages: c.messages.filter((m) => m.id !== oldRec.id) }
-                : c
-            )
-          }));
-          return;
+    // Canais Auxiliares Isolados (Blast-Radius Zero): Anotações CRM (contact_notes) e Agendamentos (appointments)
+    // Separados em tópicos independentes com join escalonado pós-canal principal e auto-reparo silencioso (console.debug),
+    // evitando contenção de phx_join/phx_leave no despertar de aba e jamais inundando DevLogger/system_logs com WARN.
+    const registerAuxTimer = (handle: ReturnType<typeof setTimeout>) => {
+      if (typeof window !== 'undefined') {
+        const win = window as any;
+        if (!Array.isArray(win._realtimeAuxTimers)) win._realtimeAuxTimers = [];
+        win._realtimeAuxTimers.push(handle);
+      }
+    };
+
+    const mountIsolatedAuxChannel = (
+      tableLabel: 'contact_notes' | 'appointments',
+      topicName: string,
+      attachBinding: (ch: ReturnType<typeof supabase.channel>) => ReturnType<typeof supabase.channel>,
+      attempt = 0,
+      initialDelayMs = 180
+    ) => {
+      const waitMs = attempt === 0 ? initialDelayMs : Math.min(4000 * Math.pow(2, attempt - 1), 20000);
+      const timer = setTimeout(() => {
+        if (isIntentionalTeardown) return;
+        const activeTenant =
+          get().tenantInfo?.id ||
+          (typeof window !== 'undefined'
+            ? localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id')
+            : null);
+        if (activeTenant !== tenantId) return;
+
+        // Se o navegador estiver offline ou com aba oculta em retry, aguarda próximo ciclo/focus
+        if (attempt > 0 && typeof window !== 'undefined') {
+          if (window.navigator?.onLine === false) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         }
-        const dbNote = newRec as any;
-        if (!dbNote || !dbNote.id || !dbNote.contact_id) return;
 
-        const msgObj: MessageType = {
-          id: dbNote.id,
-          text: dbNote.content || '',
-          sender: 'internal_note',
-          mediaUrl: dbNote.media_url || undefined,
-          mediaType: dbNote.media_type || undefined,
-          mediaMetadata: dbNote.media_metadata || undefined,
-          isTask: Boolean(dbNote.is_task),
-          assignedTo: dbNote.assigned_to || null,
-          checklistItems: dbNote.checklist_items || [],
-          taskCompleted: Boolean(dbNote.task_completed),
-          created_by_name: dbNote.created_by_name || null,
-          timestamp: new Date(dbNote.created_at || Date.now())
-        };
-
-        set((s) => ({
-          contacts: s.contacts.map((c) => {
-            if (getRealContactId(c.id) !== dbNote.contact_id) return c;
-            if (s.activeChatId !== c.id && (!Array.isArray(c.messages) || c.messages.length === 0)) return c;
-            if (eventType === 'UPDATE' && c.messages.some((m) => m.id === msgObj.id)) {
-              return {
-                ...c,
-                messages: c.messages.map((m) => (m.id === msgObj.id ? { ...m, ...msgObj } : m))
-              };
-            }
-            if (c.messages.some((m) => m.id === msgObj.id)) return c;
-            const newMsgs = [...c.messages, msgObj].sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
-            return { ...c, messages: newMsgs };
-          })
-        }));
-
-        if (dbNote.is_task && typeof window !== 'undefined' && (window as any).refreshGlobalActiveTasks) {
-          (window as any).refreshGlobalActiveTasks();
-        }
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'appointments', filter: `tenant_id=eq.${tenantId}` }, (payload) => {
-        const { eventType, new: newRecord, old: oldRecord } = payload as any;
-        set((s: any) => {
-          let nextAppointments = [...(s.appointments || [])];
-          if (eventType === 'INSERT') {
-            const alreadyHas = nextAppointments.some(a => a.id === newRecord.id);
-            if (!alreadyHas) nextAppointments.push(newRecord as any);
-          } else if (eventType === 'UPDATE') {
-            nextAppointments = nextAppointments.map(a => a.id === newRecord.id ? (newRecord as any) : a);
-          } else if (eventType === 'DELETE') {
-            nextAppointments = nextAppointments.filter(a => a.id !== oldRecord.id);
+        for (const existing of [...supabase.getChannels()]) {
+          if (existing.topic === `realtime:${topicName}`) {
+            (existing as any)._intentionalTeardown = true;
+            supabase.removeChannel(existing);
           }
-          return { appointments: nextAppointments };
-        });
-      })
-      .subscribe((auxStatus) => {
-        if (auxStatus === 'CHANNEL_ERROR' || auxStatus === 'TIMED_OUT') {
-          reportTelemetryEvent({
-            level: 'warn',
-            subsystem: 'REALTIME',
-            code: `REALTIME_AUX_${auxStatus}`,
-            source: 'Supabase Realtime',
-            tenantId,
-            message: `[Realtime Aux Channel] Canal secundário (contact_notes/appointments) retornou ${auxStatus}; canal principal de mensagens permanece 100% ativo.`
-          });
         }
-      });
+
+        const subCh = attachBinding(supabase.channel(topicName));
+        subCh.subscribe((auxStatus) => {
+          const wasIntentional = isIntentionalTeardown || Boolean((subCh as any)?._intentionalTeardown);
+          if (wasIntentional) return;
+
+          if (auxStatus === 'CHANNEL_ERROR' || auxStatus === 'TIMED_OUT') {
+            console.debug(
+              `[Realtime Aux Channel] Canal secundário (${tableLabel}) retornou ${auxStatus}; canal principal de mensagens permanece 100% ativo.`
+            );
+            (subCh as any)._intentionalTeardown = true;
+            supabase.removeChannel(subCh);
+            if (attempt < 3) {
+              mountIsolatedAuxChannel(tableLabel, topicName, attachBinding, attempt + 1, initialDelayMs);
+            }
+          }
+        });
+      }, waitMs);
+      registerAuxTimer(timer);
+    };
+
+    mountIsolatedAuxChannel(
+      'contact_notes',
+      auxNotesChannelName,
+      (ch) =>
+        ch.on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'contact_notes', filter: `tenant_id=eq.${tenantId}` },
+          (payload) => {
+            const { eventType, new: newRec, old: oldRec } = payload as any;
+            if (eventType === 'DELETE' && oldRec?.id) {
+              set((s) => ({
+                contacts: s.contacts.map((c) =>
+                  Array.isArray(c.messages) && c.messages.some((m) => m.id === oldRec.id)
+                    ? { ...c, messages: c.messages.filter((m) => m.id !== oldRec.id) }
+                    : c
+                )
+              }));
+              return;
+            }
+            const dbNote = newRec as any;
+            if (!dbNote || !dbNote.id || !dbNote.contact_id) return;
+
+            const msgObj: MessageType = {
+              id: dbNote.id,
+              text: dbNote.content || '',
+              sender: 'internal_note',
+              mediaUrl: dbNote.media_url || undefined,
+              mediaType: dbNote.media_type || undefined,
+              mediaMetadata: dbNote.media_metadata || undefined,
+              isTask: Boolean(dbNote.is_task),
+              assignedTo: dbNote.assigned_to || null,
+              checklistItems: dbNote.checklist_items || [],
+              taskCompleted: Boolean(dbNote.task_completed),
+              created_by_name: dbNote.created_by_name || null,
+              timestamp: new Date(dbNote.created_at || Date.now())
+            };
+
+            set((s) => ({
+              contacts: s.contacts.map((c) => {
+                if (getRealContactId(c.id) !== dbNote.contact_id) return c;
+                if (s.activeChatId !== c.id && (!Array.isArray(c.messages) || c.messages.length === 0)) return c;
+                if (eventType === 'UPDATE' && c.messages.some((m) => m.id === msgObj.id)) {
+                  return {
+                    ...c,
+                    messages: c.messages.map((m) => (m.id === msgObj.id ? { ...m, ...msgObj } : m))
+                  };
+                }
+                if (c.messages.some((m) => m.id === msgObj.id)) return c;
+                const newMsgs = [...c.messages, msgObj].sort(
+                  (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
+                );
+                return { ...c, messages: newMsgs };
+              })
+            }));
+
+            if (dbNote.is_task && typeof window !== 'undefined' && (window as any).refreshGlobalActiveTasks) {
+              (window as any).refreshGlobalActiveTasks();
+            }
+          }
+        ),
+      0,
+      160
+    );
+
+    mountIsolatedAuxChannel(
+      'appointments',
+      auxAppointmentsChannelName,
+      (ch) =>
+        ch.on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'appointments', filter: `tenant_id=eq.${tenantId}` },
+          (payload) => {
+            const { eventType, new: newRecord, old: oldRecord } = payload as any;
+            set((s: any) => {
+              let nextAppointments = [...(s.appointments || [])];
+              if (eventType === 'INSERT') {
+                const alreadyHas = nextAppointments.some((a) => a.id === newRecord.id);
+                if (!alreadyHas) nextAppointments.push(newRecord as any);
+              } else if (eventType === 'UPDATE') {
+                nextAppointments = nextAppointments.map((a) =>
+                  a.id === newRecord.id ? (newRecord as any) : a
+                );
+              } else if (eventType === 'DELETE') {
+                nextAppointments = nextAppointments.filter((a) => a.id !== oldRecord.id);
+              }
+              return { appointments: nextAppointments };
+            });
+          }
+        ),
+      0,
+      260
+    );
 
     // Canal Isolado Exclusivo para Etiquetas (tenant_labels):
     // Jamais compartilha canal com contact_notes/appointments para que ausência em supabase_realtime nunca degrade notas ou agenda.
