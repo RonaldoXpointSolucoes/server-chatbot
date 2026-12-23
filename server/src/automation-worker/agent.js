@@ -66,9 +66,10 @@ import {
   extractGastrofoodOrderMeta,
   dispatchAvisoImpressao
 } from './aviso-impressao-helper.js';
-import {
-  recordAiCrmInternalNote
-} from './crm-internal-note-helper.js';
+import * as crmInternalNoteHelper from './crm-internal-note-helper.js';
+const recordAiCrmInternalNote =
+  crmInternalNoteHelper.createInternalCrmNote ||
+  crmInternalNoteHelper.recordAiCrmInternalNote;
 import {
   normalizeGastrofoodPhone,
   checkGastrofoodStoreOpen,
@@ -105,10 +106,179 @@ import {
   parsePixEmvMetadata,
   GLOBAL_ZERO_CPF_GUARDRAIL
 } from './pix-payment-helper.js';
-import {
+import * as pixLinkService from '../pix/pix-link-service.js';
+const {
   createPixPaymentLink,
   markPixPaymentLinksPaid
-} from '../pix/pix-link-service.js';
+} = pixLinkService;
+
+let _gastrofoodPaymentSwitchModulePromise = null;
+async function loadGastrofoodPaymentSwitchModule() {
+  if (!_gastrofoodPaymentSwitchModulePromise) {
+    _gastrofoodPaymentSwitchModulePromise = import('./gastrofood-payment-switch.js').catch((err) => {
+      _gastrofoodPaymentSwitchModulePromise = null;
+      throw err;
+    });
+  }
+  return _gastrofoodPaymentSwitchModulePromise;
+}
+
+const STATUS_OR_DELAY_INQUIRY_RE =
+  /\b(vai\s+demorar|demora|demorando|cad[eê]|meu\s+pedido|j[aá]\s+saiu|pronto|previs[aã]o|esqueceram|mais\s+de\s+uma\s+hora|atraso|atrasado|andamento|status)\b/i;
+const BARE_QUESTION_MARKS_RE = /^\s*\?+\s*$/;
+const UNPAID_PIX_KITCHEN_HALLUCINATION_RE =
+  /sendo\s+preparado|na\s+cozinha|finalizando\s+o\s+preparo|a\s+todo\s+vapor|agilizando\s+tudo|saindo\s+para\s+entrega/i;
+
+function detectExplicitOfflinePaymentChoiceFromText(rawText = '') {
+  const norm = normalizeSearchText(String(rawText || ''));
+  if (!norm) return { type: 'none', method: null, friendlyLabel: '', changeForAmount: null };
+
+  const hasCredit = /\bcredito\b/.test(norm);
+  const hasDebit = /\bdebito\b/.test(norm);
+  const hasCash = /\b(dinheiro|especie)\b/.test(norm) || /\btroco\s+(?:para|pra|de)\s*(?:r\$\s*)?\d+/i.test(String(rawText || ''));
+  const hasGenericCard = /\b(cartao|maquininha)\b/.test(norm);
+
+  if (hasCredit && !hasDebit) {
+    return {
+      type: 'explicit',
+      method: 'Cartao Credito',
+      friendlyLabel: 'Cartão de Crédito',
+      deliveryEquipment: 'a maquininha para Cartão de Crédito',
+      changeForAmount: null
+    };
+  }
+  if (hasDebit && !hasCredit) {
+    return {
+      type: 'explicit',
+      method: 'Debito com Maquininha',
+      friendlyLabel: 'Cartão de Débito',
+      deliveryEquipment: 'a maquininha para Cartão de Débito',
+      changeForAmount: null
+    };
+  }
+  if (hasCash && !hasCredit && !hasDebit && !hasGenericCard) {
+    const trocoMatch = String(rawText || '').match(/troco\s+(?:para|pra|de|p\/?)\s*(?:r\$\s*)?(\d+(?:[.,]\d{1,2})?)/i);
+    const parsedChange = trocoMatch ? Number(trocoMatch[1].replace(',', '.')) : null;
+    return {
+      type: 'explicit',
+      method: 'Dinheiro',
+      friendlyLabel: 'Dinheiro',
+      deliveryEquipment: parsedChange > 0 ? `o troco para R$ ${parsedChange.toFixed(2).replace('.', ',')}` : 'o pagamento em Dinheiro',
+      changeForAmount: Number.isFinite(parsedChange) && parsedChange > 0 ? parsedChange : null
+    };
+  }
+  if (hasGenericCard && !hasCredit && !hasDebit) {
+    return { type: 'ambiguous_card', method: null, friendlyLabel: 'Cartão', changeForAmount: null };
+  }
+  return { type: 'none', method: null, friendlyLabel: '', changeForAmount: null };
+}
+
+async function resolvePendingPixLinksSafe({
+  tenantId = null,
+  conversationId = null,
+  orderId = null,
+  orderNumber = null,
+  supabaseClient = undefined
+} = {}) {
+  if (typeof pixLinkService.findPendingPixLinksForConversation === 'function') {
+    try {
+      const links = await pixLinkService.findPendingPixLinksForConversation({
+        tenantId,
+        conversationId,
+        orderId,
+        orderNumber,
+        supabaseClient
+      });
+      return Array.isArray(links) ? links : [];
+    } catch {
+      return [];
+    }
+  }
+  if (!conversationId || !supabaseClient || typeof supabaseClient.from !== 'function') {
+    return [];
+  }
+  try {
+    let q = supabaseClient.from('pix_payment_links').select('*');
+    if (typeof q?.eq !== 'function') return [];
+    q = q.eq('conversation_id', conversationId).eq('status', 'PENDING');
+    if (tenantId) q = q.eq('tenant_id', tenantId);
+    if (typeof q?.order === 'function') q = q.order('created_at', { ascending: false });
+    const res = typeof q?.limit === 'function' ? await q.limit(5) : await q;
+    if (res?.error || !Array.isArray(res?.data)) return [];
+    const nowMs = Date.now();
+    return res.data
+      .filter((row) => {
+        if (!row) return false;
+        if (row.pix_mode === 'dynamic' && row.expires_at) {
+          const expMs = Date.parse(row.expires_at);
+          if (Number.isFinite(expMs) && expMs < nowMs - 2 * 60 * 60 * 1000) return false;
+        }
+        return true;
+      })
+      .map((row) => ({
+        shortCode: row.short_code || null,
+        tenantId: row.tenant_id || tenantId || null,
+        conversationId: row.conversation_id || conversationId || null,
+        orderId: row.order_id || null,
+        orderNumber: row.order_number ? String(row.order_number).replace(/^#/, '').trim() : null,
+        amount: Number(row.amount || 0),
+        status: row.status || 'PENDING',
+        orderPayload: row.order_payload || null,
+        expiresAt: row.expires_at || null,
+        createdAt: row.created_at || null
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function markPixPaymentLinksStatusSafe({
+  shortCode = null,
+  conversationId = null,
+  orderId = null,
+  orderNumber = null,
+  status = 'PAID',
+  convertedOrderId = null,
+  convertedOrderNumber = null,
+  supabaseClient = undefined
+} = {}) {
+  if (typeof pixLinkService.markPixPaymentLinksStatus === 'function') {
+    return await pixLinkService.markPixPaymentLinksStatus({
+      shortCode,
+      conversationId,
+      orderId,
+      orderNumber,
+      status,
+      convertedOrderId,
+      convertedOrderNumber,
+      supabaseClient
+    });
+  }
+  if (String(status || '').toUpperCase() === 'PAID') {
+    return await markPixPaymentLinksPaid({
+      shortCode,
+      conversationId,
+      orderId,
+      orderNumber,
+      supabaseClient
+    });
+  }
+  if (supabaseClient && typeof supabaseClient.from === 'function') {
+    try {
+      let q = supabaseClient.from('pix_payment_links').update({ status });
+      if (shortCode && typeof q?.eq === 'function') {
+        await q.eq('short_code', shortCode);
+      } else if (conversationId && orderId && typeof q?.eq === 'function') {
+        await q.eq('conversation_id', conversationId).eq('order_id', orderId);
+      } else if (conversationId && typeof q?.eq === 'function') {
+        await q.eq('conversation_id', conversationId).eq('status', 'PENDING');
+      }
+    } catch {
+      // Ignore offline/pre-migration DB errors
+    }
+  }
+  return { ok: true };
+}
 import {
   isActiveShiftCourier,
   evaluateCourierOperationalRouting,
@@ -2361,14 +2531,14 @@ class AutomationWorker {
         }
     }
 
-    async triggerAvisoImpressaoSeAtivo({ tenantId, conversationId, contactInfo, jid, companySettings, motivo, textMessage }) {
+    async triggerAvisoImpressaoDetalhado({ tenantId, conversationId, contactInfo, jid, companySettings, motivo, textMessage }) {
         try {
             const estab = (companySettings?.aviso_impressao_estabelecimento || '').trim();
             const impressora = (companySettings?.aviso_impressao_impressora || '').trim();
 
             // 1. REGRA DE NEGÓCIO ESTRITA: Automação só é ativa se AMBOS os campos 1 e 2 estiverem preenchidos
             if (!estab || !impressora) {
-                return false;
+                return { dispatched: false, printerAlertStatus: 'unavailable', reason: 'not_configured' };
             }
 
             // 2. REGRA ANTI-LOOP: Disparar uma ÚNICA vez por ciclo de atendimento (Janela de 30 minutos)
@@ -2383,7 +2553,7 @@ class AutomationWorker {
                 const lastSent = AutomationWorker.avisoImpressaoSentTracker.get(key);
                 if (lastSent && (now - lastSent < 30 * 60 * 1000)) {
                     console.log(`[AvisoImpressao] Impressão já disparada recentemente para ${key} (há ${Math.round((now - lastSent)/1000)}s). Anti-loop ativo (disparo único).`);
-                    return false;
+                    return { dispatched: false, printerAlertStatus: 'throttled_already_sent', reason: 'throttled_30m' };
                 }
             }
 
@@ -2480,11 +2650,16 @@ class AutomationWorker {
                 }
             }
 
-            return true;
+            return { dispatched: true, printerAlertStatus: 'dispatched', reason: 'dispatched' };
         } catch (err) {
             console.error(`[AvisoImpressao] Erro inesperado ao disparar aviso de impressão:`, err.message);
-            return false;
+            return { dispatched: false, printerAlertStatus: 'unavailable', reason: 'exception' };
         }
+    }
+
+    async triggerAvisoImpressaoSeAtivo(params) {
+        const res = await this.triggerAvisoImpressaoDetalhado(params);
+        return Boolean(res?.dispatched);
     }
 
     startCardapioBackgroundSync() {
@@ -3522,6 +3697,7 @@ class AutomationWorker {
         let isCourierOperationalMode = false;
         let courierOperationalBag = { courierDeliveries: [], storeDeliveries: [] };
         let postDeliveryComplaintRes = null;
+        let resolvedRealtime = realtimeClient;
         try {
             this.init();
 
@@ -3602,7 +3778,6 @@ class AutomationWorker {
                 }
             }
 
-            let resolvedRealtime = realtimeClient;
             const getRealtimeLazy = async () => {
                 if (resolvedRealtime) return resolvedRealtime;
                 try {
@@ -4157,18 +4332,13 @@ class AutomationWorker {
                           `5. PRIORIZE E SIGA ESTRITAMENTE as instruções e exemplos de respostas corrigidas que constam no Manual de Raciocínio e Ajustes da I.A ou nas correções anteriores.\n`;
 
             if (domainCaps.allowOrderTrackingGuidelines) {
-                // Regra Global de Acompanhamento de Pedido e Notificações em Tempo Real (ESTRITA E CRÍTICA)
-                basePrompt += `\n\n### DIRETRIZES DE ACOMPANHAMENTO EM TEMPO REAL E STATUS DE PEDIDO (ESTRITAS E OBRIGATÓRIAS) ###\n` +
-                              `1. RECONHECIMENTO DE MENSAGENS DE OPT-IN/ACOMPANHAMENTO DE PEDIDO:\n` +
-                              `   - Quando o cliente enviar uma mensagem solicitando ou confirmando o recebimento de atualizações em tempo real sobre seu pedido (exemplo: "Olá! Gostaria de receber atualizações em tempo real sobre o andamento do meu pedido (Nº 13130)", "quero acompanhar o pedido Nº X", "atualização em tempo real"), isto significa que ele fez o pedido pelo site/cardápio e ativou o acompanhamento por WhatsApp.\n` +
-                              `2. PROIBIÇÃO ABSOLUTA DE RESPOSTAS DE ERRO OU PEDIDOS NÃO ENCONTRADOS:\n` +
-                              `   - NUNCA responda dizendo "Sinto muito, não consegui encontrar o status do seu pedido", "Não encontrei seu pedido no momento", "Pode ter ocorrido algum erro temporário", ou peça para ele verificar se o número do pedido está correto.\n` +
-                              `   - NUNCA trate esse tipo de mensagem como uma falha, erro de busca ou pedido inexistente.\n` +
-                              `3. RESPOSTA PADRÃO OBRIGATÓRIA DE CONFIRMAÇÃO E TRANQUILIZAÇÃO:\n` +
-                              `   - A nossa automação de sistema envia notificações automáticas no WhatsApp a cada atualização de status do pedido (saída para entrega, etc.).\n` +
-                              `   - Portanto, responda SEMPRE de forma calorosa, simpática e tranquilizadora confirmando o recebimento de forma positiva. Exemplo:\n` +
-                              `     "Perfeito, [Primeiro Nome do Cliente]! Pode deixar que assim que o seu pedido (Nº [Número do Pedido]) sair para entrega ou tiver qualquer atualização no andamento, avisaremos você por aqui em tempo real! 😉🛵"\n` +
-                              `   - (Substitua [Primeiro Nome do Cliente] EXCLUSIVAMENTE pelo PRIMEIRO NOME do cliente, ex: use 'Tatiane' e NUNCA 'Tatiane Almeida'. E [Número do Pedido] pelo número que veio na mensagem dele, ex: 13130).\n`;
+                // Regra Global de Acompanhamento de Pedido e Verificação Obrigatória de Status Real no ERP/PDV (ESTRITA E CRÍTICA)
+                basePrompt += `\n\n### DIRETRIZES DE ACOMPANHAMENTO EM TEMPO REAL E VERIFICAÇÃO DE STATUS REAL NO ERP/PDV (ESTRITAS E OBRIGATÓRIAS) ###\n` +
+                              `1. RECONHECIMENTO DE MENSAGENS DE OPT-IN DE PEDIDO FEITO NO SITE:\n` +
+                              `   - SOMENTE quando o cliente enviar a frase específica de opt-in vinda do cardápio digital (ex: "Olá! Gostaria de receber atualizações em tempo real sobre o andamento do meu pedido (Nº 13130)") E NÃO houver alerta de Pix não pago (Status = 1), confirme cordialmente que o sistema avisará por aqui assim que houver atualização de entrega (chamando o cliente APENAS pelo PRIMEIRO NOME).\n` +
+                              `2. PROIBIÇÃO ABSOLUTA DE TRANQUILIZAÇÃO CEGA SEM VERIFICAR STATUS REAL NO ERP/PDV:\n` +
+                              `   - Quando o cliente perguntar sobre andamento, demora, previsão ou enviar "?" / "vai demorar?" / "cadê meu pedido?" / "já saiu?", é TERMINANTEMENTE PROIBIDO inventar ou presumir que o pedido "está sendo preparado", "está na cozinha", "já está finalizando o preparo", "está a todo vapor" ou "saindo para entrega" sem confirmação real de integração no PDV (active_order) ou consulta real via "Buscar_status_pedido" / [VERIFICAÇÃO AO VIVO GASTROFOOD]!\n` +
+                              `   - Se o pedido constar em **Status = 1 (Pix Online aguardando confirmação de pagamento)** e sem integração no PDV, NUNCA minta dizendo que está na cozinha! Explique com transparência e empatia que o pedido ainda consta aguardando a confirmação do pagamento Pix no sistema para ser liberado à cozinha, e ofereça validar o comprovante por aqui (se já pagou) OU converter agora mesmo para **Cartão de Crédito, Cartão de Débito ou Dinheiro na entrega** usando a ferramenta "Alterar_pagamento_pedido_pendente"!\n`;
             }
 
             // Regra Global de Uso do Nome do Cliente (ESTRITA E OBRIGATÓRIA)
@@ -4263,17 +4433,21 @@ class AutomationWorker {
                               `    * Consulte "Validar_cliente_cadastrado" pelo telefone do cliente (se não tiver cadastro no GastroFood, cadastre silenciosamente com "Cadastrar_cliente_gastrofood" usando o nome e o telefone do cliente).\n` +
                               `    * ${addressInstruction}\n` +
                               `    * OBRIGAÇÃO INEGOCIÁVEL DE RAIO E TAXA (JAMAIS PULE E JAMAIS ENVIE DISTANCIA "0"): Assim que o endereço de entrega estiver confirmado (seja endereço salvo confirmado pelo cliente — mesmo sem CEP, passando logradouro + numero + bairro + cidade — ou novo CEP + número informados), chame OBRIGATORIAMENTE "Validar_cliente_cadastrado" e "Calcular_taxa_entrega_gastrofood" ANTES de citar qualquer valor de frete ou montar o resumo! Use EXCLUSIVAMENTE a "taxa_entrega", "distancia_formatada" e "dentro_do_raio" retornados pela ferramenta (NUNCA invente ou chute taxa por texto estático). Se "dentro_do_raio" for false, explique com muita educação que o endereço fica fora do raio de entrega da loja e ofereça Retirada no balcão (taxa R$ 0,00).\n` +
-                              `• ETAPA 3 — FORMA DE PAGAMENTO (OBRIGATÓRIA ANTES DO RESUMO):\n` +
-                              `  - Pergunte a forma de pagamento (Pix, Cartão de Crédito, Cartão de Débito ou Dinheiro — se dinheiro, pergunte se precisa de troco), a menos que o cliente já tenha informado na conversa atual.\n` +
-                              `• ETAPA 4 — RESUMO COMPLETO, CONFIRMAÇÃO EXPLÍCITA E PAGAMENTO PIX (ENVIO ESTRUTURADO EM itemsCuston):\n` +
-                              `  - Exiba o resumo organizado (Itens + Acompanhamentos/Sabores selecionados + Descartáveis, Endereço/Retirada, Forma de Pagamento, Taxa de Entrega validada por Calcular_taxa_entrega_gastrofood e Total correto considerando "qtd_gratis") e aguarde o "sim/ok/pode confirmar" explícito antes de chamar "Enviar_pedido_gastrofood".\n` +
+                              `• ETAPA 3 — FORMA DE PAGAMENTO (OBRIGATÓRIA ANTES DO RESUMO — PROIBIDO ASSUMIR PIX!):\n` +
+                              `  - PROIBIDO ASSUMIR PIX: NUNCA pré-preencha "Forma de Pagamento: Pix (ou me avise se preferir...)" no resumo do pedido! Mesmo que o cliente tenha hábito anterior de pagamento no perfil ("Forma de Pagamento Habitual"), SEMPRE pergunte qual a forma de pagamento desejada para o pedido atual (Pix, Cartão de Crédito, Cartão de Débito ou Dinheiro — se dinheiro, pergunte se precisa de troco) ANTES de fechar o resumo, a menos que o cliente já tenha declarado explicitamente a forma de pagamento nesta conversa atual.\n` +
+                              `• ETAPA 4 — RESUMO COMPLETO, CONFIRMAÇÃO EXPLÍCITA, PAGAMENTO PIX & MUDANÇA DE PIX PENDENTE:\n` +
+                              `  - Exiba o resumo organizado (Itens + Acompanhamentos/Sabores selecionados + Descartáveis, Endereço/Retirada, Forma de Pagamento escolhida pelo cliente hoje, Taxa de Entrega validada por Calcular_taxa_entrega_gastrofood e Total correto considerando "qtd_gratis") e aguarde o "sim/ok/pode confirmar" explícito antes de chamar "Enviar_pedido_gastrofood".\n` +
                               `  - Ao chamar "Enviar_pedido_gastrofood", envie apenas o objeto "jsOrder" limpo com TODAS as opções de passos em "itemsCuston" (códigos/passos retornados por "Consultar_adicionais_produto"), mantendo em "complement" apenas observações livres (ex: "sem tomate, com bastante queijo, deixar na portaria"). Quando o pagamento for PIX com geração de QR Code / Copia e Cola online ("Iniciar_transacao_pix"), utilize "pagto": "Pix Online" (e "Pix" apenas se for pagamento presencial na entrega).\n` +
                               `  - ENTREGA DO PAGAMENTO PIX (ZERO CPF • OPÇÃO 1 PRINCIPAL & OPÇÃO 2 FALLBACK):\n` +
                               `    * NUNCA peça CPF ao cliente para gerar PIX! Acione "Iniciar_transacao_pix" imediatamente após "Enviar_pedido_gastrofood".\n` +
                               `    * OPÇÃO 1 (PADRÃO PRINCIPAL): Envie ao cliente o link limpo e clicável "link_pagamento_pix" (https://.../pix/CODIGO) retornado por "Iniciar_transacao_pix", explicando que com 1 toque ele copia o código Pix, abre o app do banco ou lê o QR Code, e peça o comprovante quando concluir. NUNCA cole a string bruta "000201..." dentro do balão principal de confirmação (pois o WhatsApp transforma domínios ".com/" internos do EMV em links azuis quebrados!).\n` +
                               `    * OPÇÃO 2 (FALLBACK SOB DEMANDA NO CHAT): Somente se o cliente disser que não conseguiu abrir o link, relatar erro ou pedir o código/chave escrito diretamente na conversa, envie 1 mensagem curta de orientação e envie o "codigo_pix_copia_e_cola" puro em mensagem isolada própria usando "Enviar_texto_separado" (e/ou informe a "chave_pix_estatica" oficial da loja + o valor exato do pedido, quando disponível).\n` +
                               `  - COMPROVANTE PIX ENVIADO PELO CLIENTE: Se o cliente enviar um comprovante de pagamento PIX (imagem ou PDF), verifique se ele é um SUPER CLIENTE (> 2 pedidos na casa). Se for SUPER CLIENTE, chame "Confirmar_comprovante_pix_cliente_antigo" para validar o valor, liberar o pedido na cozinha e imprimir o aviso de conferência no caixa SEM chamar humano! Se for cliente novo (<= 2 pedidos), chame "Escalar_humano" para um operador validar o comprovante.\n` +
-                              `  - PROIBIÇÃO ABSOLUTA DE DUPLICAR PEDIDO JÁ CRIADO (ESPECIALMENTE PIX): Uma vez que "Enviar_pedido_gastrofood" já tenha criado o pedido (ou enquanto houver um pedido PIX aguardando pagamento / já pago), JAMAIS chame "Enviar_pedido_gastrofood" uma segunda vez quando o cliente pedir o código Pix novamente, enviar o comprovante ou avisar que pagou o PIX! Use exclusivamente "Iniciar_transacao_pix", "Confirmar_comprovante_pix_cliente_antigo" ou "Buscar_status_pedido".\n`;
+                              `  - MUDANÇA DE PIX PENDENTE PARA CARTÃO OU DINHEIRO ("Alterar_pagamento_pedido_pendente"):\n` +
+                              `    * Quando um pedido foi lançado em Pix ("Status = 1") e o cliente pedir para mudar para Cartão ou Dinheiro na entrega:\n` +
+                              `      1. Se o cliente disse apenas "vai ser cartão" / "muda pra cartão" SEM especificar **Crédito** ou **Débito**, pergunte educadamente: "Perfeito! Será no Cartão de Crédito ou Débito na entrega?" **SEM afirmar "Já atualizei" ainda**!\n` +
+                              `      2. Assim que souber se é **Cartão de Crédito**, **Cartão de Débito** ou **Dinheiro** (e se precisa de troco), é **OBRIGATÓRIO** executar imediatamente a ferramenta "Alterar_pagamento_pedido_pendente"! É **TERMINANTEMENTE PROIBIDO** usar apenas "Registrar_anotacao_crm_interna" ou dizer ao cliente que o pedido foi atualizado / está na cozinha sem retorno "ok: true" de "Alterar_pagamento_pedido_pendente"!\n` +
+                              `  - PROIBIÇÃO ABSOLUTA DE DUPLICAR PEDIDO JÁ CRIADO (ESPECIALMENTE PIX): Uma vez que "Enviar_pedido_gastrofood" já tenha criado o pedido (ou enquanto houver um pedido PIX aguardando pagamento / já pago), JAMAIS chame "Enviar_pedido_gastrofood" uma segunda vez! Use exclusivamente "Iniciar_transacao_pix", "Alterar_pagamento_pedido_pendente", "Confirmar_comprovante_pix_cliente_antigo" ou "Buscar_status_pedido".\n`;
             }
 
             if (isFirstMessage) {
@@ -4330,18 +4504,9 @@ class AutomationWorker {
                           `   - NUNCA solicite CPF ao cliente para gerar PIX ou fechar pedido — JAMAIS chame "Escalar_humano" nem diga "vou chamar um atendente" durante o fechamento de um pedido!\n` +
                           `   - Caso alguma integração retorne instabilidade técnica no lançamento, o próprio sistema já emite automaticamente um Aviso na Impressora Térmica do caixa e registra uma Anotação CRM interna para o time — portanto mantenha a conversa ativa sem chamar "Escalar_humano".\n` +
                           `3. ANOTAÇÃO CRM INTERNA ("Registrar_anotacao_crm_interna"):\n` +
-                          `   - Sempre que enfrentar qualquer anomalia de processo, divergência inesperada ou dificuldade para avançar, utilize "Registrar_anotacao_crm_interna" para deixar documentado internamente para o operador qual foi a dificuldade encontrada e o motivo. Essa anotação fica apenas no CRM interno e NUNCA é enviada ao WhatsApp do cliente.\n`;
+                          `   - Sempre que enfrentar qualquer anomalia de processo, divergência inesperada ou dificuldade para avançar, utilize "Registrar_anotacao_crm_interna" para deixar documentado internamente para o operador qual foi a dificuldade encontrada e o motivo. Essa anotação fica apenas no CRM interno e NUNCA é enviada ao WhatsApp do cliente.\n` +
+                          `   - PROIBIÇÃO ESTRITA: NUNCA use "Registrar_anotacao_crm_interna" como substituto de "Alterar_pagamento_pedido_pendente"! Anotar no CRM NÃO altera o pedido no ERP GastroFood nem libera preparo na cozinha.\n`;
 
-
-            const sameDayOrdersCtx = (tenantId && conversationId)
-                ? await fetchSameDayOrderContextForConversation({
-                    supabase: dbClient,
-                    tenantId,
-                    conversationId,
-                    currentText: textMessage,
-                    resolveText: resolveMessageTextForAi
-                })
-                : { orders: [], promptSection: '', continuitySection: '', todayMessages: [] };
 
             const priorConvOrderRaw = (conversationId && this.recentOrderByConversation)
                 ? this.recentOrderByConversation.get(conversationId)
@@ -4349,7 +4514,7 @@ class AutomationWorker {
             const priorRecentConvOrder = (priorConvOrderRaw && (Date.now() - Number(priorConvOrderRaw.timestamp || 0)) < 2 * 60 * 60 * 1000)
                 ? priorConvOrderRaw
                 : null;
-            const pendingPixPreTurn = getPendingGastrofoodPixOrder({
+            let pendingPixPreTurn = getPendingGastrofoodPixOrder({
                 tenantId,
                 conversationId,
                 storeId: companySettings?.gfood_store_id || '',
@@ -4361,6 +4526,236 @@ class AutomationWorker {
                 storeId: companySettings?.gfood_store_id || '',
                 phone: contactInfo?.phone || ''
             });
+
+            const inspectLiveOrderStatusSafe = async ({ orderId = null, orderNumber = null, clientGuid = null } = {}) => {
+                if (typeof AutomationWorker._testPaymentSwitchOverrides?.inspectLiveGastrofoodOrderStatus === 'function') {
+                    return await AutomationWorker._testPaymentSwitchOverrides.inspectLiveGastrofoodOrderStatus({
+                        companySettings,
+                        orderId,
+                        orderNumber,
+                        clientGuid
+                    });
+                }
+                if (process.env.NODE_TEST_CONTEXT && companySettings?._enableLiveGastrofoodStatusCheckInTests !== true) {
+                    return { ok: false, found: false, skippedInTestContext: true };
+                }
+                try {
+                    const mod = await loadGastrofoodPaymentSwitchModule();
+                    if (typeof mod?.inspectLiveGastrofoodOrderStatus === 'function') {
+                        return await mod.inspectLiveGastrofoodOrderStatus({
+                            companySettings,
+                            orderId,
+                            orderNumber,
+                            clientGuid
+                        });
+                    }
+                } catch {
+                    // Fallback direto à leitura de BnPedido caso o módulo irmão ainda não esteja carregado
+                }
+                try {
+                    const token = companySettings?.status_pedido_json_token || companySettings?.pedido_json_token || GASTROFOOD_DEFAULT_TOKEN;
+                    const authHeader = String(token || '').startsWith('Bearer ') ? token : `Bearer ${token}`;
+                    const storeGuid = String(companySettings?.gfood_store_id || '').replace(/[{}#\s]/g, '').trim();
+                    const cleanOrdId = String(orderId || '').replace(/[{}#\s]/g, '').trim();
+                    const cleanOrdNum = String(orderNumber || '').replace(/[{}#\s]/g, '').trim();
+                    const isUuid = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(cleanOrdId);
+                    let reqUrl = '';
+                    if (isUuid) {
+                        reqUrl = `${GASTROFOOD_BASE_URL}/v6/server/nuvem/BnPedido(${cleanOrdId})`;
+                    } else if (cleanOrdNum && /^\d+$/.test(cleanOrdNum) && storeGuid) {
+                        reqUrl = `${GASTROFOOD_BASE_URL}/v6/server/nuvem/BnPedido?$filter=${encodeURIComponent(`FkUsuarioEstab eq ${storeGuid} and CdPedido eq ${cleanOrdNum}`)}`;
+                    } else {
+                        return { ok: false, found: false };
+                    }
+                    const resp = await fetch(reqUrl, {
+                        method: 'GET',
+                        headers: { Authorization: authHeader, Accept: 'application/json' },
+                        signal: AbortSignal.timeout(4500)
+                    });
+                    if (!resp.ok) return { ok: false, found: false };
+                    const json = await resp.json().catch(() => null);
+                    const row = Array.isArray(json?.value) ? json.value[0] : (json?.data || json);
+                    if (!row || (row.Status === undefined && row.status === undefined)) return { ok: true, found: false };
+                    const st = Number(row.Status ?? row.status ?? 0);
+                    return {
+                        ok: true,
+                        found: true,
+                        orderId: String(row.PedidoId || row.IdPedido || cleanOrdId || '').replace(/[{}]/g, '').trim(),
+                        orderNumber: String(row.CdPedido || cleanOrdNum || '').trim(),
+                        status: st,
+                        isUnpaidPixWaitingGateway: st === 1,
+                        isIntegratedInPdv: st >= 2 && st !== 9,
+                        isCancelled: st === 9,
+                        orderTotal: Number(row.Valor || row.ValorTotal || 0)
+                    };
+                } catch {
+                    return { ok: false, found: false };
+                }
+            };
+
+            const convertUnpaidPixOrderPaymentSafe = async (switchParams) => {
+                if (typeof AutomationWorker._testPaymentSwitchOverrides?.convertUnpaidPixOrderPayment === 'function') {
+                    return await AutomationWorker._testPaymentSwitchOverrides.convertUnpaidPixOrderPayment(switchParams);
+                }
+                const mod = await loadGastrofoodPaymentSwitchModule();
+                return await mod.convertUnpaidPixOrderPayment(switchParams);
+            };
+
+            let preTurnPendingPixLinks = [];
+            let liveErpStatusPreTurn = null;
+            let sovereignLiveOrderGuardPrompt = '';
+            const isStatusOrDelayQuery =
+                STATUS_OR_DELAY_INQUIRY_RE.test(String(textMessage || '')) ||
+                BARE_QUESTION_MARKS_RE.test(String(textMessage || ''));
+            const isGastrofoodOrderTrackingTurn = Boolean(
+                !isCourierOperationalMode &&
+                !domainCaps.isExplicitNonFoodCategory &&
+                !domainCaps.allowTotemProTools &&
+                (
+                    companySettings?.gfood_store_id ||
+                    companySettings?.pedido_json_url ||
+                    companySettings?.status_pedido_json_url ||
+                    AutomationWorker._testPaymentSwitchOverrides?.inspectLiveGastrofoodOrderStatus
+                )
+            );
+
+            if (isGastrofoodOrderTrackingTurn && tenantId && conversationId) {
+                preTurnPendingPixLinks = await resolvePendingPixLinksSafe({
+                    tenantId,
+                    conversationId,
+                    supabaseClient: dbClient
+                });
+
+                const recentOrder0 = contactInfo?.customer_profile?.recent_orders?.[0] || null;
+                const recentOrderAgeMs = recentOrder0?.date ? (Date.now() - Date.parse(recentOrder0.date)) : Infinity;
+                const hasRecentOrderWithin6hWithoutActivePdv = Boolean(
+                    recentOrder0 &&
+                    Number.isFinite(recentOrderAgeMs) &&
+                    recentOrderAgeMs >= -60000 &&
+                    recentOrderAgeMs <= 6 * 60 * 60 * 1000 &&
+                    !contactInfo?.customer_profile?.active_order
+                );
+
+                if (preTurnPendingPixLinks.length > 0 || Boolean(pendingPixPreTurn) || hasRecentOrderWithin6hWithoutActivePdv) {
+                    const targetOrderId =
+                        preTurnPendingPixLinks[0]?.orderId ||
+                        pendingPixPreTurn?.pedidoId ||
+                        priorRecentConvOrder?.lastCreatedOrderId ||
+                        recentOrder0?.order_id ||
+                        null;
+                    const targetOrderNumber =
+                        preTurnPendingPixLinks[0]?.orderNumber ||
+                        pendingPixPreTurn?.cdPedido ||
+                        priorRecentConvOrder?.lastCreatedOrderNumber ||
+                        recentOrder0?.order_number ||
+                        null;
+                    const targetClientGuid = contactInfo?.id_gastro_food || null;
+
+                    if (targetOrderId || targetOrderNumber || targetClientGuid) {
+                        liveErpStatusPreTurn = await inspectLiveOrderStatusSafe({
+                            orderId: targetOrderId,
+                            orderNumber: targetOrderNumber,
+                            clientGuid: targetClientGuid
+                        });
+
+                        if (liveErpStatusPreTurn?.ok && liveErpStatusPreTurn?.found) {
+                            const liveSt = Number(liveErpStatusPreTurn.status);
+                            const liveOrdNum = String(liveErpStatusPreTurn.orderNumber || targetOrderNumber || '').replace(/^#/, '').trim();
+                            const liveOrdId = String(liveErpStatusPreTurn.orderId || targetOrderId || '').replace(/[{}#\s]/g, '').trim();
+
+                            if (liveSt >= 2 && liveSt !== 9) {
+                                // Self-heal: pedido já confirmado/integrado no PDV!
+                                clearPendingGastrofoodPixOrder({
+                                    tenantId,
+                                    conversationId,
+                                    storeId: companySettings?.gfood_store_id || '',
+                                    phone: contactInfo?.phone || ''
+                                });
+                                pendingPixPreTurn = null;
+                                if (preTurnPendingPixLinks.length > 0) {
+                                    await markPixPaymentLinksStatusSafe({
+                                        shortCode: preTurnPendingPixLinks[0]?.shortCode || null,
+                                        conversationId,
+                                        orderId: liveOrdId || null,
+                                        orderNumber: liveOrdNum || null,
+                                        status: 'PAID',
+                                        supabaseClient: dbClient
+                                    }).catch(() => {});
+                                    preTurnPendingPixLinks = [];
+                                }
+                                if (isStatusOrDelayQuery) {
+                                    sovereignLiveOrderGuardPrompt =
+                                        `\n\n### ✅ [VERIFICAÇÃO AO VIVO GASTROFOOD — PEDIDO INTEGRADO NO PDV] ###\n` +
+                                        `- Consulta em tempo real no ERP GastroFood (BnPedido): o **Pedido${liveOrdNum ? ` #${liveOrdNum}` : ''}** está confirmado com **Status = ${liveSt}** (pagamento confirmado e integrado ao PDV da loja).\n`;
+                                }
+                            } else if (liveSt === 9) {
+                                clearPendingGastrofoodPixOrder({
+                                    tenantId,
+                                    conversationId,
+                                    storeId: companySettings?.gfood_store_id || '',
+                                    phone: contactInfo?.phone || ''
+                                });
+                                pendingPixPreTurn = null;
+                                if (preTurnPendingPixLinks.length > 0) {
+                                    await markPixPaymentLinksStatusSafe({
+                                        shortCode: preTurnPendingPixLinks[0]?.shortCode || null,
+                                        conversationId,
+                                        orderId: liveOrdId || null,
+                                        orderNumber: liveOrdNum || null,
+                                        status: 'EXPIRED',
+                                        supabaseClient: dbClient
+                                    }).catch(() => {});
+                                    preTurnPendingPixLinks = [];
+                                }
+                                sovereignLiveOrderGuardPrompt =
+                                    `\n\n### ⚠️ [VERIFICAÇÃO AO VIVO GASTROFOOD — STATUS=9 PEDIDO EXPIRADO/CANCELADO] ###\n` +
+                                    `- Consulta em tempo real no ERP GastroFood: o **Pedido${liveOrdNum ? ` #${liveOrdNum}` : ''}** consta com **Status = 9 (cancelado por expiração do prazo de pagamento Pix)** e NÃO entrou na cozinha.\n` +
+                                    `- NUNCA diga que o pedido está sendo preparado ou saindo para entrega! Explique com transparência e ofereça lançar/converter o pedido agora mesmo (ex: Cartão de Crédito, Débito ou Dinheiro via "Alterar_pagamento_pedido_pendente" ou novo pedido se desejar).\n`;
+                            } else if (liveSt === 1 || liveErpStatusPreTurn.isUnpaidPixWaitingGateway === true) {
+                                liveErpStatusPreTurn.isUnpaidPixWaitingGateway = true;
+                                recordPendingGastrofoodPixOrder({
+                                    tenantId,
+                                    conversationId,
+                                    storeId: companySettings?.gfood_store_id || '',
+                                    phone: contactInfo?.phone || '',
+                                    pagto: 'Pix Online',
+                                    cdPedido: liveOrdNum,
+                                    pedidoId: liveOrdId,
+                                    total: Number(liveErpStatusPreTurn.orderTotal || preTurnPendingPixLinks[0]?.amount || recentOrder0?.total || 0) || undefined,
+                                    status: 1,
+                                    orderPayload: pendingPixPreTurn?.orderPayload || preTurnPendingPixLinks[0]?.orderPayload || priorRecentConvOrder?.lastSubmittedOrderPayload || null
+                                });
+                                pendingPixPreTurn = getPendingGastrofoodPixOrder({
+                                    tenantId,
+                                    conversationId,
+                                    storeId: companySettings?.gfood_store_id || '',
+                                    phone: contactInfo?.phone || ''
+                                }) || pendingPixPreTurn;
+                                sovereignLiveOrderGuardPrompt =
+                                    `\n\n### 🚨 [VERIFICAÇÃO AO VIVO GASTROFOOD — STATUS=1 PIX NÃO PAGO] (PRECEDÊNCIA SOBERANA SOBRE QUALQUER TRECHO RAG OU CORREÇÃO ANTERIOR!) ###\n` +
+                                    `- Consulta em tempo real no ERP GastroFood (BnPedido): o **Pedido${liveOrdNum ? ` #${liveOrdNum}` : ''}** consta neste exato momento em **Status = 1 (Pix Online AGUARDANDO PAGAMENTO)** e **AINDA NÃO ENTROU NO PDV NEM NA COZINHA**!\n` +
+                                    `- ⛔ PROIBIÇÃO ABSOLUTA CONTRA ALUCINAÇÃO: É TERMINANTEMENTE PROIBIDO dizer que o pedido "está sendo preparado", "está na cozinha", "já está finalizando o preparo", "está a todo vapor", "estamos agilizando tudo" ou "saindo para entrega"!\n` +
+                                    `- ✅ DIRETRIZ OBRIGATÓRIA DE RESPOSTA:\n` +
+                                    `  1. Se o cliente perguntou da demora, andamento, "?" ou "cadê meu pedido": informe com total transparência e empatia que conferiu no sistema e o **Pedido${liveOrdNum ? ` #${liveOrdNum}` : ''}** ainda consta aguardando a confirmação do pagamento Pix (por isso ainda não entrou em preparo na cozinha). Ofereça validar o comprovante por aqui (caso ele já tenha pago) OU converter agora mesmo para **Cartão de Crédito, Cartão de Débito ou Dinheiro na entrega** para liberar imediatamente para a cozinha!\n` +
+                                    `  2. Se o cliente pediu para mudar para "cartão" sem especificar Crédito ou Débito: pergunte educadamente se será **Cartão de Crédito** ou **Cartão de Débito** na entrega (**SEM dizer "já atualizei" ainda**!).\n` +
+                                    `  3. Se o cliente já especificou **Cartão de Crédito**, **Cartão de Débito** ou **Dinheiro**: chame OBRIGATORIAMENTE a ferramenta **"Alterar_pagamento_pedido_pendente"** agora mesmo!\n` +
+                                    `  4. Se o cliente estiver muito frustrado / reclamando de mais de 1 hora de espera: chame **"Escalar_humano"** com honestidade, sem mentir que o pedido estava na cozinha.\n`;
+                            }
+                        }
+                    }
+                }
+            }
+
+            const sameDayOrdersCtx = (tenantId && conversationId)
+                ? await fetchSameDayOrderContextForConversation({
+                    supabase: dbClient,
+                    tenantId,
+                    conversationId,
+                    currentText: textMessage,
+                    resolveText: resolveMessageTextForAi,
+                    pendingPixLinks: preTurnPendingPixLinks
+                })
+                : { orders: [], promptSection: '', continuitySection: '', todayMessages: [] };
 
             // Diretrizes de Horário de Funcionamento / Autoatendimento 24/7
             let storeStatusText = '';
@@ -4698,6 +5093,7 @@ class AutomationWorker {
                     basePrompt +
                     contextText +
                     correctionsText +
+                    sovereignLiveOrderGuardPrompt +
                     autoResolveTopicDirective +
                     `\n\n### REGRA SOBERANA DE PRIVACIDADE (PRECEDÊNCIA SOBRE QUALQUER TRECHO RAG ANTIGO) ###\n${GLOBAL_ZERO_CPF_GUARDRAIL}\n`
                 );
@@ -4745,6 +5141,7 @@ class AutomationWorker {
                 Validar_cliente_cadastrado: 'cliente',
                 Enviar_pedido_gastrofood: 'pedido',
                 Confirmar_comprovante_pix_cliente_antigo: 'pedido',
+                Alterar_pagamento_pedido_pendente: 'pedido',
                 Buscar_status_pedido: 'status',
                 Iniciar_transacao_pix: 'pix',
                 Cadastrar_cliente_gastrofood: 'cadastro',
@@ -4852,6 +5249,28 @@ class AutomationWorker {
                             valor_esperado: { type: "NUMBER", description: "Valor total em R$ esperado do pedido para conferência com o comprovante (ex: 28.00)." },
                             resumo_comprovante: { type: "STRING", description: "Texto/OCR extraído do comprovante PIX enviado pelo cliente (valor, pagador, recebedor, banco)." }
                         }
+                    }
+                },
+                {
+                    name: "Alterar_pagamento_pedido_pendente",
+                    description: "Converte ao vivo no ERP GastroFood um pedido PIX ainda não pago (Status = 1) para pagamento presencial na entrega ('Cartao Credito', 'Debito com Maquininha' ou 'Dinheiro'), liberando o pedido imediatamente para o PDV e a cozinha (Status = 2). ATENÇÃO: Se o cliente disse apenas 'cartão' sem informar se é Crédito ou Débito, PERGUNTE primeiro se será Crédito ou Débito ANTES de chamar esta ferramenta!",
+                    parameters: {
+                        type: "OBJECT",
+                        properties: {
+                            nova_forma_pagamento: {
+                                type: "STRING",
+                                description: "Nova forma de pagamento escolhida pelo cliente: 'Cartao Credito', 'Debito com Maquininha' ou 'Dinheiro'. (Se o cliente disse apenas 'cartão' sem informar Crédito ou Débito, pergunte primeiro antes de chamar a ferramenta!)."
+                            },
+                            troco_para: {
+                                type: "NUMBER",
+                                description: "Opcional: valor em cédulas para cálculo de troco quando nova_forma_pagamento for 'Dinheiro' (ex: 100)."
+                            },
+                            numero_pedido: {
+                                type: "STRING",
+                                description: "Opcional: número do pedido Pix pendente (ex: '14486')."
+                            }
+                        },
+                        required: ["nova_forma_pagamento"]
                     }
                 },
                 {
@@ -5269,6 +5688,11 @@ class AutomationWorker {
                         enabledEndpoints.includes('pedido') || enabledEndpoints.includes('cep')
                     );
                 }
+                if (decl.name === 'Alterar_pagamento_pedido_pendente') {
+                    return !domainCaps.allowTotemProTools && !domainCaps.isExplicitNonFoodCategory && (
+                        enabledEndpoints.includes('pedido') || enabledEndpoints.includes('pix') || enabledEndpoints.includes('status')
+                    );
+                }
                 const endpointKey = endpointToolsMap[decl.name];
                 if (!endpointKey) return true; // Sempre habilitado
                 if (endpointKey === 'totem_pro') return Boolean(domainCaps.allowTotemProTools);
@@ -5312,6 +5736,8 @@ class AutomationWorker {
             let totemFirewallRetryCount = 0;
             const totemLedger = createTotemVerificationLedger();
 
+            let toolTriggeredHumanHandoff = false;
+            let currentBatchToolNames = [];
             const toolExecutionHistory = [];
             const executedToolSignatures = new Set();
             const sessionOrderContext = {
@@ -5321,7 +5747,8 @@ class AutomationWorker {
                 lastCreatedOrderId: priorRecentConvOrder?.lastCreatedOrderId || null,
                 lastCreatedOrderNumber: priorRecentConvOrder?.lastCreatedOrderNumber || null,
                 lastCreatedOrderPagto: priorRecentConvOrder?.lastCreatedOrderPagto || null,
-                lastCreatedOrderTotal: priorRecentConvOrder?.lastCreatedOrderTotal || null
+                lastCreatedOrderTotal: priorRecentConvOrder?.lastCreatedOrderTotal || null,
+                lastSubmittedOrderPayload: priorRecentConvOrder?.lastSubmittedOrderPayload || null
             };
 
             const collectRecentReceiptAndExpectedTotal = (explicitSummary = '', explicitExpectedTotal = null) => {
@@ -5535,22 +5962,63 @@ class AutomationWorker {
                             }
                         }
                         else if (call.name === "Registrar_anotacao_crm_interna") {
-                            const noteRes = await recordAiCrmInternalNote({
-                                supabase,
-                                tenantId,
-                                contactId: contactId || contactInfo?.id,
-                                conversationId,
-                                category: 'ai_reported_anomaly',
-                                title: call.args?.titulo || 'Anomalia reportada pela IA no atendimento',
-                                difficulty: call.args?.dificuldade_encontrada || '',
-                                escalationReason: call.args?.motivo_acionamento_ou_alerta || '',
-                                clientLastMessage: textMessage
-                            });
-                            functionResult = {
-                                sucesso: Boolean(noteRes.recorded || noteRes.deduplicated),
-                                anotacao_interna_crm_gravada: Boolean(noteRes.recorded),
-                                orientacao: "Anotação CRM registrada internamente para a equipe (invisível ao cliente no WhatsApp). Continue o atendimento ao cliente com naturalidade."
-                            };
+                            const hasEscalationInSameTurn =
+                                currentBatchToolNames.includes('Escalar_humano') ||
+                                toolExecutionHistory.some((t) => t.toolName === 'Escalar_humano') ||
+                                toolTriggeredHumanHandoff;
+                            const combinedNoteProbe = `${call.args?.titulo || ''} ${call.args?.dificuldade_encontrada || ''} ${call.args?.motivo_acionamento_ou_alerta || ''}`;
+                            const activeUnpaidPixNow = Boolean(
+                                getPendingGastrofoodPixOrder({
+                                    tenantId,
+                                    conversationId,
+                                    storeId: companySettings?.gfood_store_id || '',
+                                    phone: contactInfo?.phone || ''
+                                }) ||
+                                preTurnPendingPixLinks.length > 0 ||
+                                liveErpStatusPreTurn?.isUnpaidPixWaitingGateway
+                            );
+                            const alreadyRanSwitchTool = toolExecutionHistory.some((t) => t.toolName === 'Alterar_pagamento_pedido_pendente');
+                            const looksLikeFakePaymentSwitchNote =
+                                activeUnpaidPixNow &&
+                                !alreadyRanSwitchTool &&
+                                !hasEscalationInSameTurn &&
+                                /\b(altera[cç][aã]o.*pagamento|troca.*pagamento|mudan[cç]a.*pagamento|forma\s+de\s+pagamento|pix\s+para\s+(?:cart[aã]o|cr[eé]dito|d[eé]bito|dinheiro)|cart[aã]o\s+na\s+entrega|maquininha)\b/i.test(combinedNoteProbe);
+
+                            if (looksLikeFakePaymentSwitchNote) {
+                                const detectedChoice = detectExplicitOfflinePaymentChoiceFromText(textMessage);
+                                functionResult = {
+                                    sucesso: false,
+                                    anotacao_interna_crm_gravada: false,
+                                    bloqueado_usar_ferramenta_oficial: true,
+                                    orientacao: detectedChoice.type === 'explicit'
+                                        ? `BLOQUEADO: Anotar no CRM NÃO altera o pedido Pix no ERP GastroFood nem libera o pedido para a cozinha! Como o cliente já informou "${detectedChoice.friendlyLabel}", chame AGORA MESMO a ferramenta "Alterar_pagamento_pedido_pendente" com nova_forma_pagamento: "${detectedChoice.method}"!`
+                                        : 'BLOQUEADO: Anotar no CRM NÃO altera o pedido Pix no ERP GastroFood! Como o cliente disse apenas "cartão" sem especificar Crédito ou Débito, pergunte primeiro se será Cartão de Crédito ou Cartão de Débito na entrega, SEM afirmar "já atualizei" ainda!'
+                                };
+                            } else if (hasEscalationInSameTurn) {
+                                functionResult = {
+                                    sucesso: true,
+                                    anotacao_interna_crm_gravada: true,
+                                    consolidada_com_escalonamento_humano: true,
+                                    orientacao: "A transferência humana (Escalar_humano) já registrou a Anotação CRM interna consolidada deste turno. Encerre sua resposta confirmando brevemente que chamou uma pessoa responsável."
+                                };
+                            } else {
+                                const noteRes = await recordAiCrmInternalNote({
+                                    supabase: dbClient,
+                                    tenantId,
+                                    contactId: contactId || contactInfo?.id,
+                                    conversationId,
+                                    category: 'ai_reported_anomaly',
+                                    title: call.args?.titulo || 'Anomalia reportada pela IA no atendimento',
+                                    difficulty: call.args?.dificuldade_encontrada || '',
+                                    escalationReason: call.args?.motivo_acionamento_ou_alerta || '',
+                                    clientLastMessage: textMessage
+                                });
+                                functionResult = {
+                                    sucesso: Boolean(noteRes.recorded || noteRes.deduplicated),
+                                    anotacao_interna_crm_gravada: Boolean(noteRes.recorded),
+                                    orientacao: "Anotação CRM registrada internamente para a equipe (invisível ao cliente no WhatsApp). Continue o atendimento ao cliente com naturalidade."
+                                };
+                            }
                         }
                         else if (call.name === "Escalar_humano") {
                             if (sessionOrderContext.orderAlertHandledWithoutPause) {
@@ -5588,6 +6056,8 @@ class AutomationWorker {
 
                                 if (autoReleasedTrustedPix?.ok) {
                                     onIrreversibleSideEffect?.();
+                                    preTurnPendingPixLinks = [];
+                                    if (liveErpStatusPreTurn) liveErpStatusPreTurn.isUnpaidPixWaitingGateway = false;
                                     functionResult = {
                                         sucesso: true,
                                         comprovante_pix_liberado_automaticamente: true,
@@ -5596,12 +6066,14 @@ class AutomationWorker {
                                         orientacao: "SUPER CLIENTE (> 2 pedidos): O comprovante PIX foi validado com sucesso, o pedido já foi liberado diretamente para a cozinha e um recado foi impresso na impressora do caixa para conferência! NÃO diga que vai chamar uma pessoa responsável; apenas agradeça o comprovante com muito carinho e confirme que o pedido já está sendo preparado!"
                                     };
                                 } else {
+                                    onIrreversibleSideEffect?.();
+                                    toolTriggeredHumanHandoff = true;
                                     if (conversationId) {
                                         if (!this.pendingHandoffConvs) this.pendingHandoffConvs = new Set();
                                         this.pendingHandoffConvs.add(conversationId);
                                         closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
                                     }
-                                    const printerTriggered = await this.triggerAvisoImpressaoSeAtivo({
+                                    const printerOutcome = await this.triggerAvisoImpressaoDetalhado({
                                         tenantId,
                                         conversationId,
                                         contactInfo,
@@ -5611,7 +6083,7 @@ class AutomationWorker {
                                         textMessage
                                     });
                                     await recordAiCrmInternalNote({
-                                        supabase,
+                                        supabase: dbClient,
                                         tenantId,
                                         contactId: contactId || contactInfo?.id,
                                         conversationId,
@@ -5620,9 +6092,10 @@ class AutomationWorker {
                                         difficulty: dificuldadeStr || `A IA acionou transferência humana durante o atendimento (motivo: "${motivoStr || 'não especificado'}").`,
                                         escalationReason: `Acionada pessoa responsável para assumir o caso: ${motivoStr || 'atendimento humano'}.`,
                                         actionTaken: 'IA pausada temporariamente para atendimento humano.',
-                                        printerAlertDispatched: printerTriggered,
-                                        orderNumber: sessionOrderContext.lastCreatedOrderNumber || '',
-                                        orderId: sessionOrderContext.lastCreatedOrderId || '',
+                                        printerAlertDispatched: printerOutcome.dispatched,
+                                        printerAlertStatus: printerOutcome.printerAlertStatus,
+                                        orderNumber: sessionOrderContext.lastCreatedOrderNumber || preTurnPendingPixLinks[0]?.orderNumber || liveErpStatusPreTurn?.orderNumber || '',
+                                        orderId: sessionOrderContext.lastCreatedOrderId || preTurnPendingPixLinks[0]?.orderId || liveErpStatusPreTurn?.orderId || '',
                                         clientLastMessage: textMessage
                                     });
                                     functionResult = { status: "Atendimento transferido para a equipe humana e Anotação CRM interna registrada. Encerre sua participação informando cordial e brevemente ao cliente que uma pessoa responsável foi chamada para atendê-lo." };
@@ -5648,6 +6121,8 @@ class AutomationWorker {
 
                             if (releaseOutcome.ok) {
                                 onIrreversibleSideEffect?.();
+                                preTurnPendingPixLinks = [];
+                                if (liveErpStatusPreTurn) liveErpStatusPreTurn.isUnpaidPixWaitingGateway = false;
                                 closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
                                 await markPixPaymentLinksPaid({
                                     conversationId,
@@ -5677,6 +6152,206 @@ class AutomationWorker {
                                         : reason === 'amount_mismatch'
                                         ? "O valor identificado no comprovante diverge do total esperado do pedido. Chame 'Escalar_humano' (motivo: 'divergencia valor comprovante pix') para conferência humana."
                                         : "Não foi possível confirmar automaticamente a imagem como comprovante PIX. Chame 'Escalar_humano' (motivo: 'validar comprovante pix') para conferência humana."
+                                };
+                            }
+                        }
+                        else if (call.name === "Alterar_pagamento_pedido_pendente") {
+                            const rawNewMethod = String(call.args?.nova_forma_pagamento || '').trim();
+                            const rawTrocoPara = (call.args?.troco_para !== undefined && call.args?.troco_para !== null && call.args?.troco_para !== '')
+                                ? Number(call.args.troco_para)
+                                : null;
+                            const explicitOrdNum = String(call.args?.numero_pedido || '').replace(/[{}#\s]/g, '').trim() || null;
+                            const pendingPixHint = getPendingGastrofoodPixOrder({
+                                tenantId,
+                                conversationId,
+                                storeId: companySettings?.gfood_store_id || '',
+                                phone: contactInfo?.phone || ''
+                            });
+                            const isExplicitUuid = Boolean(
+                                explicitOrdNum &&
+                                /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(explicitOrdNum)
+                            );
+                            const resolvedOrderId = isExplicitUuid
+                                ? explicitOrdNum
+                                : (
+                                    (!explicitOrdNum || explicitOrdNum === String(sessionOrderContext.lastCreatedOrderNumber || preTurnPendingPixLinks[0]?.orderNumber || pendingPixHint?.cdPedido || ''))
+                                        ? (sessionOrderContext.lastCreatedOrderId || pendingPixHint?.pedidoId || preTurnPendingPixLinks[0]?.orderId || liveErpStatusPreTurn?.orderId || null)
+                                        : null
+                                );
+                            const resolvedOrderNum = (!isExplicitUuid && explicitOrdNum)
+                                ? explicitOrdNum
+                                : (
+                                    sessionOrderContext.lastCreatedOrderNumber ||
+                                    pendingPixHint?.cdPedido ||
+                                    preTurnPendingPixLinks[0]?.orderNumber ||
+                                    liveErpStatusPreTurn?.orderNumber ||
+                                    null
+                                );
+
+                            let result;
+                            try {
+                                result = await convertUnpaidPixOrderPaymentSafe({
+                                    tenantId,
+                                    conversationId,
+                                    contactId: contactId || contactInfo?.id || null,
+                                    phone: contactInfo?.phone || jid || '',
+                                    companySettings,
+                                    contactInfo,
+                                    orderId: resolvedOrderId,
+                                    orderNumber: resolvedOrderNum,
+                                    newPaymentMethod: rawNewMethod,
+                                    changeForAmount: Number.isFinite(rawTrocoPara) && rawTrocoPara > 0 ? rawTrocoPara : null,
+                                    supabaseClient: dbClient,
+                                    dispatchPrinterAlertFn: async (printerMsg) => {
+                                        return await dispatchAvisoImpressao({
+                                            companySettings,
+                                            message: String(printerMsg || '').slice(0, 120),
+                                            action: 'Aviso Impressao Troca Pagto Pix->Entrega',
+                                            tenantId,
+                                            logFn: logGastrofoodCall
+                                        });
+                                    }
+                                });
+                            } catch (errConv) {
+                                result = {
+                                    ok: false,
+                                    errorCode: 'CONVERSION_EXCEPTION',
+                                    orderId: resolvedOrderId,
+                                    orderNumber: resolvedOrderNum,
+                                    attempt1Error: errConv?.message || String(errConv)
+                                };
+                            }
+
+                            if (result?.ok === true) {
+                                onIrreversibleSideEffect?.();
+                                closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                                preTurnPendingPixLinks = [];
+                                const updatedOrdId = result.newOrderId || result.orderId || sessionOrderContext.lastCreatedOrderId;
+                                const updatedOrdNum = result.newOrderNumber || result.orderNumber || sessionOrderContext.lastCreatedOrderNumber;
+                                sessionOrderContext.lastCreatedOrderId = updatedOrdId || sessionOrderContext.lastCreatedOrderId;
+                                sessionOrderContext.lastCreatedOrderNumber = updatedOrdNum || sessionOrderContext.lastCreatedOrderNumber;
+                                sessionOrderContext.lastCreatedOrderPagto = result.normalizedPaymentMethod || rawNewMethod;
+                                if (Number(result.orderTotal) > 0) {
+                                    sessionOrderContext.lastCreatedOrderTotal = Number(result.orderTotal);
+                                }
+                                if (conversationId) {
+                                    this.recentOrderByConversation?.set(conversationId, {
+                                        lastCreatedOrderId: sessionOrderContext.lastCreatedOrderId,
+                                        lastCreatedOrderNumber: sessionOrderContext.lastCreatedOrderNumber,
+                                        lastCreatedOrderPagto: sessionOrderContext.lastCreatedOrderPagto,
+                                        lastCreatedOrderTotal: sessionOrderContext.lastCreatedOrderTotal,
+                                        lastSubmittedOrderPayload: sessionOrderContext.lastSubmittedOrderPayload || null,
+                                        timestamp: Date.now()
+                                    });
+                                }
+                                if (liveErpStatusPreTurn) {
+                                    liveErpStatusPreTurn = {
+                                        ...liveErpStatusPreTurn,
+                                        orderId: updatedOrdId,
+                                        orderNumber: updatedOrdNum,
+                                        status: Number(result.status || 2),
+                                        isUnpaidPixWaitingGateway: false,
+                                        isIntegratedInPdv: true
+                                    };
+                                }
+
+                                if (result.mode === 'in_place_update') {
+                                    functionResult = {
+                                        ok: true,
+                                        sucesso: true,
+                                        mode: 'in_place_update',
+                                        numero_pedido: result.orderNumber,
+                                        id_pedido: result.orderId,
+                                        status_gastrofood: result.status ?? 2,
+                                        forma_pagamento_atualizada: result.normalizedPaymentMethod,
+                                        valor_total: result.orderTotal,
+                                        valor_recebido_troco: result.receivedAmount,
+                                        integrado_pdv_cozinha: true,
+                                        orientacao: `SUCESSO! O Pedido #${result.orderNumber} foi atualizado diretamente no GastroFood para "${result.normalizedPaymentMethod}" (Status = 2) e integrado direto no PDV/cozinha! Confirme com simpatia ao cliente que a forma de pagamento foi alterada e o Pedido #${result.orderNumber} já foi liberado para preparo na cozinha.`
+                                    };
+                                } else if (result.mode === 'replacement_order') {
+                                    functionResult = {
+                                        ok: true,
+                                        sucesso: true,
+                                        mode: 'replacement_order',
+                                        pedido_pix_anterior: result.oldOrderNumber,
+                                        novo_numero_pedido: result.newOrderNumber || result.orderNumber,
+                                        id_novo_pedido: result.newOrderId || result.orderId,
+                                        forma_pagamento_atualizada: result.normalizedPaymentMethod,
+                                        valor_total: result.orderTotal,
+                                        valor_recebido_troco: result.receivedAmount,
+                                        integrado_pdv_cozinha: true,
+                                        orientacao: `SUCESSO! O Pedido Pix #${result.oldOrderNumber} foi substituído pelo novo Pedido #${result.newOrderNumber || result.orderNumber} com pagamento em "${result.normalizedPaymentMethod}", já liberado direto para o PDV/cozinha! Informe com clareza e simpatia ao cliente o novo número do Pedido #${result.newOrderNumber || result.orderNumber} e que ele já seguiu para preparo na cozinha.`
+                                    };
+                                } else {
+                                    functionResult = {
+                                        ok: true,
+                                        sucesso: true,
+                                        mode: 'already_integrated_in_pdv',
+                                        numero_pedido: result.orderNumber,
+                                        id_pedido: result.orderId,
+                                        status_gastrofood: result.status,
+                                        forma_pagamento_solicitada: result.normalizedPaymentMethod,
+                                        aviso_impressora_caixa_enviado: true,
+                                        orientacao: `O Pedido #${result.orderNumber} já estava integrado no PDV/cozinha (Status = ${result.status}) e um aviso automático na impressora térmica foi enviado ao caixa para levar a maquininha/troco (${result.normalizedPaymentMethod})! Confirme isso com tranquilidade ao cliente.`
+                                    };
+                                }
+                            } else if (result?.requiresClarification || result?.errorCode === 'AMBIGUOUS_CARD_TYPE') {
+                                functionResult = {
+                                    ok: false,
+                                    sucesso: false,
+                                    errorCode: 'AMBIGUOUS_CARD_TYPE',
+                                    requiresClarification: true,
+                                    orientacao: result?.message || 'O cliente disse apenas "cartão" sem especificar Crédito ou Débito. Pergunte educadamente se será no Cartão de Crédito ou Cartão de Débito na entrega, SEM afirmar "já atualizei" ainda!'
+                                };
+                            } else if (result?.errorCode === 'INVALID_CHANGE_AMOUNT') {
+                                functionResult = {
+                                    ok: false,
+                                    sucesso: false,
+                                    errorCode: 'INVALID_CHANGE_AMOUNT',
+                                    valor_total_pedido: result?.orderTotal,
+                                    orientacao: result?.message || `O valor informado para troco é menor que o total do pedido (R$ ${Number(result?.orderTotal || 0).toFixed(2).replace('.', ',')}). Pergunte ao cliente para qual valor em dinheiro ele precisa de troco (ou se não precisa de troco).`
+                                };
+                            } else {
+                                onIrreversibleSideEffect?.();
+                                toolTriggeredHumanHandoff = true;
+                                if (conversationId) {
+                                    if (!this.pendingHandoffConvs) this.pendingHandoffConvs = new Set();
+                                    this.pendingHandoffConvs.add(conversationId);
+                                    closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                                }
+                                const printerOutcome = await this.triggerAvisoImpressaoDetalhado({
+                                    tenantId,
+                                    conversationId,
+                                    contactInfo,
+                                    jid,
+                                    companySettings,
+                                    motivo: `troca pix->${rawNewMethod} #${result?.orderNumber || resolvedOrderNum || ''}`.trim(),
+                                    textMessage
+                                });
+                                await recordAiCrmInternalNote({
+                                    supabase: dbClient,
+                                    tenantId,
+                                    contactId: contactId || contactInfo?.id,
+                                    conversationId,
+                                    category: 'human_handoff',
+                                    title: `Falha ao converter Pedido Pix #${result?.orderNumber || resolvedOrderNum || 'pendente'} para ${rawNewMethod}`,
+                                    difficulty: `O cliente solicitou alterar o pagamento do pedido Pix pendente para "${rawNewMethod}", mas a conversão automática no ERP falhou (${result?.errorCode || 'erro_erp'}).`,
+                                    technicalReason: [result?.attempt1Error, result?.attempt2Error, result?.message].filter(Boolean).join(' | ').slice(0, 400),
+                                    escalationReason: `Finalizar manualmente no caixa a troca de Pix para ${rawNewMethod} e liberar o pedido #${result?.orderNumber || resolvedOrderNum || ''} na cozinha.`,
+                                    actionTaken: 'IA pausada temporariamente para atendimento humano imediato.',
+                                    printerAlertDispatched: printerOutcome.dispatched,
+                                    printerAlertStatus: printerOutcome.printerAlertStatus,
+                                    orderNumber: result?.orderNumber || resolvedOrderNum || '',
+                                    orderId: result?.orderId || resolvedOrderId || '',
+                                    clientLastMessage: textMessage
+                                });
+                                functionResult = {
+                                    ok: false,
+                                    sucesso: false,
+                                    errorCode: result?.errorCode || 'CONVERSION_FAILED',
+                                    atendimento_escalado_humano: true,
+                                    orientacao: 'ATENÇÃO (HONESTIDADE OBRIGATÓRIA): Não foi possível converter automaticamente o pedido Pix no sistema neste instante, e um atendente humano do caixa JÁ FOI ACIONADO na impressora e no painel. É TERMINANTEMENTE PROIBIDO mentir dizendo que o pedido já foi atualizado ou que está na cozinha! Informe com honestidade e gentileza ao cliente que já chamou uma pessoa responsável do caixa para concluir a alteração do pagamento e liberar o pedido dele imediatamente.'
                                 };
                             }
                         }
@@ -6349,6 +7024,10 @@ class AutomationWorker {
                                         }
 
                                         const recoveredResData = recovery.syntheticFinalizeResponse;
+                                        const recoveredOrderStatus = Number(recovery.order?.Status ?? (/pix\s*online/i.test(String(finalPayload?.jsOrder?.pagto || '')) ? 1 : 2));
+                                        const recoveredOrderPayload = finalPayload?.jsOrder
+                                            ? { jsOrder: JSON.parse(JSON.stringify(finalPayload.jsOrder)) }
+                                            : (firewallOutcome?.payload || finalPayload || null);
                                         recordSubmittedGastrofoodOrder({
                                             tenantId,
                                             conversationId,
@@ -6356,9 +7035,27 @@ class AutomationWorker {
                                             phone: effectivePhone,
                                             fingerprint: firewallOutcome?.fingerprint,
                                             pagto: finalPayload?.jsOrder?.pagto || '',
-                                            status: Number(recovery.order?.Status ?? 1),
-                                            response: recoveredResData
+                                            status: recoveredOrderStatus,
+                                            total: computedOrderTotal,
+                                            response: recoveredResData,
+                                            orderPayload: recoveredOrderPayload
                                         });
+                                        if (recoveredOrderStatus === 1 && /pix/i.test(String(finalPayload?.jsOrder?.pagto || ''))) {
+                                            recordPendingGastrofoodPixOrder({
+                                                tenantId,
+                                                conversationId,
+                                                storeId: effectiveStoreId,
+                                                phone: effectivePhone,
+                                                pagto: finalPayload?.jsOrder?.pagto || 'Pix Online',
+                                                cdPedido: recovery.cdPedido || '',
+                                                pedidoId: recovery.pedidoId || '',
+                                                fingerprint: firewallOutcome?.fingerprint || '',
+                                                status: 1,
+                                                total: computedOrderTotal || undefined,
+                                                response: recoveredResData,
+                                                orderPayload: recoveredOrderPayload
+                                            });
+                                        }
                                         onIrreversibleSideEffect?.();
 
                                         if (finalPayload?.jsOrder?.cpf) {
@@ -6371,12 +7068,14 @@ class AutomationWorker {
                                         sessionOrderContext.lastCreatedOrderId = recovery.pedidoId || null;
                                         sessionOrderContext.lastCreatedOrderNumber = recovery.cdPedido || null;
                                         sessionOrderContext.lastCreatedOrderPagto = finalPayload?.jsOrder?.pagto || null;
+                                        sessionOrderContext.lastSubmittedOrderPayload = recoveredOrderPayload;
                                         if (conversationId) {
                                             this.recentOrderByConversation?.set(conversationId, {
                                                 lastCreatedOrderId: sessionOrderContext.lastCreatedOrderId,
                                                 lastCreatedOrderNumber: sessionOrderContext.lastCreatedOrderNumber,
                                                 lastCreatedOrderPagto: sessionOrderContext.lastCreatedOrderPagto,
                                                 lastCreatedOrderTotal: computedOrderTotal,
+                                                lastSubmittedOrderPayload: recoveredOrderPayload,
                                                 timestamp: Date.now()
                                             });
                                             closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
@@ -6573,6 +7272,7 @@ class AutomationWorker {
                                                 escalationReason: 'Equipe do caixa alertada na impressora térmica e via Anotação CRM para conferência/lançamento manual sem pausar a IA na conversa.',
                                                 actionTaken: 'Mantido atendimento da IA ativo (sem pausar conversa) e emitido alerta operacional interno.',
                                                 printerAlertDispatched: Boolean(printerRes?.dispatched),
+                                                printerAlertStatus: printerRes?.dispatched ? 'dispatched' : 'unavailable',
                                                 clientLastMessage: textMessage,
                                                 orderPayload: finalPayload
                                             });
@@ -6659,6 +7359,14 @@ class AutomationWorker {
                                                 });
                                                 resData = resolvedOrderIds.enrichedResData;
 
+                                                const persistedOrderPayload = finalPayload?.jsOrder
+                                                    ? { jsOrder: JSON.parse(JSON.stringify(finalPayload.jsOrder)) }
+                                                    : (firewallOutcome?.payload || finalPayload || null);
+                                                const isPendingUnpaidPixOrder =
+                                                    /pix\s*online/i.test(String(finalPayload?.jsOrder?.pagto || '')) ||
+                                                    Boolean(isOnlinePixCandidate && /pix/i.test(String(finalPayload?.jsOrder?.pagto || '')));
+                                                const initialErpOrderStatus = isPendingUnpaidPixOrder ? 1 : 2;
+
                                                 recordSubmittedGastrofoodOrder({
                                                     tenantId,
                                                     conversationId,
@@ -6666,9 +7374,10 @@ class AutomationWorker {
                                                     phone: effectivePhone,
                                                     fingerprint: firewallOutcome.fingerprint,
                                                     pagto: finalPayload?.jsOrder?.pagto || '',
-                                                    status: 1,
+                                                    status: initialErpOrderStatus,
                                                     total: computedOrderTotal,
-                                                    response: resData
+                                                    response: resData,
+                                                    orderPayload: persistedOrderPayload
                                                 });
                                                 onIrreversibleSideEffect?.();
 
@@ -6684,6 +7393,24 @@ class AutomationWorker {
                                                 sessionOrderContext.lastCreatedOrderNumber = createdMeta.orderNumber || resolvedOrderIds.cdPedido || null;
                                                 sessionOrderContext.lastCreatedOrderPagto = finalPayload?.jsOrder?.pagto || null;
                                                 sessionOrderContext.lastCreatedOrderTotal = computedOrderTotal;
+                                                sessionOrderContext.lastSubmittedOrderPayload = persistedOrderPayload;
+
+                                                if (isPendingUnpaidPixOrder) {
+                                                    recordPendingGastrofoodPixOrder({
+                                                        tenantId,
+                                                        conversationId,
+                                                        storeId: effectiveStoreId,
+                                                        phone: effectivePhone,
+                                                        pagto: finalPayload?.jsOrder?.pagto || 'Pix Online',
+                                                        cdPedido: sessionOrderContext.lastCreatedOrderNumber || '',
+                                                        pedidoId: sessionOrderContext.lastCreatedOrderId || '',
+                                                        fingerprint: firewallOutcome.fingerprint || '',
+                                                        status: 1,
+                                                        total: computedOrderTotal,
+                                                        response: resData,
+                                                        orderPayload: persistedOrderPayload
+                                                    });
+                                                }
 
                                                 if (conversationId) {
                                                     this.recentOrderByConversation?.set(conversationId, {
@@ -6691,6 +7418,7 @@ class AutomationWorker {
                                                         lastCreatedOrderNumber: sessionOrderContext.lastCreatedOrderNumber,
                                                         lastCreatedOrderPagto: sessionOrderContext.lastCreatedOrderPagto,
                                                         lastCreatedOrderTotal: computedOrderTotal,
+                                                        lastSubmittedOrderPayload: persistedOrderPayload,
                                                         timestamp: Date.now()
                                                     });
                                                     closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
@@ -6704,7 +7432,9 @@ class AutomationWorker {
                                                     resData,
                                                     computedTotal: computedOrderTotal,
                                                     companySettings,
-                                                    token: pedidoToken
+                                                    token: pedidoToken,
+                                                    isPendingUnpaidPix: isPendingUnpaidPixOrder,
+                                                    orderStatus: initialErpOrderStatus
                                                 }).catch((errRec) => {
                                                     console.warn('[AutomationWorker - Perfil] Aviso ao gravar pedido no customer_profile:', errRec?.message || errRec);
                                                 });
@@ -6858,6 +7588,7 @@ class AutomationWorker {
                                             escalationReason: 'Equipe alertada na impressora térmica e na Anotação CRM para confirmar se o pedido entrou no PDV ou lançar manualmente.',
                                             actionTaken: 'Atendimento mantido ativo sem pausar a IA.',
                                             printerAlertDispatched: Boolean(printerRes?.dispatched),
+                                            printerAlertStatus: printerRes?.dispatched ? 'dispatched' : 'unavailable',
                                             clientLastMessage: textMessage,
                                             orderPayload: finalPayload
                                         });
@@ -7075,6 +7806,12 @@ class AutomationWorker {
                                         companySettings?.phone ||
                                         '';
 
+                                    const resolvedOrderPayloadForPix =
+                                        sessionOrderContext.lastSubmittedOrderPayload ||
+                                        pendingPixForOrder?.orderPayload ||
+                                        priorRecentConvOrder?.lastSubmittedOrderPayload ||
+                                        null;
+
                                     // Garante bloqueio anti-repost de pedido PIX já criado na conversa
                                     recordPendingGastrofoodPixOrder({
                                         tenantId,
@@ -7085,7 +7822,8 @@ class AutomationWorker {
                                         cdPedido: resolvedOrderNumber,
                                         pedidoId: idPedido,
                                         total: resolvedOrderTotal || undefined,
-                                        status: 1
+                                        status: 1,
+                                        orderPayload: resolvedOrderPayloadForPix
                                     });
                                     onIrreversibleSideEffect?.();
 
@@ -7166,6 +7904,7 @@ class AutomationWorker {
                                             companyName: companyName || vars?.nomeIa || 'Loja',
                                             companySettings,
                                             storeWhatsapp: resolvedStoreWhatsapp,
+                                            orderPayload: resolvedOrderPayloadForPix,
                                             supabaseClient: supabase
                                         });
 
@@ -7224,6 +7963,7 @@ class AutomationWorker {
                                             companyName: companyName || vars?.nomeIa || 'Loja',
                                             companySettings,
                                             storeWhatsapp: resolvedStoreWhatsapp,
+                                            orderPayload: resolvedOrderPayloadForPix,
                                             supabaseClient: supabase
                                         });
 
@@ -7260,6 +8000,7 @@ class AutomationWorker {
                                                 ? 'Contingência automática ativada com sucesso: link Pix estático oficial da loja enviado ao cliente! Apenas conferir comprovante.'
                                                 : 'NÃO recriar o pedido! Apenas enviar a chave/código PIX ao cliente e confirmar pagamento quando receber o comprovante.',
                                             printerAlertDispatched: Boolean(pixPrintRes?.dispatched),
+                                            printerAlertStatus: pixPrintRes?.dispatched ? 'dispatched' : 'unavailable',
                                             orderNumber: resolvedOrderNumber || '',
                                             orderId: idPedido,
                                             clientLastMessage: textMessage
@@ -7304,6 +8045,10 @@ class AutomationWorker {
                                         String(sock?.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '') ||
                                         companySettings?.whatsapp ||
                                         '';
+                                    const catchOrderPayloadForPix =
+                                        sessionOrderContext.lastSubmittedOrderPayload ||
+                                        priorRecentConvOrder?.lastSubmittedOrderPayload ||
+                                        null;
                                     const staticCatchLink = await createPixPaymentLink({
                                         tenantId,
                                         conversationId,
@@ -7314,6 +8059,7 @@ class AutomationWorker {
                                         companyName: companyName || vars?.nomeIa || 'Loja',
                                         companySettings,
                                         storeWhatsapp: fallbackWhatsappOnCatch,
+                                        orderPayload: catchOrderPayloadForPix,
                                         supabaseClient: supabase
                                     }).catch(() => ({ ok: false }));
 
@@ -7350,6 +8096,7 @@ class AutomationWorker {
                                             ? 'Contingência automática ativada: link Pix estático oficial da loja enviado ao cliente!'
                                             : 'NÃO recriar o pedido! Apenas enviar a chave/código PIX ao cliente no chat.',
                                         printerAlertDispatched: Boolean(pixPrintRes?.dispatched),
+                                        printerAlertStatus: pixPrintRes?.dispatched ? 'dispatched' : 'unavailable',
                                         orderNumber: fallbackOrderNumOnCatch,
                                         orderId: idPedido,
                                         clientLastMessage: textMessage
@@ -8229,6 +8976,7 @@ class AutomationWorker {
                         });
 
                         const functionResponseParts = [];
+                        currentBatchToolNames = calls.map((c) => c?.name).filter(Boolean);
                         for (const call of calls) {
                             const callSignature = `${call.name}:${JSON.stringify(call.args || {})}`;
                             console.log(`[AutomationWorker] AI quer chamar a tool: ${call.name} (Loop ${loopCount}/${MAX_LOOPS})`);
@@ -8495,11 +9243,245 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 })();
             }
 
-            // Sanitização e Garantia de Resposta para Opt-In de Acompanhamento de Pedido em Tempo Real
-            const isOrderTrackingMessage = domainCaps.allowOrderTrackingGuidelines && (
-                /atualizações?\s+em\s+tempo\s+real\s+sobre\s+o\s+andamento\s+do\s+meu\s+pedido/i.test(textMessage) ||
-                (/andamento\s+do\s+meu\s+pedido/i.test(textMessage) && /Nº?\s*\d+/i.test(textMessage))
+            // 3B. REDE DE SEGURANÇA DETERMINÍSTICA PÓS-GERAÇÃO:
+            // (a) Troca de pagamento de Pix pendente não executada pelo LLM (zero-tool RAG bypass ou "Já atualizei" prematuro em "vai ser cartão")
+            // (b) Firewall Anti-Alucinação de preparo na cozinha quando o pedido segue em Status = 1 (Pix não pago)
+            let handledAmbiguousCardClarification = false;
+            const pendingPixAfterLoop = (!isCourierOperationalMode && !domainCaps.allowTotemProTools && !domainCaps.isExplicitNonFoodCategory)
+                ? getPendingGastrofoodPixOrder({
+                    tenantId,
+                    conversationId,
+                    storeId: companySettings?.gfood_store_id || '',
+                    phone: contactInfo?.phone || ''
+                })
+                : null;
+            const ranOrderCreationThisTurn = toolExecutionHistory.some((t) => t.toolName === 'Enviar_pedido_gastrofood');
+            const ranPaymentSwitchThisTurn = toolExecutionHistory.some((t) => t.toolName === 'Alterar_pagamento_pedido_pendente');
+            const ranPixReceiptReleaseThisTurn = toolExecutionHistory.some(
+                (t) => t.toolName === 'Confirmar_comprovante_pix_cliente_antigo' && t.result?.ok === true
             );
+            const hasUnpaidPendingPixAfterLoop = Boolean(
+                !ranOrderCreationThisTurn &&
+                !ranPixReceiptReleaseThisTurn &&
+                (
+                    pendingPixAfterLoop ||
+                    preTurnPendingPixLinks.length > 0 ||
+                    liveErpStatusPreTurn?.isUnpaidPixWaitingGateway === true
+                )
+            );
+
+            const clientFirstNameForGuard = (contactInfo?.name && contactInfo.name !== 'Cliente' && contactInfo.name !== 'Cliente Simulador')
+                ? contactInfo.name.trim().split(' ')[0]
+                : '';
+            const clientGreetingForGuard = clientFirstNameForGuard ? `, ${clientFirstNameForGuard}` : '';
+
+            if (hasUnpaidPendingPixAfterLoop && !isCourierOperationalMode && !usedContingencyFallback) {
+                const targetPendingOrdId =
+                    pendingPixAfterLoop?.pedidoId ||
+                    preTurnPendingPixLinks[0]?.orderId ||
+                    liveErpStatusPreTurn?.orderId ||
+                    sessionOrderContext.lastCreatedOrderId ||
+                    null;
+                const targetPendingOrdNum = String(
+                    pendingPixAfterLoop?.cdPedido ||
+                    preTurnPendingPixLinks[0]?.orderNumber ||
+                    liveErpStatusPreTurn?.orderNumber ||
+                    sessionOrderContext.lastCreatedOrderNumber ||
+                    ''
+                ).replace(/^#/, '').trim() || null;
+
+                const paymentChoice = detectExplicitOfflinePaymentChoiceFromText(textMessage);
+
+                if (paymentChoice.type === 'explicit' && !ranPaymentSwitchThisTurn && !toolTriggeredHumanHandoff) {
+                    console.warn(`[AutomationWorker - PixSwitchSafetyNet] Cliente solicitou troca explícita para "${paymentChoice.method}" em pedido Pix pendente (#${targetPendingOrdNum || targetPendingOrdId || '?'}) sem execução da tool pelo LLM. Executando convertUnpaidPixOrderPayment deterministicamente!`);
+                    let autoSwitchRes;
+                    try {
+                        autoSwitchRes = await convertUnpaidPixOrderPaymentSafe({
+                            tenantId,
+                            conversationId,
+                            contactId: contactId || contactInfo?.id || null,
+                            phone: contactInfo?.phone || jid || '',
+                            companySettings,
+                            contactInfo,
+                            orderId: targetPendingOrdId,
+                            orderNumber: targetPendingOrdNum,
+                            newPaymentMethod: paymentChoice.method,
+                            changeForAmount: paymentChoice.changeForAmount,
+                            supabaseClient: dbClient,
+                            dispatchPrinterAlertFn: async (printerMsg) => {
+                                return await dispatchAvisoImpressao({
+                                    companySettings,
+                                    message: String(printerMsg || '').slice(0, 120),
+                                    action: 'Aviso Impressao SafetyNet Pix->Entrega',
+                                    tenantId,
+                                    logFn: logGastrofoodCall
+                                });
+                            }
+                        });
+                    } catch (errAutoSw) {
+                        autoSwitchRes = {
+                            ok: false,
+                            errorCode: 'CONVERSION_EXCEPTION',
+                            orderId: targetPendingOrdId,
+                            orderNumber: targetPendingOrdNum,
+                            attempt1Error: errAutoSw?.message || String(errAutoSw)
+                        };
+                    }
+
+                    toolExecutionHistory.push({
+                        step: loopCount + 1,
+                        toolName: 'Alterar_pagamento_pedido_pendente',
+                        args: {
+                            nova_forma_pagamento: paymentChoice.method,
+                            ...(paymentChoice.changeForAmount ? { troco_para: paymentChoice.changeForAmount } : {}),
+                            ...(targetPendingOrdNum ? { numero_pedido: targetPendingOrdNum } : {}),
+                            safety_net: true
+                        },
+                        result: autoSwitchRes
+                    });
+
+                    if (autoSwitchRes?.ok === true) {
+                        onIrreversibleSideEffect?.();
+                        closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                        preTurnPendingPixLinks = [];
+                        const finalOrdId = autoSwitchRes.newOrderId || autoSwitchRes.orderId || targetPendingOrdId;
+                        const finalOrdNum = autoSwitchRes.newOrderNumber || autoSwitchRes.orderNumber || targetPendingOrdNum;
+                        sessionOrderContext.lastCreatedOrderId = finalOrdId || sessionOrderContext.lastCreatedOrderId;
+                        sessionOrderContext.lastCreatedOrderNumber = finalOrdNum || sessionOrderContext.lastCreatedOrderNumber;
+                        sessionOrderContext.lastCreatedOrderPagto = autoSwitchRes.normalizedPaymentMethod || paymentChoice.method;
+                        if (conversationId) {
+                            this.recentOrderByConversation?.set(conversationId, {
+                                lastCreatedOrderId: sessionOrderContext.lastCreatedOrderId,
+                                lastCreatedOrderNumber: sessionOrderContext.lastCreatedOrderNumber,
+                                lastCreatedOrderPagto: sessionOrderContext.lastCreatedOrderPagto,
+                                lastCreatedOrderTotal: autoSwitchRes.orderTotal || sessionOrderContext.lastCreatedOrderTotal,
+                                lastSubmittedOrderPayload: sessionOrderContext.lastSubmittedOrderPayload || null,
+                                timestamp: Date.now()
+                            });
+                        }
+                        if (liveErpStatusPreTurn) {
+                            liveErpStatusPreTurn.isUnpaidPixWaitingGateway = false;
+                            liveErpStatusPreTurn.isIntegratedInPdv = true;
+                        }
+
+                        const trocoSuffix = paymentChoice.method === 'Dinheiro'
+                            ? (paymentChoice.changeForAmount
+                                ? ` (com troco para R$ ${paymentChoice.changeForAmount.toFixed(2).replace('.', ',')})`
+                                : ' (se precisar de troco, é só me avisar o valor por aqui!)')
+                            : '';
+
+                        if (autoSwitchRes.mode === 'replacement_order') {
+                            finalResponseText =
+                                `Perfeito${clientGreetingForGuard}! Cancelei a cobrança Pix anterior${autoSwitchRes.oldOrderNumber ? ` (#${autoSwitchRes.oldOrderNumber})` : ''} e já gerei o seu **novo Pedido #${autoSwitchRes.newOrderNumber || finalOrdNum}** com pagamento em **${paymentChoice.friendlyLabel}** na entrega${trocoSuffix}.\n\n` +
+                                `Ele já foi liberado direto para a nossa cozinha preparar! 👨‍🍳🍔`;
+                        } else if (autoSwitchRes.mode === 'already_integrated_in_pdv') {
+                            finalResponseText =
+                                `Perfeito${clientGreetingForGuard}! O seu **Pedido${finalOrdNum ? ` #${finalOrdNum}` : ''}** já está integrado na nossa cozinha e enviei um aviso automático na impressora do caixa para o entregador levar ${paymentChoice.deliveryEquipment}! 😉🛵`;
+                        } else {
+                            finalResponseText =
+                                `Perfeito${clientGreetingForGuard}! Já atualizei o seu **Pedido${finalOrdNum ? ` #${finalOrdNum}` : ''}** no sistema para **${paymentChoice.friendlyLabel}** na entrega${trocoSuffix} e ele já foi liberado direto para a nossa cozinha preparar! 👨‍🍳🍔`;
+                        }
+                    } else if (autoSwitchRes?.errorCode === 'INVALID_CHANGE_AMOUNT') {
+                        finalResponseText =
+                            `O total do seu **Pedido${targetPendingOrdNum ? ` #${targetPendingOrdNum}` : ''}** é **R$ ${Number(autoSwitchRes.orderTotal || 0).toFixed(2).replace('.', ',')}**. Para qual valor em dinheiro você precisa de troco (ou não precisa de troco)? 😊`;
+                    } else {
+                        onIrreversibleSideEffect?.();
+                        toolTriggeredHumanHandoff = true;
+                        if (conversationId) {
+                            if (!this.pendingHandoffConvs) this.pendingHandoffConvs = new Set();
+                            this.pendingHandoffConvs.add(conversationId);
+                            closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                        }
+                        const printerOutcome = await this.triggerAvisoImpressaoDetalhado({
+                            tenantId,
+                            conversationId,
+                            contactInfo,
+                            jid,
+                            companySettings,
+                            motivo: `troca pix->${paymentChoice.method} #${targetPendingOrdNum || ''}`.trim(),
+                            textMessage
+                        });
+                        await recordAiCrmInternalNote({
+                            supabase: dbClient,
+                            tenantId,
+                            contactId: contactId || contactInfo?.id,
+                            conversationId,
+                            category: 'human_handoff',
+                            title: `Falha ao converter Pedido Pix #${targetPendingOrdNum || 'pendente'} para ${paymentChoice.method}`,
+                            difficulty: `Safety net acionou conversão automática do Pix pendente para "${paymentChoice.method}", porém o ERP retornou falha (${autoSwitchRes?.errorCode || 'erro_erp'}).`,
+                            technicalReason: [autoSwitchRes?.attempt1Error, autoSwitchRes?.attempt2Error, autoSwitchRes?.message].filter(Boolean).join(' | ').slice(0, 400),
+                            escalationReason: `Concluir manualmente no caixa a troca para ${paymentChoice.friendlyLabel} e liberar o Pedido #${targetPendingOrdNum || ''} na cozinha.`,
+                            actionTaken: 'IA pausada temporariamente e equipe humana acionada.',
+                            printerAlertDispatched: printerOutcome.dispatched,
+                            printerAlertStatus: printerOutcome.printerAlertStatus,
+                            orderNumber: targetPendingOrdNum || '',
+                            orderId: targetPendingOrdId || '',
+                            clientLastMessage: textMessage
+                        });
+                        finalResponseText =
+                            `Entendi${clientGreetingForGuard}! Vou chamar uma pessoa responsável do nosso caixa agora mesmo para finalizar a alteração do pagamento do seu **Pedido${targetPendingOrdNum ? ` #${targetPendingOrdNum}` : ''}** para **${paymentChoice.friendlyLabel}** e liberar para a cozinha imediatamente! Um momento, por favor. 😊`;
+                    }
+                } else if (paymentChoice.type === 'ambiguous_card' && !toolTriggeredHumanHandoff) {
+                    const hasPrematureUpdateClaim =
+                        /\b(j[aá]\s+(?:atualizei|alterei|mudei|troquei|registrei|deixei\s+registrado|anotei|liberei)|sendo\s+preparado|na\s+cozinha|levar\s+a\s+maquininha)\b/i.test(String(finalResponseText || ''));
+                    const asksCreditOrDebit =
+                        /cr[eé]dito[\s\S]{0,40}d[eé]bito|d[eé]bito[\s\S]{0,40}cr[eé]dito/i.test(String(finalResponseText || ''));
+                    if (hasPrematureUpdateClaim || !asksCreditOrDebit) {
+                        handledAmbiguousCardClarification = true;
+                        finalResponseText =
+                            `Perfeito! Para eu já atualizar e liberar seu pedido${targetPendingOrdNum ? ` #${targetPendingOrdNum}` : ''} direto para a cozinha, será no Cartão de Crédito ou Cartão de Débito?`;
+                    } else {
+                        handledAmbiguousCardClarification = true;
+                    }
+                }
+            }
+
+            // Firewall Determinístico de Saída contra Alucinação de Cozinha/Preparo quando Status = 1 (Pix Não Pago)
+            if (
+                liveErpStatusPreTurn?.isUnpaidPixWaitingGateway === true &&
+                !handledAmbiguousCardClarification &&
+                !isCourierOperationalMode
+            ) {
+                const unpaidOrdNum = String(
+                    liveErpStatusPreTurn.orderNumber ||
+                    preTurnPendingPixLinks[0]?.orderNumber ||
+                    pendingPixAfterLoop?.cdPedido ||
+                    sessionOrderContext.lastCreatedOrderNumber ||
+                    ''
+                ).replace(/^#/, '').trim();
+                const ordRefText = unpaidOrdNum ? ` **#${unpaidOrdNum}**` : '';
+                const textNow = String(finalResponseText || '');
+                const matchesKitchenHallucination = UNPAID_PIX_KITCHEN_HALLUCINATION_RE.test(textNow);
+                const mentionsTruthfulUnpaidPix =
+                    /(?:aguardando|pendente|falta)[\s\S]{0,60}(?:pix|pagamento)|ainda\s+n[aã]o\s+(?:foi\s+pago|entrou\s+(?:em\s+preparo|na\s+cozinha)|liberado)/i.test(textNow);
+                const hasHardFalseKitchenClaim =
+                    /sendo\s+preparado|finalizando\s+o\s+preparo|a\s+todo\s+vapor|agilizando\s+tudo|saindo\s+para\s+entrega/i.test(textNow);
+
+                if (
+                    hasHardFalseKitchenClaim ||
+                    (matchesKitchenHallucination && !mentionsTruthfulUnpaidPix) ||
+                    (isStatusOrDelayQuery && !toolTriggeredHumanHandoff && !mentionsTruthfulUnpaidPix)
+                ) {
+                    console.warn(`[AutomationWorker - UnpaidPixOutputFirewall] Alucinação de preparo na cozinha interceptada para Pedido #${unpaidOrdNum || '?'} (Status=1). Substituindo por resposta transparente!`);
+                    if (toolTriggeredHumanHandoff || toolExecutionHistory.some((t) => t.toolName === 'Escalar_humano')) {
+                        finalResponseText =
+                            `Sinto muito pela espera${clientGreetingForGuard}! Conferi agora no sistema e vi que o seu **Pedido${ordRefText}** ainda constava aguardando a confirmação do pagamento Pix (por isso não havia entrado na cozinha). Já chamei uma pessoa responsável da nossa equipe para te atender agora mesmo e resolver isso com prioridade! 🙏`;
+                    } else {
+                        finalResponseText =
+                            `Oi${clientGreetingForGuard}! Conferi agora mesmo no nosso sistema e o seu **Pedido${ordRefText}** ainda consta **aguardando a confirmação do pagamento Pix**, por isso ele ainda não entrou em preparo na cozinha. 🙏\n\n` +
+                            `Se você já fez o Pix, pode me enviar o **comprovante** por aqui para eu validar! Ou, se preferir pagar na entrega, é só me responder **Cartão de Crédito**, **Cartão de Débito** ou **Dinheiro** que eu já converto e libero o seu pedido imediatamente para a cozinha! 😊`;
+                    }
+                }
+            }
+
+            // Sanitização e Garantia de Resposta para Opt-In de Acompanhamento de Pedido em Tempo Real (somente quando NÃO for Status=1 não pago!)
+            const isOrderTrackingMessage =
+                domainCaps.allowOrderTrackingGuidelines &&
+                !liveErpStatusPreTurn?.isUnpaidPixWaitingGateway &&
+                (
+                    /atualizações?\s+em\s+tempo\s+real\s+sobre\s+o\s+andamento\s+do\s+meu\s+pedido/i.test(textMessage) ||
+                    (/andamento\s+do\s+meu\s+pedido/i.test(textMessage) && /Nº?\s*\d+/i.test(textMessage))
+                );
 
             if (isOrderTrackingMessage) {
                 const matchOrder = textMessage.match(/Nº?\s*(\d+)/i);
@@ -8536,21 +9518,35 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
 
                 if (isHandoffResponse && !sessionOrderContext.orderAlertHandledWithoutPause) {
                     console.log(`[AutomationWorker] Detecção de transferência humana agendada pós-envio: "${finalResponseText.substring(0, 80)}..."`);
+                    onIrreversibleSideEffect?.();
                     if (conversationId) {
-                        this.pendingHandoffConvs?.add(conversationId);
+                        if (!this.pendingHandoffConvs) this.pendingHandoffConvs = new Set();
+                        this.pendingHandoffConvs.add(conversationId);
                     }
-                    this.triggerAvisoImpressaoSeAtivo({
-                        tenantId,
-                        conversationId,
-                        contactInfo,
-                        jid,
-                        companySettings,
-                        motivo: textMessage,
-                        textMessage
-                    });
-                    if (tenantId && (contactId || contactInfo?.id)) {
+                    const alreadyRanEscalarOrNote =
+                        toolTriggeredHumanHandoff ||
+                        toolExecutionHistory.some(
+                            (t) => t.toolName === 'Escalar_humano' || t.toolName === 'Registrar_anotacao_crm_interna'
+                        );
+                    const alreadyRanEscalarTool =
+                        toolTriggeredHumanHandoff ||
+                        toolExecutionHistory.some((t) => t.toolName === 'Escalar_humano');
+
+                    let textHandoffPrinterOutcome = null;
+                    if (!alreadyRanEscalarTool) {
+                        textHandoffPrinterOutcome = await this.triggerAvisoImpressaoDetalhado({
+                            tenantId,
+                            conversationId,
+                            contactInfo,
+                            jid,
+                            companySettings,
+                            motivo: textMessage,
+                            textMessage
+                        });
+                    }
+                    if (!alreadyRanEscalarOrNote && tenantId && (contactId || contactInfo?.id)) {
                         recordAiCrmInternalNote({
-                            supabase,
+                            supabase: dbClient,
                             tenantId,
                             contactId: contactId || contactInfo?.id,
                             conversationId,
@@ -8559,6 +9555,12 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                             difficulty: 'A IA informou no texto que acionou uma pessoa/atendente para prosseguir com a solicitação.',
                             escalationReason: `Trecho enviado ao cliente: "${finalResponseText.replace(/\s+/g, ' ').trim().slice(0, 180)}"`,
                             actionTaken: 'IA pausada temporariamente para atendimento humano.',
+                            ...(textHandoffPrinterOutcome
+                                ? {
+                                    printerAlertDispatched: textHandoffPrinterOutcome.dispatched,
+                                    printerAlertStatus: textHandoffPrinterOutcome.printerAlertStatus
+                                }
+                                : {}),
                             clientLastMessage: textMessage
                         }).catch(() => {});
                     }

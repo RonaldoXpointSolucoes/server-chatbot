@@ -33,6 +33,137 @@ const DEFAULT_PRIMARY_RAG_MODEL = 'gemini-3.8-flash';
 const DEFAULT_FALLBACK_RAG_MODEL = 'gemini-2.5-flash';
 const MAX_MEDIA_ENRICH_PER_TRAINING_RUN = 12;
 
+const DELAY_COMPLAINT_INCIDENT_RE =
+    /\b(esqueceram(?:\s+de\s+fazer|\s+meu\s+pedido|\s+da\s+entrega|\s+de\s+entregar)?|mais\s+de\s+uma\s+hora|mais\s+de\s+1\s*h(?:ora)?|meu\s+deus|duas\s+horas\s+esperando|2\s+horas\s+esperando|pedido\s+n[aã]o\s+chegou|nunca\s+chegou|falta\s+de\s+respeito\s+a\s+demora)\b/i;
+
+const BOT_HANDOFF_TEXT_RE =
+    /\b(?:vou|estou)\s+(?:chamar|transferir|encaminhar|passar|acionar)\b[\s\w,]*?\b(?:um|uma|o|a|para\s+(?:um|uma|o|a))?\s*(?:atendente|humano|pessoa|equipe|respons[áa]vel|operador)\b|\bvou\s+chamar\s+(?:uma\s+pessoa|algu[ée]m|um\s+atendente)\b|\b(?:transferindo|encaminhando)\s+(?:voc[êe]|seu\s+atendimento|o\s+atendimento)\b/i;
+
+const PIX_CONTEXT_SIGNAL_RE =
+    /\/pix\/[A-Za-z0-9]{6,}|pix\s+copia\s+e\s+cola|aguardando\s+(?:a\s+)?(?:confirma[cç][aã]o\s+do\s+)?(?:pagamento\s+)?pix|forma\s+de\s+pagamento\s*:\s*pix/i;
+
+const CLIENT_PAYMENT_SWITCH_RE =
+    /\b(vai\s+ser\s+(?:no\s+)?(?:cart[aã]o|cr[eé]dito|d[eé]bito|dinheiro)|muda(?:r)?\s+(?:para|pro|pra)\s+(?:cart[aã]o|cr[eé]dito|d[eé]bito|dinheiro)|troca(?:r)?\s+(?:o\s+pix\s+)?(?:para|pro|pra)\s+(?:cart[aã]o|cr[eé]dito|d[eé]bito|dinheiro)|prefiro\s+pagar\s+na\s+entrega|pagar\s+no\s+cart[aã]o|pagar\s+em\s+dinheiro)\b/i;
+
+const BOT_FAKE_PAYMENT_UPDATE_RE =
+    /\b(j[aá]\s+(?:atualizei|alterei|deixei\s+registrado|registrei|mudei|troquei|anotei)|levar\s+a\s+maquininha|agilizando\s+tudo|sendo\s+preparado|na\s+cozinha)\b/i;
+
+function extractMessageToolsUsed(msg) {
+    const metaTools = Array.isArray(msg?.metadata?.tools_used) ? msg.metadata.tools_used : [];
+    const rawTools = Array.isArray(msg?.raw_payload?.tools_used) ? msg.raw_payload.tools_used : [];
+    const mediaMetaTools = Array.isArray(msg?.media_metadata?.tools_used) ? msg.media_metadata.tools_used : [];
+    return [...metaTools, ...rawTools, ...mediaMetaTools].map((t) => String(t || '').trim()).filter(Boolean);
+}
+
+/**
+ * Avalia se uma conversa é elegível e segura para auto-aprendizado RAG,
+ * bloqueando incidentes de atraso grave, conversas encerradas em human_handoff sem desfecho humano
+ * e promessas de troca de Pix para Cartão/Dinheiro pela IA sem execução da ferramenta oficial.
+ */
+export function evaluateConversationRagTrainingEligibility(messages = [], contactNotes = []) {
+    if (!Array.isArray(messages) || messages.length === 0) {
+        return { eligible: false, reason: 'no_messages' };
+    }
+
+    let lastHumanIdx = -1;
+    let lastHumanTs = 0;
+    let lastBotHandoffIdx = -1;
+    let sawPixContext = false;
+    let sawClientPaymentSwitch = false;
+    let sawBotPaymentPromise = false;
+    let sawOfficialPaymentSwitchTool = false;
+
+    for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        if (!m) continue;
+        const text = String(resolveMessageTextForAi(m) || m.text_content || m.transcription || '').trim();
+        const toolsUsed = extractMessageToolsUsed(m);
+        const ts = m.timestamp ? Date.parse(m.timestamp) : 0;
+
+        if (toolsUsed.includes('Alterar_pagamento_pedido_pendente')) {
+            sawOfficialPaymentSwitchTool = true;
+        }
+
+        if (m.sender_type === 'human' || m.sender_type === 'agent') {
+            lastHumanIdx = i;
+            if (Number.isFinite(ts) && ts > lastHumanTs) lastHumanTs = ts;
+        }
+
+        if (m.sender_type === 'client') {
+            if (DELAY_COMPLAINT_INCIDENT_RE.test(text)) {
+                return { eligible: false, reason: 'customer_delay_complaint' };
+            }
+            if (
+                CLIENT_PAYMENT_SWITCH_RE.test(text) ||
+                (sawPixContext && /^\s*(?:vai\s+ser\s+)?(?:cart[aã]o|cr[eé]dito|d[eé]bito|dinheiro)\b/i.test(text))
+            ) {
+                sawClientPaymentSwitch = true;
+            }
+        } else if (m.sender_type === 'bot' || m.direction === 'outbound') {
+            if (PIX_CONTEXT_SIGNAL_RE.test(text) || toolsUsed.includes('Iniciar_transacao_pix')) {
+                sawPixContext = true;
+            }
+            if (toolsUsed.includes('Escalar_humano') || (m.sender_type === 'bot' && BOT_HANDOFF_TEXT_RE.test(text))) {
+                lastBotHandoffIdx = i;
+            }
+            if (m.sender_type === 'bot' && sawClientPaymentSwitch && BOT_FAKE_PAYMENT_UPDATE_RE.test(text)) {
+                sawBotPaymentPromise = true;
+            }
+        }
+    }
+
+    if (lastBotHandoffIdx >= 0 && lastBotHandoffIdx > lastHumanIdx) {
+        return { eligible: false, reason: 'ended_with_human_handoff' };
+    }
+
+    if (Array.isArray(contactNotes) && contactNotes.length > 0) {
+        const hasTerminalHandoffNote = contactNotes.some((n) => {
+            const cat = String(n?.media_metadata?.category || '').trim();
+            if (cat !== 'human_handoff') return false;
+            const noteTs = n?.created_at ? Date.parse(n.created_at) : 0;
+            if (!lastHumanTs) return true;
+            return Number.isFinite(noteTs) && noteTs >= lastHumanTs;
+        });
+        if (hasTerminalHandoffNote) {
+            return { eligible: false, reason: 'ended_with_human_handoff' };
+        }
+    }
+
+    if (sawClientPaymentSwitch && sawBotPaymentPromise && !sawOfficialPaymentSwitchTool) {
+        return { eligible: false, reason: 'unverified_payment_switch_without_tool' };
+    }
+
+    return { eligible: true, reason: null };
+}
+
+/**
+ * Filtra fatos extraídos pelo LLM que possam induzir alucinação de troca de Pix sem ferramenta
+ * ou promessas cegas de preparo na cozinha sem verificação real de status.
+ */
+export function isUnsafeAutoLearnedRagFact(factText = '') {
+    const text = String(factText || '').trim();
+    if (!text) return true;
+
+    const mentionsPixToOfflineSwitch =
+        /\bpix\b/i.test(text) &&
+        /\b(alterar|mudar|trocar|substituir|converter)\b/i.test(text) &&
+        /\b(cart[aã]o|cr[eé]dito|d[eé]bito|maquininha|dinheiro|entrega)\b/i.test(text);
+
+    if (mentionsPixToOfflineSwitch && !/Alterar_pagamento_pedido_pendente/i.test(text)) {
+        return true;
+    }
+
+    const blindKitchenReassurance =
+        /\b(sendo\s+preparado|est[aá]\s+na\s+cozinha|finalizando\s+o\s+preparo|a\s+todo\s+vapor|saindo\s+para\s+entrega)\b/i.test(text) &&
+        !/\b(Buscar_status_pedido|status\s+real|verificar\s+status|confirmado\s+no\s+pdv)\b/i.test(text);
+
+    if (blindKitchenReassurance) {
+        return true;
+    }
+
+    return false;
+}
+
 class LocalEmbeddingsPipeline {
   static task = 'feature-extraction';
   static model = 'Xenova/all-MiniLM-L6-v2';
@@ -312,7 +443,7 @@ export class AutoRagTrainer {
                     .eq('id', conversationId)
                     .maybeSingle(),
                 supabase.from('messages')
-                    .select('id, text_content, transcription, message_type, sender_type, direction, media_url, media_metadata, timestamp')
+                    .select('id, text_content, transcription, message_type, sender_type, direction, media_url, media_metadata, metadata, raw_payload, timestamp')
                     .eq('tenant_id', tenantId)
                     .eq('conversation_id', conversationId)
                     .neq('sender_type', 'system')
@@ -367,6 +498,36 @@ export class AutoRagTrainer {
                 return { insertedCount: 0, skippedReason: 'no_human_messages' };
             }
 
+            let recentConvNotes = [];
+            try {
+                const notesQuery = supabase
+                    .from('contact_notes')
+                    .select('id, created_at, media_metadata')
+                    .eq('tenant_id', tenantId);
+                const scopedNotesQuery = convMeta?.contact_id && typeof notesQuery?.eq === 'function'
+                    ? notesQuery.eq('contact_id', convMeta.contact_id)
+                    : notesQuery;
+                const orderedNotesQuery = typeof scopedNotesQuery?.order === 'function'
+                    ? scopedNotesQuery.order('created_at', { ascending: false })
+                    : scopedNotesQuery;
+                const notesRes = typeof orderedNotesQuery?.limit === 'function'
+                    ? await orderedNotesQuery.limit(15)
+                    : await orderedNotesQuery;
+                if (Array.isArray(notesRes?.data)) {
+                    recentConvNotes = notesRes.data.filter(
+                        (n) => !n?.media_metadata?.conversation_id || n.media_metadata.conversation_id === conversationId
+                    );
+                }
+            } catch {
+                recentConvNotes = [];
+            }
+
+            const eligibility = evaluateConversationRagTrainingEligibility(messages, recentConvNotes);
+            if (!eligibility.eligible) {
+                console.log(`[AutoRagTrainer] Conversa ${conversationId} bloqueada pelo Gatekeeper Anti-Contaminação (${eligibility.reason}).`);
+                return { insertedCount: 0, skippedReason: eligibility.reason };
+            }
+
             // 2. Garante transcrição de TODOS os áudios (atendente humano e cliente) + análise de imagens pendentes
             await this._enrichConversationMedia({
                 supabase,
@@ -418,8 +579,8 @@ REGRAS DE EXTRAÇÃO E BLINDAGEM DE QUALIDADE (ESTRITAS):
 3. PROIBIÇÕES ABSOLUTAS (LGPD e RUÍDO):
    - NUNCA mencione e-mails pessoais, telefones pessoais, CPFs, CNPJs de clientes, nomes de clientes ou links privados do cliente (como links pessoais do Adobe Acrobat/Drive).
    - NUNCA mencione endereços residenciais, condomínios ou dados específicos de um único frete/CEP isolado.
-   - NUNCA extraia conversas internas passageiras ou falhas momentâneas de sistema.
-   - Para empresas de gastronomia: NUNCA extraia cardápio/preço de lanche (vem do ERP) nem taxa avulsa por bairro.
+   - NUNCA extraia conversas internas passageiras, reclamações de atraso/entrega esquecida, transferências para atendimento humano ou falhas momentâneas de sistema.
+   - Para empresas de gastronomia: NUNCA extraia cardápio/preço de lanche (vem do ERP), taxa avulsa por bairro, promessas genéricas de preparo/saída sem consultar status real no ERP, nem regras sugerindo trocar Pix não pago por Cartão/Dinheiro apenas por mensagem sem confirmar Crédito vs Débito e executar a ferramenta oficial Alterar_pagamento_pedido_pendente.
 4. Ignore cumprimentos isolados sem substância ("oi", "bom dia"). Se não houver nenhum conhecimento útil novo, retorne ABSOLUTAMENTE VAZIO.
 
 Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem numeração, sem marcadores (- ou *) e sem explicações.`;
@@ -515,6 +676,11 @@ Retorne os fatos extraídos um por linha, iniciando diretamente pelo fato sem nu
                 try {
                     const cleanFact = sanitizeRagText(rawFact);
                     if (!cleanFact || cleanFact.length < 15) continue;
+
+                    if (isUnsafeAutoLearnedRagFact(cleanFact)) {
+                        console.log(`[AutoRagTrainer] Fato bloqueado pelo Gatekeeper Anti-Alucinação (Pix/Status): "${cleanFact}"`);
+                        continue;
+                    }
 
                     const sensitiveAlerts = detectSensitiveOrNoisyPatterns(cleanFact);
                     if (sensitiveAlerts.some(a => a.severity === 'critical')) {
