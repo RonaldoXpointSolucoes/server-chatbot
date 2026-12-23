@@ -562,14 +562,14 @@ export function renderMessageText(text: string) {
     ? text.replace(/```\s*((?:https?:\/\/)?000201[\x20-\x7E]{25,}6304[0-9A-Fa-f]{4})\s*```/gi, '$1')
     : text;
 
-  const normalizedText = preCleanedText.includes('\n\n') && !containsPixEmvPayload(preCleanedText) && !/(\*[^*\n]+\*|^#{1,4}\s+)/m.test(preCleanedText)
+  const normalizedText = preCleanedText.includes('\n\n') && !containsPixEmvPayload(preCleanedText) && !/(\*[^*\n]+\*|^#{1,4}\s+|^>\s*)/m.test(preCleanedText)
     ? formatStructuredPlainText(preCleanedText)
     : preCleanedText.replace(/\r\n/g, '\n');
 
   const lines = normalizedText.split('\n');
 
   // Se for mensagem curta de 1 linha sem listas ou cabeçalhos, retorna inline puro
-  if (lines.length === 1 && !/^(?:#{1,4}\s+|(?:•|\-|\*)\s+|\d+\.\s+|>\s+)/.test(lines[0].trim())) {
+  if (lines.length === 1 && !/^(?:#{1,4}\s+|(?:•|\-|\*)\s+|\d+\.\s+|>\s*)/.test(lines[0].trim())) {
     return <React.Fragment>{renderInlineTokens(lines[0])}</React.Fragment>;
   }
 
@@ -582,120 +582,194 @@ export function renderMessageText(text: string) {
 
   let prevWasEmpty = false;
   let prevWasMainHeading = false;
+  const renderedBlocks: React.ReactNode[] = [];
 
-  return (
-    <React.Fragment>
-      {lines.map((line, j) => {
-        const trimmed = line.trim();
-        const isLastLine = j === lines.length - 1;
+  for (let j = 0; j < lines.length; j++) {
+    const line = lines[j];
+    const trimmed = line.trim();
+    const isLastLine = j === lines.length - 1;
 
-        if (!trimmed) {
-          if (prevWasEmpty) return null;
-          prevWasEmpty = true;
-          const gapClass = prevWasMainHeading ? "h-1.5 select-none" : "h-3 select-none";
-          prevWasMainHeading = false;
-          return <div key={j} className={gapClass} />;
-        }
+    if (!trimmed) {
+      if (prevWasEmpty) continue;
+      prevWasEmpty = true;
+      const gapClass = prevWasMainHeading ? "h-1.5 select-none" : "h-3 select-none";
+      prevWasMainHeading = false;
+      renderedBlocks.push(<div key={j} className={gapClass} />);
+      continue;
+    }
 
-        const wasAfterEmpty = prevWasEmpty;
-        prevWasEmpty = false;
+    const wasAfterEmpty = prevWasEmpty;
+    prevWasEmpty = false;
 
-        // 1. Detecção de Título Principal ("Parte Grande") ou Subtítulo em Negrito
-        const headingMatch = trimmed.match(/^(?:(#{1,4})\s+\**([^*\n]+)\**|\*{1,2}([^*\n]+)\*{1,2})$/);
-        if (headingMatch && trimmed.length <= 95) {
-          const hashes = headingMatch[1] || '';
-          const titleContent = (headingMatch[2] || headingMatch[3] || '').trim();
-          const nextTrimmed = j < lines.length - 1 ? lines[j + 1].trim() : null;
-          const lowerTitle = titleContent.toLowerCase().replace(/[:.]+$/, '');
+    // 0. Bloco de Citação Multi-Linha (> texto) — Agrupa linhas consecutivas sem cortar nem truncar
+    const quoteStartMatch = trimmed.match(/^>\s*(.*)$/);
+    if (quoteStartMatch) {
+      prevWasMainHeading = false;
+      const startQuoteIdx = j;
+      const rawQuoteLines: string[] = [quoteStartMatch[1]];
+      let hasUnclosedHistoricalQuoteSpan =
+        /^_?"/.test(quoteStartMatch[1].trim()) && !/"_?\s*$/.test(quoteStartMatch[1].trim());
 
-          const isMainHeading =
-            Boolean(hashes) ||
-            nextTrimmed === '' ||
-            mainSectionTitles.has(lowerTitle) ||
-            (j === 0 && titleContent.split(/\s+/).length <= 3 && titleContent.length <= 28);
-
-          prevWasMainHeading = isMainHeading;
-
-          if (isMainHeading) {
-            return (
-              <div
-                key={j}
-                className={cn(
-                  "text-[17px] sm:text-[18px] font-extrabold tracking-tight leading-snug text-inherit",
-                  j > 0 && !wasAfterEmpty ? "mt-2.5" : "mt-0.5",
-                  "mb-0.5"
-                )}
-              >
-                {renderInlineTokens(titleContent)}
-              </div>
-            );
+      while (j + 1 < lines.length) {
+        const nextRaw = lines[j + 1];
+        const nextTrim = nextRaw.trim();
+        const nextQuoteMatch = nextTrim.match(/^>\s*(.*)$/);
+        if (nextQuoteMatch) {
+          j++;
+          rawQuoteLines.push(nextQuoteMatch[1]);
+          if (/"_?\s*$/.test(nextQuoteMatch[1].trim())) {
+            hasUnclosedHistoricalQuoteSpan = false;
           }
-
-          return (
-            <div
-              key={j}
-              className={cn(
-                "text-[14.5px] sm:text-[15px] font-extrabold tracking-tight leading-snug text-inherit",
-                j > 0 && !wasAfterEmpty ? "mt-2" : "mt-0",
-                "mb-0.5"
-              )}
-            >
-              {renderInlineTokens(titleContent)}
-            </div>
-          );
+          continue;
         }
-
-        prevWasMainHeading = false;
-
-        // 2. Lista com Marcador (•, -, *)
-        const bulletMatch = trimmed.match(/^(?:•|\-|\*)\s+(.+)$/);
-        if (bulletMatch) {
-          return (
-            <div key={j} className="flex items-start gap-2 pl-1.5 my-0.5 leading-[1.48]">
-              <span className="font-extrabold text-emerald-600 dark:text-emerald-400 select-none mt-[1px]">•</span>
-              <span className="flex-1">{renderInlineTokens(bulletMatch[1])}</span>
-            </div>
-          );
+        if (hasUnclosedHistoricalQuoteSpan) {
+          const hasClosingAhead = lines
+            .slice(j + 1, Math.min(lines.length, j + 8))
+            .some((candidate) => /"_?\s*$/.test(candidate.trim()));
+          if (hasClosingAhead) {
+            j++;
+            rawQuoteLines.push(nextTrim);
+            if (/"_?\s*$/.test(nextTrim)) {
+              hasUnclosedHistoricalQuoteSpan = false;
+            }
+            continue;
+          }
+          hasUnclosedHistoricalQuoteSpan = false;
         }
+        break;
+      }
 
-        // 3. Lista Numerada (1., 2., ...)
-        const numMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
-        if (numMatch) {
-          return (
-            <div key={j} className="flex items-start gap-1.5 pl-1.5 my-0.5 leading-[1.48]">
-              <span className="font-extrabold text-emerald-600 dark:text-emerald-400 select-none min-w-[16px]">{numMatch[1]}.</span>
-              <span className="flex-1">{renderInlineTokens(numMatch[2])}</span>
-            </div>
-          );
+      // Higieniza spans multi-linha históricos do tipo _"... \n\n ..."_ para não sobrar underscore solto
+      const cleanedQuoteLines = [...rawQuoteLines];
+      const firstNonEmptyIdx = cleanedQuoteLines.findIndex((l) => l.trim().length > 0);
+      let lastNonEmptyIdx = -1;
+      for (let k = cleanedQuoteLines.length - 1; k >= 0; k--) {
+        if (cleanedQuoteLines[k].trim().length > 0) {
+          lastNonEmptyIdx = k;
+          break;
         }
+      }
+      if (
+        firstNonEmptyIdx !== -1 &&
+        lastNonEmptyIdx !== -1 &&
+        firstNonEmptyIdx !== lastNonEmptyIdx &&
+        /^_"/.test(cleanedQuoteLines[firstNonEmptyIdx].trim()) &&
+        /"_$/.test(cleanedQuoteLines[lastNonEmptyIdx].trim())
+      ) {
+        cleanedQuoteLines[firstNonEmptyIdx] = cleanedQuoteLines[firstNonEmptyIdx].trim().replace(/^_"/, '"');
+        cleanedQuoteLines[lastNonEmptyIdx] = cleanedQuoteLines[lastNonEmptyIdx].trim().replace(/"_$/, '"');
+      }
 
-        // 4. Bloco de Citação (> texto)
-        const quoteMatch = trimmed.match(/^>\s*(.+)$/);
-        if (quoteMatch) {
-          return (
-            <div key={j} className="border-l-[3px] border-emerald-500/60 dark:border-emerald-400/60 pl-2.5 py-0.5 my-1 italic opacity-90 bg-black/5 dark:bg-white/5 rounded-r-lg leading-[1.45]">
-              {renderInlineTokens(quoteMatch[1])}
-            </div>
-          );
-        }
+      renderedBlocks.push(
+        <blockquote
+          key={`bq-${startQuoteIdx}`}
+          className="border-l-[3px] border-emerald-500/60 dark:border-emerald-400/60 group-[.ai-steering-card]/note:border-violet-500/75 dark:group-[.ai-steering-card]/note:border-violet-400/75 pl-3 pr-2.5 py-2 my-1.5 bg-black/[0.04] dark:bg-white/[0.06] rounded-r-xl leading-[1.52] whitespace-pre-wrap break-words overflow-visible max-w-full"
+        >
+          {cleanedQuoteLines.map((qLine, qIdx) =>
+            qLine.trim() === '' ? (
+              <div key={qIdx} className="h-2 select-none" />
+            ) : (
+              <div key={qIdx} className="italic opacity-95 break-words whitespace-pre-wrap">
+                {renderInlineTokens(qLine)}
+              </div>
+            )
+          )}
+        </blockquote>
+      );
+      continue;
+    }
 
-        // 5. Linha de Parágrafo Padrão
-        if (isLastLine) {
-          return (
-            <span key={j} className="leading-[1.48] inline">
-              {renderInlineTokens(line)}
-            </span>
-          );
-        }
+    // 1. Detecção de Título Principal ("Parte Grande") ou Subtítulo em Negrito
+    const headingMatch = trimmed.match(/^(?:(#{1,4})\s+\**([^*\n]+)\**|\*{1,2}([^*\n]+)\*{1,2})$/);
+    if (headingMatch && trimmed.length <= 95) {
+      const hashes = headingMatch[1] || '';
+      const titleContent = (headingMatch[2] || headingMatch[3] || '').trim();
+      const nextTrimmed = j < lines.length - 1 ? lines[j + 1].trim() : null;
+      const lowerTitle = titleContent.toLowerCase().replace(/[:.]+$/, '');
 
-        return (
-          <div key={j} className="leading-[1.48]">
-            {renderInlineTokens(line)}
+      const isMainHeading =
+        Boolean(hashes) ||
+        nextTrimmed === '' ||
+        mainSectionTitles.has(lowerTitle) ||
+        (j === 0 && titleContent.split(/\s+/).length <= 3 && titleContent.length <= 28);
+
+      prevWasMainHeading = isMainHeading;
+
+      if (isMainHeading) {
+        renderedBlocks.push(
+          <div
+            key={j}
+            className={cn(
+              "text-[17px] sm:text-[18px] font-extrabold tracking-tight leading-snug text-inherit",
+              j > 0 && !wasAfterEmpty ? "mt-2.5" : "mt-0.5",
+              "mb-0.5"
+            )}
+          >
+            {renderInlineTokens(titleContent)}
           </div>
         );
-      })}
-    </React.Fragment>
-  );
+        continue;
+      }
+
+      renderedBlocks.push(
+        <div
+          key={j}
+          className={cn(
+            "text-[14.5px] sm:text-[15px] font-extrabold tracking-tight leading-snug text-inherit",
+            j > 0 && !wasAfterEmpty ? "mt-2" : "mt-0",
+            "mb-0.5"
+          )}
+        >
+          {renderInlineTokens(titleContent)}
+        </div>
+      );
+      continue;
+    }
+
+    prevWasMainHeading = false;
+
+    // 2. Lista com Marcador (•, -, *)
+    const bulletMatch = trimmed.match(/^(?:•|\-|\*)\s+(.+)$/);
+    if (bulletMatch) {
+      renderedBlocks.push(
+        <div key={j} className="flex items-start gap-2 pl-1.5 my-0.5 leading-[1.48]">
+          <span className="font-extrabold text-emerald-600 dark:text-emerald-400 group-[.ai-steering-card]/note:text-violet-600 dark:group-[.ai-steering-card]/note:text-violet-400 select-none mt-[1px]">•</span>
+          <span className="flex-1 break-words">{renderInlineTokens(bulletMatch[1])}</span>
+        </div>
+      );
+      continue;
+    }
+
+    // 3. Lista Numerada (1., 2., ...)
+    const numMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
+    if (numMatch) {
+      renderedBlocks.push(
+        <div key={j} className="flex items-start gap-1.5 pl-1.5 my-0.5 leading-[1.48]">
+          <span className="font-extrabold text-emerald-600 dark:text-emerald-400 group-[.ai-steering-card]/note:text-violet-600 dark:group-[.ai-steering-card]/note:text-violet-400 select-none min-w-[16px]">{numMatch[1]}.</span>
+          <span className="flex-1 break-words">{renderInlineTokens(numMatch[2])}</span>
+        </div>
+      );
+      continue;
+    }
+
+    // 4. Linha de Parágrafo Padrão
+    if (isLastLine) {
+      renderedBlocks.push(
+        <span key={j} className="leading-[1.48] inline break-words">
+          {renderInlineTokens(line)}
+        </span>
+      );
+      continue;
+    }
+
+    renderedBlocks.push(
+      <div key={j} className="leading-[1.48] break-words">
+        {renderInlineTokens(line)}
+      </div>
+    );
+  }
+
+  return <React.Fragment>{renderedBlocks}</React.Fragment>;
 }
 
 const formatDisplayPhone = (phoneNum: string) => {
@@ -1261,7 +1335,7 @@ export default function ChatDashboard() {
     }
   }, [tenantInfo?.id, tenantInstances, availableInstancesList]);
   
-  const [chatMode, setChatMode] = useState<'chat' | 'internal_note'>('chat');
+  const [chatMode, setChatMode] = useState<'chat' | 'internal_note' | 'ai_steering'>('chat');
   
   // Typing indicator refs and handlers
   const typingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -1269,7 +1343,7 @@ export default function ChatDashboard() {
   const activeJidRef = useRef<string | null>(null);
 
   const handleUserTyping = (currentVal: string) => {
-    if (!activeChatId || chatMode === 'internal_note') return;
+    if (!activeChatId || chatMode !== 'chat') return;
 
     const activeChat = contacts.find(c => c.id === activeChatId);
     if (!activeChat) return;
@@ -1330,8 +1404,7 @@ export default function ChatDashboard() {
   const [noteAttachedType, setNoteAttachedType] = useState<'image' | 'video' | 'audio' | 'document' | null>(null);
   const [showTemplatesDropdown, setShowTemplatesDropdown] = useState(false);
 
-  // Copiloto Multimodal IA na Anotação CRM (Texto + Imagem + Áudio -> RAG exclusivo, Lançar Pedido do Histórico, Retomar Atendimento)
-  const [isCrmCopilotMode, setIsCrmCopilotMode] = useState(false);
+  // Estado Multimodal de Conversar com IA (Orientar Atendimento: Texto + Imagem + Áudio -> Correção de Rota, RAG, Lançar Pedido, Retomar Atendimento)
   const [isCrmCopilotThinking, setIsCrmCopilotThinking] = useState(false);
   const [isRecordingCrmNoteAudio, setIsRecordingCrmNoteAudio] = useState(false);
   const [crmNoteRecordingSeconds, setCrmNoteRecordingSeconds] = useState(0);
@@ -1400,11 +1473,10 @@ export default function ChatDashboard() {
         if (!chunks || chunks.length === 0) return;
         const blob = new Blob(chunks, { type: preferredMime });
         const ext = preferredMime.includes('mp4') ? 'm4a' : 'webm';
-        const audioFile = new File([blob], `copiloto_crm_${Date.now()}.${ext}`, { type: preferredMime.split(';')[0] });
+        const audioFile = new File([blob], `audio_crm_${Date.now()}.${ext}`, { type: preferredMime.split(';')[0] });
         setNoteAttachedFile(audioFile);
         setNoteAttachedType('audio');
         setNoteAttachedPreview('attached');
-        setIsCrmCopilotMode(true);
       };
 
       crmNoteMediaRecorderRef.current = recorder;
@@ -5604,20 +5676,20 @@ export default function ChatDashboard() {
     }
 
     const properTargetInstance = getStrictInstance(activeChat) || activeChannelFilter || connectedInstanceName;
-    const isChecklistFilled = isTaskMode && checklistDraft.filter(i => i.trim()).length > 0;
+    const isChecklistFilled = chatMode === 'internal_note' && isTaskMode && checklistDraft.filter(i => i.trim()).length > 0;
     const rawTextToSend = interpolateClientGlobalVars(inputText.trim());
-    const textToSend = (chatMode !== 'internal_note' && rawTextToSend.includes('\n\n') && !/(\*[^*\n]+\*|^#{1,4}\s+)/m.test(rawTextToSend))
+    const textToSend = (chatMode === 'chat' && rawTextToSend.includes('\n\n') && !/(\*[^*\n]+\*|^#{1,4}\s+)/m.test(rawTextToSend))
       ? formatStructuredPlainText(rawTextToSend)
       : rawTextToSend;
 
-    const hasInternalNoteAttachment = chatMode === 'internal_note' && Boolean(noteAttachedFile);
-    if ((!textToSend && !isChecklistFilled && !hasInternalNoteAttachment) || !activeChatId || !properTargetInstance) {
+    const hasInternalNoteAttachment = chatMode !== 'chat' && Boolean(noteAttachedFile);
+    if ((!textToSend && !isChecklistFilled && !hasInternalNoteAttachment) || !activeChatId || (chatMode === 'chat' && !properTargetInstance)) {
        console.warn("[handleSendHuman] Bloqueado! Valores obrigatórios ausentes.");
        return;
     }
     
     // Se a instância estiver offline, alerta e não envia (apenas para chats do WhatsApp)
-    if (chatMode !== 'internal_note' && instancesStatus[properTargetInstance] && instancesStatus[properTargetInstance] !== 'connected' && instancesStatus[properTargetInstance] !== 'connected_local') {
+    if (chatMode === 'chat' && properTargetInstance && instancesStatus[properTargetInstance] && instancesStatus[properTargetInstance] !== 'connected' && instancesStatus[properTargetInstance] !== 'connected_local') {
        if (instancesStatus[properTargetInstance] === 'connecting') {
          alert('A conexão está sendo restabelecida automaticamente. Aguarde alguns instantes antes de enviar.');
        } else {
@@ -5642,22 +5714,18 @@ export default function ChatDashboard() {
     if (typingTimeoutRef.current) {
       clearTimeout(typingTimeoutRef.current);
     }
-    if (activeChatId && chatMode !== 'internal_note') {
+    if (activeChatId && chatMode === 'chat' && properTargetInstance) {
       sendPresenceUpdate(activeChatId, 'paused', properTargetInstance).catch(() => {});
     }
     lastPresenceSentRef.current = 0;
 
     try {
       if (chatMode === 'internal_note') {
-        const shouldInvokeCopilot =
-          isCrmCopilotMode ||
-          /^\s*(@ia\b|@luna\b|luna[,:\s])/i.test(textToSend);
-
         const defaultMediaCaption =
           noteAttachedType === 'audio'
-            ? (shouldInvokeCopilot ? '🎤 Áudio enviado para a Luna Copiloto IA...' : '🎤 Nota de áudio interna registrada.')
+            ? '🎤 Nota de áudio interna registrada.'
             : noteAttachedType === 'image'
-              ? (shouldInvokeCopilot ? '🖼️ Imagem enviada para análise da Luna Copiloto IA.' : '🖼️ Imagem anexada na anotação interna.')
+              ? '🖼️ Imagem anexada na anotação interna.'
               : '📎 Anexo registrado na anotação interna.';
 
         const noteText = !textToSend && isTaskMode
@@ -5695,74 +5763,19 @@ export default function ChatDashboard() {
           }
         }
           
-        // Chamada ao backend para criar nota
-        const createdNote = await useChatStore.getState().createInternalNote(
+        // Chamada ao backend para criar anotação privada exclusiva da equipe humana
+        await useChatStore.getState().createInternalNote(
           activeChatId,
           noteText,
           uploadedMediaUrl || undefined,
           noteAttachedType || undefined,
           noteAttachedFile
-            ? { name: noteAttachedFile.name, size: noteAttachedFile.size, ...(shouldInvokeCopilot ? { target: 'ai_crm_copilot' } : {}) }
-            : (shouldInvokeCopilot ? { target: 'ai_crm_copilot' } : undefined),
+            ? { name: noteAttachedFile.name, size: noteAttachedFile.size }
+            : undefined,
           isTaskMode,
           taskAssignedTo,
           formattedChecklist
         );
-
-        // Aciona o Copiloto Multimodal IA (Texto + Imagem + Áudio -> RAG exclusivo, Lançar Pedido do Histórico, Retomar Atendimento)
-        if (shouldInvokeCopilot && activeChatId) {
-          const targetChatSnapshot = contacts.find((c) => c.id === activeChatId);
-          const realCid = getRealContactId(activeChatId);
-          const tid = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id') || '';
-          const currentUserEmail = sessionStorage.getItem('current_user_email') || localStorage.getItem('current_user_email') || '';
-          const loggedAgent = agents.find((a) => a.email === currentUserEmail);
-          const operatorName = loggedAgent?.full_name || localStorage.getItem('current_user_full_name') || 'Operador';
-          const ENGINE_URL = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || 'http://localhost:9000';
-
-          setIsCrmCopilotThinking(true);
-          buildEngineAuthHeaders(tid)
-            .then((copilotHeaders) =>
-              fetch(`${ENGINE_URL}/api/v1/crm-copilot/interact`, {
-                method: 'POST',
-                headers: copilotHeaders,
-                body: JSON.stringify({
-                  tenantId: tid,
-                  contactId: realCid,
-                  conversationId: targetChatSnapshot?.conv_id || null,
-                  operatorName,
-                  text: textToSend,
-                  mediaUrl: uploadedMediaUrl || null,
-                  mediaType: noteAttachedType || null,
-                  sourceNoteId: createdNote?.id || null
-                })
-              })
-            )
-            .then(async (res) => {
-              const payload = await res.json().catch(() => ({}));
-              if (!res.ok || !payload?.ok) {
-                throw new Error(payload?.error || 'Falha ao comunicar com a Luna Copiloto IA.');
-              }
-              const executed: string[] = Array.isArray(payload.actions) ? payload.actions : [];
-              if (executed.includes('LEARN_RAG_RULE')) {
-                window.dispatchEvent(new CustomEvent('toast', { detail: { message: '🧠 Regra aprendida e salva na Base RAG exclusiva da empresa!', type: 'success' } }));
-              } else if (executed.includes('LAUNCH_ORDER_FROM_HISTORY')) {
-                window.dispatchEvent(new CustomEvent('toast', { detail: { message: '🧾 Processamento de pedido concluído pela Luna Copiloto!', type: 'success' } }));
-                useChatStore.getState().fetchTenantLabels();
-                useChatStore.getState().fetchInitialData();
-              } else if (executed.includes('RESUME_PAUSED_CONVERSATION')) {
-                window.dispatchEvent(new CustomEvent('toast', { detail: { message: '▶️ Atendimento despausado e retomado pela Luna IA!', type: 'success' } }));
-                useChatStore.getState().fetchInitialData();
-              }
-              scrollToBottom('smooth');
-            })
-            .catch((copErr) => {
-              console.error('[CrmCopilot] Erro na interação:', copErr);
-              window.dispatchEvent(new CustomEvent('toast', { detail: { message: copErr?.message || 'Erro ao acionar o Copiloto IA.', type: 'error' } }));
-            })
-            .finally(() => {
-              setIsCrmCopilotThinking(false);
-            });
-        }
 
         // Criar compromisso na Agenda se estiver agendado
         if (scheduleNote && scheduleNoteDate && scheduleNoteTime) {
@@ -5791,6 +5804,7 @@ export default function ChatDashboard() {
           textareaRef.current.value = '';
           textareaRef.current.style.height = 'auto';
         }
+        if (activeChatId) draftsRef.current[activeChatId] = '';
         setChecklistDraft([]);
         setIsTaskMode(false);
         setTaskAssignedTo(null);
@@ -5803,6 +5817,189 @@ export default function ChatDashboard() {
         setScheduleNoteDate('');
         setScheduleNoteTime('');
         setSendErrorBanner(null);
+        scrollToBottom('smooth');
+      } else if (chatMode === 'ai_steering') {
+        const targetChatIdSnapshot = activeChatId;
+        const targetChatSnapshot = contacts.find((c) => c.id === targetChatIdSnapshot);
+        const realCid = getRealContactId(targetChatIdSnapshot);
+        const isUuidStr = (val: unknown): val is string =>
+          typeof val === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim());
+        const resolvedConversationUuid = isUuidStr(targetChatSnapshot?.conv_id)
+          ? targetChatSnapshot!.conv_id!.trim()
+          : null;
+
+        const defaultSteeringMediaCaption =
+          noteAttachedType === 'audio'
+            ? '🎤 Áudio de orientação enviado para a IA neste atendimento...'
+            : noteAttachedType === 'image'
+              ? '🖼️ Imagem enviada para orientar a IA neste atendimento.'
+              : '📎 Anexo enviado para orientar a IA neste atendimento.';
+
+        const steeringNoteText = !textToSend && noteAttachedFile ? defaultSteeringMediaCaption : textToSend;
+        const attachedMediaTypeSnapshot = noteAttachedType;
+
+        let uploadedMediaUrl: string | null = null;
+        if (noteAttachedFile) {
+          try {
+            const fileExt = noteAttachedFile.name.split('.').pop();
+            const fileName = `${Date.now()}_ai_steering_attachment.${fileExt}`;
+            const filePath = `${targetChatIdSnapshot}/${fileName}`;
+            
+            const { error } = await supabase.storage
+              .from('chat-media')
+              .upload(filePath, noteAttachedFile);
+              
+            if (error) throw error;
+            
+            const { data: { publicUrl } } = supabase.storage
+              .from('chat-media')
+              .getPublicUrl(filePath);
+              
+            uploadedMediaUrl = publicUrl;
+          } catch (mediaError) {
+            console.error('[handleSendHuman] Erro ao fazer upload de anexo para Conversar com IA:', mediaError);
+            alert('Erro ao fazer upload da mídia anexada para a IA.');
+            return;
+          }
+        }
+
+        // 1. Registra a diretriz do operador em contact_notes com metadados de Conversar com IA
+        const createdNote = await useChatStore.getState().createInternalNote(
+          targetChatIdSnapshot,
+          steeringNoteText,
+          uploadedMediaUrl || undefined,
+          attachedMediaTypeSnapshot || undefined,
+          {
+            ...(noteAttachedFile ? { name: noteAttachedFile.name, size: noteAttachedFile.size } : {}),
+            conversation_id: resolvedConversationUuid || targetChatIdSnapshot,
+            active_chat_id: targetChatIdSnapshot,
+            target: 'ai_crm_copilot',
+            source: 'ai_conversation_steering',
+            category: 'operator_conversation_directive',
+            active_directive: true,
+            operator_directive: textToSend || null
+          },
+          false,
+          null,
+          []
+        );
+
+        // Limpa o composer imediatamente para fluidez de chat em tempo real
+        setInputText('');
+        if (textareaRef.current) {
+          textareaRef.current.value = '';
+          textareaRef.current.style.height = 'auto';
+        }
+        if (targetChatIdSnapshot) draftsRef.current[targetChatIdSnapshot] = '';
+        setNoteAttachedFile(null);
+        setNoteAttachedPreview(null);
+        setNoteAttachedType(null);
+        setSendErrorBanner(null);
+        scrollToBottom('smooth');
+
+        // 2. Aciona POST /api/v1/crm-copilot/interact em modo conversation_steering
+        const tid = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id') || '';
+        const currentUserEmail = sessionStorage.getItem('current_user_email') || localStorage.getItem('current_user_email') || '';
+        const loggedAgent = agents.find((a) => a.email === currentUserEmail);
+        const operatorName = loggedAgent?.full_name || localStorage.getItem('current_user_full_name') || 'Operador';
+        const ENGINE_URL = import.meta.env.VITE_WHATSAPP_ENGINE_URL?.trim() || 'http://localhost:9000';
+
+        setIsCrmCopilotThinking(true);
+        buildEngineAuthHeaders(tid)
+          .then((copilotHeaders) =>
+            fetch(`${ENGINE_URL}/api/v1/crm-copilot/interact`, {
+              method: 'POST',
+              headers: copilotHeaders,
+              body: JSON.stringify({
+                mode: 'conversation_steering',
+                tenantId: tid,
+                tenant_id: tid,
+                contactId: realCid,
+                contact_id: realCid,
+                conversationId: resolvedConversationUuid,
+                conversation_id: resolvedConversationUuid,
+                operatorName,
+                operator_name: operatorName,
+                text: textToSend,
+                instructionText: textToSend,
+                instruction: textToSend,
+                mediaUrl: uploadedMediaUrl || null,
+                media_url: uploadedMediaUrl || null,
+                mediaType: attachedMediaTypeSnapshot || null,
+                media_type: attachedMediaTypeSnapshot || null,
+                sourceNoteId: createdNote?.id || null,
+                source_note_id: createdNote?.id || null
+              })
+            })
+          )
+          .then(async (res) => {
+            const payload = await res.json().catch(() => ({}));
+            if (!res.ok || !payload?.ok) {
+              throw new Error(payload?.error || 'Falha ao orientar a IA neste atendimento.');
+            }
+
+            // Injeta otimisticamente o card de resposta da IA na timeline antes mesmo da reconciliação completa
+            if (payload?.replyNote?.id) {
+              useChatStore.getState().addMessageLocally(targetChatIdSnapshot, {
+                id: payload.replyNote.id,
+                text: payload.replyNote.content || '',
+                sender: 'internal_note',
+                mediaUrl: payload.replyNote.media_url || undefined,
+                mediaType: payload.replyNote.media_type || undefined,
+                mediaMetadata: payload.replyNote.media_metadata || {
+                  source: 'ai_conversation_steering',
+                  target: 'ai_crm_copilot'
+                },
+                isTask: false,
+                checklistItems: [],
+                taskCompleted: false,
+                created_by_name: payload.replyNote.created_by_name || '🤖 Luna Copiloto IA',
+                timestamp: new Date(payload.replyNote.created_at || Date.now())
+              });
+            }
+
+            // 3. Reconcilia contact_notes e mensagens WhatsApp enviadas ao cliente imediatamente na timeline
+            if (properTargetInstance) {
+              await useChatStore.getState().loadHistoricalMessages(
+                targetChatIdSnapshot,
+                properTargetInstance as string,
+                true
+              );
+            }
+
+            const executed: string[] = Array.isArray(payload.actions) ? payload.actions : [];
+            const sentToCustomer = Boolean(payload?.metadata?.customer_message_sent);
+            const resumedConv = Boolean(payload?.metadata?.conversation_resumed) || executed.includes('RESUME_PAUSED_CONVERSATION');
+
+            if (executed.includes('LAUNCH_ORDER_FROM_HISTORY')) {
+              useChatStore.getState().fetchTenantLabels();
+              useChatStore.getState().fetchInitialData();
+            } else if (sentToCustomer || resumedConv || executed.includes('NOTIFY_CUSTOMER')) {
+              useChatStore.getState().fetchInitialData();
+            }
+
+            if (sentToCustomer) {
+              window.dispatchEvent(new CustomEvent('toast', { detail: { message: '🤖 Orientação acatada! A IA respondeu o cliente e atualizou o atendimento.', type: 'success' } }));
+            } else if (executed.includes('LEARN_RAG_RULE')) {
+              window.dispatchEvent(new CustomEvent('toast', { detail: { message: '🧠 Regra aprendida e salva na Base RAG exclusiva da loja!', type: 'success' } }));
+            } else if (executed.includes('LAUNCH_ORDER_FROM_HISTORY')) {
+              window.dispatchEvent(new CustomEvent('toast', { detail: { message: '🧾 Processamento de pedido concluído pela IA!', type: 'success' } }));
+            } else if (resumedConv) {
+              window.dispatchEvent(new CustomEvent('toast', { detail: { message: '▶️ Atendimento despausado e retomado pela IA!', type: 'success' } }));
+            } else {
+              window.dispatchEvent(new CustomEvent('toast', { detail: { message: '🤖 Orientação processada pela IA com sucesso!', type: 'success' } }));
+            }
+
+            scrollToBottom('smooth');
+            setTimeout(() => scrollToBottom('smooth'), 180);
+          })
+          .catch((copErr) => {
+            console.error('[ConversarComIA] Erro na orientação:', copErr);
+            window.dispatchEvent(new CustomEvent('toast', { detail: { message: copErr?.message || 'Erro ao enviar orientação para a IA.', type: 'error' } }));
+          })
+          .finally(() => {
+            setIsCrmCopilotThinking(false);
+          });
       } else {
         let finalMessageText = textToSend;
         if (replyMessage) {
@@ -5865,7 +6062,7 @@ export default function ChatDashboard() {
 
       // RESTAURAÇÃO COMPLETA ESTILO CHATGPT:
       // O texto digitado é imediatamente recolocado no campo de digitação!
-      if (chatMode === 'internal_note') {
+      if (chatMode !== 'chat') {
         setInputText(savedTextToSend);
         if (textareaRef.current) {
           textareaRef.current.value = savedTextToSend;
@@ -5877,6 +6074,13 @@ export default function ChatDashboard() {
         setIsTaskMode(savedIsTaskMode);
         setTaskAssignedTo(savedTaskAssignedTo);
         setNoteAttachedFile(savedNoteAttachedFile);
+        window.dispatchEvent(new CustomEvent('toast', {
+          detail: {
+            message: error?.message || (chatMode === 'ai_steering' ? 'Erro ao registrar orientação para a IA.' : 'Erro ao salvar anotação interna.'),
+            type: 'error'
+          }
+        }));
+        return;
       } else {
         setInputText(savedTextToSend);
         if (textareaRef.current) {
@@ -6048,9 +6252,9 @@ export default function ChatDashboard() {
 
   const processFiles = async (files: FileList | File[]) => {
     const properTargetInstance = getStrictInstance(activeChat) || activeChannelFilter || connectedInstanceName;
-    if (!files || files.length === 0 || !activeChatId || !properTargetInstance) return;
+    if (!files || files.length === 0 || !activeChatId || (chatMode === 'chat' && !properTargetInstance)) return;
     
-    if (chatMode === 'internal_note') {
+    if (chatMode !== 'chat') {
       const file = files[0];
       const mediaType = resolveMediaTypeFromFile(file);
 
@@ -8005,7 +8209,7 @@ export default function ChatDashboard() {
         originalText={geminiModalState.originalText}
         suggestedText={geminiModalState.suggestedText}
         intent={geminiModalState.intent}
-        isInternalNote={chatMode === 'internal_note'}
+        isInternalNote={chatMode !== 'chat'}
         analysisMetadata={geminiModalState.analysisMetadata}
         onSaveAnalysisAsNote={handleSaveAnalysisAsNote}
         onApply={(finalText) => {
@@ -8019,8 +8223,17 @@ export default function ChatDashboard() {
         onSend={async (finalText) => {
           if (isSendingRef.current) return;
           
-          if (chatMode === 'internal_note') {
+          if (chatMode !== 'chat') {
             if (!activeChatId) return;
+            if (chatMode === 'ai_steering') {
+              setInputText(finalText);
+              if (textareaRef.current) {
+                textareaRef.current.value = finalText;
+                textareaRef.current.style.height = 'auto';
+                setTimeout(() => textareaRef.current?.focus(), 30);
+              }
+              return;
+            }
             isSendingRef.current = true;
             setIsSendingMessage(true);
             try {
@@ -12818,15 +13031,19 @@ export default function ChatDashboard() {
                   )
                 )}
                 
-                {/* Alternador de Modo de Chat Premium (WhatsApp vs Anotação Interna) */}
+                {/* Alternador de Modo de Chat Premium (WhatsApp | Anotação CRM | Conversar com IA | Agendar) */}
                 {activeChat && (
-                  <div className="flex items-center justify-between gap-2 px-5 py-3 border-t border-black/[0.04] dark:border-white/[0.05] bg-gradient-to-r from-gray-100/70 via-gray-50/50 to-gray-100/70 dark:from-[#111b21]/80 dark:via-[#182229]/60 dark:to-[#111b21]/80 backdrop-blur-xl select-none shrink-0 animate-in fade-in duration-300">
-                    <div className="flex bg-gray-200/60 dark:bg-black/40 p-1.5 rounded-2xl gap-1.5 border border-black/[0.04] dark:border-white/[0.08] shadow-inner backdrop-blur-md">
+                  <div className="flex items-center justify-between gap-2 px-3 sm:px-5 py-2.5 sm:py-3 border-t border-black/[0.04] dark:border-white/[0.05] bg-gradient-to-r from-gray-100/70 via-gray-50/50 to-gray-100/70 dark:from-[#111b21]/80 dark:via-[#182229]/60 dark:to-[#111b21]/80 backdrop-blur-xl select-none shrink-0 min-w-0 animate-in fade-in duration-300">
+                    <div className="flex items-center flex-nowrap overflow-x-auto scrollbar-hide max-w-full min-w-0 bg-gray-200/60 dark:bg-black/40 p-1 sm:p-1.5 rounded-2xl gap-1 sm:gap-1.5 border border-black/[0.04] dark:border-white/[0.08] shadow-inner backdrop-blur-md">
                       <button
                         type="button"
-                        onClick={() => setChatMode('chat')}
+                        onClick={() => {
+                          setChatMode('chat');
+                          setIsTaskMode(false);
+                          setNotePreviewMode(false);
+                        }}
                         className={cn(
-                          "flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm",
+                          "flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm whitespace-nowrap shrink-0 cursor-pointer",
                           chatMode === 'chat'
                             ? "bg-white dark:bg-[#202c33] text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 shadow-[0_4px_12px_rgba(0,168,132,0.15)] scale-[1.02]"
                             : "bg-transparent border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200 hover:bg-black/5 dark:hover:bg-white/5"
@@ -12837,11 +13054,17 @@ export default function ChatDashboard() {
                         </svg>
                         <span>WhatsApp</span>
                       </button>
+
                       <button
                         type="button"
-                        onClick={() => setChatMode('internal_note')}
+                        onClick={() => {
+                          if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+                          setShowQuickReplies(false);
+                          setChatMode('internal_note');
+                        }}
+                        title="Anotação privada da equipe interna CRM e checklists (100% invisível ao cliente e sem acionar a IA)"
                         className={cn(
-                          "flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm",
+                          "flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm whitespace-nowrap shrink-0 cursor-pointer",
                           chatMode === 'internal_note'
                             ? "bg-gradient-to-r from-amber-500 via-amber-500 to-amber-600 text-white border border-amber-400/30 shadow-[0_4px_16px_rgba(245,158,11,0.3)] scale-[1.02]"
                             : "bg-transparent border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200 hover:bg-black/5 dark:hover:bg-white/5"
@@ -12853,6 +13076,34 @@ export default function ChatDashboard() {
                         </svg>
                         <span>Anotação CRM</span>
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+                          setShowQuickReplies(false);
+                          setIsTaskMode(false);
+                          setNotePreviewMode(false);
+                          setChatMode('ai_steering');
+                          setTimeout(() => textareaRef.current?.focus(), 30);
+                        }}
+                        title="Conversar com a IA neste atendimento (orientar rota, informar item esgotado, lançar pedido ou ensinar regra)"
+                        className={cn(
+                          "flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm whitespace-nowrap shrink-0 cursor-pointer",
+                          chatMode === 'ai_steering'
+                            ? "bg-gradient-to-r from-violet-600 to-indigo-600 text-white border border-violet-400/35 shadow-sm shadow-violet-500/25 scale-[1.02]"
+                            : "bg-transparent border-transparent text-violet-700 dark:text-violet-300 hover:text-violet-900 dark:hover:text-violet-100 hover:bg-violet-500/10 dark:hover:bg-violet-500/15"
+                        )}
+                      >
+                        {isCrmCopilotThinking ? (
+                          <Loader2 size={14} className={cn("shrink-0 animate-spin", chatMode === 'ai_steering' ? "text-white" : "text-violet-600 dark:text-violet-400")} />
+                        ) : (
+                          <Bot size={14} className={cn("shrink-0 transition-transform duration-300", chatMode === 'ai_steering' ? "scale-110 text-white" : "text-violet-600 dark:text-violet-400")} />
+                        )}
+                        <span>Conversar com IA</span>
+                        <Sparkles size={11} className={cn("shrink-0 -ml-0.5", chatMode === 'ai_steering' ? "text-violet-200 animate-pulse" : "text-violet-500/80 dark:text-violet-400/80")} />
+                      </button>
+
                       <button
                         type="button"
                         onClick={() => {
@@ -12861,7 +13112,7 @@ export default function ChatDashboard() {
                         }}
                         title="Agendar envio de mensagem (escolher dia, hora ou Horário Comercial)"
                         className={cn(
-                          "flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm cursor-pointer",
+                          "flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm whitespace-nowrap shrink-0 cursor-pointer",
                           isScheduleMessageModalOpen
                             ? "bg-emerald-500/20 text-[#00a884] dark:text-emerald-300 border border-[#00a884]/35 shadow-[0_4px_12px_rgba(0,168,132,0.15)] scale-[1.02]"
                             : "bg-transparent border-transparent text-gray-500 dark:text-gray-400 hover:text-[#00a884] dark:hover:text-emerald-300 hover:bg-black/5 dark:hover:bg-white/5"
@@ -12877,7 +13128,7 @@ export default function ChatDashboard() {
                         type="button"
                         onClick={() => useWaCallsStore.getState().setIsOpenWidget(!isOpenWidget)}
                         className={cn(
-                          "flex items-center justify-center p-2.5 rounded-xl transition-all duration-300 active:scale-95 border",
+                          "flex items-center justify-center p-2.5 rounded-xl transition-all duration-300 active:scale-95 border shrink-0",
                           isOpenWidget
                             ? "bg-[#00a884] text-white border-[#00a884] shadow-md shadow-emerald-500/20 scale-105"
                             : "bg-[#25d366]/10 border-[#25d366]/20 hover:bg-[#25d366]/25 text-[#00a884] hover:scale-105"
@@ -12890,7 +13141,7 @@ export default function ChatDashboard() {
                   </div>
                 )}
                 
-                {activeChat && tenantInfo?.id && chatMode !== 'internal_note' && (
+                {activeChat && tenantInfo?.id && chatMode === 'chat' && (
                   <ContactScheduledMessagesBar
                     tenantId={tenantInfo.id}
                     contactId={activeChat.id}
@@ -12909,35 +13160,42 @@ export default function ChatDashboard() {
                 <form 
                   onSubmit={activeChat ? handleSendHuman : handleSendDraftMessage} 
                   className={cn(
-                    "min-h-[70px] flex px-4 py-3 gap-3 relative shrink-0",
-                    chatMode === 'internal_note'
+                    "min-h-[70px] flex px-3 sm:px-4 py-3 gap-3 relative shrink-0",
+                    chatMode !== 'chat'
                       ? "flex-col items-stretch md:flex-row md:items-end md:gap-3"
                       : "flex-row items-end gap-3"
                   )}
                 >
-                  {chatMode === 'internal_note' && noteAttachedPreview && (
-                    <div className="absolute bottom-full left-4 mb-3.5 p-2 bg-amber-500/10 backdrop-blur-md rounded-2xl border border-amber-500/25 flex items-center gap-3 animate-in slide-in-from-bottom-2 duration-300 z-50 shadow-lg">
+                  {chatMode !== 'chat' && noteAttachedPreview && (
+                    <div className={cn(
+                      "absolute bottom-full left-4 mb-3.5 p-2 backdrop-blur-md rounded-2xl border flex items-center gap-3 animate-in slide-in-from-bottom-2 duration-300 z-50 shadow-lg",
+                      chatMode === 'ai_steering'
+                        ? "bg-violet-500/15 border-violet-500/35"
+                        : "bg-amber-500/10 border-amber-500/25"
+                    )}>
                       {noteAttachedType === 'image' && (
-                        <img src={noteAttachedPreview} className="w-12 h-12 rounded-xl object-cover border border-amber-500/20 shadow-sm" />
+                        <img src={noteAttachedPreview} className={cn("w-12 h-12 rounded-xl object-cover border shadow-sm", chatMode === 'ai_steering' ? "border-violet-500/30" : "border-amber-500/20")} />
                       )}
                       {noteAttachedType === 'video' && (
-                        <div className="w-12 h-12 rounded-xl bg-black/25 flex items-center justify-center border border-amber-500/20 text-amber-700 dark:text-amber-400">
+                        <div className={cn("w-12 h-12 rounded-xl bg-black/25 flex items-center justify-center border", chatMode === 'ai_steering' ? "border-violet-500/30 text-violet-700 dark:text-violet-300" : "border-amber-500/20 text-amber-700 dark:text-amber-400")}>
                           <Video size={16} />
                         </div>
                       )}
                       {noteAttachedType === 'audio' && (
-                        <div className="w-12 h-12 rounded-xl bg-black/25 flex items-center justify-center border border-amber-500/20 text-amber-700 dark:text-amber-400">
+                        <div className={cn("w-12 h-12 rounded-xl bg-black/25 flex items-center justify-center border", chatMode === 'ai_steering' ? "border-violet-500/30 text-violet-700 dark:text-violet-300" : "border-amber-500/20 text-amber-700 dark:text-amber-400")}>
                           <Mic size={16} />
                         </div>
                       )}
                       {noteAttachedType === 'document' && (
-                        <div className="w-12 h-12 rounded-xl bg-black/25 flex items-center justify-center border border-amber-500/20 text-amber-700 dark:text-amber-400">
+                        <div className={cn("w-12 h-12 rounded-xl bg-black/25 flex items-center justify-center border", chatMode === 'ai_steering' ? "border-violet-500/30 text-violet-700 dark:text-violet-300" : "border-amber-500/20 text-amber-700 dark:text-amber-400")}>
                           <FileText size={16} />
                         </div>
                       )}
-                      <div className="flex flex-col text-[11px] text-amber-900 dark:text-amber-100 pr-7">
-                        <span className="font-bold truncate max-w-[120px]">{noteAttachedFile?.name}</span>
-                        <span className="opacity-60 uppercase text-[9px] font-black tracking-wider mt-0.5">{noteAttachedType}</span>
+                      <div className={cn("flex flex-col text-[11px] pr-7", chatMode === 'ai_steering' ? "text-violet-950 dark:text-violet-100" : "text-amber-900 dark:text-amber-100")}>
+                        <span className="font-bold truncate max-w-[140px]">{noteAttachedFile?.name}</span>
+                        <span className="opacity-70 uppercase text-[9px] font-black tracking-wider mt-0.5">
+                          {chatMode === 'ai_steering' ? `${noteAttachedType} p/ IA` : noteAttachedType}
+                        </span>
                       </div>
                       <button 
                         type="button"
@@ -13283,21 +13541,6 @@ export default function ChatDashboard() {
 
                           <button
                             type="button"
-                            onClick={() => setIsCrmCopilotMode((prev) => !prev)}
-                            className={cn(
-                              "px-3 py-1.5 rounded-xl text-[10px] transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 cursor-pointer select-none font-bold shrink-0 border",
-                              isCrmCopilotMode
-                                ? "bg-gradient-to-r from-violet-600 via-fuchsia-600 to-amber-500 text-white border-violet-400/40 shadow-md shadow-violet-500/25"
-                                : "bg-violet-500/10 hover:bg-violet-500/20 text-violet-700 dark:text-violet-300 border-violet-500/25"
-                            )}
-                            title="Conversar com a Luna Copiloto IA por texto, imagem ou áudio (alimentar RAG exclusivo, lançar pedido do histórico ou retomar atendimento pausado)"
-                          >
-                            <Bot size={13} className={cn(isCrmCopilotMode && "animate-bounce")} />
-                            <span>{isCrmCopilotMode ? 'Copiloto IA Ativo' : 'Falar c/ Luna IA'}</span>
-                          </button>
-
-                          <button
-                            type="button"
                             onClick={handleExtractRulesForRag}
                             className="px-3 py-1.5 rounded-xl text-[10px] bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white shadow-md shadow-amber-500/10 hover:shadow-amber-500/20 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 cursor-pointer select-none font-bold shrink-0"
                             title="Mapear Regras de Negócio para o RAG"
@@ -13378,61 +13621,7 @@ export default function ChatDashboard() {
                         </div>
                       </div>
 
-                      {/* Barra de Atalhos Rápidos do Copiloto Multimodal IA */}
-                      {(isCrmCopilotMode || isCrmCopilotThinking) && (
-                        <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-2 rounded-2xl bg-violet-500/[0.08] dark:bg-violet-500/[0.12] border border-violet-500/25 animate-in fade-in duration-200">
-                          {isCrmCopilotThinking ? (
-                            <div className="flex items-center gap-2 text-[11px] font-bold text-violet-700 dark:text-violet-300">
-                              <Loader2 size={13} className="animate-spin text-violet-500" />
-                              <span>🤖 Luna Copiloto IA está processando sua solicitação (100% interno no CRM)...</span>
-                            </div>
-                          ) : (
-                            <>
-                              <span className="text-[10px] font-extrabold uppercase tracking-wider text-violet-700 dark:text-violet-300 mr-1">
-                                🤖 Ações Luna:
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setIsCrmCopilotMode(true);
-                                  const tpl = 'Luna, salve na base RAG exclusiva do restaurante a seguinte regra da casa: ';
-                                  setInputText(tpl);
-                                  setTimeout(() => textareaRef.current?.focus(), 20);
-                                }}
-                                className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-white/80 dark:bg-black/30 hover:bg-violet-500/20 text-violet-800 dark:text-violet-200 border border-violet-500/20 transition-all cursor-pointer"
-                              >
-                                🧠 Ensinar Regra (RAG)
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setIsCrmCopilotMode(true);
-                                  const tpl = 'Luna, analise o histórico desta conversa com o cliente e lance o pedido confirmado no sistema.';
-                                  setInputText(tpl);
-                                  setTimeout(() => textareaRef.current?.focus(), 20);
-                                }}
-                                className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-white/80 dark:bg-black/30 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border border-emerald-500/20 transition-all cursor-pointer"
-                              >
-                                🧾 Lançar Pedido da Conversa
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setIsCrmCopilotMode(true);
-                                  const tpl = 'Luna, despause e continue o atendimento deste cliente a partir de onde parou.';
-                                  setInputText(tpl);
-                                  setTimeout(() => textareaRef.current?.focus(), 20);
-                                }}
-                                className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-white/80 dark:bg-black/30 hover:bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-500/20 transition-all cursor-pointer"
-                              >
-                                ▶️ Continuar Atendimento Pausado
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Corpo do Editor de Anotações */}
+                      {/* Corpo do Editor de Anotações Privadas CRM */}
                       <div className="relative flex-1 min-h-[45px] flex flex-col justify-start">
                         {notePreviewMode ? (
                           <div className="w-full min-h-[45px] bg-transparent pb-1 overflow-y-auto max-h-[260px] select-text">
@@ -13511,11 +13700,7 @@ export default function ChatDashboard() {
                               }
                             }}
                             rows={2}
-                            placeholder={
-                              isCrmCopilotMode
-                                ? "Converse com a Luna IA por texto, cole imagem (Ctrl+V) ou grave áudio 🎤 (ex: 'Refeições encerram às 22h', 'Lance o pedido do histórico', 'Continue o atendimento')..."
-                                : "Escreva uma anotação interna ou comece com 'Luna,' / '@ia' para acionar o Copiloto IA (invisível ao cliente)..."
-                            }
+                            placeholder="Escreva uma anotação privada para a equipe interna, ata ou observação de CRM (100% invisível ao cliente)..."
                             className="bg-transparent border-none outline-none w-full text-sm font-sans leading-relaxed resize-none p-0 pb-1 overflow-y-auto max-h-[260px] scrollbar-thin text-amber-950 dark:text-amber-100 placeholder:text-amber-700/50 dark:placeholder:text-amber-400/40"
                           />
                         )}
@@ -13854,7 +14039,7 @@ export default function ChatDashboard() {
                                 type="button"
                                 onClick={() => stopCrmNoteVoiceRecording(false)}
                                 className="px-2 py-0.5 rounded-lg bg-rose-600 text-white text-[10px] font-extrabold hover:bg-rose-700"
-                                title="Concluir gravação de áudio para a Luna IA"
+                                title="Concluir gravação de áudio interno"
                               >
                                 Anexar Áudio
                               </button>
@@ -13864,10 +14049,10 @@ export default function ChatDashboard() {
                               type="button"
                               onClick={startCrmNoteVoiceRecording}
                               className="p-2 rounded-xl border border-amber-500/25 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-300 transition-all hover:scale-105 active:scale-95 flex items-center gap-1 text-[11px] font-bold cursor-pointer"
-                              title="Gravar áudio por voz na Anotação CRM para conversar com a Luna Copiloto IA"
+                              title="Gravar nota de áudio interna para a equipe no CRM"
                             >
                               <Mic size={15} />
-                              <span className="hidden sm:inline">Áudio IA</span>
+                              <span className="hidden sm:inline">Áudio</span>
                             </button>
                           )}
 
@@ -13880,9 +14065,7 @@ export default function ChatDashboard() {
                             className={cn(
                               "px-4 py-2 rounded-xl text-xs font-bold transition-all duration-300 flex items-center gap-2 shadow-md",
                               (inputText.trim() || isTaskMode || noteAttachedFile) && !isSendingMessage
-                                ? (isCrmCopilotMode
-                                    ? "bg-gradient-to-r from-violet-600 via-fuchsia-600 to-amber-500 hover:from-violet-700 hover:to-amber-600 text-white shadow-violet-500/25 hover:shadow-violet-500/40 hover:scale-105 active:scale-95 border border-violet-400/30 cursor-pointer"
-                                    : "bg-gradient-to-r from-amber-500 via-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white shadow-amber-500/25 hover:shadow-amber-500/40 hover:scale-105 active:scale-95 border border-amber-400/30 cursor-pointer")
+                                ? "bg-gradient-to-r from-amber-500 via-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white shadow-amber-500/25 hover:shadow-amber-500/40 hover:scale-105 active:scale-95 border border-amber-400/30 cursor-pointer"
                                 : "bg-gray-200/80 dark:bg-black/30 text-gray-400 dark:text-gray-600 cursor-not-allowed border border-transparent shadow-none"
                             )}
                           >
@@ -13892,12 +14075,269 @@ export default function ChatDashboard() {
                                   <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
                                   <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                                 </svg>
-                                <span>{isCrmCopilotMode ? 'Enviando p/ IA...' : 'Salvando...'}</span>
+                                <span>Salvando...</span>
                               </>
                             ) : (
                               <>
-                                {isCrmCopilotMode ? <Bot size={14} /> : <Send size={13} />}
-                                <span>{isCrmCopilotMode ? 'Enviar p/ Luna IA' : 'Salvar Anotação'}</span>
+                                <Send size={13} />
+                                <span>Salvar Anotação</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : chatMode === 'ai_steering' ? (
+                    /* Workspace Dedicado: Conversar com IA neste Atendimento (Orientar Rota / Pedidos / RAG) */
+                    <div className="flex flex-1 flex-col items-stretch border transition-all duration-300 relative rounded-[26px] p-3.5 sm:p-4 gap-2.5 bg-gradient-to-b from-violet-50/95 via-indigo-50/85 to-violet-100/80 dark:from-[#1a1530]/92 dark:via-[#151326]/88 dark:to-[#1d1736]/92 border-violet-300/80 dark:border-violet-500/35 focus-within:border-violet-500 dark:focus-within:border-violet-400 focus-within:ring-4 focus-within:ring-violet-500/15 shadow-[0_8px_32px_rgba(124,58,237,0.10)] dark:shadow-[0_8px_32px_rgba(124,58,237,0.20)]">
+                      {/* Cabeçalho Explicativo + Cliente Alvo */}
+                      <div className="w-full flex flex-col gap-1.5 border-b border-violet-500/15 dark:border-violet-400/20 pb-2.5 select-none">
+                        <div className="flex items-center justify-between flex-wrap gap-2">
+                          <div className="flex items-center gap-2 flex-wrap min-w-0">
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 text-white text-[11px] font-extrabold tracking-wide shadow-sm">
+                              <Bot size={13} className="shrink-0" />
+                              <span>🤖 Conversar com a IA neste Atendimento</span>
+                            </span>
+                            {activeChat && (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-violet-500/15 dark:bg-violet-400/15 text-violet-900 dark:text-violet-200 border border-violet-500/25 dark:border-violet-400/25 text-[10.5px] font-bold truncate max-w-[220px]">
+                                <User size={11} className="text-violet-600 dark:text-violet-300 shrink-0" />
+                                <span className="truncate">
+                                  Cliente: {getContactDisplayName(activeChat) || activeChat.custom_name || activeChat.name || activeChat.push_name || formatDisplayPhone(activeChat.phone) || 'Cliente'}
+                                </span>
+                              </span>
+                            )}
+                          </div>
+
+                          <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-bold text-violet-800 dark:text-violet-200 bg-white/80 dark:bg-white/10 px-2.5 py-0.5 rounded-full border border-violet-500/20 dark:border-violet-400/20">
+                            <Sparkles size={10} className="text-violet-600 dark:text-violet-300" />
+                            <span>Invisível ao cliente</span>
+                          </span>
+                        </div>
+
+                        <p className="text-[11.5px] leading-snug text-slate-700 dark:text-violet-200/90 font-medium">
+                          Dê uma instrução ou correção de rota — a IA acata na hora e continua o atendimento com o cliente.
+                        </p>
+                      </div>
+
+                      {/* Indicador de Processamento em Tempo Real */}
+                      {isCrmCopilotThinking && (
+                        <div className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-violet-600/10 dark:bg-violet-500/20 border border-violet-500/30 text-[11.5px] font-bold text-violet-800 dark:text-violet-200 animate-in fade-in duration-200 select-none">
+                          <Loader2 size={14} className="animate-spin text-violet-600 dark:text-violet-300 shrink-0" />
+                          <span>A IA está aplicando sua orientação neste atendimento e atualizando o cliente...</span>
+                        </div>
+                      )}
+
+                      {/* Chips de Ações Rápidas para Orientar a IA */}
+                      <div className="flex items-center gap-1.5 overflow-x-auto sm:flex-wrap scrollbar-hide py-0.5 select-none">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const tpl = 'Corrija no atendimento com o cliente: ';
+                            const next = inputText.trim().startsWith('Corrija no atendimento') ? inputText : tpl;
+                            setInputText(next);
+                            setTimeout(() => {
+                              if (textareaRef.current) {
+                                textareaRef.current.focus();
+                                textareaRef.current.setSelectionRange(next.length, next.length);
+                              }
+                            }, 20);
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold bg-white/90 dark:bg-white/[0.08] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-500 dark:hover:text-white text-violet-900 dark:text-violet-100 border border-violet-500/25 dark:border-violet-400/25 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          🎯 Corrigir Rota c/ Cliente
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const tpl = 'Analise o histórico desta conversa com o cliente e lance o pedido confirmado no sistema.';
+                            setInputText(tpl);
+                            setTimeout(() => {
+                              if (textareaRef.current) {
+                                textareaRef.current.focus();
+                                textareaRef.current.setSelectionRange(tpl.length, tpl.length);
+                              }
+                            }, 20);
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold bg-white/90 dark:bg-white/[0.08] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-500 dark:hover:text-white text-violet-900 dark:text-violet-100 border border-violet-500/25 dark:border-violet-400/25 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          🧾 Lançar Pedido da Conversa
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const tpl = 'Despause e retome o atendimento deste cliente agora a partir de onde parou.';
+                            setInputText(tpl);
+                            setTimeout(() => {
+                              if (textareaRef.current) {
+                                textareaRef.current.focus();
+                                textareaRef.current.setSelectionRange(tpl.length, tpl.length);
+                              }
+                            }, 20);
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold bg-white/90 dark:bg-white/[0.08] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-500 dark:hover:text-white text-violet-900 dark:text-violet-100 border border-violet-500/25 dark:border-violet-400/25 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          ▶️ Retomar Atendimento
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const tpl = 'Salve apenas na Base RAG exclusiva da loja (não envie mensagem ao cliente agora) a seguinte regra: ';
+                            setInputText(tpl);
+                            setTimeout(() => {
+                              if (textareaRef.current) {
+                                textareaRef.current.focus();
+                                textareaRef.current.setSelectionRange(tpl.length, tpl.length);
+                              }
+                            }, 20);
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold bg-white/90 dark:bg-white/[0.08] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-500 dark:hover:text-white text-violet-900 dark:text-violet-100 border border-violet-500/25 dark:border-violet-400/25 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          🧠 Ensinar Regra p/ Loja (RAG)
+                        </button>
+                      </div>
+
+                      {/* Campo Multimodal de Conversa com a IA */}
+                      <div className="relative flex-1 min-h-[46px] flex flex-col justify-start">
+                        <textarea
+                          ref={textareaRef}
+                          value={inputText}
+                          spellCheck={true}
+                          lang="pt-BR"
+                          onFocus={() => {
+                            if (activeChatId) {
+                              const activeContact = contacts.find(c => c.id === activeChatId);
+                              if (activeContact && (Number(activeContact.unread || 0) > 0 || activeContact.isManuallyUnread)) {
+                                useChatStore.getState().markAsRead(activeChatId);
+                              }
+                            }
+                          }}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setInputText(val);
+                            e.currentTarget.style.height = 'auto';
+                            e.currentTarget.style.height = `${Math.min(Math.max(e.currentTarget.scrollHeight, 44), 220)}px`;
+                          }}
+                          onKeyDown={(e) => {
+                            const isCtrlOrMetaEnter = e.key === 'Enter' && (e.ctrlKey || e.metaKey);
+                            const isPlainDesktopEnter = e.key === 'Enter' && !e.shiftKey && window.innerWidth >= 500;
+                            if (isCtrlOrMetaEnter || isPlainDesktopEnter) {
+                              if (e.repeat) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                return;
+                              }
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if ((inputText.trim() || noteAttachedFile) && !isSendingRef.current && !isCrmCopilotThinking) {
+                                handleSendHuman(e as any);
+                              }
+                            }
+                          }}
+                          onPaste={(e) => {
+                            const items = e.clipboardData?.items;
+                            if (items) {
+                              for (let i = 0; i < items.length; i++) {
+                                if (items[i].type.indexOf('image') !== -1) {
+                                  e.preventDefault();
+                                  const file = items[i].getAsFile();
+                                  if (file) {
+                                    setNoteAttachedFile(file);
+                                    setNoteAttachedType('image');
+                                    setNoteAttachedPreview(URL.createObjectURL(file));
+                                  }
+                                  return;
+                                }
+                              }
+                            }
+                          }}
+                          rows={2}
+                          placeholder="Ex: 'Não temos arroz com brócolis nem purê hoje, explique ao cliente que acabou há pouco e ofereça outra opção' (Enter para orientar, Ctrl+V para print/imagem)..."
+                          className="bg-transparent border-none outline-none w-full text-sm font-sans leading-relaxed resize-none p-0 pb-1 overflow-y-auto max-h-[220px] scrollbar-thin text-slate-900 dark:text-violet-50 placeholder:text-slate-500/80 dark:placeholder:text-violet-300/50"
+                        />
+                      </div>
+
+                      {/* Barra Inferior de Anexos, Áudio IA e Envio */}
+                      <div className="w-full flex items-center justify-between border-t border-violet-500/15 dark:border-violet-400/20 pt-2.5 gap-2 flex-wrap sm:flex-nowrap select-none">
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            className="px-2.5 py-1.5 rounded-xl border border-violet-500/25 dark:border-violet-400/25 bg-white/80 dark:bg-white/[0.06] hover:bg-violet-500/15 text-violet-800 dark:text-violet-200 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 text-[11px] font-bold cursor-pointer"
+                            title="Anexar print, imagem ou documento para a IA analisar"
+                          >
+                            <Paperclip size={15} />
+                            <span className="hidden sm:inline">Anexar Print/Arquivo</span>
+                          </button>
+
+                          <input 
+                            type="file" 
+                            ref={fileInputRef} 
+                            style={{ display: 'none' }} 
+                            onChange={handleFileUpload} 
+                            accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.xls,.xlsx"
+                          />
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0 ml-auto">
+                          {isRecordingCrmNoteAudio ? (
+                            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-600 dark:text-rose-300 text-xs font-bold animate-pulse">
+                              <span className="w-2 h-2 rounded-full bg-rose-500" />
+                              <span>{formatAudioTime(crmNoteRecordingSeconds)}</span>
+                              <button
+                                type="button"
+                                onClick={() => stopCrmNoteVoiceRecording(true)}
+                                className="p-1 rounded-lg hover:bg-rose-500/20 text-rose-500 cursor-pointer"
+                                title="Cancelar gravação"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => stopCrmNoteVoiceRecording(false)}
+                                className="px-2 py-0.5 rounded-lg bg-rose-600 text-white text-[10px] font-extrabold hover:bg-rose-700 cursor-pointer"
+                                title="Concluir gravação de áudio para orientar a IA"
+                              >
+                                Anexar Áudio
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={startCrmNoteVoiceRecording}
+                              className="px-2.5 py-1.5 rounded-xl border border-violet-500/30 dark:border-violet-400/30 bg-violet-500/10 hover:bg-violet-500/20 text-violet-800 dark:text-violet-200 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 text-[11px] font-bold cursor-pointer"
+                              title="Gravar instrução por voz para orientar a IA neste atendimento"
+                            >
+                              <Mic size={15} />
+                              <span>Áudio IA</span>
+                            </button>
+                          )}
+
+                          <span className="hidden lg:inline text-[10px] text-violet-700/70 dark:text-violet-300/60 font-medium">
+                            Enter p/ enviar
+                          </span>
+
+                          <button
+                            type="submit"
+                            disabled={isSendingMessage || isCrmCopilotThinking || (!inputText.trim() && !noteAttachedFile)}
+                            className={cn(
+                              "px-4 py-2 rounded-xl text-xs font-bold transition-all duration-300 flex items-center gap-2 shadow-md",
+                              (inputText.trim() || noteAttachedFile) && !isSendingMessage && !isCrmCopilotThinking
+                                ? "bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white shadow-violet-500/25 hover:shadow-violet-500/40 hover:scale-105 active:scale-95 border border-violet-400/35 cursor-pointer"
+                                : "bg-gray-200/80 dark:bg-black/30 text-gray-400 dark:text-gray-500 cursor-not-allowed border border-transparent shadow-none"
+                            )}
+                          >
+                            {isSendingMessage || isCrmCopilotThinking ? (
+                              <>
+                                <Loader2 size={14} className="animate-spin" />
+                                <span>Orientando IA...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Bot size={14} />
+                                <span>Orientar IA</span>
                               </>
                             )}
                           </button>

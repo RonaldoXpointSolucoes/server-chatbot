@@ -195,6 +195,12 @@ export const MessageBubble = memo(({
       const deletedAt = msg.mediaMetadata.deleted_at 
         ? format(new Date(msg.mediaMetadata.deleted_at), "dd/MM 'às' HH:mm") 
         : '';
+      const wasAiSteering = Boolean(
+        msg.mediaMetadata?.source === 'ai_conversation_steering' ||
+        msg.mediaMetadata?.target === 'ai_crm_copilot' ||
+        msg.mediaMetadata?.source === 'ai_crm_copilot' ||
+        msg.mediaMetadata?.category === 'operator_conversation_directive'
+      );
       
       return (
         <div key={msg.id} className="flex flex-col w-full message-item-container animate-in fade-in duration-300">
@@ -202,7 +208,7 @@ export const MessageBubble = memo(({
           <div className="flex justify-center my-2.5 px-4 w-full">
             <div className="rounded-2xl p-3.5 max-w-[85%] md:max-w-[70%] w-full bg-red-500/5 dark:bg-red-500/10 text-red-950/60 dark:text-red-400/60 border border-red-500/20 shadow-sm flex items-center gap-2.5 select-none transition-all duration-300">
               <span className="text-[12px] italic">
-                🚫 Anotação interna excluída por <strong>{deletedBy}</strong> {deletedAt && `em ${deletedAt}`}
+                🚫 {wasAiSteering ? 'Orientação à IA' : 'Anotação interna'} excluída por <strong>{deletedBy}</strong> {deletedAt && `em ${deletedAt}`}
               </span>
             </div>
           </div>
@@ -216,10 +222,23 @@ export const MessageBubble = memo(({
       : null;
     const assignedName = assignedAgent ? assignedAgent.full_name : 'Qualquer Operador';
 
+    const noteTextStr = typeof msg.text === 'string' ? msg.text : '';
     const isAiAnalysis = !!(
       msg.mediaMetadata?.is_ai_analysis || 
       msg.mediaType === 'ai_analysis' || 
-      (typeof msg.text === 'string' && msg.text.includes('ANÁLISE & AUDITORIA DE CONVERSA (IA)'))
+      noteTextStr.includes('ANÁLISE & AUDITORIA DE CONVERSA (IA)')
+    );
+
+    const isAiCopilotSteering = !isAiAnalysis && Boolean(
+      msg.mediaMetadata?.source === 'ai_conversation_steering' ||
+      msg.mediaMetadata?.target === 'ai_crm_copilot' ||
+      msg.mediaMetadata?.source === 'ai_crm_copilot' ||
+      msg.mediaMetadata?.category === 'operator_conversation_directive' ||
+      /^\s*🤖\s*(?:\*{1,2})?\[LUNA COPILOTO/i.test(noteTextStr)
+    );
+    const isCopilotReplyCard = isAiCopilotSteering && (
+      /^\s*🤖\s*(?:\*{1,2})?\[LUNA COPILOTO/i.test(noteTextStr) ||
+      String(msg.created_by_name || msg.payload?.created_by_name || '').includes('Luna Copiloto')
     );
 
     return (
@@ -232,26 +251,37 @@ export const MessageBubble = memo(({
         {separatorNode}
         <div className="flex justify-center my-3.5 px-4 w-full">
           <div className={cn(
-            "rounded-2xl p-4 max-w-[85%] md:max-w-[70%] w-full backdrop-blur-md relative group/note border transition-all duration-300",
+            "rounded-2xl p-4 max-w-[92%] sm:max-w-[85%] md:max-w-[72%] w-full backdrop-blur-md relative group/note border transition-all duration-300 overflow-visible",
             isAiAnalysis
               ? "bg-gradient-to-br from-purple-500/10 via-fuchsia-500/5 to-indigo-500/10 dark:from-purple-950/30 dark:via-fuchsia-950/20 dark:to-indigo-950/30 text-purple-950 dark:text-purple-100 border-purple-500/30 ring-1 ring-purple-500/20 shadow-[0_8px_30px_rgba(168,85,247,0.12)]"
-              : msg.isTask
-                ? "bg-amber-500/10 dark:bg-amber-500/15 text-amber-950 dark:text-amber-200 border-amber-500/40 ring-1 ring-amber-500/20 shadow-[0_8px_30px_rgba(245,158,11,0.15)]"
-                : "bg-amber-500/10 dark:bg-amber-500/15 text-amber-950 dark:text-amber-200 border-amber-500/30 shadow-[inset_0_2px_4px_rgba(0,0,0,0.02)]"
+              : isAiCopilotSteering
+                ? "ai-steering-card bg-gradient-to-br from-violet-500/[0.11] via-indigo-500/[0.08] to-violet-600/[0.12] dark:from-violet-950/45 dark:via-indigo-950/35 dark:to-violet-900/35 text-slate-900 dark:text-violet-50 border-violet-500/35 dark:border-violet-400/30 ring-1 ring-violet-500/20 shadow-[0_8px_30px_rgba(124,58,237,0.14)]"
+                : msg.isTask
+                  ? "bg-amber-500/10 dark:bg-amber-500/15 text-amber-950 dark:text-amber-200 border-amber-500/40 ring-1 ring-amber-500/20 shadow-[0_8px_30px_rgba(245,158,11,0.15)]"
+                  : "bg-amber-500/10 dark:bg-amber-500/15 text-amber-950 dark:text-amber-200 border-amber-500/30 shadow-[inset_0_2px_4px_rgba(0,0,0,0.02)]"
           )}>
             
             {/* Cabeçalho da Nota */}
             <div className={cn(
-              "flex items-center justify-between mb-2.5 text-[10px] opacity-90 font-bold uppercase tracking-wider select-none border-b pb-2 flex-wrap gap-2",
+              "flex items-center justify-between mb-2.5 text-[10px] opacity-95 font-bold uppercase tracking-wider select-none border-b pb-2 flex-wrap gap-2",
               isAiAnalysis
                 ? "text-purple-700 dark:text-purple-300 border-purple-500/20"
-                : "text-amber-700 dark:text-amber-400 border-amber-500/20"
+                : isAiCopilotSteering
+                  ? "text-violet-700 dark:text-violet-200 border-violet-500/20 dark:border-violet-400/20"
+                  : "text-amber-700 dark:text-amber-400 border-amber-500/20"
             )}>
               <div className="flex items-center gap-1.5 flex-wrap">
                 {isAiAnalysis ? (
                   <span className="flex items-center gap-1 text-purple-700 dark:text-purple-300 font-extrabold">
                     <BrainCircuit size={13} className="text-purple-600 dark:text-purple-400" />
                     Auditoria & Análise de IA
+                  </span>
+                ) : isAiCopilotSteering ? (
+                  <span className="inline-flex items-center gap-1.5 text-violet-700 dark:text-violet-200 font-extrabold">
+                    <span className="inline-flex items-center justify-center w-4 h-4 rounded-md bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow-sm shrink-0">
+                      <Bot size={10} />
+                    </span>
+                    <span>🤖 Conversar com IA • Orientação ao Atendimento</span>
                   </span>
                 ) : (
                   <span>{msg.isTask ? "📌 Tarefa Interna CRM" : "📝 Anotação Interna"}</span>
@@ -264,7 +294,26 @@ export const MessageBubble = memo(({
                 )}
               </div>
               
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                {/* Badges de Orientação à IA */}
+                {isAiCopilotSteering && (
+                  <>
+                    {msg.mediaMetadata?.customer_message_sent ? (
+                      <span className="flex items-center gap-1 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full text-[9px] font-extrabold border border-emerald-500/25 shrink-0 shadow-sm">
+                        <CheckCheck size={10} /> Enviado ao Cliente
+                      </span>
+                    ) : isCopilotReplyCard ? (
+                      <span className="flex items-center gap-1 bg-violet-500/15 text-violet-800 dark:text-violet-200 px-2 py-0.5 rounded-full text-[9px] font-extrabold border border-violet-500/25 shrink-0">
+                        <Sparkles size={10} /> Resposta da IA
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-1 bg-violet-500/15 text-violet-800 dark:text-violet-200 px-2 py-0.5 rounded-full text-[9px] font-extrabold border border-violet-500/25 shrink-0">
+                        <Zap size={10} /> Diretriz do Operador
+                      </span>
+                    )}
+                  </>
+                )}
+
                 {/* Badges de Análise de IA */}
                 {isAiAnalysis && (
                   <>
@@ -305,19 +354,24 @@ export const MessageBubble = memo(({
                   </>
                 )}
 
-                {/* Botão de Copiar Análise */}
-                {isAiAnalysis && (
+                {/* Botão de Copiar Análise ou Orientação IA */}
+                {(isAiAnalysis || isAiCopilotSteering) && (
                   <button 
                     type="button"
-                    title="Copiar análise"
+                    title={isAiCopilotSteering ? "Copiar orientação/resposta da IA" : "Copiar análise"}
                     onClick={(e) => {
                       e.stopPropagation();
                       navigator.clipboard.writeText(msg.text || '');
-                      window.dispatchEvent(new CustomEvent('toast', { detail: { message: 'Análise copiada para a área de transferência!', type: 'info' } }));
+                      window.dispatchEvent(new CustomEvent('toast', { detail: { message: isAiCopilotSteering ? 'Conteúdo copiado para a área de transferência!' : 'Análise copiada para a área de transferência!', type: 'info' } }));
                     }}
-                    className="opacity-0 group-hover/note:opacity-100 p-1 hover:bg-purple-500/20 active:scale-95 rounded-lg transition-all duration-300 flex items-center gap-1 text-[9px] font-bold shrink-0 text-purple-700 dark:text-purple-300 border border-purple-500/10 hover:border-purple-500/30"
+                    className={cn(
+                      "opacity-0 group-hover/note:opacity-100 p-1 active:scale-95 rounded-lg transition-all duration-300 flex items-center gap-1 text-[9px] font-bold shrink-0 border",
+                      isAiCopilotSteering
+                        ? "text-violet-700 dark:text-violet-200 hover:bg-violet-500/20 border-violet-500/15 hover:border-violet-500/35"
+                        : "text-purple-700 dark:text-purple-300 hover:bg-purple-500/20 border-purple-500/10 hover:border-purple-500/30"
+                    )}
                   >
-                    <Copy size={11} className="text-purple-700 dark:text-purple-300" />
+                    <Copy size={11} className={isAiCopilotSteering ? "text-violet-700 dark:text-violet-200" : "text-purple-700 dark:text-purple-300"} />
                     copiar
                   </button>
                 )}
@@ -335,10 +389,12 @@ export const MessageBubble = memo(({
                     "opacity-0 group-hover/note:opacity-100 p-1 active:scale-95 rounded-lg transition-all duration-300 flex items-center gap-1 text-[9px] lowercase font-bold shrink-0 border",
                     isAiAnalysis
                       ? "text-purple-700 dark:text-purple-300 hover:bg-purple-500/20 border-purple-500/10 hover:border-purple-500/30"
-                      : "text-amber-700 dark:text-amber-400 hover:bg-amber-500/20 border-amber-500/10 hover:border-amber-500/30"
+                      : isAiCopilotSteering
+                        ? "text-violet-700 dark:text-violet-200 hover:bg-violet-500/20 border-violet-500/15 hover:border-violet-500/35"
+                        : "text-amber-700 dark:text-amber-400 hover:bg-amber-500/20 border-amber-500/10 hover:border-amber-500/30"
                   )}
                 >
-                  <Edit2 size={11} className={isAiAnalysis ? "text-purple-700 dark:text-purple-300" : "text-amber-700 dark:text-amber-400"} />
+                  <Edit2 size={11} className={isAiAnalysis ? "text-purple-700 dark:text-purple-300" : isAiCopilotSteering ? "text-violet-700 dark:text-violet-200" : "text-amber-700 dark:text-amber-400"} />
                   editar
                 </button>
               </div>
@@ -349,7 +405,10 @@ export const MessageBubble = memo(({
               <div className="mb-3 w-full">
                 {msg.mediaType === 'image' && (
                   <div 
-                    className="relative group overflow-hidden rounded-xl border border-amber-500/20 mb-2 bg-black/5 dark:bg-black/20 cursor-pointer max-w-md animate-in fade-in zoom-in-95 duration-200"
+                    className={cn(
+                      "relative group overflow-hidden rounded-xl border mb-2 bg-black/5 dark:bg-black/20 cursor-pointer max-w-md animate-in fade-in zoom-in-95 duration-200",
+                      isAiCopilotSteering ? "border-violet-500/25" : "border-amber-500/20"
+                    )}
                     onClick={(e) => { e.stopPropagation(); setFullscreenImage(msg.mediaUrl || null); }}
                   >
                     <img src={msg.mediaUrl} alt="Imagem da Nota" className="max-w-full h-auto max-h-[250px] object-cover hover:scale-[1.02] transition-transform duration-300 pointer-events-none" />
@@ -357,7 +416,10 @@ export const MessageBubble = memo(({
                 )}
                 
                 {msg.mediaType === 'video' && (
-                  <div className="max-w-md mb-2 rounded-xl overflow-hidden border border-amber-500/20 animate-in fade-in zoom-in-95 duration-200">
+                  <div className={cn(
+                    "max-w-md mb-2 rounded-xl overflow-hidden border animate-in fade-in zoom-in-95 duration-200",
+                    isAiCopilotSteering ? "border-violet-500/25" : "border-amber-500/20"
+                  )}>
                     <VideoPlayerPremium src={msg.mediaUrl} />
                   </div>
                 )}
@@ -370,11 +432,16 @@ export const MessageBubble = memo(({
                 )}
                 
                 {msg.mediaType === 'document' && (
-                  <div className="flex items-center gap-3 bg-amber-500/5 dark:bg-amber-500/10 p-3 rounded-xl mb-2 border border-amber-500/20 max-w-md group animate-in fade-in zoom-in-95 duration-200">
-                    <FileText size={20} className="text-amber-700 dark:text-amber-400 shrink-0" />
+                  <div className={cn(
+                    "flex items-center gap-3 p-3 rounded-xl mb-2 border max-w-md group animate-in fade-in zoom-in-95 duration-200",
+                    isAiCopilotSteering
+                      ? "bg-violet-500/5 dark:bg-violet-500/10 border-violet-500/25"
+                      : "bg-amber-500/5 dark:bg-amber-500/10 border-amber-500/20"
+                  )}>
+                    <FileText size={20} className={cn("shrink-0", isAiCopilotSteering ? "text-violet-700 dark:text-violet-300" : "text-amber-700 dark:text-amber-400")} />
                     <div className="flex flex-col flex-1 overflow-hidden">
-                      <span className="text-[13px] font-medium truncate text-amber-900 dark:text-amber-200">Documento Anexado</span>
-                      <a href={msg.mediaUrl} target="_blank" rel="noopener noreferrer" className="text-[10px] text-amber-700 dark:text-amber-400 hover:underline font-semibold mt-0.5">Baixar Documento</a>
+                      <span className={cn("text-[13px] font-medium truncate", isAiCopilotSteering ? "text-slate-900 dark:text-violet-100" : "text-amber-900 dark:text-amber-200")}>Documento Anexado</span>
+                      <a href={msg.mediaUrl} target="_blank" rel="noopener noreferrer" className={cn("text-[10px] hover:underline font-semibold mt-0.5", isAiCopilotSteering ? "text-violet-700 dark:text-violet-300" : "text-amber-700 dark:text-amber-400")}>Baixar Documento</a>
                     </div>
                   </div>
                 )}
@@ -383,7 +450,7 @@ export const MessageBubble = memo(({
             
             {/* Texto da Nota */}
             {msg.text && (
-              <div className="text-[14px] leading-relaxed block whitespace-pre-wrap break-words select-text font-normal mb-1">
+              <div className="text-[14px] leading-relaxed block whitespace-pre-wrap break-words overflow-visible select-text font-normal mb-1">
                 {renderMessageText(msg.text)}
               </div>
             )}
@@ -447,7 +514,14 @@ export const MessageBubble = memo(({
             )}
             
             {/* Horário */}
-            <div className="flex justify-end items-center mt-3 text-[9px] text-amber-700/60 dark:text-amber-400/50 font-bold select-none border-t border-amber-500/10 pt-1.5">
+            <div className={cn(
+              "flex justify-end items-center mt-3 text-[9px] font-bold select-none border-t pt-1.5",
+              isAiAnalysis
+                ? "text-purple-700/60 dark:text-purple-300/50 border-purple-500/10"
+                : isAiCopilotSteering
+                  ? "text-violet-700/70 dark:text-violet-300/60 border-violet-500/15"
+                  : "text-amber-700/60 dark:text-amber-400/50 border-amber-500/10"
+            )}>
               {isToday(new Date(msg.timestamp)) 
                 ? format(new Date(msg.timestamp), "HH:mm'h'") 
                 : isYesterday(new Date(msg.timestamp)) 
