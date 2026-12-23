@@ -44,6 +44,7 @@ import {
   classifyPdvKdsAutomationMessage
 } from './pdv-kds-lifecycle.js';
 import { closingSoonNudgeManager } from './store-closing-guard.js';
+import { orderConfirmationFollowUpManager } from './order-confirmation-followup-manager.js';
 
 const SAO_PAULO_TZ = 'America/Sao_Paulo';
 
@@ -55,6 +56,7 @@ export const POST_DELIVERY_ISSUE_GUARD_WINDOW_MS = 6 * 60 * 60 * 1000; // 6h
 export const PENDING_PIX_LINK_LOOKBACK_MS = 3 * 60 * 60 * 1000; // 3h
 export const MIN_PIX_POST_FOLLOWUP_GRACE_MS = 30 * 60 * 1000; // 30m after 15m follow-up
 export const MIN_PIX_TOTAL_GRACE_MINUTES = 45; // 15m follow-up + 30m post-follow-up minimum
+export const ORDER_CONFIRMATION_REMINDER_GRACE_MS = 10 * 60 * 1000; // 10m grace around 3m+3m order confirmation reminder
 
 export const RESOLVABLE_CONVERSATION_STATUSES = Object.freeze([
   'bot',
@@ -724,7 +726,8 @@ export function evaluateAutoResolveEligibility({
   now = new Date(),
   pendingPixChecker = null,
   inFlightOrderChecker = null,
-  activeBridgeChecker = null
+  activeBridgeChecker = null,
+  orderConfirmationCandidateChecker = null
 } = {}) {
   const nowDate = now instanceof Date ? now : new Date(now);
   const nowMs = Number.isNaN(nowDate.getTime()) ? Date.now() : nowDate.getTime();
@@ -1180,6 +1183,67 @@ export function evaluateAutoResolveEligibility({
     };
   }
 
+  // Gate 6b: Block auto-resolve while `3m + 3m` order confirmation watcher has an active candidate or within 10m of `reminder_3m`
+  const checkOrderConfirmationCandidate =
+    orderConfirmationCandidateChecker ||
+    (({ tenantId: tId, conversationId: cId, nowMs: nMs }) =>
+      orderConfirmationFollowUpManager.hasActiveCandidate({
+        tenantId: tId,
+        conversationId: cId,
+        nowMs: nMs
+      }));
+
+  if (
+    checkOrderConfirmationCandidate({
+      tenantId: effectiveTenantId,
+      conversationId: conversation.id,
+      nowMs
+    })
+  ) {
+    return {
+      eligible: false,
+      gate: 6,
+      reason: 'pending_order_confirmation_followup',
+      effectiveConfig: cfg
+    };
+  }
+
+  if (rule !== 'pdv_order_completed') {
+    let latestReminder3mTsMs = 0;
+    let latestStage2OutcomeTsMs = 0;
+    for (const m of allSortedDesc) {
+      const mTs = getMessageTimestampMs(m, 0);
+      if (!mTs) continue;
+      const stageTag =
+        m?.raw_payload?.order_confirmation_followup_stage ||
+        m?.metadata?.order_confirmation_followup_stage ||
+        m?.raw_payload?.metadata?.order_confirmation_followup_stage ||
+        '';
+      if (stageTag === 'reminder_3m' && mTs > latestReminder3mTsMs) {
+        latestReminder3mTsMs = mTs;
+      } else if (
+        (stageTag === 'auto_launched_6m' || stageTag === 'auto_launch_blocked_item') &&
+        mTs > latestStage2OutcomeTsMs
+      ) {
+        latestStage2OutcomeTsMs = mTs;
+      }
+    }
+
+    if (
+      latestReminder3mTsMs > 0 &&
+      nowMs - latestReminder3mTsMs <= ORDER_CONFIRMATION_REMINDER_GRACE_MS &&
+      !(latestStage2OutcomeTsMs > latestReminder3mTsMs) &&
+      !(latestPixConfirmationTsMs > latestReminder3mTsMs)
+    ) {
+      return {
+        eligible: false,
+        gate: 6,
+        reason: 'recent_order_confirmation_3m_reminder_grace',
+        effectiveConfig: cfg
+      };
+    }
+  }
+
   // GATE 7 (`protect_delivery_bridge`): Active Motoboy-Customer GPS bridge or active shift courier with deliveries > 0
   if (cfg.protect_delivery_bridge !== false && contact) {
     const checkBridge = activeBridgeChecker || hasActiveCustomerDeliveryBridge;
@@ -1499,11 +1563,18 @@ export async function resolveConversationAutomatically({
     }
   }
 
-  // 4) Clear `closingSoonNudgeManager` candidate if present
+  // 4) Clear `closingSoonNudgeManager` & `orderConfirmationFollowUpManager` candidates if present
   try {
     closingSoonNudgeManager.clearCandidate({
       tenantId,
       conversationId: conversation.id
+    });
+  } catch (_) {}
+  try {
+    orderConfirmationFollowUpManager.clearCandidate({
+      tenantId,
+      conversationId: conversation.id,
+      reason: 'ticket_auto_resolved'
     });
   } catch (_) {}
 

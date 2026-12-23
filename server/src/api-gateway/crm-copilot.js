@@ -23,6 +23,16 @@ import {
 import {
   stripAiTopicCompletedTag
 } from '../automation-worker/ticket-auto-resolve-manager.js';
+import {
+  extractUnavailableItemsFromExecution,
+  buildOrderAutoLaunchBlockedItemMessage,
+  buildOrderAutoLaunched6mMessage,
+  orderConfirmationFollowUpManager
+} from '../automation-worker/order-confirmation-followup-manager.js';
+import {
+  findPendingPixLinksForConversation,
+  resolvePixPublicBaseUrl
+} from '../pix/pix-link-service.js';
 
 const COPILOT_DOC_TITLE = 'Regras Operacionais da Casa (Copiloto CRM)';
 const COPILOT_BOT_AUTHOR = '🤖 Luna Copiloto IA';
@@ -311,7 +321,7 @@ export function analyzeOperatorIntentSignals(combinedInput = '') {
   const isBlockedByConditionalRuleOnly = isConditionalRule && !hasExplicitCurrentChatBridge;
 
   const rawOrderLaunch =
-    /\b(lanc[ea]r?\s+(?:o\s+)?pedido|crie?\s+(?:o\s+)?pedido|(?:envie?|mande?)\s+(?:o\s+)?pedido(?:\s+(?:no|para\s+o|pro)\s+(?:sistema|gastrofood|erp|pdv))?|finaliz[ea]r?\s+(?:o\s+)?pedido)\b/.test(norm);
+    /\b((?:lanc[ea]r?|cri[ea]r?|(?:envi[ea]r?|mand[ea]r?)|finaliz[ea]r?|registr[ea]r?)\s+(?:j[aa]\s+|agora\s+)?(?:(?:o|os|est[ea]|ess[ea]|aquel[ea])\s+)?pedidos?(?:\s+(?:no|para\s+o|pro)\s+(?:sistema|gastrofood|erp|pdv))?)\b/.test(norm);
   const hasOrderLaunch = rawOrderLaunch && !isBlockedByConditionalRuleOnly;
 
   const startsWithOutreachVerb =
@@ -447,6 +457,19 @@ export function normalizeCopilotPlan(plan, combinedOperatorInput = '', { isCusto
   if (signals.hasOrderLaunch) {
     actionSet.add('LAUNCH_ORDER_FROM_HISTORY');
     actionSet.delete('ANSWER_OR_ADVISE_OPERATOR');
+    if (!signals.hasExplicitRagTeach) {
+      actionSet.delete('LEARN_RAG_RULE');
+    }
+    if (!signals.hasCustomerOutreach) {
+      actionSet.delete('NOTIFY_CUSTOMER');
+      safePlan.customerOutreachDraft = '';
+      if (!signals.hasResume) {
+        actionSet.delete('RESUME_PAUSED_CONVERSATION');
+      }
+    }
+    if (!String(safePlan.orderDirective || '').trim()) {
+      safePlan.orderDirective = cleanInput;
+    }
   }
 
   if (actionSet.has('NOTIFY_CUSTOMER') && !actionSet.has('RESUME_PAUSED_CONVERSATION')) {
@@ -716,7 +739,7 @@ Analise a mensagem/instrução do atendente (que pode vir de texto, transcriçã
 REGRAS DE DECISÃO:
 1. Inclua "NOTIFY_CUSTOMER" somente quando o atendente pedir uma comunicação IMEDIATA para o cliente DESTA conversa atual no WhatsApp (ex: "avise que encerramos as 22:45", "diga para ele que o motoboy saiu", "pergunte se ele vai querer pedir") — MESMO QUE a última mensagem do WhatsApp já tenha sido enviada pela loja/IA! NÃO inclua "LEARN_RAG_RULE" para avisos pontuais ao cliente atual a menos que o atendente TAMBÉM peça explicitamente para salvar/gravar/anotar na base de conhecimento/RAG.
 2. Inclua "LEARN_RAG_RULE" (e NUNCA "NOTIFY_CUSTOMER" nem "RESUME_PAUSED_CONVERSATION") sempre que o atendente ensinar uma regra permanente ou condicional para atendimentos futuros — COM OU SEM prefixo "Anote na base" (ex: "Anote na base que refeições encerram às 22h", "quando o cliente perguntar sobre estacionamento, responda que temos convênio gratuito", "sempre que pedirem X, informe Y", "se o cliente perguntar se aceitamos VR, diga que não"). Regras condicionais ("quando o cliente...", "sempre que...", "se o cliente perguntar...", "quando perguntarem...") são 100% internas de treinamento RAG e JAMAIS devem enviar mensagem ao cliente atual!
-3. Inclua "LAUNCH_ORDER_FROM_HISTORY" somente quando o atendente pedir explicitamente para lançar/enviar/criar o pedido do cliente no sistema/GastroFood com base no histórico da conversa.
+3. Inclua "LAUNCH_ORDER_FROM_HISTORY" somente quando o atendente pedir explicitamente para lançar/enviar/criar o pedido do cliente no sistema/GastroFood com base no histórico da conversa. NÃO inclua "NOTIFY_CUSTOMER" junto com "LAUNCH_ORDER_FROM_HISTORY" a menos que o atendente também tenha pedido explicitamente para avisar/enviar mensagem ao cliente no WhatsApp, e JAMAIS invente número de pedido antes da execução da ferramenta.
 4. Inclua "RESUME_PAUSED_CONVERSATION" quando o atendente pedir para continuar, retomar, despausar ou responder o atendimento do cliente no WhatsApp.
 5. Se o atendente apenas fizer uma pergunta interna para você (ex: "me diga o resumo", "qual o endereço dele?"), use ["ANSWER_OR_ADVISE_OPERATOR"] e responda em "operatorReply".
 6. Múltiplas ações podem ser combinadas quando o atendente pedir duas coisas juntas (ex: "Salve na base que refeições vão até 22h e avise o cliente que temos lanches artesanais" -> ["LEARN_RAG_RULE", "NOTIFY_CUSTOMER"]).
@@ -881,20 +904,93 @@ async function defaultLaunchOrderFromHistory({
   });
 
   if (capturedOrderCtx?.lastCreatedOrderId || capturedOrderCtx?.lastCreatedOrderNumber) {
+    const rawPagto = String(capturedOrderCtx.lastCreatedOrderPagto || '').trim();
+    const isPendingUnpaidPix =
+      /pix\s*online/i.test(rawPagto) ||
+      Boolean(capturedOrderCtx.lastPixPublicUrl);
+
     return {
       ok: true,
       orderNumber: capturedOrderCtx.lastCreatedOrderNumber || '',
       orderId: capturedOrderCtx.lastCreatedOrderId || '',
       total: capturedOrderCtx.lastCreatedOrderTotal || null,
-      payment: capturedOrderCtx.lastCreatedOrderPagto || '',
+      payment: rawPagto,
+      pixPublicUrl: capturedOrderCtx.lastPixPublicUrl || null,
+      isPendingUnpaidPix,
       summary: String(aiSummary || '').trim()
     };
   }
 
+  const toolHistory = Array.isArray(capturedOrderCtx?.toolExecutionHistory)
+    ? capturedOrderCtx.toolExecutionHistory
+    : [];
+  const unavailableInfo = extractUnavailableItemsFromExecution({
+    toolExecutionHistory: toolHistory,
+    lastBlockedUnavailableItems: capturedOrderCtx?.lastBlockedUnavailableItems || [],
+    aiText: String(aiSummary || '')
+  });
+
+  const failedOrderTool = [...toolHistory]
+    .reverse()
+    .find(
+      (t) =>
+        (t?.toolName === 'Enviar_pedido_gastrofood' || t?.toolName === 'Criar_pedido_totem') &&
+        t?.result &&
+        t.result.sucesso === false
+    );
+
+  let resolvedFailureReason = '';
+  if (unavailableInfo.isItemUnavailableBlock && unavailableInfo.unavailableItems.length > 0) {
+    resolvedFailureReason = `Item/complemento pausado ou indisponível no GastroFood: ${unavailableInfo.unavailableItems.join(', ')}.`;
+  } else if (typeof failedOrderTool?.result?.orientacao === 'string' && failedOrderTool.result.orientacao.trim()) {
+    resolvedFailureReason = failedOrderTool.result.orientacao.trim();
+  } else {
+    const trimmedSummary = String(aiSummary || '').trim();
+    const looksOptimisticFalsePositive =
+      trimmedSummary &&
+      /\bpedido\s+(?:j[aá]\s+)?(?:foi\s+)?(?:lan[çc]ado|registrado|confirmado|enviado)\s+com\s+sucesso\b/i.test(
+        trimmedSummary
+      );
+    resolvedFailureReason =
+      !looksOptimisticFalsePositive && trimmedSummary
+        ? trimmedSummary
+        : 'O pedido não pôde ser finalizado na API (verifique se o item, categoria ou loja encontra-se pausado no ERP).';
+  }
+
   return {
     ok: false,
-    reason: String(aiSummary || 'O pedido não pôde ser finalizado na API (verifique se a categoria ou loja continua pausada no ERP).').trim(),
-    toolHistory: Array.isArray(capturedOrderCtx?.toolExecutionHistory) ? capturedOrderCtx.toolExecutionHistory : []
+    reason: resolvedFailureReason,
+    blockedByUnavailableItem: unavailableInfo.isItemUnavailableBlock,
+    unavailableItems: unavailableInfo.unavailableItems,
+    toolHistory
+  };
+}
+
+/**
+ * Classifica o motivo de bloqueio de `LAUNCH_ORDER_FROM_HISTORY` para distinguir indisponibilidade
+ * de item/complemento/categoria (ex.: `Banana Frita` pausada -> solicitar substituição ao cliente)
+ * de falhas técnicas de rede/timeout/loja fechada.
+ */
+export function classifyCopilotOrderBlockOutcome(orderOutcome = null) {
+  if (!orderOutcome || orderOutcome.ok === true) {
+    return { isItemUnavailableBlock: false, unavailableItems: [] };
+  }
+
+  const extracted = extractUnavailableItemsFromExecution({
+    toolExecutionHistory: orderOutcome.toolHistory || orderOutcome.toolExecutionHistory || [],
+    lastBlockedUnavailableItems: orderOutcome.unavailableItems || [],
+    aiText: String(orderOutcome.reason || '')
+  });
+
+  const explicitFlag = Boolean(orderOutcome.blockedByUnavailableItem);
+  const isStoreClosedOnly =
+    /\b(?:bloqueado_loja_fechada|loja\s+encontra-se\s+fechada|fora\s+do\s+hor[aá]rio\s+de\s+atendimento)\b/i.test(
+      String(orderOutcome.reason || '')
+    ) && extracted.unavailableItems.length === 0;
+
+  return {
+    isItemUnavailableBlock: (explicitFlag || extracted.isItemUnavailableBlock) && !isStoreClosedOnly,
+    unavailableItems: extracted.unavailableItems
   };
 }
 
@@ -1323,13 +1419,23 @@ export async function executeCrmCopilotInteraction({
     isCustomPlanner: Boolean(plannerFn)
   });
 
-  const actions = Array.isArray(plan?.actions) ? plan.actions : ['ANSWER_OR_ADVISE_OPERATOR'];
+  const intentSignals = analyzeOperatorIntentSignals(combinedOperatorInput);
+  const actions = Array.isArray(plan?.actions) ? [...plan.actions] : ['ANSWER_OR_ADVISE_OPERATOR'];
   const executionReportLines = [];
   const metadataSummary = {
     source: 'ai_crm_copilot',
     actions_executed: actions,
     conversation_id: ctx.conversation?.id || conversationId || null
   };
+
+  let effectiveOperatorReply = String(plan?.operatorReply || '').trim();
+  let wantsNotifyCustomer = actions.includes('NOTIFY_CUSTOMER');
+  let wantsResumeConversation = actions.includes('RESUME_PAUSED_CONVERSATION');
+  let effectiveOutreachDirective = String(
+    plan?.operatorDirective || plan?.resumeGuidance || combinedOperatorInput
+  ).trim();
+  let effectiveOutreachDraft = String(plan?.customerOutreachDraft || '').trim();
+  let forceOperatorOutreachMode = false;
 
   if (mediaExtracted.transcript) {
     executionReportLines.push(`🎤 **Áudio compreendido:** _"${mediaExtracted.transcript}"_`);
@@ -1356,8 +1462,14 @@ export async function executeCrmCopilotInteraction({
     );
   }
 
-  // Ação 2: Lançar Pedido a partir do Histórico da Conversa
+  // Ação 2: Lançar Pedido a partir do Histórico da Conversa (SEMPRE executada ANTES de qualquer decisão/envio ao WhatsApp do cliente!)
   if (actions.includes('LAUNCH_ORDER_FROM_HISTORY')) {
+    orderConfirmationFollowUpManager.clearCandidate({
+      tenantId,
+      conversationId: ctx.conversation?.id || conversationId || null,
+      reason: 'crm_copilot_launch_order'
+    });
+
     const launchFn =
       deps.launchOrderFromHistory || ((p) => defaultLaunchOrderFromHistory({ supabase, genAI, deps, ...p }));
     const orderOutcome = await launchFn({
@@ -1372,26 +1484,132 @@ export async function executeCrmCopilotInteraction({
     metadataSummary.order_number = orderOutcome?.orderNumber || null;
 
     if (orderOutcome?.ok) {
+      const verifiedOrderRef = String(orderOutcome.orderNumber || orderOutcome.orderId || '')
+        .replace(/^#/, '')
+        .trim();
+      const isPixStatus1 =
+        Boolean(orderOutcome.isPendingUnpaidPix) ||
+        /\bpix\b/i.test(String(orderOutcome.payment || '')) ||
+        /\bpix\s*online\b/i.test(String(orderOutcome.summary || ''));
+
+      let pixPublicUrl = String(orderOutcome.pixPublicUrl || '').trim();
+      if (!pixPublicUrl && isPixStatus1 && (ctx.conversation?.id || verifiedOrderRef)) {
+        const pendingLinks = await findPendingPixLinksForConversation({
+          tenantId,
+          conversationId: ctx.conversation?.id || null,
+          orderId: orderOutcome.orderId || null,
+          orderNumber: orderOutcome.orderNumber || null,
+          supabaseClient: supabase
+        }).catch(() => []);
+        if (Array.isArray(pendingLinks) && pendingLinks[0]?.shortCode) {
+          pixPublicUrl = `${resolvePixPublicBaseUrl()}/pix/${pendingLinks[0].shortCode}`;
+        }
+      }
+
+      if (isPixStatus1) {
+        effectiveOperatorReply =
+          `✅ Pedido *#${verifiedOrderRef}* gerado no GastroFood (Pix Status=1 — aguardando pagamento/comprovante Pix para liberar o preparo na cozinha).` +
+          `${pixPublicUrl ? ` Link Pix: ${pixPublicUrl}` : ''}`;
+      } else if (!effectiveOperatorReply) {
+        effectiveOperatorReply = `✅ Pedido *#${verifiedOrderRef}* lançado com sucesso no GastroFood!`;
+      } else if (verifiedOrderRef && !effectiveOperatorReply.includes(verifiedOrderRef)) {
+        effectiveOperatorReply = `${effectiveOperatorReply} (Pedido *#${verifiedOrderRef}*)`;
+      }
+
+      if (wantsNotifyCustomer || wantsResumeConversation) {
+        if (isPixStatus1) {
+          effectiveOutreachDraft = buildOrderAutoLaunched6mMessage({
+            customerFirstName: ctx.contact?.custom_name || ctx.contact?.name || '',
+            orderNumber: verifiedOrderRef,
+            paymentKind: 'pix',
+            pixPublicUrl
+          });
+          effectiveOutreachDirective =
+            `Confirmar ao cliente que o Pedido #${verifiedOrderRef} foi gerado e aguarda a confirmação do pagamento/comprovante Pix` +
+            `${pixPublicUrl ? ` pelo link ${pixPublicUrl}` : ''} para entrar em preparo na cozinha (NUNCA afirmar que já está em preparo sem o pagamento Pix).`;
+        } else {
+          const firstName = resolveClientFirstName(ctx.contact);
+          if (!effectiveOutreachDraft || (verifiedOrderRef && !effectiveOutreachDraft.includes(verifiedOrderRef))) {
+            effectiveOutreachDraft =
+              `Oi${firstName ? `, ${firstName}` : ''}! Passando para te confirmar que o seu *Pedido #${verifiedOrderRef}* já foi lançado com sucesso aqui no sistema e enviado para o preparo na cozinha! 🚀🍔`;
+          }
+          effectiveOutreachDirective =
+            `Confirmar cordialmente ao cliente que o Pedido #${verifiedOrderRef} já foi lançado com sucesso e enviado para a cozinha.`;
+        }
+      }
+
       executionReportLines.push(
-        `🧾 **Pedido Lançado com Sucesso no Sistema:** **#${orderOutcome.orderNumber || orderOutcome.orderId}**` +
+        `🧾 **Pedido Lançado com Sucesso no Sistema:** **#${verifiedOrderRef}**` +
         `${orderOutcome.summary ? `\n${orderOutcome.summary}` : ''}`
       );
     } else {
+      const realReason = String(
+        orderOutcome?.reason || 'Verifique a disponibilidade no ERP.'
+      ).trim();
+
+      // JAMAIS reutiliza rascunho ou resposta otimista pré-planejada quando o lançamento no GastroFood falhou/bloqueou!
+      effectiveOperatorReply = `⚠️ O lançamento no GastroFood foi bloqueado: ${realReason}`;
+      effectiveOutreachDraft = '';
+
+      const blockInfo = classifyCopilotOrderBlockOutcome(orderOutcome);
+      metadataSummary.order_block_reason = realReason;
+      metadataSummary.blocked_unavailable_items = blockInfo.unavailableItems;
+
       executionReportLines.push(
-        `⚠️ **Não foi possível concluir o lançamento automático do pedido:**\n${orderOutcome?.reason || 'Verifique a disponibilidade no ERP.'}`
+        `⚠️ **Não foi possível concluir o lançamento automático do pedido:**\n${realReason}`
       );
+
+      if (
+        blockInfo.isItemUnavailableBlock &&
+        (wantsNotifyCustomer ||
+          wantsResumeConversation ||
+          intentSignals.hasOrderLaunch ||
+          actions.includes('LAUNCH_ORDER_FROM_HISTORY'))
+      ) {
+        // Item/complemento pausado (ex.: Banana Frita): envia mensagem honesta pedindo substituição e reativa IA para concluir assim que o cliente responder!
+        wantsNotifyCustomer = true;
+        wantsResumeConversation = true;
+        forceOperatorOutreachMode = true;
+        if (!actions.includes('NOTIFY_CUSTOMER')) actions.push('NOTIFY_CUSTOMER');
+        if (!actions.includes('RESUME_PAUSED_CONVERSATION')) {
+          actions.push('RESUME_PAUSED_CONVERSATION');
+        }
+
+        effectiveOutreachDraft = buildOrderAutoLaunchBlockedItemMessage({
+          customerFirstName: ctx.contact?.custom_name || ctx.contact?.name || '',
+          unavailableItems: blockInfo.unavailableItems,
+          fallbackReason: realReason
+        });
+        effectiveOutreachDirective =
+          `Avisar com total transparência ao cliente que ao tentar lançar o pedido agora na cozinha o sistema acusou que ${
+            blockInfo.unavailableItems.join(', ') || 'um item selecionado'
+          } acabou de esgotar/pausar (${realReason}). ` +
+          `JAMAIS dizer que o pedido já foi lançado! Perguntar por qual outra opção disponível ele prefere substituir para liberar o pedido imediatamente.`;
+        metadataSummary.substitution_outreach_triggered = true;
+      } else if (!intentSignals.hasCustomerOutreach && !intentSignals.hasResume) {
+        // Falha técnica/não-disponibilidade sem pedido explícito de contato ao cliente: reporta APENAS na nota interna CRM!
+        wantsNotifyCustomer = false;
+        wantsResumeConversation = false;
+        const filtered = actions.filter(
+          (a) => a !== 'NOTIFY_CUSTOMER' && a !== 'RESUME_PAUSED_CONVERSATION'
+        );
+        actions.length = 0;
+        actions.push(
+          ...(filtered.length > 0 ? filtered : ['LAUNCH_ORDER_FROM_HISTORY'])
+        );
+      } else {
+        effectiveOutreachDirective =
+          `O lançamento do pedido NÃO pôde ser concluído pelo motivo: ${realReason}. ` +
+          `Informe o cliente com transparência e cordialidade sobre esse impedimento; JAMAIS afirme que o pedido foi lançado!`;
+      }
     }
   }
 
-  // Ação 3: Comunicar Aviso Guiado ao Cliente ("avise que encerramos as 22:45") e/ou Retomar Atendimento Pausado
-  const wantsNotifyCustomer = actions.includes('NOTIFY_CUSTOMER');
-  const wantsResumeConversation = actions.includes('RESUME_PAUSED_CONVERSATION');
+  // Ação 3: Comunicar Aviso Guiado ao Cliente ("avise que encerramos as 22:45" / substituição honesta) e/ou Retomar Atendimento Pausado
   if (wantsNotifyCustomer || wantsResumeConversation) {
-    const intentSignals = analyzeOperatorIntentSignals(combinedOperatorInput);
-    const isOperatorOutreach = Boolean(wantsNotifyCustomer || intentSignals.hasCustomerOutreach);
-    const effectiveGuidance = String(
-      plan.operatorDirective || plan.resumeGuidance || combinedOperatorInput
-    ).trim();
+    const isOperatorOutreach = Boolean(
+      forceOperatorOutreachMode || wantsNotifyCustomer || intentSignals.hasCustomerOutreach
+    );
 
     const resumeFn =
       (isOperatorOutreach && deps.notifyCustomer) ||
@@ -1404,9 +1622,11 @@ export async function executeCrmCopilotInteraction({
       conversation: ctx.conversation,
       company: ctx.company,
       operatorName,
-      guidance: effectiveGuidance,
-      operatorDirective: plan.operatorDirective || (isOperatorOutreach ? effectiveGuidance : ''),
-      customerOutreachDraft: plan.customerOutreachDraft || '',
+      guidance: effectiveOutreachDirective,
+      operatorDirective: isOperatorOutreach
+        ? effectiveOutreachDirective
+        : (plan.operatorDirective || ''),
+      customerOutreachDraft: effectiveOutreachDraft,
       isOperatorOutreach
     });
 
@@ -1437,8 +1657,10 @@ export async function executeCrmCopilotInteraction({
     }
   }
 
+  metadataSummary.actions_executed = [...actions];
+
   const headerLine = `🤖 **[LUNA COPILOTO IA — RESPOSTA INTERNA CRM]**`;
-  const replyBody = String(plan?.operatorReply || '').trim();
+  const replyBody = effectiveOperatorReply;
   const finalNoteContent = [
     headerLine,
     replyBody,
