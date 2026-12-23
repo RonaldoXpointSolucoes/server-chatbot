@@ -1005,32 +1005,37 @@ function resolveGastrofoodStepsUrl(companySettings) {
     }
 }
 
-async function fetchAllTenantRows(table, selectCols, tenantId, { onlyActive = false } = {}) {
+async function fetchAllTenantRows(table, selectCols, tenantId, { onlyActive = false, db = supabase } = {}) {
     const PAGE_SIZE = 1000;
     const allRows = [];
+    const client = db || supabase;
     for (let from = 0; from < 20000; from += PAGE_SIZE) {
-        let query = supabase
+        let query = client
             .from(table)
             .select(selectCols)
             .eq('tenant_id', tenantId);
-        if (onlyActive) {
+        if (onlyActive && typeof query.or === 'function') {
             query = query.or('ativo.eq.true,ativo.is.null');
         }
-        const { data, error } = await query.range(from, from + PAGE_SIZE - 1);
+        const hasRange = typeof query.range === 'function';
+        const { data, error } = hasRange ? await query.range(from, from + PAGE_SIZE - 1) : await query;
         if (error) throw error;
         if (!data || data.length === 0) break;
-        allRows.push(...data);
-        if (data.length < PAGE_SIZE) break;
+        const filtered = (!hasRange && onlyActive)
+            ? data.filter((r) => r?.ativo !== false)
+            : data;
+        allRows.push(...filtered);
+        if (!hasRange || data.length < PAGE_SIZE) break;
     }
     return allRows;
 }
 
-async function loadTenantPassosMap(tenantId) {
+async function loadTenantPassosMap(tenantId, { db = supabase } = {}) {
     const passosMap = new Map();
     try {
         const [dbPassos, dbOpcoes] = await Promise.all([
-            fetchAllTenantRows('cardapio_passos', '*', tenantId, { onlyActive: true }),
-            fetchAllTenantRows('cardapio_opcoes', '*', tenantId, { onlyActive: false })
+            fetchAllTenantRows('cardapio_passos', '*', tenantId, { onlyActive: true, db }),
+            fetchAllTenantRows('cardapio_opcoes', '*', tenantId, { onlyActive: false, db })
         ]);
 
         const opcoesByPasso = new Map();
@@ -1068,7 +1073,8 @@ async function loadTenantPassosMap(tenantId) {
     return passosMap;
 }
 
-async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product, cache = null, { logCalls = true } = {}) {
+async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product, cache = null, { logCalls = true, db = supabase } = {}) {
+    const targetDb = db || supabase;
     if (!product || !product.id || !companySettings?.cardapio_json_url) return [];
     const stepsUrl = resolveGastrofoodStepsUrl(companySettings);
     const cardapioToken = companySettings.cardapio_json_token || GASTROFOOD_DEFAULT_TOKEN;
@@ -1161,7 +1167,7 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
         tem_passos: hasSteps
     };
 
-    const { error: prodMetaErr } = await supabase
+    const { error: prodMetaErr } = await targetDb
         .from('cardapio_produtos')
         .upsert([productUpsertRow], { onConflict: 'tenant_id,id' });
     if (prodMetaErr) {
@@ -1197,7 +1203,7 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
     if (hasSteps) {
         if (normId) {
             try {
-                await supabase
+                await targetDb
                     .from('cardapio_passos')
                     .delete()
                     .eq('tenant_id', tenantId)
@@ -1222,7 +1228,7 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
             ativo: true
         }));
 
-        const { error: stepErr } = await supabase
+        const { error: stepErr } = await targetDb
             .from('cardapio_passos')
             .upsert(passosToUpsert, { onConflict: 'tenant_id,id' });
         if (stepErr) {
@@ -1247,7 +1253,7 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
                 }
             }
             if (opcoesToUpsert.length > 0) {
-                const { error: optErr } = await supabase
+                const { error: optErr } = await targetDb
                     .from('cardapio_opcoes')
                     .upsert(opcoesToUpsert, { onConflict: 'tenant_id,id' });
                 if (optErr) {
@@ -1258,7 +1264,7 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
             try {
                 const stepIdsForCleanup = passos.map((ps) => ps.id).filter(Boolean);
                 if (stepIdsForCleanup.length > 0) {
-                    const { data: existingStepOpts } = await supabase
+                    const { data: existingStepOpts } = await targetDb
                         .from('cardapio_opcoes')
                         .select('id, ativo')
                         .eq('tenant_id', tenantId)
@@ -1268,7 +1274,7 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
                         .filter((row) => row && row.id && row.ativo !== false && !returnedOptIds.has(String(row.id)))
                         .map((row) => row.id);
                     if (omittedActiveIds.length > 0) {
-                        await supabase
+                        await targetDb
                             .from('cardapio_opcoes')
                             .update({ ativo: false })
                             .eq('tenant_id', tenantId)
@@ -1285,7 +1291,7 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
         }
     } else {
         if (normId) {
-            const { error: dummyErr } = await supabase
+            const { error: dummyErr } = await targetDb
                 .from('cardapio_passos')
                 .upsert({
                     id: `no_steps_${normId}`,
@@ -1350,8 +1356,8 @@ function reapplyKnownPromotionsToTenantCaches(tenantId, promoResult) {
     }
 }
 
-async function getOrUpdateCardapioCache(tenantId, companySettings, botSettings, { bypassPromoCache = false } = {}) {
-    const cache = await getOrUpdateCardapioCacheBase(tenantId, companySettings, botSettings);
+async function getOrUpdateCardapioCache(tenantId, companySettings, botSettings, { bypassPromoCache = false, db = supabase } = {}) {
+    const cache = await getOrUpdateCardapioCacheBase(tenantId, companySettings, botSettings, { db });
     return ensureGastrofoodPromoOverlay(tenantId, companySettings, cache, { bypassCache: bypassPromoCache });
 }
 
@@ -1388,7 +1394,7 @@ async function refreshGastrofoodPromotionsLive(tenantId, companySettings, { prod
     return { batch, productChecks, verifiedAt, skipped: false };
 }
 
-async function getOrUpdateCardapioCacheBase(tenantId, companySettings, botSettings) {
+async function getOrUpdateCardapioCacheBase(tenantId, companySettings, botSettings, { db = supabase } = {}) {
     return tenantStorage.run(tenantId, async () => {
         const now = Date.now();
         const configuredMenuLink = String(companySettings?.link_cardapio || '').trim();
@@ -1442,12 +1448,12 @@ async function getOrUpdateCardapioCacheBase(tenantId, companySettings, botSettin
     if (effectiveCardapioOrigem === 'supabase') {
         try {
             console.log(`[CardapioCache] Buscando do Supabase para o tenant ${tenantId}...`);
-            const dbProdutos = await fetchAllTenantRows('cardapio_produtos', '*', tenantId, { onlyActive: true });
+            const dbProdutos = await fetchAllTenantRows('cardapio_produtos', '*', tenantId, { onlyActive: true, db });
                 
             if (dbProdutos && dbProdutos.length > 0) {
                 const [dbGrupos, passosMap] = await Promise.all([
-                    fetchAllTenantRows('cardapio_grupos', '*', tenantId, { onlyActive: true }),
-                    loadTenantPassosMap(tenantId)
+                    fetchAllTenantRows('cardapio_grupos', '*', tenantId, { onlyActive: true, db }),
+                    loadTenantPassosMap(tenantId, { db })
                 ]);
                     
                 cache = {
@@ -1693,12 +1699,12 @@ async function getOrUpdateCardapioCacheBase(tenantId, companySettings, botSettin
         // 2. Fallback para o Supabase local
         try {
             console.log(`[CardapioCache - Fallback Resiliência] API não retornou produtos válidos. Tentando resgatar cardápio do Supabase local...`);
-            const dbProdutos = await fetchAllTenantRows('cardapio_produtos', '*', tenantId, { onlyActive: true });
+            const dbProdutos = await fetchAllTenantRows('cardapio_produtos', '*', tenantId, { onlyActive: true, db });
                 
             if (dbProdutos && dbProdutos.length > 0) {
                 const [dbGrupos, passosMap] = await Promise.all([
-                    fetchAllTenantRows('cardapio_grupos', '*', tenantId, { onlyActive: true }),
-                    loadTenantPassosMap(tenantId)
+                    fetchAllTenantRows('cardapio_grupos', '*', tenantId, { onlyActive: true, db }),
+                    loadTenantPassosMap(tenantId, { db })
                 ]);
                     
                 cache = {
@@ -3000,10 +3006,11 @@ class AutomationWorker {
         return 'unified';
     }
 
-    async getRawRecentConversationMessages(tenantId, conversationId, limit = 12) {
+    async getRawRecentConversationMessages(tenantId, conversationId, limit = 12, supabaseClient = null) {
         if (!conversationId) return [];
+        const db = supabaseClient || supabase;
         try {
-            let query = supabase
+            let query = db
                 .from('messages')
                 .select('id, text_content, transcription, message_type, sender_type, direction, timestamp, raw_payload')
                 .eq('conversation_id', conversationId);
@@ -3019,10 +3026,11 @@ class AutomationWorker {
         }
     }
 
-    async getActiveSessionMessages(tenantId, conversationId, limit = 60) {
+    async getActiveSessionMessages(tenantId, conversationId, limit = 60, supabaseClient = null) {
         if (!conversationId) return [];
+        const db = supabaseClient || supabase;
         try {
-            const { data } = await supabase.from('messages')
+            const { data } = await db.from('messages')
                 .select('id, text_content, transcription, message_type, sender_type, direction, timestamp, raw_payload, media_metadata, media_url')
                 .eq('tenant_id', tenantId)
                 .eq('conversation_id', conversationId)
@@ -3040,10 +3048,11 @@ class AutomationWorker {
         }
     }
 
-    async getRecentMessagesForRouting(tenantId, conversationId, limit = 10) {
+    async getRecentMessagesForRouting(tenantId, conversationId, limit = 10, supabaseClient = null) {
         if (!conversationId) return '';
+        const db = supabaseClient || supabase;
         try {
-            const sessionMsgs = await this.getActiveSessionMessages(tenantId, conversationId, Math.max(limit * 2, 20));
+            const sessionMsgs = await this.getActiveSessionMessages(tenantId, conversationId, Math.max(limit * 3, 60), db);
             if (!sessionMsgs || sessionMsgs.length === 0) return '';
 
             const recentSlice = sessionMsgs.slice(-limit);
@@ -3051,26 +3060,29 @@ class AutomationWorker {
                 const isStoreSide =
                     m.sender_type === 'bot' ||
                     m.sender_type === 'human' ||
+                    m.sender_type === 'user' ||
                     m.sender_type === 'agent' ||
                     m.sender_type === 'automation' ||
                     m.direction === 'outbound';
 
+                const msgTxt = resolveMessageTextForAi(m);
                 if (!isStoreSide) {
-                    return `Cliente: ${resolveMessageTextForAi(m)}`;
+                    return `Cliente: ${msgTxt}`;
                 }
                 if (m.sender_type === 'bot') {
                     const botName = m.raw_payload?.bot_name || 'Luna IA';
-                    return `IA (${botName}): ${resolveMessageTextForAi(m)}`;
+                    return `IA (${botName}): ${msgTxt}`;
                 }
                 if (m.sender_type === 'automation') {
-                    return `Automação: ${resolveMessageTextForAi(m)}`;
+                    return `Automação: ${msgTxt}`;
                 }
-                const opName = m.raw_payload?.operator_name || 'Equipe Humana';
-                return `Atendente Humano (${opName}): ${resolveMessageTextForAi(m)}`;
+                const inlinePrefix = String(msgTxt || '').match(/^\s*\*([^*\r\n]{2,50}?):\*\s*/);
+                const opName = m.raw_payload?.operator_name || (inlinePrefix?.[1] ? inlinePrefix[1].trim() : 'Equipe Humana');
+                return `Atendente Humano (${opName}): ${msgTxt}`;
             });
 
             const sameDayCtx = await fetchSameDayOrderContextForConversation({
-                supabase,
+                supabase: db,
                 tenantId,
                 conversationId
             });
@@ -3197,8 +3209,8 @@ class AutomationWorker {
             let historyText = '';
             if (typeof options?.recentHistoryText === 'string' && options.recentHistoryText.trim()) {
                 historyText = `\nHistórico da sessão atual de atendimento (mensagens mais antigas primeiro):\n${options.recentHistoryText.trim()}\n`;
-            } else if (tenantId && conversationId && !isCustomDb) {
-                const history = await this.getRecentMessagesForRouting(tenantId, conversationId, 10);
+            } else if (tenantId && conversationId) {
+                const history = await this.getRecentMessagesForRouting(tenantId, conversationId, 10, db);
                 if (history) {
                     historyText = `\nHistórico da sessão atual de atendimento (mensagens mais antigas primeiro):\n${history}\n`;
                 }
@@ -3271,9 +3283,9 @@ class AutomationWorker {
         }
     }
 
-    async getConversationHistory(tenantId, conversationId, limit = 24) {
+    async getConversationHistory(tenantId, conversationId, limit = 24, supabaseClient = null) {
         if (!conversationId) return [];
-        const sessionMsgs = await this.getActiveSessionMessages(tenantId, conversationId, Math.max(limit * 2, 60));
+        const sessionMsgs = await this.getActiveSessionMessages(tenantId, conversationId, Math.max(limit * 2, 60), supabaseClient);
         if (!sessionMsgs || sessionMsgs.length === 0) return [];
 
         const recentMsgs = sessionMsgs.slice(-limit);
@@ -4476,12 +4488,12 @@ class AutomationWorker {
                     contactRow: contactInfo || null
                 })
                 : null;
-            const activeSessionMsgs = (conversationId && !isInjectedTestDb) ? await this.getActiveSessionMessages(tenantId, conversationId, 60) : [];
+            const activeSessionMsgs = conversationId ? await this.getActiveSessionMessages(tenantId, conversationId, 60, dbClient) : [];
 
             // Self-healing de memória multimodal da sessão: se existir imagem ainda sem análise ou áudio sem transcrição
             // na sessão ativa (ex: enviados antes desta atualização), enriquece até 2 itens recentes para memória completa.
             // Leitura visual de imagens só ocorre quando a caixa está com IA ON E a conversa específica está com IA ativa.
-            if (activeSessionMsgs.length > 0 && tenantId && conversationId) {
+            if (!isInjectedTestDb && activeSessionMsgs.length > 0 && tenantId && conversationId) {
                 const fallbackJidPhone = jid ? String(jid).split('@')[0].split(':')[0].replace(/\D/g, '') : null;
                 const sessionVisionAccess = await checkConversationAiActiveForAutoVision({
                     supabase,
@@ -4580,8 +4592,8 @@ class AutomationWorker {
                 }
             }
 
-            const rawRecentConversationMsgs = (conversationId && !isInjectedTestDb)
-                ? await this.getRawRecentConversationMessages(tenantId, conversationId, 14)
+            const rawRecentConversationMsgs = conversationId
+                ? await this.getRawRecentConversationMessages(tenantId, conversationId, 14, dbClient)
                 : [];
             const hasStoreReplyInCurrentSession = activeSessionMsgs.some(m =>
                 m.sender_type === 'bot' ||
@@ -5452,7 +5464,7 @@ class AutomationWorker {
             // 3. Obtem histórico da conversa
             let history = passedHistory
                 ? [...passedHistory]
-                : (!isInjectedTestDb ? await this.getConversationHistory(tenantId, conversationId, 24) : []);
+                : (conversationId ? await this.getConversationHistory(tenantId, conversationId, 24, dbClient) : []);
             // remove last message as it will be sent as new prompt
             if (history.length > 0 && history[history.length - 1].role === 'user') {
                 history.pop();
@@ -7499,9 +7511,9 @@ class AutomationWorker {
                                             headers['Authorization'] = pedidoToken.startsWith('Bearer ') ? pedidoToken : `Bearer ${pedidoToken}`;
                                         }
 
-                                        const orderCache = await getOrUpdateCardapioCache(tenantId, companySettings, botSettings);
+                                        const orderCache = await getOrUpdateCardapioCache(tenantId, companySettings, botSettings, { db: dbClient });
                                         if (!(orderCache.adicionais instanceof Map) || orderCache.adicionais.size === 0) {
-                                            orderCache.adicionais = await loadTenantPassosMap(tenantId);
+                                            orderCache.adicionais = await loadTenantPassosMap(tenantId, { db: dbClient });
                                         }
 
                                         // Garante passos carregados (JIT se faltarem) para os itens sendo pedidos
@@ -8692,9 +8704,9 @@ class AutomationWorker {
                             try {
                                 console.log(`[AutomationWorker - Cardápio] Consultando produtos do tenant ${tenantId}...`);
                                 
-                                const cache = await getOrUpdateCardapioCache(tenantId, companySettings, botSettings);
+                                const cache = await getOrUpdateCardapioCache(tenantId, companySettings, botSettings, { db: dbClient });
                                 if (!(cache.adicionais instanceof Map) || cache.adicionais.size === 0) {
-                                    cache.adicionais = await loadTenantPassosMap(tenantId);
+                                    cache.adicionais = await loadTenantPassosMap(tenantId, { db: dbClient });
                                 }
                                 const wantsLivePriceCheck = call.args?.verificar_preco_ao_vivo === true || String(call.args?.verificar_preco_ao_vivo || '').toLowerCase() === 'true';
                                 const produtoIdArgCardapio = String(call.args?.produto_id || '').trim();
@@ -8900,7 +8912,7 @@ class AutomationWorker {
                         }
                         else if (call.name === "Verificar_preco_promocao_ao_vivo") {
                             try {
-                                const cacheLive = await getOrUpdateCardapioCache(tenantId, companySettings, botSettings);
+                                const cacheLive = await getOrUpdateCardapioCache(tenantId, companySettings, botSettings, { db: dbClient });
                                 const verification = await verifyGastrofoodLivePrice({
                                     companySettings,
                                     tenantId,
@@ -8944,9 +8956,9 @@ class AutomationWorker {
                                 try {
                                     console.log(`[AutomationWorker - Adicionais] Buscando adicionais de "${nomeProduto || produtoIdArg}"...`);
                                     
-                                    const cache = await getOrUpdateCardapioCache(tenantId, companySettings, botSettings);
+                                    const cache = await getOrUpdateCardapioCache(tenantId, companySettings, botSettings, { db: dbClient });
                                     if (!(cache.adicionais instanceof Map) || cache.adicionais.size === 0) {
-                                        cache.adicionais = await loadTenantPassosMap(tenantId);
+                                        cache.adicionais = await loadTenantPassosMap(tenantId, { db: dbClient });
                                     }
                                     const productsList = cache.produtos || [];
                                     const passosMap = cache.adicionais instanceof Map ? cache.adicionais : new Map();
@@ -8997,7 +9009,7 @@ class AutomationWorker {
 
                                         if (!passosAtivos || passosAtivos.length === 0) {
                                             console.log(`[AutomationWorker - Adicionais] Cache sem passos ativos para ${produto.name} (${produto.id}). Verificando BD...`);
-                                            const { data: dbPassos, error: errPassos } = await supabase
+                                            const { data: dbPassos, error: errPassos } = await dbClient
                                                 .from('cardapio_passos')
                                                 .select('*')
                                                 .eq('produto_id', produto.id)
@@ -9011,7 +9023,7 @@ class AutomationWorker {
 
                                             if (realActivePassos.length > 0) {
                                                 const stepIds = realActivePassos.map(s => s.id);
-                                                const { data: dbOpcoes, error: errOpcoes } = await supabase
+                                                const { data: dbOpcoes, error: errOpcoes } = await dbClient
                                                     .from('cardapio_opcoes')
                                                     .select('*')
                                                     .eq('tenant_id', tenantId)
@@ -9041,7 +9053,7 @@ class AutomationWorker {
                                             } else if (!hasDummyConfirmedNoSteps && companySettings?.cardapio_json_url) {
                                                 // FALLBACK JUST-IN-TIME NA API GASTROFOOD (ProdutoComPassos)
                                                 console.log(`[AutomationWorker - Adicionais JIT] Consultando ProdutoComPassos ao vivo para ${produto.name} (${produto.id})...`);
-                                                passosAtivos = await fetchAndPersistProductStepsJIT(tenantId, companySettings, produto, cache);
+                                                passosAtivos = await fetchAndPersistProductStepsJIT(tenantId, companySettings, produto, cache, { db: dbClient });
                                             } else {
                                                 passosAtivos = [];
                                             }
@@ -9081,7 +9093,7 @@ class AutomationWorker {
                                                         produto.ativo = false;
                                                         if (disponibility.fromLiveApi && tenantId) {
                                                             Promise.resolve(
-                                                                supabase
+                                                                dbClient
                                                                     .from('cardapio_produtos')
                                                                     .update({ ativo: false })
                                                                     .eq('tenant_id', tenantId)
@@ -9100,7 +9112,7 @@ class AutomationWorker {
                                                         if (stepFilterRes.newlyUnavailableOptionUuids.length > 0 && tenantId) {
                                                             console.log(`[AutomationWorker - Adicionais LiveGuard] Ocultando complementos pausados em tempo real para "${produto.name}": ${stepFilterRes.newlyUnavailableOptionUuids.join(', ')}`);
                                                             Promise.resolve(
-                                                                supabase
+                                                                dbClient
                                                                     .from('cardapio_opcoes')
                                                                     .update({ ativo: false })
                                                                     .eq('tenant_id', tenantId)
@@ -9121,7 +9133,7 @@ class AutomationWorker {
                                                             if (Date.now() - lastJitAt > 5 * 60 * 1000) {
                                                                 productStepUnpauseJitCooldown.set(cooldownKey, Date.now());
                                                                 try {
-                                                                    const refreshedSteps = await fetchAndPersistProductStepsJIT(tenantId, companySettings, produto, cache);
+                                                                    const refreshedSteps = await fetchAndPersistProductStepsJIT(tenantId, companySettings, produto, cache, { db: dbClient });
                                                                     if (Array.isArray(refreshedSteps) && refreshedSteps.length > 0) {
                                                                         const rechecked = applyLiveDisponibilityToProductSteps(
                                                                             refreshedSteps,
@@ -10577,8 +10589,11 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 const deliverViaFallback = async (reason = 'Socket desconectado ou em reconexão') => {
                     console.log(`[AutomationWorker] ${reason}. Enfileirando resposta de IA com fallback resiliente para ${jid} (msgId=${deterministicOutboundId})...`);
                     try {
-                        const { default: sManager } = await import('../session-manager/index.js');
-                        if (sManager && typeof sManager.enqueueMessage === 'function') {
+                        const isCustomInjectedDb = Boolean(db && db !== supabase);
+                        const { default: sManager } = !isCustomInjectedDb
+                            ? await import('../session-manager/index.js')
+                            : { default: null };
+                        if (!isCustomInjectedDb && sManager && typeof sManager.enqueueMessage === 'function') {
                             await sManager.enqueueMessage(instanceId, {
                                 targetJid: jid,
                                 type: 'text',

@@ -480,7 +480,7 @@ export function buildOrderAutoLaunched6mMessage({
     );
   }
 
-  const orderLabel = cleanOrderNum ? `*Pedido Nº ${cleanOrderNum}*` : '*pedido*';
+  const orderLabel = cleanOrderNum ? `*Pedido #${cleanOrderNum}*` : '*pedido*';
   return (
     `${greeting} Como você já havia confirmado todos os detalhes anteriormente, ` +
     `já lancei o seu ${orderLabel} para não atrasar o seu preparo na cozinha! 🚀🍔`
@@ -714,6 +714,7 @@ export class OrderConfirmationFollowUpManager {
     conversationId,
     contactId = null,
     instanceId = null,
+    jid = null,
     phone = '',
     customerName = '',
     summaryMessageId = null,
@@ -736,6 +737,7 @@ export class OrderConfirmationFollowUpManager {
       conversationId: cleanConvId,
       contactId: contactId || null,
       instanceId: instanceId || null,
+      jid: jid ? String(jid).trim() : null,
       phone: String(phone || '').trim(),
       customerName: String(customerName || '').trim(),
       summaryMessageId: summaryMessageId || null,
@@ -884,6 +886,7 @@ export class OrderConfirmationFollowUpManager {
     const rawPhoneDigits = String(contact?.phone || candidate.phone || '').replace(/\D/g, '');
     const jid =
       contact?.whatsapp_jid ||
+      candidate?.jid ||
       (rawPhoneDigits ? `${rawPhoneDigits}@s.whatsapp.net` : '');
 
     if (!jid) {
@@ -1415,6 +1418,7 @@ export class OrderConfirmationFollowUpManager {
         const rawPhoneDigits = String(effectivePhone || '').replace(/\D/g, '');
         const rawJid =
           contact.whatsapp_jid ||
+          liveCandidate.jid ||
           (rawPhoneDigits ? `${rawPhoneDigits}@s.whatsapp.net` : '');
 
         const autoConfirmPrompt =
@@ -1437,6 +1441,7 @@ export class OrderConfirmationFollowUpManager {
           sock: null,
           botDelay: 0,
           botInstructions: baseInstructions,
+          supabaseClient: db,
           onSessionContext: (ctx) => {
             capturedCtx = ctx;
           }

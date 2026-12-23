@@ -898,6 +898,7 @@ async function defaultLaunchOrderFromHistory({
     sock: null,
     botDelay: 0,
     botInstructions: baseInstructions,
+    supabaseClient: supabase,
     onSessionContext: (ctx) => {
       capturedOrderCtx = ctx;
     }

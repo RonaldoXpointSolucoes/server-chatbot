@@ -17,6 +17,18 @@
 import { BoundedMap } from '../utils/boundedCache.js';
 
 const SAO_PAULO_TZ = 'America/Sao_Paulo';
+const SAO_PAULO_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: SAO_PAULO_TZ,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit'
+});
+const SAO_PAULO_TIME_FORMATTER = new Intl.DateTimeFormat('pt-BR', {
+  timeZone: SAO_PAULO_TZ,
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false
+});
 const continuityDigestMemoryCache = new BoundedMap(1000);
 
 const HUMAN_SENDER_TYPES = new Set(['human', 'user', 'agent']);
@@ -51,12 +63,7 @@ export function resetContinuityDigestCacheForTests() {
 export function getSaoPauloDateKey(dateInput = new Date()) {
   const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
   if (Number.isNaN(d.getTime())) return '';
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: SAO_PAULO_TZ,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).format(d); // YYYY-MM-DD
+  return SAO_PAULO_DATE_FORMATTER.format(d); // YYYY-MM-DD
 }
 
 export function getYesterdaySaoPauloDateKey(now = new Date()) {
@@ -78,12 +85,7 @@ export function getYesterdaySaoPauloDateKey(now = new Date()) {
 export function formatSaoPauloTimeHHMM(dateInput) {
   const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
   if (Number.isNaN(d.getTime())) return '';
-  return new Intl.DateTimeFormat('pt-BR', {
-    timeZone: SAO_PAULO_TZ,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  }).format(d);
+  return SAO_PAULO_TIME_FORMATTER.format(d);
 }
 
 export function getStartOfTodaySaoPauloIso(now = new Date()) {
@@ -870,7 +872,7 @@ export async function fetchAndBuildConversationContinuityContext({
           q = q.gte('timestamp', startOfYesterdayIso);
         }
         if (typeof q.order === 'function') {
-          q = q.order('timestamp', { ascending: true });
+          q = q.order('timestamp', { ascending: false });
         }
         if (typeof q.limit === 'function') {
           q = q.limit(120);
@@ -901,7 +903,7 @@ export async function fetchAndBuildConversationContinuityContext({
           q = q.gte('created_at', startOfYesterdayIso);
         }
         if (typeof q.order === 'function') {
-          q = q.order('created_at', { ascending: true });
+          q = q.order('created_at', { ascending: false });
         }
         if (typeof q.limit === 'function') {
           q = q.limit(30);

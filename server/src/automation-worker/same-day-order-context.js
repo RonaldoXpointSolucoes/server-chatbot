@@ -123,7 +123,7 @@ function formatSimpleBrl(amount) {
 }
 
 const BOT_ORDER_CREATED_REGEX =
-  /(?:seu\s+)?pedido\s+(?:foi\s+)?(?:gerado|registrado|confirmado|criado|lan[çc]ado)\s+(?:com\s+sucesso|e\s+enviado\s+para\s+a\s+(?:nossa\s+)?cozinha)|pedido\s+confirmado\s+e\s+enviado\s+para\s+a\s+(?:nossa\s+)?cozinha/i;
+  /(?:seu\s+)?\*?pedido(?:\s*(?:n[°ºo]\.?|#)\s*\*?\s*#?\d{2,8}\*?)?\s+(?:j[aá]\s+)?(?:foi\s+)?(?:gerado|registrado|confirmado|criado|lan[çc]ado)\s+(?:com\s+sucesso|e\s+reservado|e\s+enviado\s+para\s+a\s+(?:nossa\s+)?cozinha)|(?:j[aá]\s+)?lancei\s+(?:o\s+)?(?:seu\s+)?\*?pedido\b[^.\r\n]{0,45}|(?:j[aá]\s+)?deixei\s+(?:o\s+)?(?:seu\s+)?\*?pedido\b[^.\r\n]{0,55}\bgerado\s+e\s+reservado\b|pedido\s+confirmado\s+e\s+enviado\s+para\s+a\s+(?:nossa\s+)?cozinha/i;
 
 const PIX_SHORT_LINK_EXTRACT_REGEX =
   /(?:https?:\/\/[^\s"'<>]+\/pix\/([A-Za-z0-9]{6,24})|\/pix\/([A-Za-z0-9]{6,24}))/i;
@@ -1121,7 +1121,7 @@ export async function fetchSameDayOrderContextForConversation({
       .eq('tenant_id', tenantId)
       .eq('conversation_id', conversationId)
       .gte('timestamp', startYesterdayIso)
-      .order('timestamp', { ascending: true })
+      .order('timestamp', { ascending: false })
       .limit(120);
 
     let effectivePendingPixLinks = Array.isArray(pendingPixLinks) ? pendingPixLinks : [];
@@ -1167,7 +1167,9 @@ export async function fetchSameDayOrderContextForConversation({
       }
     }
 
-    const windowMsgs = (!error && Array.isArray(data)) ? data : [];
+    const windowMsgs = (!error && Array.isArray(data))
+      ? [...data].sort((a, b) => (new Date(a?.timestamp || 0).getTime() || 0) - (new Date(b?.timestamp || 0).getTime() || 0))
+      : [];
     const todayMsgs = windowMsgs.filter((m) => m?.timestamp && getSaoPauloDateKey(m.timestamp) === todayKey);
     const cartBoundaryTodayMsgs = selectTodayCartBoundaryMessages(todayMsgs, { now });
 
