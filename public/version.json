@@ -1,5 +1,5 @@
 {
-  "version": "9.0.6",
-  "buildDate": "2026-12-23T20:00:16.875Z",
-  "summary": "Novo Botão “🤖 Conversar com IA” com Diretriz Soberana na Conversa, Radar Ao Vivo de Disponibilidade GastroFood (Produtos e Acompanhamentos), Confirmação Assistida 3m+3m com Auto-Lançamento de Pedidos e Memória Viva de Continuidade Ontem (D-1) + Hoje (D0) / Servidor v8.7.8 (v9.0.6)"
+  "version": "9.0.7",
+  "buildDate": "2026-12-23T20:27:45.279Z",
+  "summary": "Correção Crítica na Aba “🤖 Conversar com IA” (Eliminação do Erro t.trim is not a function ao Abrir Painel) e Blindagem Defensiva de Strings em 129 Pontos do Chat (v9.0.7)"
 }

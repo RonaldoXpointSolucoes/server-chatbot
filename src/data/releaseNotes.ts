@@ -712,6 +712,34 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.0.7',
+    date: '23/12/2026',
+    summary:
+      'Correção Crítica na Aba “🤖 Conversar com IA” (Eliminação do Erro t.trim is not a function ao Abrir Painel) e Blindagem Defensiva de Strings em 129 Pontos do Chat (v9.0.7)',
+    notes: [
+      {
+        id: 'v9-0-7-fix-conversar-com-ia-contact-badge-trim-crash',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Correção Imediata da Falha de Renderização (t.trim is not a function) ao Abrir a Aba "🤖 Conversar com IA"',
+        description:
+          'Correção imediata da falha de renderização (TypeError: t.trim is not a function) ao abrir ou enviar orientações pela aba "🤖 Conversar com IA" no cabeçalho do contato ativo.'
+      },
+      {
+        id: 'v9-0-7-improvement-defensive-string-safety-129-ast-callsites',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Blindagem Defensiva de Tipagem em Helpers de Contato, Telefone e Texto (129 Pontos Auditados via AST)',
+        description:
+          'Blindagem defensiva de tipagem em getContactDisplayName, formatPhoneNumber, formatDisplayPhone e renderMessageText (129 chamadas auditadas via AST) contra objetos ou valores não-string em tempo real.'
+      }
+    ]
+  },
+  {
     version: '9.0.6',
     date: '23/12/2026',
     summary:
