@@ -937,7 +937,7 @@ export function collectStepProductUuidsForDisponibility(steps = [], productId = 
  * returned by `filterAvailableGastrofoodProductIds`, tracking newly paused options (for DB self-healing `{ ativo: false }`)
  * and previously inactive options that became available again (`reactivatedOptionUuids`).
  */
-export function applyLiveDisponibilityToProductSteps(steps = [], availableSet = null, { mutate = true } = {}) {
+export function applyLiveDisponibilityToProductSteps(steps = [], availableSet = null, { mutate = true, restoreReactivated = false } = {}) {
   if (!(availableSet instanceof Set)) {
     return {
       steps: Array.isArray(steps) ? steps : [],
@@ -972,23 +972,38 @@ export function applyLiveDisponibilityToProductSteps(steps = [], availableSet = 
       keptOpts.push(opt);
     }
 
+    const remainingInactiveOpts = [];
     for (const inact of inactiveOpts) {
       if (!inact || typeof inact !== 'object') continue;
       const inactUuid = extractValidGastrofoodUuid(inact.produto_opcao_id || inact.raw_opcao_id || inact.id);
       if (inactUuid && availableSet.has(inactUuid) && !newlyUnavailableUuidsSet.has(inactUuid)) {
         reactivatedUuidsSet.add(inactUuid);
+        if (restoreReactivated) {
+          const restoredOpt = { ...inact, ativo: true };
+          if (!keptOpts.some((ko) => String(ko?.id || '') === String(restoredOpt.id || ''))) {
+            keptOpts.push(restoredOpt);
+          }
+          continue;
+        }
       }
+      remainingInactiveOpts.push(inact);
     }
+
+    if (restoreReactivated && reactivatedUuidsSet.size > 0) {
+      keptOpts.sort((a, b) => (Number(a?.ordem ?? 0) - Number(b?.ordem ?? 0)) || String(a?.descricao || '').localeCompare(String(b?.descricao || '')));
+    }
+
+    const finalInactive = restoreReactivated ? remainingInactiveOpts : inactiveOpts;
 
     if (mutate) {
       st.opcoes = keptOpts;
-      st._inactiveOpcoes = inactiveOpts;
+      st._inactiveOpcoes = finalInactive;
       return st;
     }
     return {
       ...st,
       opcoes: keptOpts,
-      _inactiveOpcoes: inactiveOpts
+      _inactiveOpcoes: finalInactive
     };
   });
 
@@ -1138,6 +1153,42 @@ export function matchOptionAcrossSteps(steps = [], requestedOpt = {}) {
         if (s > bestScore) {
           bestScore = s;
           bestMatch = { step: st, option: opt, score: s };
+        }
+      }
+    }
+  }
+
+  // Guard against silently swapping an exact-ID, exact-code, or exact-name paused option (in `_inactiveOpcoes` or `ativo: false`,
+  // e.g. "Banana Frita" or "Arroz puxado no Brocolis") for a partially similar active option (e.g. "Fritas" or "Arroz Branco")!
+  if (!bestMatch || bestScore < 1000) {
+    for (const st of searchSteps) {
+      const inactivePool = [
+        ...(Array.isArray(st._inactiveOpcoes) ? st._inactiveOpcoes : []),
+        ...(Array.isArray(st.opcoes) ? st.opcoes.filter((o) => !isCatalogOptionActive(o)) : [])
+      ];
+      for (const inact of inactivePool) {
+        if (!inact || typeof inact !== 'object') continue;
+        const inactRawId = inact.raw_opcao_id || extractRawGastrofoodId(inact.id);
+        const inactProdUuid = inact.produto_opcao_id ? extractRawGastrofoodId(inact.produto_opcao_id) : '';
+        if (
+          (reqCode && inact.codigo && reqCode === String(inact.codigo).trim()) ||
+          (reqId && (
+            inactRawId.toUpperCase() === reqId.toUpperCase() ||
+            String(inact.id || '').toUpperCase() === reqId.toUpperCase() ||
+            (inactProdUuid && inactProdUuid.toUpperCase() === reqId.toUpperCase())
+          )) ||
+          (reqCodePdv && reqCodePdv !== 'C' && inact.codigo_pdv && reqCodePdv === String(inact.codigo_pdv).trim())
+        ) {
+          return null;
+        }
+        if (reqName && inact.descricao) {
+          const inactScore = Math.max(
+            scoreTextMatch(reqName, inact.descricao),
+            ...expandPausedItemSearchAliases(inact.descricao).map((al) => scoreTextMatch(reqName, al))
+          );
+          if (inactScore >= 750 && inactScore > bestScore) {
+            return null;
+          }
         }
       }
     }
@@ -1653,7 +1704,7 @@ function sanitizeGastrofoodStepGuid(rawPassoId, { strictGuid = false } = {}) {
  * added onto "Salmão Grelhado" or sent as a standalone extra item) to their real short `codigo` ("1840"),
  * `codigo_pdv` ("C"), `produto_opcao_id` UUID, and valid `fkPasso` UUID.
  */
-function findGlobalCatalogOption(rawCandidate = {}, passosByProduto = new Map()) {
+function findGlobalCatalogOption(rawCandidate = {}, passosByProduto = new Map(), { includeInactiveFallback = false } = {}) {
   if (!rawCandidate || !passosByProduto) return null;
   const candUuid = extractValidGastrofoodUuid(
     rawCandidate.id || rawCandidate.produto_opcao_id || rawCandidate.code || rawCandidate.codigo || ''
@@ -1669,57 +1720,66 @@ function findGlobalCatalogOption(rawCandidate = {}, passosByProduto = new Map())
     ? Array.from(passosByProduto.values())
     : Object.values(passosByProduto || {});
 
-  let best = null;
-  let bestScore = -1;
+  const scanPool = (useInactive) => {
+    let best = null;
+    let bestScore = -1;
 
-  for (const steps of stepCollections) {
-    if (!Array.isArray(steps)) continue;
-    for (const st of steps) {
-      if (!isCatalogStepActive(st)) continue;
-      const stepGuid = extractValidGastrofoodUuid(st.raw_passo_id || extractRawGastrofoodId(st.id), { allowZeroUuid: true }) || ZERO_UUID;
-      const isPaidAddonStep = Number(st.qtd_free || 0) === 0;
+    for (const steps of stepCollections) {
+      if (!Array.isArray(steps)) continue;
+      for (const st of steps) {
+        if (!useInactive && !isCatalogStepActive(st)) continue;
+        const stepGuid = extractValidGastrofoodUuid(st.raw_passo_id || extractRawGastrofoodId(st.id), { allowZeroUuid: true }) || ZERO_UUID;
+        const isPaidAddonStep = Number(st.qtd_free || 0) === 0;
+        const optsList = useInactive ? (st._inactiveOpcoes || []) : (st.opcoes || []);
 
-      for (const opt of (st.opcoes || [])) {
-        if (!isCatalogOptionActive(opt)) continue;
-        const optUuid = extractValidGastrofoodUuid(opt.produto_opcao_id || opt.raw_opcao_id || extractRawGastrofoodId(opt.id));
-        const optPrice = Number(opt.preco || 0);
+        for (const opt of optsList) {
+          if (!opt || typeof opt !== 'object') continue;
+          if (!useInactive && !isCatalogOptionActive(opt)) continue;
+          const optUuid = extractValidGastrofoodUuid(opt.produto_opcao_id || opt.raw_opcao_id || extractRawGastrofoodId(opt.id));
+          const optPrice = Number(opt.preco || 0);
 
-        let score = 0;
-        if (candUuid && optUuid && candUuid.toUpperCase() === optUuid.toUpperCase()) {
-          score = 2000;
-        } else if (candShortCode && opt.codigo && String(opt.codigo).trim() === candShortCode) {
-          score = 1700;
-        } else if (rawName) {
-          const s1 = scoreTextMatch(rawName, opt.descricao);
-          const s2 = aliasName !== rawName ? scoreTextMatch(aliasName, opt.descricao) : 0;
-          const textScore = Math.max(s1, s2);
-          if (textScore >= 700) {
-            score = textScore;
+          let score = 0;
+          if (candUuid && optUuid && candUuid.toUpperCase() === optUuid.toUpperCase()) {
+            score = 2000;
+          } else if (candShortCode && opt.codigo && String(opt.codigo).trim() === candShortCode) {
+            score = 1700;
+          } else if (rawName) {
+            const s1 = scoreTextMatch(rawName, opt.descricao);
+            const s2 = aliasName !== rawName ? scoreTextMatch(aliasName, opt.descricao) : 0;
+            const textScore = Math.max(s1, s2);
+            if (textScore >= 700) {
+              score = textScore;
+            }
           }
-        }
 
-        if (score <= 0) continue;
-        if (isPaidAddonStep) score += 40;
-        if (desiredPrice >= 0 && Math.abs(optPrice - desiredPrice) < 0.05) score += 80;
-        if (opt.codigo && !UUID_REGEX.test(String(opt.codigo).trim())) score += 25;
+          if (score <= 0) continue;
+          if (isPaidAddonStep) score += 40;
+          if (desiredPrice >= 0 && Math.abs(optPrice - desiredPrice) < 0.05) score += 80;
+          if (opt.codigo && !UUID_REGEX.test(String(opt.codigo).trim())) score += 25;
 
-        if (score > bestScore) {
-          bestScore = score;
-          best = {
-            option: opt,
-            step: st,
-            optUuid,
-            stepGuid,
-            shortCode: sanitizeGastrofoodShortCode(opt.codigo, '0', 20),
-            codePdv: sanitizeGastrofoodShortCode(opt.codigo_pdv || opt.codigo, 'C', 20),
-            price: optPrice
-          };
+          if (score > bestScore) {
+            bestScore = score;
+            best = {
+              option: opt,
+              step: st,
+              optUuid,
+              stepGuid,
+              shortCode: sanitizeGastrofoodShortCode(opt.codigo, '0', 20),
+              codePdv: sanitizeGastrofoodShortCode(opt.codigo_pdv || opt.codigo, 'C', 20),
+              price: optPrice,
+              isInactiveMatch: useInactive
+            };
+          }
         }
       }
     }
-  }
 
-  return best;
+    return best;
+  };
+
+  const activeBest = scanPool(false);
+  if (activeBest || !includeInactiveFallback) return activeBest;
+  return scanPool(true);
 }
 
 function sanitizeEstimatedDeliveryInMinutes(rawVal, moduleNum = 1) {
@@ -1856,7 +1916,7 @@ function parseRawCustomArray(item = {}) {
 }
 
 function normalizeFallbackCustomEntry(c = {}, passosByProduto = null) {
-  const globalMatch = passosByProduto ? findGlobalCatalogOption(c, passosByProduto) : null;
+  const globalMatch = passosByProduto ? findGlobalCatalogOption(c, passosByProduto, { includeInactiveFallback: true }) : null;
   const optUuid = globalMatch?.optUuid || extractValidGastrofoodUuid(c.id || c.produto_opcao_id || c.code || c.codigo || '');
   const shortCode = globalMatch
     ? globalMatch.shortCode
@@ -2386,4 +2446,694 @@ export function resolveAndNormalizeGastrofoodOrder(
     catalog,
     defaultStoreId
   });
+}
+
+// ============================================================================
+// LIVE STORE-WIDE AVAILABILITY RADAR, QUERY MATCHERS & POST-GENERATION GUARD
+// ============================================================================
+
+export const CUSTOMER_AVAILABILITY_CHALLENGE_REGEX =
+  /\b(n[aã]o\s+tem|acabou|esgotou|em\s+falta|indispon[ií]ve(?:l|is)?|pausad[oa]s?|tem\s+.+\s+(?:hoje|hj)|(?:hoje|hj)\s+(?:n[aã]o\s+)?tem)\b/i;
+
+/**
+ * Detects when inbound customer text questions whether an item/accompaniment is available today
+ * (e.g. "Hj não tem arroz com brócolis nem purê?", "Acabou o purê?", "Tem feijoada hoje?"),
+ * triggering `forceRefresh = true` on `evaluateStoreWideLiveCatalogAvailability`.
+ */
+export function isCustomerAvailabilityChallenge(text = '') {
+  if (!text) return false;
+  const raw = String(text);
+  if (CUSTOMER_AVAILABILITY_CHALLENGE_REGEX.test(raw)) return true;
+  const norm = normalizeSearchText(raw);
+  return /\b(nao\s+tem|acabou|esgotou|em\s+falta|indisponive(?:l|is)?|pausad[oa]s?|tem\s+.+\s+(?:hoje|hj)|(?:hoje|hj)\s+(?:nao\s+)?tem)\b/.test(norm);
+}
+
+function normalizeCulinaryItemTypo(raw = '') {
+  let cleaned = String(raw || '').trim();
+  if (!cleaned) return '';
+  cleaned = cleaned
+    .replace(/\barros\b/gi, 'arroz')
+    .replace(/\bbrocolis\b/gi, 'brócolis')
+    .replace(/^(?:o|a|os|as|um|uma|de|do|da)\s+/i, '')
+    .trim();
+  if (/^pure$/i.test(cleaned)) return 'purê';
+  return cleaned;
+}
+
+/**
+ * Extracts conversation-scoped operator-prohibited items from `continuityContext`
+ * (`continuityContext?.prohibitedItems` + `continuityContext?.activeOperatorDirectives`),
+ * safely handling optional chaining when populated by `conversation-continuity-engine.js`.
+ */
+export function extractOperatorProhibitedItemsFromContinuity(continuityContext = null) {
+  if (!continuityContext || typeof continuityContext !== 'object') return [];
+  const results = [];
+  const seenNorm = new Set();
+
+  const pushCandidate = (val) => {
+    const rawStr = typeof val === 'string' ? val : (val?.nome || val?.name || '');
+    const fixed = normalizeCulinaryItemTypo(rawStr);
+    const norm = normalizeSearchText(fixed);
+    if (!norm || norm.length < 3 || seenNorm.has(norm)) return;
+    seenNorm.add(norm);
+    results.push(fixed);
+  };
+
+  if (Array.isArray(continuityContext.prohibitedItems)) {
+    for (const item of continuityContext.prohibitedItems) pushCandidate(item);
+  }
+
+  const directives = Array.isArray(continuityContext.activeOperatorDirectives)
+    ? continuityContext.activeOperatorDirectives
+    : [];
+  for (const dir of directives) {
+    if (!dir || typeof dir !== 'object') continue;
+    const list = dir.prohibitedItems || dir.prohibited_items || [];
+    if (Array.isArray(list)) {
+      for (const item of list) pushCandidate(item);
+    }
+    const dirText = String(dir.directiveText || dir.operator_directive || '').trim();
+    if (dirText && (!Array.isArray(list) || list.length === 0)) {
+      const nemChunks = dirText.split(/\bnem\s+(?:o|a|os|as)?\s*/i).slice(1);
+      for (const chunk of nemChunks) {
+        const phrase = String(chunk || '')
+          .split(/[,;.!?]|\b(?:explique|diga|fale|avise|corrija|pois|porque|que|agora|hoje|la\s+no)\b/i)[0]
+          .trim();
+        if (phrase && phrase.split(/\s+/).length <= 5) pushCandidate(phrase);
+      }
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Expands normalized culinary aliases for paused items so customer phrases like
+ * "arroz com brócolis" <-> "Arroz puxado no Brocolis" and "purê de batata" <-> "Purê"
+ * match deterministically in both tool queries and post-generation guards.
+ */
+export function expandPausedItemSearchAliases(rawName = '') {
+  const fixed = normalizeCulinaryItemTypo(rawName);
+  const baseNorm = applyCulinarySpellingAliases(normalizeSearchText(fixed));
+  if (!baseNorm) return [];
+  const aliases = new Set([baseNorm]);
+
+  if (baseNorm.includes('arroz') && baseNorm.includes('brocolis')) {
+    aliases.add('arroz puxado no brocolis');
+    aliases.add('arroz com brocolis');
+    aliases.add('arroz de brocolis');
+    aliases.add('arroz no brocolis');
+  }
+  if (baseNorm === 'pure' || baseNorm === 'pure de batata' || baseNorm === 'pure de batatas') {
+    aliases.add('pure');
+    aliases.add('pure de batata');
+    aliases.add('pure de batatas');
+  }
+  if (baseNorm === 'fritas' || baseNorm === 'batata frita') {
+    aliases.add(baseNorm);
+  }
+  if (baseNorm.includes('macarrao') && baseNorm.includes('alho') && baseNorm.includes('oleo')) {
+    aliases.add('macarrao alho e oleo');
+    aliases.add('macarrao alho oleo');
+  }
+  if (baseNorm.includes('macarrao') && baseNorm.includes('molho') && baseNorm.includes('vermelho')) {
+    aliases.add('macarrao com molho vermelho');
+    aliases.add('macarrao molho vermelho');
+  }
+
+  return [...aliases];
+}
+
+export function isItemProhibitedByOperator(itemName = '', operatorProhibitedItems = []) {
+  if (!itemName || !Array.isArray(operatorProhibitedItems) || operatorProhibitedItems.length === 0) {
+    return false;
+  }
+  const candNorm = applyCulinarySpellingAliases(normalizeSearchText(itemName));
+  if (!candNorm) return false;
+  const candAliases = new Set(expandPausedItemSearchAliases(itemName));
+
+  for (const prohib of operatorProhibitedItems) {
+    for (const pAlias of expandPausedItemSearchAliases(prohib)) {
+      if (!pAlias || pAlias.length < 3) continue;
+      if (candAliases.has(pAlias) || candNorm === pAlias) return true;
+      if (scoreTextMatch(pAlias, itemName) >= 650) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Applies live `availableProductSet` across an entire `passosMap` (mutating global cache when `mutate: true`),
+ * and optionally returns a conversation-scoped shallow clone with `operatorProhibitedItems` stripped out
+ * without mutating global cache for other customers' conversations.
+ */
+export function applyLiveDisponibilityToPassosMap(
+  passosMap,
+  availableSet = null,
+  { mutate = true, restoreReactivated = false, operatorProhibitedItems = [] } = {}
+) {
+  if (!(passosMap instanceof Map)) {
+    return {
+      passosMap: new Map(),
+      newlyUnavailableOptionUuids: [],
+      reactivatedOptionUuids: []
+    };
+  }
+
+  const newlyUnavailableSet = new Set();
+  const reactivatedSet = new Set();
+  const targetMap = mutate ? passosMap : new Map();
+
+  if (availableSet instanceof Set) {
+    for (const [prodId, steps] of passosMap.entries()) {
+      const res = applyLiveDisponibilityToProductSteps(steps, availableSet, {
+        mutate,
+        restoreReactivated
+      });
+      for (const u of res.newlyUnavailableOptionUuids) newlyUnavailableSet.add(u);
+      for (const r of res.reactivatedOptionUuids) reactivatedSet.add(r);
+      targetMap.set(prodId, res.steps);
+    }
+  } else if (!mutate) {
+    for (const [prodId, steps] of passosMap.entries()) {
+      targetMap.set(prodId, steps);
+    }
+  }
+
+  let effectiveMap = targetMap;
+  if (Array.isArray(operatorProhibitedItems) && operatorProhibitedItems.length > 0) {
+    const scopedMap = new Map();
+    for (const [prodId, steps] of targetMap.entries()) {
+      const nextSteps = (Array.isArray(steps) ? steps : []).map((st) => {
+        if (!st || typeof st !== 'object') return st;
+        const activeOpts = Array.isArray(st.opcoes) ? st.opcoes : [];
+        const inactiveOpts = Array.isArray(st._inactiveOpcoes) ? [...st._inactiveOpcoes] : [];
+        const kept = [];
+        let changed = false;
+        for (const opt of activeOpts) {
+          if (isItemProhibitedByOperator(opt?.descricao, operatorProhibitedItems)) {
+            changed = true;
+            inactiveOpts.push({ ...opt, ativo: false, _blockedByOperator: true });
+          } else {
+            kept.push(opt);
+          }
+        }
+        return changed ? { ...st, opcoes: kept, _inactiveOpcoes: inactiveOpts } : st;
+      });
+      scopedMap.set(prodId, nextSteps);
+    }
+    effectiveMap = scopedMap;
+  }
+
+  return {
+    passosMap: effectiveMap,
+    newlyUnavailableOptionUuids: [...newlyUnavailableSet],
+    reactivatedOptionUuids: [...reactivatedSet]
+  };
+}
+
+/**
+ * Builds the high-authority `[🚫 RADAR AO VIVO GASTROFOOD — ITENS, CATEGORIAS E ACOMPANHAMENTOS INDISPONÍVEIS/PAUSADOS AGORA]`
+ * prompt block overriding stale RAG chunks (`cardapio_digital_auto_healed.txt` / `auto-rag-trainer`) and `customer_profile` favorites.
+ */
+export function buildLiveCatalogUnavailablePromptBlock({
+  pausedGroups = [],
+  pausedMainProducts = [],
+  pausedStepOptions = [],
+  operatorProhibitedItems = []
+} = {}) {
+  const cleanGroups = (Array.isArray(pausedGroups) ? pausedGroups : [])
+    .map((g) => String(g?.nome || g?.name || '').trim())
+    .filter(Boolean);
+  const cleanProds = (Array.isArray(pausedMainProducts) ? pausedMainProducts : [])
+    .map((p) => {
+      const n = String(p?.nome || p?.name || '').trim();
+      if (!n) return '';
+      return p?.grupoNome ? `${n} (${p.grupoNome})` : n;
+    })
+    .filter(Boolean);
+  const cleanOpts = (Array.isArray(pausedStepOptions) ? pausedStepOptions : [])
+    .map((o) => {
+      const n = String(o?.nome || o?.name || '').trim();
+      if (!n) return '';
+      const norm = normalizeSearchText(n);
+      let label = n;
+      if (norm.includes('arroz') && norm.includes('brocolis') && !norm.includes('arroz com brocolis')) {
+        label = `${n} ("arroz com brócolis")`;
+      } else if (norm === 'pure') {
+        label = `${n} ("purê de batata")`;
+      }
+      if (o?.globallyUnavailable === false && Array.isArray(o?.parentNames) && o.parentNames.length > 0) {
+        return `${label} [pausado em: ${o.parentNames.slice(0, 2).join(', ')}]`;
+      }
+      return label;
+    })
+    .filter(Boolean);
+  const cleanOpProhib = (Array.isArray(operatorProhibitedItems) ? operatorProhibitedItems : [])
+    .map((x) => String(x || '').trim())
+    .filter(Boolean);
+
+  if (
+    cleanGroups.length === 0 &&
+    cleanProds.length === 0 &&
+    cleanOpts.length === 0 &&
+    cleanOpProhib.length === 0
+  ) {
+    return '';
+  }
+
+  const lines = [
+    `### [🚫 RADAR AO VIVO GASTROFOOD — ITENS, CATEGORIAS E ACOMPANHAMENTOS INDISPONÍVEIS/PAUSADOS AGORA] ###`
+  ];
+  if (cleanOpProhib.length > 0) {
+    lines.push(`- ⛔ BLOQUEADOS PELO OPERADOR NESTA CONVERSA: ${cleanOpProhib.join(', ')}`);
+  }
+  if (cleanGroups.length > 0) {
+    lines.push(`- Categorias Pausadas/Indisponíveis Agora: ${cleanGroups.slice(0, 20).join(', ')}`);
+  }
+  if (cleanProds.length > 0) {
+    lines.push(`- Pratos/Produtos Principais Pausados Agora: ${cleanProds.slice(0, 45).join(', ')}`);
+  }
+  if (cleanOpts.length > 0) {
+    lines.push(`- Acompanhamentos, Sabores e Complementos Pausados/Esgotados Agora: ${cleanOpts.slice(0, 60).join(', ')}`);
+  }
+  lines.push(
+    `É TERMINANTEMENTE PROIBIDO dizer que temos, oferecer como opção, sugerir do histórico do cliente ou incluir em resumo de pedido qualquer item listado acima como INDISPONÍVEL/PAUSADO — mesmo que apareça em trechos antigos da Base RAG, em mensagens anteriores ou nos favoritos do cliente! Se o cliente perguntar por qualquer um deles (ex: "Hoje não tem X?") ou pedir para incluir, confirme imediatamente que infelizmente está esgotado/indisponível hoje no sistema e ofereça apenas opções ativas.`
+  );
+
+  return lines.join('\n');
+}
+
+const AVAILABILITY_QUESTION_FILLER_RE =
+  /\b(hoje|hj|nao|tem|temos|teria|acabou|esgotou|falta|ainda|sera|que|por|acaso|algum|alguma|acompanhamento|acompanhamentos|adicional|adicionais|opcao|opcoes|porcao)\b/g;
+
+/**
+ * Matches a user/tool search query (including compound queries like "Hj não tem arroz com brócolis nem purê?")
+ * against `pausedMainProducts`, `pausedStepOptions`, `pausedGroups`, and `operatorProhibitedItems`.
+ */
+export function matchPausedCatalogItemsByQuery(
+  queryText = '',
+  {
+    pausedMainProducts = [],
+    pausedStepOptions = [],
+    pausedGroups = [],
+    operatorProhibitedItems = []
+  } = {}
+) {
+  const rawQuery = String(queryText || '').trim();
+  if (!rawQuery) {
+    return { names: [], items: [], optionsOnly: [], productsOnly: [], groupsOnly: [] };
+  }
+
+  const fullNorm = applyCulinarySpellingAliases(normalizeSearchText(rawQuery));
+  const strippedFull = fullNorm.replace(AVAILABILITY_QUESTION_FILLER_RE, ' ').replace(/\s+/g, ' ').trim();
+  const rawClauses = rawQuery
+    .split(/\b(?:nem|ou)\b|[,;/+?]|\s+e\s+/i)
+    .map((part) => applyCulinarySpellingAliases(normalizeSearchText(part)).replace(AVAILABILITY_QUESTION_FILLER_RE, ' ').replace(/\s+/g, ' ').trim())
+    .filter((part) => part.length >= 3);
+
+  const probeQueries = [...new Set([fullNorm, strippedFull, ...rawClauses].filter((q) => q && q.length >= 3))];
+  if (probeQueries.length === 0) {
+    return { names: [], items: [], optionsOnly: [], productsOnly: [], groupsOnly: [] };
+  }
+
+  const matchedItems = [];
+  const seenKey = new Set();
+
+  const matchesAnyProbe = (candidateName) => {
+    const aliases = expandPausedItemSearchAliases(candidateName);
+    if (aliases.length === 0) return 0;
+    let best = 0;
+
+    for (const probe of probeQueries) {
+      const probeTokens = tokenizeSearchTerms(probe);
+      if (probeTokens.length === 0) continue;
+      const probeTokenSet = new Set(probeTokens);
+
+      for (const alias of aliases) {
+        if (probe === alias) return 1000;
+        const aliasTokens = tokenizeSearchTerms(alias);
+        if (aliasTokens.length === 0) continue;
+
+        // Exact multi-token containment inside compound query (e.g. "arroz com brocolis" inside "hj nao tem arroz com brocolis nem pure")
+        const allAliasTokensInProbe =
+          aliasTokens.every((at) => at.length >= 3 && probeTokenSet.has(at));
+        if (allAliasTokensInProbe) {
+          best = Math.max(best, 820);
+          continue;
+        }
+
+        const s = scoreTextMatch(probe, alias);
+        // Guard against single generic shared word (e.g. query "arroz branco" must NOT match "Arroz puxado no Brocolis")
+        if (s >= 380) {
+          if (probeTokens.length >= 2 && aliasTokens.length >= 2) {
+            const shared = aliasTokens.filter((at) => probeTokenSet.has(at));
+            if (shared.length < Math.min(2, probeTokens.length)) continue;
+          } else if (probeTokens.length === 1 && aliasTokens.length >= 3) {
+            // Single generic token like "arroz" or "macarrao" against 3-token item: only include if distinctive (>= 5 chars & not "arroz"/"molho"/"pao")
+            const singleTok = probeTokens[0];
+            if (['arroz', 'molho', 'carne', 'frango', 'batata', 'salada', 'coca'].includes(singleTok)) {
+              continue;
+            }
+          }
+          best = Math.max(best, s);
+        }
+      }
+    }
+    return best;
+  };
+
+  for (const opt of (Array.isArray(pausedStepOptions) ? pausedStepOptions : [])) {
+    const nome = String(opt?.nome || opt?.name || '').trim();
+    if (!nome) continue;
+    if (opt?.globallyUnavailable === false) continue;
+    const sc = matchesAnyProbe(nome);
+    const key = `opt:${normalizeSearchText(nome)}`;
+    if (sc >= 380 && !seenKey.has(key)) {
+      seenKey.add(key);
+      matchedItems.push({
+        tipo: 'acompanhamento_ou_complemento',
+        id: opt.id || '',
+        nome,
+        status_ao_vivo: 'ESGOTADO/PAUSADO AGORA NO GASTROFOOD',
+        indisponivel_agora: true,
+        _score: sc
+      });
+    }
+  }
+
+  for (const prod of (Array.isArray(pausedMainProducts) ? pausedMainProducts : [])) {
+    const nome = String(prod?.nome || prod?.name || '').trim();
+    if (!nome) continue;
+    const sc = matchesAnyProbe(nome);
+    const key = `prod:${normalizeSearchText(nome)}`;
+    if (sc >= 380 && !seenKey.has(key)) {
+      seenKey.add(key);
+      matchedItems.push({
+        tipo: 'produto_principal',
+        id: prod.id || '',
+        nome,
+        ...(prod.grupoNome ? { categoria: prod.grupoNome } : {}),
+        status_ao_vivo: 'ESGOTADO/PAUSADO AGORA NO GASTROFOOD',
+        indisponivel_agora: true,
+        _score: sc
+      });
+    }
+  }
+
+  for (const grp of (Array.isArray(pausedGroups) ? pausedGroups : [])) {
+    const nome = String(grp?.nome || grp?.name || '').trim();
+    if (!nome) continue;
+    const sc = matchesAnyProbe(nome);
+    const key = `grp:${normalizeSearchText(nome)}`;
+    if (sc >= 480 && !seenKey.has(key)) {
+      seenKey.add(key);
+      matchedItems.push({
+        tipo: 'categoria',
+        id: grp.id || '',
+        nome,
+        status_ao_vivo: 'CATEGORIA PAUSADA/INDISPONÍVEL AGORA NO GASTROFOOD',
+        indisponivel_agora: true,
+        _score: sc
+      });
+    }
+  }
+
+  for (const rawOp of (Array.isArray(operatorProhibitedItems) ? operatorProhibitedItems : [])) {
+    const nome = String(rawOp || '').trim();
+    if (!nome) continue;
+    const sc = matchesAnyProbe(nome);
+    const normKey = normalizeSearchText(nome);
+    if (sc >= 380 && !seenKey.has(`opt:${normKey}`) && !seenKey.has(`prod:${normKey}`) && !seenKey.has(`op:${normKey}`)) {
+      seenKey.add(`op:${normKey}`);
+      matchedItems.push({
+        tipo: 'bloqueado_pelo_operador',
+        id: '',
+        nome,
+        status_ao_vivo: 'INDISPONÍVEL HOJE (CONFIRMADO PELO OPERADOR DA LOJA)',
+        indisponivel_agora: true,
+        _score: sc
+      });
+    }
+  }
+
+  matchedItems.sort((a, b) => b._score - a._score);
+  const cleanItems = matchedItems.map(({ _score, ...rest }) => rest);
+
+  return {
+    names: [...new Set(cleanItems.map((i) => i.nome))],
+    items: cleanItems,
+    optionsOnly: cleanItems.filter((i) => i.tipo === 'acompanhamento_ou_complemento' || i.tipo === 'bloqueado_pelo_operador'),
+    productsOnly: cleanItems.filter((i) => i.tipo === 'produto_principal'),
+    groupsOnly: cleanItems.filter((i) => i.tipo === 'categoria')
+  };
+}
+
+/**
+ * Searches active step options directly across `passosMap` when `Consultar_adicionais_produto`
+ * is called with an accompaniment name (e.g. "farofa", "legumes a vapor") instead of a parent dish.
+ */
+export function findActiveStepOptionMatchesByQuery(queryText = '', { products = [], passosMap = null } = {}) {
+  const cleanQ = applyCulinarySpellingAliases(normalizeSearchText(queryText))
+    .replace(AVAILABILITY_QUESTION_FILLER_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanQ || cleanQ.length < 3 || !(passosMap instanceof Map)) return [];
+
+  const activeProductById = new Map();
+  for (const p of (Array.isArray(products) ? products : [])) {
+    if (p?.id && p.ativo !== false) activeProductById.set(String(p.id), p);
+  }
+
+  const byOptNorm = new Map();
+  for (const [prodId, steps] of passosMap.entries()) {
+    const parentProd = activeProductById.get(String(prodId));
+    if (!parentProd) continue;
+    for (const st of (Array.isArray(steps) ? steps : [])) {
+      if (!isCatalogStepActive(st)) continue;
+      for (const opt of (Array.isArray(st.opcoes) ? st.opcoes : [])) {
+        if (!isCatalogOptionActive(opt)) continue;
+        const desc = String(opt.descricao || '').trim();
+        if (!desc) continue;
+        const sc = scoreTextMatch(cleanQ, desc);
+        if (sc >= 480) {
+          const norm = normalizeSearchText(desc);
+          if (!byOptNorm.has(norm)) {
+            byOptNorm.set(norm, {
+              id: opt.produto_opcao_id || opt.raw_opcao_id || extractRawGastrofoodId(opt.id),
+              nome: desc,
+              preco: Number(opt.preco || 0),
+              disponivel_nos_produtos: [],
+              _score: sc
+            });
+          }
+          const entry = byOptNorm.get(norm);
+          if (sc > entry._score) entry._score = sc;
+          if (entry.disponivel_nos_produtos.length < 6 && !entry.disponivel_nos_produtos.includes(parentProd.name)) {
+            entry.disponivel_nos_produtos.push(parentProd.name);
+          }
+        }
+      }
+    }
+  }
+
+  return [...byOptNorm.values()]
+    .sort((a, b) => b._score - a._score)
+    .slice(0, 8)
+    .map(({ _score, ...rest }) => rest);
+}
+
+/**
+ * Collects up to `limit` real active meal accompaniment names (from steps with `qtd_free > 0` or "acompanhamento")
+ * so tool results and deterministic guards can suggest 100% live-verified active options.
+ */
+export function collectActiveAccompanimentSampleNames({ products = [], passosMap = null, limit = 10 } = {}) {
+  if (!(passosMap instanceof Map)) return [];
+  const activeProdIds = new Set(
+    (Array.isArray(products) ? products : [])
+      .filter((p) => p?.id && p.ativo !== false)
+      .map((p) => String(p.id))
+  );
+
+  const names = [];
+  const seen = new Set();
+  for (const [prodId, steps] of passosMap.entries()) {
+    if (activeProdIds.size > 0 && !activeProdIds.has(String(prodId))) continue;
+    for (const st of (Array.isArray(steps) ? steps : [])) {
+      if (!isCatalogStepActive(st)) continue;
+      const qTitle = normalizeSearchText(`${st.pergunta || ''} ${st.sub_titulo || ''}`);
+      const isAccompStep = Number(st.qtd_free || 0) >= 2 || qTitle.includes('acompanhamento') || qTitle.includes('guarnic');
+      if (!isAccompStep) continue;
+      for (const opt of (Array.isArray(st.opcoes) ? st.opcoes : [])) {
+        if (!isCatalogOptionActive(opt)) continue;
+        const desc = String(opt.descricao || '').trim();
+        const norm = normalizeSearchText(desc);
+        if (!desc || norm.length < 3 || norm === 'nao' || norm === 'sim' || seen.has(norm)) continue;
+        seen.add(norm);
+        names.push(desc);
+        if (names.length >= limit) return names;
+      }
+    }
+  }
+  return names;
+}
+
+const ORDER_SUMMARY_DETECTION_RE =
+  /(?:📋\s*)?resumo\s+do\s+(?:seu\s+)?pedido|confira\s+o\s+(?:seu\s+)?pedido|seu\s+pedido\s+ficou\s+assim|itens\s+do\s+pedido|(?:subtotal|taxa\s+de\s+entrega|forma\s+de\s+pagamento)[\s\S]{0,260}total\s*:/i;
+
+const CLAUSE_NEGATION_OR_APOLOGY_NORM_RE =
+  /\b(nao\s+(?:tem|temos|teremos|ha|possuimos|esta|estao|conseguimos|vai\s+ter|inclui|acompanha|disponive(?:l|is))|sem\s+|nem\s+|em\s+falta|falta\s+d[eo]s?\s+|acab(?:ou|aram)|esgot(?:ou|ado|ada|ados|adas|aram)|indisponive(?:l|is)|pausad[oa]s?|infelizmente|desculp(?:a|e|as|em)|perdao|sinto\s+muito|retir(?:ar|ei|ou|amos|ado|ada)|remov(?:er|i|eu|emos|ido|ida)|tir(?:ar|ei|ou|amos|ado|ada)|substitui(?:r|u|mos|do|da|cao)?|troc(?:ar|ou|amos|ado|ada)|troquei|no\s+lugar\s+d[eo]|exceto|menos\s+(?:o|a)?)\b/;
+
+function escapeRegExpLiteral(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Post-Generation Anti-Paused-Item Guard:
+ * Inspects the AI's generated response for any affirmative leak of a paused/prohibited item
+ * (inside a `📋 RESUMO DO (SEU) PEDIDO`, a false `"Temos sim... disponível"` claim, or an offered choices list),
+ * ignoring clauses that legitimately deny/apologize for the item (`"não temos purê"`, `"sem purê"`, `"acabou"`).
+ */
+export function inspectResponseForPausedCatalogLeak({
+  responseText = '',
+  inboundText = '',
+  pausedMainProducts = [],
+  pausedStepOptions = [],
+  operatorProhibitedItems = [],
+  activeProductNames = [],
+  activeOptionNames = []
+} = {}) {
+  const rawText = String(responseText || '').trim();
+  if (!rawText) {
+    return { ok: true, leakedItems: [], inOrderSummary: false, isAvailabilityClaim: false };
+  }
+
+  const forbiddenEntries = [];
+  const seenForbidden = new Set();
+
+  const registerForbidden = (displayName, globallyUnavailable = true) => {
+    if (globallyUnavailable === false) return;
+    const cleanDisplay = String(displayName || '').trim();
+    if (!cleanDisplay) return;
+    const aliases = expandPausedItemSearchAliases(cleanDisplay).filter((a) => a.length >= 4);
+    if (aliases.length === 0) return;
+    const key = aliases[0];
+    if (seenForbidden.has(key)) return;
+    seenForbidden.add(key);
+    forbiddenEntries.push({
+      displayName: cleanDisplay,
+      aliases
+    });
+  };
+
+  for (const opt of (Array.isArray(pausedStepOptions) ? pausedStepOptions : [])) {
+    registerForbidden(opt?.nome || opt?.name, opt?.globallyUnavailable);
+  }
+  for (const prod of (Array.isArray(pausedMainProducts) ? pausedMainProducts : [])) {
+    registerForbidden(prod?.nome || prod?.name, true);
+  }
+  for (const opItem of (Array.isArray(operatorProhibitedItems) ? operatorProhibitedItems : [])) {
+    registerForbidden(opItem, true);
+  }
+
+  if (forbiddenEntries.length === 0) {
+    return { ok: true, leakedItems: [], inOrderSummary: false, isAvailabilityClaim: false };
+  }
+
+  // Build normalized active phrase masks (longer multi-word active names that contain a single-word paused token, e.g. "Milk Shake de Banana" vs paused "Banana")
+  const activeMultiWordNorms = [
+    ...(Array.isArray(activeProductNames) ? activeProductNames : []),
+    ...(Array.isArray(activeOptionNames) ? activeOptionNames : [])
+  ]
+    .map((n) => applyCulinarySpellingAliases(normalizeSearchText(n)))
+    .filter((n) => n.length >= 6 && n.includes(' '));
+
+  const inOrderSummary = ORDER_SUMMARY_DETECTION_RE.test(rawText);
+  const isAvailabilityClaim =
+    isCustomerAvailabilityChallenge(inboundText) ||
+    /\b(temos\s+sim|est[aá](?:o)?\s+dispon[ií]ve(?:l|is)|tem\s+sim|ainda\s+temos)\b/i.test(rawText);
+
+  // Split text into clauses on newlines, sentence terminators, and adversative conjunctions ("mas", "porém", "entretanto")
+  const rawClauses = rawText
+    .split(/\r?\n|[.!?]+|\b(?:mas|por[eé]m|contudo|entretanto|todavia)\b/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  const leakedSet = new Set();
+  const leakedItems = [];
+
+  for (const clause of rawClauses) {
+    let normClause = applyCulinarySpellingAliases(normalizeSearchText(clause));
+    if (!normClause || normClause.length < 4) continue;
+    if (CLAUSE_NEGATION_OR_APOLOGY_NORM_RE.test(normClause)) {
+      continue;
+    }
+
+    // Mask out active multi-word product/option names that might contain a shorter single-word paused option
+    for (const activePhrase of activeMultiWordNorms) {
+      if (
+        normClause.includes(activePhrase) &&
+        !forbiddenEntries.some((fe) => fe.aliases.includes(activePhrase))
+      ) {
+        const phraseRe = new RegExp(`\\b${escapeRegExpLiteral(activePhrase)}\\b`, 'g');
+        normClause = normClause.replace(phraseRe, ' __ACTIVE_ITEM__ ');
+      }
+    }
+
+    for (const entry of forbiddenEntries) {
+      if (leakedSet.has(entry.displayName)) continue;
+      for (const alias of entry.aliases) {
+        if (alias.length < 4) continue;
+        const boundaryRe = new RegExp(`\\b${escapeRegExpLiteral(alias)}\\b`, 'i');
+        if (boundaryRe.test(normClause)) {
+          leakedSet.add(entry.displayName);
+          leakedItems.push(entry.displayName);
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    ok: leakedItems.length === 0,
+    leakedItems,
+    inOrderSummary,
+    isAvailabilityClaim
+  };
+}
+
+/**
+ * Deterministic fallback rewrite when a paused/prohibited item still leaks after retry (or at MAX_LOOPS),
+ * ensuring the bot NEVER confirms an unavailable item in an order summary or says "Temos sim".
+ */
+export function buildDeterministicPausedItemRewrite({
+  leakedItems = [],
+  inOrderSummary = false,
+  clientFirstName = '',
+  activeAlternatives = []
+} = {}) {
+  const cleanLeaked = [...new Set((Array.isArray(leakedItems) ? leakedItems : []).filter(Boolean))];
+  const greetingName = clientFirstName ? `, ${clientFirstName}` : '';
+  const itemsLabel = cleanLeaked.length > 1
+    ? `${cleanLeaked.slice(0, -1).join(', ')} e ${cleanLeaked[cleanLeaked.length - 1]}`
+    : (cleanLeaked[0] || 'esse item');
+  const cleanAlts = (Array.isArray(activeAlternatives) ? activeAlternatives : [])
+    .filter((a) => !cleanLeaked.some((l) => normalizeSearchText(l) === normalizeSearchText(a)))
+    .slice(0, 8);
+
+  if (inOrderSummary) {
+    return (
+      `Oi${greetingName}! Antes de fechar o resumo do seu pedido, conferi agora em tempo real no sistema da nossa cozinha e vi que infelizmente **${itemsLabel}** está indisponível/esgotado hoje. 🙏\n\n` +
+      (cleanAlts.length > 0
+        ? `Como opções ativas disponíveis agora temos: **${cleanAlts.join(', ')}**.\n\nQual você prefere colocar no lugar para eu já atualizar o seu resumo certinho? 😊`
+        : `Qual outra opção ativa do nosso cardápio você prefere colocar no lugar (ou prefere retirar) para eu fechar o resumo do seu pedido? 😊`)
+    );
+  }
+
+  return (
+    `Oi${greetingName}! Conferi agora mesmo em tempo real no nosso sistema e, infelizmente, hoje estamos sem **${itemsLabel}** (está esgotado/indisponível no momento). 🙏\n\n` +
+    (cleanAlts.length > 0
+      ? `Como opções disponíveis hoje temos: **${cleanAlts.join(', ')}**! Qual dessas opções você prefere? 😊`
+      : `Posso te mostrar outras opções disponíveis agora no nosso cardápio para você escolher? 😊`)
+  );
 }

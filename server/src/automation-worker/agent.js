@@ -39,6 +39,16 @@ import {
   formatStepsForAITool,
   collectStepProductUuidsForDisponibility,
   applyLiveDisponibilityToProductSteps,
+  applyLiveDisponibilityToPassosMap,
+  isCustomerAvailabilityChallenge,
+  extractOperatorProhibitedItemsFromContinuity,
+  isItemProhibitedByOperator,
+  buildLiveCatalogUnavailablePromptBlock,
+  matchPausedCatalogItemsByQuery,
+  findActiveStepOptionMatchesByQuery,
+  collectActiveAccompanimentSampleNames,
+  inspectResponseForPausedCatalogLeak,
+  buildDeterministicPausedItemRewrite,
   buildOfficialGastrofoodFinalizePayload,
   sanitizeOfficialGastrofoodFinalizePayload,
   compactGastrofoodPayloadForVarcharRetry,
@@ -89,7 +99,10 @@ import {
   checkRecentGastrofoodOrderAfterTimeout,
   resolveGastrofoodOrderNumberFromUuid,
   hasRecentSubmittedOrInFlightGastrofoodOrder,
+  invalidateGastrofoodDisponibilityCache,
   filterAvailableGastrofoodProductIds,
+  filterAvailableGastrofoodGroupIds,
+  evaluateStoreWideLiveCatalogAvailability,
   cleanGastrofoodUuid,
   enforceGastrofoodPreOrderFirewall,
   withGastrofoodOrderLock
@@ -1354,6 +1367,113 @@ function reapplyKnownPromotionsToTenantCaches(tenantId, promoResult) {
             applyGastrofoodPromotionOverlayToCache(cachedValue, promoResult);
         }
     }
+}
+
+function applyLiveAvailabilitySnapshotAndSelfHeal({
+    tenantId = null,
+    cache = null,
+    liveAvail = null,
+    operatorProhibitedItems = [],
+    dbClient = supabase
+} = {}) {
+    const fallbackMap = cache?.adicionais instanceof Map ? cache.adicionais : new Map();
+    if (!cache || !liveAvail) {
+        if (Array.isArray(operatorProhibitedItems) && operatorProhibitedItems.length > 0 && fallbackMap.size > 0) {
+            return {
+                effectivePassosMap: applyLiveDisponibilityToPassosMap(fallbackMap, null, {
+                    mutate: false,
+                    operatorProhibitedItems
+                }).passosMap
+            };
+        }
+        return { effectivePassosMap: fallbackMap };
+    }
+
+    const syncProductsListInPlace = (prodList) => {
+        if (liveAvail.productDegraded || !Array.isArray(prodList)) return;
+        for (const p of prodList) {
+            if (!p || typeof p !== 'object') continue;
+            const pUuid = cleanGastrofoodUuid(String(p.id || '').split('_')[0]);
+            if (!pUuid || !liveAvail.checkedProductSet?.has(pUuid)) continue;
+            if (!liveAvail.availableProductSet.has(pUuid)) {
+                if (p.ativo !== false) {
+                    p.ativo = false;
+                    p._pausedByLiveDisponibility = true;
+                }
+            } else if (p._pausedByLiveDisponibility === true && liveAvail.fromLiveApi) {
+                p.ativo = true;
+                delete p._pausedByLiveDisponibility;
+            }
+        }
+    };
+
+    syncProductsListInPlace(cache.produtos);
+
+    const rawPassosMap = cache.adicionais instanceof Map ? cache.adicionais : new Map();
+    const mapRes = applyLiveDisponibilityToPassosMap(
+        rawPassosMap,
+        !liveAvail.productDegraded ? liveAvail.availableProductSet : null,
+        {
+            mutate: true,
+            restoreReactivated: Boolean(liveAvail.fromLiveApi && !liveAvail.productDegraded),
+            operatorProhibitedItems
+        }
+    );
+
+    if (tenantId && !liveAvail.productDegraded) {
+        for (const [key, otherCache] of cardapioInMemoryCache.entries()) {
+            if (!otherCache || otherCache === cache || !String(key).startsWith(`${tenantId}_`)) continue;
+            syncProductsListInPlace(otherCache.produtos);
+            if (otherCache.adicionais instanceof Map) {
+                applyLiveDisponibilityToPassosMap(otherCache.adicionais, liveAvail.availableProductSet, {
+                    mutate: true,
+                    restoreReactivated: Boolean(liveAvail.fromLiveApi)
+                });
+            }
+        }
+    }
+
+    if (tenantId && dbClient && !liveAvail.productDegraded) {
+        if (Array.isArray(liveAvail.unavailableDbProductIds) && liveAvail.unavailableDbProductIds.length > 0) {
+            try {
+                const qProd = dbClient
+                    .from('cardapio_produtos')
+                    .update({ ativo: false })
+                    .eq('tenant_id', tenantId);
+                if (typeof qProd?.in === 'function') {
+                    Promise.resolve(qProd.in('id', liveAvail.unavailableDbProductIds)).catch((err) => {
+                        console.warn('[AutomationWorker - LiveCatalogRadar] Aviso no self-heal de cardapio_produtos:', err?.message || err);
+                    });
+                }
+            } catch (_) {}
+        }
+        if (Array.isArray(liveAvail.unavailableDbOptionIds) && liveAvail.unavailableDbOptionIds.length > 0) {
+            try {
+                const qOpt = dbClient
+                    .from('cardapio_opcoes')
+                    .update({ ativo: false })
+                    .eq('tenant_id', tenantId);
+                if (typeof qOpt?.in === 'function') {
+                    Promise.resolve(qOpt.in('produto_opcao_id', liveAvail.unavailableDbOptionIds)).catch((err) => {
+                        console.warn('[AutomationWorker - LiveCatalogRadar] Aviso no self-heal de cardapio_opcoes:', err?.message || err);
+                    });
+                }
+            } catch (_) {}
+        }
+        if (liveAvail.fromLiveApi && Array.isArray(liveAvail.reactivatedDbOptionIds) && liveAvail.reactivatedDbOptionIds.length > 0) {
+            try {
+                const qReact = dbClient
+                    .from('cardapio_opcoes')
+                    .update({ ativo: true })
+                    .eq('tenant_id', tenantId);
+                if (typeof qReact?.in === 'function') {
+                    Promise.resolve(qReact.in('produto_opcao_id', liveAvail.reactivatedDbOptionIds)).catch(() => {});
+                }
+            } catch (_) {}
+        }
+    }
+
+    return { effectivePassosMap: mapRes.passosMap };
 }
 
 async function getOrUpdateCardapioCache(tenantId, companySettings, botSettings, { bypassPromoCache = false, db = supabase } = {}) {
@@ -5426,6 +5546,161 @@ class AutomationWorker {
                 }
             }
 
+            const estabGuidForLiveRadar = cleanGastrofoodUuid(
+                companySettings?.gfood_store_id || companySettings?.gfood_guid || ''
+            );
+            const operatorProhibitedItemsForTurn = extractOperatorProhibitedItemsFromContinuity(continuityContext);
+            const inboundQuestionsAvailability = isCustomerAvailabilityChallenge(textMessage);
+            const customLiveDisponibilityFetch =
+                AutomationWorker._testStepDisponibilityFetchImpl ||
+                companySettings?._stepDisponibilityFetchImpl ||
+                null;
+            const shouldRunLiveDisponibilityInTurn = Boolean(
+                (estabGuidForLiveRadar || companySettings?.cardapio_json_url || companySettings?.pedido_json_url || customLiveDisponibilityFetch) &&
+                !(
+                    process.env.NODE_TEST_CONTEXT &&
+                    !customLiveDisponibilityFetch &&
+                    companySettings?._enableLiveDisponibilityInTests !== true &&
+                    globalThis.fetch === ORIGINAL_NATIVE_FETCH
+                )
+            );
+
+            let turnLiveCatalogAvailability = null;
+            let turnCatalogCacheRef = null;
+            let didForceRefreshLiveDisponibilityThisTurn = false;
+
+            const evaluateTurnLiveCatalogAvailability = async ({
+                forceRefresh = false,
+                cache: explicitCache = null
+            } = {}) => {
+                const targetCache = explicitCache || await getOrUpdateCardapioCache(tenantId, companySettings, botSettings, { db: dbClient });
+                if (
+                    targetCache &&
+                    Array.isArray(targetCache.produtos) &&
+                    targetCache.produtos.length > 0 &&
+                    (!(targetCache.adicionais instanceof Map) || targetCache.adicionais.size === 0)
+                ) {
+                    targetCache.adicionais = await loadTenantPassosMap(tenantId, { db: dbClient });
+                }
+                turnCatalogCacheRef = targetCache;
+
+                const effectiveForce = Boolean(forceRefresh && !didForceRefreshLiveDisponibilityThisTurn);
+                if (!shouldRunLiveDisponibilityInTurn) {
+                    if (operatorProhibitedItemsForTurn.length > 0) {
+                        const offlineBlock = buildLiveCatalogUnavailablePromptBlock({
+                            operatorProhibitedItems: operatorProhibitedItemsForTurn
+                        });
+                        turnLiveCatalogAvailability = {
+                            ok: false,
+                            degraded: true,
+                            productDegraded: true,
+                            groupDegraded: true,
+                            availableProductSet: new Set(),
+                            availableGroupSet: new Set(),
+                            checkedProductSet: new Set(),
+                            checkedGroupSet: new Set(),
+                            pausedMainProducts: [],
+                            pausedStepOptions: [],
+                            pausedGroups: [],
+                            unavailableDbProductIds: [],
+                            unavailableDbOptionIds: [],
+                            reactivatedDbOptionIds: [],
+                            promptBlock: offlineBlock
+                        };
+                    }
+                    const healedOffline = applyLiveAvailabilitySnapshotAndSelfHeal({
+                        tenantId,
+                        cache: targetCache,
+                        liveAvail: null,
+                        operatorProhibitedItems: operatorProhibitedItemsForTurn,
+                        dbClient
+                    });
+                    return {
+                        cache: targetCache,
+                        liveAvail: turnLiveCatalogAvailability,
+                        effectivePassosMap: healedOffline.effectivePassosMap
+                    };
+                }
+
+                if (turnLiveCatalogAvailability && !effectiveForce) {
+                    const healedCached = applyLiveAvailabilitySnapshotAndSelfHeal({
+                        tenantId,
+                        cache: targetCache,
+                        liveAvail: turnLiveCatalogAvailability,
+                        operatorProhibitedItems: operatorProhibitedItemsForTurn,
+                        dbClient
+                    });
+                    return {
+                        cache: targetCache,
+                        liveAvail: turnLiveCatalogAvailability,
+                        effectivePassosMap: healedCached.effectivePassosMap
+                    };
+                }
+
+                if (effectiveForce) {
+                    didForceRefreshLiveDisponibilityThisTurn = true;
+                }
+
+                const liveEval = await evaluateStoreWideLiveCatalogAvailability({
+                    storeId: estabGuidForLiveRadar || companySettings?.gfood_store_id || '',
+                    companySettings,
+                    groups: targetCache?.grupos || [],
+                    products: targetCache?.produtos || [],
+                    passosMap: targetCache?.adicionais instanceof Map ? targetCache.adicionais : new Map(),
+                    operatorProhibitedItems: operatorProhibitedItemsForTurn,
+                    forceRefresh: effectiveForce,
+                    ttlMs: 60_000,
+                    fetchImpl: customLiveDisponibilityFetch || globalThis.fetch
+                });
+
+                turnLiveCatalogAvailability = liveEval;
+                const healed = applyLiveAvailabilitySnapshotAndSelfHeal({
+                    tenantId,
+                    cache: targetCache,
+                    liveAvail: liveEval,
+                    operatorProhibitedItems: operatorProhibitedItemsForTurn,
+                    dbClient
+                });
+
+                return {
+                    cache: targetCache,
+                    liveAvail: liveEval,
+                    effectivePassosMap: healed.effectivePassosMap
+                };
+            };
+
+            // RADAR AO VIVO PRÉ-PROMPT (GastroFood 60s Cache + forceRefresh em perguntas "não tem? / acabou?" + Itens Proibidos pelo Operador):
+            // Injeta no final prioritário do basePrompt (e reforça após RAG) para sobrepor chunks antigos (auto-rag-trainer / cardapio_digital_auto_healed.txt) e favoritos do perfil!
+            let sovereignLiveCatalogRagOverridePrompt = '';
+            const shouldRunPrePromptLiveRadar = Boolean(
+                tenantId &&
+                !isCourierOperationalMode &&
+                !domainCaps.isExplicitNonFoodCategory &&
+                !domainCaps.allowTotemProTools &&
+                !postDeliveryComplaintRes?.escalated &&
+                (
+                    (estabGuidForLiveRadar && (domainCaps.allowOrderStateMachine || domainCaps.allowFoodMenuPrompt)) ||
+                    operatorProhibitedItemsForTurn.length > 0
+                )
+            );
+            if (shouldRunPrePromptLiveRadar) {
+                try {
+                    const preRadar = await evaluateTurnLiveCatalogAvailability({
+                        forceRefresh: inboundQuestionsAvailability
+                    });
+                    if (preRadar.liveAvail?.promptBlock) {
+                        basePrompt += `\n\n${preRadar.liveAvail.promptBlock}\n`;
+                        if (contextText || correctionsText) {
+                            sovereignLiveCatalogRagOverridePrompt =
+                                `\n\n⚠️ [PRECEDÊNCIA SOBERANA DO RADAR AO VIVO GASTROFOOD SOBRE O RAG E EXEMPLOS ACIMA]:\n` +
+                                `Qualquer prato, categoria ou acompanhamento listado em [🚫 RADAR AO VIVO GASTROFOOD — ITENS, CATEGORIAS E ACOMPANHAMENTOS INDISPONÍVEIS/PAUSADOS AGORA] está ESGOTADO/PAUSADO AGORA na cozinha e é TERMINANTEMENTE PROIBIDO dizer que temos, sugerir como substituto ou incluir em Resumo do Pedido — mesmo que apareça nas [Fontes] da Base RAG acima!\n`;
+                        }
+                    }
+                } catch (errLiveRadar) {
+                    console.warn('[AutomationWorker - LiveCatalogRadar] Aviso ao avaliar disponibilidade pré-prompt:', errLiveRadar?.message || errLiveRadar);
+                }
+            }
+
             const effAutoResolvePromptCfg = resolveEffectiveTicketAutoResolveConfig(
                 companySettings,
                 instanceId,
@@ -5456,6 +5731,7 @@ class AutomationWorker {
                     basePrompt +
                     contextText +
                     correctionsText +
+                    sovereignLiveCatalogRagOverridePrompt +
                     sovereignLiveOrderGuardPrompt +
                     autoResolveTopicDirective +
                     `\n\n### REGRA SOBERANA DE PRIVACIDADE (PRECEDÊNCIA SOBRE QUALQUER TRECHO RAG ANTIGO) ###\n${GLOBAL_ZERO_CPF_GUARDRAIL}\n`
@@ -8723,9 +8999,20 @@ class AutomationWorker {
                                         livePriceVerifiedAt = liveRefresh.verifiedAt;
                                     }
                                 }
+
+                                let termo = (call.args.termo_busca || '').trim();
+                                const toolQuestionsAvail = inboundQuestionsAvailability || isCustomerAvailabilityChallenge(termo);
+                                const radarCardapio = await evaluateTurnLiveCatalogAvailability({
+                                    forceRefresh: toolQuestionsAvail,
+                                    cache
+                                });
+                                const liveAvailCardapio = radarCardapio.liveAvail;
+                                const passosMap = radarCardapio.effectivePassosMap instanceof Map
+                                    ? radarCardapio.effectivePassosMap
+                                    : (cache.adicionais instanceof Map ? cache.adicionais : new Map());
+
                                 const productsList = cache.produtos || [];
                                 const groupsList = cache.grupos || [];
-                                const passosMap = cache.adicionais instanceof Map ? cache.adicionais : new Map();
                                 
                                 const gruposMap = {};
                                 groupsList.forEach(g => {
@@ -8743,21 +9030,57 @@ class AutomationWorker {
                                     }
                                 }
 
-                                let termo = (call.args.termo_busca || '').trim();
                                 if (!termo && produtoIdArgCardapio) {
                                     const productUuidArg = extractGastrofoodProductUuidFromUrlOrText(produtoIdArgCardapio);
                                     const byId = productsList.find(p => String(p.id) === produtoIdArgCardapio || (productUuidArg && String(p.id).toUpperCase() === productUuidArg));
                                     if (byId?.name) termo = byId.name;
                                 }
+
                                 const filteredCatalog = filterGastrofoodCatalog({
                                     grupos: groupsList,
                                     produtos: productsList,
                                     passosByProduto: passosMap
                                 });
-                                const activeGroups = filteredCatalog.grupos;
-                                const activeProducts = filteredCatalog.produtos;
+                                const activeGroups = filteredCatalog.grupos.filter((g) => {
+                                    if (!liveAvailCardapio || liveAvailCardapio.groupDegraded) return true;
+                                    const gUuid = cleanGastrofoodUuid(g?.id || g?.IdGrupo || '');
+                                    if (!gUuid || !liveAvailCardapio.checkedGroupSet?.has(gUuid)) return true;
+                                    return liveAvailCardapio.availableGroupSet.has(gUuid);
+                                });
+                                const activeProducts = filteredCatalog.produtos.filter((p) => {
+                                    if (isItemProhibitedByOperator(p?.name, operatorProhibitedItemsForTurn)) return false;
+                                    if (liveAvailCardapio && !liveAvailCardapio.productDegraded) {
+                                        const pUuid = cleanGastrofoodUuid(String(p?.id || '').split('_')[0]);
+                                        if (pUuid && liveAvailCardapio.checkedProductSet?.has(pUuid) && !liveAvailCardapio.availableProductSet.has(pUuid)) {
+                                            return false;
+                                        }
+                                    }
+                                    if (liveAvailCardapio && !liveAvailCardapio.groupDegraded) {
+                                        const gUuid = cleanGastrofoodUuid(p?.grupo_id || p?.groupId || '');
+                                        if (gUuid && liveAvailCardapio.checkedGroupSet?.has(gUuid) && !liveAvailCardapio.availableGroupSet.has(gUuid)) {
+                                            return false;
+                                        }
+                                    }
+                                    return true;
+                                });
 
-                                // 1. Busca semântica unificada (Produtos Pai + Subitens/Sabores/Acompanhamentos aninhados em cardapio_opcoes)
+                                const matchedPausedForQuery = matchPausedCatalogItemsByQuery(
+                                    [termo, inboundQuestionsAvailability ? textMessage : ''].filter(Boolean).join(' ; '),
+                                    {
+                                        pausedMainProducts: liveAvailCardapio?.pausedMainProducts || [],
+                                        pausedStepOptions: liveAvailCardapio?.pausedStepOptions || [],
+                                        pausedGroups: liveAvailCardapio?.pausedGroups || [],
+                                        operatorProhibitedItems: operatorProhibitedItemsForTurn
+                                    }
+                                );
+                                const pausedToolFields = matchedPausedForQuery.items.length > 0
+                                    ? {
+                                        indisponivel_agora_no_gastrofood: matchedPausedForQuery.names,
+                                        itens_ou_acompanhamentos_indisponiveis_relacionados: matchedPausedForQuery.items
+                                    }
+                                    : {};
+
+                                // 1. Busca semântica unificada (Produtos Pai + Subitens/Sabores/Acompanhamentos aninhados em cardapio_opcoes já filtrados ao vivo!)
                                 const catalogSearch = searchCatalogAndSubitems({
                                     produtos: activeProducts,
                                     grupos: activeGroups,
@@ -8863,6 +9186,7 @@ class AutomationWorker {
                                         origem: cache.origem,
                                         total_encontrados: 0,
                                         produtos: [],
+                                        ...pausedToolFields,
                                         cardapio_em_atualizacao: true,
                                         orientacao: "O cardápio digital está temporariamente sendo atualizado no sistema. NÃO realize novas chamadas de busca de ferramentas nesta mesma mensagem. Informe com gentileza ao cliente que o cardápio está em atualização e envie o link oficial do cardápio digital."
                                     };
@@ -8872,13 +9196,31 @@ class AutomationWorker {
                                         preco: computeProductMinDisplayPrice(p, passosMap.get(p.id) || []),
                                         categoria: gruposMap[p.grupo_id] || 'Geral'
                                     }));
-                                    functionResult = { 
-                                        origem: cache.origem,
-                                        total_encontrados: 0,
-                                        produtos: [],
-                                        produtos_destaque: destaques,
-                                        orientacao: "Nenhum produto nem subitem correspondente foi encontrado no cardápio para este termo. Responda ao cliente informando com educação que não dispomos dessa opção específica no momento e apresente alternativas reais."
-                                    };
+                                    if (matchedPausedForQuery.items.length > 0) {
+                                        const activeMealAlts = collectActiveAccompanimentSampleNames({
+                                            products: activeProducts,
+                                            passosMap,
+                                            limit: 10
+                                        });
+                                        functionResult = {
+                                            origem: cache.origem,
+                                            total_encontrados: 0,
+                                            produtos: [],
+                                            indisponivel_agora: true,
+                                            ...pausedToolFields,
+                                            ...(activeMealAlts.length > 0 ? { acompanhamentos_ativos_disponiveis_hoje: activeMealAlts } : {}),
+                                            produtos_destaque: destaques,
+                                            orientacao: `VERIFICADO AO VIVO NO GASTROFOOD: [${matchedPausedForQuery.names.join(', ')}] consta(m) como ESGOTADO(S)/PAUSADO(S) AGORA NO GASTROFOOD! É TERMINANTEMENTE PROIBIDO dizer "Temos sim" ou oferecer este(s) item(ns) com base na Base RAG ou histórico. Confirme imediatamente ao cliente com simpatia que infelizmente hoje estamos sem ${matchedPausedForQuery.names.join(' e ')}, e sugira apenas opções ativas${activeMealAlts.length > 0 ? ` (${activeMealAlts.join(', ')})` : ''}.`
+                                        };
+                                    } else {
+                                        functionResult = { 
+                                            origem: cache.origem,
+                                            total_encontrados: 0,
+                                            produtos: [],
+                                            produtos_destaque: destaques,
+                                            orientacao: "Nenhum produto nem subitem correspondente foi encontrado no cardápio para este termo. Responda ao cliente informando com educação que não dispomos dessa opção específica no momento e apresente alternativas reais."
+                                        };
+                                    }
                                 } else {
                                     const unavailableCatsNow = Array.isArray(liveGroupEval?.unavailableNow)
                                         ? liveGroupEval.unavailableNow.map(u => ({
@@ -8887,21 +9229,26 @@ class AutomationWorker {
                                             motivo: u.reason
                                         }))
                                         : [];
+                                    const pausedWarningPrefix = matchedPausedForQuery.names.length > 0
+                                        ? `🚫 ESGOTADO/PAUSADO AGORA NO GASTROFOOD: [${matchedPausedForQuery.names.join(', ')}] está(ão) INDISPONÍVEL(IS) hoje! JAMAIS diga que temos esses itens; ofereça apenas as opções ativas retornadas abaixo. `
+                                        : '';
                                     functionResult = { 
                                         origem: cache.origem,
                                         total_encontrados: formattedProducts.length,
                                         ...(livePriceVerifiedAt ? { precos_verificados_ao_vivo_em: livePriceVerifiedAt, fonte_precos: 'GastroFood BnProduto ao vivo' } : {}),
                                         ...(unavailableCatsNow.length > 0 ? { categorias_encerradas_ou_pausadas_agora: unavailableCatsNow } : {}),
+                                        ...pausedToolFields,
                                         encontrados_como_sabores_ou_adicionais: catalogSearch.encontrados_como_sabores_ou_adicionais,
                                         produtos: formattedProducts,
-                                        orientacao_uso: (formattedProducts.some(fp => fp.em_promocao === true)
+                                        orientacao_uso: pausedWarningPrefix +
+                                            (formattedProducts.some(fp => fp.em_promocao === true)
                                             ? "PROMOÇÃO ATIVA: produtos com 'em_promocao: true' devem ser apresentados como 'De R$ <preco_original> por R$ <preco_promocional>' e cobrados pelo preço promocional. "
                                             : "") +
                                             (formattedProducts.some(fp => fp.categoria_disponivel_agora === false)
                                             ? "ATENÇÃO CRÍTICA: Produtos com 'categoria_disponivel_agora: false' pertencem a uma categoria cujo turno JÁ ENCERROU ou está PAUSADA na cozinha agora! NÃO ofereça nem monte pedido desses itens; informe o horário da categoria ('horario_categoria') e sugira imediatamente itens com 'categoria_disponivel_agora: true'. "
                                             : "") +
                                             (catalogSearch.encontrados_como_sabores_ou_adicionais.length > 0
-                                                ? "IMPORTANTE: Se o cliente pediu um sabor/item aninhado (ex: Coca-Cola, Guaraná, Purê), ele está disponível dentro dos Produtos Pai listados em 'encontrados_como_sabores_ou_adicionais' e 'subitens_correspondentes'. Chame 'Consultar_adicionais_produto' no produto pai escolhido para confirmar as regras exatas!"
+                                                ? "IMPORTANTE: Se o cliente pediu um sabor/item aninhado (ex: Coca-Cola, Guaraná), ele está disponível dentro dos Produtos Pai listados em 'encontrados_como_sabores_ou_adicionais' e 'subitens_correspondentes'. Chame 'Consultar_adicionais_produto' no produto pai escolhido para confirmar as regras exatas!"
                                                 : "Se o produto possuir 'possui_passos: true', chame 'Consultar_adicionais_produto' antes de fechar o preço ou confirmar que não há adicionais.")
                                     };
                                 }
@@ -8948,7 +9295,7 @@ class AutomationWorker {
                             }
                         }
                         else if (call.name === "Consultar_adicionais_produto") {
-                            const nomeProduto = String(call.args.nome_produto || '').trim();
+                            const nomeProduto = String(call.args.nome_produto || call.args.termo_busca || call.args.acompanhamento || '').trim();
                             const produtoIdArg = String(call.args.produto_id || '').trim();
                             if (!nomeProduto && !produtoIdArg) {
                                 functionResult = { erro: "O nome_produto ou produto_id é obrigatório para consultar os adicionais." };
@@ -8960,12 +9307,22 @@ class AutomationWorker {
                                     if (!(cache.adicionais instanceof Map) || cache.adicionais.size === 0) {
                                         cache.adicionais = await loadTenantPassosMap(tenantId, { db: dbClient });
                                     }
+                                    const addonAvailChallenge = inboundQuestionsAvailability || isCustomerAvailabilityChallenge(nomeProduto);
+                                    const radarAdicionais = await evaluateTurnLiveCatalogAvailability({
+                                        forceRefresh: addonAvailChallenge,
+                                        cache
+                                    });
+                                    const liveAvailAddon = radarAdicionais.liveAvail;
                                     const productsList = cache.produtos || [];
-                                    const passosMap = cache.adicionais instanceof Map ? cache.adicionais : new Map();
+                                    const passosMap = radarAdicionais.effectivePassosMap instanceof Map
+                                        ? radarAdicionais.effectivePassosMap
+                                        : (cache.adicionais instanceof Map ? cache.adicionais : new Map());
 
                                     let produto = null;
+                                    let bestProdMatchScore = 0;
                                     if (produtoIdArg) {
                                         produto = productsList.find(p => p.id === produtoIdArg || p.codigo === produtoIdArg);
+                                        if (produto) bestProdMatchScore = 1000;
                                     }
                                     if (!produto && nomeProduto) {
                                         const qNorm = normalizeSearchText(nomeProduto);
@@ -8984,10 +9341,87 @@ class AutomationWorker {
                                             .filter(x => x.s > 0)
                                             .sort((a, b) => b.s - a.s);
                                         produto = scored[0]?.p || null;
+                                        bestProdMatchScore = scored[0]?.s || 0;
                                     }
 
-                                    if (!produto) {
-                                        functionResult = { erro: `Produto "${nomeProduto || produtoIdArg}" não localizado no cardápio.` };
+                                    const directPausedOptionMatch = (!produtoIdArg && nomeProduto)
+                                        ? matchPausedCatalogItemsByQuery(nomeProduto, {
+                                            pausedMainProducts: [],
+                                            pausedStepOptions: liveAvailAddon?.pausedStepOptions || [],
+                                            pausedGroups: [],
+                                            operatorProhibitedItems: operatorProhibitedItemsForTurn
+                                        })
+                                        : { names: [], items: [], optionsOnly: [] };
+
+                                    const inboundPausedOptionMatch = inboundQuestionsAvailability
+                                        ? matchPausedCatalogItemsByQuery(textMessage, {
+                                            pausedMainProducts: liveAvailAddon?.pausedMainProducts || [],
+                                            pausedStepOptions: liveAvailAddon?.pausedStepOptions || [],
+                                            pausedGroups: liveAvailAddon?.pausedGroups || [],
+                                            operatorProhibitedItems: operatorProhibitedItemsForTurn
+                                        })
+                                        : { names: [], items: [] };
+
+                                    // Suporte direto a busca por nome de acompanhamento (ex: Meire 13:25 "Hj não tem arroz com brócolis nem purê?" antes de escolher prato!)
+                                    if ((!produto || bestProdMatchScore < 850) && directPausedOptionMatch.optionsOnly.length > 0) {
+                                        const combinedNames = [...new Set([
+                                            ...directPausedOptionMatch.names,
+                                            ...inboundPausedOptionMatch.names
+                                        ])];
+                                        const combinedItems = [
+                                            ...directPausedOptionMatch.items,
+                                            ...inboundPausedOptionMatch.items.filter(
+                                                (it) => !directPausedOptionMatch.items.some((d) => normalizeSearchText(d.nome) === normalizeSearchText(it.nome))
+                                            )
+                                        ];
+                                        const activeMealSides = collectActiveAccompanimentSampleNames({
+                                            products: productsList,
+                                            passosMap,
+                                            limit: 10
+                                        });
+                                        functionResult = {
+                                            consulta_acompanhamento_direta: true,
+                                            termo_consultado: nomeProduto,
+                                            disponivel: false,
+                                            indisponivel_agora: true,
+                                            indisponivel_agora_no_gastrofood: combinedNames,
+                                            itens_ou_acompanhamentos_indisponiveis_relacionados: combinedItems,
+                                            ...(activeMealSides.length > 0 ? { acompanhamentos_ativos_disponiveis_hoje: activeMealSides } : {}),
+                                            orientacao: `VERIFICADO AO VIVO NO GASTROFOOD: O(s) acompanhamento(s)/item(ns) [${combinedNames.join(', ')}] consta(m) como ESGOTADO(S)/PAUSADO(S) AGORA no sistema GastroFood (indisponivel_agora: true)! É TERMINANTEMENTE PROIBIDO dizer "Temos sim" ou oferecer este(s) item(ns). Confirme imediatamente ao cliente com simpatia que infelizmente hoje estamos sem ${combinedNames.join(' e ')}, e apresente apenas acompanhamentos ativos${activeMealSides.length > 0 ? `: ${activeMealSides.join(', ')}` : ''}.`
+                                        };
+                                    } else if (!produto) {
+                                        const directActiveMatches = nomeProduto
+                                            ? findActiveStepOptionMatchesByQuery(nomeProduto, { products: productsList, passosMap })
+                                            : [];
+                                        if (directActiveMatches.length > 0) {
+                                            functionResult = {
+                                                consulta_acompanhamento_direta: true,
+                                                termo_consultado: nomeProduto,
+                                                disponivel: true,
+                                                indisponivel_agora: false,
+                                                opcoes_ativas_encontradas: directActiveMatches,
+                                                ...(inboundPausedOptionMatch.names.length > 0
+                                                    ? {
+                                                        indisponivel_agora_no_gastrofood: inboundPausedOptionMatch.names,
+                                                        itens_ou_acompanhamentos_indisponiveis_relacionados: inboundPausedOptionMatch.items
+                                                    }
+                                                    : {}),
+                                                orientacao: inboundPausedOptionMatch.names.length > 0
+                                                    ? `O acompanhamento "${directActiveMatches[0].nome}" está DISPONÍVEL hoje, porém ATENÇÃO: [${inboundPausedOptionMatch.names.join(', ')}] está(ão) ESGOTADO(S)/PAUSADO(S) AGORA no GastroFood!`
+                                                    : `O acompanhamento/opcional "${directActiveMatches[0].nome}" está DISPONÍVEL hoje nos produtos listados em 'opcoes_ativas_encontradas'.`
+                                            };
+                                        } else {
+                                            functionResult = {
+                                                erro: `Produto "${nomeProduto || produtoIdArg}" não localizado no cardápio.`,
+                                                ...(inboundPausedOptionMatch.names.length > 0
+                                                    ? {
+                                                        indisponivel_agora: true,
+                                                        indisponivel_agora_no_gastrofood: inboundPausedOptionMatch.names,
+                                                        itens_ou_acompanhamentos_indisponiveis_relacionados: inboundPausedOptionMatch.items
+                                                    }
+                                                    : {})
+                                            };
+                                        }
                                     } else {
                                         const wantsLiveAddonPrice = call.args?.verificar_preco_ao_vivo === true || String(call.args?.verificar_preco_ao_vivo || '').toLowerCase() === 'true';
                                         let addonLiveVerifiedAt = null;
@@ -9049,6 +9483,9 @@ class AutomationWorker {
                                                     opcoes: opMap.get(ps.id) || [],
                                                     _inactiveOpcoes: inactiveOpMap.get(ps.id) || []
                                                 }));
+                                                if (cache.adicionais instanceof Map) {
+                                                    cache.adicionais.set(produto.id, passosAtivos);
+                                                }
                                                 passosMap.set(produto.id, passosAtivos);
                                             } else if (!hasDummyConfirmedNoSteps && companySettings?.cardapio_json_url) {
                                                 // FALLBACK JUST-IN-TIME NA API GASTROFOOD (ProdutoComPassos)
@@ -9061,7 +9498,7 @@ class AutomationWorker {
                                             console.log(`[AutomationWorker - Adicionais] Cache HIT para adicionais do produto ${produto.name} (${produto.id}): ${passosAtivos.length} passos.`);
                                         }
 
-                                        // Validação de disponibilidade em tempo real dos complementos (produto_opcao_id) + produto pai via ValidateProductsByDisponibility (cache 90s)
+                                        // Validação de disponibilidade em tempo real dos complementos (produto_opcao_id) + produto pai via ValidateProductsByDisponibility (cache 60s)
                                         const customStepFetch =
                                             AutomationWorker._testStepDisponibilityFetchImpl ||
                                             companySettings?._stepDisponibilityFetchImpl ||
@@ -9083,7 +9520,7 @@ class AutomationWorker {
                                                     storeId: companySettings?.gfood_store_id || '',
                                                     companySettings,
                                                     productIds: targetUuids,
-                                                    ttlMs: 90_000,
+                                                    ttlMs: 60_000,
                                                     fetchImpl: customStepFetch || globalThis.fetch
                                                 });
 
@@ -9091,6 +9528,7 @@ class AutomationWorker {
                                                     const cleanParentUuid = cleanGastrofoodUuid(String(produto.id || '').split('_')[0]);
                                                     if (cleanParentUuid && !disponibility.availableSet.has(cleanParentUuid)) {
                                                         produto.ativo = false;
+                                                        produto._pausedByLiveDisponibility = true;
                                                         if (disponibility.fromLiveApi && tenantId) {
                                                             Promise.resolve(
                                                                 dbClient
@@ -9104,7 +9542,7 @@ class AutomationWorker {
                                                         const stepFilterRes = applyLiveDisponibilityToProductSteps(
                                                             passosAtivos,
                                                             disponibility.availableSet,
-                                                            { mutate: true }
+                                                            { mutate: true, restoreReactivated: Boolean(disponibility.fromLiveApi) }
                                                         );
                                                         passosAtivos = stepFilterRes.steps;
                                                         passosMap.set(produto.id, passosAtivos);
@@ -9151,13 +9589,60 @@ class AutomationWorker {
                                             }
                                         }
 
+                                        // Aplica filtro de itens proibidos pelo operador na conversa atual (sem mutar cache global)
+                                        if (operatorProhibitedItemsForTurn.length > 0 && Array.isArray(passosAtivos) && passosAtivos.length > 0) {
+                                            passosAtivos = passosAtivos.map((st) => {
+                                                const kept = [];
+                                                const inact = Array.isArray(st._inactiveOpcoes) ? [...st._inactiveOpcoes] : [];
+                                                for (const opt of (st.opcoes || [])) {
+                                                    if (isItemProhibitedByOperator(opt?.descricao, operatorProhibitedItemsForTurn)) {
+                                                        inact.push({ ...opt, ativo: false, _blockedByOperator: true });
+                                                    } else {
+                                                        kept.push(opt);
+                                                    }
+                                                }
+                                                return { ...st, opcoes: kept, _inactiveOpcoes: inact };
+                                            });
+                                        }
+
+                                        const pausedNamesOnThisDish = [];
+                                        const seenPausedDishOpt = new Set();
+                                        for (const st of (Array.isArray(passosAtivos) ? passosAtivos : [])) {
+                                            for (const inactOpt of (st?._inactiveOpcoes || [])) {
+                                                const dName = String(inactOpt?.descricao || '').trim();
+                                                const dNorm = normalizeSearchText(dName);
+                                                if (dName && !seenPausedDishOpt.has(dNorm)) {
+                                                    seenPausedDishOpt.add(dNorm);
+                                                    pausedNamesOnThisDish.push(dName);
+                                                }
+                                            }
+                                        }
+                                        for (const opProhib of operatorProhibitedItemsForTurn) {
+                                            const pNorm = normalizeSearchText(opProhib);
+                                            if (opProhib && !seenPausedDishOpt.has(pNorm)) {
+                                                seenPausedDishOpt.add(pNorm);
+                                                pausedNamesOnThisDish.push(opProhib);
+                                            }
+                                        }
+
                                         const parentGrp = (cache.grupos || []).find(g => String(g.id) === String(produto.grupo_id)) || null;
-                                        if (!shouldKeepCatalogProduct(produto, passosAtivos, parentGrp)) {
+                                        const parentGrpUuid = cleanGastrofoodUuid(produto.grupo_id || '');
+                                        const parentGroupPausedLive = Boolean(
+                                            parentGrpUuid &&
+                                            liveAvailAddon &&
+                                            !liveAvailAddon.groupDegraded &&
+                                            liveAvailAddon.checkedGroupSet?.has(parentGrpUuid) &&
+                                            !liveAvailAddon.availableGroupSet.has(parentGrpUuid)
+                                        );
+                                        const parentProdBlockedByOperator = isItemProhibitedByOperator(produto.name, operatorProhibitedItemsForTurn);
+
+                                        if (!shouldKeepCatalogProduct(produto, passosAtivos, parentGrp) || parentGroupPausedLive || parentProdBlockedByOperator) {
                                             functionResult = {
                                                 produto_id: produto.id,
                                                 codigo: produto.codigo || '',
                                                 produto_nome: produto.name,
                                                 disponivel: false,
+                                                indisponivel_agora: true,
                                                 produto_indisponivel: true,
                                                 orientacao: `ATENÇÃO: O produto "${produto.name}" está PAUSADO ou INDISPONÍVEL para delivery no GastroFood neste momento. NÃO ofereça nem adicione este produto ao pedido; informe cordialmente o cliente e sugira alternativas ativas do cardápio.`
                                             };
@@ -9178,7 +9663,19 @@ class AutomationWorker {
                                                 ...buildPromoPriceFields(),
                                                 disponivel: true,
                                                 produto_nome: produto.name,
-                                                passos_adicionais: formatted.passos
+                                                passos_adicionais: formatted.passos,
+                                                ...(pausedNamesOnThisDish.length > 0
+                                                    ? {
+                                                        opcoes_indisponiveis_pausadas_agora: pausedNamesOnThisDish,
+                                                        alerta_opcoes_indisponiveis: `🚫 ATENÇÃO: Os seguintes acompanhamentos/opcionais deste prato estão ESGOTADOS/PAUSADOS AGORA no GastroFood e JAMAIS podem ser oferecidos nem incluídos no pedido (mesmo que constem no RAG): ${pausedNamesOnThisDish.join(', ')}. Ofereça APENAS os itens presentes em 'passos_adicionais'.`
+                                                    }
+                                                    : {}),
+                                                ...(inboundPausedOptionMatch.names.length > 0
+                                                    ? {
+                                                        acompanhamento_perguntado_indisponivel_agora: true,
+                                                        indisponivel_agora_no_gastrofood: inboundPausedOptionMatch.names
+                                                    }
+                                                    : {})
                                             };
                                         }
                                     }
@@ -9474,6 +9971,26 @@ class AutomationWorker {
 
             // Executa com Function Calling Loop (role: 'model' + role: 'user' para functionResponse)
             let ragHallucinationRetryCount = 0;
+            let pausedCatalogGuardRetryCount = 0;
+            const collectActiveCatalogNamesForGuard = () => {
+                const prods = Array.isArray(turnCatalogCacheRef?.produtos)
+                    ? turnCatalogCacheRef.produtos.filter((p) => p && p.ativo !== false).map((p) => p.name).filter(Boolean)
+                    : [];
+                const opts = [];
+                if (turnCatalogCacheRef?.adicionais instanceof Map) {
+                    for (const steps of turnCatalogCacheRef.adicionais.values()) {
+                        for (const st of (Array.isArray(steps) ? steps : [])) {
+                            for (const o of (st?.opcoes || [])) {
+                                if (o?.ativo !== false && o?.descricao) opts.push(o.descricao);
+                            }
+                        }
+                    }
+                }
+                return {
+                    activeProductNames: prods,
+                    activeOptionNames: [...new Set(opts)]
+                };
+            };
             while (keepLooping && loopCount < MAX_LOOPS) {
                 loopCount++;
                 try {
@@ -9587,6 +10104,56 @@ class AutomationWorker {
                                 conversationContents.push({
                                     role: 'user',
                                     parts: [{ text: ragAuditCheck.correctionDirective }]
+                                });
+                                continue;
+                            }
+                        }
+                        const orderAlreadyLaunchedInTurn = toolExecutionHistory.some(
+                            (t) => t.toolName === 'Enviar_pedido_gastrofood' && t.result?.sucesso === true
+                        );
+                        if (
+                            finalResponseText &&
+                            !orderAlreadyLaunchedInTurn &&
+                            pausedCatalogGuardRetryCount < 1 &&
+                            loopCount < MAX_LOOPS &&
+                            !isCourierOperationalMode &&
+                            !domainCaps.isExplicitNonFoodCategory &&
+                            !domainCaps.allowTotemProTools &&
+                            (turnLiveCatalogAvailability || operatorProhibitedItemsForTurn.length > 0)
+                        ) {
+                            const { activeProductNames, activeOptionNames } = collectActiveCatalogNamesForGuard();
+                            const pausedLeak = inspectResponseForPausedCatalogLeak({
+                                responseText: finalResponseText,
+                                inboundText: textMessage,
+                                pausedMainProducts: turnLiveCatalogAvailability?.pausedMainProducts || [],
+                                pausedStepOptions: turnLiveCatalogAvailability?.pausedStepOptions || [],
+                                operatorProhibitedItems: operatorProhibitedItemsForTurn,
+                                activeProductNames,
+                                activeOptionNames
+                            });
+                            if (!pausedLeak.ok && pausedLeak.leakedItems.length > 0) {
+                                pausedCatalogGuardRetryCount += 1;
+                                const activeAltsHint = collectActiveAccompanimentSampleNames({
+                                    products: turnCatalogCacheRef?.produtos || [],
+                                    passosMap: turnCatalogCacheRef?.adicionais instanceof Map ? turnCatalogCacheRef.adicionais : null,
+                                    limit: 10
+                                });
+                                console.warn(`[AutomationWorker - AntiPausedItemGuard] Item pausado/proibido interceptado antes do envio (conversa ${conversationId}): ${pausedLeak.leakedItems.join(', ')}`);
+                                conversationContents.push({
+                                    role: 'model',
+                                    parts: candidateParts.length > 0 ? candidateParts : [{ text: finalResponseText }]
+                                });
+                                conversationContents.push({
+                                    role: 'user',
+                                    parts: [{
+                                        text:
+                                            `[BLOQUEIO SOBERANO DO RADAR AO VIVO GASTROFOOD — ITEM PAUSADO/INDISPONÍVEL DETECTADO NA SUA RESPOSTA]:\n` +
+                                            `Sua resposta anterior ofereceu, confirmou disponibilidade ou incluiu no Resumo do Pedido o(s) seguinte(s) item(ns) que estão ESGOTADOS/PAUSADOS AGORA no GastroFood (ou bloqueados pelo operador): **${pausedLeak.leakedItems.join(', ')}**.\n` +
+                                            `REESCREVA SUA RESPOSTA IMEDIATAMENTE CUMPRINDO ESTAS REGRAS INEGOCIÁVEIS:\n` +
+                                            `1) É TERMINANTEMENTE PROIBIDO dizer "Temos sim", sugerir como opção ou manter ${pausedLeak.leakedItems.join(', ')} em qualquer Resumo do Pedido!\n` +
+                                            `2) Informe com simpatia e transparência que infelizmente ${pausedLeak.leakedItems.join(' / ')} está indisponível/esgotado hoje no sistema.\n` +
+                                            `3) Ofereça ou peça para o cliente escolher APENAS entre opções ativas confirmadas${activeAltsHint.length > 0 ? ` (${activeAltsHint.join(', ')})` : ''} antes de fechar o resumo!`
+                                    }]
                                 });
                                 continue;
                             }
@@ -9971,6 +10538,49 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     } else {
                         handledAmbiguousCardClarification = true;
                     }
+                }
+            }
+
+            // Firewall Determinístico Pós-Geração contra Vazamento de Item Pausado/Proibido no Resumo do Pedido ou Afirmação Falsa ("Temos sim")
+            const orderSucceededThisTurnForGuard = toolExecutionHistory.some(
+                (t) => t.toolName === 'Enviar_pedido_gastrofood' && t.result?.sucesso === true
+            );
+            if (
+                finalResponseText &&
+                !orderSucceededThisTurnForGuard &&
+                !usedContingencyFallback &&
+                !isCourierOperationalMode &&
+                !domainCaps.isExplicitNonFoodCategory &&
+                !domainCaps.allowTotemProTools &&
+                (turnLiveCatalogAvailability || operatorProhibitedItemsForTurn.length > 0)
+            ) {
+                const { activeProductNames: postActiveProds, activeOptionNames: postActiveOpts } = collectActiveCatalogNamesForGuard();
+                const postPausedLeak = inspectResponseForPausedCatalogLeak({
+                    responseText: finalResponseText,
+                    inboundText: textMessage,
+                    pausedMainProducts: turnLiveCatalogAvailability?.pausedMainProducts || [],
+                    pausedStepOptions: turnLiveCatalogAvailability?.pausedStepOptions || [],
+                    operatorProhibitedItems: operatorProhibitedItemsForTurn,
+                    activeProductNames: postActiveProds,
+                    activeOptionNames: postActiveOpts
+                });
+                if (
+                    !postPausedLeak.ok &&
+                    postPausedLeak.leakedItems.length > 0 &&
+                    (postPausedLeak.inOrderSummary || postPausedLeak.isAvailabilityClaim || pausedCatalogGuardRetryCount > 0)
+                ) {
+                    const activeAltsFinal = collectActiveAccompanimentSampleNames({
+                        products: turnCatalogCacheRef?.produtos || [],
+                        passosMap: turnCatalogCacheRef?.adicionais instanceof Map ? turnCatalogCacheRef.adicionais : null,
+                        limit: 8
+                    });
+                    console.warn(`[AutomationWorker - AntiPausedItemGuard] Reescrita determinística acionada na conversa ${conversationId} para bloquear itens pausados/proibidos: ${postPausedLeak.leakedItems.join(', ')}`);
+                    finalResponseText = buildDeterministicPausedItemRewrite({
+                        leakedItems: postPausedLeak.leakedItems,
+                        inOrderSummary: postPausedLeak.inOrderSummary,
+                        clientFirstName: clientFirstNameForGuard,
+                        activeAlternatives: activeAltsFinal
+                    });
                 }
             }
 
