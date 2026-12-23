@@ -364,7 +364,21 @@ export function buildCustomerProfileFromSources({
                 chatPickupSignals++;
             }
 
-            if (/\bpix\b/.test(norm)) bumpPayment('Pix');
+            if (/\b(cartao\s+de\s+credito|no\s+credito|^credito$|ser\s+credito|pagar\s+(?:no\s+|com\s+)?credito|pagamento\s+(?:no\s+|em\s+)?credito|\bcredito\b)\b/.test(norm)) {
+                bumpPayment('Cartão de Crédito');
+            }
+            if (/\b(cartao\s+de\s+debito|no\s+debito|^debito$|ser\s+debito|pagar\s+(?:no\s+|com\s+)?debito|pagamento\s+(?:no\s+|em\s+)?debito|\bdebito\b)\b/.test(norm)) {
+                bumpPayment('Cartão de Débito');
+            }
+            if (/\b(dinheiro|especie|troco\s+p(?:ara|ra))\b/.test(norm)) {
+                bumpPayment('Dinheiro');
+            }
+            if (
+                /\bpix\b/.test(norm) &&
+                !/\b(nao\s+(?:vai\s+ser\s+|quero\s+|consigo\s+)?pix|mudar\s+(?:de\s+|o\s+)?pix|trocar\s+(?:de\s+|o\s+)?pix)\b/.test(norm)
+            ) {
+                bumpPayment('Pix');
+            }
             const portariaMatch = txt.match(/([^\n.?!]*\b(?:deixar na portaria|entregar na portaria|portaria|interfone\s*\w+)[^\n.?!]*)/i);
             if (portariaMatch && portariaMatch[1]) {
                 deliveryNotesSet.add(portariaMatch[1].trim());
@@ -398,6 +412,9 @@ export function buildCustomerProfileFromSources({
                 orderPayLabel = fp;
             }
             paymentSum += Number(p?.Valor || 0) || 0;
+        }
+        if (orderPayLabel && orderPayLabel.toUpperCase() === 'DINHEIRO' && paymentSum > 0) {
+            bumpPayment('Dinheiro');
         }
 
         const orderTotal = Number((paymentSum > 0 ? paymentSum : Number(o.Total || o.VrTotal || o.SubTotal || 0)).toFixed(2));
@@ -467,7 +484,7 @@ export function buildCustomerProfileFromSources({
             notes: orderNotes.join(' | '),
             total: orderTotal,
             fulfillment: mod === 2 ? 'pickup' : 'delivery',
-            payment_method: orderPayLabel || 'Pix',
+            payment_method: orderPayLabel || '',
             address_summary: addrSummary
         });
     }
@@ -792,7 +809,9 @@ export function buildCustomerProfilePromptSection(contactInfo = {}) {
         lines.push(`- Observação Habitual de Entrega: "${profile.delivery_instructions}" (mantenha nas observações se o cliente confirmar entrega no mesmo local).`);
     }
     if (profile.preferred_payment) {
-        lines.push(`- Forma de Pagamento Habitual: ${profile.preferred_payment}.`);
+        lines.push(
+            `- Forma de Pagamento Habitual: ${profile.preferred_payment} (apenas histórico informativo — PROIBIDO pré-selecionar ou assumir no resumo sem perguntar a forma de pagamento no atendimento atual).`
+        );
     }
     if (Array.isArray(profile.favorite_items) && profile.favorite_items.length > 0) {
         lines.push(`- Pratos Mais Pedidos pelo Cliente: ${profile.favorite_items.join(' | ')}.`);
@@ -803,7 +822,10 @@ export function buildCustomerProfilePromptSection(contactInfo = {}) {
     if (Array.isArray(profile.recent_orders) && profile.recent_orders.length > 0) {
         const recentBrief = profile.recent_orders
             .slice(0, 3)
-            .map((o) => `#${o.order_number || '?'} (${String(o.date || '').slice(0, 10)}): ${o.items_summary} — R$ ${Number(o.total || 0).toFixed(2).replace('.', ',')}`)
+            .map((o) => {
+                const pendingTag = o.payment_pending_pix === true ? ' [PIX PENDENTE NÃO PAGO]' : '';
+                return `#${o.order_number || '?'} (${String(o.date || '').slice(0, 10)})${pendingTag}: ${o.items_summary} — R$ ${Number(o.total || 0).toFixed(2).replace('.', ',')}`;
+            })
             .join(' ; ');
         lines.push(`- Últimos Pedidos Registrados: ${recentBrief}`);
     }
@@ -825,6 +847,8 @@ export function buildCustomerProfilePromptSection(contactInfo = {}) {
 
     return lines.join('\n') + '\n';
 }
+
+export const formatCustomerProfileForPrompt = buildCustomerProfilePromptSection;
 
 function parseBrlCurrencyAmounts(text = '') {
     const amounts = [];
@@ -1362,6 +1386,8 @@ export async function recordOrderInCustomerProfile({
     computedTotal = 0,
     companySettings = {},
     token = '',
+    isPendingUnpaidPix = false,
+    orderStatus = null,
     fetchImpl = fetch
 } = {}) {
     if (!supabase || !contactInfo?.id) return null;
@@ -1435,6 +1461,17 @@ export async function recordOrderInCustomerProfile({
         ? `${toTitleCasePtBr(addr.Logradouro)}${addr.Numero ? `, ${addr.Numero}` : ''}${addr.Ap ? ` (Ap ${addr.Ap})` : ''}${addr.Bairro ? ` - ${toTitleCasePtBr(addr.Bairro)}` : ''}`
         : '';
 
+    const rawPagto = String(jsOrder.pagto || '').trim();
+    const effectiveOrderStatus =
+        orderStatus !== null && orderStatus !== undefined && orderStatus !== ''
+            ? Number(orderStatus)
+            : (resData?.Status !== undefined && resData?.Status !== null ? Number(resData.Status) : null);
+    const pendingUnpaidPixFlag = Boolean(
+        isPendingUnpaidPix === true ||
+        (/^pix\s+online$/i.test(rawPagto) && effectiveOrderStatus === 1)
+    );
+    const normalizedEntryPayment = rawPagto ? rawPagto.replace(/^Pix Online$/i, 'Pix') : '';
+
     const newOrderEntry = {
         order_number: cdPedido || 'Novo',
         order_id: pedidoId,
@@ -1443,7 +1480,8 @@ export async function recordOrderInCustomerProfile({
         notes: notesList.join(' | '),
         total: Number(computedTotal || jsOrder.received || jsOrder.subTotal || 0),
         fulfillment: moduleNum === 2 ? 'pickup' : 'delivery',
-        payment_method: String(jsOrder.pagto || 'Pix').replace('Pix Online', 'Pix'),
+        payment_method: normalizedEntryPayment,
+        ...(pendingUnpaidPixFlag ? { payment_pending_pix: true } : {}),
         address_summary: addrSummary
     };
 
@@ -1476,7 +1514,9 @@ export async function recordOrderInCustomerProfile({
         preferred_payment:
             prev.preferred_payment_source === 'manual'
                 ? prev.preferred_payment
-                : newOrderEntry.payment_method,
+                : (pendingUnpaidPixFlag || !normalizedEntryPayment
+                    ? (prev.preferred_payment || '')
+                    : normalizedEntryPayment),
         delivery_instructions:
             prev.delivery_instructions_source === 'manual'
                 ? prev.delivery_instructions
@@ -1511,4 +1551,138 @@ export async function recordOrderInCustomerProfile({
     }
 
     return updatedProfile;
+}
+
+/**
+ * Atualiza a forma de pagamento (e número/ID quando substituído via Tier 2) de um pedido em
+ * `contacts.customer_profile.recent_orders`, limpando a flag `payment_pending_pix`.
+ */
+export async function updateOrderPaymentInCustomerProfile({
+    supabaseClient = undefined,
+    supabase = undefined,
+    tenantId = null,
+    contactId = null,
+    contactInfo = null,
+    oldOrderId = null,
+    oldOrderNumber = null,
+    newOrderId = null,
+    newOrderNumber = null,
+    newPaymentMethod = ''
+} = {}) {
+    let sb = supabaseClient !== undefined ? supabaseClient : supabase;
+    if (sb === undefined) {
+        try {
+            const mod = await import('../supabase.js');
+            sb = mod.supabase || null;
+        } catch {
+            sb = null;
+        }
+    }
+
+    const resolvedContactId = contactId || contactInfo?.id || null;
+    if (!resolvedContactId && !contactInfo) {
+        return { ok: false, updated: false, customerProfile: null };
+    }
+
+    let baseProfile =
+        contactInfo?.customer_profile && typeof contactInfo.customer_profile === 'object'
+            ? contactInfo.customer_profile
+            : null;
+
+    if (sb && typeof sb.from === 'function' && resolvedContactId) {
+        try {
+            let query = sb.from('contacts').select('id, tenant_id, customer_profile').eq('id', resolvedContactId);
+            if (tenantId && typeof query.eq === 'function') {
+                query = query.eq('tenant_id', tenantId);
+            }
+            const { data: row } = typeof query.maybeSingle === 'function' ? await query.maybeSingle() : await query;
+            if (row?.customer_profile && typeof row.customer_profile === 'object') {
+                baseProfile = row.customer_profile;
+            }
+        } catch {
+            // Usa customer_profile em memória caso consulta falhe
+        }
+    }
+
+    if (!baseProfile || typeof baseProfile !== 'object') {
+        baseProfile = {};
+    }
+
+    const cleanOldId = cleanGastrofoodUuid(oldOrderId || '');
+    const cleanOldNum = String(oldOrderNumber || '').replace(/^#/, '').trim();
+    const cleanNewId = cleanGastrofoodUuid(newOrderId || oldOrderId || '');
+    const cleanNewNum = String(newOrderNumber || oldOrderNumber || '').replace(/^#/, '').trim();
+    const cleanPayment = String(newPaymentMethod || '').trim();
+
+    const prevRecent = Array.isArray(baseProfile.recent_orders) ? baseProfile.recent_orders : [];
+    let matchedAny = false;
+
+    const updatedRecentRaw = prevRecent.map((entry) => {
+        if (!entry || typeof entry !== 'object') return entry;
+        const entryId = cleanGastrofoodUuid(entry.order_id || '');
+        const entryNum = String(entry.order_number || '').replace(/^#/, '').trim();
+
+        const idMatches = Boolean(cleanOldId && entryId && cleanOldId === entryId);
+        const numMatches = Boolean(cleanOldNum && entryNum && cleanOldNum === entryNum);
+
+        if (!idMatches && !numMatches) {
+            return entry;
+        }
+
+        matchedAny = true;
+        const nextEntry = {
+            ...entry,
+            ...(cleanNewId ? { order_id: cleanNewId } : {}),
+            ...(cleanNewNum ? { order_number: cleanNewNum } : {}),
+            ...(cleanPayment ? { payment_method: cleanPayment } : {}),
+            ...(cleanOldNum && cleanNewNum && cleanOldNum !== cleanNewNum
+                ? { converted_from_order_number: cleanOldNum }
+                : {})
+        };
+        delete nextEntry.payment_pending_pix;
+        return nextEntry;
+    });
+
+    // Deduplica caso o novo número/UUID já estivesse presente na lista
+    const seenKeys = new Set();
+    const dedupedRecent = [];
+    for (const item of updatedRecentRaw) {
+        if (!item || typeof item !== 'object') continue;
+        const kId = cleanGastrofoodUuid(item.order_id || '');
+        const kNum = String(item.order_number || '').replace(/^#/, '').trim();
+        const dedupKey = kId ? `id:${kId}` : (kNum ? `num:${kNum}` : '');
+        if (dedupKey && seenKeys.has(dedupKey)) continue;
+        if (dedupKey) seenKeys.add(dedupKey);
+        dedupedRecent.push(item);
+    }
+
+    const updatedProfile = {
+        ...baseProfile,
+        ...(baseProfile.preferred_payment_source !== 'manual' && cleanPayment
+            ? { preferred_payment: cleanPayment }
+            : {}),
+        recent_orders: dedupedRecent.slice(0, 10),
+        last_synced_at: new Date().toISOString()
+    };
+
+    if (contactInfo && typeof contactInfo === 'object') {
+        contactInfo.customer_profile = updatedProfile;
+    }
+
+    if (sb && typeof sb.from === 'function' && resolvedContactId) {
+        try {
+            await sb
+                .from('contacts')
+                .update({ customer_profile: updatedProfile })
+                .eq('id', resolvedContactId);
+        } catch (err) {
+            console.warn('[CustomerProfileMemory] Aviso ao atualizar pagamento convertido em contacts:', err?.message || err);
+        }
+    }
+
+    return {
+        ok: true,
+        updated: matchedAny,
+        customerProfile: updatedProfile
+    };
 }

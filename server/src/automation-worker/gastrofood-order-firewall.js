@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
 import StructuredLogger, { SUBSYSTEMS } from '../telemetry/StructuredLogger.js';
+import {
+    normalizeGastrofoodPaymentMethod,
+    sanitizeOfficialGastrofoodFinalizePayload
+} from './gastrofood-menu-helper.js';
+
+export { normalizeGastrofoodPaymentMethod };
 
 const DEFAULT_GASTROFOOD_TOKEN = 'Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpYXQiOjE1OTgyNzA4NTksImV4cCI6MTg5MzQxMzI1OX0.mhHkRKeJgvfHmKDe4cZFKLAJKUBVplIlB5GJVBMkjQw';
 const BASE_USUARIO_URL = 'https://service.xpointsolucoes.com.br:8443/v6/usuario_2.0';
@@ -14,7 +20,7 @@ const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}
 const SESSION_TTL_MS = 30 * 60 * 1000;      // 30 min para dados verificados na sessão
 const ORDER_DEDUP_TTL_MS = 15 * 60 * 1000;  // 15 min de idempotência estrita contra pedidos duplicados
 const PROCESSING_TTL_MS = 3 * 60 * 1000;    // 3 min de proteção máxima para estado EM_PROCESSAMENTO órfão
-const PIX_PENDING_TTL_MS = 30 * 60 * 1000;  // 30 min para bloqueio de re-envio enquanto PIX Status=1 aguarda pagamento
+export const PIX_PENDING_TTL_MS = 180 * 60 * 1000; // 180 min (3h) para bloqueio de re-envio e retenção de payload enquanto PIX Status=1 aguarda pagamento
 const STORE_META_TTL_MS = 5 * 60 * 1000;    // 5 min de cache de ListaTaxaKm / endereço da loja
 
 const sessionCustomerStore = new Map();
@@ -1921,7 +1927,8 @@ export function hasRecentSubmittedOrInFlightGastrofoodOrder({
     tenantId,
     conversationId,
     storeId = '',
-    phone = ''
+    phone = '',
+    allowReplaceUnpaidPixOrderId = ''
 } = {}) {
     pruneExpiredMap(submittedOrdersStore, ORDER_DEDUP_TTL_MS);
     pruneExpiredMap(cartStateStore, ORDER_DEDUP_TTL_MS);
@@ -1930,6 +1937,7 @@ export function hasRecentSubmittedOrInFlightGastrofoodOrder({
     const cleanStore = cleanGastrofoodUuid(storeId);
     const normPhone = normalizeGastrofoodPhone(phone);
     const sessPrefix = buildSessionKey(tenantId, conversationId);
+    const replaceRef = String(allowReplaceUnpaidPixOrderId || '').replace(/[{}#\s]/g, '').trim();
 
     for (const lockKey of inFlightOrderLocks.keys()) {
         if (normPhone && lockKey === `gf_lock:${cleanStore || String(tenantId || 'default').trim()}:${normPhone}`) {
@@ -1938,6 +1946,10 @@ export function hasRecentSubmittedOrInFlightGastrofoodOrder({
         if ((tenantId || conversationId) && lockKey === `gf_lock_sess:${sessPrefix}`) {
             return true;
         }
+    }
+
+    if (replaceRef) {
+        return false;
     }
 
     if (findPendingGastrofoodPixOrder({ tenantId, conversationId, storeId: cleanStore, phone: normPhone })) {
@@ -2039,19 +2051,41 @@ export function recordPendingGastrofoodPixOrder({
     fingerprint = '',
     status = 1,
     total = null,
+    orderPayload = null,
     response = null
 }) {
     pruneExpiredMap(pendingPixOrdersStore, PIX_PENDING_TTL_MS);
     if (Number(status) !== 1) return;
+
+    const cleanIncomingPedidoId = cleanGastrofoodUuid(pedidoId);
+    const existing = findPendingGastrofoodPixOrder({ tenantId, conversationId, storeId, phone });
+    const sameOrderAsExisting =
+        existing &&
+        (!cleanIncomingPedidoId || !existing.pedidoId || cleanIncomingPedidoId === existing.pedidoId);
+
+    let resolvedOrderPayload = null;
+    if (orderPayload && typeof orderPayload === 'object') {
+        try {
+            resolvedOrderPayload = structuredClone(orderPayload);
+        } catch {
+            resolvedOrderPayload = JSON.parse(JSON.stringify(orderPayload));
+        }
+    } else if (sameOrderAsExisting && existing.orderPayload) {
+        resolvedOrderPayload = existing.orderPayload;
+    }
+
     const pixEntry = {
         timestamp: Date.now(),
         status: 1,
         pagto: String(pagto || 'Pix Online').trim(),
-        cdPedido: String(cdPedido || '').replace(/[{}#\s]/g, '').trim(),
-        pedidoId: cleanGastrofoodUuid(pedidoId),
-        fingerprint: String(fingerprint || ''),
-        total: Number.isFinite(Number(total)) && Number(total) > 0 ? Number(total) : null,
-        response
+        cdPedido: String(cdPedido || (sameOrderAsExisting ? existing.cdPedido : '') || '').replace(/[{}#\s]/g, '').trim(),
+        pedidoId: cleanIncomingPedidoId || (sameOrderAsExisting ? existing.pedidoId : ''),
+        fingerprint: String(fingerprint || (sameOrderAsExisting ? existing.fingerprint : '') || ''),
+        total: Number.isFinite(Number(total)) && Number(total) > 0
+            ? Number(total)
+            : (sameOrderAsExisting ? existing.total : null),
+        orderPayload: resolvedOrderPayload,
+        response: response ?? (sameOrderAsExisting ? existing.response : null)
     };
     for (const pk of buildPixPendingKeys({ tenantId, conversationId, storeId, phone })) {
         pendingPixOrdersStore.set(pk, pixEntry);
@@ -2096,6 +2130,7 @@ export function recordSubmittedGastrofoodOrder({
     pagto = '',
     status = 1,
     total = null,
+    orderPayload = null,
     response
 }) {
     if (!fingerprint) return;
@@ -2147,24 +2182,20 @@ export function recordSubmittedGastrofoodOrder({
     }
 
     if (/pix/i.test(resolvedPagto) && Number(status) === 1) {
-        const pixEntry = {
-            timestamp: Date.now(),
-            status: 1,
+        recordPendingGastrofoodPixOrder({
+            tenantId,
+            conversationId,
+            storeId: resolvedStore,
+            phone: resolvedPhone,
             pagto: resolvedPagto,
             cdPedido,
             pedidoId,
             fingerprint,
-            total: Number.isFinite(Number(total)) && Number(total) > 0 ? Number(total) : null,
+            status: 1,
+            total,
+            orderPayload,
             response
-        };
-        for (const pk of buildPixPendingKeys({
-            tenantId,
-            conversationId,
-            storeId: resolvedStore,
-            phone: resolvedPhone
-        })) {
-            pendingPixOrdersStore.set(pk, pixEntry);
-        }
+        });
     }
 }
 
@@ -2340,12 +2371,13 @@ export async function checkRecentGastrofoodOrderAfterTimeout({
     }
 }
 
-function evaluatePreOrderCartGuard({
+export function evaluatePreOrderCartGuard({
     tenantId,
     conversationId,
     storeId,
     phone,
-    fingerprint
+    fingerprint,
+    allowReplaceUnpaidPixOrderId = ''
 }) {
     const cartState = getGastrofoodCartState({ tenantId, conversationId, storeId, phone, fingerprint });
     if (cartState?.state === 'EM_PROCESSAMENTO') {
@@ -2359,6 +2391,12 @@ function evaluatePreOrderCartGuard({
                 orientacao: 'BLOQUEIO ANTI-DUPLICIDADE: Este pedido JÁ ESTÁ EM PROCESSAMENTO de envio ao GastroFood neste exato momento. NÃO chame Enviar_pedido_gastrofood novamente; aguarde o retorno da operação atual.'
             }
         };
+    }
+
+    const replaceOrderRef = String(allowReplaceUnpaidPixOrderId || '').replace(/[{}#\s]/g, '').trim();
+    if (replaceOrderRef) {
+        // Explicit replacement of an unpaid Pix order (Status = 1 / 9) -> bypass submittedOrdersStore & pendingPixOrdersStore anti-dup lock!
+        return null;
     }
 
     if (cartState?.state === 'FINALIZADO') {
@@ -2435,6 +2473,7 @@ export async function enforceGastrofoodPreOrderFirewall({
     skipStoreOpenCheck = false,
     skipAvailabilityCheck = false,
     autoMarkProcessing = true,
+    allowReplaceUnpaidPixOrderId = '',
     fetchImpl = fetch
 }) {
     const clonedInput = structuredClone(finalPayload || {});
@@ -2457,7 +2496,8 @@ export async function enforceGastrofoodPreOrderFirewall({
         conversationId,
         storeId: cleanStoreId,
         phone: normalizedContactPhone,
-        fingerprint: initialFingerprint
+        fingerprint: initialFingerprint,
+        allowReplaceUnpaidPixOrderId
     });
     if (earlyGuard) return earlyGuard;
 
@@ -2801,7 +2841,8 @@ export async function enforceGastrofoodPreOrderFirewall({
         conversationId,
         storeId: cleanStoreId,
         phone: jsOrder.custumer?.Telefone || normalizedContactPhone,
-        fingerprint: finalFingerprint
+        fingerprint: finalFingerprint,
+        allowReplaceUnpaidPixOrderId
     });
     if (finalGuard) return finalGuard;
 
@@ -2821,5 +2862,63 @@ export async function enforceGastrofoodPreOrderFirewall({
         fingerprint: finalFingerprint,
         computedTotal: recomputedTotal,
         payload: { jsOrder }
+    };
+}
+
+/**
+ * Convenience wrapper combining `enforceGastrofoodPreOrderFirewall` + `sanitizeOfficialGastrofoodFinalizePayload`
+ * with explicit `allowReplaceUnpaidPixOrderId` support for unpaid Pix -> offline payment replacement orders.
+ */
+export async function validateAndSanitizeGastrofoodOrderPayload({
+    tenantId = null,
+    conversationId = null,
+    finalPayload = null,
+    payload = null,
+    companySettings = {},
+    contactInfo = null,
+    catalog = null,
+    availabilityTargets = null,
+    skipStoreOpenCheck = false,
+    skipAvailabilityCheck = false,
+    autoMarkProcessing = false,
+    allowReplaceUnpaidPixOrderId = '',
+    isPixOnline = false,
+    allowDiscount = false,
+    fetchImpl = fetch
+} = {}) {
+    const inputPayload = finalPayload || payload || {};
+    const outcome = await enforceGastrofoodPreOrderFirewall({
+        tenantId,
+        conversationId,
+        finalPayload: inputPayload,
+        companySettings,
+        contactInfo,
+        catalog,
+        availabilityTargets,
+        skipStoreOpenCheck,
+        skipAvailabilityCheck,
+        autoMarkProcessing,
+        allowReplaceUnpaidPixOrderId,
+        fetchImpl
+    });
+
+    if (outcome.action !== 'allow') {
+        return {
+            ...outcome,
+            ok: false
+        };
+    }
+
+    const sanitizedPayload = sanitizeOfficialGastrofoodFinalizePayload(outcome.payload, {
+        defaultStoreId: companySettings?.gfood_store_id || outcome.payload?.jsOrder?.fkStore,
+        catalog,
+        isPixOnline,
+        allowDiscount
+    });
+
+    return {
+        ...outcome,
+        ok: true,
+        payload: sanitizedPayload
     };
 }

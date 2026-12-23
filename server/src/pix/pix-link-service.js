@@ -11,6 +11,8 @@ import {
   cachePixPaymentLink,
   getCachedPixPaymentLink,
   markCachedPixPaymentLinksPaid,
+  markCachedPixPaymentLinksStatus,
+  findCachedPendingPixLinks,
   clearPixPaymentLinkCache,
   getPixPaymentLinkCacheSize
 } from './pix-link-cache.js';
@@ -19,6 +21,7 @@ const BASE62_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrs
 
 export {
   getCachedPixPaymentLink,
+  markCachedPixPaymentLinksStatus,
   clearPixPaymentLinkCache,
   getPixPaymentLinkCacheSize
 };
@@ -82,6 +85,26 @@ function normalizeIsoTimestamp(rawDate, fallbackIso = null) {
   return parsed.toISOString();
 }
 
+function cloneOrderPayloadSafe(rawPayload) {
+  if (!rawPayload || typeof rawPayload !== 'object') return null;
+  try {
+    return JSON.parse(JSON.stringify(rawPayload));
+  } catch {
+    return null;
+  }
+}
+
+function isMissingColumnError(dbErr) {
+  if (!dbErr) return false;
+  const code = String(dbErr.code || '').trim().toUpperCase();
+  const msg = String(dbErr.message || dbErr.details || '');
+  return (
+    code === 'PGRST204' ||
+    code === '42703' ||
+    /column .* does not exist|could not find the .* column|schema cache/i.test(msg)
+  );
+}
+
 async function resolveDefaultSupabaseClient(explicitClient) {
   if (explicitClient !== undefined) return explicitClient;
   try {
@@ -105,10 +128,17 @@ async function generateQrDataUrlSafe(emvString) {
   }
 }
 
-function computeEffectivePixStatus(record, nowMs = Date.now()) {
+export function computeEffectivePixStatus(record, nowMs = Date.now()) {
   const rawStatus = String(record?.status || 'PENDING').trim().toUpperCase();
   if (rawStatus === 'PAID') return 'PAID';
-  if (rawStatus === 'EXPIRED') return 'EXPIRED';
+  if (
+    rawStatus === 'EXPIRED' ||
+    rawStatus === 'CONVERTED' ||
+    rawStatus === 'SUPERSEDED' ||
+    rawStatus === 'CANCELLED'
+  ) {
+    return 'EXPIRED';
+  }
 
   if (record?.pixMode === 'dynamic' && record?.expiresAt) {
     const expMs = new Date(record.expiresAt).getTime();
@@ -121,6 +151,9 @@ function computeEffectivePixStatus(record, nowMs = Date.now()) {
 
 /**
  * Formats an internal cache/DB record into the exact public JSON contract shared with `/pix/:code`.
+ * Maps `'CONVERTED'`, `'SUPERSEDED'`, `'CANCELLED'` to `status: 'EXPIRED'` so `PixPaymentPage.tsx`
+ * safely closes the QR code against late double payment without crashing, while exposing optional
+ * `rawStatus` and `convertedOrderNumber` when present.
  */
 export async function toPublicPixChargeContract(record) {
   if (!record || typeof record !== 'object') return null;
@@ -154,9 +187,17 @@ export async function toPublicPixChargeContract(record) {
     }
   }
 
+  const rawStatus = String(record.status || 'PENDING').trim().toUpperCase();
+  const effectiveStatus = computeEffectivePixStatus(record);
+  const exposeRawStatus =
+    rawStatus === 'CONVERTED' ||
+    rawStatus === 'SUPERSEDED' ||
+    rawStatus === 'CANCELLED';
+  const convertedOrderNumber = normalizeOrderNumber(record.convertedOrderNumber);
+
   return {
     shortCode: String(record.shortCode),
-    status: computeEffectivePixStatus(record),
+    status: effectiveStatus,
     amount: amountNum,
     amountFormatted: formatBrlCurrency(amountNum),
     orderNumber: normalizeOrderNumber(record.orderNumber),
@@ -173,7 +214,9 @@ export async function toPublicPixChargeContract(record) {
     staticPixKeyType,
     staticEmvPayload: staticEmv,
     expiresAt: record.expiresAt || null,
-    createdAt: record.createdAt || null
+    createdAt: record.createdAt || null,
+    ...(exposeRawStatus ? { rawStatus } : {}),
+    ...(convertedOrderNumber ? { convertedOrderNumber } : {})
   };
 }
 
@@ -218,8 +261,13 @@ function hydrateRecordFromDbRow(row) {
     storeLogoUrl: row.store_logo_url || null,
     storeWhatsapp: row.store_whatsapp || null,
     status: row.status || 'PENDING',
+    orderPayload: (row.order_payload && typeof row.order_payload === 'object') ? row.order_payload : null,
+    followupSentAt: normalizeIsoTimestamp(row.followup_sent_at, null),
+    convertedOrderId: row.converted_order_id ? String(row.converted_order_id).trim() : null,
+    convertedOrderNumber: normalizeOrderNumber(row.converted_order_number),
     expiresAt: normalizeIsoTimestamp(row.expires_at, null),
-    createdAt: normalizeIsoTimestamp(row.created_at, null)
+    createdAt: normalizeIsoTimestamp(row.created_at, null),
+    updatedAt: normalizeIsoTimestamp(row.updated_at, null)
   };
 }
 
@@ -242,6 +290,7 @@ export async function createPixPaymentLink({
   companyLogoUrl = null,
   companySettings = {},
   storeWhatsapp = null,
+  orderPayload = null,
   shortCode: explicitShortCode = null,
   env = process.env,
   supabaseClient = undefined
@@ -366,6 +415,7 @@ export async function createPixPaymentLink({
   const resolvedExpiresAt = normalizeIsoTimestamp(expiresAt, defaultExpiryIso);
 
   const qrDataUrl = await generateQrDataUrlSafe(primaryEmvPayload || staticEmvPayload);
+  const safeOrderPayload = cloneOrderPayloadSafe(orderPayload);
 
   const internalRecord = {
     shortCode,
@@ -387,8 +437,13 @@ export async function createPixPaymentLink({
     storeWhatsapp: resolvedStoreWhatsapp,
     qrDataUrl,
     status: 'PENDING',
+    orderPayload: safeOrderPayload,
+    followupSentAt: null,
+    convertedOrderId: null,
+    convertedOrderNumber: null,
     expiresAt: resolvedExpiresAt,
-    createdAt: createdAtIso
+    createdAt: createdAtIso,
+    updatedAt: createdAtIso
   };
 
   // Cache immediately in LRU memory so link previews and instant clicks work with zero DB wait
@@ -398,7 +453,7 @@ export async function createPixPaymentLink({
   const sb = await resolveDefaultSupabaseClient(supabaseClient);
   if (sb && typeof sb.from === 'function') {
     try {
-      const dbRow = {
+      const baseDbRow = {
         short_code: shortCode,
         tenant_id: internalRecord.tenantId,
         conversation_id: internalRecord.conversationId,
@@ -418,7 +473,16 @@ export async function createPixPaymentLink({
         expires_at: internalRecord.expiresAt,
         created_at: internalRecord.createdAt
       };
-      const { error: dbErr } = await sb.from('pix_payment_links').insert([dbRow]);
+      const dbRow = safeOrderPayload
+        ? { ...baseDbRow, order_payload: safeOrderPayload }
+        : baseDbRow;
+
+      let { error: dbErr } = await sb.from('pix_payment_links').insert([dbRow]);
+      if (dbErr && safeOrderPayload && isMissingColumnError(dbErr)) {
+        // Automatic fallback retry omitting `order_payload` when DB column is not migrated yet
+        const retryRes = await sb.from('pix_payment_links').insert([baseDbRow]);
+        dbErr = retryRes.error;
+      }
       if (dbErr) {
         const msg = String(dbErr.message || '');
         const isPreMigration = dbErr.code === '42P01' || dbErr.code === 'PGRST205' || msg.includes('pix_payment_links');
@@ -465,8 +529,24 @@ export async function getPublicPixChargeByCode(shortCode, { supabaseClient = und
 
       if (!error && row) {
         const hydrated = hydrateRecordFromDbRow(row);
-        if (cached?.status === 'PAID') {
+        const cachedUpper = String(cached?.status || '').trim().toUpperCase();
+        const hydratedUpper = String(hydrated.status || 'PENDING').trim().toUpperCase();
+        if (cachedUpper === 'PAID') {
           hydrated.status = 'PAID';
+        } else if (
+          hydratedUpper === 'PENDING' &&
+          ['CONVERTED', 'SUPERSEDED', 'CANCELLED', 'EXPIRED'].includes(cachedUpper)
+        ) {
+          hydrated.status = cachedUpper;
+        }
+        if (cached?.orderPayload && !hydrated.orderPayload) {
+          hydrated.orderPayload = cached.orderPayload;
+        }
+        if (cached?.convertedOrderId && !hydrated.convertedOrderId) {
+          hydrated.convertedOrderId = cached.convertedOrderId;
+        }
+        if (cached?.convertedOrderNumber && !hydrated.convertedOrderNumber) {
+          hydrated.convertedOrderNumber = cached.convertedOrderNumber;
         }
         if (cached?.qrDataUrl && !hydrated.qrDataUrl) {
           hydrated.qrDataUrl = cached.qrDataUrl;
@@ -490,6 +570,98 @@ export async function getPublicPixChargeByCode(shortCode, { supabaseClient = und
 }
 
 /**
+ * Updates matching Pix payment links' status (`'PAID'`, `'CONVERTED'`, `'SUPERSEDED'`, `'CANCELLED'`, `'EXPIRED'`)
+ * and optional conversion/follow-up metadata in both LRU memory cache and Supabase `pix_payment_links`,
+ * falling back gracefully to `{ status }` when extended columns are not migrated yet.
+ */
+export async function markPixPaymentLinksStatus({
+  shortCode = null,
+  conversationId = null,
+  orderId = null,
+  orderNumber = null,
+  status = 'CONVERTED',
+  convertedOrderId = null,
+  convertedOrderNumber = null,
+  followupSentAt = null,
+  supabaseClient = undefined
+} = {}) {
+  const targetStatus = String(status || 'CONVERTED').trim().toUpperCase() || 'CONVERTED';
+  const cleanCode = String(shortCode || '').trim();
+  const cleanConv = String(conversationId || '').trim();
+  const cleanOrderId = String(orderId || '').replace(/[{}#\s]/g, '').trim();
+  const cleanOrderNumber = normalizeOrderNumber(orderNumber);
+  const cleanConvertedId =
+    convertedOrderId !== null && convertedOrderId !== undefined
+      ? (String(convertedOrderId).replace(/[{}#\s]/g, '').trim() || null)
+      : undefined;
+  const cleanConvertedNumber =
+    convertedOrderNumber !== null && convertedOrderNumber !== undefined
+      ? normalizeOrderNumber(convertedOrderNumber)
+      : undefined;
+  const cleanFollowupSentAt =
+    followupSentAt !== null && followupSentAt !== undefined
+      ? normalizeIsoTimestamp(followupSentAt, new Date().toISOString())
+      : undefined;
+
+  const memoryUpdated = markCachedPixPaymentLinksStatus({
+    shortCode: cleanCode || null,
+    conversationId: cleanConv || null,
+    orderId: cleanOrderId || null,
+    orderNumber: cleanOrderNumber || null,
+    status: targetStatus,
+    convertedOrderId: cleanConvertedId,
+    convertedOrderNumber: cleanConvertedNumber,
+    followupSentAt: cleanFollowupSentAt
+  });
+
+  let dbUpdated = false;
+  const sb = await resolveDefaultSupabaseClient(supabaseClient);
+  if (sb && typeof sb.from === 'function' && (cleanCode || cleanConv || cleanOrderId || cleanOrderNumber)) {
+    const richPatch = {
+      status: targetStatus,
+      updated_at: new Date().toISOString(),
+      ...(cleanConvertedId !== undefined ? { converted_order_id: cleanConvertedId } : {}),
+      ...(cleanConvertedNumber !== undefined ? { converted_order_number: cleanConvertedNumber } : {}),
+      ...(cleanFollowupSentAt !== undefined ? { followup_sent_at: cleanFollowupSentAt } : {})
+    };
+    const minimalPatch = { status: targetStatus };
+
+    const executeUpdate = async (patchPayload) => {
+      let query = sb.from('pix_payment_links').update(patchPayload);
+      if (cleanCode) {
+        query = query.eq('short_code', cleanCode);
+      } else if (cleanOrderId && cleanConv) {
+        query = query.eq('conversation_id', cleanConv).eq('order_id', cleanOrderId);
+      } else if (cleanOrderId) {
+        query = query.eq('order_id', cleanOrderId);
+      } else if (cleanOrderNumber && cleanConv) {
+        query = query.eq('conversation_id', cleanConv).eq('order_number', cleanOrderNumber);
+      } else if (cleanConv) {
+        query = query.eq('conversation_id', cleanConv).eq('status', 'PENDING');
+      } else {
+        query = query.eq('order_number', cleanOrderNumber);
+      }
+      return await query;
+    };
+
+    try {
+      let { error } = await executeUpdate(richPatch);
+      if (error && isMissingColumnError(error)) {
+        const retryRes = await executeUpdate(minimalPatch);
+        error = retryRes.error;
+      }
+      if (!error) {
+        dbUpdated = true;
+      }
+    } catch {
+      // Ignore pre-migration or offline DB errors
+    }
+  }
+
+  return { memoryUpdated, dbUpdated, status: targetStatus };
+}
+
+/**
  * Marks matching Pix payment links as `PAID` in both LRU memory cache and Supabase `pix_payment_links`.
  */
 export async function markPixPaymentLinksPaid({
@@ -499,57 +671,131 @@ export async function markPixPaymentLinksPaid({
   orderNumber = null,
   supabaseClient = undefined
 } = {}) {
-  const memoryUpdated = markCachedPixPaymentLinksPaid({
+  const { memoryUpdated, dbUpdated } = await markPixPaymentLinksStatus({
     shortCode,
     conversationId,
     orderId,
-    orderNumber
+    orderNumber,
+    status: 'PAID',
+    supabaseClient
   });
-
-  let dbUpdated = false;
-  const sb = await resolveDefaultSupabaseClient(supabaseClient);
-  if (sb && typeof sb.from === 'function') {
-    const cleanCode = String(shortCode || '').trim();
-    const cleanConv = String(conversationId || '').trim();
-    const cleanOrderId = String(orderId || '').replace(/[{}#\s]/g, '').trim();
-    const cleanOrderNumber = normalizeOrderNumber(orderNumber);
-
-    try {
-      if (cleanCode) {
-        const { error } = await sb.from('pix_payment_links').update({ status: 'PAID' }).eq('short_code', cleanCode);
-        if (!error) dbUpdated = true;
-      } else if (cleanOrderId && cleanConv) {
-        const { error } = await sb
-          .from('pix_payment_links')
-          .update({ status: 'PAID' })
-          .eq('conversation_id', cleanConv)
-          .eq('order_id', cleanOrderId);
-        if (!error) dbUpdated = true;
-      } else if (cleanOrderNumber && cleanConv) {
-        const { error } = await sb
-          .from('pix_payment_links')
-          .update({ status: 'PAID' })
-          .eq('conversation_id', cleanConv)
-          .eq('order_number', cleanOrderNumber);
-        if (!error) dbUpdated = true;
-      } else if (cleanConv) {
-        const { error } = await sb
-          .from('pix_payment_links')
-          .update({ status: 'PAID' })
-          .eq('conversation_id', cleanConv)
-          .eq('status', 'PENDING');
-        if (!error) dbUpdated = true;
-      }
-    } catch {
-      // Ignore pre-migration or offline DB errors
-    }
-  }
-
   return { memoryUpdated, dbUpdated };
 }
 
 /**
- * Boot DDL SQL for `pix_payment_links` table.
+ * Returns an array of hydrated `PENDING` Pix link records for a conversation/order,
+ * merging Supabase `pix_payment_links` rows with the in-memory LRU cache fallback,
+ * sorted newest `createdAt` first.
+ */
+export async function findPendingPixLinksForConversation({
+  tenantId = null,
+  conversationId = null,
+  orderId = null,
+  orderNumber = null,
+  supabaseClient = undefined
+} = {}) {
+  const cleanTenant = String(tenantId || '').trim();
+  const cleanConv = String(conversationId || '').trim();
+  const cleanOrderId = String(orderId || '').replace(/[{}#\s]/g, '').trim();
+  const cleanOrderIdUpper = cleanOrderId.toUpperCase();
+  const cleanOrderNumber = normalizeOrderNumber(orderNumber);
+
+  if (!cleanConv && !cleanOrderId && !cleanOrderNumber) {
+    return [];
+  }
+
+  const mergedByCode = new Map();
+  const sb = await resolveDefaultSupabaseClient(supabaseClient);
+
+  if (sb && typeof sb.from === 'function') {
+    try {
+      let query = sb.from('pix_payment_links').select('*').eq('status', 'PENDING');
+      if (cleanTenant) {
+        query = query.eq('tenant_id', cleanTenant);
+      }
+      if (cleanConv) {
+        query = query.eq('conversation_id', cleanConv);
+      } else if (cleanOrderId) {
+        query = query.eq('order_id', cleanOrderId);
+      } else if (cleanOrderNumber) {
+        query = query.eq('order_number', cleanOrderNumber);
+      }
+      if (typeof query.order === 'function') {
+        query = query.order('created_at', { ascending: false });
+      }
+      if (typeof query.limit === 'function') {
+        query = query.limit(20);
+      }
+
+      const { data: rows, error } = await query;
+      if (!error && Array.isArray(rows)) {
+        for (const row of rows) {
+          const hydrated = hydrateRecordFromDbRow(row);
+          if (!hydrated || !hydrated.shortCode) continue;
+
+          if (cleanOrderIdUpper) {
+            const rowOrderIdUpper = String(hydrated.orderId || '').replace(/[{}#\s]/g, '').trim().toUpperCase();
+            if (rowOrderIdUpper && rowOrderIdUpper !== cleanOrderIdUpper) continue;
+          }
+          if (cleanOrderNumber && hydrated.orderNumber && hydrated.orderNumber !== cleanOrderNumber) {
+            continue;
+          }
+
+          const cached = getCachedPixPaymentLink(hydrated.shortCode);
+          if (cached) {
+            const cachedStatus = String(cached.status || 'PENDING').trim().toUpperCase();
+            if (cachedStatus !== 'PENDING') {
+              // Link was already marked PAID / CONVERTED / SUPERSEDED in memory
+              continue;
+            }
+            if (cached.orderPayload && !hydrated.orderPayload) {
+              hydrated.orderPayload = cached.orderPayload;
+            }
+          }
+
+          mergedByCode.set(hydrated.shortCode, hydrated);
+        }
+      }
+    } catch {
+      // Fallback gracefully to LRU cache
+    }
+  }
+
+  const cachedPending = findCachedPendingPixLinks({
+    tenantId: cleanTenant || null,
+    conversationId: cleanConv || null,
+    orderId: cleanOrderId || null,
+    orderNumber: cleanOrderNumber || null
+  });
+
+  for (const cachedEntry of cachedPending) {
+    if (!cachedEntry?.shortCode) continue;
+    if (!mergedByCode.has(cachedEntry.shortCode)) {
+      mergedByCode.set(cachedEntry.shortCode, { ...cachedEntry });
+    } else {
+      const existing = mergedByCode.get(cachedEntry.shortCode);
+      if (!existing.orderPayload && cachedEntry.orderPayload) {
+        existing.orderPayload = cachedEntry.orderPayload;
+      }
+    }
+  }
+
+  const list = [...mergedByCode.values()].filter(
+    (rec) => String(rec?.status || 'PENDING').trim().toUpperCase() === 'PENDING'
+  );
+
+  list.sort((a, b) => {
+    const aMs = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const bMs = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0);
+  });
+
+  return list;
+}
+
+/**
+ * Boot DDL SQL for `pix_payment_links` table (including safe idempotent column additions for
+ * `order_payload`, `followup_sent_at`, `converted_order_id`, `converted_order_number`, and `updated_at`).
  */
 export function buildPixPaymentLinksMigrationSql() {
   return `
@@ -577,11 +823,20 @@ export function buildPixPaymentLinksMigrationSql() {
       created_at timestamptz DEFAULT now()
     );
 
+    ALTER TABLE public.pix_payment_links ADD COLUMN IF NOT EXISTS order_payload jsonb;
+    ALTER TABLE public.pix_payment_links ADD COLUMN IF NOT EXISTS followup_sent_at timestamptz;
+    ALTER TABLE public.pix_payment_links ADD COLUMN IF NOT EXISTS converted_order_id text;
+    ALTER TABLE public.pix_payment_links ADD COLUMN IF NOT EXISTS converted_order_number text;
+    ALTER TABLE public.pix_payment_links ADD COLUMN IF NOT EXISTS updated_at timestamptz DEFAULT now();
+
     CREATE INDEX IF NOT EXISTS idx_pix_payment_links_conv_order
       ON public.pix_payment_links (conversation_id, order_id);
 
     CREATE INDEX IF NOT EXISTS idx_pix_payment_links_tenant_created
       ON public.pix_payment_links (tenant_id, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_pix_payment_links_status_created
+      ON public.pix_payment_links (status, created_at DESC);
 
     ALTER TABLE public.pix_payment_links ENABLE ROW LEVEL SECURITY;
     REVOKE ALL ON public.pix_payment_links FROM anon;
