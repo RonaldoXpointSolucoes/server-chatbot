@@ -5871,7 +5871,7 @@ export default function ChatDashboard() {
           attachedMediaTypeSnapshot || undefined,
           {
             ...(noteAttachedFile ? { name: noteAttachedFile.name, size: noteAttachedFile.size } : {}),
-            conversation_id: resolvedConversationUuid || targetChatIdSnapshot,
+            conversation_id: resolvedConversationUuid || null,
             active_chat_id: targetChatIdSnapshot,
             target: 'ai_crm_copilot',
             source: 'ai_conversation_steering',
@@ -5967,9 +5967,11 @@ export default function ChatDashboard() {
               );
             }
 
-            const executed: string[] = Array.isArray(payload.actions) ? payload.actions : [];
-            const sentToCustomer = Boolean(payload?.metadata?.customer_message_sent);
-            const resumedConv = Boolean(payload?.metadata?.conversation_resumed) || executed.includes('RESUME_PAUSED_CONVERSATION');
+            const executed: string[] = Array.isArray(payload.actions)
+              ? payload.actions
+              : (Array.isArray(payload.actionsExecuted) ? payload.actionsExecuted : []);
+            const sentToCustomer = Boolean(payload?.customerMessageSent ?? payload?.metadata?.customer_message_sent);
+            const resumedConv = Boolean(payload?.conversationResumed ?? payload?.metadata?.conversation_resumed) || executed.includes('RESUME_PAUSED_CONVERSATION');
 
             if (executed.includes('LAUNCH_ORDER_FROM_HISTORY')) {
               useChatStore.getState().fetchTenantLabels();

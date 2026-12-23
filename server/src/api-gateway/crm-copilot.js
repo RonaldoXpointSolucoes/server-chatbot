@@ -38,6 +38,9 @@ import {
   extractOperatorProhibitedItems,
   fetchAndBuildConversationContinuityContext
 } from '../automation-worker/conversation-continuity-engine.js';
+import {
+  invalidateGastrofoodDisponibilityCache
+} from '../automation-worker/gastrofood-order-firewall.js';
 
 export { extractOperatorProhibitedItems };
 
@@ -776,6 +779,10 @@ export function buildDeterministicOperatorOutreachMessage({
   );
 
   let coreStatement = (tellMatch && tellMatch[1] ? tellMatch[1] : cleaned)
+    .replace(
+      /[,;.]\s*(?:e\s+)?(?:por\s+favor\s+)?(?:corrij[aa](?:r)?|retifiqu[ea](?:r)?|atualiz[ea](?:r)?|ajust[ea](?:r)?|arrum[ea](?:r)?|avis[ea](?:r)?|expliqu[ea](?:r)?|dig[aa](?:r)?|fal[ea](?:r)?|inform[ea](?:r)?)\s+(?:(?:o|no)\s+resumo|(?:o|no)\s+pedido|(?:o|no)\s+atendimento|(?:a|na)\s+conversa|para\s+el[ea]|pra\s+el[ea]|a\s+el[ea]|com\s+el[ea]|com\s+(?:a|o)\s+[^\s,;.!?]+|ao\s+cliente|(?:a|para\s+a)\s+cliente)\b.*$/i,
+      ''
+    )
     .replace(/\b(?:l[aá]\s+)?no\s+(?:sistema\s+)?gastrofood\b/gi, 'aqui na cozinha')
     .replace(/[.!\s]+$/g, '')
     .trim();
@@ -1642,9 +1649,12 @@ export async function executeCrmCopilotInteraction({
     invalidateConversationContinuityCache('', tenantId);
   }
   if (mentionsMenuOrAvailabilityChange) {
-    await import('../automation-worker/gastrofood-order-firewall.js')
-      .then((m) => m.invalidateGastrofoodDisponibilityCache?.())
-      .catch(() => {});
+    try {
+      invalidateGastrofoodDisponibilityCache(ctx.company?.settings?.gfood_store_id || '');
+      if (ctx.company?.settings?.gfood_store_id) {
+        invalidateGastrofoodDisponibilityCache('default');
+      }
+    } catch {}
   }
 
   // 2. Planejamento estruturado de ações + normalização determinística de intenções
@@ -2007,6 +2017,10 @@ export async function executeCrmCopilotInteraction({
   return {
     ok: true,
     actions,
+    actionsExecuted: actions,
+    customerMessageSent: Boolean(metadataSummary.customer_message_sent),
+    conversationResumed: Boolean(metadataSummary.conversation_resumed),
+    prohibitedItems: extractedProhibitedItems,
     replyNote: savedReplyNote,
     transcript: mediaExtracted.transcript || null,
     visionSummary: mediaExtracted.visionSummary || null,

@@ -7880,6 +7880,48 @@ class AutomationWorker {
                                         // CRÍTICO (Spec #4): JAMAIS chamar injectStoreId no payload de FinalizeOrder!
                                         // FinalizeOrder aceita ESTRITAMENTE {"jsOrder": { ... }} na raiz (com fkStore dentro de jsOrder).
 
+                                        if (operatorProhibitedItemsForTurn.length > 0) {
+                                            const blockedByOperator = [];
+                                            const seenBlockedOp = new Set();
+                                            const registerOpBlock = (label) => {
+                                                const cleanLabel = String(label || '').trim();
+                                                const k = normalizeSearchText(cleanLabel);
+                                                if (cleanLabel && k && !seenBlockedOp.has(k)) {
+                                                    seenBlockedOp.add(k);
+                                                    blockedByOperator.push(cleanLabel);
+                                                }
+                                            };
+                                            for (const ordIt of (finalPayload?.jsOrder?.items || [])) {
+                                                if (isItemProhibitedByOperator(ordIt?.name, operatorProhibitedItemsForTurn)) {
+                                                    registerOpBlock(ordIt?.name);
+                                                }
+                                                for (const custIt of (ordIt?.itemsCuston || [])) {
+                                                    if (isItemProhibitedByOperator(custIt?.name, operatorProhibitedItemsForTurn)) {
+                                                        registerOpBlock(`${custIt?.name}${ordIt?.name ? ` (${ordIt.name})` : ''}`);
+                                                    }
+                                                }
+                                            }
+                                            if (blockedByOperator.length > 0) {
+                                                sessionOrderContext.lastBlockedUnavailableItems = [...blockedByOperator];
+                                                if (conversationId) {
+                                                    if (!this.recentBlockedUnavailableByConversation) {
+                                                        this.recentBlockedUnavailableByConversation = new BoundedMap(500);
+                                                    }
+                                                    this.recentBlockedUnavailableByConversation.set(conversationId, {
+                                                        unavailableItems: [...blockedByOperator],
+                                                        blockedAtMs: Date.now()
+                                                    });
+                                                }
+                                                return {
+                                                    sucesso: false,
+                                                    bloqueado_item_indisponivel: true,
+                                                    bloqueado_pelo_operador: true,
+                                                    itens_indisponiveis: blockedByOperator,
+                                                    orientacao: `BLOQUEIO SOBERANO DO OPERADOR DA LOJA: O(s) item(ns)/acompanhamento(s) [${blockedByOperator.join(', ')}] foi(foram) informado(s) como ESGOTADO(S)/INDISPONÍVEL(IS) hoje pelo operador nesta conversa! É proibido finalizar o pedido com esse(s) item(ns). Peça gentilmente ao cliente para escolher outra opção disponível antes de reenviar.`
+                                                };
+                                            }
+                                        }
+
                                         // FIREWALL SOBERANO PRÉ-LANÇAMENTO (Specs #1 Loja Aberta, #2 GetTaxaEntrega, #3 Disponibilidade em Tempo Real, #4 Contrato Limpo, #5 Estado EM_PROCESSAMENTO / PIX Guard)
                                         firewallOutcome = await enforceGastrofoodPreOrderFirewall({
                                             tenantId,

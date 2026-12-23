@@ -499,10 +499,16 @@ function extractActiveOperatorDirectivesFromNotes({
       source === 'ai_crm_copilot';
 
     if (!isOperatorSteeringNote) continue;
-    if (meta.active_directive === false) continue;
+    if (meta.is_deleted === true || meta.active_directive === false) continue;
 
     const noteConvId = meta.conversation_id || note.conversation_id || null;
-    if (conversationId && noteConvId && String(noteConvId) !== String(conversationId)) {
+    const noteContactId = note.contact_id ? String(note.contact_id).trim() : '';
+    const isContactIdMisplacedInConv = Boolean(
+      noteConvId &&
+      noteContactId &&
+      (String(noteConvId) === noteContactId || String(noteConvId).startsWith(`${noteContactId}_`))
+    );
+    if (conversationId && noteConvId && !isContactIdMisplacedInConv && String(noteConvId) !== String(conversationId)) {
       continue;
     }
 
@@ -606,6 +612,7 @@ function extractActiveOperatorDirectivesFromNotes({
 
 function summarizeCrmNote(note, d0DateKey = '') {
   if (!note || typeof note !== 'object') return null;
+  if (note?.media_metadata?.is_deleted === true) return null;
   const rawContent = String(note.content || '').trim();
   if (!rawContent) return null;
 
@@ -1400,8 +1407,14 @@ export async function fetchAndBuildConversationContinuityContext({
         const { data, error } = await q;
         if (error || !Array.isArray(data)) return [];
         return data.filter((note) => {
+          if (note?.media_metadata?.is_deleted === true) return false;
           const noteConvId = note?.media_metadata?.conversation_id || note?.conversation_id || null;
-          return !noteConvId || String(noteConvId) === String(conversationId);
+          if (!noteConvId) return true;
+          const noteContactId = note?.contact_id ? String(note.contact_id).trim() : '';
+          if (noteContactId && (String(noteConvId) === noteContactId || String(noteConvId).startsWith(`${noteContactId}_`))) {
+            return true;
+          }
+          return String(noteConvId) === String(conversationId);
         });
       } catch {
         return [];
