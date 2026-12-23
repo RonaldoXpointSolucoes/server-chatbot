@@ -712,6 +712,142 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.0.5',
+    date: '23/12/2026',
+    summary:
+      'Conversão Automática em 2 Níveis de Pedido Pix Pendente para Cartão/Dinheiro (Status=1 ➔ PDV), Follow-up Proativo de 15 Minutos no Pix (PixFollowUpManager), Firewall Anti-Alucinação de Status ao Vivo no GastroFood e Deduplicação de Notas CRM / Servidor v8.7.7 (v9.0.5)',
+    notes: [
+      {
+        id: 'v9-0-5-two-tier-unpaid-pix-conversion',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Conversão Automática em 2 Níveis de Pedido Pix Pendente (Status=1) para Cartão ou Dinheiro na Entrega',
+        description:
+          'Nova ferramenta nativa Alterar_pagamento_pedido_pendente (+ PixSwitchSafetyNet) que converte pedidos retidos em Status=1 (Aguardando Pix Online) para Cartão de Crédito, Cartão de Débito ou Dinheiro (com cálculo e validação de troco) diretamente pelo WhatsApp: Nível 1 executa atualização direta in-place (PATCH BnPedidoPagamento + PATCH BnPedido Status=2 + POST EnviarPedidoParaSocket PDV) invalidando o link /pix/:code antigo como CONVERTED; Nível 2 aciona fallback automático FinalizeOrder liberando um novo pedido para a cozinha e cancelando o Pix anterior (Status=9 / SUPERSEDED) sem perda de venda.',
+        guide: {
+          moduleGroup: 'baileys-hub-catalog',
+          moduleLabel: 'IA de Atendimento & Delivery GastroFood • Troca Automática Pix ➔ Entrega',
+          purpose:
+            'Resgatar vendas imediatamente quando o cliente desiste de pagar o Pix Online (ou tem instabilidade no app do banco) e pede para pagar na maquininha ou em dinheiro na entrega — liberando o pedido no PDV/cozinha automaticamente sem depender de intervenção manual do caixa.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. Selecione qualquer conversa com pedido GastroFood em Status=1 (Aguardando Pagamento Pix Online)',
+            '3. Acompanhe na thread do Chat e nas Notas Internas do CRM (painel lateral direito) a conversão automática quando o cliente envia "Muda para cartão de crédito/débito" ou "Vou pagar em dinheiro"'
+          ],
+          howToTest: [
+            '1. Gere um pedido de teste com pagamento Pix Online no WhatsApp (Status=1 com link /pix/:code pendente).',
+            '2. Envie pelo WhatsApp do cliente: "Pode mudar para cartão de crédito na entrega?" (ou "Dinheiro, troco para 100").',
+            '3. Confirme que a IA converte o pedido no GastroFood (Status=2 no PDV ou novo pedido FinalizeOrder com cancelamento do Pix antigo), invalida a página /pix/:code e registra 1 nota consolidada no CRM.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Conversa com Pedido GastroFood & Painel CRM',
+            contextElements: ['🧾 Pedido Pix Status=1', '💳 Troca Crédito/Débito/Dinheiro', '🖨️ Cupom PDV'],
+            targetButtonLabel: '💬 Abrir Conversas Delivery 👆 Clique Aqui',
+            targetButtonPosition:
+              'Lista principal do Chat ao Vivo (/chat) com histórico da conversa e Notas Internas do CRM à direita',
+            visualPreviewVariant: 'hub-catalog-gastrofood'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v9-0-5-pix-15m-consultative-followup',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Follow-up Consultivo Automático em 15 Minutos para Pix Não Pago (PixFollowUpManager + Auto-Cura C6)',
+        description:
+          'Novo motor proativo PixFollowUpManager que monitora links Pix pendentes há 15 minutos (com trava idempotente followup_sent_at e suspensão automática em APP_ENV=alpha): consulta o BnPedido ao vivo no GastroFood antes de enviar mensagem, auto-cura silenciosamente para PAID caso o webhook C6 já tenha liberado o pedido (Status 2/3/11/13) e, se continuar em Status=1, envia um único lembrete consultivo cordial oferecendo ajuda com o código Pix ou troca imediata para Cartão/Dinheiro na entrega.',
+        guide: {
+          moduleGroup: 'baileys-hub-crm',
+          moduleLabel: 'Recuperação de Vendas & CRM • Follow-up Inteligente de Pix Pendente (15m)',
+          purpose:
+            'Evitar que pedidos Pix esquecidos em Status=1 fiquem retidos fora da cozinha sem o cliente perceber — avisando com educação aos 15 minutos que a cozinha aguarda a confirmação ou oferecendo trocar para pagamento na entrega em 1 resposta.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. Abra a conversa de um cliente com link Pix gerado há mais de 15 minutos ainda não pago',
+            '3. Confira na conversa a mensagem consultiva automática do PixFollowUpManager e no painel lateral direito as Notas Internas do CRM'
+          ],
+          howToTest: [
+            '1. Abra o Chat ao Vivo (/chat) e localize uma conversa com link Pix pendente (Status=1).',
+            '2. Após 15 minutos sem pagamento no banco (e dentro da janela operacional de 90 minutos), verifique que a IA envia apenas 1 follow-up consultivo oferecendo reenviar o Pix ou mudar para cartão/dinheiro.',
+            '3. Caso o cliente já tenha pago via C6 no ERP antes da varredura, confirme que o link é auto-curado para PAID sem enviar lembrete desnecessário.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Thread de Recuperação Pix 15m & Notas CRM',
+            contextElements: ['⏱️ Pix Pendente 15m', '🏦 Auto-Cura C6 ERP', '📝 Nota Interna CRM'],
+            targetButtonLabel: '⚡ Ver Atendimento Pix no Chat 👆 Clique Aqui',
+            targetButtonPosition:
+              'Área central de mensagens do Chat ao Vivo (/chat) e aba lateral de Notas do Contato/CRM',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Acompanhar no Chat ao Vivo (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-composer'
+          }
+        }
+      },
+      {
+        id: 'v9-0-5-gastrofood-live-status-anti-hallucination-firewall',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Firewall Anti-Alucinação de Cozinha em Consultas "Vai demorar?" / "?" Validando BnPedido.Status ao Vivo',
+        description:
+          'Injeta verificação pré-turno ao vivo no GastroFood (BnPedido.Status + ALERTA CRÍTICO no contexto do dia com upgrade automático para EM_PREPARO quando há cupom impresso no PDV) e aplica firewall de saída no agent.js que bloqueia frases falsas como "sendo preparado na cozinha" ou "finalizando o preparo" caso o pedido ainda esteja em Status=1 aguardando confirmação do Pix.'
+      },
+      {
+        id: 'v9-0-5-unbiased-payment-memory-no-default-pix',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Fim da Pré-Seleção Indevida de Pix sem Escolha Explícita & Memória Imparcial de Pagamento Preferido',
+        description:
+          'Exclui pedidos Pix não pagos (Status=1) do cálculo de preferred_payment em contact-profile-memory.js, contabiliza com precisão o método mais frequente real do histórico pago do cliente e reforça o guardrail PROIBIDO ASSUMIR PIX para exigir confirmação explícita da forma de pagamento no pedido atual.'
+      },
+      {
+        id: 'v9-0-5-crm-note-burst-dedup-and-autorag-guard',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Deduplicação de Notas CRM em Rajadas de Mensagens & Bloqueio de Auto-Aprendizado RAG Enviesado',
+        description:
+          'Consolida notas internas de CRM e alertas durante rajadas rápidas de mensagens do cliente (gerando 1 nota limpa em vez de duplicatas em cascata, além de impedir falsas notas quando o tipo de cartão ainda requer confirmação Crédito vs Débito) e adiciona travas anti-envenenamento no AutoRagTrainer contra respostas transitórias de status/pagamento.'
+      },
+      {
+        id: 'v9-0-5-utf16le-live-order-stream-reconstruction',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Reconstrução ao Vivo de Pedidos via Streams UTF-16LE (ClienteJson / EnderecoJson) & Cache Pix Monotônico',
+        description:
+          'Permite reconstruir integralmente o payload FinalizeOrder a partir dos streams binários UTF-16LE (ClienteJson, EnderecoJson, ListaPedidoItem e ListaItemCustomizado) do GastroFood mesmo quando o pedido original não possui snapshot em cache, além de sincronismo monotônico entre pix_payment_links e cache LRU em memória.'
+      },
+      {
+        id: 'v9-0-5-gate6-ticket-autoresolve-and-tristate-printer',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Coordenação do Gate 6 no TicketAutoResolveManager & Status Tri-State da Impressora Térmica',
+        description:
+          'Sincroniza o Gate 6 do TicketAutoResolveManager para aguardar o follow-up de 15m e respeitar janela de graça pós-lembrete antes de expirar links abandonados com nota explicativa no CRM, além de normalizar alertas da impressora térmica em texto limpo com diferenciação tri-state (impresso, proteção anti-duplicidade 30m ou não configurado).'
+      }
+    ]
+  },
+  {
     version: '9.0.4',
     date: '21/12/2026',
     summary:

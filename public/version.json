@@ -1,5 +1,5 @@
 {
-  "version": "9.0.4",
-  "buildDate": "2026-12-21T12:47:15.963Z",
-  "summary": "Auto-Recuperação Inteligente Pós-Hibernação (Wake-From-Sleep Realtime & Supabase Retry Guard), Cache Negativo de 30 Minutos para Avatares Privados do WhatsApp, Degradação Limpa HTTP 200 em profilePictureUrl/fetchStatus (Fim dos Falsos 403 WABIZ_XMPP_FORBIDDEN), Tolerância 3-Strikes nos Canais WebSocket e Pausa Offline/Aba Oculta no Monitor de Agendamentos / Servidor v8.7.6 (v9.0.4)"
+  "version": "9.0.5",
+  "buildDate": "2026-12-23T03:47:49.272Z",
+  "summary": "Conversão Automática em 2 Níveis de Pedido Pix Pendente para Cartão/Dinheiro (Status=1 ➔ PDV), Follow-up Proativo de 15 Minutos no Pix (PixFollowUpManager), Firewall Anti-Alucinação de Status ao Vivo no GastroFood e Deduplicação de Notas CRM / Servidor v8.7.7 (v9.0.5)"
 }
