@@ -37,6 +37,8 @@ import {
   computeProductMinDisplayPrice,
   searchCatalogAndSubitems,
   formatStepsForAITool,
+  collectStepProductUuidsForDisponibility,
+  applyLiveDisponibilityToProductSteps,
   buildOfficialGastrofoodFinalizePayload,
   sanitizeOfficialGastrofoodFinalizePayload,
   compactGastrofoodPayloadForVarcharRetry,
@@ -75,6 +77,7 @@ import {
   normalizeGastrofoodPhone,
   checkGastrofoodStoreOpen,
   calculateGastrofoodDeliveryQuote,
+  findVerifiedDeliveryQuote,
   fetchGastrofoodCustomerWithAddresses,
   recordVerifiedGastrofoodCustomer,
   getVerifiedGastrofoodCustomer,
@@ -86,6 +89,8 @@ import {
   checkRecentGastrofoodOrderAfterTimeout,
   resolveGastrofoodOrderNumberFromUuid,
   hasRecentSubmittedOrInFlightGastrofoodOrder,
+  filterAvailableGastrofoodProductIds,
+  cleanGastrofoodUuid,
   enforceGastrofoodPreOrderFirewall,
   withGastrofoodOrderLock
 } from './gastrofood-order-firewall.js';
@@ -123,6 +128,166 @@ async function loadGastrofoodPaymentSwitchModule() {
   }
   return _gastrofoodPaymentSwitchModulePromise;
 }
+
+const ORIGINAL_NATIVE_FETCH = globalThis.fetch;
+const productStepUnpauseJitCooldown = new BoundedMap(1000);
+
+let _conversationContinuityModule = null;
+let _conversationContinuityPromise = import('./conversation-continuity-engine.js')
+  .then((mod) => {
+    _conversationContinuityModule = mod;
+    return mod;
+  })
+  .catch(() => {
+    _conversationContinuityPromise = null;
+    return null;
+  });
+
+async function loadConversationContinuityModule() {
+  if (_conversationContinuityModule) return _conversationContinuityModule;
+  if (!_conversationContinuityPromise) {
+    _conversationContinuityPromise = import('./conversation-continuity-engine.js')
+      .then((mod) => {
+        _conversationContinuityModule = mod;
+        return mod;
+      })
+      .catch(() => {
+        _conversationContinuityPromise = null;
+        return null;
+      });
+  }
+  return _conversationContinuityPromise;
+}
+
+async function fetchConversationContinuitySafe({
+  supabaseClient = null,
+  tenantId = null,
+  conversationId = null,
+  contactId = null,
+  contactRow = null,
+  now = new Date()
+} = {}) {
+  if (!tenantId || !conversationId) return null;
+  try {
+    if (typeof AutomationWorker._testContinuityOverrides?.fetchAndBuildConversationContinuityContext === 'function') {
+      return await AutomationWorker._testContinuityOverrides.fetchAndBuildConversationContinuityContext({
+        supabaseClient: supabaseClient || supabase,
+        tenantId,
+        conversationId,
+        contactId,
+        contactRow,
+        now
+      });
+    }
+    const mod = await loadConversationContinuityModule();
+    if (typeof mod?.fetchAndBuildConversationContinuityContext === 'function') {
+      return await mod.fetchAndBuildConversationContinuityContext({
+        supabaseClient: supabaseClient || supabase,
+        tenantId,
+        conversationId,
+        contactId,
+        contactRow,
+        now
+      });
+    }
+  } catch (err) {
+    console.warn('[AutomationWorker - ContinuityEngine] Aviso não-bloqueante ao carregar continuidade D-1+D0:', err?.message || err);
+  }
+  return null;
+}
+
+function classifyPostContinuityInboundIntentSafe(inboundText = '', continuityContext = null) {
+  try {
+    if (typeof AutomationWorker._testContinuityOverrides?.classifyPostContinuityInboundIntent === 'function') {
+      return AutomationWorker._testContinuityOverrides.classifyPostContinuityInboundIntent(inboundText, continuityContext);
+    }
+    if (typeof _conversationContinuityModule?.classifyPostContinuityInboundIntent === 'function') {
+      return _conversationContinuityModule.classifyPostContinuityInboundIntent(inboundText, continuityContext);
+    }
+  } catch (_) {}
+  const txt = String(inboundText || '').trim();
+  const isComplaint = /\b(decepcionant|chatead|esperando|fome|falta\s+de\s+respeito|reclama|gerente|respons[aá]vel|absurdo|horr[ií]vel|n[aã]o\s+chegou|esqueceram)\b/i.test(txt);
+  const isFreshOrder = /\b(quero\s+pedir|gostaria\s+de\s+pedir|card[aá]pio|menu|manda\s+um|vou\s+querer|quanto\s+custa)\b/i.test(txt);
+  const isCourtesy = !isComplaint && !isFreshOrder && txt.length <= 90 && /\b(ok|imagina|obrigad|tudo\s+bem|bom\s+dia|boa\s+tarde|boa\s+noite|sem\s+problemas|tranquilo|entendi)\b/i.test(txt);
+  return {
+    kind: isComplaint
+      ? 'lingering_complaint_or_frustration'
+      : isFreshOrder
+      ? 'fresh_order_or_menu_query'
+      : isCourtesy
+      ? 'courtesy_acknowledgment'
+      : 'general_followup',
+    isShortCourtesy: isCourtesy,
+    isComplaintFollowup: isComplaint
+  };
+}
+
+let _orderConfirmationFollowUpModule = null;
+let _orderConfirmationFollowUpPromise = import('./order-confirmation-followup-manager.js')
+  .then((mod) => {
+    _orderConfirmationFollowUpModule = mod;
+    return mod;
+  })
+  .catch(() => {
+    _orderConfirmationFollowUpPromise = null;
+    return null;
+  });
+
+async function loadOrderConfirmationFollowUpModule() {
+  if (_orderConfirmationFollowUpModule) return _orderConfirmationFollowUpModule;
+  if (!_orderConfirmationFollowUpPromise) {
+    _orderConfirmationFollowUpPromise = import('./order-confirmation-followup-manager.js')
+      .then((mod) => {
+        _orderConfirmationFollowUpModule = mod;
+        return mod;
+      })
+      .catch(() => {
+        _orderConfirmationFollowUpPromise = null;
+        return null;
+      });
+  }
+  return _orderConfirmationFollowUpPromise;
+}
+
+function clearOrderConfirmationCandidateSyncSafe({ tenantId = null, conversationId = null, reason = '' } = {}) {
+  if (!conversationId) return;
+  try {
+    const overrideMgr = AutomationWorker._testOrderConfirmationOverrides?.orderConfirmationFollowUpManager;
+    if (overrideMgr && typeof overrideMgr.clearCandidate === 'function') {
+      overrideMgr.clearCandidate({ tenantId, conversationId, reason });
+      return;
+    }
+    if (_orderConfirmationFollowUpModule?.orderConfirmationFollowUpManager?.clearCandidate) {
+      _orderConfirmationFollowUpModule.orderConfirmationFollowUpManager.clearCandidate({
+        tenantId,
+        conversationId,
+        reason
+      });
+      return;
+    }
+    loadOrderConfirmationFollowUpModule()
+      .then((mod) => {
+        mod?.orderConfirmationFollowUpManager?.clearCandidate?.({ tenantId, conversationId, reason });
+      })
+      .catch(() => {});
+  } catch (_) {}
+}
+
+async function clearOrderConfirmationCandidateAsyncSafe({ tenantId = null, conversationId = null, reason = '' } = {}) {
+  if (!conversationId) return;
+  try {
+    const overrideMgr = AutomationWorker._testOrderConfirmationOverrides?.orderConfirmationFollowUpManager;
+    if (overrideMgr && typeof overrideMgr.clearCandidate === 'function') {
+      overrideMgr.clearCandidate({ tenantId, conversationId, reason });
+      return;
+    }
+    const mod = await loadOrderConfirmationFollowUpModule();
+    mod?.orderConfirmationFollowUpManager?.clearCandidate?.({ tenantId, conversationId, reason });
+  } catch (_) {}
+}
+
+const ITEM_SUBSTITUTION_PROMPT_IN_CHAT_RE =
+  /(?:acabou(?:\s+de)?|esgotou|indispon[ií]vel|pausad[oa]s?|em\s+falta)[\s\S]{0,180}(?:substituir|trocar|outra\s+op[cç][aã]o|qual\s+(?:op[cç][aã]o|acompanhamento|item)|no\s+lugar)|\bpor\s+qual\s+(?:op[cç][aã]o|item|acompanhamento)\s+(?:voc[eê]\s+)?(?:prefere|deseja|quer|gostaria\s+de)\s+(?:substituir|trocar)/i;
 
 const STATUS_OR_DELAY_INQUIRY_RE =
   /\b(vai\s+demorar|demora|demorando|cad[eê]|meu\s+pedido|j[aá]\s+saiu|pronto|previs[aã]o|esqueceram|mais\s+de\s+uma\s+hora|atraso|atrasado|andamento|status)\b/i;
@@ -865,12 +1030,17 @@ async function loadTenantPassosMap(tenantId) {
     try {
         const [dbPassos, dbOpcoes] = await Promise.all([
             fetchAllTenantRows('cardapio_passos', '*', tenantId, { onlyActive: true }),
-            fetchAllTenantRows('cardapio_opcoes', '*', tenantId, { onlyActive: true })
+            fetchAllTenantRows('cardapio_opcoes', '*', tenantId, { onlyActive: false })
         ]);
 
         const opcoesByPasso = new Map();
+        const inactiveOpcoesByPasso = new Map();
         for (const opt of dbOpcoes) {
-            if (opt.ativo === false) continue;
+            if (opt.ativo === false) {
+                if (!inactiveOpcoesByPasso.has(opt.passo_id)) inactiveOpcoesByPasso.set(opt.passo_id, []);
+                inactiveOpcoesByPasso.get(opt.passo_id).push(opt);
+                continue;
+            }
             if (!opcoesByPasso.has(opt.passo_id)) opcoesByPasso.set(opt.passo_id, []);
             opcoesByPasso.get(opt.passo_id).push(opt);
         }
@@ -884,7 +1054,8 @@ async function loadTenantPassosMap(tenantId) {
             if (!passosMap.has(ps.produto_id)) passosMap.set(ps.produto_id, []);
             passosMap.get(ps.produto_id).push({
                 ...ps,
-                opcoes: opcoesByPasso.get(ps.id) || []
+                opcoes: opcoesByPasso.get(ps.id) || [],
+                _inactiveOpcoes: inactiveOpcoesByPasso.get(ps.id) || []
             });
         }
 
@@ -1082,6 +1253,30 @@ async function fetchAndPersistProductStepsJIT(tenantId, companySettings, product
                 if (optErr) {
                     console.error(`[Gastrofood/Sync] Erro ao gravar opções do produto ${product.id}:`, optErr.message);
                 }
+            }
+            // Self-heal sibling rows in cardapio_opcoes that were omitted from live ProdutoComPassos (paused/removed options)
+            try {
+                const stepIdsForCleanup = passos.map((ps) => ps.id).filter(Boolean);
+                if (stepIdsForCleanup.length > 0) {
+                    const { data: existingStepOpts } = await supabase
+                        .from('cardapio_opcoes')
+                        .select('id, ativo')
+                        .eq('tenant_id', tenantId)
+                        .in('passo_id', stepIdsForCleanup);
+                    const returnedOptIds = new Set(opcoesToUpsert.map((o) => String(o.id)));
+                    const omittedActiveIds = (existingStepOpts || [])
+                        .filter((row) => row && row.id && row.ativo !== false && !returnedOptIds.has(String(row.id)))
+                        .map((row) => row.id);
+                    if (omittedActiveIds.length > 0) {
+                        await supabase
+                            .from('cardapio_opcoes')
+                            .update({ ativo: false })
+                            .eq('tenant_id', tenantId)
+                            .in('id', omittedActiveIds);
+                    }
+                }
+            } catch (cleanupErr) {
+                console.warn(`[Gastrofood/Sync] Aviso ao desativar opções omitidas do produto ${product.id}:`, cleanupErr?.message || cleanupErr);
             }
             if (normId) gastrofoodCache.markProductStepsSynced(tenantId, normId, true, passos.length);
             if (cache && cache.adicionais instanceof Map) {
@@ -2824,7 +3019,7 @@ class AutomationWorker {
         }
     }
 
-    async getActiveSessionMessages(tenantId, conversationId, limit = 24) {
+    async getActiveSessionMessages(tenantId, conversationId, limit = 60) {
         if (!conversationId) return [];
         try {
             const { data } = await supabase.from('messages')
@@ -2837,8 +3032,7 @@ class AutomationWorker {
             if (!data || data.length === 0) return [];
 
             const chronological = [...data].reverse();
-            // Sessão ativa: hiato > 8h encerra a sessão anterior; marcador "Resolvido por" encerra a sessão EXCETO quando
-            // o cliente retoma no MESMO DIA em até 6h (preserva o fio do assunto do dia — caso Mayara 19/12/2026).
+            // Sessão ativa D-1 + D0: preserva continuidade de intervenções humanas, pedidos de desculpas e incidentes recentes.
             return selectActiveSessionMessages(chronological);
         } catch (e) {
             console.error('[AutomationWorker] Erro ao obter sessão ativa da conversa:', e);
@@ -2915,6 +3109,58 @@ class AutomationWorker {
         let companySettings = options?.companySettings || null;
         let activeGenAI = null;
         let prompt = '';
+        let continuityContext = options?.continuityContext || null;
+
+        const isReceptionOnlyGreetingBot = (bot) => {
+            if (!bot || typeof bot !== 'object') return false;
+            const sig = `${bot.name || ''} ${bot.role || ''} ${bot.category || ''}`;
+            if (/recep[cç][aã]o|boas[- ]?vindas|acolhimento/i.test(sig)) return true;
+            const nonFoodB2B = isExplicitNonFoodCategory(companySettings || {});
+            if (nonFoodB2B || /qualificador|sdr|closer|recuperador|agendador|encantador/i.test(sig)) return false;
+            const eps = Array.isArray(bot.endpoints)
+                ? bot.endpoints
+                : (Array.isArray(bot.enabled_endpoints) ? bot.enabled_endpoints : null);
+            const hasEmptyEndpoints = Array.isArray(eps) && eps.length === 0;
+            const hasSpecialistWithEndpoints = candidates.some((c) => {
+                if (!c || c.id === bot.id) return false;
+                if (/recep[cç][aã]o|boas[- ]?vindas|acolhimento/i.test(`${c.name || ''} ${c.role || ''}`)) return false;
+                const cEps = Array.isArray(c.endpoints) ? c.endpoints : (Array.isArray(c.enabled_endpoints) ? c.enabled_endpoints : []);
+                return cEps.length > 0 || this.detectSpecialistRole(c) === 'order' || /pedido|atendimento/i.test(String(c.name || ''));
+            });
+            return hasEmptyEndpoints && hasSpecialistWithEndpoints;
+        };
+
+        const resolveContextualAttendanceSpecialist = () => {
+            const nonReception = candidates.filter((c) => !isReceptionOnlyGreetingBot(c));
+            if (nonReception.length === 0) return null;
+            const postIntent = classifyPostContinuityInboundIntentSafe(textMessage, continuityContext);
+            if (
+                postIntent?.kind === 'fresh_order_or_menu_query' &&
+                /\b(card[aá]pio|menu)\b/i.test(String(textMessage || '')) &&
+                !/\b(quero\s+pedir|vou\s+querer|manda\s+um)\b/i.test(String(textMessage || ''))
+            ) {
+                const menuBot = nonReception.find((c) => this.detectSpecialistRole(c) === 'menu');
+                if (menuBot) return menuBot;
+            }
+            return (
+                nonReception.find((c) => this.detectSpecialistRole(c) === 'order' || /pedido|atendimento/i.test(String(c.name || ''))) ||
+                nonReception.find((c) => this.detectSpecialistRole(c) === 'unified' || this.detectSpecialistRole(c) === 'status') ||
+                nonReception.find((c) => (Array.isArray(c.endpoints) && c.endpoints.length > 0) || (Array.isArray(c.enabled_endpoints) && c.enabled_endpoints.length > 0)) ||
+                nonReception[0]
+            );
+        };
+
+        const applyAntiReceptionContinuityOverride = (selectedBot) => {
+            if (!selectedBot) return selectedBot;
+            if (continuityContext?.suppressReceptionColdGreeting === true && isReceptionOnlyGreetingBot(selectedBot)) {
+                const contextualSpecialist = resolveContextualAttendanceSpecialist();
+                if (contextualSpecialist && contextualSpecialist.id !== selectedBot.id) {
+                    console.log(`[BotRouter - ContinuityGuard] Override determinístico Anti-Recepção: redirecionando de "${selectedBot.name}" para "${contextualSpecialist.name}" (suppressReceptionColdGreeting=true).`);
+                    return contextualSpecialist;
+                }
+            }
+            return selectedBot;
+        };
 
         try {
             if (tenantId && !companySettings) {
@@ -2925,6 +3171,16 @@ class AutomationWorker {
                 } catch (eComp) {}
             }
 
+            if (!continuityContext && tenantId && conversationId) {
+                continuityContext = await fetchConversationContinuitySafe({
+                    supabaseClient: db,
+                    tenantId,
+                    conversationId,
+                    contactId: options?.contactId || options?.contactInfo?.id || null,
+                    contactRow: options?.contactInfo || null
+                });
+            }
+
             activeGenAI = options?.genAI !== undefined ? options.genAI : this.getGenAI(tenantApiKey);
             if (!activeGenAI) {
                 const now = Date.now();
@@ -2933,7 +3189,7 @@ class AutomationWorker {
                     botRouterWarnTracker.set(`no_gemini_${tenantId || 'global'}`, now);
                     console.info('[AutomationWorker] Gemini não configurado no roteamento de bots (modo contingência ativo). Usando fallback do primeiro especialista.');
                 }
-                return candidates[0];
+                return applyAntiReceptionContinuityOverride(candidates[0]);
             }
 
             const model = activeGenAI.getGenerativeModel({ model: 'gemini-3.8-flash' });
@@ -2947,6 +3203,9 @@ class AutomationWorker {
                     historyText = `\nHistórico da sessão atual de atendimento (mensagens mais antigas primeiro):\n${history}\n`;
                 }
             }
+            if (continuityContext?.promptSection) {
+                historyText = `${historyText}\n${continuityContext.promptSection}\n`;
+            }
 
             prompt = buildBotRoutingPrompt({
                 candidates,
@@ -2954,8 +3213,9 @@ class AutomationWorker {
                 textMessage,
                 orchestratorInstructions,
                 companySettings,
-                outputMode: 'id_only'
-            });
+                outputMode: 'id_only',
+                continuityContext
+            }, continuityContext);
 
             const result = await callWithGeminiRetry(() => model.generateContent(prompt), 'routeMessageToBot');
             const responseText = result.response.text().trim();
@@ -2963,10 +3223,10 @@ class AutomationWorker {
             const chosenBot = candidates.find(b => responseText.includes(b.id) || b.id === responseText);
             if (chosenBot) {
                 console.log(`[BotRouter] Roteamento inteligente escolheu o especialista: "${chosenBot.name}" (ID: ${chosenBot.id}) para a mensagem: "${textMessage}"`);
-                return chosenBot;
+                return applyAntiReceptionContinuityOverride(chosenBot);
             } else {
                 console.warn(`[BotRouter] Escolha da IA (${responseText}) não bate com os especialistas disponíveis. Usando fallback do primeiro especialista: "${candidates[0].name}".`);
-                return candidates[0];
+                return applyAntiReceptionContinuityOverride(candidates[0]);
             }
         } catch (err) {
             const errMsg = err?.message || String(err);
@@ -2988,7 +3248,7 @@ class AutomationWorker {
                         const fallbackBot = candidates.find(b => fallbackText.includes(b.id) || b.id === fallbackText);
                         if (fallbackBot) {
                             console.log(`[BotRouter] Roteamento inteligente recuperado via chave global para o especialista: "${fallbackBot.name}" (ID: ${fallbackBot.id})`);
-                            return fallbackBot;
+                            return applyAntiReceptionContinuityOverride(fallbackBot);
                         }
                     } catch (eFallback) {
                         if (fallbackGenAI?._apiKey) blacklistGeminiKey(fallbackGenAI._apiKey, String(eFallback?.message || '').slice(0, 100));
@@ -3007,13 +3267,13 @@ class AutomationWorker {
                     console.info(`[BotRouter] Roteamento inteligente em contingência para o tenant ${tenantId || 'global'}: ${errMsg.slice(0, 140)}. Utilizando especialista padrão.`);
                 }
             }
-            return candidates[0];
+            return applyAntiReceptionContinuityOverride(candidates[0]);
         }
     }
 
-    async getConversationHistory(tenantId, conversationId, limit = 16) {
+    async getConversationHistory(tenantId, conversationId, limit = 24) {
         if (!conversationId) return [];
-        const sessionMsgs = await this.getActiveSessionMessages(tenantId, conversationId, Math.max(limit * 2, 24));
+        const sessionMsgs = await this.getActiveSessionMessages(tenantId, conversationId, Math.max(limit * 2, 60));
         if (!sessionMsgs || sessionMsgs.length === 0) return [];
 
         const recentMsgs = sessionMsgs.slice(-limit);
@@ -3022,15 +3282,21 @@ class AutomationWorker {
                 if (m.sender_type === 'system') return null;
                 const resolvedText = resolveMessageTextForAi(m);
                 if (!resolvedText) return null;
-                const isStoreSide =
-                    m.sender_type === 'bot' ||
+                const isHumanOperator =
                     m.sender_type === 'human' ||
-                    m.sender_type === 'agent' ||
+                    m.sender_type === 'user' ||
+                    m.sender_type === 'agent';
+                const isStoreSide =
+                    isHumanOperator ||
+                    m.sender_type === 'bot' ||
                     m.sender_type === 'automation' ||
                     m.direction === 'outbound';
+                const formattedText = (isHumanOperator && !resolvedText.startsWith('[ATENDENTE HUMANO DA LOJA]:'))
+                    ? `[ATENDENTE HUMANO DA LOJA]: ${resolvedText}`
+                    : resolvedText;
                 return {
                     role: isStoreSide ? 'model' : 'user',
-                    parts: [{ text: resolvedText }]
+                    parts: [{ text: formattedText }]
                 };
             })
             .filter(Boolean);
@@ -3235,6 +3501,13 @@ class AutomationWorker {
         const key = conversationId || canonicalPhoneKey || jid;
 
         const recentPauseReason = this.isRecentlyHumanPaused({ conversationId, instanceId, contactId, jid });
+        if (conversationId) {
+            clearOrderConfirmationCandidateSyncSafe({
+                tenantId: params?.tenantId || null,
+                conversationId,
+                reason: 'customer_inbound_message'
+            });
+        }
         if (recentPauseReason) {
             console.log(`[AutomationWorker] Ignorando processMessage para ${key}: pausa humana imediata ativa (${recentPauseReason}).`);
             return;
@@ -3263,6 +3536,11 @@ class AutomationWorker {
         const msgSeq = this.turnCoordinator.bumpInboundSeq(key);
         if (conversationId) {
             ticketAutoResolveManager.cancelPendingPostReplyResolve(conversationId);
+            clearOrderConfirmationCandidateSyncSafe({
+                tenantId: params?.tenantId || null,
+                conversationId,
+                reason: 'customer_inbound_message'
+            });
         }
         let job = this.pendingJobs.get(key);
 
@@ -3319,7 +3597,12 @@ class AutomationWorker {
 
     cancelPendingMessage(conversationIdOrJid, reason = 'atendente_humano', instanceId = null) {
         if (!conversationIdOrJid) return;
-        ticketAutoResolveManager.cancelPendingPostReplyResolve(String(conversationIdOrJid).trim());
+        const cleanCancelTarget = String(conversationIdOrJid).trim();
+        ticketAutoResolveManager.cancelPendingPostReplyResolve(cleanCancelTarget);
+        clearOrderConfirmationCandidateSyncSafe({
+            conversationId: cleanCancelTarget,
+            reason
+        });
         const targetStr = String(conversationIdOrJid).trim();
         const targetVariations = getBrPhoneVariations(targetStr);
 
@@ -3435,6 +3718,14 @@ class AutomationWorker {
         return await this.turnCoordinator.runSerialized(key, async () => {
             if (job.cancelled || this.pendingJobs?.get(key) !== job) return;
 
+            if (job.params?.conversationId) {
+                await clearOrderConfirmationCandidateAsyncSafe({
+                    tenantId: job.params?.tenantId || null,
+                    conversationId: job.params.conversationId,
+                    reason: 'trigger_generation_start'
+                });
+            }
+
             const triggerDbClient = job.params?.supabaseClient || supabase;
             // Pre-generation check: abort immediately if a human operator replied during the debounce window
             const preCheck = await this.checkCanSendAiResponse(
@@ -3471,7 +3762,7 @@ class AutomationWorker {
 
                 let dbHistory = [];
                 try {
-                    dbHistory = await this.getConversationHistory(job.params.tenantId, job.params.conversationId, 12);
+                    dbHistory = await this.getConversationHistory(job.params.tenantId, job.params.conversationId, 24);
                 } catch (histErr) {
                     console.error('[AutomationWorker] Erro ao obter histórico do banco de dados no triggerGeneration:', histErr);
                 }
@@ -3570,6 +3861,7 @@ class AutomationWorker {
                     job,
                     expectedSeq: genStartSeq,
                     attribution: latestAttribution,
+                    sessionContext: latestSessionCtx,
                     forceDeliverIfNotCancelled: hadIrreversibleSideEffect
                 });
 
@@ -4174,8 +4466,17 @@ class AutomationWorker {
                 }
             }
 
-            // Determina a sessão ativa atual (pós último ticket Resolvido ou hiato > 8h) e papel modular do especialista
-            const activeSessionMsgs = (conversationId && !isInjectedTestDb) ? await this.getActiveSessionMessages(tenantId, conversationId, 24) : [];
+            // Determina a sessão ativa atual (pós último ticket Resolvido ou hiato > 8h) e contexto de continuidade D-1 + D0
+            const continuityContext = (!isCourierOperationalMode && tenantId && conversationId)
+                ? await fetchConversationContinuitySafe({
+                    supabaseClient: dbClient,
+                    tenantId,
+                    conversationId,
+                    contactId: contactInfo?.id || contactId || null,
+                    contactRow: contactInfo || null
+                })
+                : null;
+            const activeSessionMsgs = (conversationId && !isInjectedTestDb) ? await this.getActiveSessionMessages(tenantId, conversationId, 60) : [];
 
             // Self-healing de memória multimodal da sessão: se existir imagem ainda sem análise ou áudio sem transcrição
             // na sessão ativa (ex: enviados antes desta atualização), enriquece até 2 itens recentes para memória completa.
@@ -4289,11 +4590,16 @@ class AutomationWorker {
                 m.sender_type === 'automation' ||
                 m.direction === 'outbound'
             );
+            const suppressColdGreetingByContinuity = Boolean(continuityContext?.suppressReceptionColdGreeting === true);
             const hasGreetingInCurrentSession =
                 hasSessionGreetingAlreadySent(activeSessionMsgs) ||
                 hasRecentConversationGreeting(rawRecentConversationMsgs);
-            hasGreetingFlag = hasGreetingInCurrentSession;
-            isOngoingSessionFlag = hasStoreReplyInCurrentSession || hasGreetingInCurrentSession || activeSessionMsgs.length > 1;
+            hasGreetingFlag = hasGreetingInCurrentSession || suppressColdGreetingByContinuity;
+            isOngoingSessionFlag =
+                hasStoreReplyInCurrentSession ||
+                hasGreetingInCurrentSession ||
+                suppressColdGreetingByContinuity ||
+                activeSessionMsgs.length > 1;
             const hasMenuLinkAlreadySent = Boolean(vars.linkCardapio) && (
                 activeSessionMsgs.some(m =>
                     (m.sender_type === 'bot' || m.sender_type === 'human' || m.direction === 'outbound') &&
@@ -4304,7 +4610,10 @@ class AutomationWorker {
                     String(m.text_content || '').toLowerCase().includes(vars.linkCardapio.replace(/^https?:\/\/(www\.)?/i, '').toLowerCase())
                 )
             );
-            const isFirstMessage = !hasStoreReplyInCurrentSession && !hasGreetingInCurrentSession;
+            const isFirstMessage =
+                !suppressColdGreetingByContinuity &&
+                !hasStoreReplyInCurrentSession &&
+                !hasGreetingInCurrentSession;
             const isMenuOrOrderRole = domainCaps.allowFoodMenuPrompt;
             const isOrderCapableRole = domainCaps.allowOrderStateMachine;
 
@@ -4469,6 +4778,10 @@ class AutomationWorker {
                               `3. MEMÓRIA ATIVA DE IMAGENS E ÁUDIOS: Considere todos os detalhes de fotos, prints de anúncios (como preços e anúncios do Mercado Livre) e áudios transcritos (tanto do cliente quanto do atendente) que aparecerem no histórico como fatos conhecidos nesta conversa.\n` +
                               `4. ${hasMenuLinkAlreadySent ? `ATENÇÃO: O link do cardápio (${vars.linkCardapio}) JÁ FOI ENVIADO nesta sessão! Não reenvie o link novamente a menos que o cliente peça de novo.` : `Se o cliente estiver pedindo o cardápio agora (ex: "gostaria do cardápio", "cardápio", "menu"), responda de forma curta, simpática e direta enviando [LINK_CARDAPIO] e colocando-se à disposição, sem pedir cadastro ou CEP.`}\n` +
                               (recentTranscript ? `5. Resumo fiel das últimas mensagens desta sessão ativa:\n${recentTranscript}\n` : '');
+            }
+
+            if (continuityContext?.promptSection) {
+                basePrompt += `\n\n${continuityContext.promptSection}\n`;
             }
 
             // Playbook Comportamental consolidado por Análise Profunda da Caixa (fonte única em knowledge_documents)
@@ -4976,6 +5289,42 @@ class AutomationWorker {
                 }
             }
 
+            const recentBlockedEntryRaw = (conversationId && this.recentBlockedUnavailableByConversation)
+                ? this.recentBlockedUnavailableByConversation.get(conversationId)
+                : null;
+            const recentBlockedEntry = (
+                recentBlockedEntryRaw &&
+                (Date.now() - Number(recentBlockedEntryRaw.blockedAtMs || 0)) < 2 * 60 * 60 * 1000
+            )
+                ? recentBlockedEntryRaw
+                : null;
+            const historyTextsForSubCheck = [
+                ...(Array.isArray(activeSessionMsgs) ? activeSessionMsgs.slice(-10).map((m) => resolveMessageTextForAi(m)) : []),
+                ...(Array.isArray(rawRecentConversationMsgs) ? rawRecentConversationMsgs.slice(-10).map((m) => resolveMessageTextForAi(m)) : []),
+                ...(Array.isArray(passedHistory) ? passedHistory.slice(-10).filter((h) => h?.role === 'model').map((h) => h?.parts?.[0]?.text || '') : [])
+            ].filter(Boolean);
+            const hasRecentSubstitutionPromptInChat = historyTextsForSubCheck.some((txt) =>
+                ITEM_SUBSTITUTION_PROMPT_IN_CHAT_RE.test(String(txt || ''))
+            );
+            const hasNoLaunchedOrderForCurrentCart = Boolean(
+                !contactInfo?.customer_profile?.active_order &&
+                !priorRecentConvOrder?.lastCreatedOrderId &&
+                !priorRecentConvOrder?.lastCreatedOrderNumber &&
+                !pendingPixPreTurn &&
+                !hasInMemOrderPreTurn &&
+                (!Array.isArray(sameDayOrdersCtx?.orders) || sameDayOrdersCtx.orders.length === 0)
+            );
+            if (!isCourierOperationalMode && isOrderCapableRole && hasNoLaunchedOrderForCurrentCart && (recentBlockedEntry || hasRecentSubstitutionPromptInChat)) {
+                const blockedItemsHint = Array.isArray(recentBlockedEntry?.unavailableItems) && recentBlockedEntry.unavailableItems.length > 0
+                    ? ` (itens bloqueados anteriormente: ${recentBlockedEntry.unavailableItems.join(', ')})`
+                    : '';
+                basePrompt +=
+                    `\n\n### 🚨 [ALERTA CRÍTICO DE SUBSTITUIÇÃO EM PEDIDO AINDA NÃO LANÇADO — OBRIGAÇÃO DE CHAMAR Enviar_pedido_gastrofood] ###\n` +
+                    `- ATENÇÃO MÁXIMA: Este carrinho **AINDA NÃO GEROU NENHUM PEDIDO REAL (\`ACdPedido\`)** no ERP GastroFood${blockedItemsHint} (\`active_order\` inexistente — o pedido NÃO está na cozinha!).\n` +
+                    `- Se o cliente estiver respondendo agora qual item/acompanhamento deseja colocar no lugar do item indisponível ou pedindo para remover o item (ex.: "Sim, manda mais 1 vinagrete", "troca por vinagrete", "manda purê no lugar", "pode tirar"), você **DEVE EXECUTAR AGORA MESMO a ferramenta \`Enviar_pedido_gastrofood\`** com o carrinho atualizado contendo a substituição escolhida pelo cliente (e \`Iniciar_transacao_pix\` se a forma de pagamento acordada for Pix)!\n` +
+                    `- ⛔ PROIBIÇÃO ABSOLUTA: JAMAIS use apenas \`Registrar_anotacao_crm_interna\` presumindo que um pedido não lançado já esteja na cozinha, e JAMAIS confirme lançamento sem retorno \`sucesso: true\` de \`Enviar_pedido_gastrofood\` neste turno!\n`;
+            }
+
             // 🚨 ESCUDO DE ACOLHIMENTO PÓS-ENTREGA: detecta reclamação de item faltando/errado/frio/atraso severo,
             // grava Anotação CRM prioritária e bloqueia envio de cardápio comercial neste turno.
             if (!isCourierOperationalMode) {
@@ -5103,7 +5452,7 @@ class AutomationWorker {
             // 3. Obtem histórico da conversa
             let history = passedHistory
                 ? [...passedHistory]
-                : (!isInjectedTestDb ? await this.getConversationHistory(tenantId, conversationId, 12) : []);
+                : (!isInjectedTestDb ? await this.getConversationHistory(tenantId, conversationId, 24) : []);
             // remove last message as it will be sent as new prompt
             if (history.length > 0 && history[history.length - 1].role === 'user') {
                 history.pop();
@@ -5750,7 +6099,12 @@ class AutomationWorker {
                 lastCreatedOrderNumber: priorRecentConvOrder?.lastCreatedOrderNumber || null,
                 lastCreatedOrderPagto: priorRecentConvOrder?.lastCreatedOrderPagto || null,
                 lastCreatedOrderTotal: priorRecentConvOrder?.lastCreatedOrderTotal || null,
-                lastSubmittedOrderPayload: priorRecentConvOrder?.lastSubmittedOrderPayload || null
+                lastSubmittedOrderPayload: priorRecentConvOrder?.lastSubmittedOrderPayload || null,
+                lastPixPublicUrl: null,
+                lastBlockedUnavailableItems: Array.isArray(recentBlockedEntry?.unavailableItems)
+                    ? [...recentBlockedEntry.unavailableItems]
+                    : [],
+                toolExecutionHistory
             };
 
             const collectRecentReceiptAndExpectedTotal = (explicitSummary = '', explicitExpectedTotal = null) => {
@@ -5986,7 +6340,25 @@ class AutomationWorker {
                                 !hasEscalationInSameTurn &&
                                 /\b(altera[cç][aã]o.*pagamento|troca.*pagamento|mudan[cç]a.*pagamento|forma\s+de\s+pagamento|pix\s+para\s+(?:cart[aã]o|cr[eé]dito|d[eé]bito|dinheiro)|cart[aã]o\s+na\s+entrega|maquininha)\b/i.test(combinedNoteProbe);
 
-                            if (looksLikeFakePaymentSwitchNote) {
+                            const alreadyRanOrderSendThisTurn = toolExecutionHistory.some((t) => t.toolName === 'Enviar_pedido_gastrofood');
+                            const looksLikeFakeSubstitutionNoteWithoutOrder =
+                                isOrderCapableRole &&
+                                hasNoLaunchedOrderForCurrentCart &&
+                                !sessionOrderContext.lastCreatedOrderId &&
+                                !sessionOrderContext.lastCreatedOrderNumber &&
+                                (Boolean(recentBlockedEntry) || hasRecentSubstitutionPromptInChat) &&
+                                !alreadyRanOrderSendThisTurn &&
+                                !hasEscalationInSameTurn &&
+                                /\b(substitui[cç][aã]o|substituir|troca|trocar|no\s+lugar|acompanhamento|cozinha|pedido|adicional|vinagrete|pur[eê]|farofa|fritas|salada)\b/i.test(combinedNoteProbe);
+
+                            if (looksLikeFakeSubstitutionNoteWithoutOrder) {
+                                functionResult = {
+                                    sucesso: false,
+                                    anotacao_interna_crm_gravada: false,
+                                    bloqueado_lancar_pedido_substituido: true,
+                                    orientacao: 'BLOQUEADO: Nenhum pedido real (ACdPedido) foi gerado no ERP GastroFood ainda para este carrinho (ele NÃO está na cozinha; a tentativa anterior foi bloqueada por item indisponível)! Anotar no CRM NÃO cria o pedido! Execute AGORA MESMO a ferramenta "Enviar_pedido_gastrofood" substituindo o item indisponível pela nova opção escolhida pelo cliente!'
+                                };
+                            } else if (looksLikeFakePaymentSwitchNote) {
                                 const detectedChoice = detectExplicitOfflinePaymentChoiceFromText(textMessage);
                                 functionResult = {
                                     sucesso: false,
@@ -6074,6 +6446,11 @@ class AutomationWorker {
                                         if (!this.pendingHandoffConvs) this.pendingHandoffConvs = new Set();
                                         this.pendingHandoffConvs.add(conversationId);
                                         closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                                        await clearOrderConfirmationCandidateAsyncSafe({
+                                            tenantId,
+                                            conversationId,
+                                            reason: 'human_handoff_tool'
+                                        });
                                     }
                                     const printerOutcome = await this.triggerAvisoImpressaoDetalhado({
                                         tenantId,
@@ -7083,7 +7460,13 @@ class AutomationWorker {
                                                 lastSubmittedOrderPayload: recoveredOrderPayload,
                                                 timestamp: Date.now()
                                             });
+                                            this.recentBlockedUnavailableByConversation?.delete(conversationId);
                                             closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                                            await clearOrderConfirmationCandidateAsyncSafe({
+                                                tenantId,
+                                                conversationId,
+                                                reason: 'order_recovered_gastrofood'
+                                            });
                                         }
 
                                         const avisoImpressaoDisparado = this.triggerAvisoImpressaoPedidoIA({
@@ -7223,12 +7606,32 @@ class AutomationWorker {
                                         if (firewallOutcome.action === 'deduplicated') {
                                             console.warn(`[AutomationWorker - Pedido] 🛡️ Pedido duplicado interceptado pelo Firewall de Idempotência para conversa ${conversationId}!`);
                                             onIrreversibleSideEffect?.();
+                                            await clearOrderConfirmationCandidateAsyncSafe({
+                                                tenantId,
+                                                conversationId,
+                                                reason: 'order_deduplicated_gastrofood'
+                                            });
                                             return firewallOutcome.toolResult;
                                         }
 
                                         if (firewallOutcome.action === 'block') {
                                             if (firewallOutcome.reason === 'pix_awaiting_payment') {
                                                 onIrreversibleSideEffect?.();
+                                            }
+                                            if (
+                                                firewallOutcome.toolResult?.bloqueado_item_indisponivel === true &&
+                                                Array.isArray(firewallOutcome.toolResult?.itens_indisponiveis)
+                                            ) {
+                                                sessionOrderContext.lastBlockedUnavailableItems = [...firewallOutcome.toolResult.itens_indisponiveis];
+                                                if (conversationId) {
+                                                    if (!this.recentBlockedUnavailableByConversation) {
+                                                        this.recentBlockedUnavailableByConversation = new BoundedMap(500);
+                                                    }
+                                                    this.recentBlockedUnavailableByConversation.set(conversationId, {
+                                                        unavailableItems: [...firewallOutcome.toolResult.itens_indisponiveis],
+                                                        blockedAtMs: Date.now()
+                                                    });
+                                                }
                                             }
                                             console.warn(`[AutomationWorker - Pedido] 🛡️ Envio bloqueado pelo Firewall Pré-Lançamento (${firewallOutcome.reason}):`, JSON.stringify(firewallOutcome.toolResult));
                                             return firewallOutcome.toolResult;
@@ -7426,7 +7829,13 @@ class AutomationWorker {
                                                         lastSubmittedOrderPayload: persistedOrderPayload,
                                                         timestamp: Date.now()
                                                     });
+                                                    this.recentBlockedUnavailableByConversation?.delete(conversationId);
                                                     closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                                                    await clearOrderConfirmationCandidateAsyncSafe({
+                                                        tenantId,
+                                                        conversationId,
+                                                        reason: 'order_submitted_gastrofood'
+                                                    });
                                                 }
 
                                                 // Atualiza imediatamente o perfil de compra 360º do cliente na Ficha do Contato
@@ -7921,6 +8330,7 @@ class AutomationWorker {
                                         }
 
                                         if (pixLinkRes.ok && pixLinkRes.charge) {
+                                            sessionOrderContext.lastPixPublicUrl = pixLinkRes.publicUrl || sessionOrderContext.lastPixPublicUrl || null;
                                             functionResult = {
                                                 sucesso: true,
                                                 status_http: response.status,
@@ -8012,6 +8422,7 @@ class AutomationWorker {
                                         });
 
                                         if (staticFallbackLink.ok && staticFallbackLink.charge) {
+                                            sessionOrderContext.lastPixPublicUrl = staticFallbackLink.publicUrl || sessionOrderContext.lastPixPublicUrl || null;
                                             functionResult = {
                                                 sucesso: true,
                                                 modo_contingencia_estatico: true,
@@ -8107,6 +8518,7 @@ class AutomationWorker {
                                         clientLastMessage: textMessage
                                     });
                                     if (staticCatchLink?.ok && staticCatchLink.charge) {
+                                        sessionOrderContext.lastPixPublicUrl = staticCatchLink.publicUrl || sessionOrderContext.lastPixPublicUrl || null;
                                         functionResult = {
                                             sucesso: true,
                                             modo_contingencia_estatico: true,
@@ -8604,20 +9016,26 @@ class AutomationWorker {
                                                     .select('*')
                                                     .eq('tenant_id', tenantId)
                                                     .in('passo_id', stepIds)
-                                                    .eq('ativo', true)
                                                     .order('ordem', { ascending: true });
 
                                                 if (errOpcoes) throw errOpcoes;
 
                                                 const opMap = new Map();
+                                                const inactiveOpMap = new Map();
                                                 (dbOpcoes || []).forEach(op => {
+                                                    if (op.ativo === false) {
+                                                        if (!inactiveOpMap.has(op.passo_id)) inactiveOpMap.set(op.passo_id, []);
+                                                        inactiveOpMap.get(op.passo_id).push(op);
+                                                        return;
+                                                    }
                                                     if (!opMap.has(op.passo_id)) opMap.set(op.passo_id, []);
                                                     opMap.get(op.passo_id).push(op);
                                                 });
 
                                                 passosAtivos = realActivePassos.map(ps => ({
                                                     ...ps,
-                                                    opcoes: opMap.get(ps.id) || []
+                                                    opcoes: opMap.get(ps.id) || [],
+                                                    _inactiveOpcoes: inactiveOpMap.get(ps.id) || []
                                                 }));
                                                 passosMap.set(produto.id, passosAtivos);
                                             } else if (!hasDummyConfirmedNoSteps && companySettings?.cardapio_json_url) {
@@ -8629,6 +9047,96 @@ class AutomationWorker {
                                             }
                                         } else {
                                             console.log(`[AutomationWorker - Adicionais] Cache HIT para adicionais do produto ${produto.name} (${produto.id}): ${passosAtivos.length} passos.`);
+                                        }
+
+                                        // Validação de disponibilidade em tempo real dos complementos (produto_opcao_id) + produto pai via ValidateProductsByDisponibility (cache 90s)
+                                        const customStepFetch =
+                                            AutomationWorker._testStepDisponibilityFetchImpl ||
+                                            companySettings?._stepDisponibilityFetchImpl ||
+                                            null;
+                                        const shouldRunStepDisponibilityCheck = Boolean(
+                                            (companySettings?.gfood_store_id || companySettings?.cardapio_json_url || companySettings?.pedido_json_url || customStepFetch) &&
+                                            !(
+                                                process.env.NODE_TEST_CONTEXT &&
+                                                !customStepFetch &&
+                                                companySettings?._enableLiveDisponibilityInTests !== true &&
+                                                globalThis.fetch === ORIGINAL_NATIVE_FETCH
+                                            )
+                                        );
+
+                                        if (shouldRunStepDisponibilityCheck) {
+                                            const targetUuids = collectStepProductUuidsForDisponibility(passosAtivos, produto.id);
+                                            if (targetUuids.length > 0) {
+                                                const disponibility = await filterAvailableGastrofoodProductIds({
+                                                    storeId: companySettings?.gfood_store_id || '',
+                                                    companySettings,
+                                                    productIds: targetUuids,
+                                                    ttlMs: 90_000,
+                                                    fetchImpl: customStepFetch || globalThis.fetch
+                                                });
+
+                                                if (disponibility.ok) {
+                                                    const cleanParentUuid = cleanGastrofoodUuid(String(produto.id || '').split('_')[0]);
+                                                    if (cleanParentUuid && !disponibility.availableSet.has(cleanParentUuid)) {
+                                                        produto.ativo = false;
+                                                        if (disponibility.fromLiveApi && tenantId) {
+                                                            Promise.resolve(
+                                                                supabase
+                                                                    .from('cardapio_produtos')
+                                                                    .update({ ativo: false })
+                                                                    .eq('tenant_id', tenantId)
+                                                                    .eq('id', produto.id)
+                                                            ).catch(() => {});
+                                                        }
+                                                    } else if (Array.isArray(passosAtivos) && passosAtivos.length > 0) {
+                                                        const stepFilterRes = applyLiveDisponibilityToProductSteps(
+                                                            passosAtivos,
+                                                            disponibility.availableSet,
+                                                            { mutate: true }
+                                                        );
+                                                        passosAtivos = stepFilterRes.steps;
+                                                        passosMap.set(produto.id, passosAtivos);
+
+                                                        if (stepFilterRes.newlyUnavailableOptionUuids.length > 0 && tenantId) {
+                                                            console.log(`[AutomationWorker - Adicionais LiveGuard] Ocultando complementos pausados em tempo real para "${produto.name}": ${stepFilterRes.newlyUnavailableOptionUuids.join(', ')}`);
+                                                            Promise.resolve(
+                                                                supabase
+                                                                    .from('cardapio_opcoes')
+                                                                    .update({ ativo: false })
+                                                                    .eq('tenant_id', tenantId)
+                                                                    .in('produto_opcao_id', stepFilterRes.newlyUnavailableOptionUuids)
+                                                            ).catch((healErr) => {
+                                                                console.warn('[AutomationWorker - Adicionais LiveGuard] Aviso no self-heal de cardapio_opcoes:', healErr?.message || healErr);
+                                                            });
+                                                        }
+
+                                                        // Se uma opção anteriormente inativa voltou a ficar ativa no ERP, re-sincroniza ProdutoComPassos (com cooldown de 5m)
+                                                        if (
+                                                            disponibility.fromLiveApi &&
+                                                            stepFilterRes.reactivatedOptionUuids.length > 0 &&
+                                                            companySettings?.cardapio_json_url
+                                                        ) {
+                                                            const cooldownKey = `${tenantId}:${produto.id}`;
+                                                            const lastJitAt = productStepUnpauseJitCooldown.get(cooldownKey) || 0;
+                                                            if (Date.now() - lastJitAt > 5 * 60 * 1000) {
+                                                                productStepUnpauseJitCooldown.set(cooldownKey, Date.now());
+                                                                try {
+                                                                    const refreshedSteps = await fetchAndPersistProductStepsJIT(tenantId, companySettings, produto, cache);
+                                                                    if (Array.isArray(refreshedSteps) && refreshedSteps.length > 0) {
+                                                                        const rechecked = applyLiveDisponibilityToProductSteps(
+                                                                            refreshedSteps,
+                                                                            disponibility.availableSet,
+                                                                            { mutate: true }
+                                                                        );
+                                                                        passosAtivos = rechecked.steps;
+                                                                        passosMap.set(produto.id, passosAtivos);
+                                                                    }
+                                                                } catch (_) {}
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
 
                                         const parentGrp = (cache.grupos || []).find(g => String(g.id) === String(produto.grupo_id)) || null;
@@ -8996,6 +9504,14 @@ class AutomationWorker {
                             if (toolExecutionHistory.length > 0) {
                                 toolExecutionHistory[toolExecutionHistory.length - 1].result = functionResult;
                             }
+                            if (
+                                call.name === 'Enviar_pedido_gastrofood' &&
+                                functionResult?.bloqueado_item_indisponivel === true &&
+                                Array.isArray(functionResult?.itens_indisponiveis)
+                            ) {
+                                sessionOrderContext.lastBlockedUnavailableItems = [...functionResult.itens_indisponiveis];
+                            }
+                            sessionOrderContext.toolExecutionHistory = toolExecutionHistory;
 
                             functionResponseParts.push({
                                 functionResponse: {
@@ -9693,7 +10209,9 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                         companyName,
                         companySettings,
                         domainCaps,
-                        activeSessionMsgs
+                        activeSessionMsgs,
+                        contactInfo,
+                        continuityContext
                     });
                 } catch (_) {}
             }
@@ -10032,6 +10550,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 }
 
                 let msgResult = null;
+                let insertedBotMsgId = null;
                 const extraRawPayload = (coordOpts?.extraRawPayload && typeof coordOpts.extraRawPayload === 'object')
                     ? coordOpts.extraRawPayload
                     : {};
@@ -10116,6 +10635,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                                 ...attributionPayloadFields
                             }
                         }).select('*').single();
+
+                        if (savedFallbackMsg?.id) {
+                            insertedBotMsgId = savedFallbackMsg.id;
+                        }
 
                         if (conversationId) {
                             await db.from('conversations').update({
@@ -10232,6 +10755,9 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                             .maybeSingle();
                         if (updatedBotMsg) savedMsg = updatedBotMsg;
                     }
+                    if (savedMsg?.id) {
+                        insertedBotMsgId = savedMsg.id;
+                    }
 
                     if (conversationId) {
                         await db.from('conversations').update({
@@ -10257,12 +10783,108 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     this.pendingHandoffConvs.delete(conversationId);
                     ticketAutoResolveManager.cancelPendingPostReplyResolve(conversationId);
                     closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                    await clearOrderConfirmationCandidateAsyncSafe({
+                        tenantId,
+                        conversationId,
+                        reason: 'human_handoff_dispatched'
+                    });
                     await db.from('conversations').update({
                         status: 'open',
                         ai_paused: true,
                         ai_paused_manually: false
                     }).eq('id', conversationId);
                     console.log(`[AutomationWorker] Transferência humana efetivada APÓS envio da resposta na conversa ${conversationId}.`);
+                }
+
+                // Watcher 3m + 3m de resumo de pedido pronto para lançamento (apenas respostas reais ao WhatsApp, nunca simulação nem nudges automatizados)
+                if (
+                    !botSettings?.is_simulation &&
+                    instanceId !== 'simulador' &&
+                    !didTriggerHumanHandoff &&
+                    tenantId &&
+                    conversationId &&
+                    !extraRawPayload?.order_confirmation_followup_stage &&
+                    !extraRawPayload?.closing_soon_nudge_key
+                ) {
+                    try {
+                        const orderConfirmMod = AutomationWorker._testOrderConfirmationOverrides || (await loadOrderConfirmationFollowUpModule());
+                        const detectSummaryFn = orderConfirmMod?.detectLaunchReadyOrderSummary;
+                        const followUpMgr = orderConfirmMod?.orderConfirmationFollowUpManager;
+                        if (typeof detectSummaryFn === 'function' && followUpMgr && typeof followUpMgr.registerCandidate === 'function') {
+                            const sessionCtx = coordOpts?.sessionContext || params?.sessionContext || params?.sessionOrderContext || null;
+                            let resolvedContactInfo = sessionCtx?.contactInfo || params?.contactInfo || null;
+                            if (!resolvedContactInfo && contactId) {
+                                try {
+                                    const { data: fetchedContact } = await db
+                                        .from('contacts')
+                                        .select('id, name, phone, id_gastro_food')
+                                        .eq('id', contactId)
+                                        .maybeSingle();
+                                    resolvedContactInfo = fetchedContact || null;
+                                } catch (_) {}
+                            }
+                            const resolvedCompanySettings = sessionCtx?.companySettings || params?.companySettings || {};
+                            const resolvedDomainCaps =
+                                sessionCtx?.domainCaps ||
+                                params?.domainCaps ||
+                                resolveBotDomainCapabilities({
+                                    botSettings,
+                                    companySettings: resolvedCompanySettings,
+                                    specialistRole: this.detectSpecialistRole(botSettings)
+                                });
+                            const resolvedIsStoreClosed = Boolean(sessionCtx?.isStoreClosed ?? params?.isStoreClosed ?? false);
+                            const estabGuid = String(resolvedCompanySettings?.gfood_store_id || '').replace(/[{}#\s]/g, '').trim();
+                            const contactPhone =
+                                resolvedContactInfo?.phone ||
+                                params?.phone ||
+                                (jid ? String(jid).split('@')[0].split(':')[0].replace(/\D/g, '') : '');
+                            const hasVerifiedCustomer = Boolean(
+                                getVerifiedGastrofoodCustomer({ tenantId, conversationId }) ||
+                                resolvedContactInfo?.id_gastro_food
+                            );
+                            const hasVerifiedDeliveryQuote = Boolean(
+                                findVerifiedDeliveryQuote({ tenantId, conversationId })
+                            );
+                            const hasRecentOrder = Boolean(
+                                sessionCtx?.lastCreatedOrderId ||
+                                sessionCtx?.lastCreatedOrderNumber ||
+                                hasRecentSubmittedOrInFlightGastrofoodOrder({
+                                    tenantId,
+                                    conversationId,
+                                    storeId: estabGuid,
+                                    phone: contactPhone
+                                })
+                            );
+
+                            const summaryCheck = detectSummaryFn({
+                                responseText: finalResponseText,
+                                sessionOrderContext: sessionCtx,
+                                domainCaps: resolvedDomainCaps,
+                                isStoreClosed: resolvedIsStoreClosed,
+                                hasVerifiedCustomer,
+                                hasVerifiedDeliveryQuote,
+                                hasRecentOrder
+                            });
+
+                            if (summaryCheck?.ready === true) {
+                                followUpMgr.registerCandidate({
+                                    tenantId,
+                                    conversationId,
+                                    contactId: resolvedContactInfo?.id || contactId || null,
+                                    instanceId,
+                                    jid,
+                                    phone: contactPhone,
+                                    customerName: resolvedContactInfo?.name || '',
+                                    summaryMessageId: insertedBotMsgId || msgResult?.key?.id || null,
+                                    summaryText: finalResponseText,
+                                    summaryTimestampMs: Date.now(),
+                                    paymentKind: summaryCheck.paymentKind
+                                });
+                            }
+                        }
+                    } catch (errConfirmHook) {
+                        console.warn('[AutomationWorker - OrderConfirmationHook] Aviso não-bloqueante ao avaliar resumo de pedido:', errConfirmHook?.message || errConfirmHook);
+                    }
                 }
 
                 closingSoonNudgeManager.touchStoreReply({ tenantId, conversationId, atMs: Date.now() });

@@ -31,6 +31,7 @@ const pendingPixOrdersStore = new Map();
 const inFlightOrderLocks = new Map();
 const storeMetaCache = new Map();
 const storeOpenCache = new Map();
+const productDisponibilityCache = new Map();
 
 function buildSessionKey(tenantId, conversationId) {
     return `${String(tenantId || 'default').trim()}:${String(conversationId || 'default').trim()}`;
@@ -65,6 +66,7 @@ export function resetGastrofoodFirewallStateForTests() {
     inFlightOrderLocks.clear();
     storeMetaCache.clear();
     storeOpenCache.clear();
+    productDisponibilityCache.clear();
 }
 
 /**
@@ -1030,10 +1032,21 @@ export function recordVerifiedDeliveryQuote({ tenantId, conversationId, quote })
     sessionQuoteStore.set(key, { timestamp: Date.now(), quotes: bucket });
 }
 
-export function findVerifiedDeliveryQuote({ tenantId, conversationId, address }) {
+export function findVerifiedDeliveryQuote({ tenantId, conversationId, address } = {}) {
     pruneExpiredMap(sessionQuoteStore, SESSION_TTL_MS);
     const bucket = sessionQuoteStore.get(buildSessionKey(tenantId, conversationId))?.quotes;
     if (!bucket) return null;
+    if (address === undefined || address === null) {
+        let latest = null;
+        for (const q of bucket.values()) {
+            if (!q || (Date.now() - q.timestamp) >= SESSION_TTL_MS) continue;
+            if (q.dentroDoRaio === false || q.withinRadius === false) continue;
+            if (!latest || q.timestamp >= latest.timestamp) {
+                latest = q;
+            }
+        }
+        return latest;
+    }
     const addrKey = normalizeAddressLookupKey(address);
     const exact = bucket.get(addrKey);
     if (exact && (Date.now() - exact.timestamp) < SESSION_TTL_MS) return exact;
@@ -1724,6 +1737,180 @@ export async function validateGastrofoodCartAvailability({
         unavailableProducts,
         unavailableNames
     };
+}
+
+/**
+ * Filtra em lote (com cache curto em memória de 90s por `(cleanStoreId, uuid)`) quais UUIDs de produtos/complementos
+ * (`BnProduto`, incluindo `produto_opcao_id` de passos de `Consultar_adicionais_produto`) estão disponíveis em tempo real
+ * no ERP GastroFood via `POST /v6/server/nuvem/PedidoCardapioService/ValidateProductsByDisponibility`.
+ *
+ * Fail-open exclusivamente em falha HTTP/rede para que oscilações temporárias do ERP não quebrem a navegação do cardápio.
+ */
+export async function filterAvailableGastrofoodProductIds({
+    storeId = '',
+    companySettings = {},
+    productIds = [],
+    token = '',
+    ttlMs = 90_000,
+    forceRefresh = false,
+    fetchImpl = globalThis.fetch
+} = {}) {
+    const cleanStoreId = cleanGastrofoodUuid(storeId || companySettings?.gfood_store_id || '');
+    const cacheScope = cleanStoreId || 'default';
+    const effectiveTtlMs = Number.isFinite(Number(ttlMs)) && Number(ttlMs) >= 0 ? Number(ttlMs) : 90_000;
+    const now = Date.now();
+
+    if (productDisponibilityCache.size > 8000) {
+        for (const [k, v] of productDisponibilityCache.entries()) {
+            if (!v || (now - (v.timestamp || 0)) >= Math.max(effectiveTtlMs, 90_000)) {
+                productDisponibilityCache.delete(k);
+            }
+        }
+    }
+
+    const uniqueIds = [];
+    const seen = new Set();
+    for (const rawId of (Array.isArray(productIds) ? productIds : [])) {
+        const baseCandidate = String(rawId || '').split('_')[0];
+        const uuid = cleanGastrofoodUuid(baseCandidate);
+        if (uuid && uuid !== ZERO_GUID && !seen.has(uuid)) {
+            seen.add(uuid);
+            uniqueIds.push(uuid);
+        }
+    }
+
+    if (uniqueIds.length === 0) {
+        return {
+            ok: true,
+            availableSet: new Set(),
+            unavailableIds: [],
+            fromLiveApi: false
+        };
+    }
+
+    const availableSet = new Set();
+    const uncachedIds = [];
+
+    for (const uuid of uniqueIds) {
+        const cacheKey = `${cacheScope}:${uuid}`;
+        if (!forceRefresh && effectiveTtlMs > 0) {
+            const cached = productDisponibilityCache.get(cacheKey);
+            if (cached && (now - cached.timestamp) < effectiveTtlMs) {
+                if (cached.available === true) {
+                    availableSet.add(uuid);
+                }
+                continue;
+            }
+        }
+        uncachedIds.push(uuid);
+    }
+
+    if (uncachedIds.length === 0) {
+        return {
+            ok: true,
+            availableSet,
+            unavailableIds: uniqueIds.filter((id) => !availableSet.has(id)),
+            fromLiveApi: false,
+            fromCache: true
+        };
+    }
+
+    if (typeof fetchImpl !== 'function') {
+        for (const uuid of uncachedIds) availableSet.add(uuid);
+        return {
+            ok: false,
+            degraded: true,
+            availableSet,
+            unavailableIds: uniqueIds.filter((id) => !availableSet.has(id)),
+            fromLiveApi: false
+        };
+    }
+
+    const effectiveToken =
+        token ||
+        companySettings?.cardapio_json_token ||
+        companySettings?.pedido_json_token ||
+        DEFAULT_GASTROFOOD_TOKEN;
+
+    const headers = {
+        Authorization: buildAuthHeader(effectiveToken),
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+    };
+
+    const resolvedNuvemBase =
+        deriveXDataServiceBases({ companySettings }).nuvemBaseUrl ||
+        BASE_NUVEM_URL;
+    const endpointUrl = `${resolvedNuvemBase.replace(/\/+$/, '')}/PedidoCardapioService/ValidateProductsByDisponibility`;
+    const bracedPayload = uncachedIds.map((id) => `{${id}}`);
+
+    try {
+        const res = await fetchImpl(endpointUrl, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(bracedPayload),
+            signal: AbortSignal.timeout(8000)
+        });
+
+        if (!res || !res.ok) {
+            const status = res?.status ?? 0;
+            StructuredLogger.warn({
+                subsystem: SUBSYSTEMS.GASTROFOOD,
+                code: 'GASTROFOOD_STEP_DISPONIBILITY_HTTP_ERROR',
+                message: `[GastrofoodFirewall] ValidateProductsByDisponibility (batch steps) retornou HTTP ${status}. Fail-open aplicado.`,
+                httpStatus: status
+            });
+            for (const uuid of uncachedIds) availableSet.add(uuid);
+            return {
+                ok: false,
+                degraded: true,
+                availableSet,
+                unavailableIds: uniqueIds.filter((id) => !availableSet.has(id)),
+                fromLiveApi: false
+            };
+        }
+
+        const json = await res.json();
+        const list = Array.isArray(json?.value) ? json.value : (Array.isArray(json) ? json : []);
+        const liveReturnedSet = new Set(
+            list.map((id) => cleanGastrofoodUuid(id)).filter(Boolean)
+        );
+        const cacheTs = Date.now();
+
+        for (const uuid of uncachedIds) {
+            const isAvailable = liveReturnedSet.has(uuid);
+            if (effectiveTtlMs > 0) {
+                productDisponibilityCache.set(`${cacheScope}:${uuid}`, {
+                    timestamp: cacheTs,
+                    available: isAvailable
+                });
+            }
+            if (isAvailable) {
+                availableSet.add(uuid);
+            }
+        }
+
+        return {
+            ok: true,
+            availableSet,
+            unavailableIds: uniqueIds.filter((id) => !availableSet.has(id)),
+            fromLiveApi: true
+        };
+    } catch (err) {
+        StructuredLogger.warn({
+            subsystem: SUBSYSTEMS.GASTROFOOD,
+            code: 'GASTROFOOD_STEP_DISPONIBILITY_NETWORK_ERROR',
+            message: `[GastrofoodFirewall] Erro de rede em filterAvailableGastrofoodProductIds: ${err?.message || err}. Fail-open aplicado.`
+        });
+        for (const uuid of uncachedIds) availableSet.add(uuid);
+        return {
+            ok: false,
+            degraded: true,
+            availableSet,
+            unavailableIds: uniqueIds.filter((id) => !availableSet.has(id)),
+            fromLiveApi: false
+        };
+    }
 }
 
 export function buildGastrofoodOrderFingerprint(jsOrder = {}) {

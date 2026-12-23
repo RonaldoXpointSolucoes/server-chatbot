@@ -904,12 +904,112 @@ export function searchCatalogAndSubitems({ produtos = [], grupos = [], passosByP
 }
 
 /**
+ * Collects all distinct valid GastroFood `BnProduto` UUIDs (`produto_opcao_id` / `raw_opcao_id` / `id` prefix)
+ * across active and cached-inactive step options (plus optional `productId`) for batch `ValidateProductsByDisponibility`.
+ */
+export function collectStepProductUuidsForDisponibility(steps = [], productId = '') {
+  const uuids = [];
+  const seen = new Set();
+  const pushIfValid = (candidate) => {
+    const clean = extractValidGastrofoodUuid(candidate);
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      uuids.push(clean);
+    }
+  };
+  if (productId) pushIfValid(productId);
+  for (const st of (Array.isArray(steps) ? steps : [])) {
+    if (!st || typeof st !== 'object') continue;
+    for (const opt of (Array.isArray(st.opcoes) ? st.opcoes : [])) {
+      if (!opt || typeof opt !== 'object') continue;
+      pushIfValid(opt.produto_opcao_id || opt.raw_opcao_id || opt.id);
+    }
+    for (const inactiveOpt of (Array.isArray(st._inactiveOpcoes) ? st._inactiveOpcoes : [])) {
+      if (!inactiveOpt || typeof inactiveOpt !== 'object') continue;
+      pushIfValid(inactiveOpt.produto_opcao_id || inactiveOpt.raw_opcao_id || inactiveOpt.id);
+    }
+  }
+  return uuids;
+}
+
+/**
+ * Filters step options in memory against a live/cached `availableSet` (normalized uppercase UUIDs without `{}`)
+ * returned by `filterAvailableGastrofoodProductIds`, tracking newly paused options (for DB self-healing `{ ativo: false }`)
+ * and previously inactive options that became available again (`reactivatedOptionUuids`).
+ */
+export function applyLiveDisponibilityToProductSteps(steps = [], availableSet = null, { mutate = true } = {}) {
+  if (!(availableSet instanceof Set)) {
+    return {
+      steps: Array.isArray(steps) ? steps : [],
+      newlyUnavailableOptionUuids: [],
+      newlyUnavailableOptionRowIds: [],
+      reactivatedOptionUuids: []
+    };
+  }
+
+  const newlyUnavailableUuidsSet = new Set();
+  const newlyUnavailableRowIds = [];
+  const reactivatedUuidsSet = new Set();
+
+  const nextSteps = (Array.isArray(steps) ? steps : []).map((st) => {
+    if (!st || typeof st !== 'object') return st;
+    const activeOpts = Array.isArray(st.opcoes) ? st.opcoes : [];
+    const inactiveOpts = Array.isArray(st._inactiveOpcoes) ? [...st._inactiveOpcoes] : [];
+    const keptOpts = [];
+
+    for (const opt of activeOpts) {
+      if (!opt || typeof opt !== 'object') continue;
+      const optUuid = extractValidGastrofoodUuid(opt.produto_opcao_id || opt.raw_opcao_id || opt.id);
+      if (optUuid && !availableSet.has(optUuid)) {
+        newlyUnavailableUuidsSet.add(optUuid);
+        if (opt.id) newlyUnavailableRowIds.push(opt.id);
+        const pausedClone = { ...opt, ativo: false };
+        if (!inactiveOpts.some((io) => String(io?.id || '') === String(pausedClone.id || ''))) {
+          inactiveOpts.push(pausedClone);
+        }
+        continue;
+      }
+      keptOpts.push(opt);
+    }
+
+    for (const inact of inactiveOpts) {
+      if (!inact || typeof inact !== 'object') continue;
+      const inactUuid = extractValidGastrofoodUuid(inact.produto_opcao_id || inact.raw_opcao_id || inact.id);
+      if (inactUuid && availableSet.has(inactUuid) && !newlyUnavailableUuidsSet.has(inactUuid)) {
+        reactivatedUuidsSet.add(inactUuid);
+      }
+    }
+
+    if (mutate) {
+      st.opcoes = keptOpts;
+      st._inactiveOpcoes = inactiveOpts;
+      return st;
+    }
+    return {
+      ...st,
+      opcoes: keptOpts,
+      _inactiveOpcoes: inactiveOpts
+    };
+  });
+
+  return {
+    steps: nextSteps,
+    newlyUnavailableOptionUuids: [...newlyUnavailableUuidsSet],
+    newlyUnavailableOptionRowIds: newlyUnavailableRowIds,
+    reactivatedOptionUuids: [...reactivatedUuidsSet]
+  };
+}
+
+/**
  * Formats steps cleanly for Gemini tool responses so the model understands mandatory flags,
  * `qtd_gratis`, `tipo_calc_custom` (0=soma, 1=média, 2=maior preço), and exact option codes/prices.
  */
-export function formatStepsForAITool(product, steps = []) {
+export function formatStepsForAITool(product, steps = [], { availableSet = null } = {}) {
+  const effectiveSteps = (availableSet instanceof Set)
+    ? applyLiveDisponibilityToProductSteps(steps, availableSet, { mutate: false }).steps
+    : (steps || []);
   const basePrice = Number(product?.price || 0);
-  const formattedPassos = (steps || [])
+  const formattedPassos = effectiveSteps
     .filter(st => isCatalogStepActive(st))
     .sort((a, b) => (a.numero_passo ?? a.ordem ?? 0) - (b.numero_passo ?? b.ordem ?? 0))
     .map(st => {
