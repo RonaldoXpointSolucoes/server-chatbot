@@ -32,8 +32,10 @@ import { evaluateRecentHumanConversationGuard } from './human-pause.js';
 import {
   cleanGastrofoodUuid,
   getPendingGastrofoodPixOrder,
+  clearPendingGastrofoodPixOrder,
   hasRecentSubmittedOrInFlightGastrofoodOrder
 } from './gastrofood-order-firewall.js';
+import { createInternalCrmNote } from './crm-internal-note-helper.js';
 import { hasActiveCustomerDeliveryBridge } from './courier-customer-bridge.js';
 import { isActiveShiftCourier } from './courier-roster-service.js';
 import {
@@ -49,6 +51,9 @@ export const POST_REPLY_RESOLVE_DELAY_MS = 1500; // 1.5s
 export const TENANT_CONFIG_CACHE_TTL_MS = 60 * 1000; // 60s
 export const DEFAULT_SWEEP_LOOKBACK_HOURS = 72; // 72h
 export const POST_DELIVERY_ISSUE_GUARD_WINDOW_MS = 6 * 60 * 60 * 1000; // 6h
+export const PENDING_PIX_LINK_LOOKBACK_MS = 3 * 60 * 60 * 1000; // 3h
+export const MIN_PIX_POST_FOLLOWUP_GRACE_MS = 30 * 60 * 1000; // 30m after 15m follow-up
+export const MIN_PIX_TOTAL_GRACE_MINUTES = 45; // 15m follow-up + 30m post-follow-up minimum
 
 export const RESOLVABLE_CONVERSATION_STATUSES = Object.freeze([
   'bot',
@@ -105,7 +110,10 @@ const PIX_REQUEST_MARKER_REGEX =
   /(?:\/api\/v1\/pix\/public\/|\/pix\/[A-Za-z0-9_-]{4,}|000201[0-9A-Za-z]{15,}|br\.gov\.bcb\.pix|\baguardando\s+(?:o\s+)?(?:seu\s+)?(?:pagamento|comprovante(?:\s+do\s+pix)?)\b|\bassim\s+que\s+(?:realizar|fizer|efetuar)\s+o\s+(?:pagamento|pix)\b|\bpix\s+copia\s+e\s+cola\b)/i;
 
 const PIX_OR_ORDER_CONFIRMED_MARKER_REGEX =
-  /(?:\bpagamento\s+(?:via\s+pix\s+|pix\s+)?(?:confirmado|aprovado|recebido|identificado)\b|SEU\s+PEDIDO\s+EST[ÁA]\s+SENDO\s+PREPARADO|SEU\s+PEDIDO\s+EST[ÁA]\s+A\s+CAMINHO|SEU\s+PEDIDO\s+FOI\s+CONCLU[ÍI]DO)/i;
+  /(?:\bpagamento\s+(?:via\s+pix\s+|pix\s+)?(?:confirmado|aprovado|recebido|identificado)\b|Segue\s+seu\s+pedido|SEU\s+PEDIDO\s+EST[ÁA]\s+SENDO\s+PREPARADO|SEU\s+PEDIDO\s+EST[ÁA]\s+A\s+CAMINHO|SEU\s+PEDIDO\s+FOI\s+CONCLU[ÍI]DO)/i;
+
+const PIX_FOLLOWUP_SENT_MARKER_REGEX =
+  /aguarda(?:ndo)?.*confirma[cç][aã]o.*(?:pagamento|pix).*(?:liberar|liberado|preparo).*cozinha/i;
 
 const POST_DELIVERY_ISSUE_NOTE_REGEX = /OCORR[ÊE]NCIA\s+P[ÓO]S-ENTREGA/i;
 
@@ -279,7 +287,7 @@ export function resolveEffectiveTicketAutoResolveConfig(
         ? raw.apply_inactivity_to_human_replies
         : false,
     human_inactivity_minutes: clampInt(raw.human_inactivity_minutes, 45, 1, 1440),
-    pix_grace_minutes: clampInt(raw.pix_grace_minutes, 35, 1, 1440),
+    pix_grace_minutes: clampInt(raw.pix_grace_minutes, 60, 1, 1440),
     protect_human_handoff:
       typeof raw.protect_human_handoff === 'boolean' ? raw.protect_human_handoff : true,
     protect_delivery_bridge:
@@ -657,6 +665,47 @@ function hasInFlightJobForConversation(AutomationWorkerRef, conversation, contac
  * Shared 8-Gate Safety Firewall (`evaluateAutoResolveEligibility`).
  * Every automatic or manual sweep resolution MUST pass all 8 gates.
  */
+function parseAnyTimestampMs(raw, fallbackMs = 0) {
+  if (!raw) return fallbackMs;
+  const ms = raw instanceof Date ? raw.getTime() : new Date(raw).getTime();
+  return Number.isFinite(ms) ? ms : fallbackMs;
+}
+
+async function fetchActivePendingPixLinksByConversations(db, conversationIds = [], nowMs = Date.now()) {
+  const map = new Map();
+  if (!db || typeof db.from !== 'function') return map;
+  const ids = [...new Set((Array.isArray(conversationIds) ? conversationIds : []).filter(Boolean))];
+  if (ids.length === 0) return map;
+
+  try {
+    const cutoffIso = new Date(nowMs - PENDING_PIX_LINK_LOOKBACK_MS).toISOString();
+    let query = db
+      .from('pix_payment_links')
+      .select('*')
+      .eq('status', 'PENDING')
+      .gte('created_at', cutoffIso);
+
+    query = ids.length === 1
+      ? query.eq('conversation_id', ids[0])
+      : query.in('conversation_id', ids);
+
+    const { data, error } = await query;
+    if (error || !Array.isArray(data)) return map;
+
+    for (const row of data) {
+      if (!row?.conversation_id) continue;
+      if (String(row.status || 'PENDING').trim().toUpperCase() !== 'PENDING') continue;
+      const list = map.get(row.conversation_id) || [];
+      list.push(row);
+      map.set(row.conversation_id, list);
+    }
+  } catch {
+    // Gracefully tolerate pre-migration DBs or lightweight unit test mocks
+  }
+
+  return map;
+}
+
 export function evaluateAutoResolveEligibility({
   rule = 'inactivity',
   subRule = null,
@@ -667,6 +716,7 @@ export function evaluateAutoResolveEligibility({
   conversation = null,
   contact = null,
   recentMessages = [],
+  pendingPixLinks = [],
   outgoingBotReply = '',
   AutomationWorkerRef = null,
   tenantId = null,
@@ -952,10 +1002,128 @@ export function evaluateAutoResolveEligibility({
     }
   }
 
-  // GATE 6 (`pix_grace_minutes`): Block while awaiting PIX payment / receipt
-  const pixGraceMs = Math.max(1, Number(cfg.pix_grace_minutes) || 35) * 60 * 1000;
+  // GATE 6 (`pix_grace_minutes` & `pix_payment_links` follow-up + post-follow-up protection): Block while awaiting PIX payment / receipt
+  const configuredPixGraceMinutes = Math.max(1, Number(cfg.pix_grace_minutes) || 60);
+  const pixGraceMs = configuredPixGraceMinutes * 60 * 1000;
+  const minPendingLinkGraceMs =
+    Math.max(Number(cfg.pix_grace_minutes) || 60, MIN_PIX_TOTAL_GRACE_MINUTES) * 60 * 1000;
   const cleanStoreId = cleanGastrofoodUuid(companySettings?.gfood_store_id || '');
   const contactPhone = contact?.phone || contact?.whatsapp_jid || '';
+
+  // Inspect recent messages for PDV confirmation, Pix prompts, and 15m PixFollowUpManager nudges
+  let latestPixPromptTsMs = 0;
+  let latestPixConfirmationTsMs = 0;
+  let latestFollowUpMsgTsMs = 0;
+  let latestClientReplyTsMs = 0;
+
+  for (const m of allSortedDesc) {
+    const mTs = getMessageTimestampMs(m, 0);
+    if (!mTs) continue;
+    const txt = String(m?.text_content ?? m?.text ?? '');
+    const sp = classifyMessageSpeaker(m);
+
+    if (sp === 'client') {
+      if (mTs > latestClientReplyTsMs) latestClientReplyTsMs = mTs;
+      continue;
+    }
+
+    const isFollowUpNudge =
+      m?.metadata?.pix_followup_15m === true ||
+      m?.raw_payload?.pix_followup_15m === true ||
+      m?.raw_payload?.metadata?.pix_followup_15m === true ||
+      (txt && PIX_FOLLOWUP_SENT_MARKER_REGEX.test(txt));
+
+    if (isFollowUpNudge && mTs > latestFollowUpMsgTsMs) {
+      latestFollowUpMsgTsMs = mTs;
+    }
+
+    if (!txt) continue;
+
+    if (PIX_OR_ORDER_CONFIRMED_MARKER_REGEX.test(txt)) {
+      if (mTs > latestPixConfirmationTsMs) latestPixConfirmationTsMs = mTs;
+    }
+
+    // Note: Do not let the 15m follow-up nudge itself reset `latestPixPromptTsMs` infinitely when a `pix_payment_links` row governs grace
+    if (!isFollowUpNudge && nowMs - mTs <= pixGraceMs && PIX_REQUEST_MARKER_REGEX.test(txt)) {
+      if (!PIX_OR_ORDER_CONFIRMED_MARKER_REGEX.test(txt) && mTs > latestPixPromptTsMs) {
+        latestPixPromptTsMs = mTs;
+      }
+    }
+  }
+
+  // Evaluate active `pix_payment_links` (`status = 'PENDING'`, within last 3h)
+  const abandonedPendingPixLinks = [];
+  const activePendingPixRows = (Array.isArray(pendingPixLinks) ? pendingPixLinks : []).filter((row) => {
+    if (!row || typeof row !== 'object') return false;
+    if (String(row.status || 'PENDING').trim().toUpperCase() !== 'PENDING') return false;
+    const createdMs = parseAnyTimestampMs(row.created_at || row.createdAt, 0);
+    if (createdMs > 0 && nowMs - createdMs > PENDING_PIX_LINK_LOOKBACK_MS) return false;
+    // Skip if PDV confirmation arrived in chat AFTER this Pix link was created
+    if (createdMs > 0 && latestPixConfirmationTsMs > createdMs) return false;
+    return true;
+  });
+
+  if (rule !== 'pdv_order_completed' && activePendingPixRows.length > 0) {
+    if (rule !== 'inactivity') {
+      return {
+        eligible: false,
+        gate: 6,
+        reason: 'pending_pix_link_blocks_topic_completion',
+        effectiveConfig: cfg
+      };
+    }
+
+    for (const row of activePendingPixRows) {
+      const createdMs = parseAnyTimestampMs(row.created_at || row.createdAt, 0);
+      const rowFollowUpMs = parseAnyTimestampMs(row.followup_sent_at || row.followupSentAt, 0);
+      const effectiveFollowUpMs = Math.max(
+        rowFollowUpMs,
+        latestFollowUpMsgTsMs >= createdMs ? latestFollowUpMsgTsMs : 0
+      );
+
+      // 1) Never auto-resolve before the 15-minute PixFollowUpManager follow-up has been sent
+      if (!effectiveFollowUpMs) {
+        return {
+          eligible: false,
+          gate: 6,
+          reason: 'pending_pix_awaiting_15m_followup',
+          effectiveConfig: cfg
+        };
+      }
+
+      // 2) Never auto-resolve before at least 30 min have elapsed AFTER the 15m follow-up was sent
+      if (nowMs - effectiveFollowUpMs < MIN_PIX_POST_FOLLOWUP_GRACE_MS) {
+        return {
+          eligible: false,
+          gate: 6,
+          reason: 'pending_pix_post_followup_grace_window',
+          effectiveConfig: cfg
+        };
+      }
+
+      // 3) Enforce minimum total grace `Math.max(Number(cfg.pix_grace_minutes) || 60, 45)` minutes from `created_at`
+      if (!createdMs || nowMs - createdMs < minPendingLinkGraceMs) {
+        return {
+          eligible: false,
+          gate: 6,
+          reason: 'pending_pix_link_within_grace_window',
+          effectiveConfig: cfg
+        };
+      }
+
+      // 4) If customer replied after the follow-up, ensure full inactivity window since last interaction
+      if (latestClientReplyTsMs > effectiveFollowUpMs && idleMs < minPendingLinkGraceMs) {
+        return {
+          eligible: false,
+          gate: 6,
+          reason: 'pending_pix_recent_customer_interaction',
+          effectiveConfig: cfg
+        };
+      }
+
+      abandonedPendingPixLinks.push(row);
+    }
+  }
 
   const checkPendingPix = pendingPixChecker || getPendingGastrofoodPixOrder;
   const pendingPix = checkPendingPix({
@@ -964,6 +1132,7 @@ export function evaluateAutoResolveEligibility({
     storeId: cleanStoreId,
     phone: contactPhone
   });
+  let pendingPixExpiredBeyondGrace = false;
   if (pendingPix) {
     const pixAgeMs = pendingPix.timestamp ? nowMs - Number(pendingPix.timestamp) : 0;
     if (!pendingPix.timestamp || pixAgeMs <= pixGraceMs) {
@@ -974,9 +1143,10 @@ export function evaluateAutoResolveEligibility({
         effectiveConfig: cfg
       };
     }
+    pendingPixExpiredBeyondGrace = true;
   }
 
-  if (rule !== 'pdv_order_completed') {
+  if (rule !== 'pdv_order_completed' && !pendingPixExpiredBeyondGrace) {
     const checkInFlight = inFlightOrderChecker || hasRecentSubmittedOrInFlightGastrofoodOrder;
     if (
       checkInFlight({
@@ -995,30 +1165,9 @@ export function evaluateAutoResolveEligibility({
     }
   }
 
-  // Inspect outbound/bot messages within `pixGraceMs` for `/pix/` links, `000201` EMV, or awaiting-payment notices
-  let latestPixPromptTsMs = 0;
-  let latestPixConfirmationTsMs = 0;
-
-  for (const m of allSortedDesc) {
-    const mTs = getMessageTimestampMs(m, 0);
-    if (!mTs) continue;
-    const txt = String(m?.text_content ?? m?.text ?? '');
-    if (!txt) continue;
-    const sp = classifyMessageSpeaker(m);
-
-    if (sp !== 'client' && PIX_OR_ORDER_CONFIRMED_MARKER_REGEX.test(txt)) {
-      if (mTs > latestPixConfirmationTsMs) latestPixConfirmationTsMs = mTs;
-    }
-
-    if (sp !== 'client' && nowMs - mTs <= pixGraceMs && PIX_REQUEST_MARKER_REGEX.test(txt)) {
-      if (!PIX_OR_ORDER_CONFIRMED_MARKER_REGEX.test(txt) && mTs > latestPixPromptTsMs) {
-        latestPixPromptTsMs = mTs;
-      }
-    }
-  }
-
   if (
     rule !== 'pdv_order_completed' &&
+    abandonedPendingPixLinks.length === 0 &&
     latestPixPromptTsMs > 0 &&
     !(latestPixConfirmationTsMs > latestPixPromptTsMs)
   ) {
@@ -1165,7 +1314,8 @@ export function evaluateAutoResolveEligibility({
     reason: null,
     idleMinutes,
     lastSpeaker,
-    effectiveConfig: cfg
+    effectiveConfig: cfg,
+    abandonedPendingPixLinks
   };
 }
 
@@ -1188,6 +1338,7 @@ export async function resolveConversationAutomatically({
   subRule = null,
   reasonLabel = '',
   idleMinutes = null,
+  abandonedPendingPixLinks = null,
   now = new Date()
 } = {}) {
   const db = supabase || defaultSupabase;
@@ -1355,6 +1506,81 @@ export async function resolveConversationAutomatically({
     });
   } catch (_) {}
 
+  // 4b) If resolved for inactivity abandonment while unpaid PENDING Pix link(s) existed, expire links + record internal CRM note
+  const expiredPixShortCodes = [];
+  if (rule === 'inactivity') {
+    try {
+      const nowMs = Number.isNaN(nowDate.getTime()) ? Date.now() : nowDate.getTime();
+      let pixRowsToExpire = Array.isArray(abandonedPendingPixLinks)
+        ? abandonedPendingPixLinks
+        : null;
+
+      if (!pixRowsToExpire) {
+        const fetchedMap = await fetchActivePendingPixLinksByConversations(
+          db,
+          [conversation.id],
+          nowMs
+        );
+        pixRowsToExpire = fetchedMap.get(conversation.id) || [];
+      }
+
+      if (pixRowsToExpire.length > 0) {
+        const notedOrders = new Set();
+        for (const pixRow of pixRowsToExpire) {
+          const shortCode = String(pixRow?.short_code || pixRow?.shortCode || '').trim();
+          const orderNum = String(pixRow?.order_number || pixRow?.orderNumber || '')
+            .replace(/^#/, '')
+            .trim();
+          const orderId = String(pixRow?.order_id || pixRow?.orderId || '').trim();
+
+          if (shortCode) {
+            try {
+              await db
+                .from('pix_payment_links')
+                .update({ status: 'EXPIRED' })
+                .eq('short_code', shortCode);
+              expiredPixShortCodes.push(shortCode);
+            } catch (_) {}
+          }
+
+          if (tenantId && contactId) {
+            const noteDedupKey = orderNum || shortCode || 'pending';
+            if (!notedOrders.has(noteDedupKey)) {
+              notedOrders.add(noteDedupKey);
+              const displayNum = orderNum || shortCode || 'S/N';
+              await createInternalCrmNote({
+                supabase: db,
+                tenantId,
+                contactId,
+                conversationId: conversation.id,
+                category: 'ai_reported_anomaly',
+                title: `Pedido #${displayNum} encerrado por inatividade com Pix não pago (Status=1)`,
+                difficulty: `O Pedido #${displayNum} permaneceu com Pix pendente (Status=1) sem pagamento nem retorno do cliente após o lembrete automático de 15 minutos e o encerramento completo da janela de tolerância.`,
+                actionTaken: `Ticket auto-resolvido por inatividade (${effectiveReasonLabel}) e link Pix${shortCode ? ` (${shortCode})` : ''} marcado como EXPIRED.`,
+                orderNumber: orderNum,
+                orderId,
+                nowMs
+              });
+            }
+          }
+        }
+
+        try {
+          clearPendingGastrofoodPixOrder({
+            tenantId,
+            conversationId: conversation.id,
+            phone: contact?.phone || contact?.whatsapp_jid || ''
+          });
+        } catch (_) {}
+      }
+    } catch (pixAbandonErr) {
+      console.warn(
+        `[TicketAutoResolve] Aviso ao expirar link Pix abandonado na conversa ${conversation.id}:`,
+        pixAbandonErr?.message || pixAbandonErr
+      );
+    }
+  }
+
   // 5) Publish fast-path `'conversation.resolved'` via `realtime.publishInboxEvent`
   const broadcastPayload = {
     tenantId,
@@ -1388,6 +1614,7 @@ export async function resolveConversationAutomatically({
     resolvedAt: nowIso,
     systemMessage: insertedSystemMsg,
     closedTicketsCount,
+    expiredPixShortCodes,
     broadcastPayload
   };
 }
@@ -1668,6 +1895,13 @@ export class TicketAutoResolveManager {
           tenantCtx.companyName
         );
 
+        const nowEval = new Date();
+        const pendingPixMap = await fetchActivePendingPixLinksByConversations(
+          db,
+          [conversationId],
+          nowEval.getTime()
+        );
+
         const eligibility = evaluateAutoResolveEligibility({
           rule: 'topic_completion',
           subRule,
@@ -1677,10 +1911,11 @@ export class TicketAutoResolveManager {
           conversation: conv,
           contact,
           recentMessages: Array.isArray(msgsRes?.data) ? msgsRes.data : [],
+          pendingPixLinks: pendingPixMap.get(conversationId) || [],
           outgoingBotReply,
           AutomationWorkerRef: workerRef,
           tenantId,
-          now: new Date()
+          now: nowEval
         });
 
         if (!eligibility.eligible) {
@@ -1994,6 +2229,12 @@ export class TicketAutoResolveManager {
         }
       }
 
+      const pendingPixMap = await fetchActivePendingPixLinksByConversations(
+        db,
+        qualifiedConvs.map((q) => q.conv.id),
+        nowMs
+      );
+
       const resolvedItems = [];
       for (const { conv, tenantCtx, cfg } of qualifiedConvs) {
         const contact = conv.contact_id ? contactsMap.get(conv.contact_id) || null : null;
@@ -2012,6 +2253,7 @@ export class TicketAutoResolveManager {
           conversation: conv,
           contact,
           recentMessages: Array.isArray(recentMsgs) ? recentMsgs : [],
+          pendingPixLinks: pendingPixMap.get(conv.id) || [],
           AutomationWorkerRef: this.automationWorker,
           tenantId: conv.tenant_id,
           now: nowDate
@@ -2029,6 +2271,7 @@ export class TicketAutoResolveManager {
           rule: 'inactivity',
           reasonLabel,
           idleMinutes: eligibility.idleMinutes,
+          abandonedPendingPixLinks: eligibility.abandonedPendingPixLinks,
           now: nowDate
         });
 
@@ -2140,12 +2383,19 @@ export class TicketAutoResolveManager {
       }
     }
 
+    const pendingPixMap = await fetchActivePendingPixLinksByConversations(
+      db,
+      list.map((c) => c.id),
+      nowMs
+    );
+
     const items = [];
     let eligibleCount = 0;
     let resolvedCount = 0;
 
     for (const conv of list) {
       const contact = conv.contact_id ? contactsMap.get(conv.contact_id) || null : null;
+      const convPendingPixLinks = pendingPixMap.get(conv.id) || [];
       const cfg = resolveEffectiveTicketAutoResolveConfig(
         tenantCtx.companySettings,
         conv.instance_id,
@@ -2174,6 +2424,7 @@ export class TicketAutoResolveManager {
         conversation: conv,
         contact,
         recentMessages,
+        pendingPixLinks: convPendingPixLinks,
         AutomationWorkerRef: this.automationWorker,
         tenantId,
         now: nowDate
@@ -2184,7 +2435,8 @@ export class TicketAutoResolveManager {
           rule: 'inactivity',
           subRule: null,
           reasonLabel: `${Math.max(1, inactElig.idleMinutes)}m sem retorno`,
-          idleMinutes: inactElig.idleMinutes
+          idleMinutes: inactElig.idleMinutes,
+          abandonedPendingPixLinks: inactElig.abandonedPendingPixLinks
         };
       } else {
         // 2) Fallback to Rule A (`pdv_order_completed` or `topic_completion`) when conversation already concluded semantically
@@ -2242,6 +2494,7 @@ export class TicketAutoResolveManager {
                 conversation: conv,
                 contact,
                 recentMessages,
+                pendingPixLinks: convPendingPixLinks,
                 outgoingBotReply: lastTxt,
                 AutomationWorkerRef: this.automationWorker,
                 tenantId,
@@ -2287,6 +2540,7 @@ export class TicketAutoResolveManager {
           subRule: matchedDecision.subRule,
           reasonLabel: matchedDecision.reasonLabel,
           idleMinutes: matchedDecision.idleMinutes,
+          abandonedPendingPixLinks: matchedDecision.abandonedPendingPixLinks,
           now: nowDate
         });
 

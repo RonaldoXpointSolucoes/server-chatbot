@@ -8,7 +8,30 @@
  */
 
 const recentCrmNotesTracker = new Map();
-const DEFAULT_DEDUP_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const DEFAULT_DEDUP_WINDOW_MS = 5 * 60 * 1000; // 5 minutes (exact signature)
+export const CATEGORY_CONV_DEDUP_WINDOW_MS = 90_000; // 90s per (conversationId, category)
+export const CROSS_HANDOFF_ANOMALY_DEDUP_WINDOW_MS = 45_000; // 45s across human_handoff <-> ai_reported_anomaly
+
+const CROSS_HANDOFF_ANOMALY_CATEGORIES = new Set([
+  'human_handoff',
+  'ai_reported_anomaly'
+]);
+
+function resolveEffectivePrinterAlertStatus(printerAlertStatus = null, printerAlertDispatched = null) {
+  const norm = typeof printerAlertStatus === 'string'
+    ? printerAlertStatus.trim().toLowerCase()
+    : '';
+  if (
+    norm === 'dispatched' ||
+    norm === 'throttled_already_sent' ||
+    norm === 'unavailable'
+  ) {
+    return norm;
+  }
+  if (printerAlertDispatched === true) return 'dispatched';
+  if (printerAlertDispatched === false) return 'unavailable';
+  return null;
+}
 
 export function resetCrmNoteDedupCacheForTests() {
   recentCrmNotesTracker.clear();
@@ -105,6 +128,7 @@ export function formatAiCrmDiagnosticNote({
   escalationReason = '',
   actionTaken = '',
   printerAlertDispatched = null,
+  printerAlertStatus = null,
   orderNumber = '',
   orderId = '',
   clientLastMessage = '',
@@ -140,9 +164,15 @@ export function formatAiCrmDiagnosticNote({
   }
 
   const actions = [];
-  if (printerAlertDispatched === true) {
+  const resolvedPrinterStatus = resolveEffectivePrinterAlertStatus(
+    printerAlertStatus,
+    printerAlertDispatched
+  );
+  if (resolvedPrinterStatus === 'dispatched') {
     actions.push('🖨️ Aviso impresso no caixa/cozinha automaticamente.');
-  } else if (printerAlertDispatched === false) {
+  } else if (resolvedPrinterStatus === 'throttled_already_sent') {
+    actions.push('🖨️ Aviso já impresso anteriormente no caixa/cozinha nesta conversa (proteção anti-duplicidade 30m).');
+  } else if (resolvedPrinterStatus === 'unavailable') {
     actions.push('🖨️ Aviso na impressora não disparado (não configurado ou indisponível).');
   }
   if (actionTaken) {
@@ -165,6 +195,7 @@ export function formatAiCrmDiagnosticNote({
  */
 export async function recordAiCrmInternalNote({
   supabase,
+  supabaseClient = undefined,
   tenantId,
   contactId,
   conversationId = null,
@@ -176,34 +207,103 @@ export async function recordAiCrmInternalNote({
   escalationReason = '',
   actionTaken = '',
   printerAlertDispatched = null,
+  printerAlertStatus = null,
   orderNumber = '',
   orderId = '',
   clientLastMessage = '',
   orderPayload = null,
   createdByName = '🤖 Luna IA (Diagnóstico CRM)',
-  dedupWindowMs = DEFAULT_DEDUP_WINDOW_MS
+  dedupWindowMs = DEFAULT_DEDUP_WINDOW_MS,
+  nowMs = undefined
 } = {}) {
   try {
-    if (!supabase || typeof supabase.from !== 'function' || !tenantId || !contactId) {
+    let db = supabase !== undefined ? supabase : supabaseClient;
+    if (db === undefined) {
+      try {
+        const mod = await import('../supabase.js');
+        db = mod.supabase || null;
+      } catch {
+        db = null;
+      }
+    }
+
+    if (!db || typeof db.from !== 'function' || !tenantId || !contactId) {
       return { recorded: false, reason: 'missing_context' };
     }
 
-    const now = Date.now();
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
     pruneDedupCache(now);
 
+    const cleanTenantId = String(tenantId).trim();
+    const cleanContactId = String(contactId).trim();
+    const cleanConvId = conversationId ? String(conversationId).trim() : '';
+    const normCategory = String(category || 'ai_anomaly').trim().toLowerCase();
+
     const dedupSignature = [
-      String(tenantId).trim(),
-      String(contactId).trim(),
-      String(category || '').trim(),
+      cleanTenantId,
+      cleanContactId,
+      normCategory,
       String(title || '').trim().slice(0, 80),
       String(technicalReason || difficulty || escalationReason || '').trim().slice(0, 120)
     ].join('|');
 
-    const prevTs = recentCrmNotesTracker.get(dedupSignature);
-    if (prevTs && (now - prevTs) < dedupWindowMs) {
-      return { recorded: false, deduplicated: true };
+    const convCategoryKey = cleanConvId
+      ? `conv_cat|${cleanTenantId}|${cleanConvId}|${normCategory}`
+      : null;
+    const isHandoffOrAnomaly = CROSS_HANDOFF_ANOMALY_CATEGORIES.has(normCategory);
+    const crossHandoffAnomalyKey = (cleanConvId && isHandoffOrAnomaly)
+      ? `conv_cross_ha|${cleanTenantId}|${cleanConvId}`
+      : null;
+
+    if (dedupWindowMs > 0) {
+      // 1) Cross-category suppression (`human_handoff` <-> `ai_reported_anomaly`) within 45s on same conversationId
+      if (crossHandoffAnomalyKey) {
+        const prevCrossTs = recentCrmNotesTracker.get(crossHandoffAnomalyKey);
+        if (prevCrossTs !== undefined && (now - prevCrossTs) < CROSS_HANDOFF_ANOMALY_DEDUP_WINDOW_MS) {
+          return {
+            recorded: false,
+            deduplicated: true,
+            reason: 'cross_handoff_anomaly_45s_window'
+          };
+        }
+      }
+
+      // 2) Per-(conversationId, category) deduplication within 90s regardless of rephrased LLM title
+      if (convCategoryKey) {
+        const prevConvCatTs = recentCrmNotesTracker.get(convCategoryKey);
+        if (prevConvCatTs !== undefined && (now - prevConvCatTs) < CATEGORY_CONV_DEDUP_WINDOW_MS) {
+          return {
+            recorded: false,
+            deduplicated: true,
+            reason: 'conversation_category_90s_window'
+          };
+        }
+      }
+
+      // 3) Exact signature deduplication within dedupWindowMs (default 5m)
+      const prevTs = recentCrmNotesTracker.get(dedupSignature);
+      if (prevTs !== undefined && (now - prevTs) < dedupWindowMs) {
+        return { recorded: false, deduplicated: true, reason: 'exact_signature_window' };
+      }
     }
-    recentCrmNotesTracker.set(dedupSignature, now);
+
+    const keysToRollback = [];
+    const rememberKey = (key) => {
+      if (!key) return;
+      const hadPrev = recentCrmNotesTracker.has(key);
+      const prevVal = recentCrmNotesTracker.get(key);
+      recentCrmNotesTracker.set(key, now);
+      keysToRollback.push({ key, hadPrev, prevVal });
+    };
+
+    rememberKey(dedupSignature);
+    rememberKey(convCategoryKey);
+    rememberKey(crossHandoffAnomalyKey);
+
+    const resolvedPrinterStatus = resolveEffectivePrinterAlertStatus(
+      printerAlertStatus,
+      printerAlertDispatched
+    );
 
     const content = formatAiCrmDiagnosticNote({
       headerTag,
@@ -213,6 +313,7 @@ export async function recordAiCrmInternalNote({
       escalationReason,
       actionTaken,
       printerAlertDispatched,
+      printerAlertStatus: resolvedPrinterStatus,
       orderNumber,
       orderId,
       clientLastMessage,
@@ -232,7 +333,14 @@ export async function recordAiCrmInternalNote({
         ...(conversationId ? { conversation_id: conversationId } : {}),
         ...(orderNumber ? { order_number: String(orderNumber) } : {}),
         ...(orderId ? { order_id: String(orderId) } : {}),
-        ...(printerAlertDispatched !== null ? { printer_alert_dispatched: Boolean(printerAlertDispatched) } : {})
+        ...(resolvedPrinterStatus
+          ? {
+              printer_alert_status: resolvedPrinterStatus,
+              printer_alert_dispatched: resolvedPrinterStatus === 'dispatched'
+            }
+          : (printerAlertDispatched !== null
+              ? { printer_alert_dispatched: Boolean(printerAlertDispatched) }
+              : {}))
       },
       is_task: false,
       assigned_to: null,
@@ -240,7 +348,7 @@ export async function recordAiCrmInternalNote({
       task_completed: false
     };
 
-    const insertQuery = supabase.from('contact_notes').insert(row);
+    const insertQuery = db.from('contact_notes').insert(row);
     let data = null;
     let error = null;
 
@@ -255,7 +363,13 @@ export async function recordAiCrmInternalNote({
     }
 
     if (error) {
-      recentCrmNotesTracker.delete(dedupSignature);
+      for (const item of keysToRollback) {
+        if (item.hadPrev) {
+          recentCrmNotesTracker.set(item.key, item.prevVal);
+        } else {
+          recentCrmNotesTracker.delete(item.key);
+        }
+      }
       console.warn(`[CrmInternalNote] Falha ao gravar Anotação CRM interna para contato ${contactId}:`, error.message || error);
       return { recorded: false, error: error.message || String(error) };
     }
@@ -267,3 +381,5 @@ export async function recordAiCrmInternalNote({
     return { recorded: false, error: err?.message || String(err) };
   }
 }
+
+export const createInternalCrmNote = recordAiCrmInternalNote;

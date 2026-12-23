@@ -106,17 +106,57 @@ function parseOrderCouponDetails(txt = '') {
   };
 }
 
+function formatSimpleBrl(amount) {
+  const num = Number(amount);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  const [intPart, decPart] = num.toFixed(2).split('.');
+  return `R$ ${intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '.')},${decPart}`;
+}
+
+const BOT_ORDER_CREATED_REGEX =
+  /(?:seu\s+)?pedido\s+(?:foi\s+)?(?:gerado|registrado|confirmado|criado|lan[çc]ado)\s+(?:com\s+sucesso|e\s+enviado\s+para\s+a\s+(?:nossa\s+)?cozinha)|pedido\s+confirmado\s+e\s+enviado\s+para\s+a\s+(?:nossa\s+)?cozinha/i;
+
+const PIX_SHORT_LINK_EXTRACT_REGEX =
+  /(?:https?:\/\/[^\s"'<>]+\/pix\/([A-Za-z0-9]{6,24})|\/pix\/([A-Za-z0-9]{6,24}))/i;
+
+const PIX_PENDING_SIGNAL_REGEX =
+  /(?:\/pix\/[A-Za-z0-9]{6,24}|000201[0-9A-Za-z]{15,}|br\.gov\.bcb\.pix|aguarda(?:ndo)?\s+(?:a\s+)?(?:confirma[cç][aã]o|pagamento|comprovante)[^\r\n]*\bpix\b|\bpix\s+online\b[^\r\n]*(?:aguarda|liberar|cozinha))/i;
+
+const PIX_PAYMENT_RESOLVED_IN_CHAT_REGEX =
+  /(?:pagamento\s+(?:via\s+pix\s+|pix\s+)?(?:confirmado|aprovado|recebido|identificado)|comprovante\s+pix\s+validado|(?:convertido|alterado|atualizado)\s+para\s+(?:cart[aã]o|cr[eé]dito|d[eé]bito|dinheiro)[^\r\n]*(?:liberado|enviado|cozinha|preparo))/i;
+
+const PDV_CONFIRMATION_COUPON_REGEX =
+  /Segue\s+seu\s+pedido|SEU\s+PEDIDO\s+EST[ÁA]\s+SENDO\s+PREPARADO/i;
+
 /**
  * Extrai todos os pedidos realizados pelo cliente no DIA ATUAL (`America/Sao_Paulo`),
  * independentemente de o ticket ter sido marcado como `Resolvido` no meio do atendimento,
  * atualizando o status operacional conforme mensagens subsequentes de preparo/entrega.
  */
-export function extractSameDayOrdersFromMessages(messages = [], { now = new Date() } = {}) {
-  if (!Array.isArray(messages) || messages.length === 0) return [];
+export function extractSameDayOrdersFromMessages(
+  messages = [],
+  { now = new Date(), pendingPixLinks = [], resolvedPixLinks = [] } = {}
+) {
+  const safeMsgs = Array.isArray(messages) ? messages : [];
+  const safePendingLinks = Array.isArray(pendingPixLinks) ? pendingPixLinks : [];
+  const safeResolvedLinks = Array.isArray(resolvedPixLinks) ? resolvedPixLinks : [];
+
+  if (safeMsgs.length === 0 && safePendingLinks.length === 0) return [];
   const todayKey = getSaoPauloDateKey(now);
   if (!todayKey) return [];
 
-  const chronological = [...messages]
+  const resolvedShortCodes = new Set(
+    safeResolvedLinks
+      .map((r) => String(r?.short_code || r?.shortCode || '').trim())
+      .filter(Boolean)
+  );
+  const resolvedOrderNumbers = new Set(
+    safeResolvedLinks
+      .map((r) => String(r?.order_number || r?.orderNumber || '').replace(/^#/, '').trim())
+      .filter(Boolean)
+  );
+
+  const chronological = [...safeMsgs]
     .filter((m) => m && m.timestamp && getSaoPauloDateKey(m.timestamp) === todayKey)
     .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
 
@@ -138,7 +178,7 @@ export function extractSameDayOrdersFromMessages(messages = [], { now = new Date
     // 1. Cupom oficial do PDV / Cardápio Digital ("⭐ Segue seu pedido ⭐") OU Confirmação Desktop PDV ("✨ SEU PEDIDO ESTÁ SENDO PREPARADO! ✨")
     const classified = classifyPdvKdsAutomationMessage(txt);
     if (
-      /Segue\s+seu\s+pedido/i.test(txt) ||
+      PDV_CONFIRMATION_COUPON_REGEX.test(txt) ||
       classified.kind === 'PDV_ORDER_COUPON' ||
       classified.kind === 'PDV_TOTEM_ORDER_COUPON' ||
       classified.kind === 'PDV_PREP_CONFIRMATION'
@@ -146,10 +186,14 @@ export function extractSameDayOrdersFromMessages(messages = [], { now = new Date
       const parsed = parseOrderCouponDetails(txt);
       const key = parsed.orderNumber
         ? `order:${parsed.orderNumber}`
-        : (lastOrderKey && ordersMap.get(lastOrderKey)?.orderNumber === 'S/N'
+        : (lastOrderKey && (ordersMap.get(lastOrderKey)?.orderNumber === 'S/N' || ordersMap.get(lastOrderKey)?.isPendingPix)
             ? lastOrderKey
             : `auto:${m.id || m.timestamp}`);
       const existing = ordersMap.get(key);
+      const prevWasPendingPix = existing?.stage === 'PIX_PENDENTE' || existing?.isPendingPix === true;
+      const nextStage = (!existing?.stage || prevWasPendingPix) ? 'EM_PREPARO' : existing.stage;
+      const nextStatusLabel = (!existing?.statusLabel || prevWasPendingPix) ? 'EM PREPARO' : existing.statusLabel;
+
       const entry = {
         key,
         orderNumber: parsed.orderNumber || existing?.orderNumber || 'S/N',
@@ -171,48 +215,109 @@ export function extractSameDayOrdersFromMessages(messages = [], { now = new Date
         deliveryFeeFormatted: parsed.deliveryFeeFormatted || existing?.deliveryFeeFormatted || '',
         totalFormatted: parsed.totalFormatted || existing?.totalFormatted || '',
         payment: parsed.payment || existing?.payment || '',
-        stage: existing?.stage || 'EM_PREPARO',
-        statusLabel: existing?.statusLabel || 'EM PREPARO'
+        stage: nextStage,
+        statusLabel: nextStatusLabel,
+        hasPdvConfirmation: true,
+        isPendingPix: false,
+        pixShortCode: existing?.pixShortCode || ''
       };
       ordersMap.set(key, entry);
       lastOrderKey = key;
       continue;
     }
 
-    // 2. Pedido confirmado diretamente pela IA no chat ainda sem cupom PDV
-    if (
-      sender === 'bot' &&
-      /pedido\s+confirmado\s+e\s+enviado\s+para\s+a\s+(?:nossa\s+)?cozinha|pedido\s+registrado\s+com\s+sucesso/i.test(txt) &&
-      ordersMap.size === 0
-    ) {
-      const numMatch = txt.match(/pedido\s*(?:n[°ºo]|#)?\s*(\d{2,8})/i);
-      const key = numMatch?.[1] ? `order:${numMatch[1]}` : `bot:${m.id || m.timestamp}`;
-      ordersMap.set(key, {
-        key,
-        orderNumber: numMatch?.[1] || 'Recente (via WhatsApp)',
-        senhaNumber: '',
-        timeHHMM: formatSaoPauloTimeHHMM(m.timestamp),
-        timestamp: m.timestamp,
-        prepStartedAt: m.timestamp,
-        readyAt: null,
-        dispatchedAt: null,
-        completedAt: null,
-        courierName: null,
-        etaMinutes: null,
-        reviewUrl: null,
-        fulfillment: 'delivery',
-        fulfillmentText: 'Confirmado via atendimento WhatsApp',
-        items: [],
-        itemsSummary: 'Pedido confirmado pela IA hoje nesta conversa',
-        subtotalFormatted: '',
-        deliveryFeeFormatted: '',
-        totalFormatted: '',
-        payment: '',
-        stage: 'EM_PREPARO',
-        statusLabel: 'CONFIRMADO / EM PREPARO'
+    // 2. Pedido confirmado/gerado diretamente pela IA no chat OU link de cobrança `/pix/<shortCode>` ainda sem cupom PDV
+    const pixLinkMatch = txt.match(PIX_SHORT_LINK_EXTRACT_REGEX);
+    const extractedShortCode = pixLinkMatch?.[1] || pixLinkMatch?.[2] || '';
+    const isBotOrderConfirmation = BOT_ORDER_CREATED_REGEX.test(txt);
+    const hasPixPendingSignal =
+      Boolean(extractedShortCode) ||
+      (sender === 'bot' && PIX_PENDING_SIGNAL_REGEX.test(txt) && !PIX_PAYMENT_RESOLVED_IN_CHAT_REGEX.test(txt));
+
+    if (sender === 'bot' && (isBotOrderConfirmation || Boolean(extractedShortCode))) {
+      const numMatch =
+        txt.match(/\*?Pedido\s*(?:N[°ºo]\.?|#)\s*\*?\s*:?\s*\*?\s*#?(\d{2,8})/i) ||
+        txt.match(/\bpedido\s+#?(\d{3,8})\b/i);
+      const extractedOrderNum = numMatch?.[1] ? String(numMatch[1]).trim() : '';
+      const valMatch = txt.match(
+        /(?:\*?total\*?|\*?valor\*?)\s*:?\s*\*?\s*(R\$\s*\d{1,3}(?:\.\d{3})*,\d{2}|R\$\s*\d+(?:[.,]\d{2})?)/i
+      );
+      const extractedTotal = valMatch?.[1] ? valMatch[1].replace(/\s+/g, ' ').trim() : '';
+
+      const key = extractedOrderNum
+        ? `order:${extractedOrderNum}`
+        : (Boolean(extractedShortCode) && lastOrderKey
+            ? lastOrderKey
+            : (ordersMap.size === 0 ? `bot:${m.id || m.timestamp}` : null));
+
+      if (key) {
+        const existing = ordersMap.get(key);
+        const alreadyConfirmedInPdv = Boolean(existing?.hasPdvConfirmation);
+        const isResolvedInPixTable =
+          (extractedShortCode && resolvedShortCodes.has(extractedShortCode)) ||
+          (extractedOrderNum && resolvedOrderNumbers.has(extractedOrderNum));
+        const markAsPendingPix = hasPixPendingSignal && !alreadyConfirmedInPdv && !isResolvedInPixTable;
+
+        ordersMap.set(key, {
+          key,
+          orderNumber: extractedOrderNum || existing?.orderNumber || 'Recente (via WhatsApp)',
+          senhaNumber: existing?.senhaNumber || '',
+          timeHHMM: existing?.timeHHMM || formatSaoPauloTimeHHMM(m.timestamp),
+          timestamp: existing?.timestamp || m.timestamp,
+          prepStartedAt: markAsPendingPix ? null : (existing?.prepStartedAt || m.timestamp),
+          readyAt: existing?.readyAt || null,
+          dispatchedAt: existing?.dispatchedAt || null,
+          completedAt: existing?.completedAt || null,
+          courierName: existing?.courierName || null,
+          etaMinutes: existing?.etaMinutes ?? null,
+          reviewUrl: existing?.reviewUrl || null,
+          fulfillment: existing?.fulfillment || 'delivery',
+          fulfillmentText: existing?.fulfillmentText || 'Confirmado via atendimento WhatsApp',
+          items: existing?.items || [],
+          itemsSummary: existing?.itemsSummary || (markAsPendingPix
+            ? 'Pedido gerado via WhatsApp aguardando pagamento Pix (Status=1)'
+            : 'Pedido confirmado pela IA hoje nesta conversa'),
+          subtotalFormatted: existing?.subtotalFormatted || '',
+          deliveryFeeFormatted: existing?.deliveryFeeFormatted || '',
+          totalFormatted: extractedTotal || existing?.totalFormatted || '',
+          payment: markAsPendingPix
+            ? 'Pix Online (PENDENTE — Status=1)'
+            : (existing?.payment || (isResolvedInPixTable ? 'Confirmado' : '')),
+          stage: alreadyConfirmedInPdv
+            ? existing.stage
+            : (markAsPendingPix ? 'PIX_PENDENTE' : (existing?.stage === 'PIX_PENDENTE' && !isResolvedInPixTable ? 'PIX_PENDENTE' : (existing?.stage || 'EM_PREPARO'))),
+          statusLabel: alreadyConfirmedInPdv
+            ? existing.statusLabel
+            : (markAsPendingPix
+                ? 'PIX PENDENTE (STATUS=1 — AGUARDANDO PAGAMENTO)'
+                : (existing?.stage === 'PIX_PENDENTE' && !isResolvedInPixTable
+                    ? existing.statusLabel
+                    : (existing?.statusLabel && existing.stage !== 'PIX_PENDENTE' ? existing.statusLabel : 'CONFIRMADO / EM PREPARO'))),
+          hasPdvConfirmation: alreadyConfirmedInPdv,
+          isPendingPix: alreadyConfirmedInPdv ? false : (markAsPendingPix || Boolean(existing?.isPendingPix && !isResolvedInPixTable)),
+          pixShortCode: extractedShortCode || existing?.pixShortCode || ''
+        });
+        lastOrderKey = key;
+        continue;
+      }
+    }
+
+    // Se uma mensagem posterior da loja/IA confirmar explicitamente conversão ou validação do Pix, promove pedido pendente se não há link PENDING no banco
+    if (sender === 'bot' && PIX_PAYMENT_RESOLVED_IN_CHAT_REGEX.test(txt) && lastOrderKey && ordersMap.has(lastOrderKey)) {
+      const target = ordersMap.get(lastOrderKey);
+      const stillPendingInExplicitList = safePendingLinks.some((pl) => {
+        const plStatus = String(pl?.status || 'PENDING').toUpperCase();
+        if (plStatus !== 'PENDING') return false;
+        const plNum = String(pl?.order_number || pl?.orderNumber || '').replace(/^#/, '').trim();
+        const plCode = String(pl?.short_code || pl?.shortCode || '').trim();
+        return (plNum && plNum === String(target.orderNumber)) || (plCode && plCode === target.pixShortCode);
       });
-      lastOrderKey = key;
-      continue;
+      if (target.isPendingPix && !stillPendingInExplicitList) {
+        target.isPendingPix = false;
+        target.stage = 'EM_PREPARO';
+        target.statusLabel = 'CONFIRMADO / EM PREPARO';
+        target.prepStartedAt = target.prepStartedAt || m.timestamp;
+      }
     }
 
     // 3. Atualizações operacionais do mesmo dia (Saiu para entrega / Pronto / Concluído / Cancelado)
@@ -262,6 +367,8 @@ export function extractSameDayOrdersFromMessages(messages = [], { now = new Date
       if (classified.kind === 'PDV_OUT_FOR_DELIVERY' || /SEU\s+PEDIDO\s+EST[ÁA]\s+A\s+CAMINHO|saiu\s+para\s+(?:a\s+)?entrega/i.test(txt)) {
         target.stage = 'SAIU_PARA_ENTREGA';
         target.statusLabel = 'SAIU PARA ENTREGA';
+        target.hasPdvConfirmation = true;
+        target.isPendingPix = false;
         target.dispatchedAt = m.timestamp;
         target.dispatchedHHMM = formatSaoPauloTimeHHMM(m.timestamp);
         if (classified.courierName) target.courierName = classified.courierName;
@@ -275,31 +382,127 @@ export function extractSameDayOrdersFromMessages(messages = [], { now = new Date
       ) {
         target.stage = 'PRONTO_RETIRADA';
         target.statusLabel = 'PRONTO PARA RETIRADA';
+        target.hasPdvConfirmation = true;
+        target.isPendingPix = false;
         target.readyAt = m.timestamp;
         target.readyHHMM = formatSaoPauloTimeHHMM(m.timestamp);
         if (classified.reviewUrl) target.reviewUrl = classified.reviewUrl;
       } else if (classified.kind === 'PDV_ORDER_COMPLETED' || /SEU\s+PEDIDO\s+FOI\s+CONCLU[ÍI]DO|pedido\s+entregue/i.test(txt)) {
         target.stage = 'CONCLUIDO';
         target.statusLabel = 'CONCLUÍDO / ENTREGUE';
+        target.hasPdvConfirmation = true;
+        target.isPendingPix = false;
         target.completedAt = m.timestamp;
         target.completedHHMM = formatSaoPauloTimeHHMM(m.timestamp);
         if (classified.reviewUrl) target.reviewUrl = classified.reviewUrl;
       } else if (classified.kind === 'PDV_ORDER_CANCELLED' || /SEU\s+PEDIDO\s+FOI\s+CANCELADO|pedido\s+cancelado/i.test(txt)) {
         target.stage = 'CANCELADO';
         target.statusLabel = 'CANCELADO';
+        target.isPendingPix = false;
       }
     }
   }
 
+  // 4. Mescla links ativos de `pix_payment_links` (`status = 'PENDING'`) do mesmo dia quando ainda NÃO houve cupom PDV posterior
+  for (const link of safePendingLinks) {
+    if (!link || typeof link !== 'object') continue;
+    const rawStatus = String(link.status || 'PENDING').trim().toUpperCase();
+    if (rawStatus !== 'PENDING') continue;
+
+    const linkCreatedTs = link.created_at || link.createdAt || null;
+    if (linkCreatedTs && getSaoPauloDateKey(linkCreatedTs) && getSaoPauloDateKey(linkCreatedTs) !== todayKey) {
+      continue;
+    }
+
+    const linkCreatedMs = linkCreatedTs ? new Date(linkCreatedTs).getTime() : 0;
+    const cleanOrderNum = String(link.order_number || link.orderNumber || '').replace(/^#/, '').trim();
+    const shortCode = String(link.short_code || link.shortCode || '').trim();
+    const amountFmt = link.amountFormatted || formatSimpleBrl(link.amount);
+
+    const hasSubsequentPdvCouponInMsgs = chronological.some((m) => {
+      const mMs = m.timestamp ? new Date(m.timestamp).getTime() : 0;
+      if (linkCreatedMs > 0 && mMs > 0 && mMs < linkCreatedMs) return false;
+      const sender = String(m.sender_type || '').toLowerCase();
+      const isStore = sender === 'automation' || sender === 'bot' || sender === 'human' || sender === 'agent' || m.direction === 'outbound';
+      if (!isStore) return false;
+      const txt = String(m.text_content || '');
+      if (!PDV_CONFIRMATION_COUPON_REGEX.test(txt)) return false;
+      if (!cleanOrderNum) return true;
+      const parsed = parseOrderCouponDetails(txt);
+      return !parsed.orderNumber || parsed.orderNumber === cleanOrderNum;
+    });
+
+    if (hasSubsequentPdvCouponInMsgs) continue;
+
+    const key = cleanOrderNum ? `order:${cleanOrderNum}` : `pix:${shortCode || 'pending'}`;
+    const existing = ordersMap.get(key);
+    if (existing?.hasPdvConfirmation) continue;
+
+    ordersMap.set(key, {
+      key,
+      orderNumber: cleanOrderNum || existing?.orderNumber || 'Pendente',
+      senhaNumber: existing?.senhaNumber || '',
+      timeHHMM: existing?.timeHHMM || (linkCreatedTs ? formatSaoPauloTimeHHMM(linkCreatedTs) : ''),
+      timestamp: existing?.timestamp || linkCreatedTs || new Date(now).toISOString(),
+      prepStartedAt: null,
+      readyAt: null,
+      dispatchedAt: null,
+      completedAt: null,
+      courierName: null,
+      etaMinutes: null,
+      reviewUrl: null,
+      fulfillment: existing?.fulfillment || 'delivery',
+      fulfillmentText: existing?.fulfillmentText || 'Aguardando confirmação Pix para envio à cozinha',
+      items: existing?.items || [],
+      itemsSummary: existing?.itemsSummary || 'Pedido gerado aguardando confirmação de pagamento Pix (Status=1)',
+      subtotalFormatted: existing?.subtotalFormatted || '',
+      deliveryFeeFormatted: existing?.deliveryFeeFormatted || '',
+      totalFormatted: amountFmt || existing?.totalFormatted || '',
+      payment: 'Pix Online (PENDENTE — Status=1)',
+      stage: 'PIX_PENDENTE',
+      statusLabel: 'PIX PENDENTE (STATUS=1 — AGUARDANDO PAGAMENTO)',
+      hasPdvConfirmation: false,
+      isPendingPix: true,
+      pixShortCode: shortCode || existing?.pixShortCode || ''
+    });
+  }
+
   return [...ordersMap.values()];
+}
+
+function buildPendingPixCriticalPromptAlerts(orders = []) {
+  const pendingOrders = (Array.isArray(orders) ? orders : []).filter(
+    (o) => o && (o.isPendingPix === true || o.stage === 'PIX_PENDENTE') && !o.hasPdvConfirmation
+  );
+  if (pendingOrders.length === 0) return '';
+
+  return pendingOrders
+    .map((o) => {
+      const num = String(o.orderNumber || 'S/N').replace(/^#/, '').trim() || 'S/N';
+      return (
+        `🚨 [ALERTA CRÍTICO — PEDIDO #${num} COM PIX PENDENTE (STATUS=1 NO GASTROFOOD)]: ` +
+        `Este pedido AINDA NÃO FOI PAGO NEM INTEGRADO AO PDV/COZINHA! ` +
+        `É TERMINANTEMENTE PROIBIDO dizer que o pedido está na cozinha, sendo preparado ou saindo para entrega! ` +
+        `Informe com transparência que o pedido aguarda confirmação/comprovante do Pix para entrar em preparo na cozinha, ` +
+        `ou ofereça converter agora mesmo para Cartão (Crédito/Débito) ou Dinheiro na entrega usando a ferramenta Alterar_pagamento_pedido_pendente.`
+      );
+    })
+    .join('\n');
 }
 
 /**
  * Constrói a seção de prompt injetada no System Prompt da IA sempre que o cliente já possui
  * pedido(s) realizado(s) no dia atual.
  */
-export function buildSameDayOrderContextPromptSection(messages = [], { now = new Date() } = {}) {
-  const orders = extractSameDayOrdersFromMessages(messages, { now });
+export function buildSameDayOrderContextPromptSection(
+  messages = [],
+  { now = new Date(), pendingPixLinks = [], resolvedPixLinks = [] } = {}
+) {
+  const orders = extractSameDayOrdersFromMessages(messages, {
+    now,
+    pendingPixLinks,
+    resolvedPixLinks
+  });
   if (orders.length === 0) return '';
 
   const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
@@ -312,7 +515,9 @@ export function buildSameDayOrderContextPromptSection(messages = [], { now = new
     if (o.payment) valParts.push(`Pagamento: ${o.payment}`);
 
     const stageDetails = [];
-    if (o.stage === 'EM_PREPARO' && o.prepStartedAt) {
+    if (o.stage === 'PIX_PENDENTE' || o.isPendingPix) {
+      stageDetails.push('AGUARDANDO PAGAMENTO PIX (Status=1 — AINDA NÃO ENVIADO AO PDV/COZINHA)');
+    } else if (o.stage === 'EM_PREPARO' && o.prepStartedAt) {
       const elapsedMin = Math.max(0, Math.round((nowMs - new Date(o.prepStartedAt).getTime()) / 60000));
       if (Number.isFinite(elapsedMin)) {
         stageDetails.push(`Tempo em preparo: ~${elapsedMin} min`);
@@ -350,9 +555,14 @@ export function buildSameDayOrderContextPromptSection(messages = [], { now = new
       ? `4. **PEDIDO JÁ ESTÁ PRONTO NO BALCÃO (${latestOrder.senhaNumber ? `Senha #${latestOrder.senhaNumber}` : `Pedido Nº ${latestOrder.orderNumber}`})**: Informe com alegria que o pedido já está prontinho aguardando retirada no balcão! Se o cliente pedir alteração de preparo agora, explique gentilmente que o prato já foi finalizado e embalado, oferecendo um complemento à parte se desejar.\n`
       : latestOrder.stage === 'CONCLUIDO'
       ? `4. **PEDIDO CONCLUÍDO / PÓS-ENTREGA**: Se o cliente agradecer ou elogiar, retribua com carinho${latestOrder.reviewUrl ? ` e convide-o gentilmente a avaliar no link ${latestOrder.reviewUrl}` : ''}. Se relatar qualquer problema pós-entrega (item faltando, errado ou frio), acolha com máxima empatia, peça desculpas sinceras, registre anotação interna CRM e NUNCA ofereça cardápio de vendas.\n`
+      : (latestOrder.stage === 'PIX_PENDENTE' || latestOrder.isPendingPix)
+      ? `4. **PIX PENDENTE (STATUS=1 — AINDA FORA DA COZINHA)**: O Pedido Nº ${latestOrder.orderNumber} AINDA NÃO ENTROU EM PREPARO NA COZINHA porque aguarda confirmação do Pix! JAMAIS diga que está sendo preparado ou saindo para entrega; explique com empatia que aguarda a confirmação/comprovante do Pix para liberar o preparo na cozinha ou ofereça converter para Cartão de Crédito, Cartão de Débito ou Dinheiro na entrega usando \`Alterar_pagamento_pedido_pendente\`.\n`
       : `4. **ACOMPANHAMENTO EM PREPARO**: Se o cliente perguntar o status do pedido, tranquilize-o informando que o Pedido Nº ${latestOrder.orderNumber} está em preparo na nossa cozinha e que ele receberá aviso automático assim que ficar pronto/sair para entrega.\n`;
 
+  const pendingPixAlertBlock = buildPendingPixCriticalPromptAlerts(orders);
+
   return (
+    (pendingPixAlertBlock ? `\n\n${pendingPixAlertBlock}` : '') +
     `\n\n### 🚨 PEDIDO(S) DO CLIENTE JÁ REALIZADO(S) HOJE (CONTEXTO OBRIGATÓRIO DO DIA) ###\n` +
     `ATENÇÃO CRÍTICA: Este cliente **JÁ REALIZOU PEDIDO HOJE** (via Cardápio Digital, PDV, Totem ou WhatsApp), conforme comprovado pelas mensagens de hoje desta conversa — mesmo que o ticket tenha sido marcado como Resolvido logo antes da nova mensagem do cliente:\n` +
     `${orderLines}\n\n` +
@@ -598,18 +808,21 @@ export function preserveLeadingStoreContextInHistory(rawHistory = []) {
  */
 export async function fetchSameDayOrderContextForConversation({
   supabase,
+  supabaseClient = null,
   tenantId,
   conversationId,
   now = new Date(),
   currentText = '',
-  resolveText = undefined
+  resolveText = undefined,
+  pendingPixLinks = undefined
 } = {}) {
-  if (!supabase || !tenantId || !conversationId) {
-    return { orders: [], promptSection: '', continuitySection: '', todayMessages: [] };
+  const db = supabase || supabaseClient;
+  if (!db || !tenantId || !conversationId) {
+    return { orders: [], promptSection: '', continuitySection: '', todayMessages: [], pendingPixLinks: [] };
   }
   try {
     const startIso = getStartOfTodaySaoPauloIso(now);
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from('messages')
       .select('id, sender_type, direction, timestamp, text_content, transcription, message_type')
       .eq('tenant_id', tenantId)
@@ -618,20 +831,65 @@ export async function fetchSameDayOrderContextForConversation({
       .order('timestamp', { ascending: true })
       .limit(80);
 
-    if (error || !Array.isArray(data) || data.length === 0) {
-      return { orders: [], promptSection: '', continuitySection: '', todayMessages: [] };
+    let effectivePendingPixLinks = Array.isArray(pendingPixLinks) ? pendingPixLinks : [];
+    let resolvedPixLinks = [];
+
+    if (!Array.isArray(pendingPixLinks)) {
+      try {
+        const { data: pixRows, error: pixErr } = await db
+          .from('pix_payment_links')
+          .select('short_code, tenant_id, conversation_id, order_id, order_number, amount, status, created_at, expires_at')
+          .eq('conversation_id', conversationId)
+          .gte('created_at', startIso)
+          .order('created_at', { ascending: true });
+
+        if (!pixErr && Array.isArray(pixRows)) {
+          effectivePendingPixLinks = pixRows.filter(
+            (r) => String(r?.status || '').trim().toUpperCase() === 'PENDING'
+          );
+          resolvedPixLinks = pixRows.filter((r) => {
+            const st = String(r?.status || '').trim().toUpperCase();
+            return st && st !== 'PENDING';
+          });
+        }
+      } catch {
+        // Tolerates pre-migration or mock Supabase without pix_payment_links
+      }
     }
 
-    const orders = extractSameDayOrdersFromMessages(data, { now });
-    const promptSection = orders.length > 0 ? buildSameDayOrderContextPromptSection(data, { now }) : '';
-    const continuitySection = buildSameDayResolvedContinuityPromptSection(data, {
+    const todayMsgs = (!error && Array.isArray(data)) ? data : [];
+    if (todayMsgs.length === 0 && effectivePendingPixLinks.length === 0) {
+      return { orders: [], promptSection: '', continuitySection: '', todayMessages: [], pendingPixLinks: [] };
+    }
+
+    const orders = extractSameDayOrdersFromMessages(todayMsgs, {
       now,
-      currentText,
-      ...(typeof resolveText === 'function' ? { resolveText } : {})
+      pendingPixLinks: effectivePendingPixLinks,
+      resolvedPixLinks
     });
-    return { orders, promptSection, continuitySection, todayMessages: data };
+    const promptSection = orders.length > 0
+      ? buildSameDayOrderContextPromptSection(todayMsgs, {
+          now,
+          pendingPixLinks: effectivePendingPixLinks,
+          resolvedPixLinks
+        })
+      : '';
+    const continuitySection = todayMsgs.length > 0
+      ? buildSameDayResolvedContinuityPromptSection(todayMsgs, {
+          now,
+          currentText,
+          ...(typeof resolveText === 'function' ? { resolveText } : {})
+        })
+      : '';
+    return {
+      orders,
+      promptSection,
+      continuitySection,
+      todayMessages: todayMsgs,
+      pendingPixLinks: effectivePendingPixLinks
+    };
   } catch (err) {
     console.warn('[SameDayOrderContext] Aviso ao consultar pedidos do dia na conversa:', err?.message || err);
-    return { orders: [], promptSection: '', continuitySection: '', todayMessages: [] };
+    return { orders: [], promptSection: '', continuitySection: '', todayMessages: [], pendingPixLinks: [] };
   }
 }

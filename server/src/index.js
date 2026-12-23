@@ -38,6 +38,7 @@ import weeklyRagSyncScheduler from './automation-worker/weekly-rag-sync-schedule
 import AutomationWorker from './automation-worker/agent.js';
 import { closingSoonNudgeManager } from './automation-worker/store-closing-guard.js';
 import { ticketAutoResolveManager } from './automation-worker/ticket-auto-resolve-manager.js';
+import { pixFollowUpManager } from './automation-worker/pix-followup-manager.js';
 import { startWaCallsListener } from './wacalls-listener.js';
 import { buildInboxKnowledgeMigrationSql } from './db/inboxKnowledgeMigrationsSql.js';
 import { loadVoucherV3MigrationSql } from './db/voucherV3MigrationsSql.js';
@@ -1450,6 +1451,13 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
                 hasActiveSessionLeaseFn: hasActiveSessionLeaseForWorker
             });
             closingSoonNudgeManager.start();
+            pixFollowUpManager.configure({
+                supabase,
+                nodeId: NODE_ID,
+                isInstanceAllowedForNodeFn: isInstanceAllowedForNode,
+                hasActiveSessionLeaseFn: hasActiveSessionLeaseForWorker
+            });
+            pixFollowUpManager.start();
             ticketAutoResolveManager.configure({
                 supabase,
                 nodeId: NODE_ID,
@@ -1615,6 +1623,7 @@ const gracefulShutdown = async (signal) => {
         await flushAllPendingWrites();
         weeklyRagSyncScheduler.stop();
         closingSoonNudgeManager.stop();
+        pixFollowUpManager.stop();
         ticketAutoResolveManager.stop();
         const { stopEmbeddingWorker } = await import('./embeddings/pipeline.js');
         await stopEmbeddingWorker();
