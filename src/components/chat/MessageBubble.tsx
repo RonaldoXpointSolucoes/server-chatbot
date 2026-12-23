@@ -1030,9 +1030,10 @@ export const MessageBubble = memo(({
         {msg.sender === 'human' && (() => {
           const payloadOpName = typeof msg.payload?.operator_name === 'string' ? msg.payload.operator_name.trim() : '';
           const isDeviceMsg = msg.payload?.operator_source === 'whatsapp_device';
-          const loggedName = (typeof window !== 'undefined' ? (localStorage.getItem('current_user_full_name') || '') : '').trim();
+          const rawLoggedName = typeof window !== 'undefined' ? localStorage.getItem('current_user_full_name') : '';
+          const loggedName = typeof rawLoggedName === 'string' ? rawLoggedName.trim() : '';
           const sigMatch = !payloadOpName && typeof msg.text === 'string' ? msg.text.match(/^\*([^*\n:]{2,40}):?\*\n\n/) : null;
-          const inferredName = payloadOpName || (sigMatch ? sigMatch[1].trim() : '');
+          const inferredName = payloadOpName || (sigMatch && typeof sigMatch[1] === 'string' ? sigMatch[1].trim() : '');
           const isSelfOp = Boolean(inferredName && loggedName && inferredName.toLowerCase() === loggedName.toLowerCase());
           const badgeLabel = isDeviceMsg
             ? 'Aparelho WhatsApp'
@@ -1046,26 +1047,27 @@ export const MessageBubble = memo(({
           );
         })()}
 
-        {!isMe && (activeChat?.whatsapp_jid?.endsWith('@g.us') || activeChat?.phone?.endsWith('@g.us') || activeChat?.id?.includes('@g.us')) && (() => {
+        {!isMe && ((typeof activeChat?.whatsapp_jid === 'string' && activeChat.whatsapp_jid.endsWith('@g.us')) || (typeof activeChat?.phone === 'string' && activeChat.phone.endsWith('@g.us')) || (typeof activeChat?.id === 'string' && activeChat.id.includes('@g.us'))) && (() => {
            const participantJid = msg.payload?.key?.participant || msg.payload?.participant || msg.participant;
-           const cleanParticipant = participantJid ? participantJid.replace(/\D/g, '') : '';
+           const cleanParticipant = typeof participantJid === 'string' ? participantJid.replace(/\D/g, '') : '';
            
            if (cleanParticipant) {
              const isInstance = Object.values(instanceCache.phoneNumbers).some(phone => {
-               const cleanPhone = phone?.replace(/\D/g, '');
+               const cleanPhone = typeof phone === 'string' ? phone.replace(/\D/g, '') : '';
                return cleanPhone && cleanParticipant.includes(cleanPhone);
              });
              if (isInstance) return null;
            }
 
            const participantContact = cleanParticipant ? useChatStore.getState().contacts.find((c: any) => {
-             const cPhone = c.phone?.replace(/\D/g, '');
+             const cPhone = typeof c.phone === 'string' ? c.phone.replace(/\D/g, '') : '';
              return cPhone && (cPhone === cleanParticipant || cleanParticipant.includes(cPhone));
            }) : null;
 
-           const displayName = participantContact 
-             ? getContactDisplayName(participantContact.custom_name || participantContact.name, participantContact.push_name || participantContact.pushname, participantContact.phone)
+           const rawDisplayName = participantContact 
+             ? getContactDisplayName(participantContact.custom_name || participantContact.name, participantContact.push_name || (participantContact as any).pushname, participantContact.phone)
              : (msg.payload?.pushName || msg.payload?.pushname || msg.push_name || (cleanParticipant ? formatPhoneNumber(cleanParticipant) : null) || 'Membro do Grupo');
+           const displayName = typeof rawDisplayName === 'string' ? rawDisplayName : String(rawDisplayName || 'Membro do Grupo');
 
            const getParticipantColorStyle = (name: string) => {
              let hash = 0;
@@ -1225,27 +1227,28 @@ export const MessageBubble = memo(({
                       <span>
                         {(() => {
                           if (!msg.quoted.sender) return 'Você';
+                          const quotedSenderStr = typeof msg.quoted.sender === 'string' ? msg.quoted.sender : String(msg.quoted.sender);
+                          const cleanSender = quotedSenderStr.replace(/\D/g, '');
                           
                           const isQuotedMe = Object.values(instanceCache.phoneNumbers).some(phone => {
-                            const cleanPhone = phone?.replace(/\D/g, '');
-                            const cleanSender = msg.quoted.sender.replace(/\D/g, '');
+                            const cleanPhone = typeof phone === 'string' ? phone.replace(/\D/g, '') : '';
                             return cleanPhone && cleanSender.includes(cleanPhone);
                           });
 
                           if (isQuotedMe) return 'Você';
 
-                          if (!activeChat?.phone?.endsWith('@g.us') && msg.quoted.sender.includes(activeChat?.phone?.replace(/\D/g, '') || '')) {
+                          const activePhoneDigits = typeof activeChat?.phone === 'string' ? activeChat.phone.replace(/\D/g, '') : '';
+                          if (activeChat && typeof activeChat.phone === 'string' && !activeChat.phone.endsWith('@g.us') && activePhoneDigits && quotedSenderStr.includes(activePhoneDigits)) {
                             return getContactDisplayName(activeChat.custom_name || activeChat.name, activeChat.push_name, activeChat.phone);
                           }
 
-                          const cleanSender = msg.quoted.sender.replace(/\D/g, '');
-                          const quotedContact = useChatStore.getState().contacts.find((c: any) => {
-                            const cPhone = c.phone?.replace(/\D/g, '');
+                          const quotedContact = cleanSender ? useChatStore.getState().contacts.find((c: any) => {
+                            const cPhone = typeof c.phone === 'string' ? c.phone.replace(/\D/g, '') : '';
                             return cPhone && (cPhone === cleanSender || cleanSender.includes(cPhone));
-                          });
+                          }) : null;
 
                           if (quotedContact) {
-                            return getContactDisplayName(quotedContact.custom_name || quotedContact.name, quotedContact.push_name || quotedContact.pushname, quotedContact.phone);
+                            return getContactDisplayName(quotedContact.custom_name || quotedContact.name, quotedContact.push_name || (quotedContact as any).pushname, quotedContact.phone);
                           }
 
                           return formatPhoneNumber(cleanSender) || cleanSender;
@@ -1618,7 +1621,7 @@ export const MessageBubble = memo(({
                
                {(!isLocationBubble && (!msg.mediaType || (msg.mediaType !== 'contact' && (!msg.mediaUrl || msg.text)))) && (
                    (() => {
-                     const t = msg.text || '';
+                     const t = typeof msg.text === 'string' ? msg.text : (msg.text == null ? '' : String(msg.text));
                       const isDefaultMediaPlaceholder = (t === '📸 Imagem / Foto' || t === '🎥 Vídeo' || t === '🎵 Áudio' || t === 'Imagem / Foto' || t === 'Vídeo' || t === 'Áudio') && Boolean(msg.mediaUrl || msg.mediaType);
                       if (isDefaultMediaPlaceholder) return null;
                      const isEdited = Boolean(

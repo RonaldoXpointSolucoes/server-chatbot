@@ -83,7 +83,7 @@ import {
 } from '../utils/chatSearch';
 
 const renderHighlightedMatchText = (text: string, query: string): React.ReactNode => {
-  if (!text || !query || query.trim().length < 2) return text;
+  if (typeof text !== 'string' || typeof query !== 'string' || !text || !query || query.trim().length < 2) return text;
   const escaped = query.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   if (!escaped) return text;
   const parts = String(text).split(new RegExp(`(${escaped})`, 'ig'));
@@ -183,17 +183,51 @@ export function isGroupContact(c: any): boolean {
 }
 
 export function getContactDisplayName(name: string | undefined | null, pushName: string | undefined | null, phone: string | undefined | null): string {
-  const rawName = (name && name !== 'undefined' && name !== 'null') ? name.trim() : null;
-  const rawPush = (pushName && pushName !== 'undefined' && pushName !== 'null') ? pushName.trim() : null;
+  let resolvedName: unknown = name;
+  let resolvedPushName: unknown = pushName;
+  let resolvedPhone: unknown = phone;
+
+  if (typeof resolvedName === 'object' && resolvedName !== null) {
+    const contactObj = resolvedName as Record<string, unknown>;
+    resolvedName = contactObj.custom_name || contactObj.name;
+    if (resolvedPushName === undefined) {
+      resolvedPushName = contactObj.push_name ?? contactObj.pushname ?? contactObj.pushName;
+    }
+    if (resolvedPhone === undefined) {
+      resolvedPhone = contactObj.phone ?? contactObj.whatsapp_jid;
+    }
+  }
+
+  const trimmedName =
+    typeof resolvedName === 'string'
+      ? resolvedName.trim()
+      : typeof resolvedName === 'number'
+        ? String(resolvedName).trim()
+        : '';
+  const trimmedPush =
+    typeof resolvedPushName === 'string'
+      ? resolvedPushName.trim()
+      : typeof resolvedPushName === 'number'
+        ? String(resolvedPushName).trim()
+        : '';
+
+  const rawName = (trimmedName && trimmedName !== 'undefined' && trimmedName !== 'null') ? trimmedName : null;
+  const rawPush = (trimmedPush && trimmedPush !== 'undefined' && trimmedPush !== 'null') ? trimmedPush : null;
   const cleanName = (rawName && !isPlaceholderContactName(rawName)) ? rawName : null;
   const cleanPush = (rawPush && !isPlaceholderContactName(rawPush)) ? rawPush : null;
   const finalName = cleanName || cleanPush;
   if (!finalName) {
-    if (phone && phone !== 'undefined' && phone !== 'null') {
-      if (phone.startsWith('NO_PHONE_')) {
+    const trimmedPhone =
+      typeof resolvedPhone === 'string'
+        ? resolvedPhone.trim()
+        : typeof resolvedPhone === 'number'
+          ? String(resolvedPhone).trim()
+          : '';
+    if (trimmedPhone && trimmedPhone !== 'undefined' && trimmedPhone !== 'null') {
+      if (trimmedPhone.startsWith('NO_PHONE_')) {
         return 'Contato Sem Telefone';
       }
-      return formatPhoneNumber(phone) || phone;
+      return formatPhoneNumber(trimmedPhone) || trimmedPhone;
     }
     return 'Contato Desconhecido';
   }
@@ -201,9 +235,20 @@ export function getContactDisplayName(name: string | undefined | null, pushName:
 }
 
 export function formatPhoneNumber(phone: string | undefined | null): string {
-  if (!phone) return '';
+  let rawPhone: unknown = phone;
+  if (typeof rawPhone === 'object' && rawPhone !== null) {
+    const obj = rawPhone as Record<string, unknown>;
+    rawPhone = obj.phone ?? obj.whatsapp_jid ?? '';
+  }
+  const phoneStr =
+    typeof rawPhone === 'string'
+      ? rawPhone.trim()
+      : typeof rawPhone === 'number'
+        ? String(rawPhone).trim()
+        : '';
+  if (!phoneStr || phoneStr === 'undefined' || phoneStr === 'null') return '';
   // Cortar JID sulfix
-  let cleaned = phone.split('@')[0];
+  let cleaned = phoneStr.split('@')[0];
   if (/[a-zA-Z]/.test(cleaned)) return cleaned;
   
   const cleanPhone = cleaned.replace(/\D/g, '');
@@ -236,7 +281,7 @@ export function formatPhoneNumber(phone: string | undefined | null): string {
 
 // --- HELPER DE PARSE PARA CHECKLIST MULTI-LINHA ---
 export const parseChecklistText = (rawText: string): string[] => {
-  if (!rawText) return [];
+  if (!rawText || typeof rawText !== 'string') return [];
   const lines = rawText.split(/\r?\n/);
   const result: string[] = [];
 
@@ -351,7 +396,9 @@ const PixEmvCopyBlock: React.FC<{ emv: string }> = ({ emv }) => {
   );
 };
 
-export function renderMessageText(text: string) {
+export function renderMessageText(rawText: string | undefined | null) {
+  if (rawText === null || rawText === undefined) return null;
+  const text = typeof rawText === 'string' ? rawText : (typeof rawText === 'number' || typeof rawText === 'boolean' ? String(rawText) : '');
   if (!text) return null;
   
   // Função auxiliar de renderização de menções
@@ -772,9 +819,20 @@ export function renderMessageText(text: string) {
   return <React.Fragment>{renderedBlocks}</React.Fragment>;
 }
 
-const formatDisplayPhone = (phoneNum: string) => {
-  if (!phoneNum) return '';
-  let clean = phoneNum.replace(/\D/g, '');
+export const formatDisplayPhone = (phoneNum: string | undefined | null): string => {
+  let rawPhone: unknown = phoneNum;
+  if (typeof rawPhone === 'object' && rawPhone !== null) {
+    const obj = rawPhone as Record<string, unknown>;
+    rawPhone = obj.phone ?? obj.whatsapp_jid ?? '';
+  }
+  const phoneStr =
+    typeof rawPhone === 'string'
+      ? rawPhone.trim()
+      : typeof rawPhone === 'number'
+        ? String(rawPhone).trim()
+        : '';
+  if (!phoneStr || phoneStr === 'undefined' || phoneStr === 'null') return '';
+  let clean = phoneStr.split('@')[0].replace(/\D/g, '');
   if (clean.startsWith('55') && clean.length >= 12) {
     clean = clean.substring(2);
   }
@@ -784,7 +842,7 @@ const formatDisplayPhone = (phoneNum: string) => {
   if (clean.length === 10) {
     return `(${clean.substring(0, 2)}) ${clean.substring(2, 6)}-${clean.substring(6)}`;
   }
-  return phoneNum;
+  return phoneStr;
 };const PORTUGUESE_COMMON_WORDS = new Set([
   'ok', 'vou', 'responder', 'olá', 'ola', 'sim', 'não', 'nao', 'tudo', 'bem', 'bom', 'boa', 'dia', 'tarde', 'noite',
   'por', 'favor', 'obrigado', 'obrigada', 'de', 'do', 'da', 'em', 'um', 'uma', 'os', 'as', 'o', 'a',
@@ -3225,7 +3283,7 @@ export default function ChatDashboard() {
   const [isContextSummaryLoading, setIsContextSummaryLoading] = useState(false);
 
   const getHumanizationScore = (text: string) => {
-    if (!text) return { score: 0, tips: [], level: 'Baixo', color: 'text-red-400', bg: 'bg-red-500/10' };
+    if (!text || typeof text !== 'string') return { score: 0, tips: [], level: 'Baixo', color: 'text-red-400', bg: 'bg-red-500/10' };
     
     let score = 30; // base score for writing anything
     const tips: { type: 'good' | 'warning' | 'info'; text: string }[] = [];
@@ -3761,7 +3819,7 @@ export default function ChatDashboard() {
 
                   const processedMsgs = [];
                   for (const m of (ticketMsgs || [])) {
-                    let text = (m.text_content || '').trim();
+                    let text = typeof m.text_content === 'string' ? m.text_content.trim() : '';
                     const isAudio = m.message_type === 'audio' || text === '🎵 Áudio';
 
                     if (isAudio) {
@@ -4570,7 +4628,7 @@ export default function ChatDashboard() {
     );
 
     const isGenericMediaPlaceholder = (txt?: string) => {
-      if (!txt) return true;
+      if (!txt || typeof txt !== 'string') return true;
       const clean = txt.trim().toLowerCase();
       return [
         '📸 imagem / foto', '🎥 vídeo', '🎵 áudio', '📄 documento',
@@ -5554,16 +5612,17 @@ export default function ChatDashboard() {
    * Interpola os tokens das Variáveis Globais da Empresa salvas em Configurações > Conta > Variáveis Globais (companies.settings)
    */
   const interpolateClientGlobalVars = (rawText: string, overrideSettings?: Record<string, any>, overrideCompanyName?: string): string => {
-    if (!rawText || typeof rawText !== 'string') return rawText;
+    if (!rawText || typeof rawText !== 'string') return '';
     const settings = overrideSettings || tenantInfo?.settings || {};
-    const companyName = (settings.nome_ia || overrideCompanyName || tenantInfo?.name || '').trim();
-    const linkCardapio = (settings.link_cardapio || '').trim();
-    const endereco = (settings.endereco || '').trim();
-    const horario = (settings.horario_funcionamento || '').trim();
-    const instagram = (settings.instagram || '').trim();
-    const googleMaps = (settings.google_maps || '').trim();
-    const youtube = (settings.youtube || '').trim();
-    const tiktok = (settings.tiktok || '').trim();
+    const safeSettingStr = (val: unknown) => (typeof val === 'string' ? val.trim() : typeof val === 'number' ? String(val).trim() : '');
+    const companyName = safeSettingStr(settings.nome_ia || overrideCompanyName || tenantInfo?.name || '');
+    const linkCardapio = safeSettingStr(settings.link_cardapio);
+    const endereco = safeSettingStr(settings.endereco);
+    const horario = safeSettingStr(settings.horario_funcionamento);
+    const instagram = safeSettingStr(settings.instagram);
+    const googleMaps = safeSettingStr(settings.google_maps);
+    const youtube = safeSettingStr(settings.youtube);
+    const tiktok = safeSettingStr(settings.tiktok);
 
     let result = rawText;
     if (companyName) {
@@ -5676,8 +5735,9 @@ export default function ChatDashboard() {
     }
 
     const properTargetInstance = getStrictInstance(activeChat) || activeChannelFilter || connectedInstanceName;
-    const isChecklistFilled = chatMode === 'internal_note' && isTaskMode && checklistDraft.filter(i => i.trim()).length > 0;
-    const rawTextToSend = interpolateClientGlobalVars(inputText.trim());
+    const isChecklistFilled = chatMode === 'internal_note' && isTaskMode && checklistDraft.filter(i => typeof i === 'string' && i.trim().length > 0).length > 0;
+    const safeInputText = typeof inputText === 'string' ? inputText.trim() : '';
+    const rawTextToSend = interpolateClientGlobalVars(safeInputText);
     const textToSend = (chatMode === 'chat' && rawTextToSend.includes('\n\n') && !/(\*[^*\n]+\*|^#{1,4}\s+)/m.test(rawTextToSend))
       ? formatStructuredPlainText(rawTextToSend)
       : rawTextToSend;
@@ -10165,11 +10225,11 @@ export default function ChatDashboard() {
                                 {sidebarOrderBadge && (
                                   <OrderLifecycleBadge badge={sidebarOrderBadge} variant="sidebar" />
                                 )}
-                                {contact.assigned_to && (
+                                {typeof contact.assigned_to === 'string' && contact.assigned_to && (
                                   <span className="shrink-0 px-1.5 py-[2px] bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-100 dark:border-indigo-500/20 text-[8px] font-extrabold uppercase rounded-md flex items-center gap-1 shadow-sm">
                                     <User size={8} />
                                     <span className="max-w-[120px] truncate">
-                                      {contact.assigned_to.split(',').map((aid: string) => agentsByIdMap.get(aid.trim())?.full_name?.split(' ')[0]).filter(Boolean).join(', ') || 'Agente'}
+                                      {contact.assigned_to.split(',').map((aid: string) => agentsByIdMap.get(typeof aid === 'string' ? aid.trim() : '')?.full_name?.split(' ')[0]).filter(Boolean).join(', ') || 'Agente'}
                                     </span>
                                   </span>
                                 )}
@@ -14104,7 +14164,7 @@ export default function ChatDashboard() {
                               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-violet-500/15 dark:bg-violet-400/15 text-violet-900 dark:text-violet-200 border border-violet-500/25 dark:border-violet-400/25 text-[10.5px] font-bold truncate max-w-[220px]">
                                 <User size={11} className="text-violet-600 dark:text-violet-300 shrink-0" />
                                 <span className="truncate">
-                                  Cliente: {getContactDisplayName(activeChat) || activeChat.custom_name || activeChat.name || activeChat.push_name || formatDisplayPhone(activeChat.phone) || 'Cliente'}
+                                  Cliente: {getContactDisplayName(activeChat.custom_name || activeChat.name, activeChat.push_name, activeChat.phone) || formatDisplayPhone(activeChat.phone) || 'Cliente'}
                                 </span>
                               </span>
                             )}
@@ -14135,7 +14195,8 @@ export default function ChatDashboard() {
                           type="button"
                           onClick={() => {
                             const tpl = 'Corrija no atendimento com o cliente: ';
-                            const next = inputText.trim().startsWith('Corrija no atendimento') ? inputText : tpl;
+                            const safeCurrentInput = typeof inputText === 'string' ? inputText : '';
+                            const next = safeCurrentInput.trim().startsWith('Corrija no atendimento') ? safeCurrentInput : tpl;
                             setInputText(next);
                             setTimeout(() => {
                               if (textareaRef.current) {
@@ -15241,7 +15302,7 @@ export default function ChatDashboard() {
                   await editHumanMessage(activeChatId, editingMessage.id, editingMessage.text, instanceToUse);
                   setEditingMessage(null);
                 }}
-                disabled={!editingMessage.text.trim()}
+                disabled={!(typeof editingMessage.text === 'string' && editingMessage.text.trim())}
                 className="px-6 py-2.5 rounded-xl font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed shadow-md hover:shadow-lg transition-all active:scale-95 flex items-center gap-2"
               >
                 <Edit2 size={18} /> Salvar Edição
@@ -15889,7 +15950,7 @@ export default function ChatDashboard() {
                   onClick={async () => {
                     if (!editingNote) return;
                     // Filtrar itens em branco de forma inteligente antes de salvar no banco
-                    const cleanChecklist = editNoteChecklist.filter(item => item.text.trim() !== '');
+                    const cleanChecklist = editNoteChecklist.filter(item => typeof item?.text === 'string' && item.text.trim() !== '');
                     await useChatStore.getState().editInternalNote(
                       editingNote.id,
                       editNoteText,
