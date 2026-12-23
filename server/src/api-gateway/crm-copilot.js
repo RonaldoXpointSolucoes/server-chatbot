@@ -33,6 +33,13 @@ import {
   findPendingPixLinksForConversation,
   resolvePixPublicBaseUrl
 } from '../pix/pix-link-service.js';
+import {
+  invalidateConversationContinuityCache,
+  extractOperatorProhibitedItems,
+  fetchAndBuildConversationContinuityContext
+} from '../automation-worker/conversation-continuity-engine.js';
+
+export { extractOperatorProhibitedItems };
 
 const COPILOT_DOC_TITLE = 'Regras Operacionais da Casa (Copiloto CRM)';
 const COPILOT_BOT_AUTHOR = '🤖 Luna Copiloto IA';
@@ -290,22 +297,27 @@ async function extractMultimodalMediaContext({ genAI, mediaUrl, mediaType }) {
 }
 
 /**
- * Detecta deterministicamente sinais de intenção do operador na Anotação CRM:
- * - Comunicação ativa guiada ao cliente no WhatsApp ("avise que encerramos as 22:45", "diga para ele que...", "pergunte se...")
+ * Detecta deterministicamente sinais de intenção do operador em "Conversar com IA" e "Anotação CRM":
+ * - Comunicação ativa guiada e correção de rota com o cliente no WhatsApp ("explique que acabou...", "corrija...", "avise que encerramos as 22:45")
  * - Retomada de atendimento pausado ("continue o atendimento", "despause", "retome o atendimento")
+ * - Restrição explícita de silêncio interno ("não envie mensagem", "apenas anote", ou pergunta interna pura "qual o endereço dele?")
  * - Ensino explícito de regra permanente na Base RAG ("anote na base", "grave no RAG", "aprenda essa regra")
  * - Lançamento de pedido a partir do histórico ("lance o pedido", "envie o pedido no GastroFood")
  */
-export function analyzeOperatorIntentSignals(combinedInput = '') {
-  const norm = String(combinedInput || '')
+export function analyzeOperatorIntentSignals(combinedInput = '', { mode = '', hasActiveConversation = false } = {}) {
+  const rawInput = String(combinedInput || '').trim();
+  const norm = rawInput
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .trim();
 
-  const isAskingCopilotInternally =
-    /\bme\s+(?:dig[aa]|fal[ea]|inform[ea]|avis[ea]|expliqu[ea]|mostr[ea]|resum[aa])\b/.test(norm) &&
-    !/\b(?:ao\s+cliente|para\s+o\s+cliente|pro\s+cliente|para\s+el[ea]|pra\s+el[ea])\b/.test(norm);
+  const isSteeringMode = String(mode || '').trim().toLowerCase() === 'conversation_steering';
+
+  const hasExplicitRestraint =
+    /\b(nao\s+(?:envi[ea](?:r)?|mand[ea](?:r)?|fal[ea](?:r)?\s+com\s+o\s+cliente|respond[aa](?:r)?|cham[ea](?:r)?\s+o\s+cliente|avis[ea](?:r)?)|apenas\s+(?:anot[ea](?:r)?|salv[ea](?:r)?|grav[ea](?:r)?|registr[ea](?:r)?)|so\s+(?:anot[ea](?:r)?|salv[ea](?:r)?(?:\s+no\s+rag)?|grav[ea](?:r)?|registr[ea](?:r)?)|nao\s+chame\s+o\s+cliente|sem\s+(?:enviar|mandar)\s+(?:mensagem|msg))\b/.test(
+      norm
+    );
 
   const isConditionalRule =
     /\b(?:sempre\s+que|toda\s+vez\s+que|toda\s+hora\s+que)\b/.test(norm) ||
@@ -314,9 +326,26 @@ export function analyzeOperatorIntentSignals(combinedInput = '') {
     /\b(?:se|caso)\s+(?:(?:o|os|um|uns|algum|alguns)\s+clientes?|alguem)\s+(?:perguntar(?:em)?|pergunte(?:m)?|pedir(?:em)?|peca(?:m)?|questionar(?:em)?|questione(?:m)?|solicitar(?:em)?|solicite(?:m)?|falar(?:em)?|fale(?:m)?|quiser(?:em)?|queira(?:m)?|reclamar(?:em)?|reclame(?:m)?|mandar(?:em)?|mande(?:m)?|enviar(?:em)?|envie(?:m)?|disser(?:em)?|diga(?:m)?|tiver(?:em)?|tenha(?:m)?)\b/.test(norm) ||
     /\b(?:se|caso)\s+(?:perguntarem|perguntem|pedirem|pecam|questionarem|questionem|solicitarem|solicitem|falarem|falem|quiserem|queiram|reclamarem|reclamem)\b/.test(norm);
 
+  const hasExplicitCustomerOutreachVerbAnywhere =
+    /\b(expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|peca\s+desculp\w*|desculp[ea](?:r|-se)?|oferec[aa](?:r)?|sugir[aa](?:r)?|avis[ea](?:r)?\s+(?:(?:a\s+|ao\s+|para\s+|pra\s+|pro\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|a\s+el[ea]|para\s+el[ea]|pra\s+el[ea]|agora\b|que\b)|dig[aa](?:r)?\s+(?:(?:ao\s+|para\s+o\s+|pro\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|para\s+el[ea]|pra\s+el[ea]|agora\b|que\b)|fal[ea](?:r)?\s+(?:(?:ao\s+|com\s+o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|com\s+el[ea]|para\s+el[ea]|que\b)|inform[ea](?:r)?\s+(?:(?:ao\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|a\s+el[ea]|que\b)|respond[aa](?:r)?\s+(?:(?:ao\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|que\b)|atend[aa](?:r)?\s+(?:o\s+cliente|a\s+cliente|el[ea]))\b/.test(
+      norm
+    );
+
+  const isMeDirectedInternalQuery =
+    /\bme\s+(?:dig[aa]|fal[ea]|inform[ea]|avis[ea]|expliqu[ea]|mostr[ea]|resum[aa])\b/.test(norm) &&
+    !/\b(?:ao\s+cliente|para\s+o\s+cliente|pro\s+cliente|para\s+el[ea]|pra\s+el[ea])\b/.test(norm);
+
+  const isQuestionWordInternalQuery =
+    !isConditionalRule &&
+    /^(?:(?:chat|luna|copiloto|ia)[\s,:-]+)?(?:qual|quais|quem|quando|quanto|resum[aa]|mostr[ea])\b/.test(norm) &&
+    !hasExplicitCustomerOutreachVerbAnywhere;
+
+  const isAskingCopilotInternally = isMeDirectedInternalQuery || isQuestionWordInternalQuery;
+  const hasExplicitNoCustomerSend = hasExplicitRestraint || isAskingCopilotInternally;
+
   // Dentro de uma regra condicional, só permite disparo na conversa atual se houver marcador explícito de turno/conversa atual
   const hasExplicitCurrentChatBridge =
-    /\b(?:(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|pergunt[ea](?:r)?|continu[ea](?:r)?|retom[ea](?:r)?|mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:agora\b|(?:a\s+|ao\s+|para\s+|pra\s+|pro\s+|o\s+)?(?:est[ea]|ess[ea])\s+cliente\b|(?:ao\s+|para\s+o\s+|pro\s+|o\s+)?cliente\s+atual\b|(?:para\s+|pra\s+)?el[ea]\s+agora\b)|agora\s+(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|pergunt[ea](?:r)?|continu[ea](?:r)?|retom[ea](?:r)?)\b|(?:nest[ea]|ness[ea])\s+(?:conversa|chat|atendimento)\b)/.test(norm);
+    /\b(?:(?:expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|pergunt[ea](?:r)?|continu[ea](?:r)?|retom[ea](?:r)?|mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:agora\b|(?:a\s+|ao\s+|para\s+|pra\s+|pro\s+|o\s+)?(?:est[ea]|ess[ea])\s+cliente\b|(?:ao\s+|para\s+o\s+|pro\s+|o\s+)?cliente\s+atual\b|(?:para\s+|pra\s+)?el[ea]\s+agora\b)|agora\s+(?:expliqu[ea](?:r)?|corrij[aa](?:r)?|avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|pergunt[ea](?:r)?|continu[ea](?:r)?|retom[ea](?:r)?)\b|(?:nest[ea]|ness[ea])\s+(?:conversa|chat|atendimento)\b)/.test(norm);
 
   const isBlockedByConditionalRuleOnly = isConditionalRule && !hasExplicitCurrentChatBridge;
 
@@ -324,31 +353,67 @@ export function analyzeOperatorIntentSignals(combinedInput = '') {
     /\b((?:lanc[ea]r?|cri[ea]r?|(?:envi[ea]r?|mand[ea]r?)|finaliz[ea]r?|registr[ea]r?)\s+(?:j[aa]\s+|agora\s+)?(?:(?:o|os|est[ea]|ess[ea]|aquel[ea])\s+)?pedidos?(?:\s+(?:no|para\s+o|pro)\s+(?:sistema|gastrofood|erp|pdv))?)\b/.test(norm);
   const hasOrderLaunch = rawOrderLaunch && !isBlockedByConditionalRuleOnly;
 
+  const isPureResumeCommand =
+    /^(?:(?:chat|luna|copiloto|ia)[\s,:-]+)?(?:por\s+favor[\s,]+|pfv[\s,]+|gentileza[\s,]+)?(?:continu[ea](?:r)?\s+(?:o\s+)?atendimento|retom[ea](?:r)?\s+(?:o\s+)?atendimento|despaus[ea](?:r)?(?:\s+a\s+ia|\s+o\s+atendimento)?|assum[ai](?:r)?\s+(?:a\s+conversa|o\s+atendimento)|volt[ea](?:r)?\s+a\s+atender|respond[aa](?:r)?\s+(?:o\s+cliente|ao\s+cliente|ele|ela|a\s+mensagem))[.!\s]*$/.test(
+      norm
+    );
+
   const startsWithOutreachVerb =
-    /^(?:(?:luna|copiloto|ia)[\s,:-]+)?(?:por\s+favor[\s,]+|pfv[\s,]+|gentileza[\s,]+)?(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|pergunt[ea](?:r)?|lembr[ea](?:r)?|comuniqu[ea](?:r)?|oferec[aa](?:r)?|peca\s+(?:para\s+el[ea]|pra\s+el[ea]|ao\s+cliente))\b/.test(norm);
+    !isPureResumeCommand &&
+    /^(?:(?:oi\s+)?(?:chat|luna|copiloto|ia|robo)[\s,:-]+)?(?:por\s+favor[\s,]+|pfv[\s,]+|gentileza[\s,]+)?(?:expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|atend[aa](?:r)?|peca\s+desculp\w*|desculp[ea](?:r|-se)?|oferec[aa](?:r)?|sugir[aa](?:r)?|avis[ea](?:r)?|pergunt[ea](?:r)?|lembr[ea](?:r)?|comuniqu[ea](?:r)?|peca\s+(?:para\s+el[ea]|pra\s+el[ea]|ao\s+cliente))\b/.test(
+      norm
+    );
 
   // Impede falso positivo onde "cliente/alguém perguntar sobre/se..." tem o cliente como sujeito do subjuntivo, não comando do operador
   const containsTargetedOutreachClause =
-    /(?:^|\b(?:e|ou|mas|entao|por\s+favor|pfv|luna|copiloto)\s+|[,;:]\s*)(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|pergunt[ea]|lembr[ea](?:r)?)\s+(?:a\s+el[ea]|ao\s+cliente|para\s+el[ea]|pra\s+el[ea]|para\s+o\s+cliente|pro\s+cliente|o\s+cliente|(?:(?:a|ao|para|pra|pro|o)\s+)?(?:est[ea]|ess[ea])\s+cliente|cliente\s+atual|agora\b|ele\b|ela\b|que\b|se\b|sobre\b)/.test(norm) ||
-    /\b(?:mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:uma?\s+)?(?:mensagem|msg|recado|aviso|whats(?:app)?)\b/.test(norm) ||
-    /\b(?:mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:para\s+el[ea]|pra\s+el[ea]|ao\s+cliente|para\s+o\s+cliente|pro\s+cliente|(?:para\s+|pra\s+|a\s+)?(?:est[ea]|ess[ea])\s+cliente)\s+(?:avisando|dizendo|informando|perguntando|falando|que\b)/.test(norm);
+    !isPureResumeCommand &&
+    (/(?:^|\b(?:e|ou|mas|entao|por\s+favor|pfv|chat|luna|copiloto|ia)\s+|[,;:]\s*)(?:expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|peca\s+desculp\w*|desculp[ea](?:r|-se)?|oferec[aa](?:r)?|sugir[aa](?:r)?|atend[aa](?:r)?)\b/.test(
+      norm
+    ) ||
+      /(?:^|\b(?:e|ou|mas|entao|por\s+favor|pfv|chat|luna|copiloto|ia)\s+|[,;:]\s*)(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|pergunt[ea]|lembr[ea](?:r)?|comuniqu[ea](?:r)?)\s+(?:a\s+el[ea]|ao\s+cliente|para\s+el[ea]|pra\s+el[ea]|para\s+o\s+cliente|pro\s+cliente|o\s+cliente|a\s+cliente|(?:(?:a|ao|para|pra|pro|o)\s+)?(?:est[ea]|ess[ea])\s+cliente|cliente\s+atual|agora\b|ele\b|ela\b|que\b|se\b|sobre\b)/.test(
+        norm
+      ) ||
+      /\b(?:mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:uma?\s+)?(?:mensagem|msg|recado|aviso|whats(?:app)?)\b/.test(norm) ||
+      /\b(?:mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:para\s+el[ea]|pra\s+el[ea]|ao\s+cliente|para\s+o\s+cliente|pro\s+cliente|(?:para\s+|pra\s+|a\s+)?(?:est[ea]|ess[ea])\s+cliente)\s+(?:avisando|dizendo|informando|perguntando|falando|explicando|que\b)/.test(
+        norm
+      ));
 
-  const rawCustomerOutreach =
-    (startsWithOutreachVerb || containsTargetedOutreachClause) && !isAskingCopilotInternally;
+  const rawDirectOutreach =
+    (startsWithOutreachVerb || containsTargetedOutreachClause) && !hasExplicitNoCustomerSend;
 
-  const hasCustomerOutreach = rawCustomerOutreach && !isBlockedByConditionalRuleOnly;
+  const hasDirectVerbOutreach = rawDirectOutreach && !isBlockedByConditionalRuleOnly;
 
   const rawResume =
-    /\b(continu[ea](?:r)?\s+(?:o\s+)?atendimento|retom[ea](?:r)?\s+(?:o\s+)?atendimento|despaus[ea](?:r)?|assum[ai](?:r)?\s+(?:a\s+conversa|o\s+atendimento)|respond[aa](?:r)?\s+(?:o\s+cliente|ao\s+cliente|ele\b|ela\b|a\s+mensagem)|volt[ea](?:r)?\s+a\s+atender)\b/.test(norm);
-  const hasResume = rawResume && !isBlockedByConditionalRuleOnly;
+    /\b(continu[ea](?:r)?\s+(?:o\s+)?atendimento|retom[ea](?:r)?\s+(?:o\s+)?atendimento|despaus[ea](?:r)?|assum[ai](?:r)?\s+(?:a\s+conversa|o\s+atendimento)|respond[aa](?:r)?\s+(?:o\s+cliente|ao\s+cliente|ele\b|ela\b|a\s+mensagem)|volt[ea](?:r)?\s+a\s+atender)\b/.test(
+      norm
+    );
+  const hasResume = rawResume && !isBlockedByConditionalRuleOnly && !hasExplicitNoCustomerSend;
 
   const hasExplicitRagKeyword =
-    /\b(rag|base\s+de\s+conhecimento|(?:salve|grave|anote|adicione|registre|inclua|insira|cadastre|atualize)\s+(?:isso\s+|essa\s+regra\s+)?na\s+base|atualize\s+(?:a\s+|sua\s+)?base|aprenda|memorize|nova\s+regra|regra\s+da\s+casa|regras?\s+operaciona(?:l|is)|treine)\b/.test(norm) ||
-    (/\b(regra|regras)\b/.test(norm) && !hasCustomerOutreach && !hasOrderLaunch);
+    /\b(rag|base\s+de\s+conhecimento|(?:salve|grave|anote|adicione|registre|inclua|insira|cadastre|atualize)\s+(?:isso\s+|essa\s+regra\s+)?na\s+base|atualize\s+(?:a\s+|sua\s+)?base|aprenda|memorize|nova\s+regra|regra\s+da\s+casa|regras?\s+operaciona(?:l|is)|treine)\b/.test(
+      norm
+    ) ||
+    (/\b(regra|regras)\b/.test(norm) && !hasDirectVerbOutreach && !hasOrderLaunch);
+
+  const prohibitedItems = extractOperatorProhibitedItems(rawInput);
+
+  // Correção de rota factual no atendimento em andamento (ex: "Chat não tem arroz com brócolis nem purê", "O cliente pediu 2 refeições", "Nosso prazo hoje é 40 min")
+  const hasFactualChatCorrection =
+    !hasExplicitNoCustomerSend &&
+    !isBlockedByConditionalRuleOnly &&
+    !hasExplicitRagKeyword &&
+    !hasOrderLaunch &&
+    !isPureResumeCommand &&
+    (prohibitedItems.length > 0 ||
+      /\b(nao\s+tem(?:os)?\b|acab(?:ou|aram)(?!\s+de\b)|esgot(?:ou|aram)\b|estamos\s+sem\b|em\s+falta\b|(?:esta|estao)\s+pausad[oa]s?\b|voce\s+(?:errou|se\s+enganou|confundiu|falou\s+errado|ofereceu\s+errado)|(?:o\s+cliente|a\s+cliente|el[ea])\s+(?:pediu|escolheu|quer|disse|falou)\b|na\s+verdade\b|nosso\s+prazo\s+(?:hoje|agora)\b)\b/.test(
+        norm
+      ));
 
   const hasImplicitPermanentPolicyOnly =
-    !hasCustomerOutreach &&
+    !hasDirectVerbOutreach &&
+    !hasFactualChatCorrection &&
     !hasOrderLaunch &&
+    !isSteeringMode &&
     /\b(a\s+partir\s+de\s+hoje|nao\s+trabalhamos\s+mais|de\s+segunda\s+a\s+(?:sexta|sabado|domingo))\b/.test(norm);
 
   const hasExplicitRagTeach =
@@ -356,21 +421,57 @@ export function analyzeOperatorIntentSignals(combinedInput = '') {
     (isConditionalRule && !isAskingCopilotInternally) ||
     hasImplicitPermanentPolicyOnly;
 
+  const hasCourseCorrection = Boolean(
+    !hasExplicitNoCustomerSend &&
+      !isBlockedByConditionalRuleOnly &&
+      (hasFactualChatCorrection ||
+        /\b(expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|peca\s+desculp\w*|desculp[ea](?:r|-se)?|oferec[aa](?:r)?|sugir[aa](?:r)?)\b/.test(
+          norm
+        ))
+  );
+
+  // Novo padrão para `Conversar com IA` (`mode === 'conversation_steering'`) ou correções de rota em conversa ativa:
+  // salvo restrição explícita de silêncio (`hasExplicitNoCustomerSend`), treino puro de RAG, retomada pura ou lançamento exclusivo de pedido,
+  // executa imediatamente a correção de rota com o cliente no WhatsApp (`NOTIFY_CUSTOMER` + `RESUME_PAUSED_CONVERSATION`).
+  const shouldDefaultSteeringOutreach =
+    !hasExplicitNoCustomerSend &&
+    !isBlockedByConditionalRuleOnly &&
+    !isPureResumeCommand &&
+    !hasExplicitRagTeach &&
+    !hasOrderLaunch &&
+    Boolean(
+      isSteeringMode ||
+        hasFactualChatCorrection ||
+        (hasActiveConversation && hasCourseCorrection)
+    );
+
+  const hasCustomerOutreach = Boolean(
+    !hasExplicitNoCustomerSend && (hasDirectVerbOutreach || shouldDefaultSteeringOutreach)
+  );
+
   return {
     norm,
+    isSteeringMode,
     hasExplicitRagTeach,
     isConditionalRule,
     hasExplicitCurrentChatBridge,
     hasOrderLaunch,
     hasCustomerOutreach,
+    hasCourseCorrection,
+    hasExplicitNoCustomerSend,
     hasResume,
-    isAskingCopilotInternally
+    isPureResumeCommand,
+    isAskingCopilotInternally,
+    prohibitedItems
   };
 }
 
-export function buildFallbackPlanFromHeuristics(combinedInput = '') {
+export function buildFallbackPlanFromHeuristics(
+  combinedInput = '',
+  { mode = '', hasActiveConversation = false } = {}
+) {
   const cleanInput = String(combinedInput || '').trim();
-  const signals = analyzeOperatorIntentSignals(cleanInput);
+  const signals = analyzeOperatorIntentSignals(cleanInput, { mode, hasActiveConversation });
 
   const actions = [];
   if (signals.hasExplicitRagTeach) actions.push('LEARN_RAG_RULE');
@@ -393,21 +494,29 @@ export function buildFallbackPlanFromHeuristics(combinedInput = '') {
     resumeGuidance: (signals.hasCustomerOutreach || signals.hasResume) ? cleanInput : '',
     customerOutreachDraft: '',
     operatorReply: signals.hasCustomerOutreach
-      ? 'Perfeito! Enviei o aviso de forma cordial e natural diretamente ao cliente no WhatsApp.'
+      ? (signals.isSteeringMode || signals.hasCourseCorrection
+          ? '✅ Orientação acatada! Rota corrigida no atendimento e mensagem enviada agora no WhatsApp do cliente.'
+          : 'Perfeito! Enviei o aviso de forma cordial e natural diretamente ao cliente no WhatsApp.')
       : signals.hasResume
       ? 'Atendimento retomado com o cliente no WhatsApp.'
       : signals.hasExplicitRagTeach
       ? 'Regra operacional registrada com sucesso na Base RAG exclusiva do estabelecimento.'
+      : signals.hasExplicitNoCustomerSend && !signals.isAskingCopilotInternally
+      ? '✅ Orientação registrada internamente nesta conversa (nenhuma mensagem foi enviada agora ao cliente, conforme solicitado).'
       : 'Solicitação processada pelo Copiloto CRM.'
   };
 }
 
 /**
  * Aplica guardrails determinísticos pós-planejamento para garantir que:
- * 1) Instruções explícitas como "avise que encerramos as 22:45" SEMPRE disparem envio ao cliente (e não gravem RAG acidentalmente).
- * 2) Ensino puro de regra ("Anote na base que refeições encerram às 22h") NUNCA envie mensagem ao WhatsApp do cliente.
+ * 1) Instruções de correção de rota / `Conversar com IA` SEMPRE disparem envio imediato ao cliente (salvo `hasExplicitNoCustomerSend` ou `hasOrderLaunch` isolado).
+ * 2) Ensino puro de regra ("Anote na base que refeições encerram às 22h") ou restrição explícita ("não envie mensagem") NUNCA enviem mensagem ao WhatsApp do cliente.
  */
-export function normalizeCopilotPlan(plan, combinedOperatorInput = '', { isCustomPlanner = false } = {}) {
+export function normalizeCopilotPlan(
+  plan,
+  combinedOperatorInput = '',
+  { isCustomPlanner = false, mode = '', hasActiveConversation = false } = {}
+) {
   const safePlan = plan && typeof plan === 'object' ? { ...plan } : {};
   const rawActions = Array.isArray(safePlan.actions)
     ? safePlan.actions.filter((a) => typeof a === 'string' && a.trim())
@@ -421,10 +530,14 @@ export function normalizeCopilotPlan(plan, combinedOperatorInput = '', { isCusto
   }
 
   const cleanInput = String(combinedOperatorInput || '').trim();
-  const signals = analyzeOperatorIntentSignals(cleanInput);
+  const signals = analyzeOperatorIntentSignals(cleanInput, { mode, hasActiveConversation });
   const actionSet = new Set(rawActions);
 
-  if (signals.hasCustomerOutreach) {
+  if (signals.hasExplicitNoCustomerSend) {
+    actionSet.delete('NOTIFY_CUSTOMER');
+    actionSet.delete('RESUME_PAUSED_CONVERSATION');
+    safePlan.customerOutreachDraft = '';
+  } else if (signals.hasCustomerOutreach) {
     actionSet.add('NOTIFY_CUSTOMER');
     actionSet.add('RESUME_PAUSED_CONVERSATION');
     actionSet.delete('ANSWER_OR_ADVISE_OPERATOR');
@@ -440,6 +553,9 @@ export function normalizeCopilotPlan(plan, combinedOperatorInput = '', { isCusto
   } else if (signals.hasResume) {
     actionSet.add('RESUME_PAUSED_CONVERSATION');
     actionSet.delete('ANSWER_OR_ADVISE_OPERATOR');
+    if (signals.isPureResumeCommand) {
+      actionSet.delete('NOTIFY_CUSTOMER');
+    }
     if (!String(safePlan.resumeGuidance || '').trim()) {
       safePlan.resumeGuidance = cleanInput;
     }
@@ -520,17 +636,88 @@ export function sanitizeCustomerOutreachReply(rawReply = '') {
 
   text = text
     .replace(/^["'“”]+|["'“”]+$/g, '')
-    .replace(/\[(?:ANOTA[ÇC][ÃA]O\s*CRM|COPILOTO[^\]]*|DIRETRIZ[^\]]*)\]\s*:?\s*/gi, '')
-    .replace(/\b(?:meu\s+chefe|o\s+operador|o\s+atendente|a\s+equipe\s+interna|o\s+supervisor|a\s+ger[êe]ncia)\s+(?:mandou|pediu\s+para|solicitou\s+para)\s+(?:eu\s+)?(?:te\s+)?(?:avisar|informar|dizer|falar)\s+que\s+/gi, '')
+    .replace(/\[(?:ANOTA[ÇC][ÃA]O\s*CRM|COPILOTO[^\]]*|DIRETRIZ[^\]]*|CONVERSAR\s+COM\s+IA[^\]]*)\]\s*:?\s*/gi, '')
+    .replace(/\b(?:meu\s+chefe|o\s+operador|o\s+atendente|a\s+equipe\s+interna|o\s+supervisor|a\s+ger[êe]ncia)\s+(?:mandou|pediu\s+para|solicitou\s+para)\s+(?:eu\s+)?(?:te\s+)?(?:avisar|informar|dizer|falar|explicar)\s+que\s+/gi, '')
     .replace(/\bconforme\s+(?:instru[çc][ãa]o|orienta[çc][ãa]o|solicita[çc][ãa]o)\s+interna[,:\s]*/gi, '')
+    .replace(/\b(?:l[aá]\s+)?no\s+(?:sistema\s+)?gastrofood\b/gi, 'aqui na cozinha')
     .trim();
 
   return stripAiTopicCompletedTag(text).cleanText.trim();
 }
 
+function formatPortugueseItemListBold(items = []) {
+  const bolded = items.map((it) => `*${it}*`);
+  if (bolded.length === 0) return '';
+  if (bolded.length === 1) return bolded[0];
+  if (bolded.length === 2) return `${bolded[0]} e ${bolded[1]}`;
+  return `${bolded.slice(0, -1).join(', ')} e ${bolded[bolded.length - 1]}`;
+}
+
+/**
+ * Trunca mensagens muito longas (> 2000 caracteres) respeitando limite de palavra,
+ * eliminando o corte abrupto de 260 caracteres no meio de frases.
+ */
+export function truncateSentPreviewSafely(rawText = '', maxChars = 2000) {
+  const clean = String(rawText || '').trim();
+  if (!clean || clean.length <= maxChars) return clean;
+  const slice = clean.slice(0, maxChars);
+  const lastWs = slice.search(/\s+\S*$/);
+  const safeBody = lastWs >= Math.floor(maxChars * 0.8) ? slice.slice(0, lastWs).trim() : slice.trim();
+  return `${safeBody}…`;
+}
+
+/**
+ * Formata a mensagem enviada ao WhatsApp em blockquote Markdown multi-parágrafo limpo (`> ` em cada linha),
+ * evitando quebrar itálico/citação quando o texto enviado contém `\n\n`.
+ */
+export function formatSentMessageMarkdownBlockquote(rawText = '', maxChars = 2000) {
+  const safeText = truncateSentPreviewSafely(rawText, maxChars);
+  if (!safeText) return '';
+  return safeText
+    .split(/\r?\n/)
+    .map((line) => (line.trim() ? `> ${line}` : '>'))
+    .join('\n');
+}
+
+const DRAFT_STYLE_OPERATOR_REPLY_REGEX =
+  /\b(?:pront[oa]s?\s+para\s+(?:o\s+)?envio|elaborei\s+uma?\s+(?:sugest[aã]o|mensagem|rascunho)|sugest[aã]o\s+de\s+(?:mensagem|resposta)|rascunho\s+(?:de\s+mensagem|pronto|para\s+envio)|voc[êe]\s+(?:j[aá]\s+)?pode\s+(?:enviar|copiar|encaminhar)|para\s+voc[êe]\s+(?:enviar|encaminhar))\b/i;
+
+/**
+ * Garante que `operatorReply` confirme a execução concluída quando `customerMessageSent === true`,
+ * eliminando frases ambíguas de rascunho ("A mensagem já está pronta para envio" / "Elaborei uma sugestão").
+ */
+export function alignOperatorReplyWithExecution({
+  operatorReply = '',
+  customerMessageSent = false,
+  isSteeringMode = false,
+  hasCourseCorrection = false,
+  isOrderAction = false
+} = {}) {
+  const trimmed = String(operatorReply || '').trim();
+  if (!customerMessageSent) {
+    return trimmed;
+  }
+  if (isOrderAction && (trimmed.startsWith('⚠️') || trimmed.startsWith('✅ Pedido'))) {
+    return trimmed.replace(DRAFT_STYLE_OPERATOR_REPLY_REGEX, 'enviada agora ao WhatsApp do cliente');
+  }
+  if (!trimmed || DRAFT_STYLE_OPERATOR_REPLY_REGEX.test(trimmed)) {
+    return isSteeringMode || hasCourseCorrection
+      ? '✅ Orientação acatada! Rota corrigida no atendimento e mensagem enviada agora no WhatsApp do cliente.'
+      : '✅ Orientação acatada! Mensagem enviada agora diretamente no WhatsApp do cliente.';
+  }
+  if (
+    (isSteeringMode || hasCourseCorrection) &&
+    /^solicita[cç][aã]o\s+processada/i.test(trimmed)
+  ) {
+    return '✅ Orientação acatada! Rota corrigida no atendimento e mensagem enviada agora no WhatsApp do cliente.';
+  }
+  return trimmed;
+}
+
 /**
  * Compositor determinístico natural em Português do Brasil para mensagens guiadas pelo operador ao cliente,
- * usado quando Gemini não está disponível ou como fallback resiliente (ex.: "avise que encerramos as 22:45").
+ * usado quando Gemini não está disponível ou como fallback resiliente (ex.: "avise que encerramos as 22:45"
+ * ou correções de rota como "Chat não tem la no GastroFood nem o arros com brocolis nem o pure, explique que acabou agora pou").
  */
 export function buildDeterministicOperatorOutreachMessage({
   contact = {},
@@ -546,9 +733,24 @@ export function buildDeterministicOperatorOutreachMessage({
     return `${greetingPrefix} Estou por aqui para dar sequência ao seu atendimento 😊 Como posso te ajudar agora?`;
   }
 
-  // Strip prefixos como "Luna, por favor, "
+  // Caso 0: Correção de indisponibilidade/esgotamento de itens ("Chat não tem arroz com brócolis nem purê, explique que acabou agora pouco...")
+  const prohibitedItems = extractOperatorProhibitedItems(rawDirective);
+  if (prohibitedItems.length > 0) {
+    const itemsLabel = formatPortugueseItemListBold(prohibitedItems);
+    const verbEnded = prohibitedItems.length > 1 ? 'acabaram' : 'acabou';
+    const mentionsJustRanOutOrApology =
+      /\b(acab(?:ou|aram)\s+agora|esgot(?:ou|aram)\s+agora|n[aã]o\s+sabia|desculp|expliqu[ea]|corrij[aa])\b/i.test(
+        rawDirective
+      );
+    if (mentionsJustRanOutOrApology) {
+      return `${greetingPrefix} Peço mil desculpas pelo engano agora há pouco! 🙏 Acabei de confirmar aqui na cozinha e infelizmente ${itemsLabel} ${verbEnded} de esgotar agora há pouco, por isso eu ainda não tinha visto a baixa. Qual outra opção disponível você prefere escolher no lugar para seguirmos com o seu pedido? 😊`;
+    }
+    return `${greetingPrefix} Passando rapidinho para te avisar que hoje infelizmente estamos sem ${itemsLabel} aqui na cozinha, tá bom? Qual outra opção você prefere escolher no lugar? 😊`;
+  }
+
+  // Strip prefixos como "Chat, ", "Luna, por favor, "
   let cleaned = rawDirective
-    .replace(/^(?:(?:luna|copiloto|ia)[\s,:-]+)?(?:por\s+favor[\s,]+|pfv[\s,]+|gentileza[\s,]+)?/i, '')
+    .replace(/^(?:(?:oi\s+)?(?:chat|luna|copiloto|ia|rob[oô])[\s,:-]+)?(?:por\s+favor[\s,]+|pfv[\s,]+|gentileza[\s,]+)?/i, '')
     .trim();
 
   // Caso 1: Pergunta guiada ("pergunte a ele se...", "mande mensagem perguntando se...")
@@ -568,12 +770,13 @@ export function buildDeterministicOperatorOutreachMessage({
     return `${greetingPrefix} Passando rapidinho para saber: ${questionClause}? Se precisar de qualquer ajuda, é só me chamar! 😊`;
   }
 
-  // Caso 2: Aviso / Informação / Recado ("avise que encerramos as 22:45", "fale para o cliente que...", "diga que...")
+  // Caso 2: Aviso / Informação / Correção ("explique que...", "corrija dizendo que...", "avise que encerramos as 22:45", "diga que...")
   const tellMatch = cleaned.match(
-    /^(?:(?:continu[ea](?:r)?\s+(?:o\s+)?atendimento\s+e\s+)?(?:(?:mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:uma?\s+)?(?:mensagem|msg|recado|aviso)?\s*(?:para\s+el[ea]|pra\s+el[ea]|ao\s+cliente|para\s+o\s+cliente|pro\s+cliente)?\s*(?:avisando|informando|dizendo|falando)|(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|lembr[ea](?:r)?|comuniqu[ea](?:r)?)(?:\s+(?:a\s+el[ea]|ao\s+cliente|para\s+el[ea]|pra\s+el[ea]|para\s+o\s+cliente|pro\s+cliente|o\s+cliente|ele|ela))?))\s*(?:que\s+)?(.+)$/i
+    /^(?:(?:continu[ea](?:r)?\s+(?:o\s+)?atendimento\s+e\s+)?(?:(?:mand[ea](?:r)?|envi[ea](?:r)?)\s+(?:uma?\s+)?(?:mensagem|msg|recado|aviso)?\s*(?:para\s+el[ea]|pra\s+el[ea]|ao\s+cliente|para\s+o\s+cliente|pro\s+cliente)?\s*(?:avisando|informando|dizendo|falando|explicando)|(?:expliqu[ea](?:r)?|corrij[aa](?:r)?(?:\s+dizendo)?|retifiqu[ea](?:r)?|esclare[cç][aa](?:r)?|avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|lembr[ea](?:r)?|comuniqu[ea](?:r)?|ofere[cç][aa](?:r)?|sugir[aa](?:r)?)(?:\s+(?:a\s+el[ea]|ao\s+cliente|para\s+el[ea]|pra\s+el[ea]|para\s+o\s+cliente|pro\s+cliente|o\s+cliente|a\s+cliente|ele|ela))?))\s*(?:que\s+)?(.+)$/i
   );
 
   let coreStatement = (tellMatch && tellMatch[1] ? tellMatch[1] : cleaned)
+    .replace(/\b(?:l[aá]\s+)?no\s+(?:sistema\s+)?gastrofood\b/gi, 'aqui na cozinha')
     .replace(/[.!\s]+$/g, '')
     .trim();
 
@@ -652,19 +855,19 @@ async function composeOperatorGuidedCustomerMessage({
       .join('\n');
 
     const prompt = `Você é a **Luna**, assistente virtual oficial de atendimento via WhatsApp do estabelecimento "${companyName}"${routedBot?.name ? ` (${routedBot.name})` : ''}.
-Escreva AGORA a mensagem que será enviada DIRETAMENTE ao WhatsApp do cliente${firstName ? ` (primeiro nome: "${firstName}")` : ''}, cumprindo com total naturalidade e simpatia a orientação da equipe de operação abaixo.
+Escreva AGORA a mensagem que será enviada DIRETAMENTE ao WhatsApp do cliente${firstName ? ` (primeiro nome: "${firstName}")` : ''}, cumprindo com total naturalidade, empatia e simpatia a orientação/correção de rota da equipe de operação abaixo.
 
 REGRAS INVIOLÁVEIS:
 1. Retorne APENAS o texto final da mensagem de WhatsApp para o cliente, sem aspas externas e sem explicações extras.
-2. PROIBIÇÃO ABSOLUTA DE VAZAR BASTIDORES: JAMAIS diga "meu chefe mandou avisar", "o operador pediu para informar", "recebi uma anotação interna" ou mencione CRM/equipe interna. Fale naturalmente em 1ª pessoa pela loja (ex.: "Oi${firstName ? `, ${firstName}` : ''}! Passando rapidinho só para te avisar que...").
+2. PROIBIÇÃO ABSOLUTA DE VAZAR BASTIDORES OU NOMES DE SISTEMA: JAMAIS diga "meu chefe mandou avisar", "o operador pediu para informar", "recebi uma anotação interna", nem mencione "GastroFood", "ERP", "PDV" ou "CRM". Fale naturalmente em 1ª pessoa pela loja/cozinha (ex.: se um item ou acompanhamento acabou agora há pouco, peça desculpas com simpatia dizendo que acabou de confirmar com a cozinha que o item esgotou agora há pouco e pergunte qual outra opção disponível o cliente prefere no lugar!).
 3. Use APENAS o PRIMEIRO NOME do cliente (${firstName || 'sem sobrenome'}), nunca use sobrenome.
-4. ${isLatestFromStore || hasRecentGreeting ? 'A conversa JÁ está em andamento (a loja já cumprimentou o cliente agora há pouco): NÃO repita boas-vindas longas, NÃO reenvie o link do cardápio se já foi enviado acima e NÃO responda de novo perguntas já respondidas; vá direto ao recado de forma calorosa e coloque-se à disposição!' : 'Cumprimente brevemente com simpatia, transmita a informação com clareza e coloque-se à disposição.'}
-5. Use formatação leve de WhatsApp (1 a 2 emojis amigáveis, horários/valores importantes em *negrito*). NUNCA solicite CPF.
+4. ${isLatestFromStore || hasRecentGreeting ? 'A conversa JÁ está em andamento (a loja já cumprimentou o cliente agora há pouco): NÃO repita boas-vindas longas, NÃO reenvie o link do cardápio se já foi enviado acima e NÃO responda de novo perguntas já respondidas; vá direto à correção/recado de forma calorosa e dê continuidade imediata ao pedido/atendimento!' : 'Cumprimente brevemente com simpatia, transmita a informação com clareza e coloque-se à disposição.'}
+5. Use formatação leve de WhatsApp (1 a 2 emojis amigáveis, itens/horários/valores importantes em *negrito*). NUNCA solicite CPF.
 
 === HISTÓRICO RECENTE DA CONVERSA NO WHATSAPP ===
 ${formattedChat || '(Conversa iniciando agora)'}
 
-=== ORIENTAÇÃO DA OPERAÇÃO DO RESTAURANTE ===
+=== ORIENTAÇÃO SOBERANA DA OPERAÇÃO DO RESTAURANTE ===
 ${operatorDirective}`;
 
     const res = await model.generateContent(prompt);
@@ -691,11 +894,15 @@ async function planCrmCopilotActionsWithGemini({
   combinedOperatorInput,
   recentMessages = [],
   recentNotes = [],
-  groupScheduleSummary = ''
+  groupScheduleSummary = '',
+  mode = '',
+  hasActiveConversation = false
 }) {
   if (!genAI) {
-    return buildFallbackPlanFromHeuristics(combinedOperatorInput);
+    return buildFallbackPlanFromHeuristics(combinedOperatorInput, { mode, hasActiveConversation });
   }
+
+  const isSteeringMode = String(mode || '').trim().toLowerCase() === 'conversation_steering';
 
   try {
     const model = genAI.getGenerativeModel({
@@ -717,10 +924,13 @@ async function planCrmCopilotActionsWithGemini({
       .join('\n');
 
     const firstName = resolveClientFirstName({ name: contactName });
+    const channelContextLabel = isSteeringMode
+      ? 'aba "Conversar com IA" (canal de orientação soberana e correção imediata de rota para este atendimento)'
+      : 'aba "Anotação CRM / Copiloto IA" (100% invisível ao cliente final)';
 
-    const prompt = `Você é a **Luna Copiloto IA**, assistente executiva interna de operações do estabelecimento "${companyName || 'Restaurante'}", conversando em privado com um atendente humano dentro da aba "Anotação CRM" (100% invisível ao cliente final).
+    const prompt = `Você é a **Luna Copiloto IA**, assistente executiva interna de operações do estabelecimento "${companyName || 'Restaurante'}", conversando em privado com um operador humano dentro da ${channelContextLabel}.
 
-Analise a mensagem/instrução do atendente (que pode vir de texto, transcrição de áudio ou análise de imagem) e retorne ESTRITAMENTE um JSON válido com o seguinte formato:
+Analise a orientação/instrução do operador (que pode vir de texto, transcrição de áudio ou análise de imagem) e retorne ESTRITAMENTE um JSON válido com o seguinte formato:
 {
   "actions": ["LEARN_RAG_RULE" | "LAUNCH_ORDER_FROM_HISTORY" | "NOTIFY_CUSTOMER" | "RESUME_PAUSED_CONVERSATION" | "ANSWER_OR_ADVISE_OPERATOR"],
   "ragRules": [
@@ -729,20 +939,20 @@ Analise a mensagem/instrução do atendente (que pode vir de texto, transcriçã
       "ruleMarkdown": "Texto completo, autoexplicativo, objetivo e permanente da regra operacional para ser indexado na Base RAG exclusiva deste restaurante (sem gírias nem nomes de clientes específicos)."
     }
   ],
-  "orderDirective": "Se o atendente pediu para lançar/finalizar o pedido do histórico desta conversa no sistema/GastroFood, descreva exatamente os itens, quantidades, ponto/acompanhamentos, modalidade (entrega/retirada), endereço e forma de pagamento extraídos do histórico + eventuais ajustes pedidos pelo atendente.",
-  "operatorDirective": "Se o atendente pediu para AVISAR, INFORMAR, DIZER, FALAR, PERGUNTAR ou ENVIAR MENSAGEM ao cliente atual no WhatsApp (ex: 'avise que encerramos as 22:45', 'pergunte se ele vai querer pedir'), descreva a diretriz exata.",
-  "customerOutreachDraft": "Se incluiu NOTIFY_CUSTOMER, escreva aqui a mensagem calorosa, natural e pronta para envio direto ao WhatsApp do cliente${firstName ? ` (chamando-o apenas pelo primeiro nome "${firstName}")` : ''}, SEM citar CRM, operador ou instrução interna (ex: 'Oi${firstName ? `, ${firstName}` : ''}! Passando rapidinho só para te avisar que hoje encerramos os pedidos às *22:45*, tá bom? Se quiser pedir por aqui ou precisar de ajuda para escolher, é só me chamar! 😊🍔').",
-  "resumeGuidance": "Se o atendente pediu para despausar/continuar/retomar o atendimento com o cliente no WhatsApp, descreva a orientação exata do que a IA deve dizer ao cliente agora.",
-  "operatorReply": "Sua resposta clara, cordial e executiva em Português do Brasil para o atendente aqui na Anotação CRM."
+  "orderDirective": "Se o operador pediu para lançar/finalizar o pedido do histórico desta conversa no sistema/GastroFood, descreva exatamente os itens, quantidades, ponto/acompanhamentos, modalidade (entrega/retirada), endereço e forma de pagamento extraídos do histórico + eventuais ajustes pedidos pelo operador.",
+  "operatorDirective": "Se o operador deu uma correção de rota para este atendimento ou pediu para EXPLICAR, CORRIGIR, AVISAR, INFORMAR, DIZER, OFERECER ou ENVIAR MENSAGEM ao cliente atual no WhatsApp (ex: 'Chat não tem arroz com brócolis nem purê, explique que acabou agora pouco', 'avise que encerramos as 22:45'), descreva a diretriz completa.",
+  "customerOutreachDraft": "Se incluiu NOTIFY_CUSTOMER, escreva aqui o texto completo, caloroso e natural que o sistema ENVIARÁ AUTOMATICAMENTE AGORA ao WhatsApp do cliente${firstName ? ` (chamando-o apenas pelo primeiro nome "${firstName}")` : ''}, SEM citar CRM, GastroFood, operador ou instrução interna.",
+  "resumeGuidance": "Se o operador pediu para despausar/continuar/retomar o atendimento com o cliente no WhatsApp, descreva a orientação exata do que a IA deve dizer ao cliente agora.",
+  "operatorReply": "Sua confirmação executiva em Português do Brasil para o operador. ATENÇÃO CRÍTICA: Quando incluir NOTIFY_CUSTOMER ou RESUME_PAUSED_CONVERSATION, o sistema ENVIA A MENSAGEM AUTOMATICAMENTE AGORA no WhatsApp do cliente! Portanto confirme a ação JÁ EXECUTADA (ex: '✅ Orientação acatada! Rota corrigida no atendimento e mensagem enviada agora no WhatsApp do cliente.') — JAMAIS diga 'a mensagem está pronta para envio', 'elaborei uma sugestão' ou 'você pode enviar'!"
 }
 
 REGRAS DE DECISÃO:
-1. Inclua "NOTIFY_CUSTOMER" somente quando o atendente pedir uma comunicação IMEDIATA para o cliente DESTA conversa atual no WhatsApp (ex: "avise que encerramos as 22:45", "diga para ele que o motoboy saiu", "pergunte se ele vai querer pedir") — MESMO QUE a última mensagem do WhatsApp já tenha sido enviada pela loja/IA! NÃO inclua "LEARN_RAG_RULE" para avisos pontuais ao cliente atual a menos que o atendente TAMBÉM peça explicitamente para salvar/gravar/anotar na base de conhecimento/RAG.
-2. Inclua "LEARN_RAG_RULE" (e NUNCA "NOTIFY_CUSTOMER" nem "RESUME_PAUSED_CONVERSATION") sempre que o atendente ensinar uma regra permanente ou condicional para atendimentos futuros — COM OU SEM prefixo "Anote na base" (ex: "Anote na base que refeições encerram às 22h", "quando o cliente perguntar sobre estacionamento, responda que temos convênio gratuito", "sempre que pedirem X, informe Y", "se o cliente perguntar se aceitamos VR, diga que não"). Regras condicionais ("quando o cliente...", "sempre que...", "se o cliente perguntar...", "quando perguntarem...") são 100% internas de treinamento RAG e JAMAIS devem enviar mensagem ao cliente atual!
-3. Inclua "LAUNCH_ORDER_FROM_HISTORY" somente quando o atendente pedir explicitamente para lançar/enviar/criar o pedido do cliente no sistema/GastroFood com base no histórico da conversa. NÃO inclua "NOTIFY_CUSTOMER" junto com "LAUNCH_ORDER_FROM_HISTORY" a menos que o atendente também tenha pedido explicitamente para avisar/enviar mensagem ao cliente no WhatsApp, e JAMAIS invente número de pedido antes da execução da ferramenta.
-4. Inclua "RESUME_PAUSED_CONVERSATION" quando o atendente pedir para continuar, retomar, despausar ou responder o atendimento do cliente no WhatsApp.
-5. Se o atendente apenas fizer uma pergunta interna para você (ex: "me diga o resumo", "qual o endereço dele?"), use ["ANSWER_OR_ADVISE_OPERATOR"] e responda em "operatorReply".
-6. Múltiplas ações podem ser combinadas quando o atendente pedir duas coisas juntas (ex: "Salve na base que refeições vão até 22h e avise o cliente que temos lanches artesanais" -> ["LEARN_RAG_RULE", "NOTIFY_CUSTOMER"]).
+1. CORREÇÃO DE ROTA IMEDIATA ("Conversar com IA"): Sempre que o operador corrigir uma informação deste atendimento (ex: "Chat não tem arroz com brócolis nem purê, explique que acabou agora pouco", "acabou a banana frita", "ela pediu 2 refeições, corrija", "ofereça outro acompanhamento", "diga que nosso prazo hoje é 40 min", "avise que encerramos as 22:45"), inclua ["NOTIFY_CUSTOMER", "RESUME_PAUSED_CONVERSATION"] para atuar imediatamente no WhatsApp do cliente — A MENOS que o operador peça explicitamente para NÃO enviar mensagem ao cliente (ex: "não envie agora, apenas anote"). NÃO inclua "LEARN_RAG_RULE" para faltas temporárias de itens de hoje.
+2. Inclua "LEARN_RAG_RULE" (e NUNCA "NOTIFY_CUSTOMER" nem "RESUME_PAUSED_CONVERSATION") sempre que o operador ensinar uma regra permanente ou condicional para atendimentos futuros — COM OU SEM prefixo "Anote na base" (ex: "Anote na base que refeições encerram às 22h", "quando o cliente perguntar sobre estacionamento, responda que temos convênio gratuito", "sempre que pedirem X, informe Y"). Regras condicionais ("quando o cliente...", "sempre que...", "se o cliente perguntar...") são 100% internas de treinamento RAG e JAMAIS devem enviar mensagem ao cliente atual!
+3. Inclua "LAUNCH_ORDER_FROM_HISTORY" somente quando o operador pedir explicitamente para lançar/enviar/criar o pedido do cliente no sistema/GastroFood com base no histórico da conversa. NÃO inclua "NOTIFY_CUSTOMER" junto com "LAUNCH_ORDER_FROM_HISTORY" a menos que o operador também tenha pedido explicitamente para avisar/enviar mensagem ao cliente no WhatsApp, e JAMAIS invente número de pedido antes da execução da ferramenta.
+4. Inclua "RESUME_PAUSED_CONVERSATION" quando o operador pedir para continuar, retomar, despausar ou responder o atendimento do cliente no WhatsApp.
+5. Se o operador apenas fizer uma pergunta interna para você (ex: "me diga o resumo", "qual o endereço dele?") ou pedir explicitamente para não enviar mensagem ao cliente, use ["ANSWER_OR_ADVISE_OPERATOR"] e responda em "operatorReply".
+6. Múltiplas ações podem ser combinadas quando o operador pedir duas coisas juntas (ex: "Salve na base que refeições vão até 22h e avise o cliente que temos lanches artesanais" -> ["LEARN_RAG_RULE", "NOTIFY_CUSTOMER", "RESUME_PAUSED_CONVERSATION"]).
 
 ${groupScheduleSummary ? `=== HORÁRIOS DE CATEGORIAS DETECTADOS NO GASTROFOOD ===\n${groupScheduleSummary}\n` : ''}
 === ÚLTIMAS ANOTAÇÕES CRM INTERNAS ===
@@ -751,19 +961,19 @@ ${formattedNotes || '(Nenhuma anotação anterior)'}
 === HISTÓRICO RECENTE DO WHATSAPP COM O CLIENTE ===
 ${formattedChat || '(Sem mensagens recentes)'}
 
-=== INSTRUÇÃO ATUAL DO ATENDENTE NA ANOTAÇÃO CRM ===
+=== INSTRUÇÃO ATUAL DO OPERADOR (${isSteeringMode ? 'CONVERSAR COM IA' : 'COPILOTO CRM'}) ===
 ${combinedOperatorInput}`;
 
     const result = await model.generateContent(prompt);
     const rawJson = String(result?.response?.text?.() || '').trim();
     const parsed = parseJsonFromGeminiResponse(rawJson);
     if (!parsed || !Array.isArray(parsed.actions) || parsed.actions.length === 0) {
-      return buildFallbackPlanFromHeuristics(combinedOperatorInput);
+      return buildFallbackPlanFromHeuristics(combinedOperatorInput, { mode, hasActiveConversation });
     }
     return parsed;
   } catch (err) {
     console.warn('[CrmCopilot] Fallback heurístico acionado no planejador:', err?.message || err);
-    return buildFallbackPlanFromHeuristics(combinedOperatorInput);
+    return buildFallbackPlanFromHeuristics(combinedOperatorInput, { mode, hasActiveConversation });
   }
 }
 
@@ -1259,7 +1469,7 @@ async function defaultResumePausedAttendance({
       customerMessageSent: Boolean(sent?.sent !== false),
       reason: sent?.sent === false ? (sent?.reason || null) : null,
       sentText: cleanSentText,
-      sentPreview: cleanSentText.slice(0, 260)
+      sentPreview: truncateSentPreviewSafely(cleanSentText, 2000)
     };
   }
 
@@ -1286,12 +1496,15 @@ export async function executeCrmCopilotInteraction({
   mediaUrl = null,
   mediaType = null,
   sourceNoteId = null,
+  mode = '',
   plannerFn = null,
   deps = {}
 } = {}) {
   if (!tenantId || !contactId) {
     throw new Error('tenantId e contactId são obrigatórios para o Copiloto CRM.');
   }
+
+  const isSteeringMode = String(mode || '').trim().toLowerCase() === 'conversation_steering';
 
   const fetchContext = deps.fetchContext || (async () => {
     const [contactRes, companyRes, convRes, notesRes] = await Promise.all([
@@ -1309,7 +1522,7 @@ export async function executeCrmCopilotInteraction({
             .maybeSingle(),
       supabase
         .from('contact_notes')
-        .select('id, content, created_by_name, created_at')
+        .select('id, content, created_by_name, created_at, media_metadata')
         .eq('tenant_id', tenantId)
         .eq('contact_id', contactId)
         .order('created_at', { ascending: false })
@@ -1403,9 +1616,42 @@ export async function executeCrmCopilotInteraction({
     }
   }
 
+  const resolvedConversationId = ctx.conversation?.id || conversationId || null;
+  const hasActiveConversation = Boolean(resolvedConversationId);
+
+  const cleanOperatorInstruction = [
+    String(instructionText || '').trim(),
+    mediaExtracted.transcript ? mediaExtracted.transcript.trim() : '',
+    mediaExtracted.visionSummary ? mediaExtracted.visionSummary.trim() : ''
+  ]
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+
+  const extractedProhibitedItems = extractOperatorProhibitedItems(cleanOperatorInstruction);
+  const mentionsMenuOrAvailabilityChange =
+    extractedProhibitedItems.length > 0 ||
+    /\b(gastrofood|card[aá]pio|n[aã]o\s+tem|acab(?:ou|aram)|esgot(?:ou|aram)|em\s+falta|pausad[oa]|indispon[ií]ve(?:l|is)|sem\s+\w+)\b/i.test(
+      cleanOperatorInstruction
+    );
+
+  // Invalida caches de continuidade e disponibilidade ao vivo antes de executar ações
+  if (resolvedConversationId) {
+    invalidateConversationContinuityCache(resolvedConversationId, tenantId);
+  } else {
+    invalidateConversationContinuityCache('', tenantId);
+  }
+  if (mentionsMenuOrAvailabilityChange) {
+    await import('../automation-worker/gastrofood-order-firewall.js')
+      .then((m) => m.invalidateGastrofoodDisponibilityCache?.())
+      .catch(() => {});
+  }
+
   // 2. Planejamento estruturado de ações + normalização determinística de intenções
   const rawPlan = plannerFn
     ? await plannerFn({ combinedOperatorInput, ctx })
+    : typeof deps.planActions === 'function'
+    ? await deps.planActions({ combinedOperatorInput, ctx })
     : await planCrmCopilotActionsWithGemini({
         genAI,
         companyName: ctx.company?.name || '',
@@ -1413,20 +1659,52 @@ export async function executeCrmCopilotInteraction({
         combinedOperatorInput,
         recentMessages: ctx.recentMessages,
         recentNotes: ctx.recentNotes,
-        groupScheduleSummary
+        groupScheduleSummary,
+        mode,
+        hasActiveConversation
       });
 
   const plan = normalizeCopilotPlan(rawPlan, combinedOperatorInput, {
-    isCustomPlanner: Boolean(plannerFn)
+    isCustomPlanner: Boolean(plannerFn),
+    mode,
+    hasActiveConversation
   });
 
-  const intentSignals = analyzeOperatorIntentSignals(combinedOperatorInput);
+  const intentSignals = analyzeOperatorIntentSignals(combinedOperatorInput, {
+    mode,
+    hasActiveConversation
+  });
   const actions = Array.isArray(plan?.actions) ? [...plan.actions] : ['ANSWER_OR_ADVISE_OPERATOR'];
   const executionReportLines = [];
+
+  const isPureRagOnlyAction =
+    actions.length === 1 &&
+    actions[0] === 'LEARN_RAG_RULE' &&
+    extractedProhibitedItems.length === 0 &&
+    !isSteeringMode;
+
+  const isActiveConversationDirective = Boolean(
+    !intentSignals.isAskingCopilotInternally &&
+      !isPureRagOnlyAction &&
+      (isSteeringMode ||
+        intentSignals.hasCourseCorrection ||
+        intentSignals.hasCustomerOutreach ||
+        intentSignals.hasResume ||
+        extractedProhibitedItems.length > 0 ||
+        actions.includes('NOTIFY_CUSTOMER') ||
+        actions.includes('RESUME_PAUSED_CONVERSATION'))
+  );
+
   const metadataSummary = {
-    source: 'ai_crm_copilot',
+    source: isSteeringMode ? 'ai_conversation_steering' : 'ai_crm_copilot',
+    category: 'operator_conversation_directive',
+    conversation_id: resolvedConversationId,
+    active_directive: isActiveConversationDirective,
+    operator_directive: cleanOperatorInstruction,
+    prohibited_items: extractedProhibitedItems,
+    operator_name: operatorName,
     actions_executed: actions,
-    conversation_id: ctx.conversation?.id || conversationId || null
+    customer_message_sent: false
   };
 
   let effectiveOperatorReply = String(plan?.operatorReply || '').trim();
@@ -1638,9 +1916,16 @@ export async function executeCrmCopilotInteraction({
 
     if (resumeOutcome?.ok) {
       if (resumeOutcome.customerMessageSent) {
-        const previewQuote = resumeOutcome.sentPreview
-          ? `\n> _"${resumeOutcome.sentPreview}"_`
-          : '';
+        effectiveOperatorReply = alignOperatorReplyWithExecution({
+          operatorReply: effectiveOperatorReply,
+          customerMessageSent: true,
+          isSteeringMode,
+          hasCourseCorrection: intentSignals.hasCourseCorrection,
+          isOrderAction: actions.includes('LAUNCH_ORDER_FROM_HISTORY')
+        });
+        const fullSentText = resumeOutcome.sentText || resumeOutcome.sentPreview || '';
+        const blockquoteMarkdown = formatSentMessageMarkdownBlockquote(fullSentText, 2000);
+        const previewQuote = blockquoteMarkdown ? `\n${blockquoteMarkdown}` : '';
         executionReportLines.push(
           isOperatorOutreach
             ? `🤖 **Copiloto Luna:** Mensagem enviada ao cliente no WhatsApp${resumeOutcome.botName ? ` (${resumeOutcome.botName})` : ''}:${previewQuote}`
@@ -1658,9 +1943,17 @@ export async function executeCrmCopilotInteraction({
     }
   }
 
+  if (metadataSummary.active_directive && extractedProhibitedItems.length > 0) {
+    executionReportLines.push(
+      `🛡️ **Diretriz Soberana Ativa nesta Conversa:** Itens bloqueados para os próximos turnos deste atendimento: **${extractedProhibitedItems.join(', ')}**.`
+    );
+  }
+
   metadataSummary.actions_executed = [...actions];
 
-  const headerLine = `🤖 **[LUNA COPILOTO IA — RESPOSTA INTERNA CRM]**`;
+  const headerLine = isSteeringMode
+    ? `🤖 **[LUNA COPILOTO IA — ORIENTAÇÃO APLICADA NO ATENDIMENTO]**`
+    : `🤖 **[LUNA COPILOTO IA — RESPOSTA INTERNA CRM]**`;
   const replyBody = effectiveOperatorReply;
   const finalNoteContent = [
     headerLine,
@@ -1693,6 +1986,24 @@ export async function executeCrmCopilotInteraction({
     mediaMetadata: metadataSummary
   });
 
+  // Invalida e ressincroniza imediatamente o estado de continuidade desta conversa após gravar a diretriz
+  if (resolvedConversationId) {
+    invalidateConversationContinuityCache(resolvedConversationId, tenantId);
+    if (metadataSummary.active_directive && !deps.persistCopilotReplyNote) {
+      await fetchAndBuildConversationContinuityContext({
+        supabaseClient: supabase,
+        tenantId,
+        conversationId: resolvedConversationId,
+        contactId,
+        contactRow: ctx.contact,
+        awaitPersistence: true
+      }).catch(() => {});
+      invalidateConversationContinuityCache(resolvedConversationId, tenantId);
+    }
+  } else {
+    invalidateConversationContinuityCache('', tenantId);
+  }
+
   return {
     ok: true,
     actions,
@@ -1708,14 +2019,25 @@ export function createCrmCopilotRouter({ supabase = defaultSupabase, deps = {} }
 
   router.post('/interact', async (req, res) => {
     try {
-      const tenantId = String(req.headers['x-tenant-id'] || req.body?.tenantId || '').trim();
-      const contactId = String(req.body?.contactId || '').trim();
-      const conversationId = req.body?.conversationId ? String(req.body.conversationId).trim() : null;
-      const operatorName = String(req.body?.operatorName || 'Operador').trim();
-      const instructionText = String(req.body?.text || req.body?.instructionText || '').trim();
-      const mediaUrl = req.body?.mediaUrl ? String(req.body.mediaUrl).trim() : null;
-      const mediaType = req.body?.mediaType ? String(req.body.mediaType).trim() : null;
-      const sourceNoteId = req.body?.sourceNoteId ? String(req.body.sourceNoteId).trim() : null;
+      const tenantId = String(
+        req.headers['x-tenant-id'] || req.body?.tenantId || req.body?.tenant_id || ''
+      ).trim();
+      const contactId = String(req.body?.contactId || req.body?.contact_id || '').trim();
+      const rawConvId = req.body?.conversationId ?? req.body?.conversation_id ?? null;
+      const conversationId = rawConvId ? String(rawConvId).trim() : null;
+      const operatorName = String(
+        req.body?.operatorName || req.body?.operator_name || 'Operador'
+      ).trim();
+      const instructionText = String(
+        req.body?.text || req.body?.instructionText || req.body?.instruction || ''
+      ).trim();
+      const rawMediaUrl = req.body?.mediaUrl ?? req.body?.media_url ?? null;
+      const mediaUrl = rawMediaUrl ? String(rawMediaUrl).trim() : null;
+      const rawMediaType = req.body?.mediaType ?? req.body?.media_type ?? null;
+      const mediaType = rawMediaType ? String(rawMediaType).trim() : null;
+      const rawSourceNoteId = req.body?.sourceNoteId ?? req.body?.source_note_id ?? null;
+      const sourceNoteId = rawSourceNoteId ? String(rawSourceNoteId).trim() : null;
+      const mode = req.body?.mode ? String(req.body.mode).trim() : '';
 
       if (!tenantId || !contactId) {
         return res.status(400).json({ ok: false, error: 'tenantId e contactId são obrigatórios.' });
@@ -1737,6 +2059,7 @@ export function createCrmCopilotRouter({ supabase = defaultSupabase, deps = {} }
         mediaUrl,
         mediaType,
         sourceNoteId,
+        mode,
         deps
       });
 

@@ -60,6 +60,194 @@ export function resetContinuityDigestCacheForTests() {
   continuityDigestMemoryCache.clear();
 }
 
+/**
+ * Invalida imediatamente o cache em memória de continuidade para uma conversa específica
+ * (ou globalmente quando `conversationId` é omitido), garantindo que novas instruções de
+ * `Conversar com IA` (`operator_conversation_directive`) reflitam no próximo turno em 0ms.
+ */
+export function invalidateConversationContinuityCache(conversationId = '', tenantId = '') {
+  const cleanConv = String(conversationId || '').trim();
+  const cleanTenant = String(tenantId || '').trim();
+
+  if (!cleanConv && !cleanTenant) {
+    continuityDigestMemoryCache.clear();
+    return true;
+  }
+
+  let removed = false;
+  if (cleanTenant && cleanConv) {
+    const directKey = `${cleanTenant}:${cleanConv}`;
+    if (continuityDigestMemoryCache.delete(directKey)) {
+      removed = true;
+    }
+  }
+
+  for (const key of [...continuityDigestMemoryCache.keys()]) {
+    const keyStr = String(key || '');
+    const matchConv = cleanConv && (keyStr === cleanConv || keyStr.endsWith(`:${cleanConv}`));
+    const matchTenantOnly = !cleanConv && cleanTenant && keyStr.startsWith(`${cleanTenant}:`);
+    if (matchConv || matchTenantOnly) {
+      continuityDigestMemoryCache.delete(key);
+      removed = true;
+    }
+  }
+  return removed;
+}
+
+const CULINARY_TYPO_REPLACEMENTS = [
+  [/\barros\b/gi, 'arroz'],
+  [/\bbrocolis\b/gi, 'brócolis'],
+  [/\bpure\b/gi, 'purê'],
+  [/\bfeijao\b/gi, 'feijão'],
+  [/\bmacarrao\b/gi, 'macarrão'],
+  [/\bfrango\s+a\s+milanesa\b/gi, 'frango à milanesa'],
+  [/\bfile\s+a\s+milanesa\b/gi, 'filé à milanesa'],
+  [/\bcontra\s+file\b/gi, 'contra filé'],
+  [/\bfile\b/gi, 'filé'],
+  [/\bpao\b/gi, 'pão'],
+  [/\blimao\b/gi, 'limão'],
+  [/\bmelao\b/gi, 'melão'],
+  [/\bmamao\b/gi, 'mamão'],
+  [/\bhamburguer\b/gi, 'hambúrguer'],
+  [/\bhamburgueres\b/gi, 'hambúrgueres'],
+  [/\brefeicao\b/gi, 'refeição'],
+  [/\brefeicoes\b/gi, 'refeições'],
+  [/\bporcao\b/gi, 'porção'],
+  [/\bporcoes\b/gi, 'porções'],
+  [/\bopcoes\b/gi, 'opções'],
+  [/\bopcao\b/gi, 'opção']
+];
+
+const COMPOUND_FOOD_CONJUNCTIONS = [
+  [/\balho\s+e\s+[oó]leo\b/gi, 'alho__E__óleo'],
+  [/\bromeu\s+e\s+julieta\b/gi, 'romeu__E__julieta'],
+  [/\bsal\s+e\s+pimenta\b/gi, 'sal__E__pimenta'],
+  [/\bervas\s+e\s+alho\b/gi, 'ervas__E__alho']
+];
+
+const NON_MENU_ITEM_PHRASE_REGEX =
+  /^(?:agora(?:\s+pou(?:co)?|\s+h?[aá]\s+pouco)?|pou(?:co)?|hoje|ontem|isso|isto|aquilo|ele|ela|eles|elas|nada|tudo|mais|como|por\s+isso|voce|voc[êe]|cliente|atendimento|conversa|mensagem|recado|sistema|card[aá]pio|gastrofood|loja|cozinha)$/i;
+
+const NON_MENU_OPERATIONAL_CONCEPT_REGEX =
+  /\b(?:troco|taxa|frete|entrega|motoboy|entregador|cadastro|endere[cç]o|cep|telefone|pix|cart[aã]o|sistema|gastrofood|problema|jeito|hor[aá]rio|expediente|mesa|reserva|estacionamento|conv[eê]nio|vr|vale\s+refei[cç][aã]o|ticket|cupom|desconto|sabia|sabemos|expliqu\w*|avis\w*|fal\w*|dig\w*|mand\w*|envi\w*|pergunt\w*|respond\w*|atend\w*|corrij\w*|retifiqu\w*|estava|tinha|consegu\w*)\b/i;
+
+function normalizeOperatorFoodItemCandidate(rawCandidate = '') {
+  let item = String(rawCandidate || '')
+    .replace(/__E__/g, ' e ')
+    .replace(/^["'“”`(\[\s,.;:!?-]+|["'“”`)\]\s,.;:!?-]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!item) return '';
+
+  // Remove locuções iniciais de lugar/tempo/determinantes repetidamente
+  let prev = '';
+  while (item && item !== prev) {
+    prev = item;
+    item = item
+      .replace(
+        /^(?:(?:l[aá]\s+)?no\s+(?:gastrofood|sistema|card[aá]pio|pdv|erp)|na\s+(?:cozinha|loja|casa)|aqui(?:\s+na\s+(?:loja|cozinha))?|mais|hoje|agora|tamb[eé]m|tanto)\s+/i,
+        ''
+      )
+      .replace(/^(?:nem\s+(?:o|a|os|as)|nem|sem\s+(?:o|a|os|as)|sem|o|a|os|as|um|uma|uns|umas|de|do|da|dos|das)\s+/i, '')
+      .trim();
+  }
+
+  // Remove sufixos de tempo/lugar no final do item
+  prev = '';
+  while (item && item !== prev) {
+    prev = item;
+    item = item
+      .replace(
+        /\s+(?:(?:l[aá]\s+)?no\s+(?:gastrofood|sistema|card[aá]pio|pdv|erp)|na\s+(?:cozinha|loja|casa)|aqui(?:\s+na\s+loja)?|hoje|agora(?:\s+pou(?:co)?|\s+h?[aá]\s+pouco)?|no\s+momento|por\s+enquanto|por\s+hoje|neste\s+turno|dispon[ií]ve(?:l|is)|pausad[oa]s?|esgotad[oa]s?|em\s+falta)$/i,
+        ''
+      )
+      .replace(/^["'“”`(\[\s,.;:!?-]+|["'“”`)\]\s,.;:!?-]+$/g, '')
+      .trim();
+  }
+
+  if (!item || item.length < 3 || item.length > 60) return '';
+  if (NON_MENU_ITEM_PHRASE_REGEX.test(item)) return '';
+  if (NON_MENU_OPERATIONAL_CONCEPT_REGEX.test(item)) return '';
+  if (/^\d+$/.test(item)) return '';
+
+  let normalized = item.toLowerCase();
+  for (const [pattern, replacement] of CULINARY_TYPO_REPLACEMENTS) {
+    normalized = normalized.replace(pattern, replacement);
+  }
+  return normalized.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Extrai de forma determinística itens/acompanhamentos declarados indisponíveis ou esgotados
+ * pelo operador humano (ex.: "Chat não tem la no GastroFood nem o arros com brocolis nem o pure..."
+ * -> `["arroz com brócolis", "purê"]`), normalizando erros comuns de digitação.
+ */
+export function extractOperatorProhibitedItems(operatorText = '') {
+  const raw = String(operatorText || '').trim();
+  if (!raw) return [];
+
+  let protectedText = raw;
+  for (const [pattern, placeholder] of COMPOUND_FOOD_CONJUNCTIONS) {
+    protectedText = protectedText.replace(pattern, placeholder);
+  }
+
+  const subClauses = protectedText
+    .split(
+      /(?:[,;.!?\r\n]+|\b(?:expliqu[ea](?:r)?|dig[aa](?:r)?|fal[ea](?:r)?|avis[ea](?:r)?|inform[ea](?:r)?|pe[cç]a|ofere[cç][aa](?:r)?|sugir[aa](?:r)?|pergunt[ea](?:r)?|respond[aa](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|porque|pois|por\s+isso|mas\s+pode|e\s+ofere[cç][aa]|e\s+expliqu[ea]|e\s+dig[aa]|e\s+avis[ea])\b)/i
+    )
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  const collected = [];
+  const seenKeys = new Set();
+
+  const pushExtractedList = (listFragment = '') => {
+    if (!listFragment) return;
+    const parts = String(listFragment)
+      .split(/\s*(?:,|\bnem\b|\be\b|\bou\b|\/|\+)\s*/i)
+      .map((p) => normalizeOperatorFoodItemCandidate(p))
+      .filter(Boolean);
+
+    for (const cleanItem of parts) {
+      const key = normalizeForMatch(cleanItem);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      collected.push(cleanItem);
+    }
+  };
+
+  for (const clause of subClauses) {
+    const strippedVocative = clause
+      .replace(/^(?:(?:oi|ol[áa]|opa|olha|aten[cç][aã]o)\s+)?(?:(?:chat|luna|ia|copiloto|rob[oô])\b[\s,:-]*)+/i, '')
+      .replace(/^(?:que|hoje|agora)\s+/i, '')
+      .trim();
+
+    if (!strippedVocative) continue;
+
+    // Padrão 1: Verbo/expressão de indisponibilidade ANTES da lista de itens
+    // Ex: "não tem la no GastroFood nem o arros com brocolis nem o pure", "acabou a banana frita e o pure", "estamos sem farofa"
+    const prefixMatch = strippedVocative.match(
+      /(?:n[aã]o\s+(?:tem(?:os)?|h[aá]|possu[ií](?:mos)?|trabalhamos\s+com|est[aá]\s+tendo|vai\s+ter|teremos)|acab(?:ou|aram)(?!\s+de\b)|esgot(?:ou|aram)|(?:estamos|est[aá]|t[aá]|ficamos|hoje\s+(?:[eé]|est[aá]|t[aá]))\s+sem|^sem|em\s+falta(?:\s+de)?|pausamos|desativamos|tire(?:\s+do\s+pedido)?|remova(?:\s+do\s+pedido)?)\s+(.+)$/i
+    );
+    if (prefixMatch?.[1]) {
+      pushExtractedList(prefixMatch[1]);
+      continue;
+    }
+
+    // Padrão 2: Lista de itens ANTES do verbo de indisponibilidade
+    // Ex: "arroz com brocolis e pure acabaram", "a banana frita está pausada / em falta / indisponível"
+    const suffixMatch = strippedVocative.match(
+      /^(.+?)\s+(?:acab(?:ou|aram)|esgot(?:ou|aram)|est[aã]o?\s+(?:em\s+falta|pausad[oa]s?|esgotad[oa]s?|indispon[ií]ve(?:l|is)|sem\s+estoque)|(?:foi|foram)\s+(?:pausad[oa]s?|desativad[oa]s?))$/i
+    );
+    if (suffixMatch?.[1]) {
+      pushExtractedList(suffixMatch[1]);
+    }
+  }
+
+  return collected;
+}
+
 export function getSaoPauloDateKey(dateInput = new Date()) {
   const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
   if (Number.isNaN(d.getTime())) return '';
@@ -197,12 +385,264 @@ function parseHumanOperatorMessage(m, fallbackOperatorName = '') {
   };
 }
 
+function cleanOperatorTranscriptWrapper(rawText = '') {
+  let cleaned = String(rawText || '').trim();
+  if (!cleaned) return '';
+  const audioMatch = cleaned.match(/^🎤\s*\*?Áudio transcrito[^:]*:\*?\s*["“”]?([\s\S]+?)["“”]?$/i);
+  if (audioMatch?.[1]) {
+    cleaned = audioMatch[1].trim();
+  }
+  cleaned = cleaned
+    .replace(/^\[Transcri[cç][aã]o do [ÁA]udio do Operador\]:\s*/i, '')
+    .trim();
+  return cleaned;
+}
+
+function isCopilotBotReplyNote(note) {
+  const author = String(note?.created_by_name || '').trim();
+  const content = String(note?.content || '').trim();
+  return (
+    /Luna\s+Copiloto/i.test(author) ||
+    /^\s*🤖\s*\*\*?\[LUNA\s+COPILOTO/i.test(content)
+  );
+}
+
+function isPureInternalInfoOrGlobalRagNonDirective(text = '', meta = {}) {
+  if (meta?.active_directive === false) return true;
+  const norm = normalizeForMatch(text);
+  if (!norm) return true;
+
+  // Pergunta interna pura do operador para o Copiloto (sem comando para o atendimento/cliente)
+  const isInternalInfoQuery =
+    (/^\s*(?:(?:chat|luna|copiloto|ia)[\s,:-]+)?(?:me\s+(?:dig[aa]|fal[ea]|inform[ea]|avis[ea]|expliqu[ea]|mostr[ea]|resum[aa])|qual\s+(?:foi|e|o|a)\b|quais\s+(?:foram|sao)\b|quem\s+e\b|resum[aa]\s+(?:a\s+conversa|o\s+atendimento)|mostr[ea]\s+o\s+resumo)\b/.test(
+      norm
+    ) &&
+      !/\b(?:ao\s+cliente|para\s+o\s+cliente|pro\s+cliente|para\s+el[ea]|pra\s+el[ea]|expliqu[ea]\s+que|corrij[aa]|dig[aa]\s+que|avis[ea]\s+que)\b/.test(
+        norm
+      ));
+  if (isInternalInfoQuery) return true;
+
+  // Treinamento puro de regra condicional/permanente para a Base RAG da loja sem orientação para a conversa atual
+  const executed = Array.isArray(meta?.actions_executed) ? meta.actions_executed : [];
+  if (
+    executed.length === 1 &&
+    executed[0] === 'LEARN_RAG_RULE' &&
+    meta?.source !== 'ai_conversation_steering' &&
+    extractOperatorProhibitedItems(text).length === 0
+  ) {
+    return true;
+  }
+
+  const isPureRagTrainingText =
+    /\b(?:(?:anote|grave|salve|adicione|registre|cadastre)\s+(?:isso\s+|essa\s+regra\s+)?na\s+base(?:\s+de\s+conhecimento)?|grave\s+no\s+rag|salve\s+no\s+rag)\b/.test(
+      norm
+    ) &&
+    !/\b(?:avis[ea]\s+(?:o\s+cliente|a\s+el[ea]|agora)|expliqu[ea]\s+(?:para|ao|que)|nest[ea]\s+(?:conversa|atendimento))\b/.test(
+      norm
+    ) &&
+    extractOperatorProhibitedItems(text).length === 0;
+
+  return isPureRagTrainingText;
+}
+
+/**
+ * Extrai diretrizes soberanas do operador (`Conversar com IA` / Copiloto CRM) de `contact_notes`
+ * para `D0` (e `D-1` ativo não encerrado por marcador `Resolvido por`), sem JAMAIS descartá-las
+ * quando existirem `recentIncidentNotes`.
+ */
+function extractActiveOperatorDirectivesFromNotes({
+  validNotes = [],
+  validMessages = [],
+  dateKeyD0 = '',
+  dateKeyD1 = '',
+  conversationId = null
+} = {}) {
+  const safeNotes = Array.isArray(validNotes) ? validNotes : [];
+  if (safeNotes.length === 0) {
+    return { activeOperatorDirectives: [], prohibitedItems: [] };
+  }
+
+  let latestResolvedMarkerMs = 0;
+  for (const m of Array.isArray(validMessages) ? validMessages : []) {
+    if (!isResolvedMarkerMessage(m) || !m?.timestamp) continue;
+    const ms = new Date(m.timestamp).getTime();
+    if (Number.isFinite(ms) && ms > latestResolvedMarkerMs) {
+      latestResolvedMarkerMs = ms;
+    }
+  }
+
+  // Coleta instruções explicitamente marcadas como `active_directive === false` (ex.: pergunta interna pura)
+  // para que a nota-espelho do operador também não seja promovida indevidamente a diretriz soberana.
+  const suppressedDirectiveNorms = new Set();
+  for (const note of safeNotes) {
+    const meta = note?.media_metadata && typeof note.media_metadata === 'object' ? note.media_metadata : {};
+    if (meta.active_directive === false && typeof meta.operator_directive === 'string') {
+      const key = normalizeForMatch(cleanOperatorTranscriptWrapper(meta.operator_directive));
+      if (key) suppressedDirectiveNorms.add(key);
+    }
+  }
+
+  const directivesByNormKey = new Map();
+  const orderedNormKeys = [];
+
+  for (const note of safeNotes) {
+    if (!note || typeof note !== 'object') continue;
+    const meta = note.media_metadata && typeof note.media_metadata === 'object' ? note.media_metadata : {};
+    const category = String(meta.category || '').trim().toLowerCase();
+    const target = String(meta.target || '').trim().toLowerCase();
+    const source = String(meta.source || '').trim().toLowerCase();
+
+    const isOperatorSteeringNote =
+      category === 'operator_conversation_directive' ||
+      target === 'ai_crm_copilot' ||
+      source === 'ai_conversation_steering' ||
+      source === 'ai_crm_copilot';
+
+    if (!isOperatorSteeringNote) continue;
+    if (meta.active_directive === false) continue;
+
+    const noteConvId = meta.conversation_id || note.conversation_id || null;
+    if (conversationId && noteConvId && String(noteConvId) !== String(conversationId)) {
+      continue;
+    }
+
+    const createdAt = note.created_at || note.createdAt || null;
+    const createdMs = createdAt ? new Date(createdAt).getTime() : 0;
+    const noteDateKey = createdAt ? getSaoPauloDateKey(createdAt) : dateKeyD0;
+
+    // Notas de D-1 só permanecem ativas se a conversa de D-1 ainda não foi encerrada por `Resolvido por` após a nota
+    if (noteDateKey === dateKeyD1 && latestResolvedMarkerMs > 0 && Number.isFinite(createdMs) && latestResolvedMarkerMs > createdMs) {
+      continue;
+    }
+    if (noteDateKey && noteDateKey !== dateKeyD0 && noteDateKey !== dateKeyD1) {
+      continue;
+    }
+
+    const isBotReply = isCopilotBotReplyNote(note);
+    let rawDirectiveText = '';
+    if (isBotReply) {
+      // Para notas de resposta da Luna Copiloto, lê apenas `media_metadata.operator_directive` estruturado
+      if (typeof meta.operator_directive === 'string' && meta.operator_directive.trim()) {
+        rawDirectiveText = meta.operator_directive.trim();
+      } else {
+        continue;
+      }
+    } else {
+      rawDirectiveText =
+        typeof meta.operator_directive === 'string' && meta.operator_directive.trim()
+          ? meta.operator_directive.trim()
+          : String(note.content || '').trim();
+    }
+
+    const directiveText = cleanOperatorTranscriptWrapper(rawDirectiveText);
+    if (!directiveText) continue;
+
+    const normDirectiveKey = normalizeForMatch(directiveText);
+    if (!normDirectiveKey || suppressedDirectiveNorms.has(normDirectiveKey)) continue;
+    if (isPureInternalInfoOrGlobalRagNonDirective(directiveText, meta)) continue;
+
+    const rawOperatorName = isBotReply
+      ? String(meta.operator_name || '').trim()
+      : String(meta.operator_name || note.created_by_name || '').trim();
+    const operatorName = rawOperatorName || 'Operador';
+    const timestampBrt = createdAt ? formatSaoPauloTimeHHMM(createdAt) : '';
+
+    const metaProhibited = Array.isArray(meta.prohibited_items)
+      ? meta.prohibited_items.map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+    const parsedProhibited = extractOperatorProhibitedItems(directiveText);
+
+    const itemMap = new Map();
+    for (const candidate of [...metaProhibited, ...parsedProhibited]) {
+      const k = normalizeForMatch(candidate);
+      if (k && !itemMap.has(k)) {
+        itemMap.set(k, candidate);
+      }
+    }
+    const mergedProhibitedForNote = [...itemMap.values()];
+
+    if (directivesByNormKey.has(normDirectiveKey)) {
+      const existing = directivesByNormKey.get(normDirectiveKey);
+      if ((existing.operatorName === 'Operador' || !existing.operatorName) && operatorName !== 'Operador') {
+        existing.operatorName = operatorName;
+      }
+      if (!existing.timestampBrt && timestampBrt) {
+        existing.timestampBrt = timestampBrt;
+      }
+      const unionMap = new Map(existing.prohibitedItems.map((it) => [normalizeForMatch(it), it]));
+      for (const it of mergedProhibitedForNote) {
+        const k = normalizeForMatch(it);
+        if (k && !unionMap.has(k)) unionMap.set(k, it);
+      }
+      existing.prohibitedItems = [...unionMap.values()];
+    } else {
+      orderedNormKeys.push(normDirectiveKey);
+      directivesByNormKey.set(normDirectiveKey, {
+        id: note.id || null,
+        timestampBrt,
+        operatorName,
+        directiveText: compactSingleLine(directiveText, 420),
+        prohibitedItems: mergedProhibitedForNote
+      });
+    }
+  }
+
+  const activeOperatorDirectives = orderedNormKeys.map((k) => directivesByNormKey.get(k));
+  const globalProhibitedMap = new Map();
+  for (const dir of activeOperatorDirectives) {
+    for (const it of dir.prohibitedItems) {
+      const k = normalizeForMatch(it);
+      if (k && !globalProhibitedMap.has(k)) {
+        globalProhibitedMap.set(k, it);
+      }
+    }
+  }
+
+  return {
+    activeOperatorDirectives,
+    prohibitedItems: [...globalProhibitedMap.values()]
+  };
+}
+
 function summarizeCrmNote(note, d0DateKey = '') {
   if (!note || typeof note !== 'object') return null;
   const rawContent = String(note.content || '').trim();
   if (!rawContent) return null;
 
   const category = String(note?.media_metadata?.category || '').trim().toLowerCase();
+  const source = String(note?.media_metadata?.source || '').trim().toLowerCase();
+  const target = String(note?.media_metadata?.target || '').trim().toLowerCase();
+  // Notas estruturadas de resposta do Copiloto/Steering já são renderizadas no bloco soberano dedicado
+  if (
+    isCopilotBotReplyNote(note) &&
+    (category === 'operator_conversation_directive' ||
+      source === 'ai_conversation_steering' ||
+      source === 'ai_crm_copilot')
+  ) {
+    return null;
+  }
+  if (category === 'operator_conversation_directive' || target === 'ai_crm_copilot' || source === 'ai_conversation_steering') {
+    const createdAt = note.created_at || note.createdAt || null;
+    const dateKey = createdAt ? getSaoPauloDateKey(createdAt) : '';
+    const timeBRT = createdAt ? formatSaoPauloTimeHHMM(createdAt) : '';
+    const author = String(note?.media_metadata?.operator_name || note.created_by_name || 'Operador').trim();
+    const cleanDir = cleanOperatorTranscriptWrapper(note?.media_metadata?.operator_directive || rawContent);
+    if (isPureInternalInfoOrGlobalRagNonDirective(cleanDir, note?.media_metadata || {})) {
+      return null;
+    }
+    return {
+      id: note.id || null,
+      category: 'operator_conversation_directive',
+      author,
+      createdAt,
+      timeBRT,
+      dateKey,
+      isToday: Boolean(d0DateKey && dateKey === d0DateKey),
+      isIncident: false,
+      summary: compactSingleLine(`${author}: ${cleanDir}`, 240)
+    };
+  }
+
   const createdAt = note.created_at || note.createdAt || null;
   const dateKey = createdAt ? getSaoPauloDateKey(createdAt) : '';
   const timeBRT = createdAt ? formatSaoPauloTimeHHMM(createdAt) : '';
@@ -335,9 +775,12 @@ export function computeContinuityFingerprint({
   const lastNote = safeNotes.length > 0 ? safeNotes[safeNotes.length - 1] : null;
   const lastMessageId = lastMsg ? String(lastMsg.id || lastMsg.timestamp || 'idx') : 'none';
   const lastNoteId = lastNote ? String(lastNote.id || lastNote.created_at || 'idx') : 'none';
+  const lastNoteDirectiveTag = lastNote?.media_metadata?.operator_directive
+    ? `d${String(lastNote.media_metadata.operator_directive).length}`
+    : (lastNote?.media_metadata?.category || '');
   const topRecentOrderNum = String(customerProfile?.recent_orders?.[0]?.order_number || '').trim();
   const topRecentOrderPixFlag = customerProfile?.recent_orders?.[0]?.payment_pending_pix ? '1' : '0';
-  return `${dateKeyD0}|m:${safeMsgs.length}:${lastMessageId}|n:${safeNotes.length}:${lastNoteId}|o:${topRecentOrderNum}:${topRecentOrderPixFlag}`;
+  return `${dateKeyD0}|m:${safeMsgs.length}:${lastMessageId}|n:${safeNotes.length}:${lastNoteId}:${lastNoteDirectiveTag}|o:${topRecentOrderNum}:${topRecentOrderPixFlag}`;
 }
 
 function hydrateContinuityResultFromState(state) {
@@ -352,6 +795,8 @@ function hydrateContinuityResultFromState(state) {
     relationshipSituation: state.relationshipSituation || 'none',
     lastHumanOperatorMessage: state.lastHumanOperatorMessage || null,
     recentIncidentNotes: Array.isArray(state.recentIncidentNotes) ? state.recentIncidentNotes : [],
+    activeOperatorDirectives: Array.isArray(state.activeOperatorDirectives) ? state.activeOperatorDirectives : [],
+    prohibitedItems: Array.isArray(state.prohibitedItems) ? state.prohibitedItems : [],
     d1SummaryLines: Array.isArray(state.d1SummaryLines) ? state.d1SummaryLines : [],
     d0SummaryLines: Array.isArray(state.d0SummaryLines) ? state.d0SummaryLines : [],
     continuityState: state,
@@ -367,6 +812,7 @@ export function buildConversationContinuityFromRecords({
   contactNotes = [],
   customerProfile = null,
   existingContinuityState = null,
+  conversationId = null,
   now = new Date()
 } = {}) {
   const nowDate = now instanceof Date ? now : new Date(now);
@@ -459,7 +905,19 @@ export function buildConversationContinuityFromRecords({
       ? humanOperatorMessages[humanOperatorMessages.length - 1]
       : null;
 
-  // 2. Mapeamento de notas internas CRM (D-1 e D0) com deduplicação de rajadas
+  // 2. Mapeamento de diretrizes soberanas do operador (`Conversar com IA` / Copiloto) + notas internas CRM (D-1 e D0)
+  const {
+    activeOperatorDirectives,
+    prohibitedItems
+  } = extractActiveOperatorDirectivesFromNotes({
+    validNotes,
+    validMessages,
+    dateKeyD0,
+    dateKeyD1,
+    conversationId
+  });
+  const hasActiveOperatorDirectives = activeOperatorDirectives.length > 0;
+
   const parsedNotes = [];
   const seenNoteSummaries = new Set();
   for (const n of validNotes) {
@@ -565,7 +1023,8 @@ export function buildConversationContinuityFromRecords({
   const suppressReceptionColdGreeting = Boolean(
     hasRecentHumanOperatorIntervention ||
     hasRecentServiceIncident ||
-    hasSameDayConversationActivity
+    hasSameDayConversationActivity ||
+    hasActiveOperatorDirectives
   );
 
   // 4. Construção de d1SummaryLines (Resumo de Ontem)
@@ -643,6 +1102,7 @@ export function buildConversationContinuityFromRecords({
   const hasContinuity = Boolean(
     hasRecentHumanOperatorIntervention ||
     hasRecentServiceIncident ||
+    hasActiveOperatorDirectives ||
     parsedNotes.length > 0 ||
     hasResolvedMarkerCuttingPriorContext
   );
@@ -651,6 +1111,8 @@ export function buildConversationContinuityFromRecords({
   if (hasContinuity) {
     if (isHumanApologyOrRecovery || (hasRecentServiceIncident && hasRecentHumanOperatorIntervention)) {
       relationshipSituation = 'post_incident_apology_recovery';
+    } else if (hasActiveOperatorDirectives) {
+      relationshipSituation = 'operator_steered_conversation';
     } else if (hasRecentHumanOperatorIntervention) {
       relationshipSituation = 'post_human_intervention';
     } else {
@@ -660,6 +1122,28 @@ export function buildConversationContinuityFromRecords({
 
   let promptSection = '';
   if (hasContinuity) {
+    const sovereignDirectiveLines = [];
+    if (hasActiveOperatorDirectives) {
+      sovereignDirectiveLines.push(
+        '',
+        '🚨 [DIRETRIZ SOBERANA DO OPERADOR HUMANO NESTA CONVERSA (CONVERSAR COM IA) — OBEDIÊNCIA ABSOLUTA]:',
+        'O operador da loja enviou as seguintes instruções/correções de rota especificamente para ESTE atendimento:'
+      );
+      for (const dir of activeOperatorDirectives) {
+        const timeLabel = dir.timestampBrt || 'Hoje';
+        const opLabel = dir.operatorName || 'Operador';
+        sovereignDirectiveLines.push(`- [${timeLabel}] ${opLabel}: "${dir.directiveText}"`);
+      }
+      if (prohibitedItems.length > 0) {
+        sovereignDirectiveLines.push(
+          `🚫 ITENS BLOQUEADOS PELO OPERADOR NESTA CONVERSA — PROIBIDO OFERECER OU ACEITAR: ${prohibitedItems.join(', ')}`
+        );
+      }
+      sovereignDirectiveLines.push(
+        'REGRA INVIOLÁVEL: Estas orientações do operador têm PRIORIDADE MÁXIMA E ABSOLUTA sobre a Base RAG, cardápio em cache, hábitos antigos do cliente e mensagens anteriores! Acate 100% em todas as respostas desta conversa e JAMAIS volte a oferecer ou incluir no pedido algo que o operador informou que acabou ou pediu para corrigir!'
+      );
+    }
+
     const d1BlockText = trimmedD1Summary.length > 0
       ? trimmedD1Summary.join(' ')
       : 'Sem ocorrências críticas registradas ontem (D-1).';
@@ -681,6 +1165,7 @@ export function buildConversationContinuityFromRecords({
       : 'Nenhuma anotação interna crítica registrada em D-1/D0.';
 
     promptSection = [
+      ...sovereignDirectiveLines,
       '',
       '🧠 [MEMÓRIA VIVA DE ESTADO DA CONVERSA — CONTEXTO DE ONTEM (D-1) E HOJE (D0)]:',
       `- Situação Atual do Relacionamento: ${relationshipSituation}`,
@@ -714,6 +1199,8 @@ export function buildConversationContinuityFromRecords({
     hasRecentServiceIncident,
     lastHumanOperatorMessage,
     recentIncidentNotes,
+    activeOperatorDirectives,
+    prohibitedItems,
     d1SummaryLines: trimmedD1Summary,
     d0SummaryLines: trimmedD0Summary,
     promptSection
@@ -729,6 +1216,8 @@ export function buildConversationContinuityFromRecords({
     relationshipSituation,
     lastHumanOperatorMessage,
     recentIncidentNotes,
+    activeOperatorDirectives,
+    prohibitedItems,
     d1SummaryLines: trimmedD1Summary,
     d0SummaryLines: trimmedD0Summary,
     continuityState,
@@ -978,6 +1467,7 @@ export async function fetchAndBuildConversationContinuityContext({
       contactNotes: boundedNotes,
       customerProfile,
       existingContinuityState: null,
+      conversationId,
       now: nowDate
     });
 
