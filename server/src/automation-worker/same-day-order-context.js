@@ -16,8 +16,17 @@ import {
   getSaoPauloDateKey,
   formatSaoPauloTimeHHMM
 } from './pdv-kds-lifecycle.js';
+import {
+  getYesterdaySaoPauloDateKey,
+  getStartOfYesterdaySaoPauloIso
+} from './conversation-continuity-engine.js';
 
-export { getSaoPauloDateKey, formatSaoPauloTimeHHMM };
+export {
+  getSaoPauloDateKey,
+  formatSaoPauloTimeHHMM,
+  getYesterdaySaoPauloDateKey,
+  getStartOfYesterdaySaoPauloIso
+};
 
 export function getStartOfTodaySaoPauloIso(now = new Date()) {
   const ymd = getSaoPauloDateKey(now);
@@ -574,8 +583,10 @@ export function buildSameDayOrderContextPromptSection(
   );
 }
 
-export const ACTIVE_SESSION_GAP_MS = 8 * 60 * 60 * 1000; // 8h de inatividade encerra a sessão anterior
-export const RESOLVED_SAME_DAY_CONTINUITY_MS = 6 * 60 * 60 * 1000; // retomada pós-Resolvido no mesmo dia (<= 6h)
+export const ACTIVE_SESSION_GAP_MS = 8 * 60 * 60 * 1000; // 8h de inatividade encerra a sessão anterior comum
+export const RESOLVED_SAME_DAY_CONTINUITY_MS = 6 * 60 * 60 * 1000; // retomada pós-Resolvido padrão no mesmo dia (<= 6h)
+export const RESOLVED_SAME_DAY_STORE_THREAD_MS = 18 * 60 * 60 * 1000; // conversa ativa no mesmo dia D0 com resposta da loja (<= 18h)
+export const MAX_CONTINUITY_SESSION_MESSAGES = 20; // cauda limpa limitada de mensagens conversacionais em D-1 + D0
 
 export function isResolvedTicketMarker(m) {
   if (!m || m.sender_type !== 'system') return false;
@@ -588,27 +599,157 @@ function toMs(ts) {
   return Number.isNaN(ms) ? null : ms;
 }
 
+const HUMAN_OPERATOR_SENDER_SET = new Set(['human', 'user', 'agent']);
+const STORE_SIDE_SENDER_SET = new Set(['bot', 'human', 'user', 'agent', 'automation']);
+
+const CONTINUITY_APOLOGY_OR_HANDOFF_REGEX =
+  /desculp|perd[aã]o|sinto\s+muito|sentimos\s+muito|falha|falhas|travou|inconveniente|transtorno|n[aã]o\s+chegaram|transferir.*atendente|chamar.*atendente|pessoa\s+respons[aá]vel|equipe\s+humana/i;
+
+const CONTINUITY_CLIENT_COMPLAINT_OR_ESCALATION_REGEX =
+  /esqueceram|mais\s+de\s+uma\s+hora|aguardando\s+(?:um\s+)?posicionamento|se\s+voc[êe]s\s+n[aã]o\s+conseguirem|decepcionante|decepcionad\w*|fome|n[aã]o\s+chegou|nunca\s+chegou|cad[êe]\s+meu\s+pedido|meu\s+deus|demorando\s+muito|atrasad\w*|absurdo|descaso|chatead\w*|ningu[ée]m\s+responde|tem\s+algu[ée]m\s+a[ií]|reclama|gerente|respons[aá]vel/i;
+
+const CONTINUITY_SYSTEM_HANDOFF_REGEX =
+  /IA\s+Luna\s+Pausada|transferid[oa]|escalad[oa]/i;
+
+function hasHumanOperatorOrIncidentSignal(messagesSlice = [], minTimestampMs = null) {
+  for (const m of (Array.isArray(messagesSlice) ? messagesSlice : [])) {
+    if (!m) continue;
+    const ts = toMs(m.timestamp);
+    if (minTimestampMs !== null && ts !== null && ts < minTimestampMs) continue;
+
+    const sender = String(m.sender_type || '').toLowerCase();
+    const txt = String(m.text_content || m.transcription || '').trim();
+
+    if (HUMAN_OPERATOR_SENDER_SET.has(sender)) {
+      return true;
+    }
+    if (sender === 'system') {
+      if (txt && CONTINUITY_SYSTEM_HANDOFF_REGEX.test(txt)) return true;
+      continue;
+    }
+    const isStore = STORE_SIDE_SENDER_SET.has(sender) || m.direction === 'outbound';
+    if (isStore && txt && CONTINUITY_APOLOGY_OR_HANDOFF_REGEX.test(txt)) {
+      return true;
+    }
+    if (!isStore && txt && CONTINUITY_CLIENT_COMPLAINT_OR_ESCALATION_REGEX.test(txt)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSameDayStoreInteraction(messagesSlice = [], targetDateKey = '') {
+  if (!targetDateKey) return false;
+  for (const m of (Array.isArray(messagesSlice) ? messagesSlice : [])) {
+    if (!m || m.sender_type === 'system') continue;
+    if (getSaoPauloDateKey(m.timestamp) !== targetDateKey) continue;
+    const sender = String(m.sender_type || '').toLowerCase();
+    if (STORE_SIDE_SENDER_SET.has(sender) || m.direction === 'outbound') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findFirstIndexAtOrAfterMs(list = [], fromIdx = 0, minMs = null) {
+  if (minMs === null || !Number.isFinite(minMs)) return fromIdx;
+  for (let idx = Math.max(0, fromIdx); idx < list.length; idx++) {
+    const ms = toMs(list[idx]?.timestamp);
+    if (ms !== null && ms >= minMs) return idx;
+  }
+  return fromIdx;
+}
+
+function resolveReferenceNow(chronological = [], explicitNow = null) {
+  if (explicitNow) {
+    const d = explicitNow instanceof Date ? explicitNow : new Date(explicitNow);
+    if (!Number.isNaN(d.getTime())) return d;
+  }
+  for (let i = chronological.length - 1; i >= 0; i--) {
+    const m = chronological[i];
+    if (!m || m.sender_type === 'system') continue;
+    const ms = toMs(m.timestamp);
+    if (ms !== null) return new Date(ms);
+  }
+  for (let i = chronological.length - 1; i >= 0; i--) {
+    const ms = toMs(chronological[i]?.timestamp);
+    if (ms !== null) return new Date(ms);
+  }
+  return new Date();
+}
+
 /**
  * Calcula o índice inicial da sessão ativa de atendimento (mensagens em ordem cronológica).
  *
  * Regras:
- * - Hiato > 8h entre mensagens não-system inicia nova sessão.
- * - Marcador `✅ Resolvido por...` encerra a sessão anterior, EXCETO quando o cliente retoma a conversa
- *   no MESMO DIA (America/Sao_Paulo) em até 6h da última interação anterior ao marcador.
- *   Caso Mayara (19/12/2026): Feijoada Média para consumo no local às 15:29, ticket resolvido às 15:49,
- *   cliente retomou às 16:17 citando a pergunta da IA — a IA não pode sofrer amnésia do assunto do dia.
+ * - Dentro da janela `D-1 + D0` (`timestamp >= getStartOfYesterdaySaoPauloIso(now)`), o marcador
+ *   `✅ Resolvido por...` (e o pernoite D-1 -> D0) NÃO amputa o histórico quando as mensagens anteriores
+ *   em `D-1`/`D0` contêm intervenção de operador humano (`human`/`user`/`agent`), pedido de desculpas,
+ *   escalonamento/reclamação, OU conversa ativa do mesmo dia (`D0`) com interação da loja em até `18h`
+ *   (ou retomada no mesmo dia em até `6h` mesmo em abertura simples — Caso Mayara).
+ * - Pedidos rotineiros finalizados em dia anterior sem incidente nem intervenção humana continuam sendo
+ *   encerrados pelo `Resolvido por`, evitando reabrir pedidos antigos concluídos.
  *
  * Retorna `{ startIndex, preservedAcrossResolvedMarker }`.
  */
 export function computeActiveSessionStart(chronological = [], {
   sessionGapMs = ACTIVE_SESSION_GAP_MS,
-  resolvedContinuityMs = RESOLVED_SAME_DAY_CONTINUITY_MS
+  resolvedContinuityMs = RESOLVED_SAME_DAY_CONTINUITY_MS,
+  sameDayStoreContinuityMs = RESOLVED_SAME_DAY_STORE_THREAD_MS,
+  now = null
 } = {}) {
   const list = Array.isArray(chronological) ? chronological : [];
+  if (list.length === 0) {
+    return { startIndex: 0, preservedAcrossResolvedMarker: false };
+  }
+
+  const refNow = resolveReferenceNow(list, now);
+  const startOfYesterdayMs = toMs(getStartOfYesterdaySaoPauloIso(refNow));
+
   let startIndex = 0;
   let lastActiveTs = null;
   let pendingCut = null;
   let preservedAcrossResolvedMarker = false;
+
+  const shouldPreserveAcrossResolve = ({ prevStart, prevActiveTs, curTs, upToIndex }) => {
+    if (prevActiveTs === null || curTs === null || curTs < prevActiveTs) {
+      return { keep: false, nextStart: upToIndex };
+    }
+
+    const sameDay = getSaoPauloDateKey(prevActiveTs) === getSaoPauloDateKey(curTs);
+
+    // 1. Regra original de retomada rápida no mesmo dia (<= 6h — Caso Mayara)
+    if (sameDay && curTs - prevActiveTs <= resolvedContinuityMs) {
+      return { keep: true, nextStart: prevStart };
+    }
+
+    const withinD1D0 =
+      startOfYesterdayMs !== null &&
+      prevActiveTs >= startOfYesterdayMs &&
+      curTs >= startOfYesterdayMs;
+
+    const priorSlice = list.slice(prevStart, upToIndex);
+
+    // 2. Conversa ativa do mesmo dia (D0) com participação da loja em até 18h
+    if (
+      sameDay &&
+      curTs - prevActiveTs <= sameDayStoreContinuityMs &&
+      hasSameDayStoreInteraction(priorSlice, getSaoPauloDateKey(curTs))
+    ) {
+      const clampedStart = withinD1D0
+        ? findFirstIndexAtOrAfterMs(list, prevStart, startOfYesterdayMs)
+        : prevStart;
+      return { keep: true, nextStart: clampedStart };
+    }
+
+    // 3. Continuidade D-1 + D0 com intervenção humana, pedido de desculpas, reclamação ou escalonamento
+    if (withinD1D0 && hasHumanOperatorOrIncidentSignal(priorSlice, startOfYesterdayMs)) {
+      const clampedStart = findFirstIndexAtOrAfterMs(list, prevStart, startOfYesterdayMs);
+      return { keep: true, nextStart: clampedStart };
+    }
+
+    return { keep: false, nextStart: upToIndex };
+  };
 
   for (let i = 0; i < list.length; i++) {
     const m = list[i];
@@ -626,28 +767,53 @@ export function computeActiveSessionStart(chronological = [], {
     if (pendingCut) {
       const { prevStart, prevActiveTs } = pendingCut;
       pendingCut = null;
-      const keepThread =
-        prevActiveTs !== null &&
-        curTs !== null &&
-        curTs >= prevActiveTs &&
-        curTs - prevActiveTs <= resolvedContinuityMs &&
-        getSaoPauloDateKey(prevActiveTs) === getSaoPauloDateKey(curTs);
-      if (keepThread) {
-        startIndex = prevStart;
+      const decision = shouldPreserveAcrossResolve({
+        prevStart,
+        prevActiveTs,
+        curTs,
+        upToIndex: i
+      });
+      if (decision.keep) {
+        startIndex = decision.nextStart;
         preservedAcrossResolvedMarker = true;
-      } else {
-        // Corte definitivo pelo Resolvido (outro dia ou hiato longo): a sessão recomeça aqui.
         if (curTs !== null) lastActiveTs = curTs;
         continue;
       }
+      if (curTs !== null) lastActiveTs = curTs;
+      continue;
     }
 
     if (curTs !== null) {
       if (lastActiveTs !== null && curTs - lastActiveTs > sessionGapMs) {
-        startIndex = i;
-        preservedAcrossResolvedMarker = false;
+        const withinD1D0 =
+          startOfYesterdayMs !== null &&
+          lastActiveTs >= startOfYesterdayMs &&
+          curTs >= startOfYesterdayMs;
+        const windowSlice = list.slice(startIndex, i + 1);
+        if (withinD1D0 && hasHumanOperatorOrIncidentSignal(windowSlice, startOfYesterdayMs)) {
+          startIndex = findFirstIndexAtOrAfterMs(list, startIndex, startOfYesterdayMs);
+        } else {
+          startIndex = i;
+          preservedAcrossResolvedMarker = false;
+        }
       }
       lastActiveTs = curTs;
+    }
+  }
+
+  // Caso o histórico no banco termine exatamente em "✅ Resolvido por..." (antes do insert da nova msg ou em simulação)
+  if (pendingCut) {
+    const evalNow = now ? refNow : new Date();
+    const evalTs = toMs(evalNow);
+    const decision = shouldPreserveAcrossResolve({
+      prevStart: pendingCut.prevStart,
+      prevActiveTs: pendingCut.prevActiveTs,
+      curTs: evalTs,
+      upToIndex: list.length
+    });
+    if (decision.keep) {
+      startIndex = decision.nextStart;
+      preservedAcrossResolvedMarker = true;
     }
   }
 
@@ -655,12 +821,128 @@ export function computeActiveSessionStart(chronological = [], {
 }
 
 /**
- * Retorna as mensagens (sem `system`) da sessão ativa, preservando o fio do mesmo dia através de `Resolvido por`.
+ * Retorna as mensagens conversacionais (sem `system`) da sessão ativa em `D-1 + D0`,
+ * mantendo uma cauda limpa e limitada (padrão: últimas 20 mensagens) para eficiência de contexto.
  */
 export function selectActiveSessionMessages(chronological = [], options = {}) {
   const list = Array.isArray(chronological) ? chronological : [];
   const { startIndex } = computeActiveSessionStart(list, options);
-  return list.slice(startIndex).filter((m) => m && m.sender_type !== 'system');
+  const activeNonSystem = list.slice(startIndex).filter((m) => m && m.sender_type !== 'system');
+  const maxMessages = Number.isFinite(Number(options?.maxMessages)) && Number(options.maxMessages) > 0
+    ? Number(options.maxMessages)
+    : MAX_CONTINUITY_SESSION_MESSAGES;
+  return activeNonSystem.length > maxMessages
+    ? activeNonSystem.slice(-maxMessages)
+    : activeNonSystem;
+}
+
+/**
+ * Helper de Fronteira de Carrinho Segura (`D0` vs `D-1`):
+ * Isola apenas as mensagens de HOJE (`D0`) elegíveis para estado de pedido/carrinho ativo do dia,
+ * descartando tentativas de pedido não pagas (`PIX_PENDENTE`) de ontem (`D-1`) ou anteriores a um
+ * marcador `Resolvido` quando não houve confirmação do PDV.
+ */
+export function selectTodayCartBoundaryMessages(messages = [], { now = new Date() } = {}) {
+  const todayKey = getSaoPauloDateKey(now);
+  if (!todayKey || !Array.isArray(messages) || messages.length === 0) return [];
+
+  const todayChronological = [...messages]
+    .filter((m) => m && m.timestamp && getSaoPauloDateKey(m.timestamp) === todayKey)
+    .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+
+  let lastResolveIdx = -1;
+  for (let i = todayChronological.length - 1; i >= 0; i--) {
+    if (isResolvedTicketMarker(todayChronological[i])) {
+      lastResolveIdx = i;
+      break;
+    }
+  }
+
+  if (lastResolveIdx < 0) {
+    return todayChronological;
+  }
+
+  // Preserva cupons/atualizações reais do PDV de hoje anteriores ao Resolvido (ex: Bruno Godinho #14440),
+  // mas descarta rascunhos/cobranças Pix não confirmadas anteriores ao Resolvido para não contaminar novo carrinho
+  const beforeResolve = todayChronological.slice(0, lastResolveIdx).filter((m) => {
+    const sender = String(m.sender_type || '').toLowerCase();
+    const isStore = STORE_SIDE_SENDER_SET.has(sender) || m.direction === 'outbound';
+    if (!isStore) return false;
+    const txt = String(m.text_content || '');
+    const classified = classifyPdvKdsAutomationMessage(txt);
+    return (
+      PDV_CONFIRMATION_COUPON_REGEX.test(txt) ||
+      classified.isCustomerOrderEvent === true ||
+      (sender === 'bot' && BOT_ORDER_CREATED_REGEX.test(txt) && !PIX_PENDING_SIGNAL_REGEX.test(txt))
+    );
+  });
+
+  const afterResolve = todayChronological.slice(lastResolveIdx + 1);
+  return [...beforeResolve, ...afterResolve];
+}
+
+/**
+ * Identifica pedidos de ONTEM (`D-1`) que falharam/expiraram em Pix sem cupom PDV ou sofreram
+ * reclamação/escalonamento, gerando estritamente um bloco informativo histórico (NUNCA pedido ativo hoje).
+ */
+export function buildYesterdayHistoricalOrderIncidentSection(
+  messages = [],
+  { now = new Date(), pendingPixLinks = [], resolvedPixLinks = [] } = {}
+) {
+  const safeMsgs = Array.isArray(messages) ? messages : [];
+  if (safeMsgs.length === 0) return { yesterdayOrders: [], section: '' };
+
+  const yesterdayKey = getYesterdaySaoPauloDateKey(now);
+  if (!yesterdayKey) return { yesterdayOrders: [], section: '' };
+
+  const yesterdayMsgs = safeMsgs
+    .filter((m) => m && m.timestamp && getSaoPauloDateKey(m.timestamp) === yesterdayKey)
+    .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+
+  if (yesterdayMsgs.length === 0) return { yesterdayOrders: [], section: '' };
+
+  const yesterdayRefDate = new Date(`${yesterdayKey}T15:00:00.000-03:00`);
+  const d1Orders = extractSameDayOrdersFromMessages(yesterdayMsgs, {
+    now: yesterdayRefDate,
+    pendingPixLinks,
+    resolvedPixLinks
+  });
+
+  const hadD1IncidentOrEscalation = hasHumanOperatorOrIncidentSignal(yesterdayMsgs);
+  const failedOrEscalatedD1Orders = d1Orders.filter(
+    (o) =>
+      o &&
+      (o.isPendingPix === true ||
+        o.stage === 'PIX_PENDENTE' ||
+        o.stage === 'CANCELADO' ||
+        (!o.hasPdvConfirmation && hadD1IncidentOrEscalation) ||
+        (hadD1IncidentOrEscalation && o.stage !== 'CONCLUIDO'))
+  );
+
+  if (failedOrEscalatedD1Orders.length === 0) {
+    return { yesterdayOrders: [], section: '' };
+  }
+
+  const lines = failedOrEscalatedD1Orders.map((o) => {
+    const statusDesc = (o.isPendingPix || o.stage === 'PIX_PENDENTE')
+      ? 'PIX NÃO CONCLUÍDO / NÃO INTEGRADO AO PDV ONTEM'
+      : (o.stage === 'CANCELADO' ? 'CANCELADO ONTEM' : 'COM INCIDENTE / ESCALONAMENTO ONTEM');
+    const totalPart = o.totalFormatted ? ` | Total: ${o.totalFormatted}` : '';
+    return `- **Pedido Nº ${o.orderNumber}** (de ontem, ${yesterdayKey}${o.timeHHMM ? ` às ${o.timeHHMM}` : ''} — Status histórico: **${statusDesc}**): ${o.itemsSummary}${totalPart}`;
+  }).join('\n');
+
+  const section =
+    `\n\n### 🕒 [CONTEXTO HISTÓRICO DE ONTEM (D-1) — NÃO É PEDIDO EM PREPARO HOJE] ###\n` +
+    `Registro histórico de ontem (${yesterdayKey}) identificado na conversa:\n` +
+    `${lines}\n` +
+    `**REGRAS INVIOLÁVEIS DE SEPARAÇÃO DE CARRINHO (D-1 vs D0):**\n` +
+    `1. **NÃO É PEDIDO EM PREPARO HOJE**: O(s) pedido(s) listado(s) acima ocorreu(ram) **ONTEM (${yesterdayKey})** e **NÃO está(ão) na cozinha nem em rota hoje**. É TERMINANTEMENTE PROIBIDO dizer que esse pedido está sendo preparado hoje.\n` +
+    `2. **CARRINHO LIMPO HOJE**: Se o cliente desejar fazer um pedido hoje, inicie um **carrinho 100% novo e limpo para hoje** (NUNCA misture itens de ontem automaticamente, a menos que o cliente peça explicitamente para repetir o pedido de ontem).\n`;
+
+  return {
+    yesterdayOrders: failedOrEscalatedD1Orders,
+    section
+  };
 }
 
 const WORD_END = '(?![A-Za-zÀ-ÿ0-9])';
@@ -818,21 +1100,34 @@ export async function fetchSameDayOrderContextForConversation({
 } = {}) {
   const db = supabase || supabaseClient;
   if (!db || !tenantId || !conversationId) {
-    return { orders: [], promptSection: '', continuitySection: '', todayMessages: [], pendingPixLinks: [] };
+    return {
+      orders: [],
+      yesterdayOrders: [],
+      yesterdayIncidentSection: '',
+      promptSection: '',
+      continuitySection: '',
+      todayMessages: [],
+      pendingPixLinks: []
+    };
   }
   try {
-    const startIso = getStartOfTodaySaoPauloIso(now);
+    const startTodayIso = getStartOfTodaySaoPauloIso(now);
+    const startYesterdayIso = getStartOfYesterdaySaoPauloIso(now);
+    const todayKey = getSaoPauloDateKey(now);
+
     const { data, error } = await db
       .from('messages')
       .select('id, sender_type, direction, timestamp, text_content, transcription, message_type')
       .eq('tenant_id', tenantId)
       .eq('conversation_id', conversationId)
-      .gte('timestamp', startIso)
+      .gte('timestamp', startYesterdayIso)
       .order('timestamp', { ascending: true })
-      .limit(80);
+      .limit(120);
 
     let effectivePendingPixLinks = Array.isArray(pendingPixLinks) ? pendingPixLinks : [];
     let resolvedPixLinks = [];
+    let d1PendingPixLinks = [];
+    let d1ResolvedPixLinks = [];
 
     if (!Array.isArray(pendingPixLinks)) {
       try {
@@ -840,14 +1135,29 @@ export async function fetchSameDayOrderContextForConversation({
           .from('pix_payment_links')
           .select('short_code, tenant_id, conversation_id, order_id, order_number, amount, status, created_at, expires_at')
           .eq('conversation_id', conversationId)
-          .gte('created_at', startIso)
+          .gte('created_at', startYesterdayIso)
           .order('created_at', { ascending: true });
 
         if (!pixErr && Array.isArray(pixRows)) {
-          effectivePendingPixLinks = pixRows.filter(
+          const todayPixRows = pixRows.filter(
+            (r) => !r?.created_at || getSaoPauloDateKey(r.created_at) === todayKey
+          );
+          const yesterdayPixRows = pixRows.filter(
+            (r) => r?.created_at && getSaoPauloDateKey(r.created_at) !== todayKey
+          );
+
+          effectivePendingPixLinks = todayPixRows.filter(
             (r) => String(r?.status || '').trim().toUpperCase() === 'PENDING'
           );
-          resolvedPixLinks = pixRows.filter((r) => {
+          resolvedPixLinks = todayPixRows.filter((r) => {
+            const st = String(r?.status || '').trim().toUpperCase();
+            return st && st !== 'PENDING';
+          });
+
+          d1PendingPixLinks = yesterdayPixRows.filter(
+            (r) => String(r?.status || '').trim().toUpperCase() === 'PENDING'
+          );
+          d1ResolvedPixLinks = yesterdayPixRows.filter((r) => {
             const st = String(r?.status || '').trim().toUpperCase();
             return st && st !== 'PENDING';
           });
@@ -857,23 +1167,42 @@ export async function fetchSameDayOrderContextForConversation({
       }
     }
 
-    const todayMsgs = (!error && Array.isArray(data)) ? data : [];
-    if (todayMsgs.length === 0 && effectivePendingPixLinks.length === 0) {
-      return { orders: [], promptSection: '', continuitySection: '', todayMessages: [], pendingPixLinks: [] };
+    const windowMsgs = (!error && Array.isArray(data)) ? data : [];
+    const todayMsgs = windowMsgs.filter((m) => m?.timestamp && getSaoPauloDateKey(m.timestamp) === todayKey);
+    const cartBoundaryTodayMsgs = selectTodayCartBoundaryMessages(todayMsgs, { now });
+
+    const { yesterdayOrders, section: yesterdayIncidentSection } =
+      buildYesterdayHistoricalOrderIncidentSection(windowMsgs, {
+        now,
+        pendingPixLinks: d1PendingPixLinks,
+        resolvedPixLinks: d1ResolvedPixLinks
+      });
+
+    if (todayMsgs.length === 0 && effectivePendingPixLinks.length === 0 && !yesterdayIncidentSection) {
+      return {
+        orders: [],
+        yesterdayOrders: [],
+        yesterdayIncidentSection: '',
+        promptSection: '',
+        continuitySection: '',
+        todayMessages: [],
+        pendingPixLinks: []
+      };
     }
 
-    const orders = extractSameDayOrdersFromMessages(todayMsgs, {
+    const orders = extractSameDayOrdersFromMessages(cartBoundaryTodayMsgs, {
       now,
       pendingPixLinks: effectivePendingPixLinks,
       resolvedPixLinks
     });
-    const promptSection = orders.length > 0
-      ? buildSameDayOrderContextPromptSection(todayMsgs, {
+    const todayOrdersPrompt = orders.length > 0
+      ? buildSameDayOrderContextPromptSection(cartBoundaryTodayMsgs, {
           now,
           pendingPixLinks: effectivePendingPixLinks,
           resolvedPixLinks
         })
       : '';
+    const promptSection = `${todayOrdersPrompt}${yesterdayIncidentSection}`;
     const continuitySection = todayMsgs.length > 0
       ? buildSameDayResolvedContinuityPromptSection(todayMsgs, {
           now,
@@ -883,6 +1212,8 @@ export async function fetchSameDayOrderContextForConversation({
       : '';
     return {
       orders,
+      yesterdayOrders,
+      yesterdayIncidentSection,
       promptSection,
       continuitySection,
       todayMessages: todayMsgs,
@@ -890,6 +1221,14 @@ export async function fetchSameDayOrderContextForConversation({
     };
   } catch (err) {
     console.warn('[SameDayOrderContext] Aviso ao consultar pedidos do dia na conversa:', err?.message || err);
-    return { orders: [], promptSection: '', continuitySection: '', todayMessages: [], pendingPixLinks: [] };
+    return {
+      orders: [],
+      yesterdayOrders: [],
+      yesterdayIncidentSection: '',
+      promptSection: '',
+      continuitySection: '',
+      todayMessages: [],
+      pendingPixLinks: []
+    };
   }
 }

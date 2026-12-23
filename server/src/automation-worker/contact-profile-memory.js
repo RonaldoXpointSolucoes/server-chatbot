@@ -75,6 +75,34 @@ function normalizeCoordStr(val = '') {
     return String(n);
 }
 
+function pickFreshestContinuityState(stateA = null, stateB = null) {
+    const a = stateA && typeof stateA === 'object' ? stateA : null;
+    const b = stateB && typeof stateB === 'object' ? stateB : null;
+    if (a && !b) return a;
+    if (b && !a) return b;
+    if (!a && !b) return null;
+    const tsA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+    const tsB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+    if (Number.isFinite(tsB) && Number.isFinite(tsA) && tsB > tsA) return b;
+    return a;
+}
+
+async function readExistingDbContinuityState(db, contactId, tenantId = null) {
+    if (!db || typeof db.from !== 'function' || !contactId) return null;
+    try {
+        let q = db.from('contacts').select('id, customer_profile').eq('id', contactId);
+        if (tenantId && typeof q.eq === 'function') {
+            q = q.eq('tenant_id', tenantId);
+        }
+        const res = typeof q.maybeSingle === 'function' ? await q.maybeSingle() : await q;
+        const row = Array.isArray(res?.data) ? res.data[0] : res?.data;
+        const cs = row?.customer_profile?.continuity_state;
+        return cs && typeof cs === 'object' ? cs : null;
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Classifica o nível de fidelidade do cliente:
  * - 0 pedidos: `novo`
@@ -595,10 +623,16 @@ export function buildCustomerProfileFromSources({
         gastrofoodUser?.Codigo ?? gastrofoodUser?.codigo ?? prev.gastrofood_codigo ?? ''
     ).trim().slice(0, 20);
 
+    const preservedContinuityState =
+        prev.continuity_state && typeof prev.continuity_state === 'object'
+            ? prev.continuity_state
+            : null;
+
     return {
         ...prev,
         version: 1,
         ...(gastrofoodCodigo ? { gastrofood_codigo: gastrofoodCodigo } : {}),
+        ...(preservedContinuityState ? { continuity_state: preservedContinuityState } : {}),
         customer_tier: loyalty.tier,
         customer_tier_label: loyalty.label,
         total_orders_count: totalOrdersCount,
@@ -1312,8 +1346,17 @@ export async function syncAndPersistContactProfile({
         rootContact: contactInfo
     });
 
+    const dbContinuityState = await readExistingDbContinuityState(supabase, contactInfo.id, tenantId);
+    const freshestSyncContinuity = pickFreshestContinuityState(
+        contactInfo.customer_profile?.continuity_state,
+        dbContinuityState
+    );
+
     const nextProfile = buildCustomerProfileFromSources({
-        existingProfile: contactInfo.customer_profile || {},
+        existingProfile: {
+            ...(contactInfo.customer_profile || {}),
+            ...(freshestSyncContinuity ? { continuity_state: freshestSyncContinuity } : {})
+        },
         gastrofoodUser,
         gastrofoodOrders,
         chatMessages
@@ -1493,9 +1536,20 @@ export async function recordOrderInCustomerProfile({
     const nextTotalSpent = Number((Number(prev.total_spent || 0) + (alreadyListed ? 0 : newOrderEntry.total)).toFixed(2));
     const nextAvgTicket = nextCount > 0 ? Number((nextTotalSpent / nextCount).toFixed(2)) : newOrderEntry.total;
 
+    const dbContinuityBeforeRecord = await readExistingDbContinuityState(
+        supabase,
+        contactInfo.id,
+        contactInfo.tenant_id || null
+    );
+    const preservedRecordContinuity = pickFreshestContinuityState(
+        prev.continuity_state,
+        dbContinuityBeforeRecord
+    );
+
     const updatedProfile = {
         ...prev,
         version: 1,
+        ...(preservedRecordContinuity ? { continuity_state: preservedRecordContinuity } : {}),
         customer_tier: loyalty.tier,
         customer_tier_label: loyalty.label,
         total_orders_count: nextCount,
@@ -1589,6 +1643,13 @@ export async function updateOrderPaymentInCustomerProfile({
             ? contactInfo.customer_profile
             : null;
 
+    const memContinuityState =
+        contactInfo?.customer_profile?.continuity_state &&
+        typeof contactInfo.customer_profile.continuity_state === 'object'
+            ? contactInfo.customer_profile.continuity_state
+            : null;
+    let dbContinuityState = null;
+
     if (sb && typeof sb.from === 'function' && resolvedContactId) {
         try {
             let query = sb.from('contacts').select('id, tenant_id, customer_profile').eq('id', resolvedContactId);
@@ -1597,6 +1658,11 @@ export async function updateOrderPaymentInCustomerProfile({
             }
             const { data: row } = typeof query.maybeSingle === 'function' ? await query.maybeSingle() : await query;
             if (row?.customer_profile && typeof row.customer_profile === 'object') {
+                dbContinuityState =
+                    row.customer_profile.continuity_state &&
+                    typeof row.customer_profile.continuity_state === 'object'
+                        ? row.customer_profile.continuity_state
+                        : null;
                 baseProfile = row.customer_profile;
             }
         } catch {
@@ -1607,6 +1673,11 @@ export async function updateOrderPaymentInCustomerProfile({
     if (!baseProfile || typeof baseProfile !== 'object') {
         baseProfile = {};
     }
+
+    const preservedPaymentContinuity = pickFreshestContinuityState(
+        memContinuityState,
+        dbContinuityState || baseProfile.continuity_state
+    );
 
     const cleanOldId = cleanGastrofoodUuid(oldOrderId || '');
     const cleanOldNum = String(oldOrderNumber || '').replace(/^#/, '').trim();
@@ -1658,6 +1729,7 @@ export async function updateOrderPaymentInCustomerProfile({
 
     const updatedProfile = {
         ...baseProfile,
+        ...(preservedPaymentContinuity ? { continuity_state: preservedPaymentContinuity } : {}),
         ...(baseProfile.preferred_payment_source !== 'manual' && cleanPayment
             ? { preferred_payment: cleanPayment }
             : {}),

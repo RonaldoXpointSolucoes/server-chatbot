@@ -229,15 +229,28 @@ export function buildMultiSolutionSdrDirective({
 /**
  * Gera o prompt de orquestração adaptado ao domínio da empresa (B2B/Totem vs Gastronomia)
  * sem acoplar regras de cardápio/hamburgueria a tenants não alimentícios.
+ * Aceita `continuityContext` opcional (tanto na propriedade `options.continuityContext` quanto
+ * como 2º argumento posicional) para impedir roteamento frio para `Luna Recepção` após
+ * pedidos de desculpas humanos ou incidentes recentes em `D-1`/`D0`.
  */
-export function buildBotRoutingPrompt({
-  candidates = [],
-  historyText = '',
-  textMessage = '',
-  orchestratorInstructions = '',
-  companySettings = null,
-  outputMode = 'id_only'
-} = {}) {
+export function buildBotRoutingPrompt(
+  {
+    candidates = [],
+    historyText = '',
+    textMessage = '',
+    orchestratorInstructions = '',
+    companySettings = null,
+    outputMode = 'id_only',
+    continuityContext = null
+  } = {},
+  positionalContinuityContext = null
+) {
+  const effectiveContinuity =
+    (continuityContext && typeof continuityContext === 'object' ? continuityContext : null) ||
+    (positionalContinuityContext && typeof positionalContinuityContext === 'object'
+      ? positionalContinuityContext
+      : null);
+
   const cs = companySettings && typeof companySettings === 'object' ? companySettings : {};
   const nonFood = isExplicitNonFoodCategory(cs);
   const roleBlob = candidates.map((b) => `${b?.name || ''} ${b?.role || ''} ${b?.category || ''}`).join(' ').toLowerCase();
@@ -257,6 +270,55 @@ export function buildBotRoutingPrompt({
     .map((b) => `- ID: "${b.id}" | Nome: "${b.name}" | Descrição: "${b.description || 'Sem descrição.'}"`)
     .join('\n');
 
+  const isReceptionOnlyBot = (b) => {
+    const label = `${b?.name || ''} ${b?.role || ''} ${b?.description || ''}`;
+    return /recep[cç][aã]o|boas[- ]?vindas|acolhimento\s+inicial/i.test(label);
+  };
+
+  const preferredContextualBot =
+    candidates.find((b) => !isReceptionOnlyBot(b) && /\b(pedido|pedidos|atendimento|suporte|p[oó]s[- ]?venda|pos[- ]?venda|encantador)\b/i.test(`${b?.name || ''} ${b?.role || ''} ${b?.description || ''}`)) ||
+    candidates.find((b) => !isReceptionOnlyBot(b)) ||
+    null;
+
+  const shouldSuppressColdReception = Boolean(
+    effectiveContinuity?.suppressReceptionColdGreeting ||
+    effectiveContinuity?.isHumanApologyOrRecovery ||
+    effectiveContinuity?.hasRecentServiceIncident ||
+    effectiveContinuity?.hasRecentHumanOperatorIntervention
+  );
+
+  let continuityRoutingOverrideBlock = '';
+  if (shouldSuppressColdReception) {
+    const targetRef = preferredContextualBot
+      ? `"${preferredContextualBot.name}" (ID: "${preferredContextualBot.id}")`
+      : 'o especialista principal de atendimento contextual / pedidos ("Luna Pedido")';
+
+    const reasonDetails = [];
+    if (effectiveContinuity?.lastHumanOperatorMessage?.text) {
+      const hm = effectiveContinuity.lastHumanOperatorMessage;
+      reasonDetails.push(
+        `Última intervenção humana registrada (${hm.operatorName || 'Atendente'}${hm.timeBRT ? ` às ${hm.timeBRT}` : ''}): "${hm.text}"`
+      );
+    } else if (effectiveContinuity?.isHumanApologyOrRecovery) {
+      reasonDetails.push('Houve pedido de desculpas / retratação recente de um atendente humano na conversa.');
+    }
+    if (effectiveContinuity?.hasRecentServiceIncident) {
+      const d1Hint = Array.isArray(effectiveContinuity.d1SummaryLines) && effectiveContinuity.d1SummaryLines.length > 0
+        ? ` (${effectiveContinuity.d1SummaryLines[0]})`
+        : '';
+      reasonDetails.push(`Há incidente/escalonamento recente em D-1/D0${d1Hint}.`);
+    }
+
+    continuityRoutingOverrideBlock = [
+      '',
+      '🚨 [PRIORIDADE MÁXIMA — REGRA 0 DE CONTINUIDADE PÓS-HUMANO / INCIDENTE (D-1 & D0)]:',
+      ...(reasonDetails.length > 0 ? [`Contexto ativo detectado: ${reasonDetails.join(' | ')}`] : []),
+      `- PROIBIÇÃO ESTRITA DE "Luna Recepção" / ROBÔ DE BOAS-VINDAS: Esta conversa NÃO é um primeiro contato frio! É TERMINANTEMENTE PROIBIDO escolher robô de Recepção/Boas-Vindas (ex: "Luna Recepção") que envia saudação genérica com disparo de link de cardápio.`,
+      `- Respostas curtas de cortesia, aceitação ou agradecimento após pedido de desculpas humano (ex: "Ok", "Imagina", "Obrigado", "Obrigada", "Tudo bem", "Sem problemas", "Bom dia, tudo bem", "Mais tudo bem") e desabafos/relatos sobre o incidente (ex: "Foi decepcionante", "Fiquei esperando ontem", "Passei fome") DEVEM SER ROTEADOS OBRIGATORIAMENTE para ${targetRef} para manter 100% de continuidade empática e contextual!`,
+      `- Somente roteie para "Luna Menu" se o cliente pedir explicitamente para consultar opções/sabores do cardápio sem iniciar pedido; em todos os demais casos (cortesia, desabafo, dúvida de atendimento ou pedido), escolha ${targetRef}.`
+    ].join('\n');
+  }
+
   const routingRules = hasB2BCommercialRoles
     ? [
         'Regras fundamentais de roteamento (Autoatendimento Comercial B2B — Software Food Service +25 Anos & Totem Pro 24/7):',
@@ -269,10 +331,16 @@ export function buildBotRoutingPrompt({
       ].join('\n')
     : [
         'Regras fundamentais e estritas de roteamento:',
-        '1. Saudação inicial pura / Abertura sem pedido nem dúvida específica: Se a mensagem for APENAS um cumprimento inicial ou abertura genérica (ex: "olá", "oi", "boa noite", "bom dia", "tudo bem?", "estão abertos?") e ainda NÃO houver pedido em andamento nesta sessão, roteie para o robô de Recepção/Acolhimento (ex: "Luna Recepção").',
+        ...(shouldSuppressColdReception
+          ? [
+              `1. Saudação inicial pura: SUSPENSA NESTA CONVERSA porque já há continuidade ativa / intervenção humana recente em D-1/D0 (siga obrigatoriamente a REGRA 0 acima e NÃO escolha "Luna Recepção").`
+            ]
+          : [
+              '1. Saudação inicial pura / Abertura sem pedido nem dúvida específica: Se a mensagem for APENAS um cumprimento inicial ou abertura genérica (ex: "olá", "oi", "boa noite", "bom dia", "tudo bem?", "estão abertos?") e ainda NÃO houver pedido em andamento nesta sessão, roteie para o robô de Recepção/Acolhimento (ex: "Luna Recepção").'
+            ]),
         '2. Pedido de Cardápio ou Dúvidas sobre Produtos: Se o cliente pedir para ver o cardápio/menu (ex: "gostaria do cardápio", "manda o cardápio", "cardápio", "menu") ou tirar dúvidas sobre opções, sabores, ingredientes, preços ou combos SEM ainda estar fechando itens específicos, roteie para o robô de Cardápio/Menu (ex: "Luna Menu").',
         '3. Montagem e Fechamento de Pedido (Prioridade de Continuidade): Se o cliente disser o que quer pedir/comprar OU se no histórico desta sessão o especialista de pedidos ("Luna Pedido") já estiver conduzindo a escolha de adicionais, entrega/retirada, CEP/endereço, forma de pagamento ou confirmação final, mantenha OBRIGATORIAMENTE com o robô de pedido ("Luna Pedido").',
-        '4. Atendimento Humano / Problemas Graves: Se o cliente pedir expressamente para falar com um atendente humano ou relatar reclamação grave, priorize o especialista correspondente ou mantenha o especialista atual para acionar a transferência humana.',
+        '4. Atendimento Humano / Problemas Graves / Continuidade Pós-Retratação Humana: Se o cliente pedir expressamente para falar com um atendente humano, relatar reclamação grave, ou responder a um pedido de desculpas enviado por um operador humano, roteie para o especialista principal contextual ("Luna Pedido") para acolher com empatia ou acionar transferência humana.',
         '5. Estabilidade: Evite trocar de especialista sem mudança clara de intenção do cliente.'
       ].join('\n');
 
@@ -288,7 +356,7 @@ ${agentList}
 ${historyText ? `\n${historyText}\n` : ''}
 Mensagem atual do cliente:
 "${textMessage}"
-
+${continuityRoutingOverrideBlock ? `${continuityRoutingOverrideBlock}\n` : ''}
 ${routingRules}
 ${orchestratorInstructions ? `\nDiretrizes adicionais do Orquestrador:\n${orchestratorInstructions}\n` : ''}
 
