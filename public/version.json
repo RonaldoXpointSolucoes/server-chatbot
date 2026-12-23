@@ -1,5 +1,5 @@
 {
-  "version": "9.0.5",
-  "buildDate": "2026-12-23T03:47:49.272Z",
-  "summary": "Conversão Automática em 2 Níveis de Pedido Pix Pendente para Cartão/Dinheiro (Status=1 ➔ PDV), Follow-up Proativo de 15 Minutos no Pix (PixFollowUpManager), Firewall Anti-Alucinação de Status ao Vivo no GastroFood e Deduplicação de Notas CRM / Servidor v8.7.7 (v9.0.5)"
+  "version": "9.0.6",
+  "buildDate": "2026-12-23T20:00:16.875Z",
+  "summary": "Novo Botão “🤖 Conversar com IA” com Diretriz Soberana na Conversa, Radar Ao Vivo de Disponibilidade GastroFood (Produtos e Acompanhamentos), Confirmação Assistida 3m+3m com Auto-Lançamento de Pedidos e Memória Viva de Continuidade Ontem (D-1) + Hoje (D0) / Servidor v8.7.8 (v9.0.6)"
 }

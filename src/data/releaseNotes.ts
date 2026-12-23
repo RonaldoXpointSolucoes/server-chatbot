@@ -712,6 +712,229 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.0.6',
+    date: '23/12/2026',
+    summary:
+      'Novo Botão “🤖 Conversar com IA” com Diretriz Soberana na Conversa, Radar Ao Vivo de Disponibilidade GastroFood (Produtos e Acompanhamentos), Confirmação Assistida 3m+3m com Auto-Lançamento de Pedidos e Memória Viva de Continuidade Ontem (D-1) + Hoje (D0) / Servidor v8.7.8 (v9.0.6)',
+    notes: [
+      {
+        id: 'v9-0-6-conversar-com-ia-sovereign-steering-tab',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Botão Dedicado "🤖 Conversar com IA" no Chat (Diretriz Soberana na Conversa & Correção Imediata de Rota)',
+        description:
+          'Nova aba dedicada "🤖 Conversar com IA" posicionada entre Anotação CRM e Agendar na barra inferior do chat: permite ao operador orientar a IA sobre o atendimento específico por texto, áudio ou imagem para corrigir a rota e falar com o cliente imediatamente quando necessário, mantendo a diretriz soberana ativa durante toda a conversa (com bloqueio pré-pedido contra itens proibidos pelo operador) e preservando Anotação CRM 100% exclusiva para notas privadas da equipe.',
+        guide: {
+          moduleGroup: 'chat-composer',
+          moduleLabel: 'Chat ao Vivo • Barra Inferior de Atendimento ("🤖 Conversar com IA")',
+          purpose:
+            'Dar ao operador controle cirúrgico em tempo real sobre a IA dentro de um atendimento específico — corrigindo resumos, informando indisponibilidades pontuais ou instruindo abordagens personalizadas por texto, áudio ou print, sem misturar com as notas internas privadas do CRM.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. Abra qualquer conversa ativa na lista de atendimentos',
+            '3. Na barra inferior de digitação (entre os botões "Anotação CRM" e "Agendar"), clique na aba violeta "🤖 Conversar com IA"'
+          ],
+          howToTest: [
+            '1. Abra uma conversa de teste no Chat ao Vivo (/chat) e clique na aba "🤖 Conversar com IA" na barra inferior.',
+            '2. Envie uma instrução (ex: "Avise o cliente que a Banana Frita acabou hoje e ofereça Mandioca Frita no lugar").',
+            '3. Verifique o cartão violeta na timeline com o texto integral enviado ao cliente e confirme que, nos turnos seguintes dessa conversa, a IA mantém a restrição soberana ativa.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Barra Inferior do Compositor de Mensagens',
+            contextElements: ['💬 WhatsApp', '📝 Anotação CRM', '📅 Agendar'],
+            targetButtonLabel: '🤖 Conversar com IA 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra inferior de digitação do Chat ao Vivo (/chat), posicionado exatamente entre "Anotação CRM" e "Agendar"',
+            visualPreviewVariant: 'chat-order-cart'
+          },
+          quickAction: {
+            label: 'Ir para a Barra do Chat (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-composer'
+          }
+        }
+      },
+      {
+        id: 'v9-0-6-gastrofood-live-store-availability-radar',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Radar Ao Vivo de Disponibilidade da Loja no GastroFood (Produtos, Categorias e Acompanhamentos)',
+        description:
+          'Consulta em lote ValidateProductsByDisponibility + ValidateGroupsByDisponibility direto no ERP GastroFood em tempo real (~165ms, cache de 60s por loja e forceRefresh imediato quando o cliente questiona "não tem?" / "acabou?"), filtrando todas as etapas de adicionais e impedindo a IA de sugerir, confirmar ou lançar pratos e acompanhamentos pausados mesmo quando presentes na Base RAG ou nos pedidos favoritos do cliente.',
+        guide: {
+          moduleGroup: 'baileys-hub-catalog',
+          moduleLabel: 'Integração GastroFood ERP • Radar Ao Vivo de Disponibilidade (60s + ForceRefresh)',
+          purpose:
+            'Eliminar ofertas de pratos ou acompanhamentos que a cozinha acabou de pausar no PDV GastroFood, garantindo que o cardápio consultado pela IA e o firewall de fechamento reflitam o estoque real da loja em segundos.',
+          whereToAccess: [
+            '1. Ativo automaticamente em todas as conversas com integração GastroFood no Chat ao Vivo (/chat)',
+            '2. Também auditável via Central Baileys v7 ➔ Aba "🛍️ Catálogo & GastroFood" e nos logs/notas de bloqueio preventivo do pedido'
+          ],
+          howToTest: [
+            '1. Pause um acompanhamento ou prato no PDV GastroFood (ex: "Banana Frita").',
+            '2. Pelo WhatsApp do cliente, pergunte pelos acompanhamentos do prato ou peça o item pausado (mesmo sendo favorito anterior do cliente).',
+            '3. Confirme que a IA informa imediatamente que o item está indisponível hoje e oferece apenas as opções ativas no GastroFood.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) & Central GastroFood ➔ Validação Ao Vivo de Estoque',
+            contextElements: ['📡 ValidateProducts (60s)', '🥗 ValidateGroups Ao Vivo', '🛡️ Firewall Anti-Pausado'],
+            targetButtonLabel: '🛍️ Ver Conversas & Cardápio Ao Vivo 👆 Clique Aqui',
+            targetButtonPosition:
+              'Atendimento automático no Chat ao Vivo (/chat) integrado em tempo real ao ERP GastroFood',
+            visualPreviewVariant: 'hub-catalog-gastrofood'
+          },
+          quickAction: {
+            label: 'Abrir Chat ao Vivo (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v9-0-6-order-confirmation-3m-3m-auto-launch',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Confirmação Assistida 3m + 3m com Auto-Lançamento Seguro de Pedidos (OrderConfirmationFollowUpManager)',
+        description:
+          'Novo guardião proativo OrderConfirmationFollowUpManager: quando a IA apresenta o resumo completo do pedido (itens, endereço, pagamento e total validados em 6 gates) perguntando "Posso confirmar?", aguarda 3 minutos de silêncio para enviar um lembrete cordial e, persistindo mais 3 minutos sem resposta (+6m), lança automaticamente o pedido no GastroFood avisando o cliente com o número oficial (ou link Pix Status=1 honesto, ou solicitando substituição se algum item foi pausado nesse meio-tempo).',
+        guide: {
+          moduleGroup: 'baileys-hub-crm',
+          moduleLabel: 'Conversão Delivery & Follow-up • Regra 3m + 3m Pós-Resumo Completo',
+          purpose:
+            'Impedir que clientes que montaram 100% do pedido mas distraíram-se na última pergunta ("Posso confirmar?") fiquem sem receber seu almoço/jantar — convertendo o pedido com segurança em 6 minutos sem duplicidade.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. Abra uma conversa onde a IA acabou de enviar o resumo final completo aguardando confirmação do cliente',
+            '3. Acompanhe na conversa o lembrete automático em +3m e o lançamento seguro no GastroFood em +6m caso o cliente permaneça em silêncio'
+          ],
+          howToTest: [
+            '1. Monte um pedido completo pelo WhatsApp até a IA exibir o resumo final com itens, endereço, forma de pagamento, valor total e "Posso confirmar?".',
+            '2. Permaneça sem responder por 3 minutos e verifique o recebimento do lembrete gentil de confirmação.',
+            '3. Aguarde mais 3 minutos sem responder (+6m total) e confirme que o pedido é lançado uma única vez no GastroFood com aviso imediato do número do pedido ao cliente (ou cancelado instantaneamente se o cliente responder antes).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Follow-up 3m + Auto-Lançamento 6m no GastroFood',
+            contextElements: ['📋 Resumo 6-Gates', '⏱️ Lembrete +3m', '🚀 Auto-Launch +6m'],
+            targetButtonLabel: '⚡ Acompanhar Conversão no Chat 👆 Clique Aqui',
+            targetButtonPosition:
+              'Thread de mensagens do Chat ao Vivo (/chat) com registro automático no painel lateral do CRM',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Acompanhar no Chat ao Vivo (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-composer'
+          }
+        }
+      },
+      {
+        id: 'v9-0-6-d1-d0-continuity-memory-post-human',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Memória Viva de Continuidade Ontem (D-1) + Hoje (D0) Pós-Intervenção Humana',
+        description:
+          'Novo motor ConversationContinuityEngine que consolida mensagens de clientes, falas de operadores humanos ([ATENDENTE HUMANO DA LOJA]:), notas CRM e pedidos de ontem (D-1) + hoje (D0), preservando o contexto de retratações, incidentes ou combinados mesmo após cliques em "Resolver" ou intervalos >6h, isolando pedidos de ontem do preparo de hoje e suprimindo saudações frias de recepção.',
+        guide: {
+          moduleGroup: 'chat-bubble',
+          moduleLabel: 'Inteligência Contextual • Memória Contínua D-1 + D0 & Pós-Atendimento Humano',
+          purpose:
+            'Garantir que a IA nunca trate um cliente em acompanhamento recente (como um pedido de desculpas ou cortesia combinada ontem/hoje por um atendente humano) como se fosse um desconhecido começando do zero.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat)',
+            '2. Abra qualquer conversa que teve interação humana, anotação CRM ou atendimento entre ontem (D-1) e hoje (D0)',
+            '3. Ao devolver a conversa para a IA (ou após o cliente responder horas depois), observe a continuidade natural sem resetar para saudação fria'
+          ],
+          howToTest: [
+            '1. Em uma conversa atendida por um operador humano (com retratação ou combinado registrado entre ontem e hoje) e marcada como Resolvida.',
+            '2. Envie uma resposta curta pelo WhatsApp do cliente (ex: "Ok, obrigado" ou "Oi, vou querer pedir hoje").',
+            '3. Confirme que a IA reconhece o contexto anterior com empatia, não dispara saudação robótica fria e não confunde o pedido de ontem como pedido em preparo hoje.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Linha do Tempo Contínua Ontem (D-1) + Hoje (D0)',
+            contextElements: ['👤 Operador Humano', '🧠 Memória D-1 + D0', '🤝 Pós-Resolver Contínuo'],
+            targetButtonLabel: '💬 Abrir Conversas com Memória Viva 👆 Clique Aqui',
+            targetButtonPosition:
+              'Histórico central da conversa no Chat ao Vivo (/chat) integrado ao perfil contínuo do contato',
+            visualPreviewVariant: 'chat-history-sync'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (/chat)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v9-0-6-fix-copilot-260-char-truncation-and-ready-label',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Fim do Texto Truncado em 260 Caracteres e da Frase "pronta para envio" nas Respostas do Copiloto / Conversar com IA',
+        description:
+          'Renderiza integralmente mensagens longas multi-parágrafo em blocos de citação completos (<blockquote>) nos cartões do Copiloto/Conversar com IA sem cortar em 260 caracteres e informa com exatidão quando a mensagem já foi enviada ao WhatsApp do cliente em vez de exibir "pronta para envio".'
+      },
+      {
+        id: 'v9-0-6-fix-optimistic-copilot-launch-on-paused-item',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Bloqueio de Confirmação Otimista no Copiloto Quando Item Está Pausado ou Bloqueado pelo Operador',
+        description:
+          'Impede que o Copiloto CRM ou a ferramenta Enviar_pedido_gastrofood confirme lançamento otimista quando qualquer prato ou acompanhamento está pausado no GastroFood ou proibido por diretriz ativa do operador, comunicando a indisponibilidade real e solicitando substituição ao cliente.'
+      },
+      {
+        id: 'v9-0-6-fix-silent-fuzzy-swap-on-paused-sides',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Bloqueio Contra Fuzzy-Swap Silencioso de Acompanhamentos Pausados',
+        description:
+          'Bloqueia a substituição aproximada silenciosa de acompanhamentos pausados (como Banana Frita ou Arroz puxado no Brócolis) por outros adicionais de grafia semelhante durante a resolução de itens do pedido, exigindo escolha explícita do cliente.'
+      },
+      {
+        id: 'v9-0-6-improvement-sub-ms-fingerprint-continuity-cache',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Cache Incremental <0,1ms por Fingerprint na Memória D-1 + D0',
+        description:
+          'Adiciona cache incremental por fingerprint (mensagens, notas CRM, diretrizes de operador e pedidos do dia) com formatação singleton de fuso horário, entregando leituras repetidas em menos de 0,1ms com invalidação instantânea a cada novo evento.'
+      },
+      {
+        id: 'v9-0-6-improvement-violet-ai-steering-timeline-cards',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Cartões Violetas Dedicados na Timeline para "🤖 Conversar com IA"',
+        description:
+          'Destaca na timeline do chat as instruções enviadas via "Conversar com IA" e os respectivos relatórios de execução da IA com identidade visual violeta exclusiva, separando-as claramente das anotações internas privadas da equipe em âmbar.'
+      },
+      {
+        id: 'v9-0-6-improvement-bidirectional-gastrofood-pause-unpause-sync',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Sincronização Bidirecional Automática Quando a Loja Pausa ou Despausa Itens no GastroFood',
+        description:
+          'Sincroniza automaticamente o estado local de produtos e opções adicionais em ambas as direções — marcando indisponíveis quando pausados no PDV e reativando imediatamente (reactivatedDbOptionIds) assim que a loja despausa o item no GastroFood.'
+      }
+    ]
+  },
+  {
     version: '9.0.5',
     date: '23/12/2026',
     summary:
