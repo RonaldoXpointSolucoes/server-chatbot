@@ -64,6 +64,7 @@ import {
   buildOrderReviewPrinterMessage,
   buildOrderFailurePrinterMessage,
   extractGastrofoodOrderMeta,
+  normalizeThermalPrinterText,
   dispatchAvisoImpressao
 } from './aviso-impressao-helper.js';
 import * as crmInternalNoteHelper from './crm-internal-note-helper.js';
@@ -3434,12 +3435,13 @@ class AutomationWorker {
         return await this.turnCoordinator.runSerialized(key, async () => {
             if (job.cancelled || this.pendingJobs?.get(key) !== job) return;
 
+            const triggerDbClient = job.params?.supabaseClient || supabase;
             // Pre-generation check: abort immediately if a human operator replied during the debounce window
             const preCheck = await this.checkCanSendAiResponse(
                 job.params.conversationId,
                 job.params.contactId,
                 job.params.jid,
-                supabase,
+                triggerDbClient,
                 job.params.instanceId,
                 this._buildBridgeTurnContext(job)
             );
@@ -3518,7 +3520,7 @@ class AutomationWorker {
                     job.params.conversationId,
                     job.params.contactId,
                     job.params.jid,
-                    supabase,
+                    triggerDbClient,
                     job.params.instanceId,
                     this._buildBridgeTurnContext(job)
                 );
@@ -3582,7 +3584,7 @@ class AutomationWorker {
                 }
 
                 // Se houve pedido criado e chegaram mensagens novas APÓS o início deste turno, remove apenas o lote já atendido
-                if (hadIrreversibleSideEffect && !job.cancelled && this.pendingJobs?.get(key) === job && this.turnCoordinator.getInboundSeq(key) !== genStartSeq) {
+                if (hadIrreversibleSideEffect && !sendOutcome?.didTriggerHumanHandoff && !job.cancelled && this.pendingJobs?.get(key) === job && this.turnCoordinator.getInboundSeq(key) !== genStartSeq) {
                     const remainingTexts = Array.isArray(job.textMessages) ? job.textMessages.slice(consumedTextCount).filter(t => String(t || '').trim() !== '') : [];
                     const remainingItems = Array.isArray(job.inboundItems) ? job.inboundItems.slice(consumedInboundCount) : [];
                     if (remainingTexts.length > 0 || remainingItems.length > 0) {
@@ -6128,7 +6130,7 @@ class AutomationWorker {
                                     conversationId,
                                     orderId: call.args?.id_pedido || sessionOrderContext.lastCreatedOrderId || pendingPix?.pedidoId || '',
                                     orderNumber: releaseOutcome.cdPedido || sessionOrderContext.lastCreatedOrderNumber || pendingPix?.cdPedido || '',
-                                    supabaseClient: supabase
+                                    supabaseClient: dbClient
                                 }).catch(() => {});
                                 functionResult = {
                                     sucesso: true,
@@ -6202,10 +6204,13 @@ class AutomationWorker {
                                     newPaymentMethod: rawNewMethod,
                                     changeForAmount: Number.isFinite(rawTrocoPara) && rawTrocoPara > 0 ? rawTrocoPara : null,
                                     supabaseClient: dbClient,
-                                    dispatchPrinterAlertFn: async (printerMsg) => {
+                                    dispatchPrinterAlertFn: async (printerPayload) => {
+                                        const rawMsg = typeof printerPayload === 'string'
+                                            ? printerPayload
+                                            : (printerPayload?.message || `TROCA PAGTO WHATSAPP: PEDIDO #${printerPayload?.orderNumber || 'S/N'} P/ ${printerPayload?.normalizedPaymentMethod || 'ENTREGA'}`);
                                         return await dispatchAvisoImpressao({
                                             companySettings,
-                                            message: String(printerMsg || '').slice(0, 120),
+                                            message: normalizeThermalPrinterText(rawMsg, 145),
                                             action: 'Aviso Impressao Troca Pagto Pix->Entrega',
                                             tenantId,
                                             logFn: logGastrofoodCall
@@ -7261,7 +7266,7 @@ class AutomationWorker {
                                                 logFn: logGastrofoodCall
                                             });
                                             await recordAiCrmInternalNote({
-                                                supabase,
+                                                supabase: dbClient,
                                                 tenantId,
                                                 contactId: contactId || contactInfo?.id,
                                                 conversationId,
@@ -7426,7 +7431,7 @@ class AutomationWorker {
 
                                                 // Atualiza imediatamente o perfil de compra 360º do cliente na Ficha do Contato
                                                 recordOrderInCustomerProfile({
-                                                    supabase,
+                                                    supabase: dbClient,
                                                     contactInfo,
                                                     finalPayload,
                                                     resData,
@@ -7577,7 +7582,7 @@ class AutomationWorker {
                                             logFn: logGastrofoodCall
                                         });
                                         await recordAiCrmInternalNote({
-                                            supabase,
+                                            supabase: dbClient,
                                             tenantId,
                                             contactId: contactId || contactInfo?.id,
                                             conversationId,
@@ -7905,7 +7910,7 @@ class AutomationWorker {
                                             companySettings,
                                             storeWhatsapp: resolvedStoreWhatsapp,
                                             orderPayload: resolvedOrderPayloadForPix,
-                                            supabaseClient: supabase
+                                            supabaseClient: dbClient
                                         });
 
                                         // Strip qr_code_base64 / huge binary blobs from Gemini functionResult to prevent token bloat
@@ -7964,7 +7969,7 @@ class AutomationWorker {
                                             companySettings,
                                             storeWhatsapp: resolvedStoreWhatsapp,
                                             orderPayload: resolvedOrderPayloadForPix,
-                                            supabaseClient: supabase
+                                            supabaseClient: dbClient
                                         });
 
                                         sessionOrderContext.orderAlertHandledWithoutPause = true;
@@ -7988,7 +7993,7 @@ class AutomationWorker {
                                             logFn: logGastrofoodCall
                                         });
                                         await recordAiCrmInternalNote({
-                                            supabase,
+                                            supabase: dbClient,
                                             tenantId,
                                             contactId: contactId || contactInfo?.id,
                                             conversationId,
@@ -8060,7 +8065,7 @@ class AutomationWorker {
                                         companySettings,
                                         storeWhatsapp: fallbackWhatsappOnCatch,
                                         orderPayload: catchOrderPayloadForPix,
-                                        supabaseClient: supabase
+                                        supabaseClient: dbClient
                                     }).catch(() => ({ ok: false }));
 
                                     sessionOrderContext.orderAlertHandledWithoutPause = true;
@@ -8084,7 +8089,7 @@ class AutomationWorker {
                                         logFn: logGastrofoodCall
                                     });
                                     await recordAiCrmInternalNote({
-                                        supabase,
+                                        supabase: dbClient,
                                         tenantId,
                                         contactId: contactId || contactInfo?.id,
                                         conversationId,
@@ -9126,7 +9131,7 @@ class AutomationWorker {
                 console.error(loopDetail);
                 if (tenantId && (contactId || contactInfo?.id)) {
                     recordAiCrmInternalNote({
-                        supabase,
+                        supabase: dbClient,
                         tenantId,
                         contactId: contactId || contactInfo?.id,
                         conversationId,
@@ -9256,7 +9261,9 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 })
                 : null;
             const ranOrderCreationThisTurn = toolExecutionHistory.some((t) => t.toolName === 'Enviar_pedido_gastrofood');
-            const ranPaymentSwitchThisTurn = toolExecutionHistory.some((t) => t.toolName === 'Alterar_pagamento_pedido_pendente');
+            const ranPaymentSwitchThisTurn = toolExecutionHistory.some(
+                (t) => t.toolName === 'Alterar_pagamento_pedido_pendente' && !t.result?.requiresClarification
+            );
             const ranPixReceiptReleaseThisTurn = toolExecutionHistory.some(
                 (t) => t.toolName === 'Confirmar_comprovante_pix_cliente_antigo' && t.result?.ok === true
             );
@@ -9308,10 +9315,13 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                             newPaymentMethod: paymentChoice.method,
                             changeForAmount: paymentChoice.changeForAmount,
                             supabaseClient: dbClient,
-                            dispatchPrinterAlertFn: async (printerMsg) => {
+                            dispatchPrinterAlertFn: async (printerPayload) => {
+                                const rawMsg = typeof printerPayload === 'string'
+                                    ? printerPayload
+                                    : (printerPayload?.message || `TROCA PAGTO WHATSAPP: PEDIDO #${printerPayload?.orderNumber || 'S/N'} P/ ${printerPayload?.normalizedPaymentMethod || 'ENTREGA'}`);
                                 return await dispatchAvisoImpressao({
                                     companySettings,
-                                    message: String(printerMsg || '').slice(0, 120),
+                                    message: normalizeThermalPrinterText(rawMsg, 145),
                                     action: 'Aviso Impressao SafetyNet Pix->Entrega',
                                     tenantId,
                                     logFn: logGastrofoodCall

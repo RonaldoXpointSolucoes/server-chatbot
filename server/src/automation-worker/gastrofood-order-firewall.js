@@ -1802,7 +1802,8 @@ export function parseGastrofoodFinalizeOrderIds(response = {}) {
 
     const rawACd = response.ACdPedido ?? nested.ACdPedido ?? '';
     const uuidFromACd = cleanGastrofoodUuid(rawACd);
-    const pedidoId = explicitUuid || uuidFromACd || '';
+    const uuidFromARetorno = cleanGastrofoodUuid(response.ARetorno ?? nested.ARetorno ?? '');
+    const pedidoId = explicitUuid || uuidFromACd || uuidFromARetorno || '';
 
     const explicitNumCandidates = [
         response.CdPedido,

@@ -28,7 +28,9 @@ import {
 import {
   formatBrlCurrency,
   resolvePixPublicBaseUrl,
-  markPixPaymentLinksPaid
+  markPixPaymentLinksPaid,
+  markPixPaymentLinksStatus,
+  markCachedPixPaymentLinksStatus
 } from '../pix/pix-link-service.js';
 
 const DEFAULT_GASTROFOOD_TOKEN =
@@ -235,7 +237,15 @@ export class PixFollowUpManager {
   }
 
   async _persistFollowupSentAt(db, shortCode, nowIso) {
-    if (!db || !shortCode) return false;
+    if (!shortCode) return false;
+    try {
+      markCachedPixPaymentLinksStatus({
+        shortCode,
+        status: 'PENDING',
+        followupSentAt: nowIso
+      });
+    } catch {}
+    if (!db) return false;
     try {
       const { error } = await db
         .from('pix_payment_links')
@@ -260,6 +270,12 @@ export class PixFollowUpManager {
     try {
       if (nextStatus === 'PAID') {
         await markPixPaymentLinksPaid({ shortCode, supabaseClient: db }).catch(() => {});
+      } else {
+        await markPixPaymentLinksStatus({
+          shortCode,
+          status: nextStatus,
+          supabaseClient: db
+        }).catch(() => {});
       }
       const { error } = await db
         .from('pix_payment_links')

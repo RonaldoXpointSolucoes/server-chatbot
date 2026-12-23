@@ -252,7 +252,7 @@ test('pix-link-service: 10-char Base62 shortCode, QR Data URL, NEVER leaks setti
     orderNumber: '#14453',
     amount: 136,
     dynamicEmvPayload: MARIA_C6_EMV,
-    expiresAt: '2026-12-21T01:42:00.000Z',
+    expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
     companyName: 'Burguer Plus',
     companySettings: {
       cnpj: '39768487000192',

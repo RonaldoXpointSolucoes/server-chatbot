@@ -895,6 +895,35 @@ function refreshOrderBagIds(jsOrder) {
   return cloned;
 }
 
+function formatPaymentSwitchThermalAlertText({
+  mode = 'in_place_update',
+  orderNumber = '',
+  oldOrderNumber = '',
+  normalizedPaymentMethod = '',
+  receivedAmount = 0,
+  orderTotal = 0
+} = {}) {
+  const cleanNum = String(orderNumber || '').replace(/^#/, '').trim() || 'S/N';
+  const cleanOldNum = String(oldOrderNumber || '').replace(/^#/, '').trim();
+  const methodUpper = String(normalizedPaymentMethod || 'PAGTO ENTREGA').trim().toUpperCase();
+  const totalNum = Number(orderTotal || 0);
+  const recvNum = Number(receivedAmount || 0);
+  const totalFmt = totalNum > 0 ? `R$ ${totalNum.toFixed(2).replace('.', ',')}` : '';
+  const trocoPart =
+    methodUpper === 'DINHEIRO' && recvNum > totalNum && totalNum > 0
+      ? ` - TROCO P/ R$ ${recvNum.toFixed(2).replace('.', ',')}`
+      : '';
+
+  if (mode === 'already_integrated_in_pdv') {
+    return `ATENCAO CAIXA: PEDIDO #${cleanNum} JA INTEGRADO - CLIENTE SOLICITOU ${methodUpper} NA ENTREGA${totalFmt ? ` (${totalFmt})` : ''}${trocoPart}`;
+  }
+  if (mode === 'replacement_order') {
+    const oldPart = cleanOldNum && cleanOldNum !== cleanNum ? ` (SUBSTITUI PIX #${cleanOldNum})` : '';
+    return `TROCA PAGTO WHATSAPP: NOVO PEDIDO #${cleanNum}${oldPart} EM ${methodUpper}${totalFmt ? ` (${totalFmt})` : ''}${trocoPart}`;
+  }
+  return `TROCA PAGTO WHATSAPP: PEDIDO #${cleanNum} ALTERADO DE PIX P/ ${methodUpper}${totalFmt ? ` (${totalFmt})` : ''}${trocoPart}`;
+}
+
 /**
  * Converts an unpaid `Pix Online` (`Status = 1`) GastroFood order to an offline payment method
  * (`"Cartao Credito"`, `"Debito com Maquininha"`, or `"Dinheiro"`), releasing it immediately into the DataDivas PDV.
@@ -1240,7 +1269,14 @@ export async function convertUnpaidPixOrderPayment({
               status: liveInspection.status,
               normalizedPaymentMethod,
               receivedAmount,
-              orderTotal
+              orderTotal,
+              message: formatPaymentSwitchThermalAlertText({
+                mode: 'already_integrated_in_pdv',
+                orderNumber: resolvedOrderNumber,
+                normalizedPaymentMethod,
+                receivedAmount,
+                orderTotal
+              })
             });
           } catch {
             // Non-blocking printer callback
@@ -1415,7 +1451,14 @@ export async function convertUnpaidPixOrderPayment({
                 status: Number(verified.status),
                 normalizedPaymentMethod,
                 receivedAmount,
-                orderTotal
+                orderTotal,
+                message: formatPaymentSwitchThermalAlertText({
+                  mode: 'in_place_update',
+                  orderNumber: String(resolvedOrderNumber),
+                  normalizedPaymentMethod,
+                  receivedAmount,
+                  orderTotal
+                })
               });
             } catch {
               // Non-blocking printer callback
@@ -1635,7 +1678,15 @@ export async function convertUnpaidPixOrderPayment({
               status: verifiedNewStatus,
               normalizedPaymentMethod,
               receivedAmount,
-              orderTotal
+              orderTotal,
+              message: formatPaymentSwitchThermalAlertText({
+                mode: 'replacement_order',
+                orderNumber: String(newOrderNumber),
+                oldOrderNumber: String(resolvedOrderNumber),
+                normalizedPaymentMethod,
+                receivedAmount,
+                orderTotal
+              })
             });
           } catch {
             // Non-blocking printer callback

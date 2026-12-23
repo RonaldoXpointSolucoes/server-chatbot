@@ -36,6 +36,7 @@ import {
   hasRecentSubmittedOrInFlightGastrofoodOrder
 } from './gastrofood-order-firewall.js';
 import { createInternalCrmNote } from './crm-internal-note-helper.js';
+import { markPixPaymentLinksStatus } from '../pix/pix-link-service.js';
 import { hasActiveCustomerDeliveryBridge } from './courier-customer-bridge.js';
 import { isActiveShiftCourier } from './courier-roster-service.js';
 import {
@@ -1535,10 +1536,14 @@ export async function resolveConversationAutomatically({
 
           if (shortCode) {
             try {
-              await db
-                .from('pix_payment_links')
-                .update({ status: 'EXPIRED' })
-                .eq('short_code', shortCode);
+              await markPixPaymentLinksStatus({
+                shortCode,
+                conversationId: conversation.id,
+                orderId: orderId || null,
+                orderNumber: orderNum || null,
+                status: 'EXPIRED',
+                supabaseClient: db
+              });
               expiredPixShortCodes.push(shortCode);
             } catch (_) {}
           }

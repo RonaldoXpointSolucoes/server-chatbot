@@ -705,11 +705,12 @@ export async function findPendingPixLinksForConversation({
   }
 
   const mergedByCode = new Map();
+  const nonPendingCodesInDb = new Set();
   const sb = await resolveDefaultSupabaseClient(supabaseClient);
 
   if (sb && typeof sb.from === 'function') {
     try {
-      let query = sb.from('pix_payment_links').select('*').eq('status', 'PENDING');
+      let query = sb.from('pix_payment_links').select('*');
       if (cleanTenant) {
         query = query.eq('tenant_id', cleanTenant);
       }
@@ -732,6 +733,19 @@ export async function findPendingPixLinksForConversation({
         for (const row of rows) {
           const hydrated = hydrateRecordFromDbRow(row);
           if (!hydrated || !hydrated.shortCode) continue;
+
+          const rowStatus = String(hydrated.status || 'PENDING').trim().toUpperCase();
+          if (rowStatus !== 'PENDING') {
+            nonPendingCodesInDb.add(hydrated.shortCode);
+            markCachedPixPaymentLinksStatus({
+              shortCode: hydrated.shortCode,
+              status: rowStatus,
+              convertedOrderId: hydrated.convertedOrderId,
+              convertedOrderNumber: hydrated.convertedOrderNumber,
+              followupSentAt: hydrated.followupSentAt
+            });
+            continue;
+          }
 
           if (cleanOrderIdUpper) {
             const rowOrderIdUpper = String(hydrated.orderId || '').replace(/[{}#\s]/g, '').trim().toUpperCase();
@@ -770,6 +784,7 @@ export async function findPendingPixLinksForConversation({
 
   for (const cachedEntry of cachedPending) {
     if (!cachedEntry?.shortCode) continue;
+    if (nonPendingCodesInDb.has(cachedEntry.shortCode)) continue;
     if (!mergedByCode.has(cachedEntry.shortCode)) {
       mergedByCode.set(cachedEntry.shortCode, { ...cachedEntry });
     } else {
