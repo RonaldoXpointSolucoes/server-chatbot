@@ -5,6 +5,10 @@ import {
   shouldAutoExpireTemporaryPause,
   resolveExpiredTemporaryPauseTargetStatus
 } from './automation-worker/human-pause.js';
+import {
+  evaluateAiPeriodNotice,
+  autoExpireCompanyPeriodNoticeInDb
+} from './automation-worker/ai-period-notice.js';
 
 export const ACTIVE_PAUSE_MAX_CONVERSATION_AGE_MS = 12 * 60 * 60 * 1000; // 12 horas
 
@@ -34,11 +38,12 @@ export class SnoozeManager {
   async checkSnoozedConversations() {
     try {
       if (nodeSupabaseCircuitBreaker && typeof nodeSupabaseCircuitBreaker.isCircuitOpen === 'function' && nodeSupabaseCircuitBreaker.isCircuitOpen()) return;
+      const db = this.db || supabase;
       const now = new Date().toISOString();
       
       // Buscar todas as conversas cujo snooze expirou (com retry automático para oscilações de schema cache / rede)
       const { data: expiredConvs, error: selectError } = await retryWithBackoff(() =>
-        supabase
+        db
           .from('conversations')
           .select('id, tenant_id, instance_id')
           .eq('status', 'snoozed')
@@ -72,9 +77,10 @@ export class SnoozeManager {
         this.wasOffline = false;
       }
 
-      // Processar também mensagens agendadas e expiração de pausas temporárias vencidas da IA
+      // Processar também mensagens agendadas, expiração de pausas temporárias vencidas da IA e recados programados por período
       await this.checkDueScheduledMessages(now);
       await this.checkExpiredTemporaryAiPauses(now);
+      await this.checkExpiredCompanyPeriodNotices(now);
 
       if (!expiredConvs || expiredConvs.length === 0) {
         return;
@@ -135,7 +141,8 @@ export class SnoozeManager {
 
   async checkDueScheduledMessages(nowIso = new Date().toISOString()) {
     try {
-      const { data: dueList, error } = await supabase
+      const db = this.db || supabase;
+      const { data: dueList, error } = await db
         .from('scheduled_messages')
         .select('*')
         .eq('status', 'pending')
@@ -330,6 +337,84 @@ export class SnoozeManager {
       if (!isTransientSupabaseError(err)) {
         console.warn('[SnoozeManager/TempAiPause] Aviso ao expirar pausas temporárias:', err?.message || err);
       }
+    }
+  }
+
+  /**
+   * Varre empresas com `settings.ai_period_notice.enabled === true` cujo `end_at <= now`
+   * e realiza o auto-unpause no banco (`enabled: false, auto_unpaused_at: nowIso`),
+   * disparando o evento Realtime de `companies` para limpar o badge ativo nas abas abertas em <= 30s.
+   */
+  async checkExpiredCompanyPeriodNotices(nowIso = new Date().toISOString()) {
+    try {
+      const db = this.db || supabase;
+      const nowDate = nowIso instanceof Date ? nowIso : new Date(nowIso);
+      const nowMs = nowDate.getTime();
+      if (!Number.isFinite(nowMs)) return { checked: 0, expired: 0 };
+
+      let rows = null;
+      let queryError = null;
+
+      try {
+        const baseQuery = db.from('companies').select('id, settings');
+        if (typeof baseQuery.contains === 'function') {
+          const res = await baseQuery.contains('settings', {
+            ai_period_notice: { enabled: true }
+          });
+          rows = res?.data || null;
+          queryError = res?.error || null;
+        } else {
+          const res = await baseQuery;
+          rows = res?.data || null;
+          queryError = res?.error || null;
+        }
+      } catch (errContains) {
+        queryError = errContains;
+      }
+
+      // Fallback seguro caso o adapter/mock não suporte JSONB .contains
+      if (queryError || !Array.isArray(rows)) {
+        const fallbackQuery = db.from('companies').select('id, settings');
+        const fallbackRes = typeof fallbackQuery.not === 'function'
+          ? await fallbackQuery.not('settings', 'is', null)
+          : await fallbackQuery;
+        if (fallbackRes?.error || !Array.isArray(fallbackRes?.data)) {
+          return { checked: 0, expired: 0 };
+        }
+        rows = fallbackRes.data;
+      }
+
+      let checked = 0;
+      let expiredCount = 0;
+
+      for (const company of rows) {
+        if (!company?.id) continue;
+        const rawNotice = company?.settings?.ai_period_notice;
+        if (!rawNotice || rawNotice.enabled !== true) continue;
+        checked += 1;
+
+        const evaluation = evaluateAiPeriodNotice(rawNotice, nowMs);
+        if (evaluation.isExpired || (Number.isFinite(evaluation.endMs) && nowMs >= evaluation.endMs)) {
+          const expireRes = await autoExpireCompanyPeriodNoticeInDb({
+            supabaseClient: db,
+            tenantId: company.id,
+            now: nowDate
+          });
+          if (expireRes?.expired) {
+            expiredCount += 1;
+            console.log(
+              `[SnoozeManager/PeriodNotice] 🏖️➡️✅ Pausa/recado por período encerrado automaticamente para tenant ${company.id} (end_at=${rawNotice.end_at}).`
+            );
+          }
+        }
+      }
+
+      return { checked, expired: expiredCount };
+    } catch (err) {
+      if (!isTransientSupabaseError(err)) {
+        console.warn('[SnoozeManager/PeriodNotice] Aviso ao expirar recados por período:', err?.message || err);
+      }
+      return { checked: 0, expired: 0 };
     }
   }
 }

@@ -113,6 +113,13 @@ import {
   closingSoonNudgeManager
 } from './store-closing-guard.js';
 import {
+  evaluateAiPeriodNotice,
+  hasPeriodNoticeAlreadyBeenAnnouncedInSession,
+  buildAiPeriodNoticeSovereignPrompt,
+  autoExpireCompanyPeriodNoticeInDb,
+  isClosedCheckoutOrSiteErrorDuringPeriodNotice
+} from './ai-period-notice.js';
+import {
   ticketAutoResolveManager,
   resolveEffectiveTicketAutoResolveConfig,
   stripAiTopicCompletedTag,
@@ -2607,24 +2614,36 @@ class AutomationWorker {
 
             let effectiveHasActiveSession = typeof hasActiveSession === 'boolean' ? hasActiveSession : null;
             let effectiveHasGreeting = typeof hasGreetingInCurrentSession === 'boolean' ? hasGreetingInCurrentSession : null;
-            if ((effectiveHasActiveSession === null || effectiveHasGreeting === null) && conversationId && tenantId) {
+            let contingencySessionMsgs = [];
+            if (conversationId && tenantId) {
                 try {
-                    const sessionMsgs = await this.getActiveSessionMessages(tenantId, conversationId, 8);
-                    const hasStoreReply = sessionMsgs.some(m =>
-                        m.sender_type === 'bot' ||
-                        m.sender_type === 'human' ||
-                        m.sender_type === 'agent' ||
-                        m.direction === 'outbound'
-                    );
-                    if (effectiveHasActiveSession === null) {
-                        effectiveHasActiveSession = hasStoreReply || sessionMsgs.length > 1;
-                    }
-                    if (effectiveHasGreeting === null) {
-                        effectiveHasGreeting = hasSessionGreetingAlreadySent(sessionMsgs);
+                    contingencySessionMsgs = await this.getActiveSessionMessages(tenantId, conversationId, 12, db);
+                    if (effectiveHasActiveSession === null || effectiveHasGreeting === null) {
+                        const hasStoreReply = contingencySessionMsgs.some(m =>
+                            m.sender_type === 'bot' ||
+                            m.sender_type === 'human' ||
+                            m.sender_type === 'agent' ||
+                            m.direction === 'outbound' ||
+                            m.direction === 'outgoing'
+                        );
+                        if (effectiveHasActiveSession === null) {
+                            effectiveHasActiveSession = hasStoreReply || contingencySessionMsgs.length > 1;
+                        }
+                        if (effectiveHasGreeting === null) {
+                            effectiveHasGreeting = hasSessionGreetingAlreadySent(contingencySessionMsgs);
+                        }
                     }
                 } catch (_) {}
             }
             const isOngoingSession = Boolean(effectiveHasActiveSession || effectiveHasGreeting);
+
+            const contingencyPeriodNotice = evaluateAiPeriodNotice(companySettings?.ai_period_notice);
+            if (contingencyPeriodNotice.isExpired && tenantId) {
+                autoExpireCompanyPeriodNoticeInDb({
+                    supabaseClient: db,
+                    tenantId
+                }).catch(() => {});
+            }
 
             const businessName = companySettings?.nome_ia || companyName || 'nosso estabelecimento';
             const linkCardapio = (companySettings?.link_cardapio || vars?.linkCardapio || '').replace(/\/+$/, '').trim();
@@ -2706,6 +2725,67 @@ class AutomationWorker {
                     }).catch(() => {});
                 }
                 return `Com certeza! Já transferi seu atendimento para nossa equipe humana. Em instantes um de nossos atendentes irá continuar sua conversa por aqui! ⏳`;
+            }
+
+            // 1A. PAUSA / RECADO PROGRAMADO POR PERÍODO DA EMPRESA (`companies.settings.ai_period_notice`)
+            if (contingencyPeriodNotice.isActive) {
+                const alreadyAnnounced = hasPeriodNoticeAlreadyBeenAnnouncedInSession({
+                    activeSessionMsgs: contingencySessionMsgs,
+                    periodNotice: contingencyPeriodNotice
+                });
+                const isCheckoutClosedScreenshot = isClosedCheckoutOrSiteErrorDuringPeriodNotice({
+                    textMessage: rawMsg
+                });
+
+                if (isCheckoutClosedScreenshot) {
+                    const intro = !alreadyAnnounced ? `${contingencyPeriodNotice.message}\n\n` : '';
+                    return finalizeContingencyReply(
+                        `${intro}Vi que você tentou concluir o pedido pelo nosso site/cardápio digital! 😊 Não é um erro técnico: os pedidos online estão temporariamente bloqueados porque estamos em *${contingencyPeriodNotice.title}* e retornaremos nossas atividades normais em *${contingencyPeriodNotice.formattedEndBr}*.`
+                    );
+                }
+
+                const isEnderecoLookup = /\b(endereco|onde fica|onde estao|localizacao|qual o endereco|ponto de referencia)\b/i.test(normalized);
+                if (isEnderecoLookup) {
+                    const enderecoStr = companySettings?.endereco || vars?.endereco;
+                    const mapsStr = companySettings?.google_maps || vars?.googleMaps;
+                    if (enderecoStr) {
+                        const periodReminder = !alreadyAnnounced
+                            ? `\n\n🏖️ ${contingencyPeriodNotice.message} (Retorno em *${contingencyPeriodNotice.formattedEndBr}*).`
+                            : `\n\nLembrando que retornamos com o atendimento normal em *${contingencyPeriodNotice.formattedEndBr}*! 😊`;
+                        return finalizeContingencyReply(
+                            `Nosso endereço é:\n\n📍 ${enderecoStr}${mapsStr ? `\n🗺️ Veja no mapa: ${mapsStr}` : ''}${periodReminder}`
+                        );
+                    }
+                }
+
+                const isCardapioLookup = /\b(cardapio|cardap|menu|catalogo|precos?|preco|valores|valor|quanto custa|produtos?|lanches?|pizzas?|opcoes|sabores)\b/i.test(normalized);
+                if (isCardapioLookup && linkCardapio && !contingencyCaps.isExplicitNonFoodCategory) {
+                    const periodPrefix = !alreadyAnnounced
+                        ? `${contingencyPeriodNotice.message}\n\n`
+                        : '';
+                    return finalizeContingencyReply(
+                        `${periodPrefix}Você pode consultar nosso cardápio digital por aqui:\n👉 ${linkCardapio}\n\nNovos pedidos estarão liberados assim que retornarmos em *${contingencyPeriodNotice.formattedEndBr}*! 😊`
+                    );
+                }
+
+                if (!alreadyAnnounced) {
+                    const hasReturnDateInOwnerMsg =
+                        contingencyPeriodNotice.shortEndBr &&
+                        normalizeTextForPeriodMatchInline(contingencyPeriodNotice.message).includes(
+                            normalizeTextForPeriodMatchInline(contingencyPeriodNotice.shortEndBr.split(' ')[0])
+                        );
+                    function normalizeTextForPeriodMatchInline(s) {
+                        return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+                    }
+                    const returnSuffix = hasReturnDateInOwnerMsg
+                        ? ''
+                        : `\n\n🗓️ Retornaremos nossas atividades normais em *${contingencyPeriodNotice.formattedEndBr}*.`;
+                    return finalizeContingencyReply(`${contingencyPeriodNotice.message}${returnSuffix}`);
+                }
+
+                return finalizeContingencyReply(
+                    `Agradecemos muito sua mensagem! 😊 Seguimos em *${contingencyPeriodNotice.title}* e os pedidos reabrem automaticamente em *${contingencyPeriodNotice.formattedEndBr}*.${linkCardapio && !contingencyCaps.isExplicitNonFoodCategory ? ` Se quiser conferir itens e valores enquanto isso, nosso cardápio está em: ${linkCardapio}` : ''}`
+                );
             }
 
             // 1B. INTENÇÃO ALTA: PRINT DO CONFIGURADOR / CARRINHO MONTADO NO SITE TOTEM PRO
@@ -4367,6 +4447,14 @@ class AutomationWorker {
                 console.error('[AutomationWorker] Erro ao calcular horário de funcionamento:', errHorario);
             }
 
+            const periodNotice = evaluateAiPeriodNotice(companySettings?.ai_period_notice);
+            if (periodNotice.isExpired && tenantId) {
+                autoExpireCompanyPeriodNoticeInDb({
+                    supabaseClient: dbClient,
+                    tenantId
+                }).catch(() => {});
+            }
+
             // Spec #1 & #3 — Checagem ao vivo de Loja Aberta + Turnos/Disponibilidade por Categoria no GastroFood (em paralelo)
             let gastrofoodLiveStoreStatus = null;
             let gastrofoodGroupAvailability = null;
@@ -4396,8 +4484,12 @@ class AutomationWorker {
                 }
             }
 
+            if (periodNotice.isActive) {
+                isClosed = true;
+            }
+
             let tenantShiftClosingStatus = null;
-            if (!isCourierOperationalMode) {
+            if (!isCourierOperationalMode && !periodNotice.isActive) {
                 try {
                     tenantShiftClosingStatus = await resolveTenantShiftClosingStatus({
                         tenantId,
@@ -4409,6 +4501,8 @@ class AutomationWorker {
                 } catch (errClosingStatus) {
                     console.warn('[AutomationWorker - StoreClosingGuard] Aviso ao resolver turno/fechamento:', errClosingStatus?.message || errClosingStatus);
                 }
+            } else if (periodNotice.isActive && conversationId) {
+                closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
             }
 
             const replaceTokens = (text) => {
@@ -5204,9 +5298,32 @@ class AutomationWorker {
                 })
                 : { orders: [], promptSection: '', continuitySection: '', todayMessages: [] };
 
-            // Diretrizes de Horário de Funcionamento / Autoatendimento 24/7
+            const alreadyAnnouncedPeriodNotice = periodNotice.isActive
+                ? hasPeriodNoticeAlreadyBeenAnnouncedInSession({
+                    activeSessionMsgs,
+                    periodNotice
+                })
+                : false;
+            const sovereignPeriodNoticePrompt = periodNotice.isActive
+                ? buildAiPeriodNoticeSovereignPrompt({
+                    periodNotice,
+                    alreadyAnnouncedInSession: alreadyAnnouncedPeriodNotice
+                })
+                : '';
+
+            // Diretrizes de Horário de Funcionamento / Autoatendimento 24/7 / Recado Programado por Período
             let storeStatusText = '';
-            if (domainCaps.is24x7SelfServiceAi && companySettings?.closing_soon_alert_enabled !== true) {
+            if (periodNotice.isActive) {
+                storeStatusText =
+                    `\n\n### STATUS E HORÁRIO DE ATENDIMENTO (PAUSA / RECADO PROGRAMADO POR PERÍODO ATIVO) ###\n` +
+                    `- Status Atual da Loja: FECHADA TEMPORARIAMENTE (${periodNotice.title})\n` +
+                    `- Horário de Brasília Atual: ${currentTimeStr} (${nomeDiaAtual})\n` +
+                    `- Retorno Oficial Programado (Despausa Automática): ${periodNotice.formattedEndBr}\n` +
+                    `- Horário Habitual fora do Período de Pausa (apenas referência futura após ${periodNotice.formattedEndBr}): ${vars.horarioFuncionamento || 'Não cadastrado'}\n`;
+                if (conversationId) {
+                    closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
+                }
+            } else if (domainCaps.is24x7SelfServiceAi && companySettings?.closing_soon_alert_enabled !== true) {
                 storeStatusText = `\n\n### DISPONIBILIDADE COMERCIAL & AUTOATENDIMENTO 24/7 ###\n` +
                                   `- Modo Operacional Atual: ATIVO 24 HORAS (Autoatendimento Digital e Vendas Online Contínuas)\n` +
                                   `- Horário de Brasília Atual: ${currentTimeStr} (${nomeDiaAtual})\n` +
@@ -5446,7 +5563,7 @@ class AutomationWorker {
                 !hasInMemOrderPreTurn &&
                 (!Array.isArray(sameDayOrdersCtx?.orders) || sameDayOrdersCtx.orders.length === 0)
             );
-            if (!isCourierOperationalMode && isOrderCapableRole && hasNoLaunchedOrderForCurrentCart && (recentBlockedEntry || hasRecentSubstitutionPromptInChat)) {
+            if (!isCourierOperationalMode && !(periodNotice.isActive && periodNotice.blockOrders !== false) && isOrderCapableRole && hasNoLaunchedOrderForCurrentCart && (recentBlockedEntry || hasRecentSubstitutionPromptInChat)) {
                 const blockedItemsHint = Array.isArray(recentBlockedEntry?.unavailableItems) && recentBlockedEntry.unavailableItems.length > 0
                     ? ` (itens bloqueados anteriormente: ${recentBlockedEntry.unavailableItems.join(', ')})`
                     : '';
@@ -5701,6 +5818,16 @@ class AutomationWorker {
                 }
             }
 
+            if (periodNotice.isActive && sovereignPeriodNoticePrompt) {
+                basePrompt += sovereignPeriodNoticePrompt;
+            }
+
+            const sovereignPeriodNoticeRagOverridePrompt =
+                periodNotice.isActive && (contextText || correctionsText)
+                    ? `\n\n⚠️ [PRECEDÊNCIA SOBERANA DO RECADO / PAUSA POR PERÍODO (${periodNotice.title}) SOBRE O RAG E CORREÇÕES ACIMA]:\n` +
+                      `A empresa está em ${periodNotice.title} até **${periodNotice.formattedEndBr}**. IGNORE qualquer horário habitual ("abrimos hoje às...", "abrimos amanhã", "abrimos segunda-feira") citado nas [Fontes] da Base RAG ou em [Correções] acima — a ÚNICA data oficial de retorno é **${periodNotice.formattedEndBr}**!\n`
+                    : '';
+
             const effAutoResolvePromptCfg = resolveEffectiveTicketAutoResolveConfig(
                 companySettings,
                 instanceId,
@@ -5732,6 +5859,7 @@ class AutomationWorker {
                     contextText +
                     correctionsText +
                     sovereignLiveCatalogRagOverridePrompt +
+                    sovereignPeriodNoticeRagOverridePrompt +
                     sovereignLiveOrderGuardPrompt +
                     autoResolveTopicDirective +
                     `\n\n### REGRA SOBERANA DE PRIVACIDADE (PRECEDÊNCIA SOBRE QUALQUER TRECHO RAG ANTIGO) ###\n${GLOBAL_ZERO_CPF_GUARDRAIL}\n`
@@ -6683,7 +6811,25 @@ class AutomationWorker {
                             }
                         }
                         else if (call.name === "Escalar_humano") {
-                            if (sessionOrderContext.orderAlertHandledWithoutPause) {
+                            const motivoPreview = String(call.args?.motivo || '');
+                            const dificuldadePreview = String(call.args?.dificuldade_detalhada || '');
+                            if (
+                                periodNotice.isActive &&
+                                isClosedCheckoutOrSiteErrorDuringPeriodNotice({
+                                    textMessage,
+                                    motivo: motivoPreview,
+                                    dificuldade: dificuldadePreview
+                                })
+                            ) {
+                                functionResult = {
+                                    sucesso: false,
+                                    escalonamento_bloqueado_recesso_ativo: true,
+                                    atendimento_mantido_ativo: true,
+                                    titulo_periodo: periodNotice.title,
+                                    proxima_abertura: periodNotice.formattedEndBr,
+                                    orientacao: `NÃO ESCALE PARA HUMANO: A mensagem/erro no site ou cardápio digital (ex.: loja fechada, carrinho bloqueado ou error.message catch) ocorre de forma esperada porque estamos fechados para ${periodNotice.title} até ${periodNotice.formattedEndBr} — NÃO é um bug técnico! Explique isso com gentileza e tranquilidade ao cliente informando o retorno em ${periodNotice.formattedEndBr}, sem pausar a conversa nem chamar atendente.`
+                                };
+                            } else if (sessionOrderContext.orderAlertHandledWithoutPause) {
                                 functionResult = {
                                     sucesso: true,
                                     atendimento_mantido_ativo: true,
@@ -6823,6 +6969,18 @@ class AutomationWorker {
                             }
                         }
                         else if (call.name === "Alterar_pagamento_pedido_pendente") {
+                            if (periodNotice.isActive && periodNotice.blockOrders !== false) {
+                                functionResult = {
+                                    sucesso: false,
+                                    ok: false,
+                                    bloqueado_loja_fechada: true,
+                                    bloqueado_recesso_programado: true,
+                                    titulo_periodo: periodNotice.title,
+                                    mensagem_loja: periodNotice.message,
+                                    proxima_abertura: periodNotice.formattedEndBr,
+                                    orientacao: `BLOQUEIO DE PAUSA / RECESSO PROGRAMADO (${periodNotice.title}): A loja está fechada até ${periodNotice.formattedEndBr} e não há cozinha ativa para liberar ou converter pedidos pendentes agora. Informe o cliente com cordialidade sobre o retorno em ${periodNotice.formattedEndBr}.`
+                                };
+                            } else {
                             const rawNewMethod = String(call.args?.nova_forma_pagamento || '').trim();
                             const rawTrocoPara = (call.args?.troco_para !== undefined && call.args?.troco_para !== null && call.args?.troco_para !== '')
                                 ? Number(call.args.troco_para)
@@ -7023,6 +7181,7 @@ class AutomationWorker {
                                     atendimento_escalado_humano: true,
                                     orientacao: 'ATENÇÃO (HONESTIDADE OBRIGATÓRIA): Não foi possível converter automaticamente o pedido Pix no sistema neste instante, e um atendente humano do caixa JÁ FOI ACIONADO na impressora e no painel. É TERMINANTEMENTE PROIBIDO mentir dizendo que o pedido já foi atualizado ou que está na cozinha! Informe com honestidade e gentileza ao cliente que já chamou uma pessoa responsável do caixa para concluir a alteração do pagamento e liberar o pedido dele imediatamente.'
                                 };
+                            }
                             }
                         }
                         else if (call.name === "Salvar_preferencias_cliente") {
@@ -7371,6 +7530,17 @@ class AutomationWorker {
                             }
                         }
                         else if (call.name === "Verificar_horario_loja_gastrofood") {
+                            if (periodNotice.isActive) {
+                                functionResult = {
+                                    sucesso: true,
+                                    aberta: false,
+                                    em_recesso_programado: true,
+                                    titulo_periodo: periodNotice.title,
+                                    mensagem: periodNotice.message,
+                                    proxima_abertura: periodNotice.formattedEndBr,
+                                    orientacao: `PAUSA / RECADO PROGRAMADO ATIVO (${periodNotice.title}): A loja está fechada em pausa/recesso programado até ${periodNotice.formattedEndBr}. Mensagem oficial da empresa: "${periodNotice.message}". Informe esta data real de retorno (${periodNotice.formattedEndBr}), NUNCA cite horários habituais da semana e NÃO monte nem envie pedidos imediatos.`
+                                };
+                            } else {
                             try {
                                 const storeStatus = await checkGastrofoodStoreOpen({
                                     storeId: companySettings?.gfood_store_id,
@@ -7412,6 +7582,7 @@ class AutomationWorker {
                             } catch (errHor) {
                                 console.error('[AutomationWorker - HorarioGastrofood] Erro ao verificar horário da loja:', errHor);
                                 functionResult = { erro: `Erro ao verificar horário da loja no GastroFood: ${errHor.message}` };
+                            }
                             }
                         }
                         else if (call.name === "Calcular_taxa_entrega_gastrofood") {
@@ -8518,7 +8689,18 @@ class AutomationWorker {
                         else if (call.name === "Iniciar_transacao_pix") {
                             const idPedido = String(call.args.id_pedido || sessionOrderContext.lastCreatedOrderId || '').replace(/[{}]/g, '').trim();
                             const idEstab = call.args.id_estab;
-                            if (!idPedido) {
+                            if (periodNotice.isActive && periodNotice.blockOrders !== false) {
+                                functionResult = {
+                                    sucesso: false,
+                                    ok: false,
+                                    bloqueado_loja_fechada: true,
+                                    bloqueado_recesso_programado: true,
+                                    titulo_periodo: periodNotice.title,
+                                    mensagem_loja: periodNotice.message,
+                                    proxima_abertura: periodNotice.formattedEndBr,
+                                    orientacao: `BLOQUEIO DE PAUSA / RECESSO PROGRAMADO (${periodNotice.title}): A empresa está com lançamentos de pedidos e cobranças PIX pausados até ${periodNotice.formattedEndBr}. NÃO gere cobrança PIX agora; informe cordialmente ao cliente que os pedidos retornam em ${periodNotice.formattedEndBr}.`
+                                };
+                            } else if (!idPedido) {
                                 functionResult = { erro: "O ID do pedido é obrigatório para iniciar a transação PIX." };
                             } else {
                                 try {
@@ -9780,6 +9962,20 @@ class AutomationWorker {
                             totemLedger.recordToolResult(call.name, functionResult);
                         }
                         else if (call.name === "Criar_pedido_totem") {
+                            if (periodNotice.isActive && periodNotice.blockOrders !== false) {
+                                functionResult = {
+                                    ok: false,
+                                    sucesso: false,
+                                    liveVerified: false,
+                                    bloqueado_loja_fechada: true,
+                                    bloqueado_recesso_programado: true,
+                                    titulo_periodo: periodNotice.title,
+                                    mensagem_loja: periodNotice.message,
+                                    proxima_abertura: periodNotice.formattedEndBr,
+                                    orientacao: `BLOQUEIO DE PAUSA / RECESSO PROGRAMADO (${periodNotice.title}): O faturamento e lançamento imediato de pedidos estão pausados até ${periodNotice.formattedEndBr}. Você pode tirar dúvidas técnicas e enviar configurações/orçamentos informativos, avisando que os pedidos retornam em ${periodNotice.formattedEndBr}.`
+                                };
+                                totemLedger.recordToolResult(call.name, functionResult);
+                            } else {
                             try {
                                 const baseUrl = domainCaps.totemSiteUrl || resolveTotemSiteBaseUrl(companySettings, botSettings);
                                 const apiKey = resolveTotemApiKey(companySettings, botSettings);
@@ -9814,6 +10010,7 @@ class AutomationWorker {
                                 functionResult = { ok: false, liveVerified: false, erro: `Erro ao lançar pedido Totem Pro: ${errTotemOrder.message}` };
                             }
                             totemLedger.recordToolResult(call.name, functionResult);
+                            }
                         }
                         else if (call.name === "Consultar_pedido_totem") {
                             try {
@@ -10284,7 +10481,7 @@ class AutomationWorker {
             }
 
             // Gera a prévia do JSON de pedido em background se o bot possuir capacidade de pedido de gastronomia/ERP
-            if (domainCaps.allowRealtimeOrderDraft && companySettings.gfood_store_id) {
+            if (domainCaps.allowRealtimeOrderDraft && companySettings.gfood_store_id && !(periodNotice.isActive && periodNotice.blockOrders !== false)) {
                 // Roda de forma totalmente assíncrona
                 (async () => {
                     try {
@@ -10419,7 +10616,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 : '';
             const clientGreetingForGuard = clientFirstNameForGuard ? `, ${clientFirstNameForGuard}` : '';
 
-            if (hasUnpaidPendingPixAfterLoop && !isCourierOperationalMode && !usedContingencyFallback) {
+            if (hasUnpaidPendingPixAfterLoop && !isCourierOperationalMode && !usedContingencyFallback && !(periodNotice.isActive && periodNotice.blockOrders !== false)) {
                 const targetPendingOrdId =
                     pendingPixAfterLoop?.pedidoId ||
                     preTurnPendingPixLinks[0]?.orderId ||
@@ -11527,6 +11724,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                                 responseText: finalResponseText,
                                 sessionOrderContext: sessionCtx,
                                 domainCaps: resolvedDomainCaps,
+                                companySettings: resolvedCompanySettings,
                                 isStoreClosed: resolvedIsStoreClosed,
                                 hasVerifiedCustomer,
                                 hasVerifiedDeliveryQuote,

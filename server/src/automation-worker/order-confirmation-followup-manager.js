@@ -36,6 +36,7 @@ import {
   buildOrderFailurePrinterMessage,
   dispatchAvisoImpressao
 } from './aviso-impressao-helper.js';
+import { evaluateAiPeriodNotice } from './ai-period-notice.js';
 
 export const FIRST_REMINDER_DELAY_MS = 3 * 60 * 1000; // 3 min
 export const SECOND_AUTO_LAUNCH_DELAY_MS = 3 * 60 * 1000; // +3 min (6 min total)
@@ -300,6 +301,7 @@ export function detectLaunchReadyOrderSummary({
   responseText = '',
   sessionOrderContext = null,
   domainCaps = null,
+  companySettings = null,
   isStoreClosed = false,
   hasVerifiedCustomer = false,
   hasVerifiedDeliveryQuote = false,
@@ -315,6 +317,9 @@ export function detectLaunchReadyOrderSummary({
   // PORTÃO 1 — Pré-requisitos de domínio, loja aberta e ausência de pedido já criado/em voo
   if (domainCaps?.allowOrderStateMachine === false) {
     return reject('order_state_machine_disabled');
+  }
+  if (companySettings && evaluateAiPeriodNotice(companySettings?.ai_period_notice).isActive) {
+    return reject('period_notice_active');
   }
   if (isStoreClosed) {
     return reject('store_closed');
@@ -1271,6 +1276,10 @@ export class OrderConfirmationFollowUpManager {
           companySettings = comp.settings;
         }
       } catch {}
+    }
+
+    if (evaluateAiPeriodNotice(companySettings?.ai_period_notice, safeNowMs).isActive) {
+      return abortAndClear('period_notice_active');
     }
 
     const cleanStoreId = cleanGastrofoodUuid(companySettings?.gfood_store_id || '');

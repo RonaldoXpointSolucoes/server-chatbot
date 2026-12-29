@@ -33,6 +33,7 @@ import {
 } from './gastrofood-order-firewall.js';
 import { resolveBotDomainCapabilities } from './domain-capabilities.js';
 import { extractSameDayOrdersFromMessages } from './same-day-order-context.js';
+import { evaluateAiPeriodNotice } from './ai-period-notice.js';
 
 const DEFAULT_GASTROFOOD_TOKEN =
     'Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpYXQiOjE1OTgyNzA4NTksImV4cCI6MTg5MzQxMzI1OX0.mhHkRKeJgvfHmKDe4cZFKLAJKUBVplIlB5GJVBMkjQw';
@@ -362,6 +363,10 @@ export async function resolveTenantShiftClosingStatus({
         currentTimeHHMM: clock.hhmm,
         source
     });
+
+    if (evaluateAiPeriodNotice(cs?.ai_period_notice, now).isActive) {
+        return buildExcluded('period_notice_active');
+    }
 
     if (cs.closing_soon_alert_enabled === false) {
         return buildExcluded('disabled_by_tenant');
@@ -1010,10 +1015,28 @@ export class ClosingSoonNudgeManager {
         }
 
         // PORTÃO 2 — Janela Estrita de Última Chamada (7 <= minutesRemaining <= 11)
+        let effectiveCompanySettings = candidate.companySettings;
+        if (this.supabase?.from && candidate.tenantId) {
+            try {
+                const compQuery = this.supabase
+                    .from('companies')
+                    .select('settings')
+                    .eq('id', candidate.tenantId);
+                const compRes = typeof compQuery?.maybeSingle === 'function'
+                    ? await compQuery.maybeSingle()
+                    : await compQuery;
+                if (compRes?.data?.settings && typeof compRes.data.settings === 'object') {
+                    effectiveCompanySettings = compRes.data.settings;
+                }
+            } catch {
+                // Mantém candidate.companySettings se mock ou leitura transitória falhar
+            }
+        }
+
         const liveClosing = await resolveTenantShiftClosingStatus({
             tenantId: candidate.tenantId,
-            storeId: candidate.companySettings?.gfood_store_id,
-            companySettings: candidate.companySettings,
+            storeId: effectiveCompanySettings?.gfood_store_id,
+            companySettings: effectiveCompanySettings,
             domainCaps: candidate.domainCaps,
             now: nowDate,
             fetchImpl: this.fetchImpl || fetch

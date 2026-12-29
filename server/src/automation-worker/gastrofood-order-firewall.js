@@ -7,6 +7,7 @@ import {
     normalizeSearchText,
     buildLiveCatalogUnavailablePromptBlock
 } from './gastrofood-menu-helper.js';
+import { evaluateAiPeriodNotice } from './ai-period-notice.js';
 
 export { normalizeGastrofoodPaymentMethod };
 
@@ -3244,6 +3245,24 @@ export async function enforceGastrofoodPreOrderFirewall({
         allowReplaceUnpaidPixOrderId
     });
     if (earlyGuard) return earlyGuard;
+
+    // 1B. Recado / Pausa Programada por Período da IA (`companies.settings.ai_period_notice`) — Precedência soberana sobre loja aberta no GastroFood
+    const periodNotice = evaluateAiPeriodNotice(companySettings?.ai_period_notice);
+    if (periodNotice.isActive && periodNotice.blockOrders !== false) {
+        return {
+            action: 'block',
+            reason: 'period_notice_active',
+            toolResult: {
+                sucesso: false,
+                bloqueado_loja_fechada: true,
+                bloqueado_recesso_programado: true,
+                titulo_periodo: periodNotice.title,
+                mensagem_loja: periodNotice.message,
+                proxima_abertura: periodNotice.formattedEndBr,
+                orientacao: `BLOQUEIO DE PAUSA / RECESSO PROGRAMADO (${periodNotice.title}): A loja encontra-se em pausa/recesso programado até ${periodNotice.formattedEndBr} ("${periodNotice.message}"). NÃO finalize nem envie o pedido agora. Informe cordialmente ao cliente que os pedidos retornam em ${periodNotice.formattedEndBr}.`
+            }
+        };
+    }
 
     // 2. Spec #1 — Revalida em tempo real se a loja está aberta antes de finalizar o pedido
     if (!skipStoreOpenCheck && cleanStoreId) {

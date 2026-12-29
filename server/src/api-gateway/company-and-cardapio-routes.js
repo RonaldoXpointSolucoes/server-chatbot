@@ -114,6 +114,7 @@ export function createCompanyAndCardapioRouter({
   supabaseClient = defaultSupabase,
   fetchImpl = fetch,
   ticketAutoResolveMgr = defaultTicketAutoResolveManager,
+  eventProcessorClass = null,
   clearCardapioCacheFn = null,
   migrateInstanceDataFn = null
 } = {}) {
@@ -526,6 +527,13 @@ export function createCompanyAndCardapioRouter({
       // Invalida caches multi-tenant dependentes de companies.settings
       try {
         ticketAutoResolveMgr?.invalidateTenantCache?.(id);
+      } catch (_) {}
+
+      try {
+        const epTarget =
+          eventProcessorClass ||
+          (await import('../event-processor/index.js').catch(() => null))?.EventProcessor;
+        epTarget?.tenantAiConfigCache?.delete?.(String(id));
       } catch (_) {}
 
       if (
