@@ -41,6 +41,7 @@ import {
   resolveEffectiveInboxAutoResolveConfig,
   shouldAutoAdvanceResolvedActiveChat
 } from '../utils/ticketAutoResolveConfig';
+import { evaluateAiPeriodNotice } from '../utils/aiPeriodNotice';
 import { invokeBaileysAction, getInstanceApiUrl } from '../services/whatsappEngine';
 import { shouldPreserveHumanAiPauseOnResolve } from '../utils/aiPause.mjs';
 import { isLocalContactAiPaused, isTemporaryPauseUiExpired } from '../utils/bulkAiResume.mjs';
@@ -4262,6 +4263,23 @@ export default function ChatDashboard() {
       compactLabel: formatTicketAutoResolveStatusBadge(effectiveCfg, true)
     };
   }, [tenantInfo?.settings, tenantInfo?.name, activeChannelFilter]);
+
+  // Estado em tempo real (tick de 30s) do Recado / Recesso Programado da IA
+  const [periodNoticeNowMs, setPeriodNoticeNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const refreshPeriodClock = () => setPeriodNoticeNowMs(Date.now());
+    const timer = window.setInterval(refreshPeriodClock, 30_000);
+    window.addEventListener('focus', refreshPeriodClock);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refreshPeriodClock);
+    };
+  }, []);
+
+  const periodNoticeEval = useMemo(
+    () => evaluateAiPeriodNotice(tenantInfo?.settings?.ai_period_notice, periodNoticeNowMs),
+    [tenantInfo?.settings?.ai_period_notice, periodNoticeNowMs]
+  );
 
   // Tela Clean 100% em Monitores Passivos: Quando o Modo Ticket está ativo e a conversa aberta no painel direito
   // transita remotamente de aberta (bot/open/pending/unassigned) para resolvida/fechada (via Auto-Resolução ou outro operador),
@@ -8783,6 +8801,30 @@ export default function ChatDashboard() {
           </div>
         )}
 
+        {/* Pill Compacto de Status Ativo do Recesso / Recado por Período da IA */}
+        {periodNoticeEval.status === 'active' && (
+          <div className="mx-3 mt-2 mb-0.5 z-10">
+            <button
+              type="button"
+              onClick={() =>
+                window.dispatchEvent(new CustomEvent('open-ai-period-notice-modal'))
+              }
+              title={`Recado por Período Ativo (${periodNoticeEval.config.title || 'Recesso'}) • Despausa automática em ${periodNoticeEval.returnLabel}. Clique para configurar.`}
+              className="w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl border border-amber-500/40 bg-gradient-to-r from-amber-500/15 via-violet-500/10 to-amber-500/15 hover:from-amber-500/25 hover:to-violet-500/20 text-amber-900 dark:text-amber-200 shadow-sm transition-all active:scale-[0.98] cursor-pointer"
+            >
+              <span className="flex items-center gap-1.5 min-w-0 text-[11px] font-extrabold truncate">
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                <span className="truncate">
+                  🏖️ Recesso IA até {periodNoticeEval.shortDateLabel}
+                </span>
+              </span>
+              <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300/90 shrink-0">
+                {periodNoticeEval.shortReturnLabel}
+              </span>
+            </button>
+          </div>
+        )}
+
         {/* Painel Premium de Controle Rápido (Saúde do Sistema & Modo Ticket) */}
         <div className="flex items-center gap-2 mx-3 my-2 z-10 relative">
           {/* Botão de Semáforo de Saúde / Seletor de Caixas de Entrada */}
@@ -11597,6 +11639,50 @@ export default function ChatDashboard() {
                           </div>
                         </button>
 
+                        {/* Recado / Recesso por Período da IA */}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowHeaderToolsMenu(false);
+                            window.dispatchEvent(new CustomEvent('open-ai-period-notice-modal'));
+                          }}
+                          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-amber-500/10 transition-colors text-left group cursor-pointer"
+                        >
+                          <div className="w-8 h-8 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                            <CalendarClock size={15} />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
+                                🏖️ Recado / Recesso por Período da IA
+                              </span>
+                              <span
+                                className={cn(
+                                  'px-1.5 py-0.5 rounded-full text-[9px] font-extrabold uppercase shrink-0',
+                                  periodNoticeEval.status === 'active'
+                                    ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                                    : periodNoticeEval.status === 'scheduled'
+                                      ? 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30'
+                                      : 'bg-slate-200/80 dark:bg-white/10 text-slate-600 dark:text-slate-400'
+                                )}
+                              >
+                                {periodNoticeEval.status === 'active'
+                                  ? 'ATIVO'
+                                  : periodNoticeEval.status === 'scheduled'
+                                    ? 'AGENDADO'
+                                    : 'OFF'}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                              {periodNoticeEval.status === 'active'
+                                ? `Ativo até ${periodNoticeEval.shortReturnLabel} • Despausa automática`
+                                : periodNoticeEval.status === 'scheduled'
+                                  ? `Agendado: ${periodNoticeEval.startShortLabel} → ${periodNoticeEval.endShortLabel}`
+                                  : 'Programar recesso, férias ou feriado com despausa automática'}
+                            </div>
+                          </div>
+                        </button>
+
                         {/* Mapa Mental & Guia de Novidades */}
                         <button
                           type="button"
@@ -11779,6 +11865,25 @@ export default function ChatDashboard() {
                           <span>Fixar Cardápio 30 Dias</span>
                         </button>
                       )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileHeaderMenuOpen(false);
+                          window.dispatchEvent(new CustomEvent('open-ai-period-notice-modal'));
+                        }}
+                        className="flex items-center justify-between gap-2 px-3 py-2.5 bg-amber-50 text-amber-800 dark:bg-amber-500/10 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/20 rounded-xl transition-all text-sm font-semibold border border-amber-200 dark:border-amber-500/20 w-full shadow-sm active:scale-95"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <CalendarClock size={15} className="shrink-0" />
+                          <span className="truncate">🏖️ Recado / Recesso da IA</span>
+                        </div>
+                        {periodNoticeEval.status === 'active' && (
+                          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-500/20 text-amber-800 dark:text-amber-200 shrink-0">
+                            ATIVO
+                          </span>
+                        )}
+                      </button>
 
                       <button
                         type="button"

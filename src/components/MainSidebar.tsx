@@ -91,7 +91,12 @@ import { AgentSettingsModal } from './AgentSettingsModal';
 import { CreateInboxModal } from './modals/CreateInboxModal';
 import { ManageGroupsModal } from './modals/ManageGroupsModal';
 import { AiDiagnosticsModal } from './modals/AiDiagnosticsModal';
+import { AiPeriodNoticeModal } from './modals/AiPeriodNoticeModal';
 import { InboxDeepAnalysisModal } from './modals/InboxDeepAnalysisModal';
+import {
+  evaluateAiPeriodNotice,
+  formatPeriodNoticeReturnLabel
+} from '../utils/aiPeriodNotice';
 
 const SidebarContext = React.createContext<{ onClose?: () => void }>({});
 
@@ -338,6 +343,42 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
   const setGlobalAiEnabled = useChatStore(state => state.setGlobalAiEnabled);
   const globalAiAuditInfo = useChatStore(state => state.globalAiAuditInfo);
   const setGlobalAiAuditInfo = useChatStore(state => state.setGlobalAiAuditInfo);
+  const [showAiPeriodNoticeModal, setShowAiPeriodNoticeModal] = useState(false);
+  const [periodNoticeNowMs, setPeriodNoticeNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const handleOpenPeriodNotice = () => {
+      setPeriodNoticeNowMs(Date.now());
+      setShowAiPeriodNoticeModal(true);
+    };
+    window.addEventListener('open-ai-period-notice-modal', handleOpenPeriodNotice);
+    return () => {
+      window.removeEventListener('open-ai-period-notice-modal', handleOpenPeriodNotice);
+    };
+  }, []);
+
+  useEffect(() => {
+    const refreshClock = () => setPeriodNoticeNowMs(Date.now());
+    const interval = window.setInterval(refreshClock, 30_000);
+    window.addEventListener('focus', refreshClock);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refreshClock);
+    };
+  }, []);
+
+  const periodNoticeEval = useMemo(
+    () =>
+      evaluateAiPeriodNotice(
+        tenantInfo?.settings?.ai_period_notice ?? currentCompanyContext?.settings?.ai_period_notice,
+        periodNoticeNowMs
+      ),
+    [
+      tenantInfo?.settings?.ai_period_notice,
+      currentCompanyContext?.settings?.ai_period_notice,
+      periodNoticeNowMs
+    ]
+  );
   const toggleGlobalAi = useChatStore(state => state.toggleGlobalAi);
   const toggleInboxAi = useChatStore(state => state.toggleInboxAi);
   const clearInboxSandboxFilter = useChatStore(state => state.clearInboxSandboxFilter);
@@ -1087,72 +1128,165 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
         
 
 
-        {/* Switch Robo I.A Global */}
+        {/* Switch Robo I.A Global + Recado por Período / Recesso */}
         <div className="px-3 pb-3">
            <div className={cn(
-             "flex items-center bg-gray-200/50 dark:bg-[#202c33] rounded-lg border border-gray-250 dark:border-[#2a3942]/50 hover:border-[#00a884]/30 transition-all overflow-hidden",
-             "px-3 py-2 justify-between gap-2",
-             "group-[.is-minimized]/sidebar:justify-center group-[.is-minimized]/sidebar:px-0",
-             "group-hover/sidebar:!justify-between group-hover/sidebar:!px-3"
+             "flex flex-col bg-gray-200/50 dark:bg-[#202c33] rounded-lg border transition-all overflow-hidden",
+             periodNoticeEval.status === 'active'
+               ? "border-amber-500/45 dark:border-amber-500/40 shadow-[0_0_14px_rgba(245,158,11,0.12)]"
+               : periodNoticeEval.status === 'scheduled'
+                 ? "border-indigo-500/35 dark:border-indigo-500/35"
+                 : "border-gray-250 dark:border-[#2a3942]/50 hover:border-[#00a884]/30"
            )}>
-             <div className="flex items-center gap-2 min-w-0 flex-1">
-               <div className={cn("p-1.5 rounded-md transition-colors shrink-0", globalAiEnabled ? "bg-[#00a884]/20" : "bg-gray-200 dark:bg-[#2a3942]")}>
-                 {isAiValidating ? (
-                   <RefreshCw size={14} className="animate-spin text-[#00a884]" />
-                 ) : (
-                   <Bot size={14} className={globalAiEnabled ? "text-[#00a884]" : "text-[#8696a0]"} />
-                 )}
-               </div>
-               <div className={cn(
-                 "flex flex-col min-w-0 flex-1 transition-all duration-200", 
-                 "group-[.is-minimized]/sidebar:opacity-0 group-[.is-minimized]/sidebar:w-0 group-[.is-minimized]/sidebar:overflow-hidden",
-                 "group-hover/sidebar:!opacity-100 group-hover/sidebar:!w-auto"
-               )}>
-                 <div className="flex items-center gap-1.5">
-                   <span className="text-[13px] font-semibold text-[#111b21] dark:text-[#d1d7db] leading-tight whitespace-nowrap">
-                     Robô I.A
-                   </span>
-                   <button
-                     type="button"
+             <div className={cn(
+               "flex items-center px-3 py-2 justify-between gap-2",
+               "group-[.is-minimized]/sidebar:justify-center group-[.is-minimized]/sidebar:px-0",
+               "group-hover/sidebar:!justify-between group-hover/sidebar:!px-3"
+             )}>
+               <div className="flex items-center gap-2 min-w-0 flex-1">
+                 <div
+                   onClick={() => {
+                     if (periodNoticeEval.status === 'active' || periodNoticeEval.status === 'scheduled') {
+                       setShowAiPeriodNoticeModal(true);
+                     }
+                   }}
+                   className={cn(
+                     "relative p-1.5 rounded-md transition-colors shrink-0",
+                     globalAiEnabled ? "bg-[#00a884]/20" : "bg-gray-200 dark:bg-[#2a3942]",
+                     (periodNoticeEval.status === 'active' || periodNoticeEval.status === 'scheduled') && "cursor-pointer"
+                   )}
+                   title={
+                     periodNoticeEval.status === 'active'
+                       ? `Em Recesso até ${periodNoticeEval.shortReturnLabel} (clique para configurar)`
+                       : periodNoticeEval.status === 'scheduled'
+                         ? `Recado agendado (${periodNoticeEval.startShortLabel})`
+                         : undefined
+                   }
+                 >
+                   {isAiValidating ? (
+                     <RefreshCw size={14} className="animate-spin text-[#00a884]" />
+                   ) : (
+                     <Bot size={14} className={globalAiEnabled ? "text-[#00a884]" : "text-[#8696a0]"} />
+                   )}
+                   {periodNoticeEval.status === 'active' && (
+                     <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+                       <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75" />
+                       <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-500 ring-1 ring-white dark:ring-[#202c33]" />
+                     </span>
+                   )}
+                   {periodNoticeEval.status === 'scheduled' && (
+                     <span className="absolute -top-1 -right-1 h-2 w-2 rounded-full bg-indigo-500 ring-1 ring-white dark:ring-[#202c33]" />
+                   )}
+                 </div>
+                 <div className={cn(
+                   "flex flex-col min-w-0 flex-1 transition-all duration-200", 
+                   "group-[.is-minimized]/sidebar:opacity-0 group-[.is-minimized]/sidebar:w-0 group-[.is-minimized]/sidebar:overflow-hidden",
+                   "group-hover/sidebar:!opacity-100 group-hover/sidebar:!w-auto"
+                 )}>
+                   <div className="flex items-center gap-1.5">
+                     <span className="text-[13px] font-semibold text-[#111b21] dark:text-[#d1d7db] leading-tight whitespace-nowrap">
+                       Robô I.A
+                     </span>
+                     <button
+                       type="button"
+                       onClick={(e) => {
+                         e.stopPropagation();
+                         setShowAiAuditModal(true);
+                       }}
+                       className="text-[#8696a0] hover:text-[#00a884] transition-colors p-0.5 rounded focus:outline-none"
+                       title="Ver auditoria e diagnóstico operacional do Robô"
+                     >
+                       <Info size={11} />
+                     </button>
+                   </div>
+                   <div 
                      onClick={(e) => {
                        e.stopPropagation();
                        setShowAiAuditModal(true);
                      }}
-                     className="text-[#8696a0] hover:text-[#00a884] transition-colors p-0.5 rounded focus:outline-none"
-                     title="Ver auditoria e diagnóstico operacional do Robô"
+                     className={cn(
+                       "text-[9.5px] leading-tight font-medium tracking-tight truncate transition-colors mt-0.5 cursor-pointer hover:underline",
+                       isAiValidating ? "text-[#00a884] animate-pulse font-semibold" : globalAiEnabled ? "text-[#00a884] dark:text-[#00a884]" : "text-amber-600 dark:text-amber-400"
+                     )}
+                     title={isAiValidating ? 'Validando prontidão e componentes do Robô...' : auditDataFormatted.fullText}
                    >
-                     <Info size={11} />
-                   </button>
-                 </div>
-                 <div 
-                   onClick={(e) => {
-                     e.stopPropagation();
-                     setShowAiAuditModal(true);
-                   }}
-                   className={cn(
-                     "text-[9.5px] leading-tight font-medium tracking-tight truncate transition-colors mt-0.5 cursor-pointer hover:underline",
-                     isAiValidating ? "text-[#00a884] animate-pulse font-semibold" : globalAiEnabled ? "text-[#00a884] dark:text-[#00a884]" : "text-amber-600 dark:text-amber-400"
-                   )}
-                   title={isAiValidating ? 'Validando prontidão e componentes do Robô...' : auditDataFormatted.fullText}
-                 >
-                   {isAiValidating ? 'Validando prontidão...' : auditDataFormatted.compact}
+                     {isAiValidating ? 'Validando prontidão...' : auditDataFormatted.compact}
+                   </div>
                  </div>
                </div>
+               <label className={cn(
+                 "relative inline-flex items-center cursor-pointer transition-all duration-200 shrink-0", 
+                 "group-[.is-minimized]/sidebar:opacity-0 group-[.is-minimized]/sidebar:w-0 group-[.is-minimized]/sidebar:overflow-hidden group-[.is-minimized]/sidebar:pointer-events-none",
+                 "group-hover/sidebar:!opacity-100 group-hover/sidebar:!w-[32px] group-hover/sidebar:!pointer-events-auto"
+               )}>
+                 <input 
+                   type="checkbox" 
+                   className="sr-only peer" 
+                   checked={globalAiEnabled} 
+                   disabled={isAiValidating}
+                   onChange={handleToggleGlobalAi}
+                 />
+                 <div className="w-8 h-4 bg-[#3b4a54] peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-[16px] peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-[#8696a0] peer-checked:after:bg-white after:border-transparent after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-[#00a884]"></div>
+               </label>
              </div>
-             <label className={cn(
-               "relative inline-flex items-center cursor-pointer transition-all duration-200 shrink-0", 
-               "group-[.is-minimized]/sidebar:opacity-0 group-[.is-minimized]/sidebar:w-0 group-[.is-minimized]/sidebar:overflow-hidden group-[.is-minimized]/sidebar:pointer-events-none",
-               "group-hover/sidebar:!opacity-100 group-hover/sidebar:!w-[32px] group-hover/sidebar:!pointer-events-auto"
+
+             {/* Pill / Gatilho 1-Clique: Recado por Período / Recesso (auto-flip a cada 30s) */}
+             <div className={cn(
+               "px-2 pb-2 transition-all duration-200",
+               "group-[.is-minimized]/sidebar:hidden group-hover/sidebar:!block"
              )}>
-               <input 
-                 type="checkbox" 
-                 className="sr-only peer" 
-                 checked={globalAiEnabled} 
-                 disabled={isAiValidating}
-                 onChange={handleToggleGlobalAi}
-               />
-               <div className="w-8 h-4 bg-[#3b4a54] peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-[16px] peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-[#8696a0] peer-checked:after:bg-white after:border-transparent after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-[#00a884]"></div>
-             </label>
+               {periodNoticeEval.status === 'active' ? (
+                 <button
+                   type="button"
+                   onClick={(e) => {
+                     e.stopPropagation();
+                     setShowAiPeriodNoticeModal(true);
+                   }}
+                   title="Clique para editar ou encerrar o Recado por Período da IA"
+                   className="w-full flex flex-col items-start gap-0.5 rounded-md border border-amber-500/40 bg-gradient-to-r from-amber-500/15 via-violet-500/10 to-amber-500/15 hover:from-amber-500/25 hover:to-violet-500/20 px-2.5 py-1.5 text-left transition-all active:scale-[0.98] cursor-pointer"
+                 >
+                   <div className="w-full flex items-center justify-between gap-1.5">
+                     <span className="text-[11px] font-extrabold text-amber-800 dark:text-amber-300 truncate">
+                       🏖️ Em Recesso até {periodNoticeEval.shortReturnLabel}
+                     </span>
+                     <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                   </div>
+                   <span className="text-[9.5px] font-semibold text-slate-600 dark:text-[#aebac1] truncate w-full">
+                     IA conversando • Despausa automática
+                   </span>
+                 </button>
+               ) : periodNoticeEval.status === 'scheduled' ? (
+                 <button
+                   type="button"
+                   onClick={(e) => {
+                     e.stopPropagation();
+                     setShowAiPeriodNoticeModal(true);
+                   }}
+                   title={`Inicia em ${periodNoticeEval.startShortLabel} até ${periodNoticeEval.endShortLabel}`}
+                   className="w-full flex items-center justify-between gap-1.5 rounded-md border border-indigo-500/35 bg-indigo-500/10 hover:bg-indigo-500/20 px-2.5 py-1.5 text-left transition-all active:scale-[0.98] cursor-pointer"
+                 >
+                   <span className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 truncate">
+                     🗓️ Recado agendado ({formatPeriodNoticeReturnLabel(periodNoticeEval.config.start_at, { dateOnly: true })})
+                   </span>
+                   <ChevronRight size={12} className="text-indigo-500 shrink-0" />
+                 </button>
+               ) : (
+                 <button
+                   type="button"
+                   onClick={(e) => {
+                     e.stopPropagation();
+                     setShowAiPeriodNoticeModal(true);
+                   }}
+                   title="Programar aviso de recesso, férias ou feriado com despausa automática"
+                   className="w-full flex items-center justify-between gap-1.5 rounded-md border border-gray-300/70 dark:border-[#2a3942]/80 bg-white/60 dark:bg-[#111b21]/55 hover:bg-white dark:hover:bg-[#111b21] hover:border-amber-500/40 px-2.5 py-1 text-left transition-all active:scale-[0.98] cursor-pointer group/recess"
+                 >
+                   <span className="text-[10.5px] font-semibold text-[#54656f] dark:text-[#aebac1] group-hover/recess:text-[#111b21] dark:group-hover/recess:text-white truncate">
+                     🏖️ Recado por Período / Recesso
+                   </span>
+                   <ChevronRight size={11} className="text-[#8696a0] group-hover/recess:text-amber-500 shrink-0 transition-colors" />
+                 </button>
+               )}
+             </div>
            </div>
         </div>
 
@@ -2282,6 +2416,19 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
         onRecheck={(newReport) => {}}
         onToggleAi={(st) => toggleGlobalAi(st)}
         globalAiEnabled={globalAiEnabled}
+      />
+
+      {/* Modal Global de Recado / Pausa Programada por Período da IA */}
+      <AiPeriodNoticeModal
+        isOpen={showAiPeriodNoticeModal}
+        onClose={() => setShowAiPeriodNoticeModal(false)}
+        tenantId={tenantId}
+        fallbackSettings={currentCompanyContext?.settings || null}
+        onSaved={(confirmedSettings) => {
+          setCurrentCompanyContext((prev: any) =>
+            prev ? { ...prev, settings: confirmedSettings } : prev
+          );
+        }}
       />
       </div>
     </SidebarContext.Provider>

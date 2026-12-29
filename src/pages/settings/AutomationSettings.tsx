@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { supabase } from '../../services/supabase';
 import { useChatStore } from '../../store/chatStore';
 import { 
@@ -10,9 +10,17 @@ import {
   X, 
   AlertCircle,
   PlaySquare,
-  MessageSquareOff
+  MessageSquareOff,
+  CalendarClock,
+  Clock,
+  ShieldAlert,
+  Sparkles
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
+import {
+  evaluateAiPeriodNotice,
+  formatPeriodNoticeReturnLabel
+} from '../../utils/aiPeriodNotice';
 
 interface AutomationRule {
   id: string;
@@ -35,8 +43,49 @@ export default function AutomationSettings() {
     is_active: true
   });
 
-  const storeTenantId = useChatStore(state => state.tenantInfo?.id);
+  const tenantInfo = useChatStore(state => state.tenantInfo);
+  const storeTenantId = tenantInfo?.id;
   const tenantId = storeTenantId || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
+  const [fallbackCompanySettings, setFallbackCompanySettings] = useState<Record<string, any> | null>(null);
+  const [periodNowMs, setPeriodNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const tick = () => setPeriodNowMs(Date.now());
+    const interval = window.setInterval(tick, 30_000);
+    window.addEventListener('focus', tick);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', tick);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!tenantId || tenantInfo?.settings) return;
+    let active = true;
+    supabase
+      .from('companies')
+      .select('id, settings')
+      .eq('id', tenantId)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (active && data?.settings && typeof data.settings === 'object') {
+          setFallbackCompanySettings(data.settings);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [tenantId, tenantInfo?.settings]);
+
+  const periodNoticeEval = useMemo(
+    () =>
+      evaluateAiPeriodNotice(
+        tenantInfo?.settings?.ai_period_notice ?? fallbackCompanySettings?.ai_period_notice,
+        periodNowMs
+      ),
+    [tenantInfo?.settings?.ai_period_notice, fallbackCompanySettings?.ai_period_notice, periodNowMs]
+  );
 
   useEffect(() => {
     if (tenantId) {
@@ -191,6 +240,107 @@ export default function AutomationSettings() {
             <Plus size={18} />
             Nova Automação
           </button>
+        </div>
+
+        {/* Card Resumo: Recado / Pausa Programada por Período da IA */}
+        <div
+          className={cn(
+            'mb-6 rounded-2xl border p-5 sm:p-6 backdrop-blur-sm transition-all animate-in fade-in slide-in-from-bottom-5 duration-500',
+            periodNoticeEval.status === 'active'
+              ? 'bg-gradient-to-r from-amber-500/15 via-[#182229]/90 to-violet-500/15 border-amber-500/40 shadow-[0_10px_30px_rgba(245,158,11,0.12)]'
+              : periodNoticeEval.status === 'scheduled'
+                ? 'bg-gradient-to-r from-indigo-500/15 via-[#182229]/90 to-purple-500/10 border-indigo-500/35'
+                : 'bg-[#182229]/75 border-[#2a3942] hover:border-amber-500/30'
+          )}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3.5 min-w-0 flex-1">
+              <div className="w-11 h-11 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0 text-amber-400">
+                <CalendarClock size={22} />
+              </div>
+
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base sm:text-lg font-bold text-white tracking-tight">
+                    🏖️ Recado / Pausa Programada por Período da IA
+                  </h2>
+                  {periodNoticeEval.status === 'active' ? (
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 px-2.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-emerald-300">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                      ATIVO AGORA
+                    </span>
+                  ) : periodNoticeEval.status === 'scheduled' ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/20 border border-indigo-500/40 px-2.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-indigo-300">
+                      <Clock size={10} />
+                      AGENDADO
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center rounded-full bg-white/10 border border-white/10 px-2.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-slate-300">
+                      DESATIVADO
+                    </span>
+                  )}
+                </div>
+
+                {periodNoticeEval.status === 'active' ? (
+                  <p className="text-xs sm:text-sm text-amber-100/95 font-medium leading-relaxed">
+                    <strong>{periodNoticeEval.config.title || 'Recesso Ativo'}</strong> • Despausa automática programada para{' '}
+                    <span className="text-amber-300 font-bold">{periodNoticeEval.returnLabel}</span>.
+                  </p>
+                ) : periodNoticeEval.status === 'scheduled' ? (
+                  <p className="text-xs sm:text-sm text-indigo-100/95 font-medium leading-relaxed">
+                    <strong>{periodNoticeEval.config.title || 'Recado Agendado'}</strong> • Inicia em{' '}
+                    <span className="text-indigo-300 font-bold">{periodNoticeEval.startShortLabel}</span> e encerra automaticamente em{' '}
+                    <span className="text-indigo-300 font-bold">{periodNoticeEval.endShortLabel}</span>.
+                  </p>
+                ) : periodNoticeEval.config.auto_unpaused_at ? (
+                  <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                    ✅ Último período encerrado automaticamente em{' '}
+                    <strong className="text-emerald-300">
+                      {formatPeriodNoticeReturnLabel(periodNoticeEval.config.auto_unpaused_at)}
+                    </strong>
+                    . Programe novos recessos, férias ou feriados em 1 clique.
+                  </p>
+                ) : (
+                  <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                    Programe avisos de recesso (ex: retorno 04/01), férias ou feriados com pausa temporária de pedidos, IA conversando de forma inteligente e despausa automática na hora exata.
+                  </p>
+                )}
+
+                {(periodNoticeEval.status === 'active' || periodNoticeEval.status === 'scheduled') && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {periodNoticeEval.config.block_orders && (
+                      <span className="inline-flex items-center gap-1 rounded-lg bg-amber-500/15 border border-amber-500/25 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
+                        <ShieldAlert size={11} />
+                        Novos pedidos pausados no período
+                      </span>
+                    )}
+                    {periodNoticeEval.config.keep_contextual_ai && (
+                      <span className="inline-flex items-center gap-1 rounded-lg bg-violet-500/15 border border-violet-500/25 px-2 py-0.5 text-[11px] font-semibold text-violet-300">
+                        <Sparkles size={11} />
+                        IA contextual ativa (tira dúvidas sem repetir texto)
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                window.dispatchEvent(new CustomEvent('open-ai-period-notice-modal'))
+              }
+              className={cn(
+                'px-4 py-2.5 rounded-xl font-semibold text-xs sm:text-sm transition-all flex items-center justify-center gap-2 shrink-0 active:scale-95 cursor-pointer',
+                periodNoticeEval.status === 'active'
+                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-lg shadow-amber-500/20'
+                  : 'bg-[#202c33] hover:bg-[#2a3942] border border-amber-500/35 text-amber-300 hover:text-amber-200'
+              )}
+            >
+              <CalendarClock size={16} />
+              <span>Configurar Recado por Período</span>
+            </button>
+          </div>
         </div>
 
         {/* Dashboard/List */}
