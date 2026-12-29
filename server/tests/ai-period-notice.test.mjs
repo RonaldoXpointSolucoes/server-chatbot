@@ -983,7 +983,12 @@ test('6. Supressão de ClosingSoonNudgeManager, OrderConfirmationFollowUpManager
 
   // 6B. ClosingSoonNudgeManager descarta candidato pré-registrado sem enviar mensagem de "última chamada"
   let nudgeSent = false;
+  const { db: nudgeDb } = createFakeTenantDb({ companySettings });
   const nudgeMgr = new ClosingSoonNudgeManager({
+    env: { IS_LOCAL_DEV: 'false', DISABLE_AUTO_START_SESSIONS: 'false' },
+    supabase: nudgeDb,
+    isInstanceAllowedForNodeFn: () => true,
+    hasActiveSessionLeaseFn: async () => true,
     sendNudgeFn: async () => {
       nudgeSent = true;
       return { sent: true };
@@ -1279,4 +1284,268 @@ test('7. SnoozeManager auto-unpause em <= 30s após end_at + invalidação de ca
   assert.equal(putBody.settings.ai_period_notice.title, 'Feriado Municipal');
   assert.equal(invalidatedTicketTenant, 'tenant-expired');
   assert.equal(fakeEventProcessorClass.tenantAiConfigCache.has('tenant-expired'), false);
+});
+
+test('8. Cross-Stack E2E Contract Parity: Frontend aiPeriodNotice.ts (recesso 04/01/2027) -> PUT /settings & DB -> Backend Evaluator + Order Firewall + Sovereign Prompt -> SnoozeManager Auto-Unpause -> Frontend Re-Hydration', async (t) => {
+  resetGastrofoodFirewallStateForTests();
+  const frontendMod = await import('../../src/utils/aiPeriodNotice.ts');
+
+  // 8A. Gera rascunho oficial do Frontend ("Recesso" com retorno em 04/01/2027 às 11:00 -03:00)
+  const operatorOpenModalNowMs = Date.parse('2026-12-28T21:15:00-03:00');
+  const frontendDraft = frontendMod.buildPresetPeriodNoticeDraft('recesso', null, operatorOpenModalNowMs);
+
+  // Simula operador agendando início em 31/12/2026 18:00 e retorno em 04/01/2027 11:00 no <input type="datetime-local" />
+  const modalPayload = {
+    enabled: Boolean(frontendDraft.enabled),
+    preset: frontendDraft.preset,
+    title: frontendDraft.title.trim(),
+    start_at: frontendMod.saoPauloDatetimeLocalInputToIso('2026-12-31T18:00'),
+    end_at: frontendMod.saoPauloDatetimeLocalInputToIso(
+      frontendMod.isoToSaoPauloDatetimeLocalInput(frontendDraft.end_at)
+    ),
+    message: frontendDraft.message.trim(),
+    block_orders: Boolean(frontendDraft.block_orders),
+    keep_contextual_ai: Boolean(frontendDraft.keep_contextual_ai),
+    updated_by: 'Ronaldo Clemente',
+    updated_at: new Date(operatorOpenModalNowMs).toISOString(),
+    auto_unpaused_at: null
+  };
+
+  assert.deepEqual(
+    Object.keys(modalPayload).sort(),
+    [
+      'auto_unpaused_at',
+      'block_orders',
+      'enabled',
+      'end_at',
+      'keep_contextual_ai',
+      'message',
+      'preset',
+      'start_at',
+      'title',
+      'updated_at',
+      'updated_by'
+    ]
+  );
+  assert.equal(modalPayload.start_at, '2026-12-31T18:00:00-03:00');
+  assert.equal(modalPayload.end_at, '2027-01-04T11:00:00-03:00');
+  assert.equal(frontendMod.validateAiPeriodNoticeConfig(modalPayload, operatorOpenModalNowMs).valid, true);
+
+  // 8B. Persiste via PUT /api/v1/companies/:id/settings (mesmo fallback de persistCompanySettingsPatch)
+  // preservando chaves concorrentes em companies.settings
+  const prevMasterSecret = process.env.INTERNAL_MASTER_API_KEY;
+  process.env.INTERNAL_MASTER_API_KEY = 'test-cross-stack-period-notice';
+  t.after(() => {
+    if (prevMasterSecret === undefined) delete process.env.INTERNAL_MASTER_API_KEY;
+    else process.env.INTERNAL_MASTER_API_KEY = prevMasterSecret;
+    resetGastrofoodFirewallStateForTests();
+  });
+
+  const sharedCompaniesDb = new Map([
+    [
+      TENANT_ID,
+      {
+        id: TENANT_ID,
+        name: 'Burguer Plus',
+        settings: {
+          gfood_store_id: STORE_ID,
+          inbox_ai_overrides: { [INSTANCE_ID]: true },
+          ticket_auto_resolve: { enabled: true, timeout_minutes: 15 }
+        }
+      }
+    ]
+  ]);
+
+  const sharedSupabase = {
+    from(table) {
+      if (table === 'tenants') {
+        return {
+          upsert: async () => ({ data: null, error: null }),
+          select() {
+            return this;
+          },
+          eq() {
+            return this;
+          },
+          maybeSingle: async () => ({ data: { id: TENANT_ID }, error: null })
+        };
+      }
+      assert.equal(table, 'companies');
+      let targetId = null;
+      let pendingUpdate = null;
+      const chain = {
+        select() {
+          return chain;
+        },
+        contains() {
+          const rows = [...sharedCompaniesDb.values()]
+            .filter((r) => r.settings?.ai_period_notice?.enabled === true)
+            .map((r) => structuredClone(r));
+          return Promise.resolve({ data: rows, error: null });
+        },
+        update(patch) {
+          pendingUpdate = patch;
+          return chain;
+        },
+        eq(col, val) {
+          if (col === 'id') targetId = val;
+          if (pendingUpdate && targetId && sharedCompaniesDb.has(targetId)) {
+            const cur = sharedCompaniesDb.get(targetId);
+            sharedCompaniesDb.set(targetId, { ...cur, ...structuredClone(pendingUpdate) });
+          }
+          return chain;
+        },
+        maybeSingle: async () => {
+          const row = targetId ? sharedCompaniesDb.get(targetId) : null;
+          return { data: row ? structuredClone(row) : null, error: null };
+        }
+      };
+      return chain;
+    }
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createCompanyAndCardapioRouter({ supabaseClient: sharedSupabase }));
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const saveResp = await fetch(`${baseUrl}/api/v1/companies/${TENANT_ID}/settings`, {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': 'test-cross-stack-period-notice'
+    },
+    body: JSON.stringify({ settings: { ai_period_notice: modalPayload } })
+  });
+  assert.equal(saveResp.status, 200);
+  const saveBody = await saveResp.json();
+  assert.equal(saveBody.ok, true);
+  assert.deepEqual(saveBody.settings.ticket_auto_resolve, { enabled: true, timeout_minutes: 15 });
+  assert.deepEqual(saveBody.settings.inbox_ai_overrides, { [INSTANCE_ID]: true });
+
+  const persistedNotice = sharedCompaniesDb.get(TENANT_ID).settings.ai_period_notice;
+  assert.deepEqual(persistedNotice, modalPayload);
+
+  // 8C. Matriz 100% de Paridade Frontend <-> Backend em scheduled, active, expired e disabled
+  const timelineProbes = [
+    { label: 'scheduled (before start)', ms: Date.parse('2026-12-31T17:59:59.999-03:00'), expected: 'scheduled' },
+    { label: 'active (exact start)', ms: Date.parse('2026-12-31T18:00:00-03:00'), expected: 'active' },
+    { label: 'active (New Year mid-recess)', ms: Date.parse('2027-01-02T20:00:00-03:00'), expected: 'active' },
+    { label: 'active (1ms before end)', ms: Date.parse('2027-01-04T10:59:59.999-03:00'), expected: 'active' },
+    { label: 'expired (exact end_at 04/01/2027 11:00)', ms: Date.parse('2027-01-04T11:00:00-03:00'), expected: 'expired' }
+  ];
+
+  for (const probe of timelineProbes) {
+    const feEval = frontendMod.evaluateAiPeriodNotice(persistedNotice, probe.ms);
+    const beEval = evaluateAiPeriodNotice(persistedNotice, probe.ms);
+
+    assert.equal(feEval.status, probe.expected, `FE status mismatch on ${probe.label}`);
+    assert.equal(beEval.status, probe.expected, `BE status mismatch on ${probe.label}`);
+    assert.equal(feEval.isActive, beEval.isActive, `isActive parity mismatch on ${probe.label}`);
+    assert.equal(feEval.isScheduled, beEval.isScheduled, `isScheduled parity mismatch on ${probe.label}`);
+    assert.equal(feEval.isExpired, beEval.isExpired, `isExpired parity mismatch on ${probe.label}`);
+    assert.equal(feEval.startMs, beEval.startMs, `startMs parity mismatch on ${probe.label}`);
+    assert.equal(feEval.endMs, beEval.endMs, `endMs parity mismatch on ${probe.label}`);
+    assert.equal(feEval.returnLabel, '04/01/2027 às 11:00');
+    assert.equal(beEval.formattedEndBr, '04/01/2027 às 11:00');
+    assert.equal(feEval.endShortLabel, beEval.shortEndBr);
+  }
+
+  // Casos de borda / disabled devem concordar 100% entre Frontend e Backend
+  const disabledEdgePayloads = [
+    { ...persistedNotice, enabled: false },
+    { ...persistedNotice, enabled: 'false' },
+    { ...persistedNotice, message: '   ' },
+    { ...persistedNotice, start_at: '' },
+    { ...persistedNotice, start_at: '2027-01-05T12:00:00-03:00' },
+    { ...persistedNotice, end_at: '2027-02-29T11:00:00-03:00' } // 2027 não é bissexto
+  ];
+  const midRecessMs = Date.parse('2027-01-02T20:00:00-03:00');
+  for (const edgeCfg of disabledEdgePayloads) {
+    const feEdge = frontendMod.evaluateAiPeriodNotice(edgeCfg, midRecessMs);
+    const beEdge = evaluateAiPeriodNotice(edgeCfg, midRecessMs);
+    assert.equal(feEdge.status, 'disabled');
+    assert.equal(beEdge.status, 'disabled');
+    assert.equal(feEdge.isActive, false);
+    assert.equal(beEdge.isActive, false);
+  }
+
+  // Date-only "YYYY-MM-DD" também concorda entre Frontend e Backend em America/Sao_Paulo (-03:00)
+  const dateOnlyCfg = {
+    ...persistedNotice,
+    start_at: '2026-12-31',
+    end_at: '2027-01-04'
+  };
+  const feDateOnly = frontendMod.evaluateAiPeriodNotice(dateOnlyCfg, midRecessMs);
+  const beDateOnly = evaluateAiPeriodNotice(dateOnlyCfg, midRecessMs);
+  assert.equal(feDateOnly.status, 'active');
+  assert.equal(beDateOnly.status, 'active');
+  assert.equal(feDateOnly.startMs, beDateOnly.startMs);
+  assert.equal(feDateOnly.endMs, beDateOnly.endMs);
+
+  // 8D. Backend Firewall + Sovereign Prompt consumindo exatamente o payload gravado pelo Frontend
+  const activeRuntimePayload = {
+    ...persistedNotice,
+    start_at: '2026-01-01T00:00:00-03:00',
+    end_at: '2099-01-04T11:00:00-03:00'
+  };
+  const fwOutcome = await enforceGastrofoodPreOrderFirewall({
+    tenantId: TENANT_ID,
+    conversationId: CONV_ID,
+    companySettings: {
+      ...sharedCompaniesDb.get(TENANT_ID).settings,
+      ai_period_notice: activeRuntimePayload
+    },
+    contactInfo: { phone: '5511975960999' },
+    finalPayload: { jsOrder: { fkStore: STORE_ID, items: [{ code: '101', amount: 1, price: 34.9 }] } },
+    skipStoreOpenCheck: true,
+    skipAvailabilityCheck: true
+  });
+  assert.equal(fwOutcome.action, 'block');
+  assert.equal(fwOutcome.reason, 'period_notice_active');
+  assert.equal(fwOutcome.toolResult.proxima_abertura, '04/01/2099 às 11:00');
+  assert.equal(fwOutcome.toolResult.mensagem_loja, modalPayload.message);
+
+  const beActiveEval = evaluateAiPeriodNotice(persistedNotice, midRecessMs);
+  const sovereignPrompt = buildAiPeriodNoticeSovereignPrompt({
+    periodNotice: beActiveEval,
+    alreadyAnnouncedInSession: false
+  });
+  assert.match(sovereignPrompt, /04\/01\/2027 às 11:00/);
+  assert.ok(sovereignPrompt.includes(modalPayload.message));
+
+  // 8E. SnoozeManager auto-unpause em 04/01/2027 11:00:05-03:00 -> re-hidratação no Frontend
+  const snoozeMgr = new SnoozeManager({ supabase: sharedSupabase });
+  const autoUnpauseWallClock = '2027-01-04T11:00:05-03:00';
+  const sweepOutcome = await snoozeMgr.checkExpiredCompanyPeriodNotices(autoUnpauseWallClock);
+  assert.equal(sweepOutcome.checked, 1);
+  assert.equal(sweepOutcome.expired, 1);
+
+  const dbAfterAutoUnpause = sharedCompaniesDb.get(TENANT_ID).settings.ai_period_notice;
+  assert.equal(dbAfterAutoUnpause.enabled, false);
+  assert.equal(dbAfterAutoUnpause.auto_unpaused_at, new Date(autoUnpauseWallClock).toISOString());
+  assert.equal(dbAfterAutoUnpause.updated_by, 'Ronaldo Clemente');
+
+  const feAfterAutoUnpause = frontendMod.evaluateAiPeriodNotice(
+    dbAfterAutoUnpause,
+    Date.parse(autoUnpauseWallClock)
+  );
+  const beAfterAutoUnpause = evaluateAiPeriodNotice(
+    dbAfterAutoUnpause,
+    Date.parse(autoUnpauseWallClock)
+  );
+  assert.equal(feAfterAutoUnpause.status, 'disabled');
+  assert.equal(beAfterAutoUnpause.status, 'disabled');
+  assert.equal(feAfterAutoUnpause.isActive, false);
+  assert.equal(beAfterAutoUnpause.isActive, false);
+  assert.equal(
+    frontendMod.formatPeriodNoticeReturnLabel(feAfterAutoUnpause.config.auto_unpaused_at),
+    '04/01/2027 às 11:00'
+  );
 });

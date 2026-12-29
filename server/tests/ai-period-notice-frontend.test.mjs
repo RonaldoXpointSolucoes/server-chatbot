@@ -122,7 +122,7 @@ test('normalizeAiPeriodNoticeConfig safely handles non-string corrupt payloads w
     auto_unpaused_at: []
   });
 
-  assert.equal(noisy.enabled, true);
+  assert.equal(noisy.enabled, false);
   assert.equal(noisy.preset, 'recesso');
   assert.equal(noisy.title, '');
   assert.equal(noisy.start_at, '');
@@ -200,13 +200,27 @@ test('evaluateAiPeriodNotice transitions deterministically from scheduled -> act
   assert.equal(disabledEval.status, 'disabled');
   assert.equal(disabledEval.isActive, false);
 
-  // 6. Corrupt / inverted dates -> disabled
+  // 6. Corrupt / inverted dates or empty message -> disabled (exact Backend parity)
   const invertedEval = evaluateAiPeriodNotice(
     { ...cfg, start_at: '2027-01-05T11:00:00-03:00', end_at: '2027-01-04T11:00:00-03:00' },
     Date.parse('2027-01-02T12:00:00-03:00')
   );
   assert.equal(invertedEval.status, 'disabled');
   assert.equal(invertedEval.isActive, false);
+
+  const emptyMessageEval = evaluateAiPeriodNotice(
+    { ...cfg, message: '   ' },
+    Date.parse('2027-01-02T12:00:00-03:00')
+  );
+  assert.equal(emptyMessageEval.status, 'disabled');
+  assert.equal(emptyMessageEval.isActive, false);
+
+  const stringFalseEnabledEval = evaluateAiPeriodNotice(
+    { ...cfg, enabled: 'false' },
+    Date.parse('2027-01-02T12:00:00-03:00')
+  );
+  assert.equal(stringFalseEnabledEval.status, 'disabled');
+  assert.equal(stringFalseEnabledEval.isActive, false);
 });
 
 test('validateAiPeriodNoticeConfig enforces end > start and end > now when activating, while allowing manual deactivation anytime', () => {

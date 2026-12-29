@@ -72,11 +72,13 @@ const VALID_PRESETS: ReadonlySet<AiPeriodNoticePreset> = new Set<AiPeriodNoticeP
   'personalizado'
 ]);
 
+const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
 const BARE_LOCAL_DATETIME_RE =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/;
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/;
 
 const OFFSET_DATETIME_RE =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/i;
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/i;
 
 function safeTrim(val: unknown): string {
   return typeof val === 'string' ? val.trim() : '';
@@ -143,9 +145,25 @@ function formatPartsAsSaoPauloIso(p: SaoPauloParts): string {
   return `${pad4(p.year)}-${pad2(p.month)}-${pad2(p.day)}T${pad2(p.hour)}:${pad2(p.minute)}:${pad2(p.second)}${SAO_PAULO_OFFSET_SUFFIX}`;
 }
 
-function parseToSaoPauloParts(input: unknown): SaoPauloParts | null {
+function parseToSaoPauloParts(
+  input: unknown,
+  options: { isEndOfDayIfDateOnly?: boolean } = {}
+): SaoPauloParts | null {
   const raw = safeTrim(input);
   if (!raw) return null;
+
+  const dateOnlyMatch = DATE_ONLY_RE.exec(raw);
+  if (dateOnlyMatch) {
+    const parts: SaoPauloParts = {
+      year: Number(dateOnlyMatch[1]),
+      month: Number(dateOnlyMatch[2]),
+      day: Number(dateOnlyMatch[3]),
+      hour: options.isEndOfDayIfDateOnly ? 23 : 0,
+      minute: options.isEndOfDayIfDateOnly ? 59 : 0,
+      second: options.isEndOfDayIfDateOnly ? 59 : 0
+    };
+    return isValidCalendarParts(parts) ? parts : null;
+  }
 
   const bareMatch = BARE_LOCAL_DATETIME_RE.exec(raw);
   if (bareMatch) {
@@ -172,7 +190,7 @@ function parseToSaoPauloParts(input: unknown): SaoPauloParts | null {
     };
     if (!isValidCalendarParts(rawParts)) return null;
 
-    const tzSuffix = offsetMatch[7];
+    const tzSuffix = offsetMatch[7].toUpperCase();
     if (tzSuffix === '-03:00') {
       return rawParts;
     }
@@ -191,8 +209,11 @@ function parseToSaoPauloParts(input: unknown): SaoPauloParts | null {
  * Converts a `datetime-local` value (`YYYY-MM-DDTHH:mm`) or ISO string into a canonical
  * `-03:00` (`America/Sao_Paulo`) ISO 8601 string, strictly independent of browser timezone.
  */
-export function saoPauloDatetimeLocalInputToIso(localVal: unknown): string {
-  const parts = parseToSaoPauloParts(localVal);
+export function saoPauloDatetimeLocalInputToIso(
+  localVal: unknown,
+  options: { isEndOfDayIfDateOnly?: boolean } = {}
+): string {
+  const parts = parseToSaoPauloParts(localVal, options);
   if (!parts) return '';
   return formatPartsAsSaoPauloIso(parts);
 }
@@ -486,12 +507,12 @@ export function normalizeAiPeriodNoticeConfig(rawConfig: unknown): AiPeriodNotic
       ? (rawConfig as Record<string, unknown>)
       : {};
 
-  const rawPreset = safeTrim(obj.preset) as AiPeriodNoticePreset;
+  const rawPreset = safeTrim(obj.preset).toLowerCase() as AiPeriodNoticePreset;
   const preset: AiPeriodNoticePreset = VALID_PRESETS.has(rawPreset) ? rawPreset : 'recesso';
 
   const title = safeTrim(obj.title);
-  const start_at = saoPauloDatetimeLocalInputToIso(obj.start_at);
-  const end_at = saoPauloDatetimeLocalInputToIso(obj.end_at);
+  const start_at = saoPauloDatetimeLocalInputToIso(obj.start_at, { isEndOfDayIfDateOnly: false });
+  const end_at = saoPauloDatetimeLocalInputToIso(obj.end_at, { isEndOfDayIfDateOnly: true });
   const message = safeTrim(obj.message);
 
   const updated_by = safeTrim(obj.updated_by) || null;
@@ -499,7 +520,7 @@ export function normalizeAiPeriodNoticeConfig(rawConfig: unknown): AiPeriodNotic
   const auto_unpaused_at = safeTrim(obj.auto_unpaused_at) || null;
 
   return {
-    enabled: Boolean(obj.enabled),
+    enabled: obj.enabled === true,
     preset,
     title,
     start_at,
@@ -525,8 +546,17 @@ export function evaluateAiPeriodNotice(
   nowMs: number = Date.now()
 ): AiPeriodNoticeEvaluation {
   const config = normalizeAiPeriodNoticeConfig(rawConfig);
+  const rawObj =
+    rawConfig && typeof rawConfig === 'object' && !Array.isArray(rawConfig)
+      ? (rawConfig as Record<string, unknown>)
+      : null;
+  const rawEndStr = rawObj ? safeTrim(rawObj.end_at) : '';
+  const isDateOnlyEnd = Boolean(rawEndStr && DATE_ONLY_RE.test(rawEndStr));
+
   const startMs = config.start_at ? Date.parse(config.start_at) : NaN;
-  const endMs = config.end_at ? Date.parse(config.end_at) : NaN;
+  const parsedEndMs = config.end_at ? Date.parse(config.end_at) : NaN;
+  const endMs =
+    Number.isFinite(parsedEndMs) && isDateOnlyEnd ? parsedEndMs + 999 : parsedEndMs;
   const hasValidRange =
     Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs;
 
@@ -544,7 +574,7 @@ export function evaluateAiPeriodNotice(
     ? formatPeriodNoticeReturnLabel(config.end_at, { includeYear: false })
     : '';
 
-  if (!config.enabled || !hasValidRange) {
+  if (!config.enabled || !config.message || !hasValidRange) {
     return {
       status: 'disabled',
       isActive: false,

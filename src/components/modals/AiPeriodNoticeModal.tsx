@@ -54,15 +54,22 @@ function dispatchToast(
   window.dispatchEvent(new CustomEvent('toast', { detail: { message, type, duration } }));
 }
 
+function safeReadWebStorage(key: string): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const val = window.localStorage?.getItem(key) || window.sessionStorage?.getItem(key) || '';
+    return typeof val === 'string' ? val.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 function resolveCurrentOperatorLabel(): string {
-  if (typeof window === 'undefined') return 'Operador';
   const rawName =
-    localStorage.getItem('current_user_name') ||
-    sessionStorage.getItem('current_user_name') ||
-    localStorage.getItem('current_user_email') ||
-    sessionStorage.getItem('current_user_email') ||
+    safeReadWebStorage('current_user_name') ||
+    safeReadWebStorage('current_user_email') ||
     'Operador';
-  return typeof rawName === 'string' && rawName.trim() ? rawName.trim() : 'Operador';
+  return rawName || 'Operador';
 }
 
 export const AiPeriodNoticeModal: React.FC<AiPeriodNoticeModalProps> = ({
@@ -77,9 +84,7 @@ export const AiPeriodNoticeModal: React.FC<AiPeriodNoticeModalProps> = ({
     const candidate =
       propTenantId ||
       tenantInfo?.id ||
-      (typeof window !== 'undefined'
-        ? localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id')
-        : '');
+      safeReadWebStorage('current_tenant_id');
     return typeof candidate === 'string' ? candidate.trim() : '';
   }, [propTenantId, tenantInfo?.id]);
 
@@ -178,7 +183,9 @@ export const AiPeriodNoticeModal: React.FC<AiPeriodNoticeModalProps> = ({
 
   if (!isOpen) return null;
 
-  const activePresetMeta = AI_PERIOD_NOTICE_PRESETS[draft.preset];
+  const activePresetMeta = AI_PERIOD_NOTICE_PRESETS[draft.preset] || AI_PERIOD_NOTICE_PRESETS.recesso;
+  const safeDraftTitle = typeof draft.title === 'string' ? draft.title : '';
+  const safeDraftMessage = typeof draft.message === 'string' ? draft.message : '';
 
   const handleSelectPreset = (presetId: AiPeriodNoticePreset) => {
     const currentNow = Date.now();
@@ -234,6 +241,18 @@ export const AiPeriodNoticeModal: React.FC<AiPeriodNoticeModalProps> = ({
         ?.catch?.(() => {});
     } catch {
       // non-blocking audit log
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('ai-period-notice-updated', {
+          detail: {
+            tenantId: resolvedTenantId,
+            settings: confirmedSettings,
+            notice: payload
+          }
+        })
+      );
     }
 
     onSaved?.(confirmedSettings, payload);
@@ -557,7 +576,7 @@ export const AiPeriodNoticeModal: React.FC<AiPeriodNoticeModalProps> = ({
             <input
               id="ai-period-notice-title"
               type="text"
-              value={draft.title}
+              value={safeDraftTitle}
               onChange={(e) => {
                 const val = e.target.value;
                 setDraft((prev) => ({ ...prev, title: val }));
@@ -707,7 +726,7 @@ export const AiPeriodNoticeModal: React.FC<AiPeriodNoticeModalProps> = ({
               </label>
 
               <div className="flex items-center gap-2">
-                {draft.message.trim() !== activePresetMeta.defaultMessage.trim() && (
+                {safeDraftMessage.trim() !== activePresetMeta.defaultMessage.trim() && (
                   <button
                     type="button"
                     onClick={() =>
@@ -723,7 +742,7 @@ export const AiPeriodNoticeModal: React.FC<AiPeriodNoticeModalProps> = ({
                   </button>
                 )}
                 <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
-                  {draft.message.length}/800 caracteres
+                  {safeDraftMessage.length}/800 caracteres
                 </span>
               </div>
             </div>
@@ -732,7 +751,7 @@ export const AiPeriodNoticeModal: React.FC<AiPeriodNoticeModalProps> = ({
               id="ai-period-notice-message"
               rows={4}
               maxLength={800}
-              value={draft.message}
+              value={safeDraftMessage}
               onChange={(e) => {
                 const val = e.target.value;
                 setSubmitError(null);
@@ -756,8 +775,8 @@ export const AiPeriodNoticeModal: React.FC<AiPeriodNoticeModalProps> = ({
                 )}
               </div>
               <div className="rounded-xl rounded-tl-sm bg-white dark:bg-[#202c33] border border-slate-200/80 dark:border-white/5 px-3 py-2 text-xs text-slate-800 dark:text-slate-200 shadow-sm leading-relaxed">
-                {draft.message.trim()
-                  ? draft.message.trim()
+                {safeDraftMessage.trim()
+                  ? safeDraftMessage.trim()
                   : 'Digite acima a mensagem base para visualizar como o Robô I.A orientará o cliente.'}
               </div>
               <p className="text-[11px] text-slate-600 dark:text-[#aebac1] leading-snug">

@@ -1066,7 +1066,7 @@ function buildVanessaD1D0ForensicDataset() {
 // PILLAR 1 — VANESSA `D-1 + D0` CONTINUITY & POST-APOLOGY ROUTING
 // ===========================================================================
 
-test('1. Vanessa D-1 + D0 Continuity & Post-Apology Routing Across Resolvido por Markers (even >6h later at 16:00 BRT)', async () => {
+test('1. Vanessa D-1 + D0 Continuity & Post-Apology Routing Across Resolvido por Markers (even >6h later at 16:00 BRT)', async (t) => {
   resetContinuityDigestCacheForTests();
   resetGastrofoodFirewallStateForTests();
   clearPixPaymentLinkCache();
@@ -1074,6 +1074,10 @@ test('1. Vanessa D-1 + D0 Continuity & Post-Apology Routing Across Resolvido por
   const { customerProfile, messages, contactNotes } = buildVanessaD1D0ForensicDataset();
   // 16:00 BRT on 23/12/2026 (>6h50m after Marcela's 09:09:15 Resolvido marker!)
   const d0AfternoonNow = new Date('2026-12-23T19:00:00.000Z');
+  t.mock.timers.enable({ apis: ['Date'], now: d0AfternoonNow });
+  t.after(() => {
+    t.mock.timers.reset();
+  });
 
   const mockSb = createDeterministicMockSupabase({
     companies: [

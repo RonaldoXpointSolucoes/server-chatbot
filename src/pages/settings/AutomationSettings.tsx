@@ -51,22 +51,37 @@ export default function AutomationSettings() {
 
   useEffect(() => {
     const tick = () => setPeriodNowMs(Date.now());
+    const handleNoticeUpdated = (evt: Event) => {
+      const detail = (evt as CustomEvent)?.detail;
+      if (
+        detail?.settings &&
+        typeof detail.settings === 'object' &&
+        (!tenantId || !detail.tenantId || detail.tenantId === tenantId)
+      ) {
+        setFallbackCompanySettings(detail.settings);
+      }
+      setPeriodNowMs(Date.now());
+    };
     const interval = window.setInterval(tick, 30_000);
     window.addEventListener('focus', tick);
+    window.addEventListener('ai-period-notice-updated', handleNoticeUpdated);
     return () => {
       window.clearInterval(interval);
       window.removeEventListener('focus', tick);
+      window.removeEventListener('ai-period-notice-updated', handleNoticeUpdated);
     };
-  }, []);
+  }, [tenantId]);
 
   useEffect(() => {
     if (!tenantId || tenantInfo?.settings) return;
     let active = true;
-    supabase
-      .from('companies')
-      .select('id, settings')
-      .eq('id', tenantId)
-      .maybeSingle()
+    Promise.resolve(
+      supabase
+        .from('companies')
+        .select('id, settings')
+        .eq('id', tenantId)
+        .maybeSingle()
+    )
       .then(({ data }) => {
         if (active && data?.settings && typeof data.settings === 'object') {
           setFallbackCompanySettings(data.settings);

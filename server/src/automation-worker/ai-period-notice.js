@@ -91,6 +91,34 @@ export function normalizeAiPeriodNoticeConfig(raw) {
   };
 }
 
+function isValidIsoCalendarDate(yearStr, monthStr, dayStr, hourStr = '00', minStr = '00', secStr = '00') {
+  const y = Number(yearStr);
+  const m = Number(monthStr);
+  const d = Number(dayStr);
+  const hh = Number(hourStr);
+  const mm = Number(minStr);
+  const ss = Number(secStr);
+  if (
+    !Number.isInteger(y) ||
+    m < 1 || m > 12 ||
+    d < 1 || d > 31 ||
+    hh < 0 || hh > 23 ||
+    mm < 0 || mm > 59 ||
+    ss < 0 || ss > 59
+  ) {
+    return false;
+  }
+  const probe = new Date(Date.UTC(y, m - 1, d, hh, mm, ss));
+  return (
+    probe.getUTCFullYear() === y &&
+    probe.getUTCMonth() === m - 1 &&
+    probe.getUTCDate() === d &&
+    probe.getUTCHours() === hh &&
+    probe.getUTCMinutes() === mm &&
+    probe.getUTCSeconds() === ss
+  );
+}
+
 /**
  * Converte string ISO / `YYYY-MM-DD` / `YYYY-MM-DDTHH:mm` / `Date` / epoch ms para epoch ms.
  * Strings sem offset explícito são interpretadas estritamente em `America/Sao_Paulo` (`-03:00`):
@@ -113,18 +141,36 @@ export function parseSaoPauloDateTimeToMs(rawVal, { isEndOfDayIfDateOnly = false
   if (!trimmed) return NaN;
 
   // Apenas data: "YYYY-MM-DD"
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+  const dateOnlyMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnlyMatch) {
+    if (!isValidIsoCalendarDate(dateOnlyMatch[1], dateOnlyMatch[2], dateOnlyMatch[3])) {
+      return NaN;
+    }
     const suffix = isEndOfDayIfDateOnly ? 'T23:59:59.999-03:00' : 'T00:00:00.000-03:00';
     return Date.parse(`${trimmed}${suffix}`);
   }
 
   // Data e hora local sem fuso explícito (ex: "2027-01-04T11:00" ou "2027-01-04 11:00:00")
   const localMatch = trimmed.match(
-    /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2})(\.\d{1,3})?)?$/
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(\.\d{1,3})?)?$/
   );
   if (localMatch) {
-    const [, datePart, hhmm, ss = '00', msPart = ''] = localMatch;
-    return Date.parse(`${datePart}T${hhmm}:${ss}${msPart}-03:00`);
+    const [, y, m, d, hh, mm, ss = '00', msPart = ''] = localMatch;
+    if (!isValidIsoCalendarDate(y, m, d, hh, mm, ss)) {
+      return NaN;
+    }
+    return Date.parse(`${y}-${m}-${d}T${hh}:${mm}:${ss}${msPart}-03:00`);
+  }
+
+  // ISO com fuso explícito (valida calendário para evitar rollover silencioso como 2027-02-29 -> Mar 01)
+  const offsetMatch = trimmed.match(
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/i
+  );
+  if (offsetMatch) {
+    const [, y, m, d, hh, mm, ss = '00'] = offsetMatch;
+    if (!isValidIsoCalendarDate(y, m, d, hh, mm, ss)) {
+      return NaN;
+    }
   }
 
   return Date.parse(trimmed);
@@ -227,13 +273,14 @@ export function evaluateAiPeriodNotice(rawConfig, now = Date.now()) {
   if (
     !cfg.enabled ||
     !cfg.message ||
+    !hasValidStart ||
     !hasValidEnd ||
-    (hasValidStart && startMs >= endMs)
+    startMs >= endMs
   ) {
     status = 'disabled';
   } else if (nowMs >= endMs) {
     status = 'expired';
-  } else if (hasValidStart && nowMs < startMs) {
+  } else if (nowMs < startMs) {
     status = 'scheduled';
   } else {
     status = 'active';
