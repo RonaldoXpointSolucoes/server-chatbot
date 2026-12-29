@@ -1,5 +1,5 @@
 {
-  "version": "9.0.7",
-  "buildDate": "2026-12-23T20:27:45.279Z",
-  "summary": "Correção Crítica na Aba “🤖 Conversar com IA” (Eliminação do Erro t.trim is not a function ao Abrir Painel) e Blindagem Defensiva de Strings em 129 Pontos do Chat (v9.0.7)"
+  "version": "9.0.8",
+  "buildDate": "2026-12-29T01:17:02.361Z",
+  "summary": "Recado e Pausa Programada por Período da IA (Recesso, Férias e Feriados com Despausa Automática, Presets 04/01, Bloqueio de Pedidos e Conversa Contextual Inteligente) / Servidor v8.7.9 (v9.0.8)"
 }

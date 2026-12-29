@@ -712,6 +712,82 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.0.8',
+    date: '28/12/2026',
+    summary:
+      'Recado e Pausa Programada por Período da IA (Recesso, Férias e Feriados com Despausa Automática, Presets 04/01, Bloqueio de Pedidos e Conversa Contextual Inteligente) / Servidor v8.7.9 (v9.0.8)',
+    notes: [
+      {
+        id: 'v9-0-8-ai-scheduled-period-recess-notice-auto-unpause',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Recado / Pausa Programada por Período da IA (Recesso, Férias e Feriados com Despausa Automática)',
+        description:
+          'Permite configurar em 1 clique no card "Robô I.A" da barra lateral (ou no menu "Recursos ⌄" do Chat e em /settings/automation) uma mensagem personalizada com início e fim/retorno exatos (incluindo modelo rápido "🎆 Recesso — Retorno 04/01"), bloqueando pedidos durante o período, mantendo a IA conversando contextualmente sem repetir textos mecanicamente e encerrando/despausando sozinha no segundo exato do fim do período.',
+        guide: {
+          moduleGroup: 'chat-header',
+          moduleLabel: 'Barra Lateral (Card Robô I.A) • Topo do Chat (Recursos ⌄) • Automação',
+          purpose:
+            'Programar com antecedência ou ativar imediatamente avisos de recesso de fim de ano, férias coletivas, feriados ou manutenção com data/hora exata de início e retorno — pausando novos pedidos com segurança, mantendo a IA respondendo dúvidas de forma natural e retomando a operação normal automaticamente sem depender de ação manual.',
+          whereToAccess: [
+            '1. Na Barra Lateral Esquerda, logo abaixo do switch "Robô I.A", clique no botão "🏖️ Recado por Período / Recesso"',
+            '2. Alternativa no Chat (/chat): clique no menu "Recursos ⌄" no cabeçalho superior e selecione "🏖️ Recado por Período / Recesso"',
+            '3. Alternativa em Configurações: acesse Menu Lateral ➔ Configurações ➔ Automação (/settings/automation) e clique em "Configurar Recado por Período"'
+          ],
+          howToTest: [
+            '1. Clique em "🏖️ Recado por Período / Recesso" abaixo do switch "Robô I.A" na barra lateral esquerda.',
+            '2. Escolha um modelo rápido (ex: "🎆 Recesso — Retorno 04/01") ou personalize o título, período de início/fim e a mensagem ao cliente, mantendo "Bloquear lançamento de novos pedidos" e "Manter IA conversando contextualmente" marcados.',
+            '3. Clique em Salvar e observe o selo "🏖️ Em Recesso até ..." (ou "🗓️ Recado agendado"): envie uma mensagem de teste pelo WhatsApp para validar o aviso cordial sem repetição mecânica e a despausa automática exata ao atingir o horário final.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Barra Lateral Esquerda (Card Robô I.A) & Topo do Chat (/chat)',
+            contextElements: ['🤖 Robô I.A Ativo', '⚡ Recursos ⌄', '🎆 Preset Retorno 04/01'],
+            targetButtonLabel: '🏖️ Recado por Período / Recesso 👆 Clique Aqui',
+            targetButtonPosition:
+              'Logo abaixo do switch global "Robô I.A" na barra lateral esquerda (também disponível em "Recursos ⌄" no topo do Chat e em /settings/automation)',
+            visualPreviewVariant: 'chat-header-modify'
+          },
+          quickAction: {
+            label: 'Abrir Automação & Recado por Período',
+            route: '/settings/automation'
+          }
+        }
+      },
+      {
+        id: 'v9-0-8-improvement-contextual-ai-vision-closed-checkout-recess',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Conversa Contextual Inteligente durante o Recesso (Leitura Vision de Loja Fechada & Anti-Repetição)',
+        description:
+          'Interpreta prints Vision do cardápio/checkout fechado como reflexo esperado do recesso (sem gerar falsos alertas de instabilidade técnica) e responde naturalmente a dúvidas de cardápio, preços e data de retorno sem repetir o texto inteiro do comunicado a cada nova mensagem do cliente.'
+      },
+      {
+        id: 'v9-0-8-improvement-dual-layer-auto-unpause-realtime',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Despausa Automática em Dupla Camada (Fuso America/Sao_Paulo + Varredura SnoozeManager 30s)',
+        description:
+          'Combina avaliação instantânea por timestamp no fuso America/Sao_Paulo no milissegundo final do período com varredura contínua do SnoozeManager a cada 30 segundos, gravando auto_unpaused_at no banco e atualizando todos os indicadores do painel via Realtime sem atraso.'
+      },
+      {
+        id: 'v9-0-8-fix-period-notice-sovereignty-over-gastrofood-anextopening',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Soberania do Recado por Período sobre o ANextOpening Diário do GastroFood',
+        description:
+          'Sobrepõe o horário diário padrão ANextOpening retornado pelo ERP GastroFood enquanto o período programado estiver ativo, impedindo a IA de informar erroneamente "abrimos amanhã" ou "abrimos segunda-feira" durante um recesso ou férias de vários dias.'
+      }
+    ]
+  },
+  {
     version: '9.0.7',
     date: '23/12/2026',
     summary:
