@@ -63,3 +63,10 @@ export {
   type HrSectorOperatingHoursPatch,
   type HrCreateSectorPayload
 } from './HrSectorHoursModal';
+
+export {
+  HrEstablishmentOnboardingModal,
+  computeEstablishmentReadinessDiagnostics,
+  type HrEstablishmentOnboardingModalProps,
+  type EstablishmentReadinessDiagnostics
+} from './HrEstablishmentOnboardingModal';

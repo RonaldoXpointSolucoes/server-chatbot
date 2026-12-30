@@ -17,19 +17,24 @@ import {
   Clock,
   Users,
   Info,
-  RefreshCw
+  RefreshCw,
+  Moon,
+  Sliders
 } from 'lucide-react';
 import type {
   MonthlyWorkforceSchedule,
   ScheduleCellState,
   SectorOperatingWindow,
+  WeekdayKey,
   WorkforceSlot
 } from '../../../types/hrWorkforce';
 import {
+  FIXED_CLOSED_STORE_DSR_NOTE,
   applyWeekTemplateToMonth,
   assignOffDayRelief,
   clearMonthSchedule,
   evaluateMonthScheduleAudit,
+  formatDurationMinutes,
   getDayCell,
   isOffCellState,
   isUnavailableForCoverState,
@@ -45,6 +50,11 @@ export interface HrMonthlyScheduleTabProps {
   yearMonth: string;
   sectorOperatingHours?: SectorOperatingWindow[];
   holidayDates?: string[];
+  closedWeekdays?: WeekdayKey[];
+  fixedDsrWeekday?: WeekdayKey | null;
+  legalWeeklyHours?: number;
+  legalDailyMinutes?: number;
+  monthlyDivisor?: number;
   hasUnsavedChanges?: boolean;
   saving?: boolean;
   onYearMonthChange: (nextYearMonth: string) => void;
@@ -53,6 +63,7 @@ export interface HrMonthlyScheduleTabProps {
   onPublishSchedule?: (schedule: MonthlyWorkforceSchedule) => Promise<void> | void;
   onResetSchedule?: () => Promise<void> | void;
   onHireVacancy?: (slot: WorkforceSlot) => void;
+  onOpenParameterization?: () => void;
 }
 
 const WEEKDAY_SHORT_LABELS: Record<string, string> = {
@@ -141,6 +152,11 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
   yearMonth,
   sectorOperatingHours = [],
   holidayDates = [],
+  closedWeekdays = [],
+  fixedDsrWeekday = null,
+  legalWeeklyHours = 42,
+  legalDailyMinutes = 504,
+  monthlyDivisor = 210,
   hasUnsavedChanges = false,
   saving = false,
   onYearMonthChange,
@@ -148,7 +164,8 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
   onSaveDraft,
   onPublishSchedule,
   onResetSchedule,
-  onHireVacancy
+  onHireVacancy,
+  onOpenParameterization
 }) => {
   const [selectedSector, setSelectedSector] = useState<string>('all');
   const [simulateWithOpenVacancies, setSimulateWithOpenVacancies] = useState<boolean>(false);
@@ -187,6 +204,23 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
     return m;
   }, [activeSlots]);
 
+  const effectiveClosedWeekdays = useMemo<WeekdayKey[]>(
+    () =>
+      closedWeekdays.length > 0
+        ? closedWeekdays
+        : Array.isArray(schedule.closedWeekdays) && schedule.closedWeekdays.length > 0
+          ? schedule.closedWeekdays
+          : fixedDsrWeekday
+            ? [fixedDsrWeekday]
+            : [],
+    [closedWeekdays, schedule.closedWeekdays, fixedDsrWeekday]
+  );
+
+  const closedWeekdaySet = useMemo(
+    () => new Set<WeekdayKey>(effectiveClosedWeekdays),
+    [effectiveClosedWeekdays]
+  );
+
   const audit = useMemo(
     () =>
       evaluateMonthScheduleAudit(
@@ -194,10 +228,19 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
         schedule,
         toEngineArray(sectorOperatingHours),
         {
-          holidayDates
+          holidayDates,
+          closedWeekdays: effectiveClosedWeekdays,
+          fixedDsrWeekday
         }
       ),
-    [activeSlots, schedule, sectorOperatingHours, holidayDates]
+    [
+      activeSlots,
+      schedule,
+      sectorOperatingHours,
+      holidayDates,
+      effectiveClosedWeekdays,
+      fixedDsrWeekday
+    ]
   );
 
   const monthlyStatsBySlot = useMemo(() => {
@@ -241,16 +284,22 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
     const simulated = simulate5x2MonthPattern(toEngineArray(activeSlots), yearMonth, {
       tenantId: schedule.tenantId,
       unitId: schedule.unitId,
-      includeOpenVacancies: simulateWithOpenVacancies
+      includeOpenVacancies: simulateWithOpenVacancies,
+      closedWeekdays: effectiveClosedWeekdays,
+      fixedDsrWeekday
     });
     onScheduleChange(simulated);
     const uncov = simulated.simulationSummary?.uncoveredOffDaysCount || 0;
+    const closedMsg =
+      effectiveClosedWeekdays.length > 0
+        ? ` (${effectiveClosedWeekdays.map((d) => WEEKDAY_SHORT_LABELS[d] || d).join(', ')} fixado como DSR coletivo • 2ª folga revezada nos dias abertos)`
+        : '';
     setFeedbackBanner({
       kind: uncov > 0 ? 'info' : 'success',
       text:
         uncov > 0
-          ? `Simulação 5x2 editável gerada! ${simulated.simulationSummary?.coveredOffDays || 0} folgas pareadas e ${uncov} folga(s) sem cobertura interna (verifique setores com Vagas em Aberto).`
-          : `Simulação 5x2 editável gerada com 100% das folgas pareadas sem conflitos de liderança!`
+          ? `Simulação 5x2 editável gerada${closedMsg}! ${simulated.simulationSummary?.coveredOffDays || 0} folgas pareadas e ${uncov} folga(s) sem cobertura interna (verifique setores com Vagas em Aberto).`
+          : `Simulação 5x2 editável gerada${closedMsg} com 100% das folgas pareadas sem conflitos de liderança!`
     });
   };
 
@@ -558,6 +607,39 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
           </label>
         </div>
 
+        {/* Active Establishment Context Pill Bar (42h Law + Closed Weekday DSR) */}
+        <div className="pt-2.5 border-t border-slate-100 dark:border-white/5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2.5 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-indigo-700 dark:text-indigo-300 font-bold">
+              Lei 5x2 Vigente: {legalWeeklyHours}h/sem • {formatDurationMinutes(legalDailyMinutes)}/dia • Divisor {monthlyDivisor}
+            </span>
+            {effectiveClosedWeekdays.length > 0 ? (
+              <span className="px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-500/35 text-sky-800 dark:text-sky-200 font-bold">
+                🏠 Casa Fechada:{' '}
+                {effectiveClosedWeekdays
+                  .map((d) => WEEKDAY_SHORT_LABELS[d] || d)
+                  .join(', ')}{' '}
+                = DSR Fixo Coletivo (2ª folga 5x2 revezada nos dias abertos)
+              </span>
+            ) : (
+              <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-[#182229] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 font-semibold">
+                Operação 7 dias/semana (2 folgas rotativas por colaborador)
+              </span>
+            )}
+          </div>
+
+          {onOpenParameterization && (
+            <button
+              type="button"
+              onClick={onOpenParameterization}
+              className="text-indigo-600 dark:text-indigo-400 hover:underline font-bold flex items-center gap-1"
+            >
+              <Sliders size={12} />
+              Parametrizar Dias Fechados & Lei 5x2
+            </button>
+          )}
+        </div>
+
         {/* Optional Swap Days Drawer */}
         {showSwapPanel && (
           <form
@@ -658,21 +740,39 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
                     Posto / Colaborador / Turno
                   </span>
                 </th>
-                {schedule.days.map((d) => (
-                  <th
-                    key={d.dateISO}
-                    className={`py-2 px-1 text-center min-w-[54px] border-r border-slate-100 dark:border-white/5 ${
-                      d.isWeekend ? 'bg-indigo-500/[0.06]' : ''
-                    }`}
-                  >
-                    <span className="block text-[10px] uppercase font-bold text-slate-400">
-                      {WEEKDAY_SHORT_LABELS[d.weekdayKey]}
-                    </span>
-                    <span className="block text-xs font-black text-slate-800 dark:text-white">
-                      {String(d.dayOfMonth).padStart(2, '0')}
-                    </span>
-                  </th>
-                ))}
+                {schedule.days.map((d) => {
+                  const isClosedCol = closedWeekdaySet.has(d.weekdayKey);
+                  return (
+                    <th
+                      key={d.dateISO}
+                      className={`py-2 px-1 text-center min-w-[56px] border-r border-slate-100 dark:border-white/5 ${
+                        isClosedCol
+                          ? 'bg-sky-500/[0.12]'
+                          : d.isWeekend
+                            ? 'bg-indigo-500/[0.06]'
+                            : ''
+                      }`}
+                    >
+                      <span
+                        className={`block text-[10px] uppercase font-bold ${
+                          isClosedCol
+                            ? 'text-sky-700 dark:text-sky-300'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {WEEKDAY_SHORT_LABELS[d.weekdayKey]}
+                      </span>
+                      <span className="block text-xs font-black text-slate-800 dark:text-white">
+                        {String(d.dayOfMonth).padStart(2, '0')}
+                      </span>
+                      {isClosedCol && (
+                        <span className="inline-block mt-0.5 px-1 py-0.2 rounded bg-sky-600 text-white text-[8px] font-black leading-tight">
+                          FECH
+                        </span>
+                      )}
+                    </th>
+                  );
+                })}
               </tr>
             </thead>
 
@@ -761,12 +861,21 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
                             .map((id) => slotMap.get(id))
                             .filter(Boolean) as WorkforceSlot[];
 
+                          const isClosedWeekday =
+                            closedWeekdaySet.has(d.weekdayKey) ||
+                            cell.notes === FIXED_CLOSED_STORE_DSR_NOTE;
                           const isOff = isOffCellState(cell.state);
-                          const isUncoveredOff = isOff && !coverPartner;
+                          const isUncoveredOff = isOff && !coverPartner && !isClosedWeekday;
 
-                          let cellBg = d.isWeekend ? 'bg-indigo-500/[0.02]' : '';
-                          let badgeText = '—';
-                          let badgeStyle = 'text-slate-300 dark:text-slate-600';
+                          let cellBg = isClosedWeekday
+                            ? 'bg-sky-500/[0.06]'
+                            : d.isWeekend
+                              ? 'bg-indigo-500/[0.02]'
+                              : '';
+                          let badgeText = isClosedWeekday && cell.state === 'unset' ? 'FECH' : '—';
+                          let badgeStyle = isClosedWeekday && cell.state === 'unset'
+                            ? 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/25'
+                            : 'text-slate-300 dark:text-slate-600';
 
                           if (cell.state === 'work') {
                             badgeText = coveringTargets.length > 0 ? 'COB' : 'T';
@@ -779,15 +888,19 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
                             badgeStyle =
                               'bg-violet-500/20 text-violet-700 dark:text-violet-300 border border-violet-500/35';
                           } else if (cell.state === 'off') {
-                            badgeText = 'FOLGA';
-                            badgeStyle = isUncoveredOff
-                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/40'
-                              : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35';
+                            badgeText = isClosedWeekday ? 'DSR FIXO' : 'FOLGA';
+                            badgeStyle = isClosedWeekday
+                              ? 'bg-sky-500/20 text-sky-800 dark:text-sky-200 border border-sky-500/40'
+                              : isUncoveredOff
+                                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/40'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35';
                           } else if (cell.state === 'dsr') {
-                            badgeText = 'DSR';
-                            badgeStyle = isUncoveredOff
-                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/40'
-                              : 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/35';
+                            badgeText = isClosedWeekday ? 'DSR FIXO' : 'DSR';
+                            badgeStyle = isClosedWeekday
+                              ? 'bg-sky-500/20 text-sky-800 dark:text-sky-200 border border-sky-500/40'
+                              : isUncoveredOff
+                                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/40'
+                                : 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/35';
                           } else if (cell.state === 'vacation') {
                             badgeText = 'FÉR';
                             badgeStyle =
@@ -813,7 +926,13 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
                                   {badgeText}
                                 </span>
 
-                                {isOff && coverPartner && (
+                                {isClosedWeekday && isOff && (
+                                  <span className="text-[8px] font-bold text-sky-600 dark:text-sky-300 truncate max-w-[52px]">
+                                    Fechado
+                                  </span>
+                                )}
+
+                                {isOff && !isClosedWeekday && coverPartner && (
                                   <span className="text-[8px] font-bold text-emerald-600 dark:text-emerald-400 truncate max-w-[50px]">
                                     Cob:{firstNameOnly(coverPartner.collaboratorName, coverPartner.roleTitle)}
                                   </span>
@@ -851,12 +970,21 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
                 </td>
                 {schedule.days.map((d) => {
                   const count = dailyTotalActiveMap.get(d.dateISO) || 0;
+                  const isClosedCol = closedWeekdaySet.has(d.weekdayKey);
                   return (
                     <td
                       key={d.dateISO}
-                      className="py-2 px-1 text-center font-mono text-xs font-black text-slate-700 dark:text-slate-200 border-r border-slate-100 dark:border-white/5"
+                      className={`py-2 px-1 text-center font-mono text-xs font-black border-r border-slate-100 dark:border-white/5 ${
+                        isClosedCol && count === 0
+                          ? 'text-sky-600 dark:text-sky-400 bg-sky-500/[0.08]'
+                          : 'text-slate-700 dark:text-slate-200'
+                      }`}
                     >
-                      {audit.isScheduleEmpty ? '—' : count}
+                      {isClosedCol && count === 0
+                        ? 'FECH'
+                        : audit.isScheduleEmpty
+                          ? '—'
+                          : count}
                     </td>
                   );
                 })}
@@ -867,7 +995,7 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
       </div>
 
       {/* Live Schedule Audit Panel */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
         {/* Audit Card 1: Leadership Double-Off Collisions */}
         <div className="p-5 rounded-3xl bg-white dark:bg-[#111b21] border border-slate-200 dark:border-white/10 shadow-sm space-y-3">
           <div className="flex items-center justify-between">
@@ -947,7 +1075,43 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
           )}
         </div>
 
-        {/* Audit Card 3: Open Vacancy Bottlenecks */}
+        {/* Audit Card 3: OJ 410 TST (>6 Consecutive Workdays) */}
+        <div className="p-5 rounded-3xl bg-white dark:bg-[#111b21] border border-slate-200 dark:border-white/10 shadow-sm space-y-3">
+          <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+            <ShieldAlert
+              size={15}
+              className={
+                audit.oj410ConsecutiveWorkWarnings.length > 0
+                  ? 'text-rose-500'
+                  : 'text-emerald-500'
+              }
+            />
+            Limite 6 Dias Seguidos — OJ 410 ({audit.oj410ConsecutiveWorkWarnings.length})
+          </h4>
+          {audit.oj410ConsecutiveWorkWarnings.length === 0 ? (
+            <p className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">
+              100% em conformidade com a OJ 410 TST (nenhum colaborador excede 6 dias seguidos sem descanso).
+            </p>
+          ) : (
+            <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+              {audit.oj410ConsecutiveWorkWarnings.map((w, idx) => (
+                <div
+                  key={`${w.slotId}-${w.startDateISO}-${idx}`}
+                  className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-700 dark:text-rose-300"
+                >
+                  <strong className="block">
+                    #{w.slotCode} {w.collaboratorName || w.roleTitle} ({w.consecutiveWorkDays}d seguidos)
+                  </strong>
+                  <span>
+                    {w.startDateISO} a {w.endDateISO} (+{w.excessDaysCount}d acima do limite legal)
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Audit Card 4: Open Vacancy Bottlenecks */}
         <div className="p-5 rounded-3xl bg-white dark:bg-[#111b21] border border-slate-200 dark:border-white/10 shadow-sm space-y-3">
           <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
             <Clock size={15} className="text-indigo-500" />
@@ -982,14 +1146,26 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
             <h4 className="text-sm font-black text-slate-900 dark:text-white">
               Apuração Real da Escala no Mês ({yearMonth}): Horas Normais, Horas Extras & Folha
             </h4>
-            <div className="text-xs font-bold text-slate-600 dark:text-slate-300">
-              Total HE na Escala:{' '}
-              <span className="text-amber-600 dark:text-amber-400">
-                {audit.summary.totalActualOvertimeHours}h ({formatBRL(audit.summary.totalActualOvertimeCost)})
-              </span>{' '}
-              • Folha Total c/ HE:{' '}
-              <span className="text-emerald-600 dark:text-emerald-400">
-                {formatBRL(audit.summary.totalEstimatedPayrollWithOvertime)}
+            <div className="text-xs font-bold text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-2">
+              <span>
+                Total HE:{' '}
+                <strong className="text-amber-600 dark:text-amber-400">
+                  {audit.summary.totalActualOvertimeHours}h ({formatBRL(audit.summary.totalActualOvertimeCost)})
+                </strong>
+              </span>
+              {audit.summary.totalActualNightShiftCost > 0 && (
+                <span>
+                  • Adic. Noturno:{' '}
+                  <strong className="text-indigo-600 dark:text-indigo-400">
+                    {formatBRL(audit.summary.totalActualNightShiftCost)}
+                  </strong>
+                </span>
+              )}
+              <span>
+                • Folha Total Estimada:{' '}
+                <strong className="text-emerald-600 dark:text-emerald-400">
+                  {formatBRL(audit.summary.totalEstimatedPayrollWithOvertimeAndNight)}
+                </strong>
               </span>
             </div>
           </div>
@@ -1006,6 +1182,7 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
                   <th className="py-2 px-3">H. Normais</th>
                   <th className="py-2 px-3">H. Extras</th>
                   <th className="py-2 px-3">Custo HE</th>
+                  <th className="py-2 px-3">Adic. Noturno</th>
                   <th className="py-2 px-3 text-right">Total Estimado</th>
                 </tr>
               </thead>
@@ -1016,6 +1193,11 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
                     <tr key={c.slotId}>
                       <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">
                         #{c.slotCode} {c.collaboratorName || `(Vaga ${c.roleTitle})`}
+                        {c.hasOj410Violation && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[9px] font-black">
+                            OJ 410 ({c.maxConsecutiveWorkDays}d)
+                          </span>
+                        )}
                       </td>
                       <td className="py-2 px-3 text-slate-500 dark:text-[#8696a0]">
                         {c.sectorName} • {c.roleTitle}
@@ -1034,8 +1216,21 @@ export const HrMonthlyScheduleTab: React.FC<HrMonthlyScheduleTabProps> = ({
                       <td className="py-2 px-3 font-semibold text-amber-600 dark:text-amber-400">
                         {formatBRL(c.actualOvertimeValue)}
                       </td>
+                      <td className="py-2 px-3 font-semibold text-indigo-600 dark:text-indigo-400">
+                        {(c.actualNightShiftValue || 0) > 0 ? (
+                          <span className="inline-flex items-center gap-1">
+                            <Moon size={11} />
+                            {formatBRL(c.actualNightShiftValue || 0)}
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
                       <td className="py-2 px-3 text-right font-black text-emerald-600 dark:text-emerald-400">
-                        {formatBRL(c.actualEstimatedTotalCompensation)}
+                        {formatBRL(
+                          c.actualEstimatedTotalCompensationWithNight ??
+                            c.actualEstimatedTotalCompensation
+                        )}
                       </td>
                     </tr>
                   ))}

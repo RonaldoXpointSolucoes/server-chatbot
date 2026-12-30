@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import {
   fetchTenantHrWorkspace,
   importExistingCollaboratorsToSlots,
+  inferScheduleDaysFromCompanySettings,
   upsertTenantHrSettings,
   upsertSectorOperatingHours,
   createSectorForUnit,
@@ -213,6 +214,15 @@ test('Live Supabase PostgREST: fetchTenantHrWorkspace & fetchMonthlySchedule loa
   assert.equal(workspace.tenantId, BURGUER_PLUS_TENANT_ID);
   assert.equal(workspace.activeUnitId, 'e6812fe6-a5a2-4b90-9199-da48ac5533a2');
   assert.equal(workspace.units.length, 1);
+
+  // Verify Dec/2026 EC 141/2026 42h/504m/div-210 + Closed Sunday DSR settings on live Burguer Plus
+  assert.equal(workspace.settings.legislationRegime, 'ec141_2026_42h');
+  assert.equal(workspace.settings.legalWeeklyHours, 42);
+  assert.equal(workspace.settings.legalDailyMinutes, 504);
+  assert.equal(workspace.settings.monthlyDivisor, 210);
+  assert.deepEqual(workspace.settings.closedWeekdays, ['dom']);
+  assert.equal(workspace.settings.fixedDsrWeekday, 'dom');
+  assert.equal(workspace.settings.nightShiftRate, 0.2);
 
   // 3 sectors: BAR, COZINHA, SALÃO
   const sectorNames = workspace.sectors.map((s) => s.name).sort();
@@ -630,4 +640,156 @@ test('Slot CRUD preserves existing PINs & tenant_users, supports 1-click hiring,
     false,
     'Expected ZERO mutations on tenant_users across entire lifecycle'
   );
+});
+
+// ============================================================================
+// 4. Smart Multi-Tenant Pre-Fill from companies.settings & Full 2026 HR Settings Persistence
+// ============================================================================
+
+test('Smart Multi-Tenant Pre-Fill auto-detects closed weekdays from companies.settings.horarios_estrutura & persists all 2026 HR settings', async () => {
+  const inferred = inferScheduleDaysFromCompanySettings({
+    horarios_estrutura: [
+      { dia: 'Segunda-feira', aberto: true },
+      { dia: 'Terça-feira', aberto: true },
+      { dia: 'Quarta-feira', aberto: true },
+      { dia: 'Quinta-feira', aberto: true },
+      { dia: 'Sexta-feira', aberto: true },
+      { dia: 'Sábado', aberto: true },
+      { dia: 'Domingo', aberto: false }
+    ]
+  });
+  assert.equal(inferred.hasScheduleInfo, true);
+  assert.deepEqual(inferred.closedWeekdays, ['dom']);
+  assert.equal(inferred.fixedDsrWeekday, 'dom');
+  assert.deepEqual(inferred.operatingDays, ['seg', 'ter', 'qua', 'qui', 'sex', 'sab']);
+
+  const mock = createInMemorySupabaseMock({
+    companies: [
+      {
+        id: 'tenant-new-bistro',
+        name: 'Bistrô Domingo Fechado',
+        settings: {
+          horarios_estrutura: [
+            { dia: 'Segunda-feira', aberto: false },
+            { dia: 'Terça-feira', aberto: true },
+            { dia: 'Quarta-feira', aberto: true },
+            { dia: 'Quinta-feira', aberto: true },
+            { dia: 'Sexta-feira', aberto: true },
+            { dia: 'Sábado', aberto: true },
+            { dia: 'Domingo', aberto: false }
+          ]
+        }
+      }
+    ],
+    units: [{ id: 'u-bistro', tenant_id: 'tenant-new-bistro', name: 'Matriz Bistrô', is_active: true }],
+    sectors: [
+      {
+        id: 'sec-bistro-salao',
+        tenant_id: 'tenant-new-bistro',
+        unit_id: 'u-bistro',
+        name: 'SALÃO',
+        open_time: '12:00',
+        close_time: '23:30',
+        operating_days: ['seg', 'ter', 'qua', 'qui', 'sex', 'sab', 'dom'],
+        min_active_headcount: 2
+      }
+    ],
+    cargos: [
+      {
+        id: 'cg-bistro-1',
+        tenant_id: 'tenant-new-bistro',
+        sector_id: 'sec-bistro-salao',
+        name: 'Garçom',
+        scale_regime: '5x2',
+        legal_weekly_hours: 44,
+        legal_daily_minutes: 528,
+        monthly_divisor: 220,
+        is_active: true
+      }
+    ],
+    hr_workforce_slots: [
+      {
+        id: 'slot-bistro-1',
+        tenant_id: 'tenant-new-bistro',
+        unit_id: 'u-bistro',
+        sector_id: 'sec-bistro-salao',
+        cargo_id: 'cg-bistro-1',
+        slot_number: 1,
+        slot_code: '01',
+        title: 'Garçom',
+        status: 'open_vacancy',
+        vacancy_urgency: 'urgent',
+        scale_regime: '5x2',
+        legal_weekly_hours: 44,
+        legal_daily_minutes: 528,
+        monthly_divisor: 220,
+        contractual_start_time: '12:00',
+        contractual_end_time: '23:30',
+        break_minutes: 60,
+        sort_order: 1
+      }
+    ]
+  });
+
+  // Before onboarding confirmation: auto-detects closed Sunday + Monday from companies.settings!
+  const wsBefore = await fetchTenantHrWorkspace('tenant-new-bistro', 'u-bistro', {
+    client: mock.client
+  });
+  assert.equal(wsBefore.settings.onboardingCompleted, false);
+  assert.equal(wsBefore.settings.preFilledFromCompanySchedule, true);
+  assert.deepEqual(wsBefore.settings.closedWeekdays, ['seg', 'dom']);
+  assert.equal(wsBefore.settings.fixedDsrWeekday, 'dom');
+  assert.deepEqual(wsBefore.settings.operatingDays, ['ter', 'qua', 'qui', 'sex', 'sab']);
+  assert.equal(wsBefore.settings.legalWeeklyHours, 42);
+  assert.equal(wsBefore.settings.legalDailyMinutes, 504);
+  assert.equal(wsBefore.settings.monthlyDivisor, 210);
+
+  // Confirm onboarding & sync existing 5x2 slots/cargos + sectors
+  const confirmed = await upsertTenantHrSettings(
+    'tenant-new-bistro',
+    'u-bistro',
+    {
+      onboardingCompleted: true,
+      legislationRegime: 'ec141_2026_42h',
+      legislationRegimeYear: 2026,
+      closedWeekdays: ['dom'],
+      fixedDsrWeekday: 'dom',
+      nightShiftRate: 0.25,
+      nightShiftStart: '22:00',
+      nightShiftEnd: '05:00',
+      applyReducedNightHour: true,
+      allowCct30MinBreak: false,
+      taxRegime: 'simples_nacional',
+      cctUnionName: 'Sinthoresp SP',
+      cctBaseMonth: 10,
+      accountingOfficeName: 'Contábil Plus',
+      accountingOfficeEmail: 'dp@contabilplus.com.br',
+      accountingOfficePhone: '11999991111',
+      syncExistingSlotsAndCargos: true,
+      syncSectorOperatingDays: true
+    },
+    { client: mock.client }
+  );
+
+  assert.equal(confirmed.onboardingCompleted, true);
+  assert.equal(confirmed.legislationRegime, 'ec141_2026_42h');
+  assert.equal(confirmed.legalWeeklyHours, 42);
+  assert.equal(confirmed.legalDailyMinutes, 504);
+  assert.equal(confirmed.monthlyDivisor, 210);
+  assert.deepEqual(confirmed.closedWeekdays, ['dom']);
+  assert.deepEqual(confirmed.operatingDays, ['seg', 'ter', 'qua', 'qui', 'sex', 'sab']);
+  assert.equal(confirmed.fixedDsrWeekday, 'dom');
+  assert.equal(confirmed.nightShiftRate, 0.25);
+  assert.equal(confirmed.cctUnionName, 'Sinthoresp SP');
+  assert.equal(confirmed.cctBaseMonth, 10);
+  assert.equal(confirmed.accountingOfficeName, 'Contábil Plus');
+
+  const wsAfter = await fetchTenantHrWorkspace('tenant-new-bistro', 'u-bistro', {
+    client: mock.client
+  });
+  assert.equal(wsAfter.slots[0].weeklyLegalHours, 42);
+  assert.equal(wsAfter.slots[0].legalDailyMinutes, 504);
+  assert.equal(wsAfter.slots[0].monthlyDivisor, 210);
+  assert.equal(wsAfter.cargos[0].legalWeeklyHours, 42);
+  assert.deepEqual(wsAfter.sectors[0].operatingDays, ['seg', 'ter', 'qua', 'qui', 'sex', 'sab']);
 });

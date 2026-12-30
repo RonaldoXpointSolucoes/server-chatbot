@@ -15,7 +15,8 @@ import {
   KeyRound,
   Crown,
   Check,
-  RefreshCw
+  RefreshCw,
+  Moon
 } from 'lucide-react';
 import type {
   ChecklistTemplateRef,
@@ -133,6 +134,8 @@ export interface HrSlotEditorModalProps {
   profiles?: HrCollaboratorProfileOption[];
   checklists?: ChecklistTemplateRef[];
   defaultUnitId?: string | null;
+  defaultWeeklyLegalHours?: number;
+  defaultMonthlyDivisor?: number;
   saving?: boolean;
   onSave: (payload: HrSlotUpsertPayload) => Promise<void> | void;
   onDelete?: (slotId: string) => Promise<void> | void;
@@ -163,6 +166,8 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
   profiles = [],
   checklists = [],
   defaultUnitId = null,
+  defaultWeeklyLegalHours = 42,
+  defaultMonthlyDivisor = 210,
   saving = false,
   onSave,
   onDelete
@@ -188,9 +193,9 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
   const [collaboratorPin, setCollaboratorPin] = useState('');
 
   const [regime, setRegime] = useState<WorkScaleRegime>('5x2');
-  const [weeklyLegalHours, setWeeklyLegalHours] = useState<number>(44);
+  const [weeklyLegalHours, setWeeklyLegalHours] = useState<number>(defaultWeeklyLegalHours);
   const [useCustomLegalDaily, setUseCustomLegalDaily] = useState(false);
-  const [customLegalDailyMinutes, setCustomLegalDailyMinutes] = useState<number>(528);
+  const [customLegalDailyMinutes, setCustomLegalDailyMinutes] = useState<number>(504);
   const [legalStartTime, setLegalStartTime] = useState('');
   const [legalEndTime, setLegalEndTime] = useState('');
 
@@ -201,7 +206,7 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
   const [workDays, setWorkDays] = useState<WeekdayKey[]>(['seg', 'ter', 'qua', 'qui', 'sex']);
 
   const [baseSalary, setBaseSalary] = useState<string>('0');
-  const [monthlyDivisor, setMonthlyDivisor] = useState<number>(220);
+  const [monthlyDivisor, setMonthlyDivisor] = useState<number>(defaultMonthlyDivisor);
   const [overtimeRateWeekday, setOvertimeRateWeekday] = useState<number>(1.5);
   const [overtimeRateHoliday, setOvertimeRateHoliday] = useState<number>(2.0);
   const [includeDsrReflex, setIncludeDsrReflex] = useState(false);
@@ -231,7 +236,7 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
 
       const reg = initialSlot.regime || '5x2';
       setRegime(reg);
-      const wHours = Number(initialSlot.weeklyLegalHours || 44);
+      const wHours = Number(initialSlot.weeklyLegalHours || defaultWeeklyLegalHours || 42);
       setWeeklyLegalHours(wHours);
 
       const defaultDerivedLegal = reg === '5x2' ? Math.round((wHours * 60) / 5) : reg === '6x1' ? Math.round((wHours * 60) / 6) : 660;
@@ -254,7 +259,7 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
       );
 
       setBaseSalary(String(initialSlot.baseSalary ?? 0));
-      setMonthlyDivisor(Number(initialSlot.monthlyDivisor || 220));
+      setMonthlyDivisor(Number(initialSlot.monthlyDivisor || defaultMonthlyDivisor || 210));
       setOvertimeRateWeekday(Number(initialSlot.overtimeRateWeekday || 1.5));
       setOvertimeRateHoliday(Number(initialSlot.overtimeRateHoliday || 2.0));
       setIncludeDsrReflex(Number(initialSlot.estimatedDsrPercent || 0) > 0);
@@ -278,9 +283,9 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
       setCollaboratorEmail('');
       setCollaboratorPin('');
       setRegime('5x2');
-      setWeeklyLegalHours(44);
+      setWeeklyLegalHours(defaultWeeklyLegalHours || 42);
       setUseCustomLegalDaily(false);
-      setCustomLegalDailyMinutes(528);
+      setCustomLegalDailyMinutes(Math.round(((defaultWeeklyLegalHours || 42) * 60) / 5));
       setLegalStartTime('');
       setLegalEndTime('');
       setContractualStartTime('11:00');
@@ -289,7 +294,7 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
       setBreaks([]);
       setWorkDays(['seg', 'ter', 'qua', 'qui', 'sex']);
       setBaseSalary('0');
-      setMonthlyDivisor(220);
+      setMonthlyDivisor(defaultMonthlyDivisor || 210);
       setOvertimeRateWeekday(1.5);
       setOvertimeRateHoliday(2.0);
       setIncludeDsrReflex(false);
@@ -298,7 +303,14 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
       setReliefPartnerSlotIds([]);
       setNotes('');
     }
-  }, [isOpen, initialSlot, nextSuggestedCode, sectors]);
+  }, [
+    isOpen,
+    initialSlot,
+    nextSuggestedCode,
+    sectors,
+    defaultWeeklyLegalHours,
+    defaultMonthlyDivisor
+  ]);
 
   const selectedSector = useMemo(
     () => sectors.find((s) => s.id === sectorId) || null,
@@ -873,11 +885,16 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
                   </label>
                   <select
                     value={weeklyLegalHours}
-                    onChange={(e) => setWeeklyLegalHours(Number(e.target.value))}
+                    onChange={(e) => {
+                      const nextW = Number(e.target.value);
+                      setWeeklyLegalHours(nextW);
+                      setMonthlyDivisor(Math.round(nextW * 5));
+                    }}
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#182229] text-xs font-semibold text-slate-900 dark:text-white"
                   >
-                    <option value={44}>44h semanais (Padrão CLT)</option>
-                    <option value={40}>40h semanais (8h00/dia no 5x2)</option>
+                    <option value={42}>42h semanais (8h24m/dia • Lei 5x2 Dez/2026)</option>
+                    <option value={40}>40h semanais (8h00/dia • Meta Dez/2027)</option>
+                    <option value={44}>44h semanais (8h48m/dia • Legado / CCT)</option>
                     <option value={36}>36h semanais</option>
                     <option value={30}>30h semanais</option>
                   </select>
@@ -1054,9 +1071,11 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
                   onChange={(e) => setMonthlyDivisor(Number(e.target.value))}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#111b21] text-sm text-slate-900 dark:text-white"
                 >
-                  <option value={220}>220h (44h/sem)</option>
-                  <option value={200}>200h (40h/sem)</option>
+                  <option value={210}>210h (42h/sem • Lei Dez/2026)</option>
+                  <option value={200}>200h (40h/sem • Meta 2027)</option>
+                  <option value={220}>220h (44h/sem • Legado/CCT)</option>
                   <option value={180}>180h (36h / 12x36)</option>
+                  <option value={150}>150h (30h/sem)</option>
                 </select>
               </div>
 
@@ -1094,8 +1113,8 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
               </div>
             </div>
 
-            {/* Live Overtime & Compensation Preview Banner */}
-            <div className="p-3.5 rounded-2xl bg-white dark:bg-[#111b21] border border-slate-200 dark:border-white/10 grid grid-cols-2 sm:grid-cols-5 gap-3">
+            {/* Live Overtime, Night Shift & Compensation Preview Banner */}
+            <div className="p-3.5 rounded-2xl bg-white dark:bg-[#111b21] border border-slate-200 dark:border-white/10 grid grid-cols-2 sm:grid-cols-6 gap-3">
               <div>
                 <span className="block text-[10px] uppercase font-bold text-slate-400">
                   Normal / Dia
@@ -1138,13 +1157,39 @@ export const HrSlotEditorModal: React.FC<HrSlotEditorModalProps> = ({
               </div>
               <div>
                 <span className="block text-[10px] uppercase font-bold text-slate-400">
+                  Noturno (22h–05h)
+                </span>
+                <span className="text-sm font-bold text-indigo-600 dark:text-indigo-400 flex items-center gap-1">
+                  {livePreview.nightClockDailyMinutes > 0 ? (
+                    <>
+                      <Moon size={12} />
+                      {livePreview.baseSalary > 0
+                        ? formatBRL(livePreview.monthlyNightShiftAllowanceValue)
+                        : `${livePreview.formattedNightClockDaily}/d`}
+                    </>
+                  ) : (
+                    '0h'
+                  )}
+                </span>
+              </div>
+              <div>
+                <span className="block text-[10px] uppercase font-bold text-slate-400">
                   Total Estimado
                 </span>
                 <span className="text-sm font-black text-emerald-600 dark:text-emerald-400">
-                  {formatBRL(livePreview.totalEstimatedMonthlyCompensation)}
+                  {formatBRL(livePreview.totalEstimatedMonthlyCompensationWithNight)}
                 </span>
               </div>
             </div>
+
+            {livePreview.suppressedBreakDailyMinutes > 0 && (
+              <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-700 dark:text-rose-300 font-semibold flex items-center gap-2">
+                <AlertTriangle size={14} className="shrink-0" />
+                <span>
+                  Atenção Intrajornada (Art. 71 §4º CLT): jornada líquida superior a 6h exige mínimo de {livePreview.minRequiredBreakMinutes} min de intervalo ({livePreview.suppressedBreakDailyMinutes} min suprimidos).
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Linked Checklists & Relief Partners */}

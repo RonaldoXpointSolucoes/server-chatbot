@@ -1,5 +1,5 @@
 import { Suspense, lazy, ComponentType } from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import ProtectedRoute from './components/ProtectedRoute';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import ChatDashboard from './pages/ChatDashboard';
@@ -93,6 +93,10 @@ const ChecklistBuilder = lazyWithRetry(() => import('./pages/checklist/Checklist
 const ChecklistTablet = lazyWithRetry(() => import('./pages/checklist/ChecklistTablet'));
 const ChecklistSettings = lazyWithRetry(() => import('./pages/checklist/ChecklistSettings'));
 const ChecklistHrPlanner = lazyWithRetry(() => import('./pages/checklist/ChecklistHrPlanner'));
+const RhCollaborators360Page = lazyWithRetry(() => import('./pages/rh/RhCollaborators360Page'));
+const RhPayrollAccountingPage = lazyWithRetry(() => import('./pages/rh/RhPayrollAccountingPage'));
+const RhProvisionsTrctPage = lazyWithRetry(() => import('./pages/rh/RhProvisionsTrctPage'));
+const RhTimeclockPage = lazyWithRetry(() => import('./pages/rh/RhTimeclockPage'));
 const InstanceManagerStandalone = lazyWithRetry(() => import('./pages/InstanceManagerStandalone'));
 const ConnectInstanceStandalone = lazyWithRetry(() => import('./pages/ConnectInstanceStandalone'));
 const VoucherDashboard = lazyWithRetry(() => import('./pages/voucher/VoucherDashboard'));
@@ -128,6 +132,12 @@ document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.se
 function PushNotificationManager() {
   usePushNotifications();
   return null;
+}
+
+function LegacyChecklistRhRedirect({ defaultTab }: { defaultTab?: string }) {
+  const location = useLocation();
+  const suffix = location.search || (defaultTab ? `?tab=${defaultTab}` : '');
+  return <Navigate to={`/rh/escala${suffix}`} replace />;
 }
 
 // Roteador Raiz Inteligente (Detecta se o acesso é via domínio de voucher ou Totem Cozinha instalado em modo PWA)
@@ -233,9 +243,18 @@ export default function App() {
             {/* Rotas Nativas do Módulo de Checklists Operacionais (Tema Administrativo) */}
             <Route path="/checklist/dashboard" element={<ErrorBoundary><ChecklistDashboard /></ErrorBoundary>} />
             <Route path="/checklist/builder" element={<ErrorBoundary><ChecklistBuilder /></ErrorBoundary>} />
-            <Route path="/checklist/rh" element={<ErrorBoundary><ChecklistHrPlanner /></ErrorBoundary>} />
-            <Route path="/checklist/escala" element={<ErrorBoundary><ChecklistHrPlanner /></ErrorBoundary>} />
+            <Route path="/checklist/rh" element={<LegacyChecklistRhRedirect />} />
+            <Route path="/checklist/escala" element={<LegacyChecklistRhRedirect defaultTab="escala" />} />
             <Route path="/checklist/settings" element={<ErrorBoundary><ChecklistSettings /></ErrorBoundary>} />
+
+            {/* Módulo Dedicado RH & Gestão de Pessoas 360º (Lei 5x2 • 42h / Divisor 210) */}
+            <Route path="/rh" element={<Navigate to="/rh/colaboradores" replace />} />
+            <Route path="/rh/colaboradores" element={<ErrorBoundary><RhCollaborators360Page /></ErrorBoundary>} />
+            <Route path="/rh/escala" element={<ErrorBoundary><ChecklistHrPlanner /></ErrorBoundary>} />
+            <Route path="/rh/folha" element={<ErrorBoundary><RhPayrollAccountingPage /></ErrorBoundary>} />
+            <Route path="/rh/provisoes" element={<ErrorBoundary><RhProvisionsTrctPage /></ErrorBoundary>} />
+            <Route path="/rh/ponto" element={<ErrorBoundary><RhTimeclockPage /></ErrorBoundary>} />
+            <Route path="/rh/configuracoes" element={<ErrorBoundary><ChecklistHrPlanner /></ErrorBoundary>} />
 
             {/* Módulo de Vouchers Digitais Corporativos */}
             <Route path="/vouchers" element={<ErrorBoundary><VoucherDashboard /></ErrorBoundary>} />

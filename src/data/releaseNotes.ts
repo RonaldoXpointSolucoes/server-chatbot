@@ -712,6 +712,214 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.1.2',
+    date: '30/12/2026',
+    summary:
+      'Módulo Exclusivo RH & Gestão de Pessoas 360º, Nova Legislação 5x2 (EC 141/2026 • 42h / 8h24min), Importador da Contabilidade, Férias/13º/Rescisão (TRCT) & Hub de Ponto (v9.1.2)',
+    notes: [
+      {
+        id: 'v9-1-2-rh-standalone-module-and-collaborators-360',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Módulo Exclusivo RH & Gestão de Pessoas + Cadastro Único 360º do Colaborador',
+        description:
+          'Novo módulo SaaS dedicado de RH & Gestão de Pessoas na barra lateral principal (logo abaixo de Checklists Operacionais) com a Ficha Única 360º do Colaborador (/rh/colaboradores): unifica dados pessoais e documentos (CPF, PIS, CTPS Digital, CNH, ASO), contrato e cargo, salário, benefícios, chave PIX e vínculos ativos do ecossistema (PIN do Totem PWA, login do Chat e posto da escala) em uma única fonte de verdade sem duplicar cadastros.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Menu Lateral ➔ RH & Gestão de Pessoas ➔ Colaboradores (360º) (/rh/colaboradores)',
+          purpose:
+            'Centralizar toda a vida funcional, contratual, salarial e de acessos operacionais (Chat, PIN do Totem e Escala) de cada colaborador em um único prontuário 360º multi-empresa.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo (logo abaixo de Checklists Operacionais) ➔ RH & Gestão de Pessoas',
+            '2. Clique no submenu "Colaboradores (360º)" (/rh/colaboradores)',
+            '3. Clique em qualquer card de colaborador ou em "+ Novo Colaborador 360º" para abrir a Ficha 360º em 4 abas'
+          ],
+          howToTest: [
+            '1. Na barra lateral esquerda, localize o novo menu "RH & Gestão de Pessoas" abaixo de Checklists Operacionais e clique em "Colaboradores (360º)".',
+            '2. Confira os selos integrados em cada colaborador (acesso ao Chat, PIN do Totem, posto na Escala e Checklists do cargo).',
+            '3. Clique em um colaborador para abrir a Ficha 360º lateral e navegue pelas 4 abas: Dados Pessoais & Docs, Contrato & Admissão, Salário/Benefícios/PIX e Ecossistema/DP.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Menu Lateral Principal ➔ RH & Gestão de Pessoas ➔ Colaboradores (360º) (/rh/colaboradores)',
+            contextElements: ['📋 Checklists Operacionais', '👥 RH & Gestão de Pessoas', '📅 Quadro & Escala 5x2', '💰 Folha & Contabilidade'],
+            targetButtonLabel: '👤 Colaboradores (360º) 👆 Clique Aqui',
+            targetButtonPosition:
+              'Menu próprio "RH & Gestão de Pessoas" na barra lateral esquerda (logo abaixo de Checklists Operacionais) ➔ 1º item',
+            visualPreviewVariant: 'chat-header-modify'
+          },
+          quickAction: {
+            label: 'Abrir Colaboradores (360º)',
+            route: '/rh/colaboradores'
+          }
+        }
+      },
+      {
+        id: 'v9-1-2-ec141-2026-42h-5x2-sunday-closed-and-establishment-wizard',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Nova Legislação 5x2 (EC 141/2026 • 42h / 8h24min/dia), Domingo Fechado & Parametrização Obrigatória da Empresa',
+        description:
+          'Motor trabalhista atualizado para a Nova Lei 5x2 (EC 141/2026 • 42h semanais, 8h24min normais/dia, divisor 210, sem redução salarial, com opção de legado 44h/220) aliado ao Assistente de Parametrização do Estabelecimento (/rh/escala e /rh/configuracoes): respeita dias em que a casa não abre (ex: Domingo Fechado = DSR Fixo Coletivo automático para toda a equipe) e distribui apenas a 2ª folga variável entre Segunda e Sábado com cobertura cruzada.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Menu Lateral ➔ RH & Gestão de Pessoas ➔ Quadro & Escala 5x2 (/rh/escala)',
+          purpose:
+            'Garantir que nenhum cálculo de jornada normal, hora extra, adicional noturno ou escala mensal seja gerado no escuro, parametrizando os dias reais de abertura/fechamento da empresa e aplicando a jornada legal de 42h semanais (8h24min/dia • divisor 210).',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo (abaixo de Checklists Operacionais) ➔ RH & Gestão de Pessoas',
+            '2. Clique em "Quadro & Escala 5x2" (/rh/escala) ou em "Parametrização do RH" (/rh/configuracoes)',
+            '3. Revise o Assistente de Parametrização do Estabelecimento (Dias Fechados, Turnos e Base Legal 42h) e acesse a Aba 3 para simular a Escala 5x2'
+          ],
+          howToTest: [
+            '1. Acesse RH & Gestão de Pessoas ➔ "Quadro & Escala 5x2" (/rh/escala) e confira o Assistente de Parametrização com Domingo marcado como Fechado (DSR Fixo Coletivo) e base EC 141/2026 (42h/sem • 8h24m/dia • Div. 210).',
+            '2. Na Aba 1 (Quadro Operacional), observe a separação exata entre as 8h24m normais e as horas extras diárias + adicional noturno (22h–05h).',
+            '3. Na Aba 3 (Escala Mensal 5x2), clique em "Simular Sugestão 5x2 Equilibrada" e confirme que todos os domingos ficam travados como DSR Fixo (Casa Fechada) e apenas 1 folga móvel gira de Seg a Sáb.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Menu Lateral Principal ➔ RH & Gestão de Pessoas ➔ Quadro & Escala 5x2 (/rh/escala)',
+            contextElements: ['📋 Checklists Operacionais', '👥 RH & Gestão de Pessoas', '👤 Colaboradores (360º)', '⚙️ Parametrização do RH'],
+            targetButtonLabel: '📅 Quadro & Escala 5x2 (42h) 👆 Clique Aqui',
+            targetButtonPosition:
+              'Menu "RH & Gestão de Pessoas" logo abaixo de Checklists Operacionais ➔ 2º item (Quadro & Escala 5x2)',
+            visualPreviewVariant: 'chat-header-pin'
+          },
+          quickAction: {
+            label: 'Abrir Quadro & Escala 5x2 (42h)',
+            route: '/rh/escala'
+          }
+        }
+      },
+      {
+        id: 'v9-1-2-payroll-42h-and-accounting-import-center',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Folha Salarial 42h & Central de Importação da Contabilidade (XLSX, CSV, PDF)',
+        description:
+          'Painel completo de Folha Salarial & Contabilidade (/rh/folha) com cálculo no divisor 210 (42h), tabela progressiva oficial de INSS e IRRF, FGTS 8%, horas extras 50%/100% + reflexo de DSR, adicional noturno (+20% com fator de hora reduzida 52m30s) e Central de Importação Inteligente (XLSX, CSV e texto/PDF de holerites e resumos do contador) com conciliação automática por CPF/PIS/Matrícula/Nome e auditoria linha a linha entre Calculado pelo Sistema vs. Folha da Contabilidade.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Menu Lateral ➔ RH & Gestão de Pessoas ➔ Folha & Contabilidade (/rh/folha)',
+          purpose:
+            'Auditar a folha salarial mensal com precisão trabalhista na lei de 42h (divisor 210) e importar planilhas ou relatórios enviados pela contabilidade para apontar divergências de horas extras, descontos, INSS e FGTS antes do pagamento.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo (abaixo de Checklists Operacionais) ➔ RH & Gestão de Pessoas',
+            '2. Clique em "Folha & Contabilidade" (/rh/folha)',
+            '3. Consulte a Prévia da Competência 42h ou clique na aba/botão "Importar da Contabilidade (XLSX / CSV / PDF)"'
+          ],
+          howToTest: [
+            '1. Acesse RH & Gestão de Pessoas ➔ "Folha & Contabilidade" (/rh/folha).',
+            '2. Inspecione os cards executivos de Proventos, Horas Extras + DSR, Adicional Noturno, Descontos Legais (INSS/IRRF/VT), FGTS e Líquido a Pagar.',
+            '3. Teste a Central de Importação enviando uma planilha XLSX/CSV ou colando o resumo da contabilidade para visualizar o vínculo por colaborador e o comparativo Calculado vs. Contabilidade.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Menu Lateral Principal ➔ RH & Gestão de Pessoas ➔ Folha & Contabilidade (/rh/folha)',
+            contextElements: ['📋 Checklists Operacionais', '👥 RH & Gestão de Pessoas', '📅 Quadro & Escala 5x2', '🏖️ Férias, 13º & Rescisão'],
+            targetButtonLabel: '💰 Folha & Contabilidade 👆 Clique Aqui',
+            targetButtonPosition:
+              'Menu "RH & Gestão de Pessoas" logo abaixo de Checklists Operacionais ➔ 3º item (Folha & Contabilidade)',
+            visualPreviewVariant: 'chat-order-cart'
+          },
+          quickAction: {
+            label: 'Abrir Folha & Contabilidade',
+            route: '/rh/folha'
+          }
+        }
+      },
+      {
+        id: 'v9-1-2-clt-vacations-13th-salary-and-trct-simulator',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Gestão de Férias CLT, 13º Salário & Simulador Completo de Rescisão (TRCT)',
+        description:
+          'Central de Provisões Trabalhistas & Desligamentos (/rh/provisoes) com controle de períodos aquisitivos e concessivos de Férias CLT (alerta preventivo de férias em dobro, fracionamento legal em até 3 períodos art. 134 §1º e abono pecuniário de 1/3), provisão de 13º Salário (1ª e 2ª parcelas com reflexos variáveis) e Simulador Completo de Rescisão Contratual (TRCT) para Demissão sem Justa Causa, Pedido de Demissão, Acordo Art. 484-A (20% multa FGTS), Término de Experiência e Justa Causa.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Menu Lateral ➔ RH & Gestão de Pessoas ➔ Férias, 13º & Rescisão (/rh/provisoes)',
+          purpose:
+            'Prevenir passivos de férias vencidas, provisionar o caixa anual de 13º salário + encargos e simular em segundos o custo exato de qualquer rescisão contratual (inclusive Aviso Prévio Proporcional Lei 12.506/2011 e Multa FGTS 40%/20%).',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo (abaixo de Checklists Operacionais) ➔ RH & Gestão de Pessoas',
+            '2. Clique em "Férias, 13º & Rescisão" (/rh/provisoes)',
+            '3. Alterne entre os painéis de Férias CLT, Provisão de 13º Salário e Simulador Completo de Rescisão (TRCT)'
+          ],
+          howToTest: [
+            '1. Acesse RH & Gestão de Pessoas ➔ "Férias, 13º & Rescisão" (/rh/provisoes).',
+            '2. Verifique o mapa de períodos aquisitivos/concessivos de Férias e a projeção de 1ª e 2ª parcelas do 13º Salário da equipe.',
+            '3. No Simulador TRCT, selecione um colaborador e o motivo (ex: Sem Justa Causa ou Acordo Art. 484-A) para ver todas as verbas rescisórias detalhadas em memória antes de salvar.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Menu Lateral Principal ➔ RH & Gestão de Pessoas ➔ Férias, 13º & Rescisão (/rh/provisoes)',
+            contextElements: ['📋 Checklists Operacionais', '👥 RH & Gestão de Pessoas', '💰 Folha & Contabilidade', '⏱️ Ponto & Frequência'],
+            targetButtonLabel: '🏖️ Férias, 13º & Rescisão (TRCT) 👆 Clique Aqui',
+            targetButtonPosition:
+              'Menu "RH & Gestão de Pessoas" logo abaixo de Checklists Operacionais ➔ 4º item (Férias, 13º & Rescisão)',
+            visualPreviewVariant: 'chat-history-sync'
+          },
+          quickAction: {
+            label: 'Abrir Férias, 13º & Simulador TRCT',
+            route: '/rh/provisoes'
+          }
+        }
+      },
+      {
+        id: 'v9-1-2-timeclock-absences-certificates-and-api-hub',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Ponto & Frequência: Faltas, Atestados & Hub API de Ponto em Tempo Real',
+        description:
+          'Módulo de Ponto, Frequência & Ocorrências (/rh/ponto) para lançamento estruturado de faltas injustificadas (com impacto direto no desconto do dia, perda do DSR da semana e redução proporcional de férias art. 130 CLT), atestados médicos (CID opcional e anexo), atrasos, banco de horas e Hub de Integração de Ponto Eletrônico preparado para REP-P / Portaria 671 (AFD/AFDT) e APIs/Webhooks em tempo real (Tangerino/Sólides, Pontomais, Kairos, Control iD e Secullum).',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Menu Lateral ➔ RH & Gestão de Pessoas ➔ Ponto & Frequência (/rh/ponto)',
+          purpose:
+            'Controlar assiduidade, faltas, atestados médicos e banco de horas conectados à folha salarial 42h, deixando o ecossistema pronto para recepção automática de batidas via API/Webhook ou arquivo AFD.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo (abaixo de Checklists Operacionais) ➔ RH & Gestão de Pessoas',
+            '2. Clique em "Ponto & Frequência" (/rh/ponto)',
+            '3. Registre ocorrências (Falta, Atestado, Atraso, Banco de Horas) ou acesse a aba "Hub API & Relógio de Ponto (REP-P)"'
+          ],
+          howToTest: [
+            '1. Acesse RH & Gestão de Pessoas ➔ "Ponto & Frequência" (/rh/ponto).',
+            '2. Confira o painel de ocorrências e simule/registre um evento de frequência ou atestado com cálculo automático de reflexos.',
+            '3. Abra a seção Hub API de Ponto em Tempo Real para visualizar os conectores homologados (Portaria 671 / AFD, Pontomais, Tangerino, Control iD, Secullum e Webhook).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Menu Lateral Principal ➔ RH & Gestão de Pessoas ➔ Ponto & Frequência (/rh/ponto)',
+            contextElements: ['📋 Checklists Operacionais', '👥 RH & Gestão de Pessoas', '🏖️ Férias, 13º & Rescisão', '⚙️ Parametrização do RH'],
+            targetButtonLabel: '⏱️ Ponto & Frequência 👆 Clique Aqui',
+            targetButtonPosition:
+              'Menu "RH & Gestão de Pessoas" logo abaixo de Checklists Operacionais ➔ 5º item (Ponto & Frequência)',
+            visualPreviewVariant: 'chat-bubble-star'
+          },
+          quickAction: {
+            label: 'Abrir Ponto & Frequência',
+            route: '/rh/ponto'
+          }
+        }
+      },
+      {
+        id: 'v9-1-2-improvements-sidebar-separation-apps-removal-nightshift-oj410',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Separação Definitiva do Menu RH, Remoção do Menu Legado Apps, Adicional Noturno Automático (52m30s) & Validação OJ 410 TST',
+        description:
+          'Desacopla definitivamente o RH de dentro de Checklists Operacionais para seu próprio menu principal "RH & Gestão de Pessoas" logo abaixo na sidebar (mantendo redirecionamento transparente de /checklist/rh e /checklist/escala), remove o menu legado "Apps" para limpeza visual da navegação, adiciona cálculo automático de Adicional Noturno urbano (22h–05h com hora noturna reduzida de 52m30s e acréscimo mínimo de +20%) e audita alertas trabalhistas da OJ 410 do TST (>6 dias consecutivos sem DSR).'
+      }
+    ]
+  },
+  {
     version: '9.1.1',
     date: '30/12/2026',
     summary:

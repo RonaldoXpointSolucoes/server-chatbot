@@ -47,20 +47,24 @@ import {
   upsertSectorOperatingHours,
   upsertTenantHrSettings,
   upsertWorkforceSlot,
-  type TenantHrWorkspaceData
+  type TenantHrWorkspaceData,
+  type UpsertTenantHrSettingsPatch
 } from '../../services/hrWorkforceService';
 import {
+  HrEstablishmentOnboardingModal,
   HrHireVacancyModal,
   HrMonthlyScheduleTab,
   HrRoadmapMindMapTab,
   HrSectorHoursModal,
   HrSlotEditorModal,
   HrWorkforceRosterTab,
+  computeEstablishmentReadinessDiagnostics,
   type HrCreateSectorPayload,
   type HrHireVacancyPayload,
   type HrSectorOperatingHoursPatch,
   type HrSlotUpsertPayload
 } from '../../components/checklist/hr';
+import { RhModuleHeaderNav } from '../../components/rh/RhModuleHeaderNav';
 
 type HrPlannerTabKey = 'quadro' | 'mapa' | 'escala';
 
@@ -100,13 +104,13 @@ export default function ChecklistHrPlanner() {
       : '');
   const tenantName = tenantInfo?.name || 'Operação SaaS';
 
-  // Sync active tab with URL (?tab=quadro|mapa|escala or /checklist/escala shortcut)
+  // Sync active tab with URL (?tab=quadro|mapa|escala or /checklist/escala legacy shortcut)
   const resolvedTabFromUrl = useMemo<HrPlannerTabKey>(() => {
     const raw = (searchParams.get('tab') || '').toLowerCase();
     if (raw === 'quadro' || raw === 'mapa' || raw === 'escala') {
       return raw;
     }
-    if (location.pathname.endsWith('/escala')) {
+    if (location.pathname.endsWith('/checklist/escala')) {
       return 'escala';
     }
     return 'quadro';
@@ -150,11 +154,20 @@ export default function ChecklistHrPlanner() {
   const [hireTargetSlot, setHireTargetSlot] = useState<WorkforceSlot | null>(null);
   const [sectorHoursModalOpen, setSectorHoursModalOpen] = useState(false);
   const [showDefaultsPopover, setShowDefaultsPopover] = useState(false);
+  const [onboardingModalManualOpen, setOnboardingModalManualOpen] = useState(false);
+  const [onboardingDismissedForTenant, setOnboardingDismissedForTenant] = useState<
+    Record<string, boolean>
+  >({});
 
-  // Tenant HR Defaults draft state
+  const isParametrizacaoRoute =
+    location.pathname.startsWith('/rh/configuracoes') ||
+    searchParams.get('tab') === 'configuracoes' ||
+    searchParams.get('tab') === 'parametrizacao';
+
+  // Tenant HR Defaults draft state (Dec/2026 EC 141/2026: 42h / 504m / div 210)
   const [draftDefaultRegime, setDraftDefaultRegime] = useState<WorkScaleRegime>('5x2');
-  const [draftLegalWeeklyHours, setDraftLegalWeeklyHours] = useState<number>(44);
-  const [draftMonthlyDivisor, setDraftMonthlyDivisor] = useState<number>(220);
+  const [draftLegalWeeklyHours, setDraftLegalWeeklyHours] = useState<number>(42);
+  const [draftMonthlyDivisor, setDraftMonthlyDivisor] = useState<number>(210);
   const [draftDefaultBreakMins, setDraftDefaultBreakMins] = useState<number>(60);
 
   const showToast = useCallback(
@@ -203,8 +216,8 @@ export default function ChecklistHrPlanner() {
 
         // Sync defaults popover values
         setDraftDefaultRegime(ws.settings.defaultScaleRegime || '5x2');
-        setDraftLegalWeeklyHours(ws.settings.legalWeeklyHours || 44);
-        setDraftMonthlyDivisor(ws.settings.monthlyDivisor || 220);
+        setDraftLegalWeeklyHours(ws.settings.legalWeeklyHours || 42);
+        setDraftMonthlyDivisor(ws.settings.monthlyDivisor || 210);
         setDraftDefaultBreakMins(ws.settings.defaultBreakMinutes ?? 60);
 
         const ym = targetMonthOverride || yearMonth;
@@ -243,10 +256,42 @@ export default function ChecklistHrPlanner() {
         tenantId: activeTenantId || null,
         slots: toEngineArray(slots),
         sectorOperatingHours: toEngineArray(sectorOperatingHours),
-        checklistTemplates: toEngineArray(checklistTemplates)
+        checklistTemplates: toEngineArray(checklistTemplates),
+        closedWeekdays: workspace?.settings.closedWeekdays,
+        fixedDsrWeekday: workspace?.settings.fixedDsrWeekday
       }),
-    [activeTenantId, slots, sectorOperatingHours, checklistTemplates]
+    [
+      activeTenantId,
+      slots,
+      sectorOperatingHours,
+      checklistTemplates,
+      workspace?.settings.closedWeekdays,
+      workspace?.settings.fixedDsrWeekday
+    ]
   );
+
+  const readinessDiagnostics = useMemo(() => {
+    if (!workspace) return null;
+    return computeEstablishmentReadinessDiagnostics({
+      settings: workspace.settings,
+      sectors: workspace.sectors,
+      slots: workspace.slots,
+      collaborators: workspace.collaborators
+    });
+  }, [workspace]);
+
+  const isOnboardingUnconfirmed = Boolean(
+    !loadingWorkspace && workspace && !workspace.settings.onboardingCompleted
+  );
+  const isDismissedThisSession = Boolean(
+    activeTenantId && onboardingDismissedForTenant[activeTenantId]
+  );
+  const shouldOpenOnboardingModal =
+    !isParametrizacaoRoute &&
+    Boolean(
+      workspace &&
+        (onboardingModalManualOpen || (isOnboardingUnconfirmed && !isDismissedThisSession))
+    );
 
   const handleUnitChange = async (nextUnitId: string) => {
     if (
@@ -345,6 +390,44 @@ export default function ChecklistHrPlanner() {
     }
   };
 
+  const handleSaveAndConfirmOnboarding = async (
+    patch: UpsertTenantHrSettingsPatch
+  ) => {
+    if (!activeTenantId) return;
+    setSavingAction(true);
+    try {
+      await upsertTenantHrSettings(activeTenantId, effectiveUnitId, {
+        ...patch,
+        onboardingCompleted: true
+      });
+      setOnboardingModalManualOpen(false);
+      setOnboardingDismissedForTenant((prev) => ({
+        ...prev,
+        [activeTenantId]: true
+      }));
+      showToast(
+        'success',
+        'Parametrização do estabelecimento confirmada e salva com sucesso!'
+      );
+      await loadWorkspaceAndSchedule(effectiveUnitId, yearMonth);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('error', `Falha ao salvar parametrização de RH: ${msg}`);
+    } finally {
+      setSavingAction(false);
+    }
+  };
+
+  const handleReviewOnboardingLater = () => {
+    setOnboardingModalManualOpen(false);
+    if (activeTenantId) {
+      setOnboardingDismissedForTenant((prev) => ({
+        ...prev,
+        [activeTenantId]: true
+      }));
+    }
+  };
+
   const handleOpenAddSlot = (presetSectorId?: string, presetSectorName?: string) => {
     const settings = workspace?.settings;
     setEditingSlot({
@@ -354,8 +437,9 @@ export default function ChecklistHrPlanner() {
       status: 'open_vacancy',
       urgency: 'urgent',
       regime: settings?.defaultScaleRegime || '5x2',
-      weeklyLegalHours: settings?.legalWeeklyHours || 44,
-      monthlyDivisor: settings?.monthlyDivisor || 220,
+      weeklyLegalHours: settings?.legalWeeklyHours || 42,
+      legalDailyMinutes: settings?.legalDailyMinutes || 504,
+      monthlyDivisor: settings?.monthlyDivisor || 210,
       breakMinutes: settings?.defaultBreakMinutes ?? 60,
       contractualStartTime: '11:00',
       contractualEndTime: '23:00'
@@ -677,6 +761,64 @@ export default function ChecklistHrPlanner() {
           </div>
         )}
 
+        {/* Top 6-Page RH & Gestão de Pessoas Module Navigation Pill Bar */}
+        <RhModuleHeaderNav
+          active={isParametrizacaoRoute ? 'configuracoes' : 'escala'}
+          tenantName={tenantName}
+          readinessScorePercent={readinessDiagnostics?.scorePercent ?? null}
+          pendingCount={readinessDiagnostics?.pendingCount ?? 0}
+          onOpenParameterization={() => setOnboardingModalManualOpen(true)}
+        />
+
+        {/* Context Readiness / Pending Establishment Parameterization Banner */}
+        {!isParametrizacaoRoute && isOnboardingUnconfirmed && workspace && (
+          <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-r from-amber-500/15 via-indigo-500/10 to-emerald-500/10 border border-amber-500/40 flex flex-wrap items-center justify-between gap-4 shadow-sm">
+            <div className="flex items-start gap-3.5 max-w-4xl">
+              <div className="w-10 h-10 rounded-2xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-600 dark:text-amber-300 shrink-0">
+                <AlertTriangle size={20} />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-xs sm:text-sm font-black text-slate-900 dark:text-white">
+                    Pendências de Contexto do Estabelecimento — Revise e Confirme a Parametrização 2026
+                  </h3>
+                  {readinessDiagnostics && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-800 dark:text-amber-200 text-[10px] font-black">
+                      Prontidão {readinessDiagnostics.scorePercent}%
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-700 dark:text-slate-300 mt-0.5">
+                  Pré-carregamos{' '}
+                  <strong>
+                    {workspace.settings.closedWeekdays.length > 0
+                      ? `Fechado em ${workspace.settings.closedWeekdays.map((d) => d.toUpperCase()).join(', ')} (Folga Fixa Coletiva)`
+                      : 'Operação 7 dias/sem'}
+                  </strong>{' '}
+                  e a <strong>Nova Lei 5x2 Dez/2026 ({workspace.settings.legalWeeklyHours}h/sem • 8h 24m/dia • Divisor {workspace.settings.monthlyDivisor})</strong>.
+                  {readinessDiagnostics && readinessDiagnostics.missingSlotSalaryCount > 0
+                    ? ` Restam ${readinessDiagnostics.missingSlotSalaryCount} colaborador(es) sem salário base`
+                    : ''}
+                  {readinessDiagnostics && readinessDiagnostics.openVacanciesCount > 0
+                    ? ` e ${readinessDiagnostics.openVacanciesCount} vaga(s) em aberto.`
+                    : '.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setOnboardingModalManualOpen(true)}
+                className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black shadow-md shadow-amber-500/20 flex items-center gap-1.5"
+              >
+                <Sparkles size={14} />
+                Revisar & Confirmar Parametrização
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Top Page Header */}
         <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#111b21] border border-slate-200 dark:border-white/10 shadow-sm space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-4">
@@ -707,7 +849,7 @@ export default function ChecklistHrPlanner() {
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-[#8696a0] mt-0.5">
-                  Gestão unificada de postos contratados, vagas em aberto, separação entre jornada legal CLT e horas extras diárias, salários e estrutura mensal de folgas
+                  Gestão unificada de postos contratados, vagas em aberto, Nova Lei 5x2 Dez/2026 (42h • 8h 24m/dia • Divisor 210), adicional noturno, salários e escala mensal com folga fixa nos dias fechados
                 </p>
               </div>
             </div>
@@ -731,6 +873,19 @@ export default function ChecklistHrPlanner() {
                 </div>
               )}
 
+              <button
+                type="button"
+                onClick={() => setOnboardingModalManualOpen(true)}
+                className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                  isOnboardingUnconfirmed
+                    ? 'border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-200 hover:bg-amber-500/25'
+                    : 'border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20'
+                }`}
+              >
+                <Sparkles size={14} />
+                Parametrização do Estabelecimento
+              </button>
+
               {/* Tenant HR Regime Defaults Trigger */}
               <div className="relative">
                 <button
@@ -739,9 +894,9 @@ export default function ChecklistHrPlanner() {
                   className="px-3 py-2 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#182229] hover:border-indigo-400 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition-colors"
                 >
                   <Sliders size={14} className="text-indigo-500" />
-                  Padrão CLT: {workspace?.settings.defaultScaleRegime || '5x2'} •{' '}
-                  {workspace?.settings.legalWeeklyHours || 44}h /{' '}
-                  {workspace?.settings.monthlyDivisor || 220}
+                  Lei CLT: {workspace?.settings.defaultScaleRegime || '5x2'} •{' '}
+                  {workspace?.settings.legalWeeklyHours || 42}h /{' '}
+                  {workspace?.settings.monthlyDivisor || 210}
                 </button>
 
                 {showDefaultsPopover && (
@@ -751,7 +906,7 @@ export default function ChecklistHrPlanner() {
                   >
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-black text-slate-900 dark:text-white">
-                        Parâmetros Padrão CLT da Empresa
+                        Parâmetros Padrão CLT (EC 141/2026)
                       </span>
                       <button
                         type="button"
@@ -789,12 +944,15 @@ export default function ChecklistHrPlanner() {
                           onChange={(e) => {
                             const val = Number(e.target.value);
                             setDraftLegalWeeklyHours(val);
-                            setDraftMonthlyDivisor(val === 40 ? 200 : val === 36 ? 180 : 220);
+                            setDraftMonthlyDivisor(
+                              val === 42 ? 210 : val === 40 ? 200 : val === 36 ? 180 : 220
+                            );
                           }}
                           className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#111b21] text-xs font-bold text-slate-900 dark:text-white"
                         >
-                          <option value={44}>44h/sem (8h48/dia)</option>
-                          <option value={40}>40h/sem (8h00/dia)</option>
+                          <option value={42}>42h/sem (8h24 • Dez/26)</option>
+                          <option value={40}>40h/sem (8h00 • 2027)</option>
+                          <option value={44}>44h/sem (8h48 • Legado)</option>
                           <option value={36}>36h/sem</option>
                         </select>
                       </div>
@@ -808,9 +966,10 @@ export default function ChecklistHrPlanner() {
                           onChange={(e) => setDraftMonthlyDivisor(Number(e.target.value))}
                           className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#111b21] text-xs font-bold text-slate-900 dark:text-white"
                         >
-                          <option value={220}>220 horas</option>
-                          <option value={200}>200 horas</option>
-                          <option value={180}>180 horas</option>
+                          <option value={210}>210 horas (42h/sem)</option>
+                          <option value={200}>200 horas (40h/sem)</option>
+                          <option value={220}>220 horas (44h/sem)</option>
+                          <option value={180}>180 horas (36h/sem)</option>
                         </select>
                       </div>
 
@@ -974,9 +1133,23 @@ export default function ChecklistHrPlanner() {
           <div className="p-14 rounded-3xl bg-white dark:bg-[#111b21] border border-slate-200 dark:border-white/10 flex flex-col items-center justify-center gap-3">
             <Clock size={28} className="text-indigo-500 animate-spin" />
             <span className="text-xs font-bold text-slate-500 dark:text-[#8696a0]">
-              Carregando quadro operacional, jornadas CLT/5x2 e estrutura de escala...
+              Carregando quadro operacional, jornadas CLT/5x2 (42h) e estrutura de escala...
             </span>
           </div>
+        ) : isParametrizacaoRoute && workspace ? (
+          <HrEstablishmentOnboardingModal
+            isOpen={true}
+            mode="inline"
+            tenantName={tenantName}
+            settings={workspace.settings}
+            sectors={workspace.sectors}
+            slots={slots}
+            collaborators={workspace.collaborators}
+            saving={savingAction}
+            onSaveAndConfirm={handleSaveAndConfirmOnboarding}
+            onOpenSectorHours={() => setSectorHoursModalOpen(true)}
+            onNavigateToRoute={(route) => navigate(route)}
+          />
         ) : (
           <>
             {activeTab === 'quadro' && (
@@ -987,6 +1160,11 @@ export default function ChecklistHrPlanner() {
                 checklists={checklistTemplates}
                 profiles={workspace?.collaborators || []}
                 roadmapSummary={roadmapSummary}
+                closedWeekdays={workspace?.settings.closedWeekdays}
+                fixedDsrWeekday={workspace?.settings.fixedDsrWeekday}
+                defaultWeeklyLegalHours={workspace?.settings.legalWeeklyHours || 42}
+                defaultLegalDailyMinutes={workspace?.settings.legalDailyMinutes || 504}
+                defaultMonthlyDivisor={workspace?.settings.monthlyDivisor || 210}
                 loading={loadingWorkspace}
                 importingCollaborators={importingCollabs}
                 onAddSlot={() => handleOpenAddSlot()}
@@ -1011,6 +1189,8 @@ export default function ChecklistHrPlanner() {
                 sectorOperatingHours={sectorOperatingHours}
                 checklists={checklistTemplates}
                 roadmapSummary={roadmapSummary}
+                closedWeekdays={workspace?.settings.closedWeekdays}
+                fixedDsrWeekday={workspace?.settings.fixedDsrWeekday}
                 onHireVacancy={(slot) => setHireTargetSlot(slot)}
                 onEditSlot={handleOpenEditSlot}
                 onAddSlotForSector={(secId, secName) =>
@@ -1026,6 +1206,11 @@ export default function ChecklistHrPlanner() {
                 schedule={schedule}
                 yearMonth={yearMonth}
                 sectorOperatingHours={sectorOperatingHours}
+                closedWeekdays={workspace?.settings.closedWeekdays}
+                fixedDsrWeekday={workspace?.settings.fixedDsrWeekday}
+                legalWeeklyHours={workspace?.settings.legalWeeklyHours || 42}
+                legalDailyMinutes={workspace?.settings.legalDailyMinutes || 504}
+                monthlyDivisor={workspace?.settings.monthlyDivisor || 210}
                 hasUnsavedChanges={hasUnsavedScheduleChanges}
                 saving={savingAction || loadingSchedule}
                 onYearMonthChange={handleYearMonthChange}
@@ -1034,6 +1219,7 @@ export default function ChecklistHrPlanner() {
                 onPublishSchedule={handleSaveSchedule}
                 onResetSchedule={handleResetMonthlySchedule}
                 onHireVacancy={(slot) => setHireTargetSlot(slot)}
+                onOpenParameterization={() => setOnboardingModalManualOpen(true)}
               />
             )}
           </>
@@ -1041,6 +1227,26 @@ export default function ChecklistHrPlanner() {
       </div>
 
       {/* Modals */}
+      {workspace && (
+        <HrEstablishmentOnboardingModal
+          isOpen={shouldOpenOnboardingModal}
+          mode="modal"
+          tenantName={tenantName}
+          settings={workspace.settings}
+          sectors={workspace.sectors}
+          slots={slots}
+          collaborators={workspace.collaborators}
+          saving={savingAction}
+          onSaveAndConfirm={handleSaveAndConfirmOnboarding}
+          onReviewLater={handleReviewOnboardingLater}
+          onOpenSectorHours={() => setSectorHoursModalOpen(true)}
+          onNavigateToRoute={(route) => {
+            setOnboardingModalManualOpen(false);
+            navigate(route);
+          }}
+        />
+      )}
+
       <HrSlotEditorModal
         isOpen={slotModalOpen}
         onClose={() => {
@@ -1054,6 +1260,8 @@ export default function ChecklistHrPlanner() {
         profiles={workspace?.collaborators || []}
         checklists={checklistTemplates}
         defaultUnitId={effectiveUnitId}
+        defaultWeeklyLegalHours={workspace?.settings.legalWeeklyHours || 42}
+        defaultMonthlyDivisor={workspace?.settings.monthlyDivisor || 210}
         saving={savingAction}
         onSave={handleSaveSlot}
         onDelete={handleDeleteSlot}

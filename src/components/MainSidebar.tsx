@@ -1,14 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { 
-  Search, 
   Inbox, 
   MessageCircle, 
   CheckSquare,
-  AtSign, 
   Clock, 
   Users, 
-  Layers, 
   Tag, 
   LayoutDashboard, 
   Contact, 
@@ -20,30 +17,26 @@ import {
   ChevronRight,
   Briefcase,
   History,
-  Mails,
   Bot,
   Info,
   ShieldCheck,
   MoreVertical,
-  RotateCcw,
   RefreshCw,
-  Network,
   ScrollText,
   MessageSquareReply,
-  Workflow,
-  Zap,
   User,
   UserSquare2,
-  Code2,
   Repeat,
   CalendarDays,
+  Receipt,
+  Umbrella,
+  Sliders,
   Puzzle,
   Smartphone,
   Edit2,
   Plus,
   CheckCircle2,
   LogOut,
-  Store,
   X,
   QrCode,
   ClipboardList,
@@ -122,29 +115,46 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
   const setReopenedTicketToast = useChatStore(state => state.setReopenedTicketToast);
   const [isCreateInboxModalOpen, setIsCreateInboxModalOpen] = useState(false);
   const [manageGroupsTarget, setManageGroupsTarget] = useState<{ id: string; name: string } | null>(null);
+  const isChecklistOperationalRoute =
+    location.pathname.startsWith('/checklist/') &&
+    !location.pathname.startsWith('/checklist/rh') &&
+    !location.pathname.startsWith('/checklist/escala');
+  const isRhRoute = location.pathname.startsWith('/rh');
+
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>(() => {
+    const defaults: Record<string, boolean> = {
+      conversations: true,
+      crm: false,
+      checklists: isChecklistOperationalRoute,
+      rh: isRhRoute,
+      vouchers: false,
+      channels: true,
+      labels: false,
+      settings: false
+    };
     const saved = localStorage.getItem('sidebar_expanded_sections_v2');
     if (saved) {
       try {
-        return JSON.parse(saved);
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') {
+          const rest = { ...parsed };
+          delete rest.apps;
+          delete rest.appsDelivery;
+          return {
+            ...defaults,
+            ...rest,
+            ...(isChecklistOperationalRoute ? { checklists: true } : {}),
+            ...(isRhRoute ? { rh: true } : {})
+          };
+        }
       } catch (e) {
         // ignore
       }
     }
-    return {
-      conversations: true,
-      crm: false,
-      checklists: false,
-      vouchers: false,
-      apps: false,
-      channels: true,
-      labels: false,
-      settings: false,
-      appsDelivery: true
-    };
+    return defaults;
   });
   const [showWorkspaceMenu, setShowWorkspaceMenu] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchQuery] = useState('');
   const [isBoardCreatorOpen, setIsBoardCreatorOpen] = useState(false);
 
   const isSearch = searchQuery.trim().length > 0;
@@ -166,15 +176,21 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
   };
 
   useEffect(() => {
-    if (location.pathname.startsWith('/checklist/')) {
+    if (isChecklistOperationalRoute || isRhRoute) {
       setExpandedSections(prev => {
-        if (prev.checklists) return prev;
-        const next = { ...prev, checklists: true };
+        const shouldExpandChecklists = isChecklistOperationalRoute && !prev.checklists;
+        const shouldExpandRh = isRhRoute && !prev.rh;
+        if (!shouldExpandChecklists && !shouldExpandRh) return prev;
+        const next = {
+          ...prev,
+          ...(shouldExpandChecklists ? { checklists: true } : {}),
+          ...(shouldExpandRh ? { rh: true } : {})
+        };
         localStorage.setItem('sidebar_expanded_sections_v2', JSON.stringify(next));
         return next;
       });
     }
-  }, [location.pathname]);
+  }, [isChecklistOperationalRoute, isRhRoute]);
 
   const handleLogout = (e?: React.MouseEvent) => {
     if (e && typeof e.stopPropagation === 'function') {
@@ -335,8 +351,6 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
   const [isLoadingCompanies, setIsLoadingCompanies] = useState(false);
   const workspaceTriggerRef = React.useRef<HTMLDivElement>(null);
   const refreshCompaniesRef = React.useRef<((allowedOverride?: string[]) => Promise<any>) | null>(null);
-  const [isCreatingWorkspace, setIsCreatingWorkspace] = useState(false);
-  const [newWorkspaceName, setNewWorkspaceName] = useState('');
   const [currentCompanyContext, setCurrentCompanyContext] = useState<any>(() => {
     if (typeof window === 'undefined') return null;
     const tid = localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
@@ -1000,35 +1014,6 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
     toggleGlobalAi();
   };
 
-  const handleCreateWorkspace = async () => {
-    if (!newWorkspaceName.trim() || !currentCompanyContext) return;
-    
-    try {
-      const { data, error } = await supabase
-        .from('companies')
-        .insert({
-          name: newWorkspaceName.trim(),
-          email: currentCompanyContext.email,
-          password: currentCompanyContext.password,
-          status: 'active',
-          plan_id: currentCompanyContext.plan_id
-        })
-        .select()
-        .single();
-        
-      if (!error && data) {
-         handleSwitchWorkspace(data);
-      } else if (error) {
-         const supaDiag = formatDetailedSupabaseError(error);
-         if (!supaDiag.shouldSkip) {
-           console.error(`Erro detalhado Supabase: ${supaDiag.formatted}`);
-         }
-      }
-    } catch(err) {
-      console.error(err);
-    }
-  };
-
   return (
     <SidebarContext.Provider value={{ onClose }}>
       <div 
@@ -1688,15 +1673,16 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
           <CollapsibleSection 
             title="Checklists Operacionais" 
             icon={<ClipboardList size={16} className="text-indigo-400" />} 
-            isOpen={expandedSections.checklists} 
+            isOpen={Boolean(expandedSections.checklists)} 
             onToggle={() => toggleSection('checklists')}
+            isActive={isChecklistOperationalRoute}
           >
             <NavItem 
               icon={<LayoutDashboard size={16} className="text-indigo-400" />} 
               title="Dashboard Geral" 
               isSub
               onClick={() => navigate('/checklist/dashboard')}
-              isActive={window.location.pathname === '/checklist/dashboard'}
+              isActive={location.pathname === '/checklist/dashboard'}
             />
             <NavItem 
               icon={<ScrollText size={16} className="text-indigo-400" />} 
@@ -1704,13 +1690,6 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               isSub
               onClick={() => navigate('/checklist/builder')}
               isActive={location.pathname === '/checklist/builder'}
-            />
-            <NavItem 
-              icon={<CalendarDays size={16} className="text-emerald-400" />} 
-              title="RH, Quadro & Escala 5x2" 
-              isSub
-              onClick={() => navigate('/checklist/rh')}
-              isActive={location.pathname === '/checklist/rh' || location.pathname === '/checklist/escala'}
             />
             <NavItem 
                icon={<Smartphone size={16} className="text-indigo-400" />} 
@@ -1725,6 +1704,57 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               isSub
               onClick={() => navigate('/checklist/settings')}
               isActive={location.pathname === '/checklist/settings'}
+            />
+          </CollapsibleSection>
+
+          <CollapsibleSection 
+            title="RH & Gestão de Pessoas" 
+            icon={<Users size={16} className="text-cyan-500 dark:text-cyan-400" />} 
+            isOpen={Boolean(expandedSections.rh)} 
+            onToggle={() => toggleSection('rh')}
+            isActive={isRhRoute}
+          >
+            <NavItem 
+              icon={<Briefcase size={16} className="text-cyan-500 dark:text-cyan-400" />} 
+              title="Colaboradores (360º)" 
+              isSub
+              onClick={() => navigate('/rh/colaboradores')}
+              isActive={location.pathname === '/rh/colaboradores' || location.pathname.startsWith('/rh/colaboradores/')}
+            />
+            <NavItem 
+              icon={<CalendarDays size={16} className="text-cyan-500 dark:text-cyan-400" />} 
+              title="Quadro & Escala 5x2" 
+              isSub
+              onClick={() => navigate('/rh/escala')}
+              isActive={location.pathname === '/rh/escala' || location.pathname.startsWith('/rh/escala/')}
+            />
+            <NavItem 
+              icon={<Receipt size={16} className="text-cyan-500 dark:text-cyan-400" />} 
+              title="Folha & Contabilidade" 
+              isSub
+              onClick={() => navigate('/rh/folha')}
+              isActive={location.pathname === '/rh/folha' || location.pathname.startsWith('/rh/folha/')}
+            />
+            <NavItem 
+              icon={<Umbrella size={16} className="text-cyan-500 dark:text-cyan-400" />} 
+              title="Férias, 13º & Rescisão" 
+              isSub
+              onClick={() => navigate('/rh/provisoes')}
+              isActive={location.pathname === '/rh/provisoes' || location.pathname.startsWith('/rh/provisoes/')}
+            />
+            <NavItem 
+              icon={<Clock size={16} className="text-cyan-500 dark:text-cyan-400" />} 
+              title="Ponto & Frequência" 
+              isSub
+              onClick={() => navigate('/rh/ponto')}
+              isActive={location.pathname === '/rh/ponto' || location.pathname.startsWith('/rh/ponto/')}
+            />
+            <NavItem 
+              icon={<Sliders size={16} className="text-cyan-500 dark:text-cyan-400" />} 
+              title="Parametrização do RH" 
+              isSub
+              onClick={() => navigate('/rh/configuracoes')}
+              isActive={location.pathname === '/rh/configuracoes' || location.pathname.startsWith('/rh/configuracoes/')}
             />
           </CollapsibleSection>
 
@@ -1748,62 +1778,6 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               onClick={() => window.open('/voucher-scanner', '_blank')}
               isActive={false}
             />
-          </CollapsibleSection>
-
-          <CollapsibleSection title="Apps" icon={<Puzzle size={16} />} isOpen={expandedSections.apps} onToggle={() => toggleSection('apps')}>
-            {isRemoteAccessEnabled && (
-              <NavItem 
-                title="XPoint Remote (Acesso Remoto)" 
-                icon={<Monitor size={15} className="text-indigo-400" />}
-                isSub 
-                onClick={() => {
-                  toggleRemoteDrawer();
-                  onClose?.();
-                }}
-                isActive={isRemoteDrawerOpen}
-              />
-            )}
-            <NavItem 
-              title="Portal / Cadastros" 
-              isSub 
-              onClick={() => window.open('https://portalgastrofood.vercel.app', '_blank', 'noopener,noreferrer')}
-              isActive={false}
-            />
-            
-            <NavItem 
-              title="Gestor Delivery" 
-              isSub 
-              onClick={() => window.open('https://portalappmotoboy.vercel.app', '_blank', 'noopener,noreferrer')}
-              isActive={false}
-            />
-            <NavItem 
-              title="KDS" 
-              isSub 
-              onClick={() => navigate('/apps/kds')}
-              isActive={window.location.pathname === '/apps/kds'}
-            />
-            <NavItem 
-              title="Cardápio Digital" 
-              isSub 
-              onClick={() => navigate('/apps/cardapio')}
-              isActive={window.location.pathname === '/apps/cardapio'}
-            />
-            <NavItem 
-              title="Financeiro" 
-              isSub 
-              onClick={() => navigate('/apps/financeiro')}
-              isActive={window.location.pathname === '/apps/financeiro'}
-            />
-            <NavItem title="App Motoboy" isSub />
-            <NavItem title="Integrações" isSub />
-            <NavItem title="Painel de Senha" isSub />
-            <NavItem title="Totem App" isSub />
-            <NavItem title="App Fidelidade" isSub />
-            <NavItem title="NF-e" isSub />
-            <NavItem title="Painel Fiscal" isSub />
-            <NavItem title="App Etiquetas" isSub />
-            <NavItem title="Treinamento ERP" isSub />
-            
           </CollapsibleSection>
 
           <CollapsibleSection title="Etiquetas" icon={<Tag size={16} />} isOpen={expandedSections.labels} onToggle={() => toggleSection('labels')}>
@@ -2489,6 +2463,7 @@ function NavItem({
   return (
     <div 
       onClick={handleClick}
+      title={typeof title === 'string' ? title : undefined}
       className={cn(
         "flex items-center justify-between px-3 py-1.5 rounded-md cursor-pointer transition-colors group relative",
         isActive ? "bg-gray-200 dark:bg-[#202c33]" : "hover:bg-gray-200/50 dark:hover:bg-[#202c33]/60",
@@ -2546,27 +2521,44 @@ function CollapsibleSection({
   icon, 
   isOpen, 
   onToggle, 
+  isActive = false,
   children 
 }: { 
   title: string, 
   icon?: React.ReactNode, 
   isOpen: boolean, 
   onToggle: () => void, 
+  isActive?: boolean,
   children: React.ReactNode 
 }) {
   return (
     <div className="mb-0.5">
       <div 
         onClick={onToggle}
-        className="flex items-center justify-between px-3 py-1.5 rounded-md cursor-pointer hover:bg-gray-200/50 dark:hover:bg-[#202c33]/60 transition-colors group"
+        title={title}
+        className={cn(
+          "flex items-center justify-between px-3 py-1.5 rounded-md cursor-pointer transition-colors group relative",
+          isActive
+            ? "bg-gray-200/70 dark:bg-[#202c33]/80"
+            : "hover:bg-gray-200/50 dark:hover:bg-[#202c33]/60"
+        )}
       >
         <div className="flex items-center gap-3">
-          {icon && <span className="text-[#54656f] dark:text-[#8696a0] group-hover:text-[#111b21] dark:group-hover:text-[#d1d7db] transition-colors">{icon}</span>}
-          <span className={cn("text-[14px] text-[#54656f] dark:text-[#aebac1] group-hover:text-[#111b21] dark:group-hover:text-[#d1d7db] tracking-tight transition-all duration-200", "group-[.is-minimized]/sidebar:opacity-0 group-[.is-minimized]/sidebar:w-0 group-[.is-minimized]/sidebar:hidden group-hover/sidebar:!opacity-100 group-hover/sidebar:!w-auto group-hover/sidebar:!inline")}>{title}</span>
+          {icon && <span className={cn("shrink-0 transition-colors", isActive ? "text-[#111b21] dark:text-[#e9edef]" : "text-[#54656f] dark:text-[#8696a0] group-hover:text-[#111b21] dark:group-hover:text-[#d1d7db]")}>{icon}</span>}
+          <span className={cn(
+            "text-[14px] tracking-tight transition-all duration-200",
+            isActive
+              ? "text-[#111b21] dark:text-[#e9edef] font-semibold"
+              : "text-[#54656f] dark:text-[#aebac1] group-hover:text-[#111b21] dark:group-hover:text-[#d1d7db]",
+            "group-[.is-minimized]/sidebar:opacity-0 group-[.is-minimized]/sidebar:w-0 group-[.is-minimized]/sidebar:hidden group-hover/sidebar:!opacity-100 group-hover/sidebar:!w-auto group-hover/sidebar:!inline"
+          )}>{title}</span>
         </div>
         <div className={cn("text-[#54656f] dark:text-[#8696a0]", "group-[.is-minimized]/sidebar:hidden group-hover/sidebar:!block")}>
           {isOpen ? <ChevronDown size={14} className="opacity-70 group-hover:opacity-100 transition-all" /> : <ChevronRight size={14} className="opacity-70 group-hover:opacity-100 transition-all" />}
         </div>
+        {isActive && (
+          <div className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-3/5 bg-[#00a884] rounded-r-full shadow-[0_0_8px_rgba(0,168,132,0.6)]" />
+        )}
       </div>
       <div className={cn(
         "grid transition-all duration-200 ease-in-out",

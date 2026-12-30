@@ -23,11 +23,13 @@ import {
   EyeOff,
   Calendar,
   GitBranch,
-  RefreshCw
+  RefreshCw,
+  Moon
 } from 'lucide-react';
 import type {
   ChecklistTemplateRef,
   SectorOperatingWindow,
+  WeekdayKey,
   WorkforceRoadmapSummary,
   WorkforceSlot
 } from '../../../types/hrWorkforce';
@@ -48,6 +50,11 @@ export interface HrWorkforceRosterTabProps {
   checklists?: ChecklistTemplateRef[];
   profiles?: HrCollaboratorProfileOption[];
   roadmapSummary?: WorkforceRoadmapSummary;
+  closedWeekdays?: WeekdayKey[];
+  fixedDsrWeekday?: WeekdayKey | null;
+  defaultWeeklyLegalHours?: number;
+  defaultLegalDailyMinutes?: number;
+  defaultMonthlyDivisor?: number;
   loading?: boolean;
   importingCollaborators?: boolean;
   onAddSlot: () => void;
@@ -83,6 +90,11 @@ export const HrWorkforceRosterTab: React.FC<HrWorkforceRosterTabProps> = ({
   checklists = [],
   profiles = [],
   roadmapSummary,
+  closedWeekdays,
+  fixedDsrWeekday,
+  defaultWeeklyLegalHours = 42,
+  defaultLegalDailyMinutes = 504,
+  defaultMonthlyDivisor = 210,
   loading = false,
   importingCollaborators = false,
   onAddSlot,
@@ -113,9 +125,11 @@ export const HrWorkforceRosterTab: React.FC<HrWorkforceRosterTabProps> = ({
       buildWorkforceRoadmapSummary({
         slots: toEngineArray(slots),
         sectorOperatingHours: toEngineArray(sectorOperatingHours),
-        checklistTemplates: toEngineArray(checklists)
+        checklistTemplates: toEngineArray(checklists),
+        closedWeekdays,
+        fixedDsrWeekday
       }),
-    [roadmapSummary, slots, sectorOperatingHours, checklists]
+    [roadmapSummary, slots, sectorOperatingHours, checklists, closedWeekdays, fixedDsrWeekday]
   );
 
   const profileMap = useMemo(() => {
@@ -155,6 +169,7 @@ export const HrWorkforceRosterTab: React.FC<HrWorkforceRosterTabProps> = ({
   const overtimeTotals = useMemo(() => {
     let hiredDailyOtMinutes = 0;
     let hiredMonthlyOtHours = 0;
+    let hiredMonthlyNightShiftValue = 0;
     let targetDailyOtMinutes = 0;
     let targetMonthlyOtHours = 0;
     let missingSalaryCount = 0;
@@ -168,24 +183,29 @@ export const HrWorkforceRosterTab: React.FC<HrWorkforceRosterTabProps> = ({
       if (item.slot.status === 'hired') {
         hiredDailyOtMinutes += item.calc.overtimeDailyMinutes;
         hiredMonthlyOtHours += item.calc.monthlyOvertimeHours;
+        hiredMonthlyNightShiftValue += item.calc.monthlyNightShiftAllowanceValue;
       }
     }
 
     const dominantLegalMinutes =
-      enrichedSlots[0]?.calc.legalDailyMinutes || 528;
+      enrichedSlots[0]?.calc.legalDailyMinutes || defaultLegalDailyMinutes || 504;
     const dominantWeeklyHours =
-      enrichedSlots[0]?.calc.weeklyLegalHours || 44;
+      enrichedSlots[0]?.calc.weeklyLegalHours || defaultWeeklyLegalHours || 42;
+    const dominantMonthlyDivisor =
+      enrichedSlots[0]?.calc.monthlyDivisor || defaultMonthlyDivisor || 210;
 
     return {
       hiredDailyOtMinutes,
       hiredMonthlyOtHours: Number(hiredMonthlyOtHours.toFixed(1)),
+      hiredMonthlyNightShiftValue: Number(hiredMonthlyNightShiftValue.toFixed(2)),
       targetDailyOtMinutes,
       targetMonthlyOtHours: Number(targetMonthlyOtHours.toFixed(1)),
       missingSalaryCount,
       dominantLegalFormatted: formatDurationMinutes(dominantLegalMinutes),
-      dominantWeeklyHours
+      dominantWeeklyHours,
+      dominantMonthlyDivisor
     };
-  }, [enrichedSlots]);
+  }, [enrichedSlots, defaultLegalDailyMinutes, defaultWeeklyLegalHours, defaultMonthlyDivisor]);
 
   const sectorFilterPills = useMemo(() => {
     const map = new Map<string, { id: string; name: string; count: number }>();
@@ -353,10 +373,10 @@ export const HrWorkforceRosterTab: React.FC<HrWorkforceRosterTabProps> = ({
           <div className="mt-3.5 pt-3 border-t border-slate-100 dark:border-white/5 grid grid-cols-2 gap-2 text-xs">
             <div>
               <span className="text-[10px] uppercase font-bold text-slate-400 block">
-                Referência Legal 5x2
+                Lei 5x2 Vigente (CLT)
               </span>
               <span className="font-bold text-slate-800 dark:text-slate-200">
-                {overtimeTotals.dominantLegalFormatted}/dia ({overtimeTotals.dominantWeeklyHours}h/sem)
+                {overtimeTotals.dominantLegalFormatted}/dia ({overtimeTotals.dominantWeeklyHours}h • Div. {overtimeTotals.dominantMonthlyDivisor})
               </span>
             </div>
             <div>
@@ -403,6 +423,12 @@ export const HrWorkforceRosterTab: React.FC<HrWorkforceRosterTabProps> = ({
                 + HE:{' '}
                 <strong>{formatBRL(summary.financialTotals.hiredMonthlyOvertimeCost)}</strong>
               </span>
+              {overtimeTotals.hiredMonthlyNightShiftValue > 0 && (
+                <span className="text-indigo-600 dark:text-indigo-400">
+                  + Noturno:{' '}
+                  <strong>{formatBRL(overtimeTotals.hiredMonthlyNightShiftValue)}</strong>
+                </span>
+              )}
             </div>
 
             {overtimeTotals.missingSalaryCount > 0 && (
@@ -777,18 +803,37 @@ export const HrWorkforceRosterTab: React.FC<HrWorkforceRosterTabProps> = ({
                       </div>
                     </div>
 
-                    <div className="pt-2 border-t border-slate-200/60 dark:border-white/5 flex items-center justify-between gap-2">
-                      {calc.overtimeDailyMinutes > 0 ? (
-                        <span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[11px] font-black">
-                          +{calc.formattedOvertimeDaily} HE / dia
-                        </span>
-                      ) : (
-                        <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold">
-                          Sem Hora Extra Diária
-                        </span>
-                      )}
+                    <div className="pt-2 border-t border-slate-200/60 dark:border-white/5 flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {calc.overtimeDailyMinutes > 0 ? (
+                          <span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[11px] font-black">
+                            +{calc.formattedOvertimeDaily} HE / dia
+                          </span>
+                        ) : (
+                          <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold">
+                            Sem Hora Extra Diária
+                          </span>
+                        )}
+                        {calc.nightClockDailyMinutes > 0 && (
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30 text-[10px] font-bold"
+                            title={`Art. 73 CLT (22h–05h): ${calc.nightClockDailyMinutes}m relógio = ${calc.nightComputedDailyMinutes}m computados (+${Math.round(calc.nightShiftRate * 100)}%)`}
+                          >
+                            <Moon size={10} />
+                            Noturno {calc.formattedNightClockDaily} (+{Math.round(calc.nightShiftRate * 100)}%)
+                          </span>
+                        )}
+                        {calc.suppressedBreakDailyMinutes > 0 && (
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30 text-[10px] font-bold"
+                            title="Art. 71 §4º CLT: intervalo abaixo do mínimo legal para a duração da jornada"
+                          >
+                            -{calc.suppressedBreakDailyMinutes}m interv.
+                          </span>
+                        )}
+                      </div>
                       <span className="text-[11px] font-semibold text-slate-500 dark:text-[#8696a0]">
-                        {calc.monthlyOvertimeHours}h HE/mês
+                        {calc.monthlyOvertimeHours}h HE/mês • Div. {calc.monthlyDivisor}
                       </span>
                     </div>
                   </div>
@@ -951,12 +996,17 @@ export const HrWorkforceRosterTab: React.FC<HrWorkforceRosterTabProps> = ({
                     </td>
                     <td className="py-3 px-4">
                       {calc.overtimeDailyMinutes > 0 ? (
-                        <span className="font-bold text-amber-600 dark:text-amber-400">
+                        <span className="font-bold text-amber-600 dark:text-amber-400 block">
                           +{calc.formattedOvertimeDaily}/dia ({calc.monthlyOvertimeHours}h/mês)
                         </span>
                       ) : (
-                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold block">
                           0h
+                        </span>
+                      )}
+                      {calc.nightClockDailyMinutes > 0 && (
+                        <span className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400">
+                          🌙 Noturno {calc.formattedNightClockDaily}/dia (+{Math.round(calc.nightShiftRate * 100)}%)
                         </span>
                       )}
                     </td>

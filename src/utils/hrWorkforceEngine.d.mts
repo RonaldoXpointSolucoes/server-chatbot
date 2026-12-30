@@ -2,9 +2,12 @@ import type {
   AssignOffDayReliefOptions,
   AssignOffDayReliefResult,
   BuildReferenceBlueprintOptions,
+  BuildWorkforceRoadmapOptions,
   CalendarDayMeta,
   ChecklistTemplateRef,
   HydrateMonthScheduleParams,
+  LegislationRegimeKey,
+  LegislationRegimePreset,
   MonthScheduleAuditOptions,
   MonthScheduleAuditReport,
   MonthlyWorkforceSchedule,
@@ -27,12 +30,24 @@ import type {
 
 export type * from '../types/hrWorkforce';
 
+export declare const LEGISLATION_REGIME_PRESETS: Readonly<
+  Record<LegislationRegimeKey, Readonly<LegislationRegimePreset>>
+>;
+export declare const DEFAULT_LEGISLATION_REGIME: LegislationRegimeKey;
 export declare const DEFAULT_WEEKS_PER_MONTH: number;
 export declare const FIVE_BY_TWO_ACTIVE_RATIO: number;
+export declare const FIVE_BY_TWO_CLOSED_SUNDAY_ACTIVE_RATIO: number;
 export declare const DEFAULT_CLT_WEEKLY_HOURS: number;
+export declare const DEFAULT_CLT_LEGAL_DAILY_MINUTES: number;
 export declare const DEFAULT_CLT_MONTHLY_DIVISOR: number;
 export declare const DEFAULT_OVERTIME_RATE_WEEKDAY: number;
 export declare const DEFAULT_OVERTIME_RATE_HOLIDAY: number;
+export declare const DEFAULT_NIGHT_SHIFT_RATE: number;
+export declare const DEFAULT_NIGHT_SHIFT_START: string;
+export declare const DEFAULT_NIGHT_SHIFT_END: string;
+export declare const NIGHT_HOUR_CLOCK_MINUTES: number;
+export declare const NIGHT_HOUR_REDUCTION_FACTOR: number;
+export declare const FIXED_CLOSED_STORE_DSR_NOTE: string;
 export declare const WEEKDAY_KEYS_BY_UTC_DAY: readonly WeekdayKey[];
 
 export declare const BURGUER_PLUS_TENANT_ID: string;
@@ -58,6 +73,26 @@ export declare function computeShiftOverlapMinutes(
   endB: string
 ): number;
 
+export declare function resolveLegislationRegimePreset(
+  regimeKey?: LegislationRegimeKey | string | null
+): Readonly<LegislationRegimePreset>;
+export declare function computeMinRequiredBreakMinutes(
+  netDailyMinutes: number,
+  options?: { allowCct30MinBreak?: boolean }
+): number;
+export declare function computeNightShiftMinutes(
+  slotOrShift: Record<string, unknown> | Partial<WorkforceSlot>,
+  options?: {
+    nightShiftStart?: string;
+    nightShiftEnd?: string;
+    applyReducedNightHour?: boolean;
+  }
+): {
+  nightClockDailyMinutes: number;
+  nightComputedDailyMinutes: number;
+  nightFictaExtraMinutes: number;
+};
+
 export declare function normalizeWorkforceSlot(
   raw: Partial<WorkforceSlot> | Record<string, unknown>,
   index?: number
@@ -68,10 +103,12 @@ export declare function resolveSlotLegalScheduleParams(
   options?: WorkforceSlotHoursAndCostOptions
 ): {
   regime: WorkScaleRegime;
+  legislationRegime: LegislationRegimeKey;
   weeklyLegalHours: number;
   workDaysPerWeek: number;
   offDaysPerWeek: number;
   legalDailyMinutes: number;
+  monthlyDivisor: number;
 };
 
 export declare function calculateWorkforceSlotHoursAndCost(
@@ -79,12 +116,9 @@ export declare function calculateWorkforceSlotHoursAndCost(
   options?: WorkforceSlotHoursAndCostOptions
 ): WorkforceSlotHoursAndCostResult;
 
-export declare function buildWorkforceRoadmapSummary(params?: {
-  tenantId?: string | null;
-  slots?: ReadonlyArray<Partial<WorkforceSlot> | Record<string, unknown>>;
-  sectorOperatingHours?: ReadonlyArray<Partial<SectorOperatingWindow> | Record<string, unknown>>;
-  checklistTemplates?: ReadonlyArray<Partial<ChecklistTemplateRef> | Record<string, unknown>>;
-}): WorkforceRoadmapSummary;
+export declare function buildWorkforceRoadmapSummary(
+  params?: BuildWorkforceRoadmapOptions
+): WorkforceRoadmapSummary;
 
 export declare function isWorkCellState(state: ScheduleCellState | string): boolean;
 export declare function isOffCellState(state: ScheduleCellState | string): boolean;

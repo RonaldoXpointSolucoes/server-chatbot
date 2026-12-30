@@ -9,6 +9,7 @@
 
 import type {
   ChecklistTemplateRef,
+  LegislationRegimeKey,
   MonthlyScheduleStatus,
   MonthlyWorkforceSchedule,
   SectorOperatingWindow,
@@ -22,14 +23,24 @@ import type {
 } from '../types/hrWorkforce.ts';
 
 import {
+  DEFAULT_CLT_LEGAL_DAILY_MINUTES,
+  DEFAULT_CLT_MONTHLY_DIVISOR,
+  DEFAULT_CLT_WEEKLY_HOURS,
+  DEFAULT_LEGISLATION_REGIME,
+  DEFAULT_NIGHT_SHIFT_END,
+  DEFAULT_NIGHT_SHIFT_RATE,
+  DEFAULT_NIGHT_SHIFT_START,
   clearMonthSchedule,
   computeTotalBreakMinutes,
   createEmptyMonthSchedule,
   hydrateMonthSchedule,
   normalizeTextKey,
   normalizeTimeHHMM,
-  normalizeWorkforceSlot
+  normalizeWorkforceSlot,
+  resolveLegislationRegimePreset
 } from '../utils/hrWorkforceEngine.mjs';
+
+export type HrTaxRegime = 'simples_nacional' | 'lucro_presumido' | 'lucro_real' | 'mei';
 
 // ============================================================================
 // Public Domain & DTO Interfaces
@@ -96,6 +107,10 @@ export interface HrCollaboratorProfile {
   isActive: boolean;
   cargoId: string | null;
   cargoName: string | null;
+  baseSalary?: number | null;
+  hireDate?: string | null;
+  cpf?: string | null;
+  lifecycleStatus?: string | null;
   unitIds: string[];
   sectorIds: string[];
   /** Read-only indicator matched from `tenant_users` without mutating `tenant_users` */
@@ -129,6 +144,9 @@ export interface HrTenantSettingsRecord {
   id: string | null;
   tenantId: string;
   unitId: string | null;
+  onboardingCompleted: boolean;
+  legislationRegime: LegislationRegimeKey;
+  legislationRegimeYear: number;
   defaultScaleRegime: WorkScaleRegime;
   legalWeeklyHours: number;
   legalDailyMinutes: number;
@@ -139,6 +157,23 @@ export interface HrTenantSettingsRecord {
   estimatedDsrPercent: number;
   targetHeadcount: number;
   operatingDays: WeekdayKey[];
+  closedWeekdays: WeekdayKey[];
+  fixedDsrWeekday: WeekdayKey | null;
+  nightShiftRate: number;
+  nightShiftStart: string;
+  nightShiftEnd: string;
+  applyReducedNightHour: boolean;
+  allowCct30MinBreak: boolean;
+  taxRegime: HrTaxRegime;
+  fgtsRate: number;
+  patronalInssRate: number;
+  vtMaxDiscountRate: number;
+  cctUnionName: string | null;
+  cctBaseMonth: number | null;
+  accountingOfficeName: string | null;
+  accountingOfficeEmail: string | null;
+  accountingOfficePhone: string | null;
+  preFilledFromCompanySchedule?: boolean;
   settings: Record<string, unknown>;
 }
 
@@ -167,6 +202,9 @@ export interface ImportCollaboratorsToSlotsResult {
 }
 
 export interface UpsertTenantHrSettingsPatch {
+  onboardingCompleted?: boolean;
+  legislationRegime?: LegislationRegimeKey;
+  legislationRegimeYear?: number;
   defaultScaleRegime?: WorkScaleRegime;
   legalWeeklyHours?: number;
   legalDailyMinutes?: number;
@@ -177,7 +215,27 @@ export interface UpsertTenantHrSettingsPatch {
   estimatedDsrPercent?: number;
   targetHeadcount?: number;
   operatingDays?: WeekdayKey[];
+  closedWeekdays?: WeekdayKey[];
+  fixedDsrWeekday?: WeekdayKey | null;
+  nightShiftRate?: number;
+  nightShiftStart?: string;
+  nightShiftEnd?: string;
+  applyReducedNightHour?: boolean;
+  allowCct30MinBreak?: boolean;
+  taxRegime?: HrTaxRegime;
+  fgtsRate?: number;
+  patronalInssRate?: number;
+  vtMaxDiscountRate?: number;
+  cctUnionName?: string | null;
+  cctBaseMonth?: number | null;
+  accountingOfficeName?: string | null;
+  accountingOfficeEmail?: string | null;
+  accountingOfficePhone?: string | null;
   settings?: Record<string, unknown>;
+  /** Optional: propagate new legalWeeklyHours/legalDailyMinutes/monthlyDivisor to 5x2 slots & cargos */
+  syncExistingSlotsAndCargos?: boolean;
+  /** Optional: sync sectors operating_days with operatingDays */
+  syncSectorOperatingDays?: boolean;
 }
 
 export interface UpsertSectorOperatingHoursPatch {
@@ -304,8 +362,21 @@ export interface SaveMonthlyScheduleOptions extends HrServiceOptions {
 // ============================================================================
 
 const VALID_WEEKDAYS = new Set<WeekdayKey>(['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sab']);
+const ALL_CANONICAL_WEEKDAYS: WeekdayKey[] = ['seg', 'ter', 'qua', 'qui', 'sex', 'sab', 'dom'];
 const DEFAULT_OPERATING_DAYS: WeekdayKey[] = ['seg', 'ter', 'qua', 'qui', 'sex', 'sab'];
 const DEFAULT_5X2_WORK_DAYS: WeekdayKey[] = ['seg', 'ter', 'qua', 'qui', 'sex'];
+const VALID_LEGISLATION_KEYS = new Set<LegislationRegimeKey>([
+  'ec141_2026_42h',
+  'ec141_2027_40h',
+  'legacy_44h',
+  'cct_custom'
+]);
+const VALID_TAX_REGIMES = new Set<HrTaxRegime>([
+  'simples_nacional',
+  'lucro_presumido',
+  'lucro_real',
+  'mei'
+]);
 const FIVE_DIGIT_PIN_REGEX = /^[0-9]{5}$/;
 const YEAR_MONTH_REGEX = /^[0-9]{4}-(0[1-9]|1[0-2])$/;
 const SYNTHETIC_TOTEM_PROFILE_REGEX = /^equipe\s+geral\b/i;
@@ -387,6 +458,137 @@ function normalizeWeekdays(raw: unknown, fallback: WeekdayKey[] = DEFAULT_OPERAT
     }
   }
   return out.length > 0 ? out : [...fallback];
+}
+
+function normalizeClosedWeekdays(raw: unknown): WeekdayKey[] {
+  if (!Array.isArray(raw)) return [];
+  const out: WeekdayKey[] = [];
+  for (const item of raw) {
+    const key = String(item ?? '').trim().toLowerCase().slice(0, 3) as WeekdayKey;
+    if (VALID_WEEKDAYS.has(key) && !out.includes(key)) {
+      out.push(key);
+    }
+  }
+  return out;
+}
+
+function normalizeSingleWeekdayKey(raw: unknown): WeekdayKey | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const key = String(raw).trim().toLowerCase().slice(0, 3) as WeekdayKey;
+  return VALID_WEEKDAYS.has(key) ? key : null;
+}
+
+function normalizeLegislationRegime(
+  raw: unknown,
+  fallback: LegislationRegimeKey = DEFAULT_LEGISLATION_REGIME
+): LegislationRegimeKey {
+  const val = String(raw ?? '').trim() as LegislationRegimeKey;
+  if (VALID_LEGISLATION_KEYS.has(val)) return val;
+  return fallback;
+}
+
+function normalizeTaxRegime(raw: unknown, fallback: HrTaxRegime = 'simples_nacional'): HrTaxRegime {
+  const val = String(raw ?? '').trim().toLowerCase() as HrTaxRegime;
+  if (VALID_TAX_REGIMES.has(val)) return val;
+  return fallback;
+}
+
+function matchPortugueseDayNameToKey(rawDayLabel: unknown): WeekdayKey | null {
+  const norm = normalizeTextKey(rawDayLabel);
+  if (!norm) return null;
+  if (norm.startsWith('DOM') || norm.startsWith('SUN')) return 'dom';
+  if (norm.startsWith('SEG') || norm.startsWith('MON')) return 'seg';
+  if (norm.startsWith('TER') || norm.startsWith('TUE')) return 'ter';
+  if (norm.startsWith('QUA') || norm.startsWith('WED')) return 'qua';
+  if (norm.startsWith('QUI') || norm.startsWith('THU')) return 'qui';
+  if (norm.startsWith('SEX') || norm.startsWith('FRI')) return 'sex';
+  if (norm.startsWith('SAB') || norm.startsWith('SAT')) return 'sab';
+  return null;
+}
+
+/**
+ * Extracts closedWeekdays, operatingDays, and fixedDsrWeekday from `companies.settings`
+ * (`horarios_estrutura` array or weekday map) so any SaaS tenant gets smart pre-filled defaults.
+ */
+export function inferScheduleDaysFromCompanySettings(companySettings: unknown): {
+  hasScheduleInfo: boolean;
+  closedWeekdays: WeekdayKey[];
+  operatingDays: WeekdayKey[];
+  fixedDsrWeekday: WeekdayKey | null;
+} {
+  if (!companySettings || typeof companySettings !== 'object') {
+    return {
+      hasScheduleInfo: false,
+      closedWeekdays: [],
+      operatingDays: [...ALL_CANONICAL_WEEKDAYS],
+      fixedDsrWeekday: null
+    };
+  }
+
+  const root = companySettings as Record<string, unknown>;
+  const horarios =
+    root.horarios_estrutura ??
+    root.horariosEstrutura ??
+    root.business_hours ??
+    root.operating_hours ??
+    null;
+
+  const dayOpenMap = new Map<WeekdayKey, boolean>();
+
+  if (Array.isArray(horarios)) {
+    for (const item of horarios) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const dayKey = matchPortugueseDayNameToKey(rec.dia ?? rec.day ?? rec.weekday ?? rec.nome);
+      if (!dayKey) continue;
+      const openVal = rec.aberto ?? rec.open ?? rec.isOpen ?? rec.ativo ?? true;
+      dayOpenMap.set(dayKey, Boolean(openVal));
+    }
+  } else if (horarios && typeof horarios === 'object') {
+    for (const [k, val] of Object.entries(horarios as Record<string, unknown>)) {
+      const dayKey = matchPortugueseDayNameToKey(k);
+      if (!dayKey) continue;
+      if (typeof val === 'boolean') {
+        dayOpenMap.set(dayKey, val);
+      } else if (val && typeof val === 'object') {
+        const rec = val as Record<string, unknown>;
+        const openVal = rec.aberto ?? rec.open ?? rec.isOpen ?? rec.ativo ?? true;
+        dayOpenMap.set(dayKey, Boolean(openVal));
+      }
+    }
+  }
+
+  if (dayOpenMap.size === 0) {
+    return {
+      hasScheduleInfo: false,
+      closedWeekdays: [],
+      operatingDays: [...ALL_CANONICAL_WEEKDAYS],
+      fixedDsrWeekday: null
+    };
+  }
+
+  const closedWeekdays: WeekdayKey[] = [];
+  const operatingDays: WeekdayKey[] = [];
+
+  for (const key of ALL_CANONICAL_WEEKDAYS) {
+    const isOpen = dayOpenMap.has(key) ? Boolean(dayOpenMap.get(key)) : true;
+    if (isOpen) {
+      operatingDays.push(key);
+    } else {
+      closedWeekdays.push(key);
+    }
+  }
+
+  const fixedDsrWeekday: WeekdayKey | null = closedWeekdays.includes('dom')
+    ? 'dom'
+    : closedWeekdays[0] ?? null;
+
+  return {
+    hasScheduleInfo: true,
+    closedWeekdays,
+    operatingDays: operatingDays.length > 0 ? operatingDays : ['seg', 'ter', 'qua', 'qui', 'sex', 'sab'],
+    fixedDsrWeekday
+  };
 }
 
 function normalizeRegime(raw: unknown, fallback: WorkScaleRegime = '5x2'): WorkScaleRegime {
@@ -493,9 +695,13 @@ function mapSectorRow(row: any): HrSectorRecord {
 function mapCargoRow(row: any, sectorsById: Map<string, HrSectorRecord>): HrCargoRecord {
   const sectorId = row.sector_id ? String(row.sector_id) : null;
   const sector = sectorId ? sectorsById.get(sectorId) : undefined;
-  const legalWeeklyHours = Number(row.legal_weekly_hours) > 0 ? Number(row.legal_weekly_hours) : 44;
+  const legalWeeklyHours =
+    Number(row.legal_weekly_hours) > 0 ? Number(row.legal_weekly_hours) : DEFAULT_CLT_WEEKLY_HOURS;
   const scaleRegime = normalizeRegime(row.scale_regime, '5x2');
-  const defaultLegalDaily = scaleRegime === '6x1' ? Math.round((legalWeeklyHours * 60) / 6) : Math.round((legalWeeklyHours * 60) / 5);
+  const defaultLegalDaily =
+    scaleRegime === '6x1'
+      ? Math.round((legalWeeklyHours * 60) / 6)
+      : Math.round((legalWeeklyHours * 60) / 5);
 
   return {
     id: String(row.id),
@@ -515,7 +721,8 @@ function mapCargoRow(row: any, sectorsById: Map<string, HrSectorRecord>): HrCarg
     scaleRegime,
     legalWeeklyHours,
     legalDailyMinutes: Number(row.legal_daily_minutes) > 0 ? Number(row.legal_daily_minutes) : defaultLegalDaily,
-    monthlyDivisor: Number(row.monthly_divisor) > 0 ? Number(row.monthly_divisor) : 220,
+    monthlyDivisor:
+      Number(row.monthly_divisor) > 0 ? Number(row.monthly_divisor) : DEFAULT_CLT_MONTHLY_DIVISOR,
     overtimeRateWeekday: Number(row.overtime_rate_weekday) > 0 ? Number(row.overtime_rate_weekday) : 1.5,
     overtimeRateHoliday: Number(row.overtime_rate_holiday) > 0 ? Number(row.overtime_rate_holiday) : 2.0,
     targetHeadcount: Math.max(1, Number(row.target_headcount) || 1)
@@ -526,35 +733,105 @@ function mapTenantSettingsRow(
   row: any | null,
   tenantId: string,
   unitId: string | null,
-  fallbackTargetHeadcount = 0
+  fallbackTargetHeadcount = 0,
+  companySettings?: unknown
 ): HrTenantSettingsRecord {
+  const companyInferred = inferScheduleDaysFromCompanySettings(companySettings);
+
   if (!row) {
+    const preFilledClosed = companyInferred.hasScheduleInfo ? companyInferred.closedWeekdays : [];
+    const preFilledOperating = companyInferred.hasScheduleInfo
+      ? companyInferred.operatingDays
+      : [...DEFAULT_OPERATING_DAYS];
+    const preFilledFixedDsr = companyInferred.hasScheduleInfo
+      ? companyInferred.fixedDsrWeekday
+      : null;
+
     return {
       id: null,
       tenantId,
       unitId,
+      onboardingCompleted: false,
+      legislationRegime: DEFAULT_LEGISLATION_REGIME,
+      legislationRegimeYear: 2026,
       defaultScaleRegime: '5x2',
-      legalWeeklyHours: 44,
-      legalDailyMinutes: 528,
-      monthlyDivisor: 220,
+      legalWeeklyHours: DEFAULT_CLT_WEEKLY_HOURS,
+      legalDailyMinutes: DEFAULT_CLT_LEGAL_DAILY_MINUTES,
+      monthlyDivisor: DEFAULT_CLT_MONTHLY_DIVISOR,
       defaultBreakMinutes: 60,
       overtimeRateWeekday: 1.5,
       overtimeRateHoliday: 2.0,
       estimatedDsrPercent: 0,
       targetHeadcount: fallbackTargetHeadcount,
-      operatingDays: [...DEFAULT_OPERATING_DAYS],
+      operatingDays: preFilledOperating,
+      closedWeekdays: preFilledClosed,
+      fixedDsrWeekday: preFilledFixedDsr,
+      nightShiftRate: DEFAULT_NIGHT_SHIFT_RATE,
+      nightShiftStart: DEFAULT_NIGHT_SHIFT_START,
+      nightShiftEnd: DEFAULT_NIGHT_SHIFT_END,
+      applyReducedNightHour: true,
+      allowCct30MinBreak: false,
+      taxRegime: 'simples_nacional',
+      fgtsRate: 0.08,
+      patronalInssRate: 0,
+      vtMaxDiscountRate: 0.06,
+      cctUnionName: null,
+      cctBaseMonth: null,
+      accountingOfficeName: null,
+      accountingOfficeEmail: null,
+      accountingOfficePhone: null,
+      preFilledFromCompanySchedule: companyInferred.hasScheduleInfo && preFilledClosed.length > 0,
       settings: {}
     };
+  }
+
+  const onboardingCompleted = row.onboarding_completed === true;
+  const legislationRegime = normalizeLegislationRegime(
+    row.legislation_regime,
+    DEFAULT_LEGISLATION_REGIME
+  );
+  const preset = resolveLegislationRegimePreset(legislationRegime);
+  const legalWeeklyHours =
+    Number(row.legal_weekly_hours) > 0 ? Number(row.legal_weekly_hours) : preset.weeklyLegalHours;
+  const legalDailyMinutes =
+    Number(row.legal_daily_minutes) > 0 ? Number(row.legal_daily_minutes) : preset.legalDailyMinutes;
+  const monthlyDivisor =
+    Number(row.monthly_divisor) > 0 ? Number(row.monthly_divisor) : preset.monthlyDivisor;
+
+  let closedWeekdays = normalizeClosedWeekdays(row.closed_weekdays);
+  let operatingDays = normalizeWeekdays(row.operating_days, DEFAULT_OPERATING_DAYS);
+  let fixedDsrWeekday = normalizeSingleWeekdayKey(row.fixed_dsr_weekday);
+  let preFilledFromCompanySchedule = false;
+
+  // Smart Multi-Tenant Pre-Fill: if closed_weekdays is empty and !onboarding_completed,
+  // auto-detect closed weekdays from companies.settings.horarios_estrutura!
+  if (closedWeekdays.length === 0 && !onboardingCompleted && companyInferred.hasScheduleInfo) {
+    if (companyInferred.closedWeekdays.length > 0) {
+      closedWeekdays = [...companyInferred.closedWeekdays];
+      operatingDays = [...companyInferred.operatingDays];
+      fixedDsrWeekday = fixedDsrWeekday || companyInferred.fixedDsrWeekday;
+      preFilledFromCompanySchedule = true;
+    }
+  } else if (closedWeekdays.length === 0 && operatingDays.length < 7) {
+    // Also infer closedWeekdays when operating_days explicitly omits weekdays (e.g. ['seg'..'sab'] omits 'dom')
+    const opSet = new Set(operatingDays);
+    const missingDays = ALL_CANONICAL_WEEKDAYS.filter((d) => !opSet.has(d));
+    if (missingDays.length > 0 && fixedDsrWeekday && missingDays.includes(fixedDsrWeekday)) {
+      closedWeekdays = missingDays;
+    }
   }
 
   return {
     id: row.id ? String(row.id) : null,
     tenantId: String(row.tenant_id || tenantId),
     unitId: row.unit_id ? String(row.unit_id) : null,
+    onboardingCompleted,
+    legislationRegime,
+    legislationRegimeYear: Number(row.legislation_regime_year) || 2026,
     defaultScaleRegime: normalizeRegime(row.default_scale_regime, '5x2'),
-    legalWeeklyHours: Number(row.legal_weekly_hours) > 0 ? Number(row.legal_weekly_hours) : 44,
-    legalDailyMinutes: Number(row.legal_daily_minutes) > 0 ? Number(row.legal_daily_minutes) : 528,
-    monthlyDivisor: Number(row.monthly_divisor) > 0 ? Number(row.monthly_divisor) : 220,
+    legalWeeklyHours,
+    legalDailyMinutes,
+    monthlyDivisor,
     defaultBreakMinutes:
       row.default_break_minutes !== null && row.default_break_minutes !== undefined
         ? Math.max(0, Number(row.default_break_minutes))
@@ -563,7 +840,54 @@ function mapTenantSettingsRow(
     overtimeRateHoliday: Number(row.overtime_rate_holiday) > 0 ? Number(row.overtime_rate_holiday) : 2.0,
     estimatedDsrPercent: Math.max(0, Number(row.estimated_dsr_percent) || 0),
     targetHeadcount: Math.max(0, Number(row.target_headcount) || fallbackTargetHeadcount),
-    operatingDays: normalizeWeekdays(row.operating_days, DEFAULT_OPERATING_DAYS),
+    operatingDays,
+    closedWeekdays,
+    fixedDsrWeekday,
+    nightShiftRate:
+      row.night_shift_rate !== null &&
+      row.night_shift_rate !== undefined &&
+      Number.isFinite(Number(row.night_shift_rate))
+        ? Math.max(0, Number(row.night_shift_rate))
+        : DEFAULT_NIGHT_SHIFT_RATE,
+    nightShiftStart: normalizeTimeHHMM(row.night_shift_start, DEFAULT_NIGHT_SHIFT_START),
+    nightShiftEnd: normalizeTimeHHMM(row.night_shift_end, DEFAULT_NIGHT_SHIFT_END),
+    applyReducedNightHour: row.apply_reduced_night_hour !== false,
+    allowCct30MinBreak: row.allow_cct_30min_break === true,
+    taxRegime: normalizeTaxRegime(row.tax_regime, 'simples_nacional'),
+    fgtsRate:
+      row.fgts_rate !== null && row.fgts_rate !== undefined && Number.isFinite(Number(row.fgts_rate))
+        ? Math.max(0, Number(row.fgts_rate))
+        : 0.08,
+    patronalInssRate:
+      row.patronal_inss_rate !== null &&
+      row.patronal_inss_rate !== undefined &&
+      Number.isFinite(Number(row.patronal_inss_rate))
+        ? Math.max(0, Number(row.patronal_inss_rate))
+        : 0,
+    vtMaxDiscountRate:
+      row.vt_max_discount_rate !== null &&
+      row.vt_max_discount_rate !== undefined &&
+      Number.isFinite(Number(row.vt_max_discount_rate))
+        ? Math.max(0, Number(row.vt_max_discount_rate))
+        : 0.06,
+    cctUnionName: row.cct_union_name ? String(row.cct_union_name).trim() : null,
+    cctBaseMonth:
+      row.cct_base_month !== null &&
+      row.cct_base_month !== undefined &&
+      Number(row.cct_base_month) >= 1 &&
+      Number(row.cct_base_month) <= 12
+        ? Number(row.cct_base_month)
+        : null,
+    accountingOfficeName: row.accounting_office_name
+      ? String(row.accounting_office_name).trim()
+      : null,
+    accountingOfficeEmail: row.accounting_office_email
+      ? String(row.accounting_office_email).trim()
+      : null,
+    accountingOfficePhone: row.accounting_office_phone
+      ? String(row.accounting_office_phone).trim()
+      : null,
+    preFilledFromCompanySchedule,
     settings: row.settings && typeof row.settings === 'object' ? { ...row.settings } : {}
   };
 }
@@ -612,7 +936,10 @@ function hydrateSlotFromDbRow(
       collaboratorPhone: collab?.phone ?? null,
       collaboratorPin: collab?.pin ?? null,
       regime: normalizeRegime(row.scale_regime, '5x2'),
-      weeklyLegalHours: Number(row.legal_weekly_hours) > 0 ? Number(row.legal_weekly_hours) : 44,
+      weeklyLegalHours:
+        Number(row.legal_weekly_hours) > 0
+          ? Number(row.legal_weekly_hours)
+          : DEFAULT_CLT_WEEKLY_HOURS,
       legalDailyMinutes:
         row.legal_daily_minutes !== null && row.legal_daily_minutes !== undefined && Number(row.legal_daily_minutes) > 0
           ? Number(row.legal_daily_minutes)
@@ -632,7 +959,10 @@ function hydrateSlotFromDbRow(
       breaks: normalizeBreaksArray(row.breaks),
       workDays: normalizeWeekdays(row.work_days, DEFAULT_5X2_WORK_DAYS),
       baseSalary: resolvedSalary,
-      monthlyDivisor: Number(row.monthly_divisor) > 0 ? Number(row.monthly_divisor) : 220,
+      monthlyDivisor:
+        Number(row.monthly_divisor) > 0
+          ? Number(row.monthly_divisor)
+          : DEFAULT_CLT_MONTHLY_DIVISOR,
       overtimeRateWeekday: Number(row.overtime_rate_weekday) > 0 ? Number(row.overtime_rate_weekday) : 1.5,
       overtimeRateHoliday: Number(row.overtime_rate_holiday) > 0 ? Number(row.overtime_rate_holiday) : 2.0,
       estimatedDsrPercent: Math.max(0, Number(row.estimated_dsr_percent) || 0),
@@ -734,7 +1064,8 @@ export async function fetchTenantHrWorkspace(
     tenantUsersRes,
     checklistsRes,
     settingsRes,
-    slotsRes
+    slotsRes,
+    companiesRes
   ] = await Promise.all([
     client.from('units').select('*').eq('tenant_id', cleanTenantId).order('name'),
     client.from('sectors').select('*').eq('tenant_id', cleanTenantId).order('name'),
@@ -751,7 +1082,11 @@ export async function fetchTenantHrWorkspace(
       .from('hr_workforce_slots')
       .select('*')
       .eq('tenant_id', cleanTenantId)
-      .order('sort_order', { ascending: true })
+      .order('sort_order', { ascending: true }),
+    // Read-only lookup on companies.settings for smart multi-tenant schedule pre-fill
+    Promise.resolve(
+      client.from('companies').select('id, settings').eq('id', cleanTenantId)
+    ).catch(() => ({ data: [], error: null }))
   ]);
 
   const units = (unwrapQuery<any[]>(unitsRes, 'carregamento de unidades') || []).map(mapUnitRow);
@@ -835,6 +1170,13 @@ export async function fetchTenantHrWorkspace(
       isActive: p.is_active !== false,
       cargoId,
       cargoName: cargo?.name ?? null,
+      baseSalary:
+        p.base_salary !== null && p.base_salary !== undefined && p.base_salary !== ''
+          ? Number(p.base_salary)
+          : cargo?.salary ?? null,
+      hireDate: p.hire_date ? String(p.hire_date) : null,
+      cpf: p.cpf != null && String(p.cpf).trim() !== '' ? String(p.cpf).trim() : null,
+      lifecycleStatus: p.lifecycle_status ? String(p.lifecycle_status) : p.is_active !== false ? 'active' : 'terminated',
       unitIds: unitPermsByUser.get(id) || [],
       sectorIds: sectorPermsByUser.get(id) || [],
       hasChatLogin: Boolean(matchedTu),
@@ -926,6 +1268,9 @@ export async function fetchTenantHrWorkspace(
     hydrateSlotFromDbRow(row, idx, { unitsById, sectorsById, cargosById, collaboratorsById })
   );
 
+  const rawCompaniesList = Array.isArray(companiesRes?.data) ? companiesRes.data : [];
+  const companySettingsPayload = rawCompaniesList[0]?.settings ?? null;
+
   const rawSettingsList = unwrapQuery<any[]>(settingsRes, 'carregamento de parâmetros de RH') || [];
   const matchedSettingsRow =
     (activeUnitId
@@ -935,16 +1280,45 @@ export async function fetchTenantHrWorkspace(
     rawSettingsList[0] ||
     null;
 
-  const settings = mapTenantSettingsRow(matchedSettingsRow, cleanTenantId, activeUnitId, slots.length);
+  const settings = mapTenantSettingsRow(
+    matchedSettingsRow,
+    cleanTenantId,
+    activeUnitId,
+    slots.length,
+    companySettingsPayload
+  );
 
-  const sectorOperatingHours: SectorOperatingWindow[] = sectors.map((sec) => ({
-    sectorId: sec.id,
-    sectorName: sec.name,
-    openTime: sec.openTime,
-    closeTime: sec.closeTime,
-    operatingDaysPerWeek: sec.operatingDays.length || 6,
-    minRequiredActivePerDay: sec.minActiveHeadcount
+  // Propagate tenant-level nightShiftRate onto normalized slots when slot has no explicit override
+  const enrichedSlots = slots.map((slot) => ({
+    ...slot,
+    legislationRegime: settings.legislationRegime,
+    nightShiftRate: settings.nightShiftRate,
+    nightShiftStart: settings.nightShiftStart,
+    nightShiftEnd: settings.nightShiftEnd,
+    applyReducedNightHour: settings.applyReducedNightHour,
+    allowCct30MinBreak: settings.allowCct30MinBreak
   }));
+
+  const closedSet = new Set(settings.closedWeekdays);
+  const sectorOperatingHours: SectorOperatingWindow[] = sectors.map((sec) => {
+    const effectiveSecOpDays =
+      closedSet.size > 0
+        ? sec.operatingDays.filter((d) => !closedSet.has(d))
+        : sec.operatingDays;
+    const resolvedDays =
+      effectiveSecOpDays.length > 0 ? effectiveSecOpDays : settings.operatingDays;
+    const secClosed = ALL_CANONICAL_WEEKDAYS.filter((d) => !resolvedDays.includes(d));
+    return {
+      sectorId: sec.id,
+      sectorName: sec.name,
+      openTime: sec.openTime,
+      closeTime: sec.closeTime,
+      operatingDaysPerWeek: resolvedDays.length || 6,
+      operatingDays: resolvedDays,
+      closedWeekdays: secClosed,
+      minRequiredActivePerDay: sec.minActiveHeadcount
+    };
+  });
 
   return {
     tenantId: cleanTenantId,
@@ -956,7 +1330,7 @@ export async function fetchTenantHrWorkspace(
     collaborators,
     checklists,
     settings,
-    slots,
+    slots: enrichedSlots,
     sectorOperatingHours,
     checklistTemplates
   };
@@ -1077,8 +1451,12 @@ export async function importExistingCollaboratorsToSlots(
       status: 'hired',
       vacancy_urgency: 'normal',
       scale_regime: cargo?.scaleRegime || workspace.settings.defaultScaleRegime || '5x2',
-      legal_weekly_hours: cargo?.legalWeeklyHours || workspace.settings.legalWeeklyHours || 44,
-      legal_daily_minutes: cargo?.legalDailyMinutes || workspace.settings.legalDailyMinutes || 528,
+      legal_weekly_hours:
+        cargo?.legalWeeklyHours || workspace.settings.legalWeeklyHours || DEFAULT_CLT_WEEKLY_HOURS,
+      legal_daily_minutes:
+        cargo?.legalDailyMinutes ||
+        workspace.settings.legalDailyMinutes ||
+        DEFAULT_CLT_LEGAL_DAILY_MINUTES,
       contractual_start_time: cargo?.startTime || '08:00',
       contractual_end_time: cargo?.endTime || '17:00',
       break_minutes: breakMinutes,
@@ -1087,7 +1465,8 @@ export async function importExistingCollaboratorsToSlots(
       breaks,
       work_days: cargo?.workDays || DEFAULT_5X2_WORK_DAYS,
       base_salary: cargo?.salary ?? null,
-      monthly_divisor: cargo?.monthlyDivisor || workspace.settings.monthlyDivisor || 220,
+      monthly_divisor:
+        cargo?.monthlyDivisor || workspace.settings.monthlyDivisor || DEFAULT_CLT_MONTHLY_DIVISOR,
       overtime_rate_weekday: cargo?.overtimeRateWeekday || workspace.settings.overtimeRateWeekday || 1.5,
       overtime_rate_holiday: cargo?.overtimeRateHoliday || workspace.settings.overtimeRateHoliday || 2.0,
       estimated_dsr_percent: workspace.settings.estimatedDsrPercent || 0,
@@ -1137,41 +1516,114 @@ export async function upsertTenantHrSettings(
 
   let lookupQuery = client.from('hr_tenant_settings').select('*').eq('tenant_id', cleanTenantId);
   lookupQuery = cleanUnitId ? lookupQuery.eq('unit_id', cleanUnitId) : lookupQuery.is('unit_id', null);
-  const existingRows = unwrapQuery<any[]>(await lookupQuery, 'consulta de configurações de RH') || [];
+  let existingRows = unwrapQuery<any[]>(await lookupQuery, 'consulta de configurações de RH') || [];
+  if (existingRows.length === 0 && cleanUnitId) {
+    // Fallback to tenant-level row (unit_id IS NULL) if unit-scoped row does not exist yet
+    const fallbackRes = await client
+      .from('hr_tenant_settings')
+      .select('*')
+      .eq('tenant_id', cleanTenantId)
+      .is('unit_id', null);
+    existingRows = unwrapQuery<any[]>(fallbackRes, 'consulta de configurações globais de RH') || [];
+  }
   const existing = existingRows[0] || null;
 
   const regime =
     patch.defaultScaleRegime !== undefined
       ? normalizeRegime(patch.defaultScaleRegime, '5x2')
       : normalizeRegime(existing?.default_scale_regime, '5x2');
+
+  const legislationRegime =
+    patch.legislationRegime !== undefined
+      ? normalizeLegislationRegime(patch.legislationRegime, DEFAULT_LEGISLATION_REGIME)
+      : normalizeLegislationRegime(existing?.legislation_regime, DEFAULT_LEGISLATION_REGIME);
+  const preset = resolveLegislationRegimePreset(legislationRegime);
+
   const legalWeeklyHours =
     patch.legalWeeklyHours !== undefined && Number(patch.legalWeeklyHours) > 0
       ? Number(patch.legalWeeklyHours)
-      : Number(existing?.legal_weekly_hours) > 0
-        ? Number(existing.legal_weekly_hours)
-        : 44;
+      : patch.legislationRegime !== undefined && legislationRegime !== 'cct_custom'
+        ? preset.weeklyLegalHours
+        : Number(existing?.legal_weekly_hours) > 0
+          ? Number(existing.legal_weekly_hours)
+          : DEFAULT_CLT_WEEKLY_HOURS;
+
   const computedDefaultDaily =
     regime === '6x1'
       ? Math.round((legalWeeklyHours * 60) / 6)
       : Math.round((legalWeeklyHours * 60) / 5);
 
-  const dbPayload: Record<string, unknown> = {
-    tenant_id: cleanTenantId,
-    unit_id: cleanUnitId,
-    default_scale_regime: regime,
-    legal_weekly_hours: legalWeeklyHours,
-    legal_daily_minutes:
-      patch.legalDailyMinutes !== undefined && Number(patch.legalDailyMinutes) > 0
-        ? Math.round(Number(patch.legalDailyMinutes))
+  const resolvedLegalDailyMinutes =
+    patch.legalDailyMinutes !== undefined && Number(patch.legalDailyMinutes) > 0
+      ? Math.round(Number(patch.legalDailyMinutes))
+      : patch.legalWeeklyHours !== undefined || patch.legislationRegime !== undefined
+        ? computedDefaultDaily
         : Number(existing?.legal_daily_minutes) > 0
           ? Number(existing.legal_daily_minutes)
-          : computedDefaultDaily,
-    monthly_divisor:
-      patch.monthlyDivisor !== undefined && Number(patch.monthlyDivisor) > 0
-        ? Number(patch.monthlyDivisor)
-        : Number(existing?.monthly_divisor) > 0
-          ? Number(existing.monthly_divisor)
-          : 220,
+          : computedDefaultDaily;
+
+  const resolvedMonthlyDivisor =
+    patch.monthlyDivisor !== undefined && Number(patch.monthlyDivisor) > 0
+      ? Number(patch.monthlyDivisor)
+      : patch.legislationRegime !== undefined && legislationRegime !== 'cct_custom'
+        ? preset.monthlyDivisor
+        : patch.legalWeeklyHours !== undefined
+          ? Math.round(legalWeeklyHours * 5)
+          : Number(existing?.monthly_divisor) > 0
+            ? Number(existing.monthly_divisor)
+            : DEFAULT_CLT_MONTHLY_DIVISOR;
+
+  // Reconcile closedWeekdays <-> operatingDays consistently
+  let resolvedClosedWeekdays: WeekdayKey[];
+  let resolvedOperatingDays: WeekdayKey[];
+
+  if (patch.closedWeekdays !== undefined && patch.operatingDays !== undefined) {
+    resolvedClosedWeekdays = normalizeClosedWeekdays(patch.closedWeekdays);
+    resolvedOperatingDays = normalizeWeekdays(patch.operatingDays, DEFAULT_OPERATING_DAYS);
+  } else if (patch.closedWeekdays !== undefined) {
+    resolvedClosedWeekdays = normalizeClosedWeekdays(patch.closedWeekdays);
+    const closedSetLocal = new Set(resolvedClosedWeekdays);
+    const openDays = ALL_CANONICAL_WEEKDAYS.filter((d) => !closedSetLocal.has(d));
+    resolvedOperatingDays = openDays.length > 0 ? openDays : ['seg', 'ter', 'qua', 'qui', 'sex', 'sab'];
+  } else if (patch.operatingDays !== undefined) {
+    resolvedOperatingDays = normalizeWeekdays(patch.operatingDays, DEFAULT_OPERATING_DAYS);
+    const openSetLocal = new Set(resolvedOperatingDays);
+    resolvedClosedWeekdays =
+       existing?.closed_weekdays !== undefined && patch.closedWeekdays === undefined
+        ? ALL_CANONICAL_WEEKDAYS.filter((d) => !openSetLocal.has(d))
+        : normalizeClosedWeekdays(existing?.closed_weekdays);
+  } else {
+    resolvedClosedWeekdays = normalizeClosedWeekdays(existing?.closed_weekdays);
+    resolvedOperatingDays = normalizeWeekdays(existing?.operating_days, DEFAULT_OPERATING_DAYS);
+  }
+
+  let resolvedFixedDsrWeekday: WeekdayKey | null;
+  if (patch.fixedDsrWeekday !== undefined) {
+    resolvedFixedDsrWeekday = normalizeSingleWeekdayKey(patch.fixedDsrWeekday);
+  } else if (existing?.fixed_dsr_weekday !== undefined && existing?.fixed_dsr_weekday !== null) {
+    resolvedFixedDsrWeekday = normalizeSingleWeekdayKey(existing.fixed_dsr_weekday);
+  } else {
+    resolvedFixedDsrWeekday = resolvedClosedWeekdays.includes('dom')
+      ? 'dom'
+      : resolvedClosedWeekdays[0] ?? null;
+  }
+
+  const dbPayload: Record<string, unknown> = {
+    tenant_id: cleanTenantId,
+    unit_id: existing ? existing.unit_id ?? null : cleanUnitId,
+    onboarding_completed:
+      patch.onboardingCompleted !== undefined
+        ? Boolean(patch.onboardingCompleted)
+        : existing?.onboarding_completed === true,
+    legislation_regime: legislationRegime,
+    legislation_regime_year:
+      patch.legislationRegimeYear !== undefined && Number(patch.legislationRegimeYear) >= 1988
+        ? Math.round(Number(patch.legislationRegimeYear))
+        : Number(existing?.legislation_regime_year) || (legislationRegime === 'ec141_2027_40h' ? 2027 : 2026),
+    default_scale_regime: regime,
+    legal_weekly_hours: legalWeeklyHours,
+    legal_daily_minutes: resolvedLegalDailyMinutes,
+    monthly_divisor: resolvedMonthlyDivisor,
     default_break_minutes:
       patch.defaultBreakMinutes !== undefined
         ? Math.max(0, Math.round(Number(patch.defaultBreakMinutes) || 0))
@@ -1196,10 +1648,85 @@ export async function upsertTenantHrSettings(
       patch.targetHeadcount !== undefined
         ? Math.max(0, Math.round(Number(patch.targetHeadcount) || 0))
         : Math.max(0, Number(existing?.target_headcount) || 0),
-    operating_days:
-      patch.operatingDays !== undefined
-        ? normalizeWeekdays(patch.operatingDays, DEFAULT_OPERATING_DAYS)
-        : normalizeWeekdays(existing?.operating_days, DEFAULT_OPERATING_DAYS),
+    operating_days: resolvedOperatingDays,
+    closed_weekdays: resolvedClosedWeekdays,
+    fixed_dsr_weekday: resolvedFixedDsrWeekday,
+    night_shift_rate:
+      patch.nightShiftRate !== undefined && Number.isFinite(Number(patch.nightShiftRate))
+        ? Math.max(0, Number(patch.nightShiftRate))
+        : existing?.night_shift_rate !== undefined && existing?.night_shift_rate !== null
+          ? Math.max(0, Number(existing.night_shift_rate))
+          : DEFAULT_NIGHT_SHIFT_RATE,
+    night_shift_start:
+      patch.nightShiftStart !== undefined
+        ? normalizeTimeHHMM(patch.nightShiftStart, DEFAULT_NIGHT_SHIFT_START)
+        : normalizeTimeHHMM(existing?.night_shift_start, DEFAULT_NIGHT_SHIFT_START),
+    night_shift_end:
+      patch.nightShiftEnd !== undefined
+        ? normalizeTimeHHMM(patch.nightShiftEnd, DEFAULT_NIGHT_SHIFT_END)
+        : normalizeTimeHHMM(existing?.night_shift_end, DEFAULT_NIGHT_SHIFT_END),
+    apply_reduced_night_hour:
+      patch.applyReducedNightHour !== undefined
+        ? Boolean(patch.applyReducedNightHour)
+        : existing?.apply_reduced_night_hour !== false,
+    allow_cct_30min_break:
+      patch.allowCct30MinBreak !== undefined
+        ? Boolean(patch.allowCct30MinBreak)
+        : existing?.allow_cct_30min_break === true,
+    tax_regime:
+      patch.taxRegime !== undefined
+        ? normalizeTaxRegime(patch.taxRegime, 'simples_nacional')
+        : normalizeTaxRegime(existing?.tax_regime, 'simples_nacional'),
+    fgts_rate:
+      patch.fgtsRate !== undefined && Number.isFinite(Number(patch.fgtsRate))
+        ? Math.max(0, Number(patch.fgtsRate))
+        : existing?.fgts_rate !== undefined && existing?.fgts_rate !== null
+          ? Math.max(0, Number(existing.fgts_rate))
+          : 0.08,
+    patronal_inss_rate:
+      patch.patronalInssRate !== undefined && Number.isFinite(Number(patch.patronalInssRate))
+        ? Math.max(0, Number(patch.patronalInssRate))
+        : existing?.patronal_inss_rate !== undefined && existing?.patronal_inss_rate !== null
+          ? Math.max(0, Number(existing.patronal_inss_rate))
+          : 0,
+    vt_max_discount_rate:
+      patch.vtMaxDiscountRate !== undefined && Number.isFinite(Number(patch.vtMaxDiscountRate))
+        ? Math.max(0, Number(patch.vtMaxDiscountRate))
+        : existing?.vt_max_discount_rate !== undefined && existing?.vt_max_discount_rate !== null
+          ? Math.max(0, Number(existing.vt_max_discount_rate))
+          : 0.06,
+    cct_union_name:
+      patch.cctUnionName !== undefined
+        ? patch.cctUnionName
+          ? String(patch.cctUnionName).trim()
+          : null
+        : existing?.cct_union_name ?? null,
+    cct_base_month:
+      patch.cctBaseMonth !== undefined
+        ? patch.cctBaseMonth !== null &&
+          Number(patch.cctBaseMonth) >= 1 &&
+          Number(patch.cctBaseMonth) <= 12
+          ? Math.round(Number(patch.cctBaseMonth))
+          : null
+        : existing?.cct_base_month ?? null,
+    accounting_office_name:
+      patch.accountingOfficeName !== undefined
+        ? patch.accountingOfficeName
+          ? String(patch.accountingOfficeName).trim()
+          : null
+        : existing?.accounting_office_name ?? null,
+    accounting_office_email:
+      patch.accountingOfficeEmail !== undefined
+        ? patch.accountingOfficeEmail
+          ? String(patch.accountingOfficeEmail).trim()
+          : null
+        : existing?.accounting_office_email ?? null,
+    accounting_office_phone:
+      patch.accountingOfficePhone !== undefined
+        ? patch.accountingOfficePhone
+          ? String(patch.accountingOfficePhone).trim()
+          : null
+        : existing?.accounting_office_phone ?? null,
     settings:
       patch.settings !== undefined
         ? { ...(existing?.settings || {}), ...patch.settings }
@@ -1224,6 +1751,49 @@ export async function upsertTenantHrSettings(
       .select('*')
       .single();
     savedRow = unwrapQuery<any>(insRes, 'criação de parâmetros de RH');
+  }
+
+  // Optional propagation of chosen legal regime to tenant's existing 5x2 slots & cargos
+  if (patch.syncExistingSlotsAndCargos === true) {
+    const nowTs = new Date().toISOString();
+    await Promise.all([
+      client
+        .from('hr_workforce_slots')
+        .update({
+          legal_weekly_hours: legalWeeklyHours,
+          legal_daily_minutes: resolvedLegalDailyMinutes,
+          monthly_divisor: resolvedMonthlyDivisor,
+          overtime_rate_weekday: dbPayload.overtime_rate_weekday,
+          overtime_rate_holiday: dbPayload.overtime_rate_holiday,
+          estimated_dsr_percent: dbPayload.estimated_dsr_percent,
+          updated_at: nowTs
+        })
+        .eq('tenant_id', cleanTenantId)
+        .eq('scale_regime', '5x2'),
+      client
+        .from('cargos')
+        .update({
+          legal_weekly_hours: legalWeeklyHours,
+          legal_daily_minutes: resolvedLegalDailyMinutes,
+          monthly_divisor: resolvedMonthlyDivisor,
+          overtime_rate_weekday: dbPayload.overtime_rate_weekday,
+          overtime_rate_holiday: dbPayload.overtime_rate_holiday,
+          updated_at: nowTs
+        })
+        .eq('tenant_id', cleanTenantId)
+        .eq('scale_regime', '5x2')
+    ]);
+  }
+
+  // Optional sync of sector operating_days with establishment open days
+  if (patch.syncSectorOperatingDays === true) {
+    await client
+      .from('sectors')
+      .update({
+        operating_days: resolvedOperatingDays,
+        updated_at: new Date().toISOString()
+      })
+      .eq('tenant_id', cleanTenantId);
   }
 
   return mapTenantSettingsRow(savedRow, cleanTenantId, cleanUnitId);
@@ -1533,7 +2103,7 @@ export async function upsertWorkforceSlot(
   const legalWeeklyHours =
     Number(input.weeklyLegalHours ?? input.legalWeeklyHours ?? existingSlot?.legal_weekly_hours) > 0
       ? Number(input.weeklyLegalHours ?? input.legalWeeklyHours ?? existingSlot?.legal_weekly_hours)
-      : 44;
+      : DEFAULT_CLT_WEEKLY_HOURS;
   const defaultDailyMinutes =
     scaleRegime === '6x1'
       ? Math.round((legalWeeklyHours * 60) / 6)
@@ -1541,9 +2111,11 @@ export async function upsertWorkforceSlot(
   const legalDailyMinutes =
     input.legalDailyMinutes !== undefined && input.legalDailyMinutes !== null && Number(input.legalDailyMinutes) > 0
       ? Math.round(Number(input.legalDailyMinutes))
-      : Number(existingSlot?.legal_daily_minutes) > 0
-        ? Number(existingSlot.legal_daily_minutes)
-        : defaultDailyMinutes;
+      : input.weeklyLegalHours !== undefined || input.legalWeeklyHours !== undefined
+        ? defaultDailyMinutes
+        : Number(existingSlot?.legal_daily_minutes) > 0
+          ? Number(existingSlot.legal_daily_minutes)
+          : defaultDailyMinutes;
 
   const roleTitle = String(
     input.title ?? input.roleTitle ?? existingSlot?.title ?? 'Operador'
@@ -1598,7 +2170,9 @@ export async function upsertWorkforceSlot(
   const monthlyDivisor =
     Number(input.monthlyDivisor ?? existingSlot?.monthly_divisor) > 0
       ? Number(input.monthlyDivisor ?? existingSlot?.monthly_divisor)
-      : 220;
+      : Number(input.weeklyLegalHours ?? input.legalWeeklyHours) > 0
+        ? Math.round(legalWeeklyHours * 5)
+        : DEFAULT_CLT_MONTHLY_DIVISOR;
   const overtimeRateWeekday =
     Number(input.overtimeRateWeekday ?? existingSlot?.overtime_rate_weekday) > 0
       ? Number(input.overtimeRateWeekday ?? existingSlot?.overtime_rate_weekday)
@@ -2126,8 +2700,19 @@ export async function fetchMonthlySchedule(
     savedStatus: normalizeScheduleStatusFromDb(row.status)
   });
 
+  const rawMeta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+  const savedClosedWeekdays = Array.isArray(rawMeta.closedWeekdays)
+    ? normalizeClosedWeekdays(rawMeta.closedWeekdays)
+    : undefined;
+  const savedFixedDsr =
+    rawMeta.fixedDsrWeekday !== undefined
+      ? normalizeSingleWeekdayKey(rawMeta.fixedDsrWeekday)
+      : undefined;
+
   return {
     ...hydrated,
+    ...(savedClosedWeekdays ? { closedWeekdays: savedClosedWeekdays } : {}),
+    ...(savedFixedDsr !== undefined ? { fixedDsrWeekday: savedFixedDsr } : {}),
     simulationSummary:
       row.simulation_summary && typeof row.simulation_summary === 'object'
         ? (row.simulation_summary as SimulationPatternSummary)
@@ -2174,7 +2759,13 @@ export async function saveMonthlySchedule(
     metadata: {
       ...(existing?.metadata || {}),
       ...(options?.metadata || {}),
-      slotOrder: Array.isArray(schedule?.slotOrder) ? schedule.slotOrder : []
+      slotOrder: Array.isArray(schedule?.slotOrder) ? schedule.slotOrder : [],
+      ...(Array.isArray(schedule?.closedWeekdays)
+        ? { closedWeekdays: schedule.closedWeekdays }
+        : {}),
+      ...(schedule?.fixedDsrWeekday !== undefined
+        ? { fixedDsrWeekday: schedule.fixedDsrWeekday }
+        : {})
     },
     updated_by: options?.updatedBy ?? null,
     updated_at: nowIso

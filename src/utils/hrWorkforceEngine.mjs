@@ -7,12 +7,80 @@
  * monthly schedule manipulation (empty/unmounted by default with relief pairing & simulation).
  */
 
+export const LEGISLATION_REGIME_PRESETS = Object.freeze({
+  ec141_2026_42h: Object.freeze({
+    key: 'ec141_2026_42h',
+    label: 'EC 141/2026 • Escala 5x2 (42h/sem • 8h 24m/dia • Divisor 210)',
+    shortLabel: '5x2 • 42h (8h 24m/dia)',
+    effectiveFrom: '2026-12-16',
+    legalBasis: 'EC nº 141/2026, Decreto nº 13.173/2026 e Portaria MTE nº 2.041/2026',
+    defaultRegime: '5x2',
+    weeklyLegalHours: 42,
+    legalDailyMinutes: 504,
+    formattedLegalDaily: '8h 24m',
+    monthlyDivisor: 210,
+    offDaysPerWeek: 2,
+    isCustom: false
+  }),
+  ec141_2027_40h: Object.freeze({
+    key: 'ec141_2027_40h',
+    label: 'EC 141/2026 Fase Final 2027+ • Escala 5x2 (40h/sem • 8h 00m/dia • Divisor 200)',
+    shortLabel: '5x2 • 40h (8h/dia)',
+    effectiveFrom: '2027-12-16',
+    legalBasis: 'EC nº 141/2026 (Transição Dez/2027)',
+    defaultRegime: '5x2',
+    weeklyLegalHours: 40,
+    legalDailyMinutes: 480,
+    formattedLegalDaily: '8h',
+    monthlyDivisor: 200,
+    offDaysPerWeek: 2,
+    isCustom: false
+  }),
+  legacy_44h: Object.freeze({
+    key: 'legacy_44h',
+    label: 'CLT Legado pré-Dez/2026 (44h/sem • 8h 48m/dia • Divisor 220)',
+    shortLabel: 'Legado • 44h (8h 48m/dia)',
+    effectiveFrom: '1988-10-05',
+    legalBasis: 'CF/88 Art. 7º XIII (regime anterior a 16/12/2026)',
+    defaultRegime: '5x2',
+    weeklyLegalHours: 44,
+    legalDailyMinutes: 528,
+    formattedLegalDaily: '8h 48m',
+    monthlyDivisor: 220,
+    offDaysPerWeek: 2,
+    isCustom: false
+  }),
+  cct_custom: Object.freeze({
+    key: 'cct_custom',
+    label: 'Convenção Coletiva (CCT / Acordo Personalizado)',
+    shortLabel: 'CCT Personalizado',
+    effectiveFrom: '2026-12-16',
+    legalBasis: 'CLT Art. 611-A (Acordo ou Convenção Coletiva de Trabalho)',
+    defaultRegime: '5x2',
+    weeklyLegalHours: 42,
+    legalDailyMinutes: 504,
+    formattedLegalDaily: '8h 24m',
+    monthlyDivisor: 210,
+    offDaysPerWeek: 2,
+    isCustom: true
+  })
+});
+
+export const DEFAULT_LEGISLATION_REGIME = 'ec141_2026_42h';
 export const DEFAULT_WEEKS_PER_MONTH = 52 / 12; // 4.333333333333333
-export const FIVE_BY_TWO_ACTIVE_RATIO = 5 / 7; // ~0.7142857
-export const DEFAULT_CLT_WEEKLY_HOURS = 44;
-export const DEFAULT_CLT_MONTHLY_DIVISOR = 220;
+export const FIVE_BY_TWO_ACTIVE_RATIO = 5 / 7; // ~0.7142857 (7-day operation)
+export const FIVE_BY_TWO_CLOSED_SUNDAY_ACTIVE_RATIO = 5 / 6; // ~0.8333333 (6-day operation w/ Sunday closed)
+export const DEFAULT_CLT_WEEKLY_HOURS = 42;
+export const DEFAULT_CLT_LEGAL_DAILY_MINUTES = 504; // 8h 24m/dia
+export const DEFAULT_CLT_MONTHLY_DIVISOR = 210;
 export const DEFAULT_OVERTIME_RATE_WEEKDAY = 1.5;
 export const DEFAULT_OVERTIME_RATE_HOLIDAY = 2.0;
+export const DEFAULT_NIGHT_SHIFT_RATE = 0.2; // +20% Art. 73 CLT
+export const DEFAULT_NIGHT_SHIFT_START = '22:00';
+export const DEFAULT_NIGHT_SHIFT_END = '05:00';
+export const NIGHT_HOUR_CLOCK_MINUTES = 52.5; // 52m30s Art. 73 §1º CLT
+export const NIGHT_HOUR_REDUCTION_FACTOR = 60 / 52.5; // 8/7 ≈ 1.142857
+export const FIXED_CLOSED_STORE_DSR_NOTE = 'Folga Fixa (Estabelecimento Fechado)';
 
 export const WEEKDAY_KEYS_BY_UTC_DAY = Object.freeze([
   'dom',
@@ -23,6 +91,38 @@ export const WEEKDAY_KEYS_BY_UTC_DAY = Object.freeze([
   'sex',
   'sab'
 ]);
+
+const VALID_WEEKDAY_SET = new Set(WEEKDAY_KEYS_BY_UTC_DAY);
+const VALID_LEGISLATION_REGIMES = new Set(Object.keys(LEGISLATION_REGIME_PRESETS));
+
+function normalizeSingleWeekday(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const clean = String(raw).trim().toLowerCase().slice(0, 3);
+  return VALID_WEEKDAY_SET.has(clean) ? clean : null;
+}
+
+function normalizeWeekdayList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    const key = normalizeSingleWeekday(item);
+    if (key && !out.includes(key)) {
+      out.push(key);
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolves a legislation transition preset key, defaulting to 'ec141_2026_42h' (42h / 504m / div 210).
+ */
+export function resolveLegislationRegimePreset(regimeKey) {
+  const clean = String(regimeKey ?? '').trim();
+  if (VALID_LEGISLATION_REGIMES.has(clean)) {
+    return LEGISLATION_REGIME_PRESETS[clean];
+  }
+  return LEGISLATION_REGIME_PRESETS[DEFAULT_LEGISLATION_REGIME];
+}
 
 const VALID_SLOT_STATUSES = new Set(['hired', 'open_vacancy', 'on_leave', 'inactive']);
 const VALID_VACANCY_URGENCIES = new Set(['urgent', 'high', 'normal']);
@@ -178,6 +278,127 @@ export function computeTotalBreakMinutes(slotOrShift) {
   return 0;
 }
 
+/**
+ * Computes minimum legal intrajornada break in minutes under CLT Art. 71 & Art. 611-A III:
+ * - <= 240m (4h) net work: 0m
+ * - 241..360m (4h-6h) net work: 15m
+ * - > 360m (>6h) net work: 60m (reducible to 30m only when allowCct30MinBreak is enabled)
+ */
+export function computeMinRequiredBreakMinutes(netDailyMinutes, options = {}) {
+  const net = Math.max(0, Number(netDailyMinutes) || 0);
+  if (net <= 240) return 0;
+  if (net <= 360) return 15;
+  return options?.allowCct30MinBreak === true ? 30 : 60;
+}
+
+function computeRawNightShiftBreakdown(slotOrShift, options = {}) {
+  const src = slotOrShift && typeof slotOrShift === 'object' ? slotOrShift : {};
+  const startTime = normalizeTimeHHMM(
+    readField(src, 'contractualStartTime', 'contractual_start_time', '') ||
+      readField(src, 'startTime', 'start_time', ''),
+    ''
+  );
+  const endTime = normalizeTimeHHMM(
+    readField(src, 'contractualEndTime', 'contractual_end_time', '') ||
+      readField(src, 'endTime', 'end_time', ''),
+    ''
+  );
+  if (!startTime || !endTime) {
+    return {
+      nightClockDailyMinutes: 0,
+      rawNightComputedDailyMinutes: 0,
+      rawNightFictaExtraMinutes: 0
+    };
+  }
+
+  const nightStart = normalizeTimeHHMM(
+    options.nightShiftStart ??
+      readField(src, 'nightShiftStart', 'night_shift_start', DEFAULT_NIGHT_SHIFT_START),
+    DEFAULT_NIGHT_SHIFT_START
+  );
+  const nightEnd = normalizeTimeHHMM(
+    options.nightShiftEnd ??
+      readField(src, 'nightShiftEnd', 'night_shift_end', DEFAULT_NIGHT_SHIFT_END),
+    DEFAULT_NIGHT_SHIFT_END
+  );
+  const applyReduced =
+    (options.applyReducedNightHour ??
+      readField(src, 'applyReducedNightHour', 'apply_reduced_night_hour', true)) !== false;
+
+  const grossDailyMinutes = computeShiftSpanMinutes(startTime, endTime);
+  const breakDailyMinutes = Math.min(grossDailyMinutes, computeTotalBreakMinutes(src));
+  const netDailyMinutes = Math.max(0, grossDailyMinutes - breakDailyMinutes);
+
+  const grossNightOverlap = computeShiftOverlapMinutes(startTime, endTime, nightStart, nightEnd);
+  if (grossNightOverlap <= 0 || netDailyMinutes <= 0) {
+    return {
+      nightClockDailyMinutes: 0,
+      rawNightComputedDailyMinutes: 0,
+      rawNightFictaExtraMinutes: 0
+    };
+  }
+
+  // Subtract any explicitly scheduled break intervals that fall within the night window
+  let explicitNightBreakOverlap = 0;
+  const rawBreaks = readField(src, 'breaks', 'breaks', null);
+  if (Array.isArray(rawBreaks) && rawBreaks.length > 0) {
+    for (const brk of rawBreaks) {
+      if (!brk || typeof brk !== 'object') continue;
+      const bStart = normalizeTimeHHMM(readField(brk, 'startTime', 'start_time', ''), '');
+      const bEnd = normalizeTimeHHMM(readField(brk, 'endTime', 'end_time', ''), '');
+      if (bStart && bEnd) {
+        explicitNightBreakOverlap += computeShiftOverlapMinutes(
+          bStart,
+          bEnd,
+          nightStart,
+          nightEnd
+        );
+      }
+    }
+  } else {
+    const bStart = normalizeTimeHHMM(readField(src, 'breakStartTime', 'break_start_time', ''), '');
+    const bEnd = normalizeTimeHHMM(readField(src, 'breakEndTime', 'break_end_time', ''), '');
+    if (bStart && bEnd) {
+      explicitNightBreakOverlap += computeShiftOverlapMinutes(bStart, bEnd, nightStart, nightEnd);
+    }
+  }
+
+  const nightClockDailyMinutes = Math.max(
+    0,
+    Math.min(netDailyMinutes, grossNightOverlap - explicitNightBreakOverlap)
+  );
+  const rawNightComputedDailyMinutes = applyReduced
+    ? (nightClockDailyMinutes * 60) / NIGHT_HOUR_CLOCK_MINUTES
+    : nightClockDailyMinutes;
+  const rawNightFictaExtraMinutes = Math.max(
+    0,
+    rawNightComputedDailyMinutes - nightClockDailyMinutes
+  );
+
+  return {
+    nightClockDailyMinutes,
+    rawNightComputedDailyMinutes,
+    rawNightFictaExtraMinutes
+  };
+}
+
+/**
+ * Computes urban night shift minutes (Art. 73 CLT: 22:00–05:00, 52m30s reduced hour = clock * 60 / 52.5).
+ */
+export function computeNightShiftMinutes(slotOrShift, options = {}) {
+  const {
+    nightClockDailyMinutes,
+    rawNightComputedDailyMinutes,
+    rawNightFictaExtraMinutes
+  } = computeRawNightShiftBreakdown(slotOrShift, options);
+
+  return {
+    nightClockDailyMinutes: round2(nightClockDailyMinutes),
+    nightComputedDailyMinutes: round2(rawNightComputedDailyMinutes),
+    nightFictaExtraMinutes: round2(rawNightFictaExtraMinutes)
+  };
+}
+
 function inferLeadershipAndAffinity(roleTitle, explicitIsLeadership, explicitCriticalGroup, explicitAffinity) {
   const norm = normalizeTextKey(roleTitle);
   const isStoreManagement =
@@ -317,10 +538,71 @@ export function normalizeWorkforceSlot(raw, index = 0) {
   const rawWeeklyLegal =
     readField(src, 'weeklyLegalHours', 'weekly_legal_hours', undefined) ??
     readField(src, 'legalWeeklyHours', 'legal_weekly_hours', undefined);
-  const weeklyLegalHours =
-    rawWeeklyLegal !== undefined && Number.isFinite(Number(rawWeeklyLegal)) && Number(rawWeeklyLegal) > 0
-      ? Number(rawWeeklyLegal)
-      : DEFAULT_CLT_WEEKLY_HOURS;
+  const hasExplicitWeeklyLegal =
+    rawWeeklyLegal !== undefined &&
+    rawWeeklyLegal !== null &&
+    rawWeeklyLegal !== '' &&
+    Number.isFinite(Number(rawWeeklyLegal)) &&
+    Number(rawWeeklyLegal) > 0;
+
+  const rawLegislationRegime = readField(
+    src,
+    'legislationRegime',
+    'legislation_regime',
+    undefined
+  );
+  let legislationRegime = DEFAULT_LEGISLATION_REGIME;
+  if (rawLegislationRegime && VALID_LEGISLATION_REGIMES.has(String(rawLegislationRegime).trim())) {
+    legislationRegime = String(rawLegislationRegime).trim();
+  } else if (hasExplicitWeeklyLegal) {
+    const wNum = Number(rawWeeklyLegal);
+    if (wNum === 42) legislationRegime = 'ec141_2026_42h';
+    else if (wNum === 40) legislationRegime = 'ec141_2027_40h';
+    else if (wNum === 44) legislationRegime = 'legacy_44h';
+    else legislationRegime = 'cct_custom';
+  } else if (legalDailyMinutes !== null) {
+    if (legalDailyMinutes === 504) legislationRegime = 'ec141_2026_42h';
+    else if (legalDailyMinutes === 480) legislationRegime = 'ec141_2027_40h';
+    else if (legalDailyMinutes === 528) legislationRegime = 'legacy_44h';
+    else legislationRegime = 'cct_custom';
+  }
+
+  const regimePreset = resolveLegislationRegimePreset(legislationRegime);
+  const weeklyLegalHours = hasExplicitWeeklyLegal
+    ? Number(rawWeeklyLegal)
+    : regimePreset.weeklyLegalHours;
+
+  const rawMonthlyDivisor = readField(src, 'monthlyDivisor', 'monthly_divisor', undefined);
+  const hasExplicitDivisor =
+    rawMonthlyDivisor !== undefined &&
+    rawMonthlyDivisor !== null &&
+    rawMonthlyDivisor !== '' &&
+    Number.isFinite(Number(rawMonthlyDivisor)) &&
+    Number(rawMonthlyDivisor) > 0;
+  const resolvedMonthlyDivisor = hasExplicitDivisor
+    ? Number(rawMonthlyDivisor)
+    : hasExplicitWeeklyLegal
+      ? Math.round(weeklyLegalHours * 5)
+      : regimePreset.monthlyDivisor;
+
+  const rawNightRate = readField(src, 'nightShiftRate', 'night_shift_rate', undefined);
+  const nightShiftRate =
+    rawNightRate !== undefined && rawNightRate !== null && rawNightRate !== '' && Number.isFinite(Number(rawNightRate))
+      ? Math.max(0, Number(rawNightRate))
+      : DEFAULT_NIGHT_SHIFT_RATE;
+  const nightShiftStart = normalizeTimeHHMM(
+    readField(src, 'nightShiftStart', 'night_shift_start', DEFAULT_NIGHT_SHIFT_START),
+    DEFAULT_NIGHT_SHIFT_START
+  );
+  const nightShiftEnd = normalizeTimeHHMM(
+    readField(src, 'nightShiftEnd', 'night_shift_end', DEFAULT_NIGHT_SHIFT_END),
+    DEFAULT_NIGHT_SHIFT_END
+  );
+  const applyReducedNightHour =
+    readField(src, 'applyReducedNightHour', 'apply_reduced_night_hour', true) !== false;
+  const allowCct30MinBreak = Boolean(
+    readField(src, 'allowCct30MinBreak', 'allow_cct_30min_break', false)
+  );
 
   const { isLeadership, criticalRoleGroup, roleAffinityGroup } = inferLeadershipAndAffinity(
     roleTitle,
@@ -370,6 +652,7 @@ export function normalizeWorkforceSlot(raw, index = 0) {
     collaboratorPhone: readField(src, 'collaboratorPhone', 'collaborator_phone', null) || null,
     collaboratorPin: readField(src, 'collaboratorPin', 'collaborator_pin', null) || null,
     regime,
+    legislationRegime,
     weeklyLegalHours,
     legalDailyMinutes,
     legalStartTime:
@@ -390,9 +673,7 @@ export function normalizeWorkforceSlot(raw, index = 0) {
       ? [...readField(src, 'workDays', 'work_days', [])]
       : undefined,
     baseSalary,
-    monthlyDivisor:
-      Number(readField(src, 'monthlyDivisor', 'monthly_divisor', DEFAULT_CLT_MONTHLY_DIVISOR)) ||
-      DEFAULT_CLT_MONTHLY_DIVISOR,
+    monthlyDivisor: resolvedMonthlyDivisor,
     overtimeRateWeekday:
       Number(
         readField(src, 'overtimeRateWeekday', 'overtime_rate_weekday', DEFAULT_OVERTIME_RATE_WEEKDAY)
@@ -405,6 +686,11 @@ export function normalizeWorkforceSlot(raw, index = 0) {
       0,
       Number(readField(src, 'estimatedDsrPercent', 'estimated_dsr_percent', 0)) || 0
     ),
+    nightShiftRate,
+    nightShiftStart,
+    nightShiftEnd,
+    applyReducedNightHour,
+    allowCct30MinBreak,
     isLeadership,
     criticalRoleGroup,
     roleAffinityGroup,
@@ -416,14 +702,48 @@ export function normalizeWorkforceSlot(raw, index = 0) {
 }
 
 /**
- * Resolves workDaysPerWeek, offDaysPerWeek, and legalDailyMinutes for a slot & regime.
+ * Resolves workDaysPerWeek, offDaysPerWeek, legalDailyMinutes, and monthlyDivisor for a slot & regime.
  */
 export function resolveSlotLegalScheduleParams(rawSlot, options = {}) {
   const slot = normalizeWorkforceSlot(rawSlot);
   const regime = slot.regime;
-  const weeklyLegalHours =
-    Number(options.weeklyLegalHours ?? slot.weeklyLegalHours ?? DEFAULT_CLT_WEEKLY_HOURS) ||
-    DEFAULT_CLT_WEEKLY_HOURS;
+
+  const hasOptLegislation =
+    options.legislationRegime !== undefined &&
+    options.legislationRegime !== null &&
+    VALID_LEGISLATION_REGIMES.has(String(options.legislationRegime).trim());
+  const hasOptWeekly =
+    options.weeklyLegalHours !== undefined &&
+    options.weeklyLegalHours !== null &&
+    Number(options.weeklyLegalHours) > 0;
+  const hasOptLegalDaily =
+    options.legalDailyMinutes !== undefined &&
+    options.legalDailyMinutes !== null &&
+    Number(options.legalDailyMinutes) > 0;
+  const hasOptDivisor =
+    options.monthlyDivisor !== undefined &&
+    options.monthlyDivisor !== null &&
+    Number(options.monthlyDivisor) > 0;
+
+  let legislationRegime = hasOptLegislation
+    ? String(options.legislationRegime).trim()
+    : slot.legislationRegime || DEFAULT_LEGISLATION_REGIME;
+
+  if (!hasOptLegislation && hasOptWeekly) {
+    const w = Number(options.weeklyLegalHours);
+    if (w === 42) legislationRegime = 'ec141_2026_42h';
+    else if (w === 40) legislationRegime = 'ec141_2027_40h';
+    else if (w === 44) legislationRegime = 'legacy_44h';
+    else legislationRegime = 'cct_custom';
+  }
+
+  const optPreset = resolveLegislationRegimePreset(legislationRegime);
+
+  const weeklyLegalHours = hasOptWeekly
+    ? Number(options.weeklyLegalHours)
+    : hasOptLegislation && options.legislationRegime !== 'cct_custom'
+      ? optPreset.weeklyLegalHours
+      : Number(slot.weeklyLegalHours) || DEFAULT_CLT_WEEKLY_HOURS;
 
   let workDaysPerWeek = 5;
   let offDaysPerWeek = 2;
@@ -444,10 +764,19 @@ export function resolveSlotLegalScheduleParams(rawSlot, options = {}) {
   }
 
   let legalDailyMinutes = 0;
-  const explicitOverride = options.legalDailyMinutes ?? slot.legalDailyMinutes;
-
-  if (explicitOverride !== undefined && explicitOverride !== null && Number(explicitOverride) > 0) {
-    legalDailyMinutes = Number(explicitOverride);
+  if (hasOptLegalDaily) {
+    legalDailyMinutes = Number(options.legalDailyMinutes);
+  } else if (
+    (hasOptWeekly || (hasOptLegislation && options.legislationRegime !== 'cct_custom')) &&
+    regime !== '12x36'
+  ) {
+    legalDailyMinutes = (weeklyLegalHours * 60) / workDaysPerWeek;
+  } else if (
+    slot.legalDailyMinutes !== undefined &&
+    slot.legalDailyMinutes !== null &&
+    Number(slot.legalDailyMinutes) > 0
+  ) {
+    legalDailyMinutes = Number(slot.legalDailyMinutes);
   } else if (slot.legalStartTime && slot.legalEndTime) {
     const legalSpan = computeShiftSpanMinutes(slot.legalStartTime, slot.legalEndTime);
     const legalBrk =
@@ -465,27 +794,40 @@ export function resolveSlotLegalScheduleParams(rawSlot, options = {}) {
     legalDailyMinutes = (weeklyLegalHours * 60) / workDaysPerWeek;
   }
 
+  const monthlyDivisor = hasOptDivisor
+    ? Number(options.monthlyDivisor)
+    : hasOptLegislation && options.legislationRegime !== 'cct_custom'
+      ? optPreset.monthlyDivisor
+      : hasOptWeekly
+        ? Math.round(weeklyLegalHours * 5)
+        : Number(slot.monthlyDivisor) || DEFAULT_CLT_MONTHLY_DIVISOR;
+
   return {
     regime,
+    legislationRegime,
     weeklyLegalHours,
     workDaysPerWeek,
     offDaysPerWeek,
-    legalDailyMinutes
+    legalDailyMinutes,
+    monthlyDivisor
   };
 }
 
 /**
- * Separates CLT Legal Normal Hours from Contractual/Practiced Hours + Daily/Weekly/Monthly Overtime
- * and computes salary & overtime financial compensation.
+ * Separates CLT Legal Normal Hours (42h/week • 8h 24m/day = 504m • divisor 210 by default under EC 141/2026)
+ * from Contractual/Practiced Hours + Daily/Weekly/Monthly Overtime, Urban Night Shift (Art. 73 CLT: 22:00-05:00,
+ * 52m30s reduced hour, +20%), and Intrajornada compliance (Art. 71 CLT).
  */
 export function calculateWorkforceSlotHoursAndCost(rawSlot, options = {}) {
   const slot = normalizeWorkforceSlot(rawSlot);
   const {
     regime,
+    legislationRegime,
     weeklyLegalHours,
     workDaysPerWeek,
     offDaysPerWeek,
-    legalDailyMinutes
+    legalDailyMinutes,
+    monthlyDivisor
   } = resolveSlotLegalScheduleParams(slot, options);
 
   const weeksPerMonth =
@@ -509,6 +851,29 @@ export function calculateWorkforceSlotHoursAndCost(rawSlot, options = {}) {
   const overtimeDailyMinutes = Math.max(0, netDailyMinutes - legalDailyMinutes);
   const undertimeDailyMinutes = Math.max(0, legalDailyMinutes - netDailyMinutes);
 
+  // Intrajornada validation (Art. 71 & Art. 611-A III CLT)
+  const allowCct30MinBreak = Boolean(
+    options.allowCct30MinBreak ?? slot.allowCct30MinBreak ?? false
+  );
+  const minRequiredBreakMinutes = computeMinRequiredBreakMinutes(netDailyMinutes, {
+    allowCct30MinBreak
+  });
+  const suppressedBreakDailyMinutes = Math.max(0, minRequiredBreakMinutes - breakDailyMinutes);
+
+  // Urban night shift breakdown (Art. 73 CLT: 22:00-05:00, 52m30s reduced night hour)
+  const {
+    nightClockDailyMinutes,
+    rawNightComputedDailyMinutes,
+    rawNightFictaExtraMinutes
+  } = computeRawNightShiftBreakdown(slot, options);
+
+  const nightShiftRate =
+    options.nightShiftRate !== undefined &&
+    options.nightShiftRate !== null &&
+    Number.isFinite(Number(options.nightShiftRate))
+      ? Math.max(0, Number(options.nightShiftRate))
+      : slot.nightShiftRate ?? DEFAULT_NIGHT_SHIFT_RATE;
+
   const weeklyNormalMinutes = normalDailyMinutes * workDaysPerWeek;
   const weeklyOvertimeMinutes = overtimeDailyMinutes * workDaysPerWeek;
   const weeklyNetMinutes = netDailyMinutes * workDaysPerWeek;
@@ -517,11 +882,8 @@ export function calculateWorkforceSlotHoursAndCost(rawSlot, options = {}) {
   const monthlyOvertimeMinutes = overtimeDailyMinutes * expectedWorkDaysPerMonth;
   const monthlyNetMinutes = netDailyMinutes * expectedWorkDaysPerMonth;
 
-  // Financial & Overtime Math
+  // Financial, Overtime & Night Shift Math
   const baseSalary = Math.max(0, Number(options.baseSalary ?? slot.baseSalary ?? 0) || 0);
-  const monthlyDivisor =
-    Number(options.monthlyDivisor ?? slot.monthlyDivisor ?? DEFAULT_CLT_MONTHLY_DIVISOR) ||
-    DEFAULT_CLT_MONTHLY_DIVISOR;
   const overtimeRateWeekday =
     Number(
       options.overtimeRateWeekday ?? slot.overtimeRateWeekday ?? DEFAULT_OVERTIME_RATE_WEEKDAY
@@ -555,13 +917,31 @@ export function calculateWorkforceSlotHoursAndCost(rawSlot, options = {}) {
   const rawMonthlyOvertimeDsr = rawMonthlyOvertimeBase * estimatedDsrPercent;
   const rawMonthlyOvertimeTotal = rawMonthlyOvertimeBase + rawMonthlyOvertimeDsr;
 
+  const rawDailyNightAllowance =
+    (rawNightComputedDailyMinutes / 60) * rawHourlyNormal * nightShiftRate;
+  const rawMonthlyNightBase = rawDailyNightAllowance * expectedWorkDaysPerMonth;
+  const rawMonthlyNightDsr = rawMonthlyNightBase * estimatedDsrPercent;
+  const rawMonthlyNightTotal = rawMonthlyNightBase + rawMonthlyNightDsr;
+
   const monthlyOvertimeBaseValue = round2(rawMonthlyOvertimeBase);
   const monthlyOvertimeDsrValue = round2(rawMonthlyOvertimeDsr);
   const monthlyOvertimeValue = round2(rawMonthlyOvertimeTotal);
-  const totalEstimatedMonthlyCompensation = round2(baseSalary + rawMonthlyOvertimeTotal);
+
+  const dailyNightShiftAllowanceValue = round2(rawDailyNightAllowance);
+  const monthlyNightShiftDsrValue = round2(rawMonthlyNightDsr);
+  const monthlyNightShiftAllowanceValue = round2(rawMonthlyNightTotal);
+
+  const totalEstimatedMonthlyCompensationWithNight = round2(
+    baseSalary + rawMonthlyOvertimeTotal + rawMonthlyNightTotal
+  );
+  const totalEstimatedMonthlyCompensation =
+    options.includeNightShiftInTotal === true
+      ? totalEstimatedMonthlyCompensationWithNight
+      : round2(baseSalary + rawMonthlyOvertimeTotal);
 
   return {
     regime,
+    legislationRegime,
     workDaysPerWeek: round2(workDaysPerWeek),
     offDaysPerWeek: round2(offDaysPerWeek),
     weeksPerMonth: round4(weeksPerMonth),
@@ -581,12 +961,22 @@ export function calculateWorkforceSlotHoursAndCost(rawSlot, options = {}) {
     undertimeDailyMinutes: round2(undertimeDailyMinutes),
     undertimeDailyHours: round4(undertimeDailyMinutes / 60),
 
+    minRequiredBreakMinutes: round2(minRequiredBreakMinutes),
+    suppressedBreakDailyMinutes: round2(suppressedBreakDailyMinutes),
+
+    nightClockDailyMinutes: round2(nightClockDailyMinutes),
+    nightComputedDailyMinutes: round2(rawNightComputedDailyMinutes),
+    nightFictaExtraMinutes: round2(rawNightFictaExtraMinutes),
+    nightShiftRate: round4(nightShiftRate),
+
     formattedGrossDaily: formatDurationMinutes(grossDailyMinutes),
     formattedBreakDaily: formatDurationMinutes(breakDailyMinutes),
     formattedNetDaily: formatDurationMinutes(netDailyMinutes),
     formattedLegalDaily: formatDurationMinutes(legalDailyMinutes),
     formattedNormalDaily: formatDurationMinutes(normalDailyMinutes),
     formattedOvertimeDaily: formatDurationMinutes(overtimeDailyMinutes),
+    formattedNightClockDaily: formatDurationMinutes(nightClockDailyMinutes),
+    formattedNightComputedDaily: formatDurationMinutes(rawNightComputedDailyMinutes),
 
     weeklyLegalHours: round2(weeklyLegalHours),
     weeklyNormalMinutes: round2(weeklyNormalMinutes),
@@ -617,7 +1007,11 @@ export function calculateWorkforceSlotHoursAndCost(rawSlot, options = {}) {
     monthlyOvertimeBaseValue,
     monthlyOvertimeDsrValue,
     monthlyOvertimeValue,
-    totalEstimatedMonthlyCompensation
+    dailyNightShiftAllowanceValue,
+    monthlyNightShiftDsrValue,
+    monthlyNightShiftAllowanceValue,
+    totalEstimatedMonthlyCompensation,
+    totalEstimatedMonthlyCompensationWithNight
   };
 }
 
@@ -768,13 +1162,40 @@ export function buildWorkforceRoadmapSummary({
   tenantId = null,
   slots = [],
   sectorOperatingHours = [],
-  checklistTemplates = []
+  checklistTemplates = [],
+  operatingDaysPerWeek = undefined,
+  closedWeekdays = undefined,
+  fixedDsrWeekday = undefined,
+  includeNightShiftInTotal = false
 } = {}) {
   const normalizedSlots = (Array.isArray(slots) ? slots : []).map((s, idx) =>
     normalizeWorkforceSlot(s, idx)
   );
   const resolvedTenantId =
     tenantId || (normalizedSlots[0] ? normalizedSlots[0].tenantId : null);
+
+  const explicitClosedList = normalizeWeekdayList(closedWeekdays);
+  const explicitFixedDsr = normalizeSingleWeekday(fixedDsrWeekday);
+  const effectiveClosedWeekdays =
+    explicitClosedList.length > 0
+      ? explicitClosedList
+      : explicitFixedDsr && closedWeekdays === undefined
+        ? [explicitFixedDsr]
+        : [];
+  const maxOpenDaysFromClosed =
+    effectiveClosedWeekdays.length > 0
+      ? Math.max(1, 7 - effectiveClosedWeekdays.length)
+      : 7;
+  const hasExplicitTopOpDays =
+    operatingDaysPerWeek !== undefined &&
+    operatingDaysPerWeek !== null &&
+    Number(operatingDaysPerWeek) > 0;
+  const defaultOperatingDaysPerWeek = hasExplicitTopOpDays
+    ? Math.min(7, Math.max(1, Number(operatingDaysPerWeek)))
+    : maxOpenDaysFromClosed;
+  const resolvedFixedDsrWeekday =
+    explicitFixedDsr ||
+    (effectiveClosedWeekdays.length > 0 ? effectiveClosedWeekdays[0] : null);
 
   const activeStructureSlots = normalizedSlots.filter((s) => s.status !== 'inactive');
   const hiredSlots = activeStructureSlots.filter((s) => s.status === 'hired');
@@ -800,9 +1221,23 @@ export function buildWorkforceRoadmapSummary({
     const secId = String(readField(rawWin, 'sectorId', 'sector_id', '') || rawWin.id || '').trim();
     const secName = String(readField(rawWin, 'sectorName', 'sector_name', '') || rawWin.name || '').trim();
     const rawOpDaysArr = readField(rawWin, 'operatingDays', 'operating_days', null);
-    const derivedOpDays =
+    const rawWinClosedArr = normalizeWeekdayList(
+      readField(rawWin, 'closedWeekdays', 'closed_weekdays', null)
+    );
+    const derivedOpDaysRaw =
       readField(rawWin, 'operatingDaysPerWeek', 'operating_days_per_week', undefined) ??
-      (Array.isArray(rawOpDaysArr) && rawOpDaysArr.length > 0 ? rawOpDaysArr.length : 7);
+      (Array.isArray(rawOpDaysArr) && rawOpDaysArr.length > 0
+        ? rawOpDaysArr.length
+        : rawWinClosedArr.length > 0
+          ? Math.max(1, 7 - rawWinClosedArr.length)
+          : defaultOperatingDaysPerWeek);
+    let resolvedSecOpDays = Math.min(7, Math.max(1, Number(derivedOpDaysRaw) || defaultOperatingDaysPerWeek));
+    if (effectiveClosedWeekdays.length > 0) {
+      resolvedSecOpDays = Math.min(resolvedSecOpDays, maxOpenDaysFromClosed);
+    }
+    if (hasExplicitTopOpDays) {
+      resolvedSecOpDays = Math.min(resolvedSecOpDays, defaultOperatingDaysPerWeek);
+    }
     const derivedMinReq =
       readField(rawWin, 'minRequiredActivePerDay', 'min_required_active_per_day', undefined) ??
       readField(rawWin, 'minActiveHeadcount', 'min_active_headcount', 1);
@@ -812,7 +1247,7 @@ export function buildWorkforceRoadmapSummary({
       sectorName: secName,
       openTime: normalizeTimeHHMM(readField(rawWin, 'openTime', 'open_time', '11:00'), '11:00'),
       closeTime: normalizeTimeHHMM(readField(rawWin, 'closeTime', 'close_time', '23:00'), '23:00'),
-      operatingDaysPerWeek: Math.min(7, Math.max(1, Number(derivedOpDays) || 7)),
+      operatingDaysPerWeek: resolvedSecOpDays,
       minRequiredActivePerDay: Math.max(1, Number(derivedMinReq) || 1)
     };
     if (secId) sectorWindowMap.set(`id:${secId}`, entry);
@@ -867,7 +1302,7 @@ export function buildWorkforceRoadmapSummary({
     const operatingWindow = {
       openTime: matchedWin ? matchedWin.openTime : inferredOpen,
       closeTime: matchedWin ? matchedWin.closeTime : inferredClose,
-      operatingDaysPerWeek: matchedWin ? matchedWin.operatingDaysPerWeek : 7,
+      operatingDaysPerWeek: matchedWin ? matchedWin.operatingDaysPerWeek : defaultOperatingDaysPerWeek,
       minRequiredActivePerDay: matchedWin ? matchedWin.minRequiredActivePerDay : 1
     };
 
@@ -1007,20 +1442,28 @@ export function buildWorkforceRoadmapSummary({
   // Financial totals (hired vs full target blueprint)
   let hiredBasePayroll = 0;
   let hiredMonthlyOvertimeCost = 0;
+  let hiredMonthlyNightShiftCost = 0;
   let hiredEstimatedTotalCompensation = 0;
+  let hiredEstimatedTotalCompensationWithNight = 0;
   let targetBasePayroll = 0;
   let targetMonthlyOvertimeCost = 0;
+  let targetMonthlyNightShiftCost = 0;
   let targetEstimatedTotalCompensation = 0;
+  let targetEstimatedTotalCompensationWithNight = 0;
 
   for (const slot of activeStructureSlots) {
-    const calc = calculateWorkforceSlotHoursAndCost(slot);
+    const calc = calculateWorkforceSlotHoursAndCost(slot, { includeNightShiftInTotal });
     targetBasePayroll += calc.baseSalary;
     targetMonthlyOvertimeCost += calc.monthlyOvertimeValue;
+    targetMonthlyNightShiftCost += calc.monthlyNightShiftAllowanceValue;
     targetEstimatedTotalCompensation += calc.totalEstimatedMonthlyCompensation;
+    targetEstimatedTotalCompensationWithNight += calc.totalEstimatedMonthlyCompensationWithNight;
     if (slot.status === 'hired') {
       hiredBasePayroll += calc.baseSalary;
       hiredMonthlyOvertimeCost += calc.monthlyOvertimeValue;
+      hiredMonthlyNightShiftCost += calc.monthlyNightShiftAllowanceValue;
       hiredEstimatedTotalCompensation += calc.totalEstimatedMonthlyCompensation;
+      hiredEstimatedTotalCompensationWithNight += calc.totalEstimatedMonthlyCompensationWithNight;
     }
   }
 
@@ -1249,6 +1692,17 @@ export function buildWorkforceRoadmapSummary({
     children: mindMapSectorNodes
   };
 
+  const effectiveOperatingDaysPerWeek = hasExplicitTopOpDays
+    ? defaultOperatingDaysPerWeek
+    : effectiveClosedWeekdays.length > 0
+      ? maxOpenDaysFromClosed
+      : sectorsSummary.length > 0
+        ? Math.max(...sectorsSummary.map((s) => s.operatingWindow.operatingDaysPerWeek))
+        : 7;
+
+  // When operatingDaysPerWeek === 6 (e.g. Sunday closed), each 5x2 employee works 5 out of 6 open days = 83.33%
+  const computedFiveByTwoActiveRatio = Math.min(1, 5 / Math.max(1, effectiveOperatingDaysPerWeek));
+
   return {
     tenantId: resolvedTenantId,
     targetHeadcount,
@@ -1260,16 +1714,24 @@ export function buildWorkforceRoadmapSummary({
     onLeaveCount: onLeaveSlots.length,
     inactiveCount: inactiveSlots.length,
     occupancyRatePercent,
-    fiveByTwoActiveRatio: round4(FIVE_BY_TWO_ACTIVE_RATIO),
+    fiveByTwoActiveRatio: round4(computedFiveByTwoActiveRatio),
+    fiveByTwoActivePercent: round2(computedFiveByTwoActiveRatio * 100),
+    effectiveOperatingDaysPerWeek,
+    closedWeekdays: [...effectiveClosedWeekdays],
+    fixedDsrWeekday: resolvedFixedDsrWeekday,
     targetEffectiveDailyActiveTotal: round2(targetEffectiveDailyActiveTotal),
     hiredEffectiveDailyActiveTotal: round2(hiredEffectiveDailyActiveTotal),
     financialTotals: {
       hiredBasePayroll: round2(hiredBasePayroll),
       hiredMonthlyOvertimeCost: round2(hiredMonthlyOvertimeCost),
+      hiredMonthlyNightShiftCost: round2(hiredMonthlyNightShiftCost),
       hiredEstimatedTotalCompensation: round2(hiredEstimatedTotalCompensation),
+      hiredEstimatedTotalCompensationWithNight: round2(hiredEstimatedTotalCompensationWithNight),
       targetBasePayroll: round2(targetBasePayroll),
       targetMonthlyOvertimeCost: round2(targetMonthlyOvertimeCost),
-      targetEstimatedTotalCompensation: round2(targetEstimatedTotalCompensation)
+      targetMonthlyNightShiftCost: round2(targetMonthlyNightShiftCost),
+      targetEstimatedTotalCompensation: round2(targetEstimatedTotalCompensation),
+      targetEstimatedTotalCompensationWithNight: round2(targetEstimatedTotalCompensationWithNight)
     },
     sectors: sectorsSummary,
     sectorsNeedingExternalRelief,
@@ -2038,6 +2500,18 @@ export function simulate5x2MonthPattern(slots = [], yearMonth, options = {}) {
   const allowCrossSectorRelief = options.allowCrossSectorRelief === true;
   const distinguishDsrAndOff = options.distinguishDsrAndOff !== false;
 
+  const explicitClosed = normalizeWeekdayList(options.closedWeekdays);
+  const explicitFixedDsr = normalizeSingleWeekday(options.fixedDsrWeekday);
+  const effectiveClosedList =
+    explicitClosed.length > 0
+      ? explicitClosed
+      : explicitFixedDsr
+        ? [explicitFixedDsr]
+        : [];
+  const closedWeekdaySet = new Set(effectiveClosedList);
+  const resolvedFixedDsr =
+    explicitFixedDsr || (effectiveClosedList.length > 0 ? effectiveClosedList[0] : null);
+
   const baseSchedule = createEmptyMonthSchedule({
     tenantId: options.tenantId || normalizedSlots[0]?.tenantId || 'tenant-default',
     unitId: options.unitId !== undefined ? options.unitId : normalizedSlots[0]?.unitId || null,
@@ -2051,96 +2525,211 @@ export function simulate5x2MonthPattern(slots = [], yearMonth, options = {}) {
 
   const nextCells = cloneScheduleCells(baseSchedule);
 
-  // Assign staggered off-day patterns per sector + leadership awareness so critical roles never collide
-  const usedLeadershipPairIdx = new Map();
-  const sectorCursorMap = new Map();
+  if (closedWeekdaySet.size > 0) {
+    // Fixed Closed-Day DSR mode (e.g. closedWeekdays: ['dom'], fixedDsrWeekday: 'dom'):
+    // 1. Lock all closed weekday dates as collective fixed DSR ('Folga Fixa (Estabelecimento Fechado)', coveredBySlotId: null).
+    // 2. Distribute ONLY the remaining off-days needed per week across open weekdays (e.g. 1 rotating 'off' day in Mon..Sat),
+    //    staggering across sector teammates and preventing leadership double-off collisions!
+    const openDowList = [1, 2, 3, 4, 5, 6, 0].filter(
+      (dow) => !closedWeekdaySet.has(WEEKDAY_KEYS_BY_UTC_DAY[dow])
+    );
 
-  for (const slot of eligibleSlots) {
-    const secKey = slot.sectorId;
-    let pairIdx = sectorCursorMap.get(secKey) || 0;
+    const usedLeadershipDows = new Map();
+    const sectorDowCounts = new Map();
+    const shiftDowCounts = new Map();
 
-    if (slot.criticalRoleGroup) {
-      const usedSet = usedLeadershipPairIdx.get(slot.criticalRoleGroup) || new Set();
-      // Pick the first pair in STAGGERED_5X2_OFF_PAIRS that does not share any day with already-assigned leadership slots if possible
-      let chosen = -1;
-      for (let candidateIdx = 0; candidateIdx < STAGGERED_5X2_OFF_PAIRS.length; candidateIdx++) {
-        const pair = STAGGERED_5X2_OFF_PAIRS[candidateIdx];
-        let overlapsLeadership = false;
-        for (const prevIdx of usedSet) {
-          const prevPair = STAGGERED_5X2_OFF_PAIRS[prevIdx];
-          if (pair.includes(prevPair[0]) || pair.includes(prevPair[1])) {
-            overlapsLeadership = true;
+    const pickOpenOffDows = (slot, countNeeded) => {
+      if (countNeeded <= 0 || openDowList.length === 0) return [];
+      const count = Math.min(countNeeded, openDowList.length);
+      const secKey = slot.sectorId;
+      const shiftKey = `${slot.sectorId}::${slot.contractualStartTime}-${slot.contractualEndTime}`;
+      const leadSet = slot.criticalRoleGroup
+        ? usedLeadershipDows.get(slot.criticalRoleGroup) || new Set()
+        : null;
+      const secMap = sectorDowCounts.get(secKey) || new Map();
+      const shMap = shiftDowCounts.get(shiftKey) || new Map();
+
+      const ranked = openDowList
+        .map((dow, orderIdx) => {
+          const collidesLeadership = leadSet ? (leadSet.has(dow) ? 1 : 0) : 0;
+          const sameShiftUsed = shMap.get(dow) || 0;
+          const sameSectorUsed = secMap.get(dow) || 0;
+          return {
+            dow,
+            collidesLeadership,
+            sameShiftUsed,
+            sameSectorUsed,
+            orderIdx
+          };
+        })
+        .sort(
+          (a, b) =>
+            a.collidesLeadership - b.collidesLeadership ||
+            a.sameShiftUsed - b.sameShiftUsed ||
+            a.sameSectorUsed - b.sameSectorUsed ||
+            a.orderIdx - b.orderIdx
+        );
+
+      const chosen = ranked.slice(0, count).map((r) => r.dow);
+      for (const dow of chosen) {
+        if (leadSet && slot.criticalRoleGroup) {
+          leadSet.add(dow);
+          usedLeadershipDows.set(slot.criticalRoleGroup, leadSet);
+        }
+        shMap.set(dow, (shMap.get(dow) || 0) + 1);
+        secMap.set(dow, (secMap.get(dow) || 0) + 1);
+      }
+      shiftDowCounts.set(shiftKey, shMap);
+      sectorDowCounts.set(secKey, secMap);
+      return chosen;
+    };
+
+    let parityCursor = 0;
+    for (const slot of eligibleSlots) {
+      let openOffDowSet = new Set();
+      if (slot.regime === '5x2') {
+        const remainingOffNeeded = Math.max(0, 2 - closedWeekdaySet.size);
+        openOffDowSet = new Set(pickOpenOffDows(slot, remainingOffNeeded));
+      } else if (slot.regime === '6x1') {
+        const remainingOffNeeded = Math.max(0, 1 - closedWeekdaySet.size);
+        openOffDowSet = new Set(pickOpenOffDows(slot, remainingOffNeeded));
+      }
+
+      const slotParity = parityCursor % 2;
+      parityCursor += 1;
+      let openDayIdx = 0;
+
+      const allowedCustomDays =
+        slot.regime === 'custom'
+          ? Array.isArray(slot.workDays) && slot.workDays.length > 0
+            ? new Set(slot.workDays)
+            : new Set(['seg', 'ter', 'qua', 'qui', 'sex'])
+          : null;
+
+      for (const day of baseSchedule.days) {
+        const cell = nextCells[slot.id][day.dateISO];
+        if (closedWeekdaySet.has(day.weekdayKey)) {
+          const isPrimaryFixedDsr =
+            !resolvedFixedDsr ||
+            day.weekdayKey === resolvedFixedDsr ||
+            effectiveClosedList.length === 1;
+          cell.state = distinguishDsrAndOff && isPrimaryFixedDsr ? 'dsr' : 'off';
+          cell.coveredBySlotId = null;
+          cell.notes = FIXED_CLOSED_STORE_DSR_NOTE;
+          continue;
+        }
+
+        if (slot.regime === '5x2' || slot.regime === '6x1') {
+          cell.state = openOffDowSet.has(day.dayOfWeek) ? 'off' : 'work';
+        } else if (slot.regime === '12x36') {
+          cell.state = openDayIdx % 2 === slotParity ? 'work' : 'off';
+          openDayIdx += 1;
+        } else {
+          cell.state = allowedCustomDays.has(day.weekdayKey) ? 'work' : 'off';
+        }
+      }
+    }
+  } else {
+    // 7-day open mode: assign staggered 2-day off-day patterns per sector + leadership awareness
+    const usedLeadershipPairIdx = new Map();
+    const sectorCursorMap = new Map();
+
+    for (const slot of eligibleSlots) {
+      const secKey = slot.sectorId;
+      let pairIdx = sectorCursorMap.get(secKey) || 0;
+
+      if (slot.criticalRoleGroup) {
+        const usedSet = usedLeadershipPairIdx.get(slot.criticalRoleGroup) || new Set();
+        let chosen = -1;
+        for (let candidateIdx = 0; candidateIdx < STAGGERED_5X2_OFF_PAIRS.length; candidateIdx++) {
+          const pair = STAGGERED_5X2_OFF_PAIRS[candidateIdx];
+          let overlapsLeadership = false;
+          for (const prevIdx of usedSet) {
+            const prevPair = STAGGERED_5X2_OFF_PAIRS[prevIdx];
+            if (pair.includes(prevPair[0]) || pair.includes(prevPair[1])) {
+              overlapsLeadership = true;
+              break;
+            }
+          }
+          if (!overlapsLeadership) {
+            chosen = candidateIdx;
             break;
           }
         }
-        if (!overlapsLeadership) {
-          chosen = candidateIdx;
-          break;
+        if (chosen === -1) {
+          chosen = usedSet.size % STAGGERED_5X2_OFF_PAIRS.length;
         }
+        pairIdx = chosen;
+        usedSet.add(chosen);
+        usedLeadershipPairIdx.set(slot.criticalRoleGroup, usedSet);
+        if ((sectorCursorMap.get(secKey) || 0) === chosen) {
+          sectorCursorMap.set(secKey, chosen + 1);
+        }
+      } else {
+        sectorCursorMap.set(secKey, pairIdx + 1);
       }
-      if (chosen === -1) {
-        chosen = usedSet.size % STAGGERED_5X2_OFF_PAIRS.length;
-      }
-      pairIdx = chosen;
-      usedSet.add(chosen);
-      usedLeadershipPairIdx.set(slot.criticalRoleGroup, usedSet);
-      if ((sectorCursorMap.get(secKey) || 0) === chosen) {
-        sectorCursorMap.set(secKey, chosen + 1);
-      }
-    } else {
-      sectorCursorMap.set(secKey, pairIdx + 1);
-    }
 
-    if (slot.regime === '5x2') {
-      const [dsrDow, offDow] = STAGGERED_5X2_OFF_PAIRS[pairIdx % STAGGERED_5X2_OFF_PAIRS.length];
-      for (const day of baseSchedule.days) {
-        if (day.dayOfWeek === dsrDow) {
-          nextCells[slot.id][day.dateISO].state = distinguishDsrAndOff ? 'dsr' : 'off';
-        } else if (day.dayOfWeek === offDow) {
-          nextCells[slot.id][day.dateISO].state = 'off';
-        } else {
-          nextCells[slot.id][day.dateISO].state = 'work';
+      if (slot.regime === '5x2') {
+        const [dsrDow, offDow] = STAGGERED_5X2_OFF_PAIRS[pairIdx % STAGGERED_5X2_OFF_PAIRS.length];
+        for (const day of baseSchedule.days) {
+          if (day.dayOfWeek === dsrDow) {
+            nextCells[slot.id][day.dateISO].state = distinguishDsrAndOff ? 'dsr' : 'off';
+          } else if (day.dayOfWeek === offDow) {
+            nextCells[slot.id][day.dateISO].state = 'off';
+          } else {
+            nextCells[slot.id][day.dateISO].state = 'work';
+          }
         }
-      }
-    } else if (slot.regime === '6x1') {
-      const dsrDow = STAGGERED_6X1_OFF_DAYS[pairIdx % STAGGERED_6X1_OFF_DAYS.length];
-      for (const day of baseSchedule.days) {
-        nextCells[slot.id][day.dateISO].state =
-          day.dayOfWeek === dsrDow ? (distinguishDsrAndOff ? 'dsr' : 'off') : 'work';
-      }
-    } else if (slot.regime === '12x36') {
-      const parity = pairIdx % 2;
-      baseSchedule.days.forEach((day, dIdx) => {
-        nextCells[slot.id][day.dateISO].state = dIdx % 2 === parity ? 'work' : 'off';
-      });
-    } else {
-      // 'custom'
-      const allowedDays =
-        Array.isArray(slot.workDays) && slot.workDays.length > 0
-          ? new Set(slot.workDays)
-          : new Set(['seg', 'ter', 'qua', 'qui', 'sex']);
-      for (const day of baseSchedule.days) {
-        nextCells[slot.id][day.dateISO].state = allowedDays.has(day.weekdayKey) ? 'work' : 'off';
+      } else if (slot.regime === '6x1') {
+        const dsrDow = STAGGERED_6X1_OFF_DAYS[pairIdx % STAGGERED_6X1_OFF_DAYS.length];
+        for (const day of baseSchedule.days) {
+          nextCells[slot.id][day.dateISO].state =
+            day.dayOfWeek === dsrDow ? (distinguishDsrAndOff ? 'dsr' : 'off') : 'work';
+        }
+      } else if (slot.regime === '12x36') {
+        const parity = pairIdx % 2;
+        baseSchedule.days.forEach((day, dIdx) => {
+          nextCells[slot.id][day.dateISO].state = dIdx % 2 === parity ? 'work' : 'off';
+        });
+      } else {
+        // 'custom'
+        const allowedDays =
+          Array.isArray(slot.workDays) && slot.workDays.length > 0
+            ? new Set(slot.workDays)
+            : new Set(['seg', 'ter', 'qua', 'qui', 'sex']);
+        for (const day of baseSchedule.days) {
+          nextCells[slot.id][day.dateISO].state = allowedDays.has(day.weekdayKey) ? 'work' : 'off';
+        }
       }
     }
   }
 
   let workingSchedule = {
     ...baseSchedule,
+    closedWeekdays: [...effectiveClosedList],
+    fixedDsrWeekday: resolvedFixedDsr,
     status: eligibleSlots.length > 0 ? 'simulated' : 'draft_empty',
     cells: nextCells
   };
 
-  // Pair relief coverage within each sector (or cross-sector if enabled)
+  // Pair relief coverage within each sector (or cross-sector if enabled) ONLY on open days
   let totalOffDays = 0;
+  let closedStoreOffDaysCount = 0;
   let pairedReliefCount = 0;
   const uncoveredOffDays = [];
 
   for (const day of workingSchedule.days) {
+    const isClosedStoreDay = closedWeekdaySet.has(day.weekdayKey);
+
     for (const slot of eligibleSlots) {
       const cell = workingSchedule.cells[slot.id][day.dateISO];
       if (!isOffCellState(cell.state)) continue;
       totalOffDays += 1;
+
+      if (isClosedStoreDay) {
+        closedStoreOffDaysCount += 1;
+        continue;
+      }
 
       const suggestions = suggestReliefCandidates(
         normalizedSlots,
@@ -2171,6 +2760,8 @@ export function simulate5x2MonthPattern(slots = [], yearMonth, options = {}) {
         if (res.ok) {
           workingSchedule = {
             ...res.schedule,
+            closedWeekdays: [...effectiveClosedList],
+            fixedDsrWeekday: resolvedFixedDsr,
             status: 'simulated'
           };
           pairedReliefCount += 1;
@@ -2195,13 +2786,18 @@ export function simulate5x2MonthPattern(slots = [], yearMonth, options = {}) {
 
   return {
     ...workingSchedule,
+    closedWeekdays: [...effectiveClosedList],
+    fixedDsrWeekday: resolvedFixedDsr,
     status: eligibleSlots.length > 0 ? 'simulated' : 'draft_empty',
     simulationSummary: {
       simulatedSlotIds: eligibleSlots.map((s) => s.id),
       totalOffDays,
+      closedStoreOffDaysCount,
       coveredOffDays: pairedReliefCount,
       uncoveredOffDaysCount: uncoveredOffDays.length,
       pairedReliefCount,
+      closedWeekdays: [...effectiveClosedList],
+      fixedDsrWeekday: resolvedFixedDsr,
       uncoveredOffDays
     }
   };
@@ -2398,6 +2994,31 @@ export function evaluateMonthScheduleAudit(
     Array.isArray(options.holidayDates) ? options.holidayDates.map((d) => String(d).trim()) : []
   );
 
+  const explicitClosedOpts =
+    options.closedWeekdays !== undefined
+      ? normalizeWeekdayList(options.closedWeekdays)
+      : null;
+  const scheduleClosedList = Array.isArray(schedule?.closedWeekdays)
+    ? normalizeWeekdayList(schedule.closedWeekdays)
+    : [];
+  const explicitFixedDsr = normalizeSingleWeekday(
+    options.fixedDsrWeekday !== undefined ? options.fixedDsrWeekday : schedule?.fixedDsrWeekday
+  );
+
+  const effectiveClosedWeekdays =
+    explicitClosedOpts !== null
+      ? explicitClosedOpts
+      : scheduleClosedList.length > 0
+        ? scheduleClosedList
+        : explicitFixedDsr && options.fixedDsrWeekday !== undefined
+          ? [explicitFixedDsr]
+          : [];
+  const globalClosedSet = new Set(effectiveClosedWeekdays);
+  const resolvedFixedDsrWeekday =
+    explicitFixedDsr ||
+    (effectiveClosedWeekdays.length > 0 ? effectiveClosedWeekdays[0] : null);
+  const includeNightShiftInTotal = options.includeNightShiftInTotal === true;
+
   // Map sector operating windows
   const sectorWinLookup = new Map();
   for (const rawWin of Array.isArray(sectorOperatingHours) ? sectorOperatingHours : []) {
@@ -2407,10 +3028,14 @@ export function evaluateMonthScheduleAudit(
     const derivedMinReq =
       readField(rawWin, 'minRequiredActivePerDay', 'min_required_active_per_day', undefined) ??
       readField(rawWin, 'minActiveHeadcount', 'min_active_headcount', 1);
+    const winClosed = normalizeWeekdayList(
+      readField(rawWin, 'closedWeekdays', 'closed_weekdays', null)
+    );
     const win = {
       openTime: normalizeTimeHHMM(readField(rawWin, 'openTime', 'open_time', '11:00'), '11:00'),
       closeTime: normalizeTimeHHMM(readField(rawWin, 'closeTime', 'close_time', '23:00'), '23:00'),
-      minRequiredActivePerDay: Math.max(1, Number(derivedMinReq) || 1)
+      minRequiredActivePerDay: Math.max(1, Number(derivedMinReq) || 1),
+      closedWeekdaysSet: new Set(winClosed)
     };
     if (secId) sectorWinLookup.set(`id:${secId}`, win);
     if (secName) sectorWinLookup.set(`name:${normalizeTextKey(secName)}`, win);
@@ -2432,6 +3057,7 @@ export function evaluateMonthScheduleAudit(
   // Check if entire schedule is unset/empty
   let totalScheduledWorkDays = 0;
   let totalOffDays = 0;
+  let closedStoreOffDaysCount = 0;
   let coveredOffDaysCount = 0;
   let anyNonUnsetCell = false;
 
@@ -2443,19 +3069,20 @@ export function evaluateMonthScheduleAudit(
   }
   const isScheduleEmpty = !anyNonUnsetCell;
 
-  // 1. Per-day sector headcount & uncovered off-days
+  // 1. Per-day sector headcount & uncovered off-days (never flagging closed weekdays!)
   const dailySectorHeadcount = [];
   const uncoveredOffDays = [];
   const uncoveredCountBySector = new Map();
   let understaffedSectorDaysCount = 0;
 
   for (const day of days) {
+    const isGlobalClosedDay = globalClosedSet.has(day.weekdayKey);
+
     for (const sec of sectorMap.values()) {
       const win =
         sectorWinLookup.get(`id:${sec.sectorId}`) ||
         sectorWinLookup.get(`name:${normalizeTextKey(sec.sectorName)}`);
 
-      const minRequiredActive = win ? win.minRequiredActivePerDay : 1;
       const hiredSlotsInSec = sec.slots.filter((s) => s.status === 'hired');
       const openSlotsInSec = sec.slots.filter((s) => s.status === 'open_vacancy');
 
@@ -2465,6 +3092,7 @@ export function evaluateMonthScheduleAudit(
       let absenceOrVacationCount = 0;
       let unsetCount = 0;
       const workingShiftIntervals = [];
+      const pendingOffCells = [];
 
       for (const slot of sec.slots) {
         const cell = getDayCell(schedule, slot.id, day.dateISO);
@@ -2481,33 +3109,7 @@ export function evaluateMonthScheduleAudit(
         } else if (isOffCellState(cell.state)) {
           offCount += 1;
           totalOffDays += 1;
-
-          const coverId = cell.coveredBySlotId;
-          const coverCell = coverId ? getDayCell(schedule, coverId, day.dateISO) : null;
-          const hasValidActiveCover = Boolean(
-            coverId && coverCell && !isUnavailableForCoverState(coverCell.state)
-          );
-
-          if (hasValidActiveCover) {
-            coveredOffDaysCount += 1;
-          } else {
-            uncoveredOffDays.push({
-              dateISO: day.dateISO,
-              weekdayKey: day.weekdayKey,
-              slotId: slot.id,
-              slotCode: slot.slotCode || slot.id,
-              collaboratorName: slot.collaboratorName || null,
-              roleTitle: slot.roleTitle,
-              sectorId: slot.sectorId,
-              sectorName: slot.sectorName,
-              state: cell.state,
-              shiftWindow: `${cell.customStartTime || slot.contractualStartTime}–${cell.customEndTime || slot.contractualEndTime}`
-            });
-            uncoveredCountBySector.set(
-              sec.sectorId,
-              (uncoveredCountBySector.get(sec.sectorId) || 0) + 1
-            );
-          }
+          pendingOffCells.push({ slot, cell });
         } else if (cell.state === 'vacation' || cell.state === 'absence') {
           absenceOrVacationCount += 1;
         } else {
@@ -2515,13 +3117,57 @@ export function evaluateMonthScheduleAudit(
         }
       }
 
+      const allOffAreFixedClosedNote =
+        pendingOffCells.length > 0 &&
+        activeWorkingCount === 0 &&
+        pendingOffCells.every(({ cell }) => cell.notes === FIXED_CLOSED_STORE_DSR_NOTE);
+
+      const isClosedDay = isGlobalClosedDay || allOffAreFixedClosedNote;
+
+      for (const { slot, cell } of pendingOffCells) {
+        if (isClosedDay || cell.notes === FIXED_CLOSED_STORE_DSR_NOTE) {
+          closedStoreOffDaysCount += 1;
+          continue;
+        }
+
+        const coverId = cell.coveredBySlotId;
+        const coverCell = coverId ? getDayCell(schedule, coverId, day.dateISO) : null;
+        const hasValidActiveCover = Boolean(
+          coverId && coverCell && !isUnavailableForCoverState(coverCell.state)
+        );
+
+        if (hasValidActiveCover) {
+          coveredOffDaysCount += 1;
+        } else {
+          uncoveredOffDays.push({
+            dateISO: day.dateISO,
+            weekdayKey: day.weekdayKey,
+            slotId: slot.id,
+            slotCode: slot.slotCode || slot.id,
+            collaboratorName: slot.collaboratorName || null,
+            roleTitle: slot.roleTitle,
+            sectorId: slot.sectorId,
+            sectorName: slot.sectorName,
+            state: cell.state,
+            shiftWindow: `${cell.customStartTime || slot.contractualStartTime}–${cell.customEndTime || slot.contractualEndTime}`
+          });
+          uncoveredCountBySector.set(
+            sec.sectorId,
+            (uncoveredCountBySector.get(sec.sectorId) || 0) + 1
+          );
+        }
+      }
+
+      const minRequiredActive = isClosedDay ? 0 : win ? win.minRequiredActivePerDay : 1;
+
       const uncoveredOperatingWindows =
-        !isScheduleEmpty && win
+        !isScheduleEmpty && !isClosedDay && win
           ? computeUncoveredTimeWindows(win.openTime, win.closeTime, workingShiftIntervals)
           : [];
 
       const isUnderstaffed =
         !isScheduleEmpty &&
+        !isClosedDay &&
         (activeWorkingCount < minRequiredActive || uncoveredOperatingWindows.length > 0);
       if (isUnderstaffed) understaffedSectorDaysCount += 1;
 
@@ -2530,6 +3176,7 @@ export function evaluateMonthScheduleAudit(
         weekdayKey: day.weekdayKey,
         sectorId: sec.sectorId,
         sectorName: sec.sectorName,
+        isClosedDay,
         targetSlotsCount: sec.slots.length,
         hiredSlotsCount: hiredSlotsInSec.length,
         openVacanciesCount: openSlotsInSec.length,
@@ -2586,7 +3233,7 @@ export function evaluateMonthScheduleAudit(
     });
   }
 
-  // 3. Double-off collisions in critical roles (e.g. Gerente + Sub Gerente off on the same day)
+  // 3. Double-off collisions in critical roles (never flagged on closed weekdays!)
   const criticalGroups = new Map();
   if (Array.isArray(options.criticalRoleGroups) && options.criticalRoleGroups.length > 0) {
     for (const cg of options.criticalRoleGroups) {
@@ -2618,12 +3265,18 @@ export function evaluateMonthScheduleAudit(
 
   const criticalRoleCollisions = [];
   for (const day of days) {
+    if (globalClosedSet.has(day.weekdayKey)) continue;
+
     for (const grp of criticalGroups.values()) {
       if (grp.slots.length < 2) continue;
       const offSimultaneously = [];
+      let allFixedClosedNote = true;
       for (const s of grp.slots) {
         const cell = getDayCell(schedule, s.id, day.dateISO);
         if (isUnavailableForCoverState(cell.state)) {
+          if (cell.notes !== FIXED_CLOSED_STORE_DSR_NOTE) {
+            allFixedClosedNote = false;
+          }
           offSimultaneously.push({
             slotId: s.id,
             slotCode: s.slotCode || s.id,
@@ -2633,6 +3286,10 @@ export function evaluateMonthScheduleAudit(
             state: cell.state
           });
         }
+      }
+
+      if (allFixedClosedNote && offSimultaneously.length === grp.slots.length) {
+        continue;
       }
 
       if (offSimultaneously.length > grp.maxSimultaneousOff) {
@@ -2652,15 +3309,18 @@ export function evaluateMonthScheduleAudit(
     }
   }
 
-  // 4. Actual monthly normal/overtime hours & compensation per collaborator
+  // 4. Actual monthly normal/overtime/night hours, OJ 410 TST (>6 consecutive workdays) & compensation
   const collaboratorMonthlyHours = [];
+  const oj410ConsecutiveWorkWarnings = [];
   let totalActualNormalMinutes = 0;
   let totalActualOvertimeMinutes = 0;
   let totalActualOvertimeCost = 0;
+  let totalActualNightShiftCost = 0;
   let totalEstimatedPayrollWithOvertime = 0;
+  let totalEstimatedPayrollWithOvertimeAndNight = 0;
 
   for (const slot of activeSlots) {
-    const { legalDailyMinutes } = resolveSlotLegalScheduleParams(slot);
+    const { legalDailyMinutes, monthlyDivisor } = resolveSlotLegalScheduleParams(slot);
     const baseCalc = calculateWorkforceSlotHoursAndCost(slot);
 
     let workedDaysCount = 0;
@@ -2675,10 +3335,47 @@ export function evaluateMonthScheduleAudit(
     let actualWeekdayOvertimeMinutes = 0;
     let actualHolidayOvertimeMinutes = 0;
     let actualNetMinutes = 0;
+    let actualNightClockMinutes = 0;
+    let actualRawNightComputedMinutes = 0;
+
+    // OJ 410 TST consecutive workdays streak tracker (> 6 consecutive workdays without rest)
+    let currentWorkStreakDates = [];
+    let maxConsecutiveWorkDays = 0;
+    let hasOj410Violation = false;
+
+    const flushWorkStreak = () => {
+      if (currentWorkStreakDates.length > maxConsecutiveWorkDays) {
+        maxConsecutiveWorkDays = currentWorkStreakDates.length;
+      }
+      if (currentWorkStreakDates.length > 6) {
+        hasOj410Violation = true;
+        const startDateISO = currentWorkStreakDates[0];
+        const endDateISO = currentWorkStreakDates[currentWorkStreakDates.length - 1];
+        const consecutiveWorkDays = currentWorkStreakDates.length;
+        const excessDaysCount = consecutiveWorkDays - 6;
+        oj410ConsecutiveWorkWarnings.push({
+          slotId: slot.id,
+          slotCode: slot.slotCode || slot.id,
+          collaboratorName: slot.collaboratorName || null,
+          roleTitle: slot.roleTitle,
+          sectorId: slot.sectorId,
+          sectorName: slot.sectorName,
+          startDateISO,
+          endDateISO,
+          consecutiveWorkDays,
+          excessDaysCount,
+          severity: consecutiveWorkDays >= 10 ? 'critical' : 'warning',
+          legalBasis: 'OJ 410 SDI-1 TST & Art. 7º XV CF/88',
+          message: `Alerta OJ 410 TST: ${slot.collaboratorName || slot.roleTitle} (#${slot.slotCode}) trabalha ${consecutiveWorkDays} dias consecutivos sem descanso (${startDateISO} a ${endDateISO}), excedendo o limite legal de 6 dias seguidos.`
+        });
+      }
+      currentWorkStreakDates = [];
+    };
 
     for (const day of days) {
       const cell = getDayCell(schedule, slot.id, day.dateISO);
       if (isWorkCellState(cell.state)) {
+        currentWorkStreakDates.push(day.dateISO);
         workedDaysCount += 1;
         if (cell.state === 'cover' || cell.coversForSlotIds.length > 0) {
           coverDaysCount += 1;
@@ -2695,8 +3392,20 @@ export function evaluateMonthScheduleAudit(
         const dayNormal = Math.min(dayNet, legalDailyMinutes);
         const dayOt = Math.max(0, dayNet - legalDailyMinutes);
 
+        const dayNight = computeRawNightShiftBreakdown({
+          ...slot,
+          contractualStartTime: dayStart,
+          contractualEndTime: dayEnd,
+          breakMinutes: dayBreak,
+          ...(cell.customBreakMinutes !== null && cell.customBreakMinutes !== undefined
+            ? { breaks: undefined, breakStartTime: null, breakEndTime: null }
+            : {})
+        });
+
         actualNetMinutes += dayNet;
         actualNormalMinutes += dayNormal;
+        actualNightClockMinutes += dayNight.nightClockDailyMinutes;
+        actualRawNightComputedMinutes += dayNight.rawNightComputedDailyMinutes;
 
         if (holidaySet.has(day.dateISO)) {
           holidayWorkedDaysCount += 1;
@@ -2704,25 +3413,29 @@ export function evaluateMonthScheduleAudit(
         } else {
           actualWeekdayOvertimeMinutes += dayOt;
         }
-      } else if (isOffCellState(cell.state)) {
-        offDaysCount += 1;
-      } else if (cell.state === 'vacation') {
-        vacationDaysCount += 1;
-      } else if (cell.state === 'absence') {
-        absenceDaysCount += 1;
       } else {
-        unsetDaysCount += 1;
+        flushWorkStreak();
+        if (isOffCellState(cell.state)) {
+          offDaysCount += 1;
+        } else if (cell.state === 'vacation') {
+          vacationDaysCount += 1;
+        } else if (cell.state === 'absence') {
+          absenceDaysCount += 1;
+        } else {
+          unsetDaysCount += 1;
+        }
       }
     }
+    flushWorkStreak();
 
     const actualOvertimeMinutes = actualWeekdayOvertimeMinutes + actualHolidayOvertimeMinutes;
 
     const rawHourlyNormal =
-      slot.monthlyDivisor && slot.monthlyDivisor > 0
-        ? (slot.baseSalary || 0) / slot.monthlyDivisor
-        : 0;
-    const rawHourlyOtWeekday = rawHourlyNormal * (slot.overtimeRateWeekday || DEFAULT_OVERTIME_RATE_WEEKDAY);
-    const rawHourlyOtHoliday = rawHourlyNormal * (slot.overtimeRateHoliday || DEFAULT_OVERTIME_RATE_HOLIDAY);
+      monthlyDivisor && monthlyDivisor > 0 ? (slot.baseSalary || 0) / monthlyDivisor : 0;
+    const rawHourlyOtWeekday =
+      rawHourlyNormal * (slot.overtimeRateWeekday || DEFAULT_OVERTIME_RATE_WEEKDAY);
+    const rawHourlyOtHoliday =
+      rawHourlyNormal * (slot.overtimeRateHoliday || DEFAULT_OVERTIME_RATE_HOLIDAY);
 
     const rawOvertimeBaseValue =
       (actualWeekdayOvertimeMinutes / 60) * rawHourlyOtWeekday +
@@ -2730,16 +3443,35 @@ export function evaluateMonthScheduleAudit(
     const rawOvertimeDsrValue = rawOvertimeBaseValue * (slot.estimatedDsrPercent || 0);
     const rawOvertimeTotalValue = rawOvertimeBaseValue + rawOvertimeDsrValue;
 
+    const slotNightRate = slot.nightShiftRate ?? DEFAULT_NIGHT_SHIFT_RATE;
+    const rawNightBaseValue =
+      (actualRawNightComputedMinutes / 60) * rawHourlyNormal * slotNightRate;
+    const rawNightDsrValue = rawNightBaseValue * (slot.estimatedDsrPercent || 0);
+    const rawNightTotalValue = rawNightBaseValue + rawNightDsrValue;
+
     const actualOvertimeValue = round2(rawOvertimeTotalValue);
+    const actualNightShiftValue = round2(rawNightTotalValue);
     const baseSalary = round2(slot.baseSalary || 0);
+    const actualEstimatedTotalCompensationWithNight =
+      slot.status === 'hired'
+        ? round2(baseSalary + rawOvertimeTotalValue + rawNightTotalValue)
+        : 0;
     const actualEstimatedTotalCompensation =
-      slot.status === 'hired' ? round2(baseSalary + rawOvertimeTotalValue) : 0;
+      slot.status === 'hired'
+        ? includeNightShiftInTotal
+          ? actualEstimatedTotalCompensationWithNight
+          : round2(baseSalary + rawOvertimeTotalValue)
+        : 0;
 
     totalActualNormalMinutes += actualNormalMinutes;
     totalActualOvertimeMinutes += actualOvertimeMinutes;
     if (slot.status === 'hired') {
       totalActualOvertimeCost += rawOvertimeTotalValue;
-      totalEstimatedPayrollWithOvertime += baseSalary + rawOvertimeTotalValue;
+      totalActualNightShiftCost += rawNightTotalValue;
+      totalEstimatedPayrollWithOvertime +=
+        baseSalary + rawOvertimeTotalValue + (includeNightShiftInTotal ? rawNightTotalValue : 0);
+      totalEstimatedPayrollWithOvertimeAndNight +=
+        baseSalary + rawOvertimeTotalValue + rawNightTotalValue;
     }
 
     collaboratorMonthlyHours.push({
@@ -2765,42 +3497,58 @@ export function evaluateMonthScheduleAudit(
       actualOvertimeHours: round2(actualOvertimeMinutes / 60),
       actualNetMinutes: round2(actualNetMinutes),
       actualNetHours: round2(actualNetMinutes / 60),
+      actualNightClockMinutes: round2(actualNightClockMinutes),
+      actualNightComputedMinutes: round2(actualRawNightComputedMinutes),
       baseSalary,
       hourlyNormalRate: baseCalc.hourlyNormalRate,
       hourlyOvertimeRate: baseCalc.hourlyOvertimeRate,
       actualOvertimeBaseValue: round2(rawOvertimeBaseValue),
       actualOvertimeDsrValue: round2(rawOvertimeDsrValue),
       actualOvertimeValue,
-      actualEstimatedTotalCompensation
+      actualNightShiftValue,
+      actualEstimatedTotalCompensation,
+      actualEstimatedTotalCompensationWithNight,
+      maxConsecutiveWorkDays,
+      hasOj410Violation
     });
   }
 
+  const offDaysRequiringRelief = Math.max(0, totalOffDays - closedStoreOffDaysCount);
   const offDayCoverageRatePercent =
-    totalOffDays > 0 ? round2((coveredOffDaysCount / totalOffDays) * 100) : 100;
+    offDaysRequiringRelief > 0
+      ? round2((coveredOffDaysCount / offDaysRequiringRelief) * 100)
+      : 100;
 
   return {
     yearMonth: String(schedule?.yearMonth || ''),
     scheduleStatus: schedule?.status || 'draft_empty',
     isScheduleEmpty,
+    closedWeekdays: [...effectiveClosedWeekdays],
+    fixedDsrWeekday: resolvedFixedDsrWeekday,
     dailySectorHeadcount,
     uncoveredOffDays,
     openVacancyBottlenecks,
     criticalRoleCollisions,
+    oj410ConsecutiveWorkWarnings,
     collaboratorMonthlyHours,
     summary: {
       totalCalendarDays: days.length,
       totalScheduledWorkDays,
       totalOffDays,
+      closedStoreOffDaysCount,
       coveredOffDaysCount,
       uncoveredOffDaysCount: uncoveredOffDays.length,
       offDayCoverageRatePercent,
       criticalCollisionsCount: criticalRoleCollisions.length,
+      oj410WarningsCount: oj410ConsecutiveWorkWarnings.length,
       openVacancyBottlenecksCount: openVacancyBottlenecks.length,
       understaffedSectorDaysCount,
       totalActualNormalHours: round2(totalActualNormalMinutes / 60),
       totalActualOvertimeHours: round2(totalActualOvertimeMinutes / 60),
       totalActualOvertimeCost: round2(totalActualOvertimeCost),
-      totalEstimatedPayrollWithOvertime: round2(totalEstimatedPayrollWithOvertime)
+      totalActualNightShiftCost: round2(totalActualNightShiftCost),
+      totalEstimatedPayrollWithOvertime: round2(totalEstimatedPayrollWithOvertime),
+      totalEstimatedPayrollWithOvertimeAndNight: round2(totalEstimatedPayrollWithOvertimeAndNight)
     }
   };
 }
@@ -2958,14 +3706,46 @@ export function buildReferenceWorkforceBlueprint(options = {}) {
   const unitId = options.unitId !== undefined ? options.unitId : 'unit-matriz';
   const unitName = options.unitName || 'Unidade Principal';
   const regime = options.regime || '5x2';
+  const preset = resolveLegislationRegimePreset(
+    options.legislationRegime || DEFAULT_LEGISLATION_REGIME
+  );
+  const legislationRegime = preset.key;
   const weeklyLegalHours =
-    Number(options.weeklyLegalHours) > 0 ? Number(options.weeklyLegalHours) : DEFAULT_CLT_WEEKLY_HOURS;
+    Number(options.weeklyLegalHours) > 0 ? Number(options.weeklyLegalHours) : preset.weeklyLegalHours;
+  const defaultDailyMinutes =
+    regime === '5x2'
+      ? Math.round((weeklyLegalHours * 60) / 5)
+      : regime === '6x1'
+        ? Math.round((weeklyLegalHours * 60) / 6)
+        : DEFAULT_CLT_LEGAL_DAILY_MINUTES;
   const legalDailyMinutes =
-    options.legalDailyMinutes !== undefined ? options.legalDailyMinutes : null;
+    options.legalDailyMinutes !== undefined ? options.legalDailyMinutes : defaultDailyMinutes;
+  const monthlyDivisor =
+    Number(options.monthlyDivisor) > 0
+      ? Number(options.monthlyDivisor)
+      : Number(options.weeklyLegalHours) > 0
+        ? Math.round(weeklyLegalHours * 5)
+        : preset.monthlyDivisor;
   const breakMinutes =
     options.breakMinutes !== undefined && Number.isFinite(Number(options.breakMinutes))
       ? Math.max(0, Number(options.breakMinutes))
       : 60;
+
+  const closedWeekdays =
+    options.closedWeekdays !== undefined
+      ? normalizeWeekdayList(options.closedWeekdays)
+      : ['dom'];
+  const fixedDsrWeekday =
+    options.fixedDsrWeekday !== undefined
+      ? normalizeSingleWeekday(options.fixedDsrWeekday)
+      : closedWeekdays.includes('dom')
+        ? 'dom'
+        : closedWeekdays[0] || null;
+  const operatingDaysPerWeek =
+    Number(options.operatingDaysPerWeek) > 0
+      ? Math.min(7, Math.max(1, Number(options.operatingDaysPerWeek)))
+      : Math.max(1, 7 - closedWeekdays.length);
+  const openOperatingDays = WEEKDAY_KEYS_BY_UTC_DAY.filter((k) => !closedWeekdays.includes(k));
 
   const existingSectors = Array.isArray(options.existingSectors) ? options.existingSectors : [];
   const existingCargos = Array.isArray(options.existingCargos) ? options.existingCargos : [];
@@ -3046,8 +3826,10 @@ export function buildReferenceWorkforceBlueprint(options = {}) {
         collaboratorPhone: matchedProfile?.phone || null,
         collaboratorPin: matchedProfile?.pin || null,
         regime,
+        legislationRegime,
         weeklyLegalHours,
         legalDailyMinutes,
+        monthlyDivisor,
         contractualStartTime: spec.contractualStartTime,
         contractualEndTime: spec.contractualEndTime,
         breakMinutes,
@@ -3069,7 +3851,9 @@ export function buildReferenceWorkforceBlueprint(options = {}) {
       sectorName: 'SALÃO',
       openTime: '11:00',
       closeTime: '23:00',
-      operatingDaysPerWeek: 7,
+      operatingDaysPerWeek,
+      operatingDays: [...openOperatingDays],
+      closedWeekdays: [...closedWeekdays],
       minRequiredActivePerDay: 2
     },
     {
@@ -3077,7 +3861,9 @@ export function buildReferenceWorkforceBlueprint(options = {}) {
       sectorName: 'BAR',
       openTime: '11:00',
       closeTime: '23:00',
-      operatingDaysPerWeek: 7,
+      operatingDaysPerWeek,
+      operatingDays: [...openOperatingDays],
+      closedWeekdays: [...closedWeekdays],
       minRequiredActivePerDay: 1
     },
     {
@@ -3085,7 +3871,9 @@ export function buildReferenceWorkforceBlueprint(options = {}) {
       sectorName: 'COZINHA',
       openTime: '07:00',
       closeTime: '23:00',
-      operatingDaysPerWeek: 7,
+      operatingDaysPerWeek,
+      operatingDays: [...openOperatingDays],
+      closedWeekdays: [...closedWeekdays],
       minRequiredActivePerDay: 2
     }
   ];
@@ -3093,6 +3881,13 @@ export function buildReferenceWorkforceBlueprint(options = {}) {
   return {
     tenantId,
     unitId,
+    legislationRegime,
+    weeklyLegalHours,
+    legalDailyMinutes: legalDailyMinutes ?? defaultDailyMinutes,
+    monthlyDivisor,
+    operatingDaysPerWeek,
+    closedWeekdays: [...closedWeekdays],
+    fixedDsrWeekday,
     slots,
     sectorOperatingHours
   };

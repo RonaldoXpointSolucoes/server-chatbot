@@ -140,12 +140,19 @@ const getScaleRegimeLabel = (regime?: WorkScaleRegime | null): string => {
   return 'Personalizada';
 };
 
+const getDefaultLegalWeeklyHoursForRegime = (regime?: WorkScaleRegime | null): number => {
+  const norm = normalizeScaleRegime(regime);
+  if (norm === '5x2' || norm === '12x36') return 42;
+  return 44;
+};
+
 const computeDefaultLegalDailyMinutes = (
   regime: WorkScaleRegime,
-  weeklyHours = 44,
+  weeklyHours?: number | null,
   workDaysCount = 5
 ): number => {
-  const safeWeekly = Number(weeklyHours) > 0 ? Number(weeklyHours) : 44;
+  const defaultWeekly = getDefaultLegalWeeklyHoursForRegime(regime);
+  const safeWeekly = Number(weeklyHours) > 0 ? Number(weeklyHours) : defaultWeekly;
   if (regime === '5x2') return Math.round((safeWeekly * 60) / 5);
   if (regime === '6x1') return Math.round((safeWeekly * 60) / 6);
   if (regime === '12x36') return 660;
@@ -153,15 +160,30 @@ const computeDefaultLegalDailyMinutes = (
   return Math.round((safeWeekly * 60) / days);
 };
 
+const computeDefaultMonthlyDivisor = (
+  regime: WorkScaleRegime,
+  weeklyHours?: number | null
+): number => {
+  if (regime === '12x36') return 210;
+  const defaultWeekly = getDefaultLegalWeeklyHoursForRegime(regime);
+  const safeWeekly = Number(weeklyHours) > 0 ? Number(weeklyHours) : defaultWeekly;
+  return Math.round(safeWeekly * 5);
+};
+
 const isSyntheticSharedProfile = (name?: string | null): boolean =>
   /^equipe\s+geral/i.test(String(name || '').trim());
 
 const calculateCargoHours = (cargo: Partial<Cargo>) => {
   const regime = normalizeScaleRegime(cargo.scale_regime);
+  const defaultWeekly = getDefaultLegalWeeklyHoursForRegime(regime);
   const legalWeeklyHours =
     cargo.legal_weekly_hours && Number(cargo.legal_weekly_hours) > 0
       ? Number(cargo.legal_weekly_hours)
-      : 44;
+      : defaultWeekly;
+  const resolvedMonthlyDivisor =
+    cargo.monthly_divisor && Number(cargo.monthly_divisor) > 0
+      ? Number(cargo.monthly_divisor)
+      : computeDefaultMonthlyDivisor(regime, legalWeeklyHours);
 
   if (!cargo.start_time || !cargo.end_time) {
     return {
@@ -195,7 +217,7 @@ const calculateCargoHours = (cargo: Partial<Cargo>) => {
       weeklyIsOvertime: false,
       monthlyIsOvertime: false,
       salary: 0,
-      monthlyDivisor: 220,
+      monthlyDivisor: resolvedMonthlyDivisor,
       hourlyRate: 0,
       overtimeHourlyRate: 0,
       overtimeRateWeekday: 1.5,
@@ -211,7 +233,11 @@ const calculateCargoHours = (cargo: Partial<Cargo>) => {
     legalDailyMinutes:
       cargo.legal_daily_minutes && Number(cargo.legal_daily_minutes) > 0
         ? Number(cargo.legal_daily_minutes)
-        : null,
+        : computeDefaultLegalDailyMinutes(
+            regime,
+            legalWeeklyHours,
+            Array.isArray(cargo.work_days) ? cargo.work_days.length : 5
+          ),
     contractualStartTime: cargo.start_time,
     contractualEndTime: cargo.end_time,
     breaks: (cargo.breaks || []) as any,
@@ -219,10 +245,7 @@ const calculateCargoHours = (cargo: Partial<Cargo>) => {
     breakEndTime: cargo.break_end_time || null,
     workDays: (cargo.work_days || []) as any,
     baseSalary: cargo.salary ? Number(cargo.salary) : 0,
-    monthlyDivisor:
-      cargo.monthly_divisor && Number(cargo.monthly_divisor) > 0
-        ? Number(cargo.monthly_divisor)
-        : 220,
+    monthlyDivisor: resolvedMonthlyDivisor,
     overtimeRateWeekday:
       cargo.overtime_rate_weekday && Number(cargo.overtime_rate_weekday) > 0
         ? Number(cargo.overtime_rate_weekday)
@@ -415,21 +438,27 @@ export default function ChecklistSettings() {
                 ? localActive === 'true'
                 : true;
         const regime = normalizeScaleRegime(c.scale_regime);
+        const defaultWeekly = getDefaultLegalWeeklyHoursForRegime(regime);
         const legalWeekly =
           c.legal_weekly_hours !== undefined && c.legal_weekly_hours !== null && Number(c.legal_weekly_hours) > 0
             ? Number(c.legal_weekly_hours)
-            : 44;
+            : defaultWeekly;
         const legalDaily =
           c.legal_daily_minutes !== undefined && c.legal_daily_minutes !== null && Number(c.legal_daily_minutes) > 0
             ? Number(c.legal_daily_minutes)
             : computeDefaultLegalDailyMinutes(regime, legalWeekly, Array.isArray(c.work_days) ? c.work_days.length : 5);
+        const monthlyDivisor =
+          c.monthly_divisor !== undefined && c.monthly_divisor !== null && Number(c.monthly_divisor) > 0
+            ? Number(c.monthly_divisor)
+            : computeDefaultMonthlyDivisor(regime, legalWeekly);
         return {
           ...c,
           sector_id: c.sector_id || null,
           is_active: isActive,
           scale_regime: regime,
           legal_weekly_hours: legalWeekly,
-          legal_daily_minutes: legalDaily
+          legal_daily_minutes: legalDaily,
+          monthly_divisor: monthlyDivisor
         };
       });
       setCargos(normalizedCargos);
@@ -717,10 +746,11 @@ export default function ChecklistSettings() {
           : []);
       const isActive = editingCargo.is_active !== false;
       const scaleRegime = normalizeScaleRegime(editingCargo.scale_regime);
+      const defaultWeekly = getDefaultLegalWeeklyHoursForRegime(scaleRegime);
       const legalWeeklyHours =
         editingCargo.legal_weekly_hours && Number(editingCargo.legal_weekly_hours) > 0
           ? Number(editingCargo.legal_weekly_hours)
-          : 44;
+          : defaultWeekly;
       const legalDailyMinutes =
         editingCargo.legal_daily_minutes && Number(editingCargo.legal_daily_minutes) > 0
           ? Math.round(Number(editingCargo.legal_daily_minutes))
@@ -729,6 +759,10 @@ export default function ChecklistSettings() {
               legalWeeklyHours,
               Array.isArray(editingCargo.work_days) ? editingCargo.work_days.length : 5
             );
+      const monthlyDivisor =
+        editingCargo.monthly_divisor && Number(editingCargo.monthly_divisor) > 0
+          ? Number(editingCargo.monthly_divisor)
+          : computeDefaultMonthlyDivisor(scaleRegime, legalWeeklyHours);
 
       const payload = {
         tenant_id: tenantId,
@@ -738,6 +772,7 @@ export default function ChecklistSettings() {
         scale_regime: scaleRegime,
         legal_weekly_hours: legalWeeklyHours,
         legal_daily_minutes: legalDailyMinutes,
+        monthly_divisor: monthlyDivisor,
         start_time: editingCargo.start_time || '08:00:00',
         end_time: editingCargo.end_time || '18:00:00',
         break_start_time: activeBreaks[0]?.start_time || editingCargo.break_start_time || null,
@@ -1024,26 +1059,36 @@ export default function ChecklistSettings() {
         <div className="min-w-0 space-y-1">
           <div className="flex items-center gap-2 flex-wrap">
             <h3 className="text-sm sm:text-base font-extrabold text-white tracking-tight">
-              Planejamento RH, Quadro Ideal &amp; Escala 5x2
+              RH &amp; Gestão de Pessoas • Dossiê 360º &amp; Escala 5x2 (42h)
             </h3>
             <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-              Unificado
+              Módulo Dedicado
             </span>
           </div>
           <p className="text-xs text-[#d1d7db]/90 leading-relaxed max-w-3xl">
-            Colaboradores contratados, cargos, salários base, separação entre jornada legal CLT e horas extras diárias/mensais, vagas em aberto (a contratar) e a escala mensal 5x2 de cobertura de folgas (<strong className="text-emerald-300">quem cobre quem</strong>) estão integrados no novo painel de RH.
+            Colaboradores contratados (360º), cargos, salários base, jornada legal <strong className="text-cyan-300">42h/sem (8h 24m/dia • Divisor 210)</strong> vs. horas extras diárias/mensais, vagas em aberto e a escala mensal 5x2 (<strong className="text-emerald-300">quem cobre quem</strong>) estão centralizados no menu principal <strong className="text-white">RH &amp; Gestão de Pessoas</strong>.
           </p>
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={() => navigate('/checklist/rh')}
-        className="bg-gradient-to-r from-indigo-600 to-emerald-600 hover:from-indigo-500 hover:to-emerald-500 text-white text-xs font-extrabold px-4 py-3 rounded-2xl flex items-center justify-center gap-2 transition-all shadow-lg shadow-indigo-600/20 active:scale-95 cursor-pointer shrink-0 border border-white/10"
-      >
-        <span>Planejamento RH, Quadro Ideal &amp; Escala 5x2</span>
-        <ArrowRight size={15} />
-      </button>
+      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => navigate('/rh/colaboradores')}
+          className="bg-[#202c33] hover:bg-[#2a3942] text-cyan-300 hover:text-white text-xs font-extrabold px-4 py-3 rounded-2xl flex items-center justify-center gap-2 transition-all shadow-md active:scale-95 cursor-pointer border border-cyan-500/30"
+        >
+          <Users size={15} />
+          <span>Colaboradores (360º)</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate('/rh/escala')}
+          className="bg-gradient-to-r from-indigo-600 to-emerald-600 hover:from-indigo-500 hover:to-emerald-500 text-white text-xs font-extrabold px-4 py-3 rounded-2xl flex items-center justify-center gap-2 transition-all shadow-lg shadow-indigo-600/20 active:scale-95 cursor-pointer border border-white/10"
+        >
+          <span>Quadro &amp; Escala 5x2</span>
+          <ArrowRight size={15} />
+        </button>
+      </div>
     </div>
   );
 
@@ -2505,8 +2550,9 @@ export default function ChecklistSettings() {
                       sector_id: sectors[0]?.id || null,
                       is_active: true,
                       scale_regime: '5x2',
-                      legal_weekly_hours: 44,
-                      legal_daily_minutes: 528,
+                      legal_weekly_hours: 42,
+                      legal_daily_minutes: 504,
+                      monthly_divisor: 210,
                       start_time: '08:00', 
                       end_time: '18:00', 
                       shifts: ['almoco'],
@@ -3197,7 +3243,7 @@ export default function ChecklistSettings() {
                 <div className="bg-[#111b21]/90 rounded-2xl border border-[#2a3942] p-3.5 space-y-3">
                   <div>
                     <label className="block text-xs font-bold text-[#d1d7db] mb-1.5">
-                      Regime de Escala (Padrão 5x2)
+                      Regime de Escala (Padrão 5x2 • Lei 42h Dez/2026)
                     </label>
                     <div className="grid grid-cols-4 gap-1.5">
                       {(['5x2', '6x1', '12x36', 'custom'] as WorkScaleRegime[]).map(reg => {
@@ -3208,10 +3254,14 @@ export default function ChecklistSettings() {
                             key={reg}
                             type="button"
                             onClick={() => {
-                              const weekly =
+                              const prevDefault = getDefaultLegalWeeklyHoursForRegime(currentReg);
+                              const nextDefault = getDefaultLegalWeeklyHoursForRegime(reg);
+                              const currentWeekly =
                                 editingCargo.legal_weekly_hours && Number(editingCargo.legal_weekly_hours) > 0
                                   ? Number(editingCargo.legal_weekly_hours)
-                                  : 44;
+                                  : prevDefault;
+                              const weekly =
+                                currentWeekly === prevDefault ? nextDefault : currentWeekly;
                               let nextDays = editingCargo.work_days || ['seg', 'ter', 'qua', 'qui', 'sex'];
                               if (reg === '5x2' && nextDays.length !== 5) {
                                 nextDays = ['seg', 'ter', 'qua', 'qui', 'sex'];
@@ -3223,7 +3273,8 @@ export default function ChecklistSettings() {
                                 scale_regime: reg,
                                 work_days: nextDays,
                                 legal_weekly_hours: weekly,
-                                legal_daily_minutes: computeDefaultLegalDailyMinutes(reg, weekly, nextDays.length)
+                                legal_daily_minutes: computeDefaultLegalDailyMinutes(reg, weekly, nextDays.length),
+                                monthly_divisor: computeDefaultMonthlyDivisor(reg, weekly)
                               }));
                             }}
                             className={`px-2 py-1.5 rounded-xl text-[11px] font-extrabold border transition-all cursor-pointer ${
@@ -3239,20 +3290,64 @@ export default function ChecklistSettings() {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2.5">
+                  {/* Atalhos de Carga Horária Semanal CLT (42h Padrão EC 141/2026 • 40h • 44h) */}
+                  <div>
+                    <span className="block text-[10px] font-semibold text-[#8696a0] mb-1">
+                      Marco Legal Semanal (1 clique)
+                    </span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {([
+                        { weekly: 42, label: '42h (8h24 • 210)', tag: 'EC 141/26' },
+                        { weekly: 40, label: '40h (8h00 • 200)', tag: 'Meta 2027' },
+                        { weekly: 44, label: '44h (8h48 • 220)', tag: 'Legado/CCT' }
+                      ] as const).map(preset => {
+                        const reg = normalizeScaleRegime(editingCargo.scale_regime);
+                        const activeWeekly =
+                          editingCargo.legal_weekly_hours ?? getDefaultLegalWeeklyHoursForRegime(reg);
+                        const isPresetActive = Number(activeWeekly) === preset.weekly;
+                        return (
+                          <button
+                            key={preset.weekly}
+                            type="button"
+                            onClick={() => {
+                              const daysLen = Array.isArray(editingCargo.work_days)
+                                ? editingCargo.work_days.length
+                                : 5;
+                              setEditingCargo(p => ({
+                                ...p,
+                                legal_weekly_hours: preset.weekly,
+                                legal_daily_minutes: computeDefaultLegalDailyMinutes(reg, preset.weekly, daysLen),
+                                monthly_divisor: computeDefaultMonthlyDivisor(reg, preset.weekly)
+                              }));
+                            }}
+                            className={`px-2 py-1.5 rounded-xl text-[10px] font-bold border transition-all cursor-pointer flex flex-col items-center leading-tight ${
+                              isPresetActive
+                                ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300 shadow-sm'
+                                : 'bg-[#202c33] border-[#2a3942] text-[#8696a0] hover:text-white'
+                            }`}
+                          >
+                            <span>{preset.label}</span>
+                            <span className="text-[8.5px] opacity-75">{preset.tag}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
                     <div>
                       <label className="block text-[10px] font-semibold text-[#8696a0] mb-1">
-                        Horas Legais / Semana (CLT)
+                        Horas/Sem (CLT)
                       </label>
                       <input
                         type="number"
                         min="1"
                         max="60"
                         step="1"
-                        value={editingCargo.legal_weekly_hours ?? 44}
+                        value={editingCargo.legal_weekly_hours ?? getDefaultLegalWeeklyHoursForRegime(editingCargo.scale_regime)}
                         onChange={e => {
-                          const weekly = parseFloat(e.target.value) || 44;
                           const reg = normalizeScaleRegime(editingCargo.scale_regime);
+                          const weekly = parseFloat(e.target.value) || getDefaultLegalWeeklyHoursForRegime(reg);
                           setEditingCargo(p => ({
                             ...p,
                             legal_weekly_hours: weekly,
@@ -3260,7 +3355,8 @@ export default function ChecklistSettings() {
                               reg,
                               weekly,
                               Array.isArray(p?.work_days) ? p!.work_days!.length : 5
-                            )
+                            ),
+                            monthly_divisor: computeDefaultMonthlyDivisor(reg, weekly)
                           }));
                         }}
                         className="w-full bg-[#202c33] border border-[#2a3942] rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-semibold"
@@ -3268,17 +3364,40 @@ export default function ChecklistSettings() {
                     </div>
                     <div>
                       <label className="block text-[10px] font-semibold text-[#8696a0] mb-1">
-                        Normal Diário (min • {formatDurationMinutes(editingCargo.legal_daily_minutes || 528)})
+                        Normal/Dia ({formatDurationMinutes(editingCargo.legal_daily_minutes || 504)})
                       </label>
                       <input
                         type="number"
                         min="60"
                         max="900"
                         step="1"
-                        value={editingCargo.legal_daily_minutes ?? 528}
+                        value={editingCargo.legal_daily_minutes ?? 504}
                         onChange={e => {
-                          const mins = parseInt(e.target.value) || 528;
+                          const mins = parseInt(e.target.value) || 504;
                           setEditingCargo(p => ({ ...p, legal_daily_minutes: mins }));
+                        }}
+                        className="w-full bg-[#202c33] border border-[#2a3942] rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-semibold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-[#8696a0] mb-1">
+                        Divisor Mensal
+                      </label>
+                      <input
+                        type="number"
+                        min="60"
+                        max="300"
+                        step="1"
+                        value={
+                          editingCargo.monthly_divisor ??
+                          computeDefaultMonthlyDivisor(
+                            normalizeScaleRegime(editingCargo.scale_regime),
+                            editingCargo.legal_weekly_hours
+                          )
+                        }
+                        onChange={e => {
+                          const div = parseInt(e.target.value) || 210;
+                          setEditingCargo(p => ({ ...p, monthly_divisor: div }));
                         }}
                         className="w-full bg-[#202c33] border border-[#2a3942] rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-semibold"
                       />

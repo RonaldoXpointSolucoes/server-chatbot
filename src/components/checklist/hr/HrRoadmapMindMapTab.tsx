@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   GitBranch,
   Building2,
@@ -19,6 +19,7 @@ import type {
   ChecklistTemplateRef,
   MindMapRoadmapNode,
   SectorOperatingWindow,
+  WeekdayKey,
   WorkforceRoadmapSummary,
   WorkforceSlot
 } from '../../../types/hrWorkforce';
@@ -30,6 +31,8 @@ export interface HrRoadmapMindMapTabProps {
   sectorOperatingHours?: SectorOperatingWindow[];
   checklists?: ChecklistTemplateRef[];
   roadmapSummary?: WorkforceRoadmapSummary;
+  closedWeekdays?: WeekdayKey[];
+  fixedDsrWeekday?: WeekdayKey | null;
   onHireVacancy?: (slot: WorkforceSlot) => void;
   onEditSlot?: (slot: WorkforceSlot) => void;
   onAddSlotForSector?: (sectorId?: string, sectorName?: string) => void;
@@ -45,6 +48,8 @@ export const HrRoadmapMindMapTab: React.FC<HrRoadmapMindMapTabProps> = ({
   sectorOperatingHours = [],
   checklists = [],
   roadmapSummary,
+  closedWeekdays,
+  fixedDsrWeekday,
   onHireVacancy,
   onEditSlot,
   onAddSlotForSector,
@@ -56,9 +61,11 @@ export const HrRoadmapMindMapTab: React.FC<HrRoadmapMindMapTabProps> = ({
       buildWorkforceRoadmapSummary({
         slots: toEngineArray(slots),
         sectorOperatingHours: toEngineArray(sectorOperatingHours),
-        checklistTemplates: toEngineArray(checklists)
+        checklistTemplates: toEngineArray(checklists),
+        closedWeekdays,
+        fixedDsrWeekday
       }),
-    [roadmapSummary, slots, sectorOperatingHours, checklists]
+    [roadmapSummary, slots, sectorOperatingHours, checklists, closedWeekdays, fixedDsrWeekday]
   );
 
   const slotById = useMemo(() => {
@@ -70,9 +77,17 @@ export const HrRoadmapMindMapTab: React.FC<HrRoadmapMindMapTabProps> = ({
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
 
   // SaaS Interactive Headcount Sizing Simulator state (works for ANY SaaS business model!)
-  const [simOperatingDays, setSimOperatingDays] = useState<number>(7);
+  const [simOperatingDays, setSimOperatingDays] = useState<number>(
+    summary.effectiveOperatingDaysPerWeek || 6
+  );
   const [simShiftsPerDay, setSimShiftsPerDay] = useState<number>(2);
   const [simSimultaneousPerShift, setSimSimultaneousPerShift] = useState<number>(4);
+
+  useEffect(() => {
+    if (summary.effectiveOperatingDaysPerWeek) {
+      setSimOperatingDays(summary.effectiveOperatingDaysPerWeek);
+    }
+  }, [summary.effectiveOperatingDaysPerWeek]);
 
   const sizingSimulation = useMemo(() => {
     const activePostsPerOperatingDay = simShiftsPerDay * simSimultaneousPerShift;
@@ -212,7 +227,27 @@ export const HrRoadmapMindMapTab: React.FC<HrRoadmapMindMapTabProps> = ({
             &ldquo;Quantos colaboradores minha operação precisa e onde estão os gargalos do 5x2?&rdquo;
           </h3>
           <p className="text-xs text-slate-600 dark:text-[#8696a0]">
-            No regime <strong>5x2</strong>, cada colaborador está ativo em <strong>5 de 7 dias (~71,4%)</strong>. Mesmo quando uma posição ainda é uma <strong>Vaga em Aberto</strong>, o cargo, turno e checklists operacionais já existem abaixo para orientar contratações e coberturas interinas.
+            {summary.effectiveOperatingDaysPerWeek < 7 ? (
+              <>
+                No regime <strong>5x2 (Lei Dez/2026 • 42h • 8h 24m/dia)</strong> com casa fechada{' '}
+                <strong>
+                  {summary.closedWeekdays.length > 0
+                    ? `(${summary.closedWeekdays.map((d) => d.toUpperCase()).join(', ')} = DSR Fixo Coletivo)`
+                    : `(${7 - summary.effectiveOperatingDaysPerWeek}d/sem)`}
+                </strong>
+                , cada colaborador está ativo em{' '}
+                <strong>
+                  5 de {summary.effectiveOperatingDaysPerWeek} dias abertos ({summary.fiveByTwoActivePercent}% de presença)
+                </strong>
+                . As vagas em aberto abaixo já trazem cargo, turno e checklists vinculados.
+              </>
+            ) : (
+              <>
+                No regime <strong>5x2 (Lei Dez/2026 • 42h • 8h 24m/dia)</strong> em operação de 7 dias, cada colaborador está ativo em{' '}
+                <strong>5 de 7 dias (~{summary.fiveByTwoActivePercent}%)</strong>. Mesmo quando uma posição ainda é uma{' '}
+                <strong>Vaga em Aberto</strong>, o cargo, turno e checklists operacionais já existem abaixo.
+              </>
+            )}
           </p>
         </div>
 
