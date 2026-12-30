@@ -1,7 +1,13 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { supabase, masterSupabase } from '../../services/supabase';
 import { useChatStore } from '../../store/chatStore';
 import { useGlobalViewMode } from '../../utils/viewModePreference';
+import {
+  calculateWorkforceSlotHoursAndCost,
+  formatDurationMinutes
+} from '../../utils/hrWorkforceEngine.mjs';
+import type { WorkScaleRegime } from '../../types/hrWorkforce';
 import { 
   Building2, 
   MapPin, 
@@ -10,6 +16,7 @@ import {
   Edit2, 
   Trash2, 
   ChevronRight, 
+  ArrowRight,
   Check, 
   X, 
   Search, 
@@ -87,17 +94,25 @@ interface CargoBreak {
 interface Cargo {
   id: string;
   tenant_id: string;
+  sector_id?: string | null;
   name: string;
   start_time: string;
   end_time: string;
   break_start_time?: string | null;
   break_end_time?: string | null;
-  shift_period?: 'cafe' | 'almoco' | 'jantar' | 'custom' | null;
+  shift_period?: 'cafe' | 'almoco' | 'jantar' | 'custom' | 'inactive' | null;
   shifts?: string[];
   breaks?: CargoBreak[];
   work_days: string[];
   salary?: number | null;
   is_active?: boolean;
+  scale_regime?: WorkScaleRegime | null;
+  legal_weekly_hours?: number | null;
+  legal_daily_minutes?: number | null;
+  monthly_divisor?: number | null;
+  overtime_rate_weekday?: number | null;
+  overtime_rate_holiday?: number | null;
+  target_headcount?: number | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -112,117 +127,177 @@ const DAYS_OF_WEEK = [
   { key: 'dom', label: 'Domingo', short: 'Dom' }
 ];
 
+const VALID_SCALE_REGIMES: WorkScaleRegime[] = ['5x2', '6x1', '12x36', 'custom'];
+
+const normalizeScaleRegime = (raw?: string | null): WorkScaleRegime =>
+  raw && (VALID_SCALE_REGIMES as string[]).includes(raw) ? (raw as WorkScaleRegime) : '5x2';
+
+const getScaleRegimeLabel = (regime?: WorkScaleRegime | null): string => {
+  const norm = normalizeScaleRegime(regime);
+  if (norm === '5x2') return '5x2 (2 folgas/sem)';
+  if (norm === '6x1') return '6x1 (1 folga/sem)';
+  if (norm === '12x36') return '12x36 (Plantão)';
+  return 'Personalizada';
+};
+
+const computeDefaultLegalDailyMinutes = (
+  regime: WorkScaleRegime,
+  weeklyHours = 44,
+  workDaysCount = 5
+): number => {
+  const safeWeekly = Number(weeklyHours) > 0 ? Number(weeklyHours) : 44;
+  if (regime === '5x2') return Math.round((safeWeekly * 60) / 5);
+  if (regime === '6x1') return Math.round((safeWeekly * 60) / 6);
+  if (regime === '12x36') return 660;
+  const days = Math.min(7, Math.max(1, Number(workDaysCount) || 5));
+  return Math.round((safeWeekly * 60) / days);
+};
+
+const isSyntheticSharedProfile = (name?: string | null): boolean =>
+  /^equipe\s+geral/i.test(String(name || '').trim());
+
 const calculateCargoHours = (cargo: Partial<Cargo>) => {
+  const regime = normalizeScaleRegime(cargo.scale_regime);
+  const legalWeeklyHours =
+    cargo.legal_weekly_hours && Number(cargo.legal_weekly_hours) > 0
+      ? Number(cargo.legal_weekly_hours)
+      : 44;
+
   if (!cargo.start_time || !cargo.end_time) {
-    return { 
-      dailyHours: 0, weeklyHours: 0, monthlyHours: 0, 
-      formattedDaily: '0h', formattedWeekly: '0h', formattedMonthly: '0h',
-      dailyDeltaText: '', weeklyDeltaText: '', monthlyDeltaText: '',
-      dailyIsOvertime: false, weeklyIsOvertime: false, monthlyIsOvertime: false,
-      salary: 0, hourlyRate: 0, monthlyOvertimeCost: 0, totalEstimatedSalary: 0
+    return {
+      regime,
+      regimeLabel: getScaleRegimeLabel(regime),
+      workDaysPerWeek: regime === '6x1' ? 6 : regime === '12x36' ? 3.5 : 5,
+      offDaysPerWeek: regime === '6x1' ? 1 : regime === '12x36' ? 3.5 : 2,
+      expectedWorkDaysPerMonth: 0,
+      legalWeeklyHours,
+      legalDailyMinutes: 0,
+      normalDailyMinutes: 0,
+      overtimeDailyMinutes: 0,
+      formattedLegalDaily: '0h',
+      formattedNormalDaily: '0h',
+      formattedOvertimeDaily: '0h',
+      formattedBreakDaily: '0h',
+      formattedMonthlyNormal: '0h',
+      formattedMonthlyOvertime: '0h',
+      dailyHours: 0,
+      weeklyHours: 0,
+      monthlyHours: 0,
+      monthlyNormalHours: 0,
+      monthlyOvertimeHours: 0,
+      formattedDaily: '0h',
+      formattedWeekly: '0h',
+      formattedMonthly: '0h',
+      dailyDeltaText: '',
+      weeklyDeltaText: '',
+      monthlyDeltaText: '',
+      dailyIsOvertime: false,
+      weeklyIsOvertime: false,
+      monthlyIsOvertime: false,
+      salary: 0,
+      monthlyDivisor: 220,
+      hourlyRate: 0,
+      overtimeHourlyRate: 0,
+      overtimeRateWeekday: 1.5,
+      dailyOvertimeCost: 0,
+      monthlyOvertimeCost: 0,
+      totalEstimatedSalary: 0
     };
   }
 
-  const [startH, startM] = cargo.start_time.split(':').map(Number);
-  const [endH, endM] = cargo.end_time.split(':').map(Number);
+  const calc = calculateWorkforceSlotHoursAndCost({
+    regime,
+    weeklyLegalHours: legalWeeklyHours,
+    legalDailyMinutes:
+      cargo.legal_daily_minutes && Number(cargo.legal_daily_minutes) > 0
+        ? Number(cargo.legal_daily_minutes)
+        : null,
+    contractualStartTime: cargo.start_time,
+    contractualEndTime: cargo.end_time,
+    breaks: (cargo.breaks || []) as any,
+    breakStartTime: cargo.break_start_time || null,
+    breakEndTime: cargo.break_end_time || null,
+    workDays: (cargo.work_days || []) as any,
+    baseSalary: cargo.salary ? Number(cargo.salary) : 0,
+    monthlyDivisor:
+      cargo.monthly_divisor && Number(cargo.monthly_divisor) > 0
+        ? Number(cargo.monthly_divisor)
+        : 220,
+    overtimeRateWeekday:
+      cargo.overtime_rate_weekday && Number(cargo.overtime_rate_weekday) > 0
+        ? Number(cargo.overtime_rate_weekday)
+        : 1.5,
+    overtimeRateHoliday:
+      cargo.overtime_rate_holiday && Number(cargo.overtime_rate_holiday) > 0
+        ? Number(cargo.overtime_rate_holiday)
+        : 2.0
+  });
 
-  let totalSpanMinutes = (endH * 60 + (endM || 0)) - (startH * 60 + (startM || 0));
-  if (totalSpanMinutes < 0) totalSpanMinutes += 24 * 60;
+  const dailyIsOvertime = calc.overtimeDailyMinutes > 1;
+  const dailyIsUndertime = calc.undertimeDailyMinutes > 1;
+  const dailyDeltaText = dailyIsOvertime
+    ? `+${calc.formattedOvertimeDaily} HE/dia`
+    : dailyIsUndertime
+      ? `-${formatDurationMinutes(calc.undertimeDailyMinutes)} Dev.`
+      : `Normal (${calc.formattedLegalDaily})`;
 
-  let breakMinutes = 0;
-  if (cargo.breaks && cargo.breaks.length > 0) {
-    cargo.breaks.forEach(b => {
-      if (b.start_time && b.end_time) {
-        const [bStartH, bStartM] = b.start_time.split(':').map(Number);
-        const [bEndH, bEndM] = b.end_time.split(':').map(Number);
-        let bDiff = (bEndH * 60 + (bEndM || 0)) - (bStartH * 60 + (bStartM || 0));
-        if (bDiff < 0) bDiff += 24 * 60;
-        breakMinutes += bDiff;
-      }
-    });
-  } else if (cargo.break_start_time && cargo.break_end_time) {
-    const [bStartH, bStartM] = cargo.break_start_time.split(':').map(Number);
-    const [bEndH, bEndM] = cargo.break_end_time.split(':').map(Number);
-    let bDiff = (bEndH * 60 + (bEndM || 0)) - (bStartH * 60 + (bStartM || 0));
-    if (bDiff < 0) bDiff += 24 * 60;
-    breakMinutes += bDiff;
-  }
+  const weeklyIsOvertime = calc.weeklyOvertimeMinutes > 1;
+  const weeklyUndertimeMins = Math.max(0, calc.weeklyLegalHours * 60 - calc.weeklyNetMinutes);
+  const weeklyIsUndertime = !weeklyIsOvertime && weeklyUndertimeMins > 1;
+  const weeklyDeltaText = weeklyIsOvertime
+    ? `+${formatDurationMinutes(calc.weeklyOvertimeMinutes)} HE/sem`
+    : weeklyIsUndertime
+      ? `-${formatDurationMinutes(weeklyUndertimeMins)} Dev.`
+      : `CLT (${calc.weeklyLegalHours}h)`;
 
-  const netDailyMinutes = Math.max(0, totalSpanMinutes - breakMinutes);
-  const dailyHours = netDailyMinutes / 60;
-
-  const daysCount = (cargo.work_days && cargo.work_days.length > 0) ? cargo.work_days.length : 5;
-  const weeklyHours = dailyHours * daysCount;
-  const monthlyHours = weeklyHours * 4.333;
-
-  const formatHoursMinutes = (totalMins: number) => {
-    const absMins = Math.abs(totalMins);
-    const h = Math.floor(absMins / 60);
-    const m = Math.round(absMins % 60);
-    if (m === 0) return `${h}h`;
-    return `${h}h ${m}m`;
-  };
-
-  // --- CLT COMPARISON MATH ---
-  const cltDailyStandardMinutes = (44.0 / daysCount) * 60;
-  const dailyDeltaMins = netDailyMinutes - cltDailyStandardMinutes;
-  const dailyIsOvertime = dailyDeltaMins > 1;
-  const dailyIsUndertime = dailyDeltaMins < -1;
-  const dailyDeltaText = dailyIsOvertime 
-    ? `+${formatHoursMinutes(dailyDeltaMins)} HE` 
-    : dailyIsUndertime 
-      ? `-${formatHoursMinutes(dailyDeltaMins)} Dev.` 
-      : 'Regular';
-
-  const cltWeeklyStandardMinutes = 44 * 60;
-  const weeklyDeltaMins = (weeklyHours * 60) - cltWeeklyStandardMinutes;
-  const weeklyIsOvertime = weeklyDeltaMins > 1;
-  const weeklyIsUndertime = weeklyDeltaMins < -1;
-  const weeklyDeltaText = weeklyIsOvertime 
-    ? `+${formatHoursMinutes(weeklyDeltaMins)} HE` 
-    : weeklyIsUndertime 
-      ? `-${formatHoursMinutes(weeklyDeltaMins)} Dev.` 
-      : 'CLT (44h)';
-
-  const cltMonthlyStandardHours = 220;
-  const monthlyDeltaHours = monthlyHours - cltMonthlyStandardHours;
-  const monthlyIsOvertime = monthlyDeltaHours > 0.5;
-  const monthlyIsUndertime = monthlyDeltaHours < -0.5;
-  const monthlyDeltaText = monthlyIsOvertime 
-    ? `+${Math.round(monthlyDeltaHours)}h HE` 
-    : monthlyIsUndertime 
-      ? `-${Math.round(Math.abs(monthlyDeltaHours))}h Dev.` 
-      : 'CLT (220h)';
-
-  // --- FINANCEIRO (SALÁRIO & CUSTO HE) ---
-  const salary = cargo.salary ? Number(cargo.salary) : 0;
-  const hourlyRate = salary > 0 ? salary / 220 : 0;
-  const overtimeHourlyRate = hourlyRate * 1.5;
-  const monthlyOvertimeHoursCount = Math.max(0, monthlyDeltaHours);
-  const monthlyOvertimeCost = monthlyOvertimeHoursCount * overtimeHourlyRate;
-  const totalEstimatedSalary = salary + monthlyOvertimeCost;
+  const monthlyIsOvertime = calc.monthlyOvertimeMinutes > 1;
+  const monthlyDeltaText = monthlyIsOvertime
+    ? `+${formatDurationMinutes(calc.monthlyOvertimeMinutes)} HE/mês`
+    : `Normal (${formatDurationMinutes(calc.monthlyNormalMinutes)})`;
 
   return {
-    dailyHours,
-    weeklyHours,
-    monthlyHours,
-    formattedDaily: formatHoursMinutes(netDailyMinutes),
-    formattedWeekly: formatHoursMinutes(weeklyHours * 60),
-    formattedMonthly: `${Math.round(monthlyHours)}h`,
+    regime: calc.regime,
+    regimeLabel: getScaleRegimeLabel(calc.regime),
+    workDaysPerWeek: calc.workDaysPerWeek,
+    offDaysPerWeek: calc.offDaysPerWeek,
+    expectedWorkDaysPerMonth: calc.expectedWorkDaysPerMonth,
+    legalWeeklyHours: calc.weeklyLegalHours,
+    legalDailyMinutes: calc.legalDailyMinutes,
+    normalDailyMinutes: calc.normalDailyMinutes,
+    overtimeDailyMinutes: calc.overtimeDailyMinutes,
+    formattedLegalDaily: calc.formattedLegalDaily,
+    formattedNormalDaily: calc.formattedNormalDaily,
+    formattedOvertimeDaily: calc.formattedOvertimeDaily,
+    formattedBreakDaily: calc.formattedBreakDaily,
+    formattedMonthlyNormal: formatDurationMinutes(calc.monthlyNormalMinutes),
+    formattedMonthlyOvertime: formatDurationMinutes(calc.monthlyOvertimeMinutes),
+    dailyHours: calc.netDailyHours,
+    weeklyHours: calc.weeklyNetHours,
+    monthlyHours: calc.monthlyNetHours,
+    monthlyNormalHours: calc.monthlyNormalHours,
+    monthlyOvertimeHours: calc.monthlyOvertimeHours,
+    formattedDaily: calc.formattedNetDaily,
+    formattedWeekly: formatDurationMinutes(calc.weeklyNetMinutes),
+    formattedMonthly: formatDurationMinutes(calc.monthlyNetMinutes),
     dailyDeltaText,
     weeklyDeltaText,
     monthlyDeltaText,
     dailyIsOvertime,
     weeklyIsOvertime,
     monthlyIsOvertime,
-    salary,
-    hourlyRate,
-    monthlyOvertimeCost,
-    totalEstimatedSalary
+    salary: calc.baseSalary,
+    monthlyDivisor: calc.monthlyDivisor,
+    hourlyRate: calc.hourlyNormalRate,
+    overtimeHourlyRate: calc.hourlyOvertimeRate,
+    overtimeRateWeekday: calc.overtimeRateWeekday,
+    dailyOvertimeCost: calc.dailyOvertimeValue,
+    monthlyOvertimeCost: calc.monthlyOvertimeValue,
+    totalEstimatedSalary: calc.totalEstimatedMonthlyCompensation
   };
 };
 
 export default function ChecklistSettings() {
+  const navigate = useNavigate();
   const storeTenantId = useChatStore((state) => state.tenantInfo?.id);
   const tenantId = storeTenantId || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
   
@@ -304,7 +379,7 @@ export default function ChecklistSettings() {
     setErrorMsg('');
     try {
       // 1. Carregar Unidades
-      const { data: unitsData, error: uErr } = await supabase
+      const { data: unitsData, error: uErr } = await masterSupabase
         .from('units')
         .select('*')
         .eq('tenant_id', tenantId)
@@ -313,7 +388,7 @@ export default function ChecklistSettings() {
       setUnits(unitsData || []);
 
       // 2. Carregar Setores
-      const { data: sectorsData, error: sErr } = await supabase
+      const { data: sectorsData, error: sErr } = await masterSupabase
         .from('sectors')
         .select('*')
         .eq('tenant_id', tenantId)
@@ -321,68 +396,87 @@ export default function ChecklistSettings() {
       if (sErr) throw sErr;
       setSectors(sectorsData || []);
 
-      // 3. Carregar Cargos com Normalização de Status Ativo/Inativo
-      const { data: cargosData, error: cErr } = await supabase
+      // 3. Carregar Cargos com Normalização das Novas Colunas de RH 5x2 & Compatibilidade Legada
+      const { data: cargosData, error: cErr } = await masterSupabase
         .from('cargos')
         .select('*')
         .eq('tenant_id', tenantId)
         .order('name');
       if (cErr) throw cErr;
-      
-      const normalizedCargos = (cargosData || []).map(c => {
+
+      const normalizedCargos = (cargosData || []).map((c: any) => {
         const localActive = localStorage.getItem(`cargo_active_${c.id}`);
-        const isActive = c.is_active !== undefined && c.is_active !== null 
-          ? Boolean(c.is_active) 
-          : (c.shift_period === 'inactive' ? false : (localActive !== null ? localActive === 'true' : true));
+        const isActive =
+          c.shift_period === 'inactive'
+            ? false
+            : c.is_active !== undefined && c.is_active !== null
+              ? Boolean(c.is_active)
+              : localActive !== null
+                ? localActive === 'true'
+                : true;
+        const regime = normalizeScaleRegime(c.scale_regime);
+        const legalWeekly =
+          c.legal_weekly_hours !== undefined && c.legal_weekly_hours !== null && Number(c.legal_weekly_hours) > 0
+            ? Number(c.legal_weekly_hours)
+            : 44;
+        const legalDaily =
+          c.legal_daily_minutes !== undefined && c.legal_daily_minutes !== null && Number(c.legal_daily_minutes) > 0
+            ? Number(c.legal_daily_minutes)
+            : computeDefaultLegalDailyMinutes(regime, legalWeekly, Array.isArray(c.work_days) ? c.work_days.length : 5);
         return {
           ...c,
-          is_active: isActive
+          sector_id: c.sector_id || null,
+          is_active: isActive,
+          scale_regime: regime,
+          legal_weekly_hours: legalWeekly,
+          legal_daily_minutes: legalDaily
         };
       });
       setCargos(normalizedCargos);
 
-      // 4. Carregar Usuários Operacionais com Fallback Resiliente e filtro de inativos/deletados
+      // 4. Carregar Usuários Operacionais diretamente de users_profiles (preservando phone, pin, cargo_id)
+      // e filtrar perfis sintéticos "Equipe Geral%" do Totem
       let loadedProfiles: any[] = [];
-      const { data: profilesData, error: pErr } = await supabase
-        .from('v_checklist_operators')
+      const { data: directProfiles, error: dpErr } = await masterSupabase
+        .from('users_profiles')
         .select('*')
         .eq('tenant_id', tenantId)
         .order('name');
-      
-      if (!pErr && profilesData && profilesData.length > 0) {
-        loadedProfiles = profilesData;
+
+      if (!dpErr && directProfiles) {
+        loadedProfiles = directProfiles;
       } else {
-        // Fallback para a tabela users_profiles
         const { data: fallbackProfiles } = await supabase
-          .from('users_profiles')
+          .from('v_checklist_operators')
           .select('*')
           .eq('tenant_id', tenantId)
           .order('name');
         loadedProfiles = fallbackProfiles || [];
       }
 
-      // Filtrar apenas perfis ativos e não marcados como deletados
+      // Filtrar apenas perfis reais ativos, excluindo deletados e perfis sintéticos 'Equipe Geral%'
       const activeProfiles = loadedProfiles.filter(prof => {
         if (prof.is_active === false) return false;
+        if (isSyntheticSharedProfile(prof.name)) return false;
         if (localStorage.getItem(`user_deleted_${prof.id}`) === 'true') return false;
         return true;
       });
 
       // Carrega permissões de cada usuário
       const profilesWithPerms = await Promise.all(activeProfiles.map(async (prof) => {
-        const { data: uPerms } = await supabase
+        const { data: uPerms } = await masterSupabase
           .from('user_unit_permissions')
           .select('unit_id')
           .eq('user_id', prof.id);
-        const { data: sPerms } = await supabase
+        const { data: sPerms } = await masterSupabase
           .from('user_sector_permissions')
           .select('sector_id')
           .eq('user_id', prof.id);
-        
+
         return {
           ...prof,
-          unit_permissions: uPerms?.map(p => p.unit_id) || [],
-          sector_permissions: sPerms?.map(p => p.sector_id) || []
+          unit_permissions: uPerms?.map((p: any) => p.unit_id) || [],
+          sector_permissions: sPerms?.map((p: any) => p.sector_id) || []
         };
       }));
 
@@ -586,13 +680,20 @@ export default function ChecklistSettings() {
     localStorage.setItem(`cargo_active_${cargo.id}`, String(nextStatus));
 
     try {
-      const activeShifts = cargo.shifts && cargo.shifts.length > 0 ? cargo.shifts : cargo.shift_period ? [cargo.shift_period] : [];
-      const { error } = await supabase
+      const activeShifts =
+        cargo.shifts && cargo.shifts.length > 0
+          ? cargo.shifts
+          : cargo.shift_period && cargo.shift_period !== 'inactive'
+            ? [cargo.shift_period]
+            : [];
+      const { error } = await masterSupabase
         .from('cargos')
         .update({
+          is_active: nextStatus,
           shift_period: nextStatus ? (activeShifts[0] || 'custom') : 'inactive'
         })
-        .eq('id', cargo.id);
+        .eq('id', cargo.id)
+        .eq('tenant_id', tenantId);
 
       if (error) console.warn('Aviso ao persistir status do cargo:', error.message);
       showToast('success', `Cargo "${cargo.name}" ${nextStatus ? 'ativado' : 'inativado'} com sucesso!`);
@@ -609,36 +710,66 @@ export default function ChecklistSettings() {
     setSaving(true);
     try {
       const activeBreaks = editingCargo.breaks || [];
-      const activeShifts = editingCargo.shifts || (editingCargo.shift_period ? [editingCargo.shift_period] : []);
+      const activeShifts =
+        editingCargo.shifts ||
+        (editingCargo.shift_period && editingCargo.shift_period !== 'inactive'
+          ? [editingCargo.shift_period]
+          : []);
       const isActive = editingCargo.is_active !== false;
+      const scaleRegime = normalizeScaleRegime(editingCargo.scale_regime);
+      const legalWeeklyHours =
+        editingCargo.legal_weekly_hours && Number(editingCargo.legal_weekly_hours) > 0
+          ? Number(editingCargo.legal_weekly_hours)
+          : 44;
+      const legalDailyMinutes =
+        editingCargo.legal_daily_minutes && Number(editingCargo.legal_daily_minutes) > 0
+          ? Math.round(Number(editingCargo.legal_daily_minutes))
+          : computeDefaultLegalDailyMinutes(
+              scaleRegime,
+              legalWeeklyHours,
+              Array.isArray(editingCargo.work_days) ? editingCargo.work_days.length : 5
+            );
 
       const payload = {
         tenant_id: tenantId,
+        sector_id: editingCargo.sector_id || null,
         name: editingCargo.name,
+        is_active: isActive,
+        scale_regime: scaleRegime,
+        legal_weekly_hours: legalWeeklyHours,
+        legal_daily_minutes: legalDailyMinutes,
         start_time: editingCargo.start_time || '08:00:00',
         end_time: editingCargo.end_time || '18:00:00',
         break_start_time: activeBreaks[0]?.start_time || editingCargo.break_start_time || null,
         break_end_time: activeBreaks[0]?.end_time || editingCargo.break_end_time || null,
-        shift_period: !isActive ? 'inactive' : (activeShifts[0] || editingCargo.shift_period || 'custom'),
+        shift_period: !isActive
+          ? 'inactive'
+          : (activeShifts[0] ||
+            (editingCargo.shift_period && editingCargo.shift_period !== 'inactive'
+              ? editingCargo.shift_period
+              : 'custom')),
         shifts: activeShifts,
         breaks: activeBreaks,
         work_days: editingCargo.work_days || [],
-        salary: editingCargo.salary ? Number(editingCargo.salary) : null,
+        salary: editingCargo.salary !== undefined && editingCargo.salary !== null && editingCargo.salary !== ('' as any)
+          ? Number(editingCargo.salary)
+          : null,
       };
 
       if (editingCargo.id) {
         localStorage.setItem(`cargo_active_${editingCargo.id}`, String(isActive));
         const cargoBefore = cargos.find(c => c.id === editingCargo.id);
-        const { error } = await supabase
+        const { error } = await masterSupabase
           .from('cargos')
           .update(payload)
-          .eq('id', editingCargo.id);
+          .eq('id', editingCargo.id)
+          .eq('tenant_id', tenantId);
         if (error) throw error;
         const cargoAfter = { ...cargoBefore, ...payload, is_active: isActive };
         await useChatStore.getState().logOperation('UPDATE', 'cargos', editingCargo.id, cargoBefore || null, cargoAfter);
         showToast('success', 'Cargo operacional atualizado!');
       } else {
-        const { data, error } = await supabase
+        const { data, error } = await masterSupabase
           .from('cargos')
           .insert(payload)
           .select()
@@ -665,7 +796,11 @@ export default function ChecklistSettings() {
     if (!window.confirm('Tem certeza de que deseja excluir este cargo? Colaboradores vinculados ficarão sem cargo.')) return;
     try {
       const cargoBefore = cargos.find(c => c.id === id);
-      const { error } = await supabase.from('cargos').delete().eq('id', id);
+      const { error } = await masterSupabase
+        .from('cargos')
+        .delete()
+        .eq('id', id)
+        .eq('tenant_id', tenantId);
       if (error) throw error;
       await useChatStore.getState().logOperation('DELETE', 'cargos', id, cargoBefore || null, null);
       showToast('success', 'Cargo operacional removido.');
@@ -686,8 +821,16 @@ export default function ChecklistSettings() {
       return;
     }
 
+    if (isSyntheticSharedProfile(editingUser.name)) {
+      showToast('error', 'O nome "Equipe Geral" é reservado para o perfil compartilhado do Totem.');
+      return;
+    }
+
+    const isNew = !editingUser.id;
+    const existingUser = !isNew ? users.find(u => u.id === editingUser.id) : null;
+
     // Validar se o PIN tem exatamente 5 dígitos se estiver preenchido
-    const cleanedPin = editingUser.pin ? editingUser.pin.trim() : '';
+    const cleanedPin = editingUser.pin ? editingUser.pin.replace(/\D/g, '').trim() : '';
     if (cleanedPin && cleanedPin.length !== 5) {
       showToast('error', 'O PIN de acesso rápido deve ter exatamente 5 dígitos numéricos.');
       return;
@@ -702,44 +845,86 @@ export default function ChecklistSettings() {
       }
     }
 
-    const finalPin = cleanedPin !== '' ? cleanedPin : null;
-
     setSaving(true);
     try {
-      const isNew = !editingUser.id;
       const targetUserId = editingUser.id || crypto.randomUUID();
+      const resolvedPhone =
+        editingUser.phone !== undefined ? editingUser.phone : (existingUser?.phone || '');
 
-      const userPayload = {
-        id: targetUserId,
-        tenant_id: tenantId,
-        name: editingUser.name,
-        email: editingUser.email,
-        phone: editingUser.phone || '',
-        pin: finalPin,
-        role: editingUser.role || 'operator',
-        is_active: editingUser.is_active ?? true,
-        cargo_id: editingUser.cargo_id || null
-      };
+      if (isNew) {
+        const insertPayload = {
+          id: targetUserId,
+          tenant_id: tenantId,
+          name: editingUser.name.trim(),
+          email: editingUser.email.trim(),
+          phone: resolvedPhone,
+          pin: cleanedPin !== '' ? cleanedPin : null,
+          role: editingUser.role || 'operator',
+          is_active: editingUser.is_active ?? true,
+          cargo_id: editingUser.cargo_id || null
+        };
 
-      // Salvar perfil em users_profiles via masterSupabase para evitar bloqueios de RLS em novos operadores
-      const { error: profErr } = await masterSupabase
-        .from('users_profiles')
-        .upsert(userPayload, { onConflict: 'id' });
-      
-      if (profErr) {
-        // Fallback para o client padrão
-        const { error: fbErr } = await supabase.from('users_profiles').upsert(userPayload, { onConflict: 'id' });
-        if (fbErr) throw profErr;
+        const { error: profErr } = await masterSupabase
+          .from('users_profiles')
+          .insert(insertPayload);
+
+        if (profErr) {
+          const { error: fbErr } = await supabase.from('users_profiles').insert(insertPayload);
+          if (fbErr) throw profErr;
+        }
+      } else {
+        // REGRA DE SEGURANÇA #4: Nunca apagar PIN existente de 5 dígitos a menos que explicitamente alterado
+        const updatePayload: Record<string, any> = {
+          name: editingUser.name.trim(),
+          email: editingUser.email.trim(),
+          phone: resolvedPhone,
+          role: editingUser.role || existingUser?.role || 'operator',
+          is_active: editingUser.is_active ?? true,
+          cargo_id: editingUser.cargo_id || null
+        };
+
+        if (cleanedPin !== '' && cleanedPin !== (existingUser?.pin || '')) {
+          updatePayload.pin = cleanedPin;
+        }
+
+        const { error: profErr } = await masterSupabase
+          .from('users_profiles')
+          .update(updatePayload)
+          .eq('id', targetUserId)
+          .eq('tenant_id', tenantId);
+
+        if (profErr) {
+          const { error: fbErr } = await supabase
+            .from('users_profiles')
+            .update(updatePayload)
+            .eq('id', targetUserId)
+            .eq('tenant_id', tenantId);
+          if (fbErr) throw profErr;
+        }
       }
 
-      // Vincula e sincroniza tenant_users com full_name e role
-      await masterSupabase.from('tenant_users').upsert({
-        tenant_id: tenantId,
-        user_id: targetUserId,
-        email: editingUser.email,
-        full_name: editingUser.name,
-        role: editingUser.role || 'operator'
-      }, { onConflict: 'tenant_id,user_id' });
+      // REGRA DE SEGURANÇA #4: NUNCA sobrescrever role, password, allowed_instances ou allowed_companies em tenant_users!
+      // Apenas sincronizar full_name se já houver login existente no tenant_users.
+      const { data: tenantUsersRows } = await masterSupabase
+        .from('tenant_users')
+        .select('id, user_id, email, full_name')
+        .eq('tenant_id', tenantId);
+
+      const matchedTenantUser = (tenantUsersRows || []).find(
+        (tu: any) =>
+          tu.user_id === targetUserId ||
+          (tu.email &&
+            editingUser.email &&
+            String(tu.email).trim().toLowerCase() === String(editingUser.email).trim().toLowerCase())
+      );
+
+      if (matchedTenantUser && matchedTenantUser.full_name !== editingUser.name.trim()) {
+        await masterSupabase
+          .from('tenant_users')
+          .update({ full_name: editingUser.name.trim() })
+          .eq('id', matchedTenantUser.id)
+          .eq('tenant_id', tenantId);
+      }
 
       // Atualizar Permissões de Unidades
       const { error: delUnitErr } = await masterSupabase.from('user_unit_permissions').delete().eq('user_id', targetUserId);
@@ -793,7 +978,7 @@ export default function ChecklistSettings() {
       return;
     }
 
-    if (!window.confirm(`Tem certeza que deseja excluir o colaborador "${userToDelete.name}" da equipe? Todos os acessos e PINs serão removidos.`)) {
+    if (!window.confirm(`Tem certeza que deseja desativar o colaborador "${userToDelete.name}" da equipe operacional? (O login de atendimento/chat em Agentes, caso exista, será preservado com segurança).`)) {
       return;
     }
 
@@ -802,32 +987,23 @@ export default function ChecklistSettings() {
     localStorage.setItem(`user_deleted_${userId}`, 'true');
 
     try {
-      // 2. Remover permissões de filiais e setores
+      // 2. Remover permissões operacionais de filiais e setores
       await masterSupabase.from('user_unit_permissions').delete().eq('user_id', userId);
       await masterSupabase.from('user_sector_permissions').delete().eq('user_id', userId);
 
-      // 3. Remover vínculo de tenant_users
-      if (userToDelete.email) {
-        await masterSupabase.from('tenant_users').delete().eq('email', userToDelete.email);
-      }
-      await masterSupabase.from('tenant_users').delete().eq('user_id', userId);
-
-      // 4. Inativação garantida e liberação de PIN/cargo em users_profiles (Soft-Delete)
-      await masterSupabase.from('users_profiles').update({
-        is_active: false,
-        pin: null,
-        cargo_id: null
-      }).eq('id', userId);
-
-      // 5. Tentativa de DELETE físico em users_profiles (caso não haja FKs históricas de auditoria)
-      const { error: delErr } = await masterSupabase.from('users_profiles').delete().eq('id', userId);
-      if (delErr && delErr.code !== '23503') {
-        console.warn('Aviso ao deletar profile fisicamente:', delErr.message);
-      }
+      // 3. REGRA DE SEGURANÇA #4: Soft-deactivate apenas em users_profiles sem destruir tenant_users (chat login/RBAC) nem zerar PIN histórico
+      await masterSupabase
+        .from('users_profiles')
+        .update({
+          is_active: false,
+          cargo_id: null
+        })
+        .eq('id', userId)
+        .eq('tenant_id', tenantId);
 
       await useChatStore.getState().logOperation('DELETE', 'users_profiles', userId, userToDelete || null, null);
-      showToast('success', `Colaborador "${userToDelete.name}" excluído da equipe com sucesso.`);
-      
+      showToast('success', `Colaborador "${userToDelete.name}" removido da equipe operacional com sucesso.`);
+
       if (editingUser?.id === userId) {
         setEditingUser(null);
       }
@@ -838,6 +1014,38 @@ export default function ChecklistSettings() {
       showToast('error', `Erro ao excluir colaborador: ${err.message}`);
     }
   };
+
+  const renderHrWorkforceCallout = () => (
+    <div className="bg-gradient-to-r from-indigo-600/20 via-emerald-500/10 to-[#202c33]/90 backdrop-blur-md border border-indigo-500/35 rounded-3xl p-4 sm:p-5 shadow-lg shadow-indigo-950/20 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="flex items-start gap-3.5 min-w-0">
+        <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-indigo-500 to-emerald-500 text-white flex items-center justify-center shrink-0 shadow-md border border-white/15">
+          <Calendar size={20} />
+        </div>
+        <div className="min-w-0 space-y-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="text-sm sm:text-base font-extrabold text-white tracking-tight">
+              Planejamento RH, Quadro Ideal &amp; Escala 5x2
+            </h3>
+            <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+              Unificado
+            </span>
+          </div>
+          <p className="text-xs text-[#d1d7db]/90 leading-relaxed max-w-3xl">
+            Colaboradores contratados, cargos, salários base, separação entre jornada legal CLT e horas extras diárias/mensais, vagas em aberto (a contratar) e a escala mensal 5x2 de cobertura de folgas (<strong className="text-emerald-300">quem cobre quem</strong>) estão integrados no novo painel de RH.
+          </p>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => navigate('/checklist/rh')}
+        className="bg-gradient-to-r from-indigo-600 to-emerald-600 hover:from-indigo-500 hover:to-emerald-500 text-white text-xs font-extrabold px-4 py-3 rounded-2xl flex items-center justify-center gap-2 transition-all shadow-lg shadow-indigo-600/20 active:scale-95 cursor-pointer shrink-0 border border-white/10"
+      >
+        <span>Planejamento RH, Quadro Ideal &amp; Escala 5x2</span>
+        <ArrowRight size={15} />
+      </button>
+    </div>
+  );
 
   return (
     <div className="flex-1 flex flex-col h-full bg-[#182229] dark:bg-[#0b141a] text-[#d1d7db] overflow-y-auto p-6 styled-scrollbar">
@@ -1336,7 +1544,8 @@ export default function ChecklistSettings() {
       {/* CONTEÚDO DA ABA: USUÁRIOS E EQUIPE */}
       {activeTab === 'users' && (
         <div className="space-y-4 animate-in fade-in duration-200">
-          
+          {renderHrWorkforceCallout()}
+
           {/* Header da Seção + Busca e Filtros Avançados */}
           <div className="space-y-3 bg-[#202c33]/50 p-4 rounded-3xl border border-[#2a3942]/60 shadow-md">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
@@ -1887,7 +2096,7 @@ export default function ChecklistSettings() {
 
             <div className="space-y-4">
               {/* Nome / Email / Telefone */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-[#8696a0] mb-1">Nome Completo *</label>
                   <input
@@ -1908,11 +2117,23 @@ export default function ChecklistSettings() {
                     className="w-full bg-[#111b21] border border-[#2a3942] rounded-xl px-3 py-2 text-sm text-white placeholder-[#8696a0] focus:outline-none focus:border-indigo-500 font-medium"
                   />
                 </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#8696a0] mb-1">Telefone / WhatsApp</label>
+                  <input
+                    type="text"
+                    value={editingUser.phone || ''}
+                    onChange={e => setEditingUser(p => ({ ...p, phone: e.target.value }))}
+                    placeholder="Ex: (11) 99999-9999"
+                    className="w-full bg-[#111b21] border border-[#2a3942] rounded-xl px-3 py-2 text-sm text-white placeholder-[#8696a0] focus:outline-none focus:border-indigo-500 font-medium"
+                  />
+                </div>
               </div>
 
               {/* PIN */}
               <div>
-                <label className="block text-xs font-medium text-[#8696a0] mb-1">PIN de Acesso Rápido (5 dígitos numéricos) *</label>
+                <label className="block text-xs font-medium text-[#8696a0] mb-1">
+                  PIN de Acesso Rápido (5 dígitos numéricos) {editingUser.id ? '(protegido contra perda acidental)' : '*'}
+                </label>
                 <input
                   type="text"
                   maxLength={5}
@@ -2105,7 +2326,10 @@ export default function ChecklistSettings() {
 
       {/* CONTEÚDO DA ABA: CARGOS */}
       {activeTab === 'cargos' && (
-        <div className={`grid grid-cols-1 ${editingCargo ? 'lg:grid-cols-3' : 'grid-cols-1'} gap-6 items-start animate-in fade-in duration-200`}>
+        <div className="space-y-5 animate-in fade-in duration-200">
+          {renderHrWorkforceCallout()}
+
+          <div className={`grid grid-cols-1 ${editingCargo ? 'lg:grid-cols-3' : 'grid-cols-1'} gap-6 items-start`}>
           
               {/* Listagem dos Cargos */}
           <div className={`${editingCargo ? 'lg:col-span-2' : 'col-span-1'} space-y-4`}>
@@ -2278,6 +2502,11 @@ export default function ChecklistSettings() {
                   <button
                     onClick={() => setEditingCargo({ 
                       name: '', 
+                      sector_id: sectors[0]?.id || null,
+                      is_active: true,
+                      scale_regime: '5x2',
+                      legal_weekly_hours: 44,
+                      legal_daily_minutes: 528,
                       start_time: '08:00', 
                       end_time: '18:00', 
                       shifts: ['almoco'],
@@ -2395,10 +2624,25 @@ export default function ChecklistSettings() {
                               </div>
 
                               <div className="mt-3 pt-3 border-t border-[#2a3942]/30 space-y-2 text-xs text-[#8696a0]">
-                                <p className="flex items-center gap-1.5">
-                                  <Clock size={13} className="text-slate-400 shrink-0" />
-                                  Escala: <span className="text-[#d1d7db] font-medium">{cargo.start_time?.slice(0, 5)} - {cargo.end_time?.slice(0, 5)}</span>
-                                </p>
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                  <p className="flex items-center gap-1.5">
+                                    <Clock size={13} className="text-slate-400 shrink-0" />
+                                    Escala: <span className="text-[#d1d7db] font-medium">{cargo.start_time?.slice(0, 5)} - {cargo.end_time?.slice(0, 5)}</span>
+                                  </p>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                                      🗓️ Regime {normalizeScaleRegime(cargo.scale_regime).toUpperCase()}
+                                    </span>
+                                    {cargo.sector_id && (() => {
+                                      const sec = sectors.find(s => s.id === cargo.sector_id);
+                                      return sec ? (
+                                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-500/10 text-teal-300 border border-teal-500/25">
+                                          🏢 {sec.name}
+                                        </span>
+                                      ) : null;
+                                    })()}
+                                  </div>
+                                </div>
 
                                 {/* Exibição dos Intervalos Múltiplos */}
                                 {(cargo.breaks && cargo.breaks.length > 0) ? (
@@ -2478,64 +2722,67 @@ export default function ChecklistSettings() {
                                   )}
                                 </div>
 
-                                {/* Estatísticas de Carga Horária & Saldo CLT */}
+                                {/* Estatísticas de Carga Horária: Separação Jornada Legal Normal CLT vs. Hora Extra Contratual */}
                                 {(() => {
                                   const hours = calculateCargoHours(cargo);
                                   return (
                                     <div className={`mt-3 pt-3 border-t border-[#2a3942]/30 space-y-2 ${!isActive ? 'opacity-70' : ''}`}>
                                       <div className="grid grid-cols-3 gap-2 text-center">
-                                        {/* Diária */}
+                                        {/* Normal Legal CLT */}
                                         <div className="bg-black/20 border border-[#2a3942]/40 rounded-xl p-2 flex flex-col justify-between">
-                                          <span className="text-[9px] text-[#64748b] font-bold uppercase tracking-wider block">Diária (Líq.)</span>
-                                          <span className="text-xs text-emerald-400 font-extrabold my-0.5">{hours.formattedDaily}</span>
-                                          {hours.dailyDeltaText && (
-                                            <span className={`text-[9px] font-bold px-1 py-0.5 rounded ${
-                                              hours.dailyIsOvertime 
-                                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' 
-                                                : 'bg-indigo-500/20 text-indigo-300'
-                                            }`}>
-                                              {hours.dailyDeltaText}
-                                            </span>
-                                          )}
+                                          <span className="text-[9px] text-[#64748b] font-bold uppercase tracking-wider block">
+                                            Legal Normal ({hours.regime})
+                                          </span>
+                                          <span className="text-xs text-emerald-400 font-extrabold my-0.5">
+                                            {hours.formattedNormalDaily}/dia
+                                          </span>
+                                          <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                                            {hours.formattedMonthlyNormal}/mês
+                                          </span>
                                         </div>
 
-                                        {/* Semanal */}
+                                        {/* Hora Extra Contratual */}
                                         <div className="bg-black/20 border border-[#2a3942]/40 rounded-xl p-2 flex flex-col justify-between">
-                                          <span className="text-[9px] text-[#64748b] font-bold uppercase tracking-wider block">Semanal</span>
-                                          <span className="text-xs text-indigo-300 font-extrabold my-0.5">{hours.formattedWeekly}</span>
-                                          {hours.weeklyDeltaText && (
-                                            <span className={`text-[9px] font-bold px-1 py-0.5 rounded ${
-                                              hours.weeklyIsOvertime 
-                                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' 
-                                                : 'bg-indigo-500/20 text-indigo-300'
-                                            }`}>
-                                              {hours.weeklyDeltaText}
-                                            </span>
-                                          )}
+                                          <span className="text-[9px] text-[#64748b] font-bold uppercase tracking-wider block">
+                                            HE Contratual
+                                          </span>
+                                          <span className={`text-xs font-extrabold my-0.5 ${hours.dailyIsOvertime ? 'text-amber-300' : 'text-slate-400'}`}>
+                                            {hours.dailyIsOvertime ? `+${hours.formattedOvertimeDaily}/dia` : '0h/dia'}
+                                          </span>
+                                          <span className={`text-[9px] font-bold px-1 py-0.5 rounded ${
+                                            hours.monthlyIsOvertime
+                                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                                              : 'bg-slate-500/15 text-slate-400'
+                                          }`}>
+                                            {hours.monthlyIsOvertime ? `+${hours.formattedMonthlyOvertime}/mês` : 'Sem HE'}
+                                          </span>
                                         </div>
 
-                                        {/* Mensal */}
+                                        {/* Praticado Total Líquido */}
                                         <div className="bg-black/20 border border-[#2a3942]/40 rounded-xl p-2 flex flex-col justify-between">
-                                          <span className="text-[9px] text-[#64748b] font-bold uppercase tracking-wider block">Mensal</span>
-                                          <span className="text-xs text-amber-300 font-extrabold my-0.5">{hours.formattedMonthly}</span>
-                                          {hours.monthlyDeltaText && (
-                                            <span className={`text-[9px] font-bold px-1 py-0.5 rounded ${
-                                              hours.monthlyIsOvertime 
-                                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' 
-                                                : 'bg-emerald-500/20 text-emerald-300'
-                                            }`}>
-                                              {hours.monthlyDeltaText}
-                                            </span>
-                                          )}
+                                          <span className="text-[9px] text-[#64748b] font-bold uppercase tracking-wider block">
+                                            Total Líquido
+                                          </span>
+                                          <span className="text-xs text-indigo-300 font-extrabold my-0.5">
+                                            {hours.formattedDaily}/dia
+                                          </span>
+                                          <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-indigo-500/20 text-indigo-300">
+                                            {hours.formattedMonthly}/mês
+                                          </span>
                                         </div>
                                       </div>
 
-                                      {/* Exibição Salarial */}
+                                      {/* Exibição Salarial + Projeção de HE */}
                                       {hours.salary > 0 && (
-                                        <div className="bg-[#111b21]/70 border border-[#2a3942]/50 rounded-xl p-2 flex items-center justify-between text-xs">
+                                        <div className="bg-[#111b21]/70 border border-[#2a3942]/50 rounded-xl p-2 flex items-center justify-between text-xs gap-2">
                                           <div>
                                             <span className="text-[10px] text-[#8696a0] block">Salário Base:</span>
                                             <span className="font-bold text-white">R$ {hours.salary.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                                            {hours.monthlyOvertimeCost > 0 && (
+                                              <span className="text-[9px] text-amber-300 block font-semibold">
+                                                + R$ {hours.monthlyOvertimeCost.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} HE
+                                              </span>
+                                            )}
                                           </div>
                                           <div 
                                             onClick={() => setCalculationDetailsCargo(cargo)}
@@ -2543,7 +2790,7 @@ export default function ChecklistSettings() {
                                             title="Clique para entender o cálculo do custo projetado"
                                           >
                                             <span className="text-[10px] text-amber-400 font-medium flex items-center gap-1 group-hover:text-amber-300">
-                                              Custo Projetado (c/ HE) <HelpCircle size={10} className="text-[#8696a0] group-hover:text-emerald-400 transition-colors shrink-0" />
+                                              Projeção Mensal (c/ HE) <HelpCircle size={10} className="text-[#8696a0] group-hover:text-emerald-400 transition-colors shrink-0" />
                                             </span>
                                             <span className="font-extrabold text-emerald-400 group-hover:text-emerald-300">R$ {hours.totalEstimatedSalary.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                                           </div>
@@ -2659,6 +2906,19 @@ export default function ChecklistSettings() {
                                     {isActive ? 'Ativo' : 'Pausado'}
                                   </button>
 
+                                  {/* Badge de Regime & Setor */}
+                                  <span className="text-[9px] px-2 py-0.5 rounded-full font-extrabold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                                    🗓️ {hours.regime}
+                                  </span>
+                                  {cargo.sector_id && (() => {
+                                    const sec = sectors.find(s => s.id === cargo.sector_id);
+                                    return sec ? (
+                                      <span className="text-[9px] px-2 py-0.5 rounded-full font-bold bg-teal-500/10 text-teal-300 border border-teal-500/25">
+                                        🏢 {sec.name}
+                                      </span>
+                                    ) : null;
+                                  })()}
+
                                   {/* Badges de Turno */}
                                   <div className="flex flex-wrap gap-1">
                                     {shiftsList.map((s, idx) => (
@@ -2736,45 +2996,37 @@ export default function ChecklistSettings() {
                                 </div>
                               </div>
 
-                              {/* Coluna 2: Carga Horária CLT (Pílulas Compactas) */}
+                              {/* Coluna 2: Carga Horária CLT (Normal vs. HE Contratual) */}
                               <div className={`flex items-center gap-2 flex-wrap ${!isActive ? 'opacity-70' : ''}`}>
-                                {/* Diária */}
-                                <div className="bg-[#111b21] px-2.5 py-1.5 rounded-xl border border-[#2a3942]/60 text-center min-w-[76px]">
-                                  <span className="text-[9px] text-[#8696a0] uppercase font-bold block">Diária</span>
-                                  <span className="text-xs font-bold text-emerald-400">{hours.formattedDaily}</span>
-                                  {hours.dailyDeltaText && (
-                                    <span className={`text-[8px] font-bold block mt-0.5 px-1 rounded ${
-                                      hours.dailyIsOvertime ? 'text-amber-300 bg-amber-500/20' : 'text-indigo-300 bg-indigo-500/20'
-                                    }`}>
-                                      {hours.dailyDeltaText}
-                                    </span>
-                                  )}
+                                {/* Normal Legal */}
+                                <div className="bg-[#111b21] px-2.5 py-1.5 rounded-xl border border-[#2a3942]/60 text-center min-w-[82px]">
+                                  <span className="text-[9px] text-[#8696a0] uppercase font-bold block">Legal ({hours.regime})</span>
+                                  <span className="text-xs font-bold text-emerald-400">{hours.formattedNormalDaily}/d</span>
+                                  <span className="text-[8px] font-bold block mt-0.5 px-1 rounded text-emerald-300 bg-emerald-500/15">
+                                    {hours.formattedMonthlyNormal}/mês
+                                  </span>
                                 </div>
 
-                                {/* Semanal */}
-                                <div className="bg-[#111b21] px-2.5 py-1.5 rounded-xl border border-[#2a3942]/60 text-center min-w-[76px]">
-                                  <span className="text-[9px] text-[#8696a0] uppercase font-bold block">Semanal</span>
-                                  <span className="text-xs font-bold text-indigo-300">{hours.formattedWeekly}</span>
-                                  {hours.weeklyDeltaText && (
-                                    <span className={`text-[8px] font-bold block mt-0.5 px-1 rounded ${
-                                      hours.weeklyIsOvertime ? 'text-amber-300 bg-amber-500/20' : 'text-indigo-300 bg-indigo-500/20'
-                                    }`}>
-                                      {hours.weeklyDeltaText}
-                                    </span>
-                                  )}
+                                {/* HE Contratual */}
+                                <div className="bg-[#111b21] px-2.5 py-1.5 rounded-xl border border-[#2a3942]/60 text-center min-w-[82px]">
+                                  <span className="text-[9px] text-[#8696a0] uppercase font-bold block">HE Contrat.</span>
+                                  <span className={`text-xs font-bold ${hours.dailyIsOvertime ? 'text-amber-300' : 'text-slate-400'}`}>
+                                    {hours.dailyIsOvertime ? `+${hours.formattedOvertimeDaily}/d` : '0h'}
+                                  </span>
+                                  <span className={`text-[8px] font-bold block mt-0.5 px-1 rounded ${
+                                    hours.monthlyIsOvertime ? 'text-amber-300 bg-amber-500/20' : 'text-slate-400 bg-slate-500/15'
+                                  }`}>
+                                    {hours.monthlyIsOvertime ? `+${hours.formattedMonthlyOvertime}/mês` : 'Sem HE'}
+                                  </span>
                                 </div>
 
-                                {/* Mensal */}
-                                <div className="bg-[#111b21] px-2.5 py-1.5 rounded-xl border border-[#2a3942]/60 text-center min-w-[76px]">
-                                  <span className="text-[9px] text-[#8696a0] uppercase font-bold block">Mensal</span>
-                                  <span className="text-xs font-bold text-amber-300">{hours.formattedMonthly}</span>
-                                  {hours.monthlyDeltaText && (
-                                    <span className={`text-[8px] font-bold block mt-0.5 px-1 rounded ${
-                                      hours.monthlyIsOvertime ? 'text-amber-300 bg-amber-500/20' : 'text-emerald-300 bg-emerald-500/20'
-                                    }`}>
-                                      {hours.monthlyDeltaText}
-                                    </span>
-                                  )}
+                                {/* Total Praticado */}
+                                <div className="bg-[#111b21] px-2.5 py-1.5 rounded-xl border border-[#2a3942]/60 text-center min-w-[78px]">
+                                  <span className="text-[9px] text-[#8696a0] uppercase font-bold block">Total Líq.</span>
+                                  <span className="text-xs font-bold text-indigo-300">{hours.formattedDaily}/d</span>
+                                  <span className="text-[8px] font-bold block mt-0.5 px-1 rounded text-indigo-300 bg-indigo-500/20">
+                                    {hours.formattedMonthly}/mês
+                                  </span>
                                 </div>
                               </div>
 
@@ -2910,16 +3162,128 @@ export default function ChecklistSettings() {
                   );
                 })()}
 
-                {/* Nome */}
+                {/* Nome & Setor Vinculado */}
                 <div>
                   <label className="block text-xs font-medium text-[#8696a0] mb-1">Nome do Cargo *</label>
                   <input
                     type="text"
                     value={editingCargo.name || ''}
                     onChange={e => setEditingCargo(p => ({ ...p, name: e.target.value }))}
-                    placeholder="Ex: Garçom, Cozinheiro, Recepcionista"
+                    placeholder="Ex: Garçom, Cozinheiro, Chapeiro"
                     className="w-full bg-[#111b21] border border-[#2a3942] rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500 transition-all"
                   />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#8696a0] mb-1">Setor Operacional Vinculado</label>
+                  <select
+                    value={editingCargo.sector_id || ''}
+                    onChange={e => setEditingCargo(p => ({ ...p, sector_id: e.target.value || null }))}
+                    className="w-full bg-[#111b21] border border-[#2a3942] rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 transition-all"
+                  >
+                    <option value="">Sem Setor Específico (Geral)</option>
+                    {sectors.map(sec => {
+                      const unit = units.find(u => u.id === sec.unit_id);
+                      return (
+                        <option key={sec.id} value={sec.id}>
+                          🏢 {sec.name}{unit ? ` (${unit.name})` : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                {/* Regime de Escala & Jornada Legal CLT */}
+                <div className="bg-[#111b21]/90 rounded-2xl border border-[#2a3942] p-3.5 space-y-3">
+                  <div>
+                    <label className="block text-xs font-bold text-[#d1d7db] mb-1.5">
+                      Regime de Escala (Padrão 5x2)
+                    </label>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {(['5x2', '6x1', '12x36', 'custom'] as WorkScaleRegime[]).map(reg => {
+                        const currentReg = normalizeScaleRegime(editingCargo.scale_regime);
+                        const isSelected = currentReg === reg;
+                        return (
+                          <button
+                            key={reg}
+                            type="button"
+                            onClick={() => {
+                              const weekly =
+                                editingCargo.legal_weekly_hours && Number(editingCargo.legal_weekly_hours) > 0
+                                  ? Number(editingCargo.legal_weekly_hours)
+                                  : 44;
+                              let nextDays = editingCargo.work_days || ['seg', 'ter', 'qua', 'qui', 'sex'];
+                              if (reg === '5x2' && nextDays.length !== 5) {
+                                nextDays = ['seg', 'ter', 'qua', 'qui', 'sex'];
+                              } else if (reg === '6x1' && nextDays.length < 6) {
+                                nextDays = ['seg', 'ter', 'qua', 'qui', 'sex', 'sab'];
+                              }
+                              setEditingCargo(p => ({
+                                ...p,
+                                scale_regime: reg,
+                                work_days: nextDays,
+                                legal_weekly_hours: weekly,
+                                legal_daily_minutes: computeDefaultLegalDailyMinutes(reg, weekly, nextDays.length)
+                              }));
+                            }}
+                            className={`px-2 py-1.5 rounded-xl text-[11px] font-extrabold border transition-all cursor-pointer ${
+                              isSelected
+                                ? 'bg-indigo-600 border-indigo-500 text-white shadow-sm'
+                                : 'bg-[#202c33] border-[#2a3942] text-[#8696a0] hover:text-white'
+                            }`}
+                          >
+                            {reg === 'custom' ? 'Custom' : reg}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[10px] font-semibold text-[#8696a0] mb-1">
+                        Horas Legais / Semana (CLT)
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="60"
+                        step="1"
+                        value={editingCargo.legal_weekly_hours ?? 44}
+                        onChange={e => {
+                          const weekly = parseFloat(e.target.value) || 44;
+                          const reg = normalizeScaleRegime(editingCargo.scale_regime);
+                          setEditingCargo(p => ({
+                            ...p,
+                            legal_weekly_hours: weekly,
+                            legal_daily_minutes: computeDefaultLegalDailyMinutes(
+                              reg,
+                              weekly,
+                              Array.isArray(p?.work_days) ? p!.work_days!.length : 5
+                            )
+                          }));
+                        }}
+                        className="w-full bg-[#202c33] border border-[#2a3942] rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-semibold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-[#8696a0] mb-1">
+                        Normal Diário (min • {formatDurationMinutes(editingCargo.legal_daily_minutes || 528)})
+                      </label>
+                      <input
+                        type="number"
+                        min="60"
+                        max="900"
+                        step="1"
+                        value={editingCargo.legal_daily_minutes ?? 528}
+                        onChange={e => {
+                          const mins = parseInt(e.target.value) || 528;
+                          setEditingCargo(p => ({ ...p, legal_daily_minutes: mins }));
+                        }}
+                        className="w-full bg-[#202c33] border border-[#2a3942] rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-semibold"
+                      />
+                    </div>
+                  </div>
                 </div>
 
                 {/* Pré-definição de Múltiplos Turnos */}
@@ -3207,57 +3571,47 @@ export default function ChecklistSettings() {
                   </div>
                 </div>
 
-                {/* Banner de Carga Horária & Previsão CLT / Financeira */}
+                {/* Banner de Carga Horária & Previsão CLT / Financeira (Motor HR 5x2) */}
                 {(() => {
                   const hours = calculateCargoHours(editingCargo);
                   return (
                     <div className="bg-[#111b21] border border-[#2a3942] rounded-2xl p-3.5 space-y-3 shadow-md">
-                      <div className="text-[11px] font-bold text-[#d1d7db] flex items-center justify-between border-b border-[#2a3942]/60 pb-2">
-                        <span>Análise CLT & Banco de Horas</span>
-                        <span className="text-[10px] text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">Teto CLT: 44h/sem (220h/mês)</span>
+                      <div className="text-[11px] font-bold text-[#d1d7db] flex items-center justify-between border-b border-[#2a3942]/60 pb-2 gap-2 flex-wrap">
+                        <span>Jornada Legal vs. Hora Extra ({hours.regime})</span>
+                        <span className="text-[10px] text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
+                          CLT: {hours.legalWeeklyHours}h/sem ({hours.monthlyDivisor}h divisor)
+                        </span>
                       </div>
 
                       <div className="grid grid-cols-3 gap-2 text-center">
                         <div className="bg-[#202c33] border border-[#2a3942] rounded-xl p-2">
-                          <span className="text-[9px] text-[#8696a0] font-bold uppercase block">Diária Líq.</span>
-                          <span className="text-xs text-emerald-400 font-extrabold block my-0.5">{hours.formattedDaily}</span>
-                          {hours.dailyDeltaText && (
-                            <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded block ${
-                              hours.dailyIsOvertime 
-                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' 
-                                : 'bg-indigo-500/20 text-indigo-300'
-                            }`}>
-                              {hours.dailyDeltaText}
-                            </span>
-                          )}
+                          <span className="text-[9px] text-[#8696a0] font-bold uppercase block">Normal Legal</span>
+                          <span className="text-xs text-emerald-400 font-extrabold block my-0.5">{hours.formattedNormalDaily}/d</span>
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded block bg-emerald-500/15 text-emerald-300">
+                            {hours.formattedMonthlyNormal}/mês
+                          </span>
                         </div>
 
                         <div className="bg-[#202c33] border border-[#2a3942] rounded-xl p-2">
-                          <span className="text-[9px] text-[#8696a0] font-bold uppercase block">Semanal</span>
-                          <span className="text-xs text-indigo-300 font-extrabold block my-0.5">{hours.formattedWeekly}</span>
-                          {hours.weeklyDeltaText && (
-                            <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded block ${
-                              hours.weeklyIsOvertime 
-                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' 
-                                : 'bg-indigo-500/20 text-indigo-300'
-                            }`}>
-                              {hours.weeklyDeltaText}
-                            </span>
-                          )}
+                          <span className="text-[9px] text-[#8696a0] font-bold uppercase block">HE Contratual</span>
+                          <span className={`text-xs font-extrabold block my-0.5 ${hours.dailyIsOvertime ? 'text-amber-300' : 'text-slate-400'}`}>
+                            {hours.dailyIsOvertime ? `+${hours.formattedOvertimeDaily}/d` : '0h/d'}
+                          </span>
+                          <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded block ${
+                            hours.monthlyIsOvertime
+                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                              : 'bg-slate-500/15 text-slate-400'
+                          }`}>
+                            {hours.monthlyIsOvertime ? `+${hours.formattedMonthlyOvertime}/mês` : 'Sem HE'}
+                          </span>
                         </div>
 
                         <div className="bg-[#202c33] border border-[#2a3942] rounded-xl p-2">
-                          <span className="text-[9px] text-[#8696a0] font-bold uppercase block">Mensal</span>
-                          <span className="text-xs text-amber-300 font-extrabold block my-0.5">{hours.formattedMonthly}</span>
-                          {hours.monthlyDeltaText && (
-                            <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded block ${
-                              hours.monthlyIsOvertime 
-                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' 
-                                : 'bg-emerald-500/20 text-emerald-300'
-                            }`}>
-                              {hours.monthlyDeltaText}
-                            </span>
-                          )}
+                          <span className="text-[9px] text-[#8696a0] font-bold uppercase block">Total Líquido</span>
+                          <span className="text-xs text-indigo-300 font-extrabold block my-0.5">{hours.formattedDaily}/d</span>
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded block bg-indigo-500/20 text-indigo-300">
+                            {hours.formattedMonthly}/mês
+                          </span>
                         </div>
                       </div>
 
@@ -3265,12 +3619,12 @@ export default function ChecklistSettings() {
                       {hours.salary > 0 && (
                         <div className="pt-2 border-t border-[#2a3942]/60 text-xs space-y-1.5">
                           <div className="flex justify-between text-[#8696a0]">
-                            <span>Hora Normal (220h):</span>
+                            <span>Hora Normal ({hours.monthlyDivisor}h):</span>
                             <span className="font-semibold text-white">R$ {hours.hourlyRate.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/h</span>
                           </div>
                           {hours.monthlyOvertimeCost > 0 && (
                             <div className="flex justify-between text-amber-300">
-                              <span>Adicional H.E. (50% CLT):</span>
+                              <span>HE Contratual (+{Math.round((hours.overtimeRateWeekday - 1) * 100)}%):</span>
                               <span className="font-bold">+ R$ {hours.monthlyOvertimeCost.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/mês</span>
                             </div>
                           )}
@@ -3280,7 +3634,7 @@ export default function ChecklistSettings() {
                             title="Clique para entender o cálculo do custo projetado"
                           >
                             <span className="text-emerald-400 flex items-center gap-1 group-hover:text-emerald-300">
-                              Custo Total Salarial <HelpCircle size={10} className="text-[#8696a0] group-hover:text-emerald-400 transition-colors shrink-0" />
+                              Projeção Mensal Total <HelpCircle size={10} className="text-[#8696a0] group-hover:text-emerald-400 transition-colors shrink-0" />
                             </span>
                             <span className="text-emerald-400 group-hover:text-emerald-300">R$ {hours.totalEstimatedSalary.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                           </div>
@@ -3308,14 +3662,12 @@ export default function ChecklistSettings() {
               </div>
             </div>
           )}
+          </div>
         </div>
       )}
-      {/* Modal de Detalhamento do Custo Projetado */}
+      {/* Modal de Detalhamento do Custo Projetado (Motor HR 5x2) */}
       {calculationDetailsCargo && (() => {
         const hours = calculateCargoHours(calculationDetailsCargo);
-        const daysCount = (calculationDetailsCargo.work_days && calculationDetailsCargo.work_days.length > 0) ? calculationDetailsCargo.work_days.length : 5;
-        const cltWeeklyStandardMinutes = 44 * 60;
-        const monthlyDeltaHours = hours.monthlyHours - 220;
 
         return (
           <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
@@ -3326,8 +3678,8 @@ export default function ChecklistSettings() {
                     <Calculator size={18} />
                   </div>
                   <div className="min-w-0">
-                    <h3 className="font-bold text-white text-sm truncate">Memória de Cálculo</h3>
-                    <p className="text-[10px] text-[#8696a0] truncate">Cargo: {calculationDetailsCargo.name}</p>
+                    <h3 className="font-bold text-white text-sm truncate">Memória de Cálculo CLT &amp; HE ({hours.regime})</h3>
+                    <p className="text-[10px] text-[#8696a0] truncate">Cargo: {calculationDetailsCargo.name} • {hours.regimeLabel}</p>
                   </div>
                 </div>
                 <button 
@@ -3339,61 +3691,67 @@ export default function ChecklistSettings() {
               </div>
 
               <div className="space-y-3.5 text-xs">
-                {/* 1. Jornada Diária */}
-                <div className="bg-[#111b21]/60 p-3 rounded-2xl border border-[#2a3942]/40">
-                  <span className="text-[10px] text-[#8696a0] uppercase font-bold tracking-wider block mb-1">1. Jornada Diária</span>
+                {/* 1. Separação Diária: Normal Legal vs. HE Contratual */}
+                <div className="bg-[#111b21]/60 p-3 rounded-2xl border border-[#2a3942]/40 space-y-1.5">
+                  <span className="text-[10px] text-[#8696a0] uppercase font-bold tracking-wider block">1. Separação Diária (Legal vs. Praticada)</span>
                   <div className="flex justify-between font-medium text-[11px] text-white">
-                    <span>Horário da Escala:</span>
-                    <span>{calculationDetailsCargo.start_time} às {calculationDetailsCargo.end_time}</span>
+                    <span>Turno Contratual / Pausas:</span>
+                    <span>{calculationDetailsCargo.start_time?.slice(0, 5)} às {calculationDetailsCargo.end_time?.slice(0, 5)} (-{hours.formattedBreakDaily})</span>
                   </div>
-                  {hours.dailyHours > 0 && (
-                    <div className="mt-1 flex justify-between text-[#8696a0] text-[11px]">
-                      <span>Horas líquidas (descontando pausas):</span>
-                      <span className="text-indigo-400 font-semibold">{hours.formattedDaily} / dia</span>
-                    </div>
-                  )}
+                  <div className="flex justify-between text-[11px] text-[#8696a0]">
+                    <span>Jornada Praticada Líquida:</span>
+                    <span className="text-indigo-300 font-bold">{hours.formattedDaily} / dia</span>
+                  </div>
+                  <div className="flex justify-between text-[11px] text-[#8696a0]">
+                    <span>Jornada Legal Normal ({hours.regime} • {hours.legalWeeklyHours}h/sem):</span>
+                    <span className="text-emerald-400 font-bold">{hours.formattedNormalDaily} / dia</span>
+                  </div>
+                  <div className="flex justify-between text-[11px] border-t border-[#2a3942]/40 pt-1">
+                    <span className="text-amber-300 font-semibold">Hora Extra Contratual Diária:</span>
+                    <span className="text-amber-300 font-extrabold">
+                      {hours.dailyIsOvertime ? `+ ${hours.formattedOvertimeDaily} / dia` : '0h (Sem HE)'}
+                    </span>
+                  </div>
                 </div>
 
-                {/* 2. Jornada Semanal e Mensal */}
-                <div className="bg-[#111b21]/60 p-3 rounded-2xl border border-[#2a3942]/40">
-                  <span className="text-[10px] text-[#8696a0] uppercase font-bold tracking-wider block mb-1">2. Jornada Semanal & Mensal</span>
-                  <div className="space-y-1.5 mt-2 text-[11px]">
-                    <div className="flex justify-between">
-                      <span className="text-[#8696a0]">Semanal:</span>
-                      <span className="text-white font-medium">{hours.formattedWeekly} ({daysCount} dias/semana)</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[#8696a0]">Mensal (Semanal × 4.333 semanas):</span>
-                      <span className="text-white font-medium">{hours.formattedMonthly}</span>
-                    </div>
-                    {monthlyDeltaHours > 0 && (
-                      <div className="flex justify-between text-amber-400 font-semibold border-t border-[#2a3942]/30 pt-1.5 mt-1">
-                        <span>Excedente CLT (Mensal - 220h CLT):</span>
-                        <span>+ {Math.round(monthlyDeltaHours * 100) / 100}h Extras / mês</span>
-                      </div>
-                    )}
+                {/* 2. Projeção Mensal (~4,333 semanas/mês) */}
+                <div className="bg-[#111b21]/60 p-3 rounded-2xl border border-[#2a3942]/40 space-y-1.5">
+                  <span className="text-[10px] text-[#8696a0] uppercase font-bold tracking-wider block">2. Projeção Mensal ({hours.workDaysPerWeek}d/sem • ~{hours.expectedWorkDaysPerMonth.toFixed(2)} dias/mês)</span>
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-[#8696a0]">Horas Normais Trabalhadas / mês:</span>
+                    <span className="text-emerald-300 font-semibold">{hours.formattedMonthlyNormal}</span>
+                  </div>
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-[#8696a0]">Horas Extras Contratuais / mês:</span>
+                    <span className="text-amber-300 font-bold">
+                      {hours.monthlyIsOvertime ? `+ ${hours.formattedMonthlyOvertime}` : '0h'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-[11px] border-t border-[#2a3942]/30 pt-1">
+                    <span className="text-[#8696a0]">Total Líquido Trabalhado / mês:</span>
+                    <span className="text-white font-bold">{hours.formattedMonthly}</span>
                   </div>
                 </div>
 
                 {/* 3. Cálculo de Custo Financeiro */}
                 <div className="bg-[#111b21]/60 p-3 rounded-2xl border border-[#2a3942]/40">
-                  <span className="text-[10px] text-[#8696a0] uppercase font-bold tracking-wider block mb-1">3. Cálculo de Custo Financeiro</span>
+                  <span className="text-[10px] text-[#8696a0] uppercase font-bold tracking-wider block mb-1">3. Projeção Salarial &amp; Custo de HE</span>
                   <div className="space-y-1.5 mt-2 text-[11px]">
                     <div className="flex justify-between">
                       <span className="text-[#8696a0]">Salário Base CLT:</span>
                       <span className="text-white font-semibold">R$ {hours.salary.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[#8696a0]">Valor Hora CLT (Salário ÷ 220h):</span>
+                      <span className="text-[#8696a0]">Valor Hora Normal (÷ {hours.monthlyDivisor}h):</span>
                       <span className="text-white font-medium">R$ {hours.hourlyRate.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/h</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[#8696a0]">Valor Hora Extra CLT (+50%):</span>
-                      <span className="text-amber-400 font-medium">R$ {(hours.hourlyRate * 1.5).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/h</span>
+                      <span className="text-[#8696a0]">Valor Hora Extra (+{Math.round((hours.overtimeRateWeekday - 1) * 100)}%):</span>
+                      <span className="text-amber-400 font-medium">R$ {hours.overtimeHourlyRate.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/h</span>
                     </div>
-                    {monthlyDeltaHours > 0 && (
+                    {hours.monthlyOvertimeCost > 0 && (
                       <div className="flex justify-between text-amber-300 border-t border-[#2a3942]/30 pt-1.5 mt-1">
-                        <span>Custo de H.E. ({Math.round(monthlyDeltaHours * 100) / 100}h × R$ {(hours.hourlyRate * 1.5).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}):</span>
+                        <span>Adicional Mensal de HE ({hours.formattedMonthlyOvertime}):</span>
                         <span className="font-semibold">+ R$ {hours.monthlyOvertimeCost.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                       </div>
                     )}
@@ -3403,8 +3761,8 @@ export default function ChecklistSettings() {
                 {/* Resultado Final */}
                 <div className="bg-emerald-500/5 p-3.5 rounded-2xl border border-emerald-500/20 mt-4 flex items-center justify-between">
                   <div>
-                    <span className="text-[10px] text-emerald-400 font-bold uppercase tracking-wider block">Custo Total Projetado</span>
-                    <span className="text-[10px] text-[#8696a0]">Salário Base + Adicional de H.E.</span>
+                    <span className="text-[10px] text-emerald-400 font-bold uppercase tracking-wider block">Custo Mensal Projetado</span>
+                    <span className="text-[10px] text-[#8696a0]">Salário Base + HE Contratual ({hours.regime})</span>
                   </div>
                   <div className="text-right">
                     <span className="text-lg font-black text-emerald-400">R$ {hours.totalEstimatedSalary.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>

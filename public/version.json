@@ -1,5 +1,5 @@
 {
-  "version": "9.1.0",
-  "buildDate": "2026-12-30T02:15:27.906Z",
-  "summary": "Normalização Automática de Horários 12h → 24h da Maquininha Rede (02:45 → 14:45 em Todos os Cards e Relatórios) & Soma Explícita no Topo dos Cards de Pagamento Dividido / Agrupado (v9.1.0)"
+  "version": "9.1.1",
+  "buildDate": "2026-12-30T18:03:00.534Z",
+  "summary": "Planejamento RH Multi-Empresa, Quadro Operacional com Separação CLT vs. Horas Extras Diárias, Mapa Mental de Vagas Urgentes & Planejador Mensal de Escala 5x2 com Cobertura de Folgas (v9.1.1)"
 }

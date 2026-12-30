@@ -712,6 +712,138 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.1.1',
+    date: '30/12/2026',
+    summary:
+      'Planejamento RH Multi-Empresa, Quadro Operacional com Separação CLT vs. Horas Extras Diárias, Mapa Mental de Vagas Urgentes & Planejador Mensal de Escala 5x2 com Cobertura de Folgas (v9.1.1)',
+    notes: [
+      {
+        id: 'v9-1-1-hr-workforce-roster-clt-vs-daily-overtime',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Planejamento RH, Quadro Operacional & Cálculo CLT vs. Horas Extras Diárias',
+        description:
+          'Novo hub SaaS multi-empresa de Gestão de Quadro Operacional (/checklist/rh) que mapeia todos os postos contratados e vagas em aberto por setor, separando automaticamente a jornada normal legal CLT 5x2 (8h48/dia • 44h/sem) do turno operacional praticado (ex: 11:00–23:00 ou 07:00–18:00), projetando horas extras diárias/mensais, salários-base, encargos e preservando PINs do Totem e acessos de atendimento no Chat.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Checklists Operacionais ➔ RH, Quadro & Escala 5x2 (/checklist/rh)',
+          purpose:
+            'Dar visibilidade financeira e trabalhista exata sobre o quadro real versus o quadro meta da operação, separando horas normais CLT de horas extras diárias praticadas sem perder PINs do Totem nem logins existentes.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Checklists Operacionais',
+            '2. Clique em "RH, Quadro & Escala 5x2" (/checklist/rh)',
+            '3. Acesse a Aba "1. Quadro, Jornadas & Salários" para visualizar postos contratados, vagas, PINs, salários e projeção de horas extras'
+          ],
+          howToTest: [
+            '1. No menu lateral esquerdo, expanda "Checklists Operacionais" e clique em "RH, Quadro & Escala 5x2".',
+            '2. Na aba "1. Quadro, Jornadas & Salários", confira os cards superiores de Contratados vs. Meta, Folha Base e Projeção de Horas Extras.',
+            '3. Inspecione qualquer posto da lista (ou clique em "+ Novo Posto / Vaga") para ver o comparativo automático entre a jornada legal CLT (8h48/dia) e o horário praticado, além da revelação segura do PIN do Totem.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Menu Lateral ➔ Checklists Operacionais ➔ RH, Quadro & Escala 5x2 (/checklist/rh)',
+            contextElements: ['📊 Dashboard Geral', '📜 Modelos & Rotinas', '1. Quadro, Jornadas & Salários', '📱 Totem Cozinha (PWA)'],
+            targetButtonLabel: '📅 RH, Quadro & Escala 5x2 👆 Clique Aqui',
+            targetButtonPosition:
+              'Submenu de Checklists Operacionais na barra lateral esquerda (abaixo de Modelos & Rotinas) e Aba 1 do painel',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Quadro Operacional & RH',
+            route: '/checklist/rh'
+          }
+        }
+      },
+      {
+        id: 'v9-1-1-hr-mindmap-urgent-vacancies-and-saas-simulator',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Mapa Mental Operacional, Vagas Urgentes em Aberto & Simulador SaaS de Equipe',
+        description:
+          'Diagnóstico visual por setor (ex: Salão, Bar, Cozinha) que cruza o horário de funcionamento da casa com a capacidade real em regime 5x2, alerta janelas descobertas, destaca vagas urgentes em aberto já vinculadas aos checklists operacionais do cargo e oferece um Simulador SaaS interativo para dimensionar a equipe ideal antes de contratar.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'RH, Quadro & Escala 5x2 ➔ Aba 2: Mapa Mental & Contratações (/checklist/rh?tab=mapa)',
+          purpose:
+            'Identificar gargalos de cobertura por setor e janelas de horário descobertas na transição para escala 5x2, permitindo abrir e preencher vagas urgentes já conectadas às rotinas operacionais de cada função.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Checklists Operacionais ➔ RH, Quadro & Escala 5x2',
+            '2. Na barra de abas superior do painel, clique em "2. Mapa Mental & Contratações" (/checklist/rh?tab=mapa)',
+            '3. Explore a árvore visual por setor, os cards de Vagas Urgentes em Aberto e o Simulador SaaS de Dimensionamento'
+          ],
+          howToTest: [
+            '1. Acesse RH, Quadro & Escala 5x2 e clique na aba "2. Mapa Mental & Contratações".',
+            '2. Verifique o diagnóstico de sustentabilidade 5x2 de cada setor (Salão, Bar, Cozinha) e os alertas de janelas sem cobertura.',
+            '3. Confira as vagas urgentes em aberto com a contagem de tarefas/checklists vinculados ao cargo e teste o botão "Efetivar Contratação" ou o Simulador SaaS.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: RH, Quadro & Escala 5x2 (/checklist/rh?tab=mapa) ➔ Barra de Abas',
+            contextElements: ['📅 RH, Quadro & Escala 5x2', '1. Quadro, Jornadas & Salários', '3. Estrutura & Escala Mensal 5x2'],
+            targetButtonLabel: '2. Mapa Mental & Contratações 👆 Clique Aqui',
+            targetButtonPosition:
+              'Segunda aba no topo do painel RH, Quadro & Escala 5x2 (com contador de Vagas em Aberto)',
+            visualPreviewVariant: 'hub-labels-crm'
+          },
+          quickAction: {
+            label: 'Abrir Mapa Mental & Vagas',
+            route: '/checklist/rh?tab=mapa'
+          }
+        }
+      },
+      {
+        id: 'v9-1-1-hr-monthly-5x2-schedule-planner-and-offday-relief',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Estrutura & Planejador Mensal de Escala 5x2 com Cobertura de Folgas (Quem Cobre Quem)',
+        description:
+          'Matriz mensal destravada por competência (ano/mês) para distribuição de dias trabalhados e 2 folgas semanais na escala 5x2: permite simular sugestões automáticas equilibradas em memória sem gravar no banco até o gestor salvar, audita alertas de dias seguidos acima do limite legal e sugere candidatos do mesmo setor para cobrir cada folga ("Quem compensa / cobre esta folga?").',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'RH, Quadro & Escala 5x2 ➔ Aba 3: Estrutura & Escala Mensal 5x2 (/checklist/rh?tab=escala)',
+          purpose:
+            'Planejar e simular a escala mensal 5x2 com visão diária de cobertura por setor e definição explícita de quem cobre a folga de cada colaborador, mantendo a estrutura limpa e destravada até a aprovação oficial.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Checklists Operacionais ➔ RH, Quadro & Escala 5x2',
+            '2. Na barra de abas superior do painel, clique em "3. Estrutura & Escala Mensal 5x2" (/checklist/rh?tab=escala)',
+            '3. Clique em "Simular Sugestão 5x2" ou clique em qualquer célula dia × colaborador para definir Folga/Trabalho e quem cobre a folga'
+          ],
+          howToTest: [
+            '1. Abra a aba "3. Estrutura & Escala Mensal 5x2" (/checklist/rh?tab=escala) e confirme que o mês inicia como Estrutura Limpa (Não Travada).',
+            '2. Clique em "Simular Sugestão 5x2" para gerar uma distribuição automática em memória.',
+            '3. Clique em um dia de folga de qualquer colaborador para abrir o inspetor lateral e selecionar o colega sugerido em "Quem compensa / cobre esta folga?".'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: RH, Quadro & Escala 5x2 (/checklist/rh?tab=escala) ➔ Matriz Mensal 5x2',
+            contextElements: ['📅 RH, Quadro & Escala 5x2', '1. Quadro, Jornadas & Salários', '2. Mapa Mental & Contratações', '✨ Simular Sugestão 5x2'],
+            targetButtonLabel: '3. Estrutura & Escala Mensal 5x2 👆 Clique Aqui',
+            targetButtonPosition:
+              'Terceira aba no topo do painel RH, Quadro & Escala 5x2 (ao lado de Mapa Mental & Contratações)',
+            visualPreviewVariant: 'hub-business-profile'
+          },
+          quickAction: {
+            label: 'Abrir Escala Mensal 5x2',
+            route: '/checklist/rh?tab=escala'
+          }
+        }
+      },
+      {
+        id: 'v9-1-1-improvement-cargo-checklists-regimes-and-one-click-import',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Vínculo de Checklists por Cargo em Vagas Abertas, Regimes 5x2/6x1/12x36 Unificados & Importação em 1 Clique',
+        description:
+          'Permite vincular rotinas diretamente a cargos (`cargo_ids`) no Construtor de Rotinas (/checklist/builder) para que novas contratações herdem automaticamente suas tarefas ao assumir a vaga, unifica o motor de cálculo de regimes 5x2, 6x1 e 12x36 em Configurações de Checklists (/checklist/settings) e adiciona importação em 1 clique de colaboradores existentes preservando integralmente PINs do Totem e acessos do Chat.'
+      }
+    ]
+  },
+  {
     version: '9.1.0',
     date: '29/12/2026',
     summary:

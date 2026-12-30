@@ -92,6 +92,7 @@ const ChecklistDashboard = lazyWithRetry(() => import('./pages/checklist/Checkli
 const ChecklistBuilder = lazyWithRetry(() => import('./pages/checklist/ChecklistBuilder'));
 const ChecklistTablet = lazyWithRetry(() => import('./pages/checklist/ChecklistTablet'));
 const ChecklistSettings = lazyWithRetry(() => import('./pages/checklist/ChecklistSettings'));
+const ChecklistHrPlanner = lazyWithRetry(() => import('./pages/checklist/ChecklistHrPlanner'));
 const InstanceManagerStandalone = lazyWithRetry(() => import('./pages/InstanceManagerStandalone'));
 const ConnectInstanceStandalone = lazyWithRetry(() => import('./pages/ConnectInstanceStandalone'));
 const VoucherDashboard = lazyWithRetry(() => import('./pages/voucher/VoucherDashboard'));
@@ -232,6 +233,8 @@ export default function App() {
             {/* Rotas Nativas do Módulo de Checklists Operacionais (Tema Administrativo) */}
             <Route path="/checklist/dashboard" element={<ErrorBoundary><ChecklistDashboard /></ErrorBoundary>} />
             <Route path="/checklist/builder" element={<ErrorBoundary><ChecklistBuilder /></ErrorBoundary>} />
+            <Route path="/checklist/rh" element={<ErrorBoundary><ChecklistHrPlanner /></ErrorBoundary>} />
+            <Route path="/checklist/escala" element={<ErrorBoundary><ChecklistHrPlanner /></ErrorBoundary>} />
             <Route path="/checklist/settings" element={<ErrorBoundary><ChecklistSettings /></ErrorBoundary>} />
 
             {/* Módulo de Vouchers Digitais Corporativos */}

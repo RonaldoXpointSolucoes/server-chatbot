@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useOutletContext } from 'react-router-dom';
-import { supabase } from '../../services/supabase';
+import { supabase, masterSupabase } from '../../services/supabase';
 import { useDevStore } from '../../store/devStore';
 import { useChatStore } from '../../store/chatStore';
 import { GoogleGenerativeAI } from '@google/generative-ai';
@@ -73,6 +73,7 @@ interface Checklist {
   weight: number;
   is_active: boolean;
   items_count?: number;
+  cargo_ids?: string[];
   responsible_ids?: string[];
 }
 
@@ -532,16 +533,25 @@ export default function ChecklistBuilder() {
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [showTemplateSelector, setShowTemplateSelector] = useState(false);
 
-  // Seleção e vinculação exclusiva por Cargo
+  // Seleção e vinculação por Cargo (suporta cargos em Vaga em Aberto sem colaboradores contratados)
   const [modalSelectedCargoIds, setModalSelectedCargoIds] = useState<string[]>([]);
+
+  const resolveChecklistCargoIds = (
+    chk: Partial<Checklist> | null | undefined,
+    usersList: any[] = users
+  ): string[] => {
+    if (!chk) return [];
+    const explicit = Array.isArray(chk.cargo_ids) ? chk.cargo_ids.filter(Boolean) : [];
+    const respIds = Array.isArray(chk.responsible_ids) ? chk.responsible_ids : [];
+    const derivedFromUsers = usersList
+      .filter(u => respIds.includes(u.id) && u.cargo_id)
+      .map(u => String(u.cargo_id));
+    return Array.from(new Set([...explicit, ...derivedFromUsers]));
+  };
 
   useEffect(() => {
     if (editingChecklist) {
-      const respIds = editingChecklist.responsible_ids || [];
-      const derived = Array.from(new Set(
-        users.filter(u => respIds.includes(u.id)).map(u => u.cargo_id).filter(Boolean)
-      )) as string[];
-      setModalSelectedCargoIds(derived);
+      setModalSelectedCargoIds(resolveChecklistCargoIds(editingChecklist, users));
     } else {
       setModalSelectedCargoIds([]);
     }
@@ -558,7 +568,7 @@ export default function ChecklistBuilder() {
     setEditingChecklist(prev => {
       const current = prev?.responsible_ids || [];
       const merged = Array.from(new Set([...current, ...cargoUsers]));
-      return { ...prev, responsible_ids: merged };
+      return { ...prev, cargo_ids: newCargoIds, responsible_ids: merged };
     });
   };
 
@@ -566,13 +576,14 @@ export default function ChecklistBuilder() {
     const newCargoIds = modalSelectedCargoIds.filter(id => id !== cargoId);
     setModalSelectedCargoIds(newCargoIds);
 
-    const remainingCargoUsers = users
-      .filter(u => u.cargo_id && newCargoIds.includes(u.cargo_id))
-      .map(u => u.id);
+    const removedCargoUserIds = new Set(
+      users.filter(u => u.cargo_id === cargoId).map(u => u.id)
+    );
 
     setEditingChecklist(prev => ({
       ...prev,
-      responsible_ids: remainingCargoUsers
+      cargo_ids: newCargoIds,
+      responsible_ids: (prev?.responsible_ids || []).filter(id => !removedCargoUserIds.has(id))
     }));
   };
 
@@ -760,12 +771,12 @@ export default function ChecklistBuilder() {
     try {
       // Executar todas as requisições principais de forma concorrente em paralelo (Promise.all)
       const [secRes, uniRes, usersRes, checklistsRes, cargosRes] = await Promise.all([
-        supabase.from('sectors').select('id, name, unit_id').eq('tenant_id', tenantId),
-        supabase.from('units').select('id, name').eq('tenant_id', tenantId),
-        supabase.from('v_checklist_operators').select('id, name, role, cargo_id').eq('tenant_id', tenantId).eq('is_active', true),
+        masterSupabase.from('sectors').select('id, name, unit_id').eq('tenant_id', tenantId),
+        masterSupabase.from('units').select('id, name').eq('tenant_id', tenantId),
+        masterSupabase.from('users_profiles').select('id, name, role, cargo_id, is_active').eq('tenant_id', tenantId).eq('is_active', true),
         // Faz o join leve para obter os IDs dos itens e contar a quantidade sem N+1 HTTP queries!
-        supabase.from('checklists').select('*, checklist_items(id)').eq('tenant_id', tenantId).order('created_at', { ascending: false }),
-        supabase.from('cargos').select('*').eq('tenant_id', tenantId)
+        masterSupabase.from('checklists').select('*, checklist_items(id)').eq('tenant_id', tenantId).order('created_at', { ascending: false }),
+        masterSupabase.from('cargos').select('*').eq('tenant_id', tenantId)
       ]);
 
       if (secRes.error) throw secRes.error;
@@ -776,7 +787,9 @@ export default function ChecklistBuilder() {
 
       const secData = secRes.data || [];
       const uniData = uniRes.data || [];
-      const usersData = usersRes.data || [];
+      const usersData = (usersRes.data || []).filter(
+        (u: any) => !/^equipe\s+geral/i.test(String(u.name || '').trim())
+      );
       const checklistsData = checklistsRes.data || [];
       const cargosData = cargosRes.data || [];
 
@@ -785,11 +798,13 @@ export default function ChecklistBuilder() {
       setUsers(usersData);
       setCargos(cargosData);
 
-      // Calcular contagem de itens em memória local para evitar N+1 HTTP queries
+      // Calcular contagem de itens em memória local e normalizar cargo_ids + responsible_ids
       const checklistsWithCounts = checklistsData.map((chk: any) => {
         const items = chk.checklist_items || [];
         return {
           ...chk,
+          cargo_ids: Array.isArray(chk.cargo_ids) ? chk.cargo_ids.filter(Boolean) : [],
+          responsible_ids: Array.isArray(chk.responsible_ids) ? chk.responsible_ids.filter(Boolean) : [],
           items_count: items.length
         };
       });
@@ -847,12 +862,13 @@ export default function ChecklistBuilder() {
   };
 
   const handleEditChecklist = (chk: Checklist) => {
-    setEditingChecklist(chk);
-    const respIds = chk.responsible_ids || [];
-    const derived = Array.from(new Set(
-      users.filter(u => respIds.includes(u.id)).map(u => u.cargo_id).filter(Boolean)
-    )) as string[];
-    setModalSelectedCargoIds(derived);
+    const initialCargoIds = resolveChecklistCargoIds(chk, users);
+    setModalSelectedCargoIds(initialCargoIds);
+    setEditingChecklist({
+      ...chk,
+      cargo_ids: initialCargoIds,
+      responsible_ids: chk.responsible_ids || []
+    });
     loadChecklistItemsAndSchedules(chk.id);
   };
 
@@ -868,6 +884,7 @@ export default function ChecklistBuilder() {
       max_time_lag_minutes: 60,
       weight: 1,
       is_active: true,
+      cargo_ids: [],
       responsible_ids: []
     });
     setChecklistItems([]);
@@ -911,6 +928,7 @@ export default function ChecklistBuilder() {
       max_time_lag_minutes: 60,
       weight: 1,
       is_active: true,
+      cargo_ids: [],
       responsible_ids: []
     });
 
@@ -1112,6 +1130,7 @@ export default function ChecklistBuilder() {
       max_time_lag_minutes: prev?.max_time_lag_minutes || 60,
       weight: prev?.weight || 1,
       is_active: prev?.is_active ?? true,
+      cargo_ids: prev?.cargo_ids || modalSelectedCargoIds || [],
       responsible_ids: prev?.responsible_ids || []
     }));
 
@@ -1261,6 +1280,14 @@ export default function ChecklistBuilder() {
 
     setSaving(true);
     try {
+      const finalCargoIds = Array.from(new Set(modalSelectedCargoIds.filter(Boolean)));
+      const cargoLinkedUserIds = users
+        .filter(u => u.cargo_id && finalCargoIds.includes(u.cargo_id))
+        .map(u => u.id);
+      const finalResponsibleIds = Array.from(
+        new Set([...(editingChecklist.responsible_ids || []), ...cargoLinkedUserIds])
+      );
+
       const checklistPayload = {
         tenant_id: tenantId,
         sector_id: editingChecklist.sector_id,
@@ -1274,7 +1301,8 @@ export default function ChecklistBuilder() {
         max_time_lag_minutes: editingChecklist.max_time_lag_minutes || 60,
         is_active: editingChecklist.is_active ?? true,
         weight: editingChecklist.weight || 1,
-        responsible_ids: editingChecklist.responsible_ids || []
+        cargo_ids: finalCargoIds,
+        responsible_ids: finalResponsibleIds
       };
 
       let finalChecklistId = editingChecklist.id;
@@ -1458,55 +1486,88 @@ export default function ChecklistBuilder() {
 
   const getChecklistCargosAndUsers = (chk: Checklist) => {
     const respIds = chk.responsible_ids || [];
-    const assignedUsers = users.filter(u => respIds.includes(u.id));
-    
-    // Obter cargos únicos dos colaboradores associados
-    const userCargoIds = assignedUsers.map(u => u.cargo_id).filter(Boolean) as string[];
-    const uniqueCargoIds = Array.from(new Set(userCargoIds));
+    const explicitCargoIds = Array.isArray(chk.cargo_ids) ? chk.cargo_ids.filter(Boolean) : [];
+    const directUsers = users.filter(u => respIds.includes(u.id));
+
+    // Combinar cargos explícitos (incluindo vagas em aberto sem colaborador) + cargos derivados de responsible_ids
+    const userCargoIds = directUsers.map(u => u.cargo_id).filter(Boolean) as string[];
+    const uniqueCargoIds = Array.from(new Set([...explicitCargoIds, ...userCargoIds]));
     const assignedCargos = cargos.filter(c => uniqueCargoIds.includes(c.id));
+
+    // Incluir também colaboradores ativos que pertencem aos cargos explicitamente vinculados
+    const cargoBoundUsers = users.filter(u => u.cargo_id && explicitCargoIds.includes(u.cargo_id));
+    const assignedUsers = Array.from(
+      new Map([...directUsers, ...cargoBoundUsers].map(u => [u.id, u])).values()
+    );
+    const openVacancyCargos = assignedCargos.filter(
+      c => !users.some(u => u.cargo_id === c.id)
+    );
 
     return {
       assignedUsers,
       assignedCargos,
-      totalAssigned: respIds.length
+      openVacancyCargos,
+      totalAssigned: assignedUsers.length
     };
   };
 
   const handleToggleCargoResponsibles = async (chk: Checklist, cargoId: string) => {
     const cargoUsers = users.filter(u => u.cargo_id === cargoId).map(u => u.id);
-    if (cargoUsers.length === 0) {
-      showToast('error', 'Nenhum colaborador associado a este cargo no momento.');
-      return;
-    }
+    const currentRespIds = chk.responsible_ids || [];
+    const currentCargoIds = resolveChecklistCargoIds(chk, users);
 
-    const currentIds = chk.responsible_ids || [];
-    const allSelected = cargoUsers.every(id => currentIds.includes(id));
-    
-    let newIds: string[];
-    if (allSelected) {
-      newIds = currentIds.filter(id => !cargoUsers.includes(id));
+    const explicitLinked = (chk.cargo_ids || []).includes(cargoId);
+    const allUsersSelected = cargoUsers.length > 0 && cargoUsers.every(id => currentRespIds.includes(id));
+    const isCargoSelected = explicitLinked || allUsersSelected;
+
+    let newCargoIds: string[];
+    let newRespIds: string[];
+
+    if (isCargoSelected) {
+      newCargoIds = currentCargoIds.filter(id => id !== cargoId);
+      newRespIds = currentRespIds.filter(id => !cargoUsers.includes(id));
     } else {
-      newIds = Array.from(new Set([...currentIds, ...cargoUsers]));
+      newCargoIds = Array.from(new Set([...currentCargoIds, cargoId]));
+      newRespIds = Array.from(new Set([...currentRespIds, ...cargoUsers]));
     }
 
-    setChecklists(prev => 
-      prev.map(c => c.id === chk.id ? { ...c, responsible_ids: newIds } : c)
+    setChecklists(prev =>
+      prev.map(c =>
+        c.id === chk.id ? { ...c, cargo_ids: newCargoIds, responsible_ids: newRespIds } : c
+      )
     );
 
     try {
-      const { error } = await supabase
+      const { error } = await masterSupabase
         .from('checklists')
-        .update({ responsible_ids: newIds })
-        .eq('id', chk.id);
-      
+        .update({ cargo_ids: newCargoIds, responsible_ids: newRespIds })
+        .eq('id', chk.id)
+        .eq('tenant_id', tenantId);
+
       if (error) throw error;
       const cargoObj = cargos.find(c => c.id === cargoId);
-      showToast('success', `${allSelected ? 'Removidos' : 'Atribuídos'} colaboradores do cargo "${cargoObj?.name || 'Cargo'}"!`);
+      if (isCargoSelected) {
+        showToast('success', `Cargo "${cargoObj?.name || 'Cargo'}" desvinculado do checklist.`);
+      } else if (cargoUsers.length === 0) {
+        showToast(
+          'success',
+          `Cargo "${cargoObj?.name || 'Cargo'}" (Vaga em Aberto) vinculado ao checklist!`
+        );
+      } else {
+        showToast(
+          'success',
+          `Cargo "${cargoObj?.name || 'Cargo'}" e ${cargoUsers.length} colaborador(es) vinculados!`
+        );
+      }
     } catch (err: any) {
       console.error(err);
-      showToast('error', `Falha ao atualizar: ${err.message}`);
-      setChecklists(prev => 
-        prev.map(c => c.id === chk.id ? { ...c, responsible_ids: currentIds } : c)
+      showToast('error', `Falha ao atualizar cargo do checklist: ${err.message}`);
+      setChecklists(prev =>
+        prev.map(c =>
+          c.id === chk.id
+            ? { ...c, cargo_ids: chk.cargo_ids || [], responsible_ids: currentRespIds }
+            : c
+        )
       );
     }
   };
@@ -1591,6 +1652,7 @@ export default function ChecklistBuilder() {
         category: chk.category || 'Higiene',
         sector_id: chk.sector_id || null,
         tags: chk.tags || [],
+        cargo_ids: resolveChecklistCargoIds(chk, users),
         responsible_ids: chk.responsible_ids || [],
         use_unit_schedule_rules: chk.use_unit_schedule_rules ?? true,
         min_time_lead_minutes: chk.min_time_lead_minutes || 60,
@@ -3338,20 +3400,30 @@ export default function ChecklistBuilder() {
               // 3. Filtro por Setor
               if (checklistsSectorFilter !== 'all' && chk.sector_id !== checklistsSectorFilter) return false;
 
-              // 4. Filtro por Cargo
+              // 4. Filtro por Cargo (suporta cargos em Vaga em Aberto via cargo_ids + compatibilidade com responsible_ids)
               if (checklistsCargoFilter !== 'all') {
+                const directCargoIds = Array.isArray(chk.cargo_ids) ? chk.cargo_ids : [];
+                const hasDirectCargo = directCargoIds.includes(checklistsCargoFilter);
                 const usersWithCargo = users.filter(u => u.cargo_id === checklistsCargoFilter).map(u => u.id);
                 const hasResponsibleWithCargo = (chk.responsible_ids || []).some(id => usersWithCargo.includes(id));
+                const hasExplicitAssignees = directCargoIds.length > 0 || (chk.responsible_ids || []).length > 0;
                 const selectedCargoObj = cargos.find(c => c.id === checklistsCargoFilter);
-                const matchCargoSector = selectedCargoObj?.sector_id && chk.sector_id === selectedCargoObj.sector_id;
+                const matchCargoSectorFallback =
+                  !hasExplicitAssignees &&
+                  Boolean(selectedCargoObj?.sector_id) &&
+                  chk.sector_id === selectedCargoObj.sector_id;
 
-                if (!hasResponsibleWithCargo && !matchCargoSector) return false;
+                if (!hasDirectCargo && !hasResponsibleWithCargo && !matchCargoSectorFallback) return false;
               }
 
-              // 5. Filtro por Colaborador
+              // 5. Filtro por Colaborador (direto em responsible_ids ou herdado via cargo_ids)
               if (checklistsCollaboratorFilter !== 'all') {
+                const collab = users.find(u => u.id === checklistsCollaboratorFilter);
                 const hasCollaborator = (chk.responsible_ids || []).includes(checklistsCollaboratorFilter);
-                if (!hasCollaborator) return false;
+                const hasInheritedCargo = Boolean(
+                  collab?.cargo_id && Array.isArray(chk.cargo_ids) && chk.cargo_ids.includes(collab.cargo_id)
+                );
+                if (!hasCollaborator && !hasInheritedCargo) return false;
               }
 
               return true;
@@ -3462,7 +3534,9 @@ export default function ChecklistBuilder() {
                                 <span className="truncate">
                                   {assignedUsers.length > 0 
                                     ? assignedUsers.map(u => u.name).join(', ') 
-                                    : <span className="text-[#8696a0]/60 italic text-[10px]">Sem operador</span>}
+                                    : assignedCargos.length > 0
+                                      ? <span className="text-amber-300/90 font-semibold text-[10px]">Vaga em Aberto (0 contratados)</span>
+                                      : <span className="text-[#8696a0]/60 italic text-[10px]">Sem operador</span>}
                                 </span>
                               </div>
                               <div className="flex items-center -space-x-1 shrink-0">
@@ -3612,8 +3686,10 @@ export default function ChecklistBuilder() {
                                     .filter(c => c.name.toLowerCase().includes(cardResponsiblesSearchQuery.toLowerCase()))
                                     .map(cargo => {
                                       const cargoUsers = users.filter(u => u.cargo_id === cargo.id);
-                                      const isAllSelected = cargoUsers.length > 0 && cargoUsers.every(u => (chk.responsible_ids || []).includes(u.id));
-                                      const isPartiallySelected = cargoUsers.some(u => (chk.responsible_ids || []).includes(u.id));
+                                      const explicitLinked = (chk.cargo_ids || []).includes(cargo.id);
+                                      const allUsersSelected = cargoUsers.length > 0 && cargoUsers.every(u => (chk.responsible_ids || []).includes(u.id));
+                                      const isAllSelected = explicitLinked || allUsersSelected;
+                                      const isPartiallySelected = !isAllSelected && cargoUsers.some(u => (chk.responsible_ids || []).includes(u.id));
 
                                       return (
                                         <div 
@@ -3651,7 +3727,7 @@ export default function ChecklistBuilder() {
                                                 <span 
                                                   key={u.id}
                                                   className={`px-1.5 py-0.2 rounded font-semibold ${
-                                                    (chk.responsible_ids || []).includes(u.id)
+                                                    (chk.responsible_ids || []).includes(u.id) || explicitLinked
                                                       ? 'bg-indigo-500/20 text-indigo-300'
                                                       : 'bg-[#202c33] text-slate-400'
                                                   }`}
@@ -3660,7 +3736,7 @@ export default function ChecklistBuilder() {
                                                 </span>
                                               ))
                                             ) : (
-                                              <span className="italic text-[#8696a0]/60">Nenhum operador atribuído</span>
+                                              <span className="italic text-amber-300/80">Vaga em Aberto (0 contratados)</span>
                                             )}
                                           </div>
                                         </div>
@@ -3818,7 +3894,9 @@ export default function ChecklistBuilder() {
                                 <span className="text-[11px] text-[#d1d7db] truncate font-medium">
                                   {assignedUsers.length > 0
                                     ? assignedUsers.map(u => u.name).join(', ')
-                                    : <span className="text-[#8696a0]/60 italic text-[10px]">Sem operador associado</span>}
+                                    : assignedCargos.length > 0
+                                      ? <span className="text-amber-300/90 font-semibold text-[10px]">Vaga em Aberto (aguardando contratação)</span>
+                                      : <span className="text-[#8696a0]/60 italic text-[10px]">Sem operador associado</span>}
                                 </span>
                               </div>
 
@@ -3934,8 +4012,10 @@ export default function ChecklistBuilder() {
                                     .filter(c => c.name.toLowerCase().includes(cardResponsiblesSearchQuery.toLowerCase()))
                                     .map(cargo => {
                                       const cargoUsers = users.filter(u => u.cargo_id === cargo.id);
-                                      const isAllSelected = cargoUsers.length > 0 && cargoUsers.every(u => (chk.responsible_ids || []).includes(u.id));
-                                      const isPartiallySelected = cargoUsers.some(u => (chk.responsible_ids || []).includes(u.id));
+                                      const explicitLinked = (chk.cargo_ids || []).includes(cargo.id);
+                                      const allUsersSelected = cargoUsers.length > 0 && cargoUsers.every(u => (chk.responsible_ids || []).includes(u.id));
+                                      const isAllSelected = explicitLinked || allUsersSelected;
+                                      const isPartiallySelected = !isAllSelected && cargoUsers.some(u => (chk.responsible_ids || []).includes(u.id));
 
                                       return (
                                         <div 
@@ -3973,7 +4053,7 @@ export default function ChecklistBuilder() {
                                                 <span 
                                                   key={u.id}
                                                   className={`px-1.5 py-0.2 rounded font-semibold ${
-                                                    (chk.responsible_ids || []).includes(u.id)
+                                                    (chk.responsible_ids || []).includes(u.id) || explicitLinked
                                                       ? 'bg-indigo-500/20 text-indigo-300'
                                                       : 'bg-[#202c33] text-slate-400'
                                                   }`}
@@ -3982,7 +4062,7 @@ export default function ChecklistBuilder() {
                                                 </span>
                                               ))
                                             ) : (
-                                              <span className="italic text-[#8696a0]/60">Nenhum operador atribuído</span>
+                                              <span className="italic text-amber-300/80">Vaga em Aberto (0 contratados)</span>
                                             )}
                                           </div>
                                         </div>
@@ -4278,11 +4358,22 @@ export default function ChecklistBuilder() {
                           <option value="" disabled>+ Selecionar Cargo Responsável...</option>
                           {cargos
                             .filter(cargo => !modalSelectedCargoIds.includes(cargo.id))
+                            .sort((a, b) => {
+                              const aSameSec = editingChecklist.sector_id && a.sector_id === editingChecklist.sector_id ? 0 : 1;
+                              const bSameSec = editingChecklist.sector_id && b.sector_id === editingChecklist.sector_id ? 0 : 1;
+                              if (aSameSec !== bSameSec) return aSameSec - bSameSec;
+                              return String(a.name || '').localeCompare(String(b.name || ''));
+                            })
                             .map(cargo => {
                               const count = users.filter(u => u.cargo_id === cargo.id).length;
+                              const cargoSector = cargo.sector_id ? sectors.find(s => s.id === cargo.sector_id) : null;
+                              const sectorPrefix = cargoSector ? `[${cargoSector.name}] ` : '';
+                              const countLabel = count > 0
+                                ? `${count} colaborador${count !== 1 ? 'es' : ''}`
+                                : 'Vaga em Aberto / 0 contratados';
                               return (
                                 <option key={cargo.id} value={cargo.id}>
-                                  💼 {cargo.name} ({count} colaborador{count !== 1 ? 'es' : ''})
+                                  💼 {sectorPrefix}{cargo.name} ({countLabel})
                                 </option>
                               );
                             })}
@@ -4314,7 +4405,9 @@ export default function ChecklistBuilder() {
                               <div className="flex flex-col">
                                 <span className="font-bold text-white text-xs">{cargo.name}</span>
                                 <span className="text-[9px] text-amber-300/80 font-normal">
-                                  {count} colaborador{count !== 1 ? 'es associados' : ' associado'}
+                                  {count > 0
+                                    ? `${count} colaborador${count !== 1 ? 'es associados' : ' associado'}`
+                                    : 'Vaga em Aberto (vínculo salvo no cargo)'}
                                 </span>
                               </div>
                               <button
@@ -4380,12 +4473,12 @@ export default function ChecklistBuilder() {
                           })}
                         </div>
                       ) : modalSelectedCargoIds.length > 0 ? (
-                        <div className="p-3 bg-[#111b21] border border-[#2a3942] rounded-xl text-center">
-                          <p className="text-xs text-[#8696a0]">
-                            ℹ️ Nenhum colaborador associado a este cargo no momento.
+                        <div className="p-3 bg-amber-500/5 border border-amber-500/20 rounded-xl text-center">
+                          <p className="text-xs text-amber-300 font-semibold">
+                            📌 Rotina vinculada oficialmente ao(s) cargo(s) em Vaga em Aberto (`cargo_ids`).
                           </p>
-                          <p className="text-[10px] text-[#8696a0]/70 mt-0.5">
-                            Assim que você cadastrar ou associar um colaborador a este cargo em <b>Configurações &gt; Colaboradores</b>, este checklist será liberado para ele automaticamente.
+                          <p className="text-[10px] text-[#8696a0] mt-0.5">
+                            Mesmo com 0 colaboradores contratados hoje, o vínculo com o cargo já está salvo. Assim que o colaborador for contratado em <b>Planejamento RH &amp; Escala 5x2</b> ou <b>Configurações</b>, ele herdará este checklist automaticamente.
                           </p>
                         </div>
                       ) : (

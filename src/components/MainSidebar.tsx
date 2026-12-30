@@ -165,6 +165,17 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
     });
   };
 
+  useEffect(() => {
+    if (location.pathname.startsWith('/checklist/')) {
+      setExpandedSections(prev => {
+        if (prev.checklists) return prev;
+        const next = { ...prev, checklists: true };
+        localStorage.setItem('sidebar_expanded_sections_v2', JSON.stringify(next));
+        return next;
+      });
+    }
+  }, [location.pathname]);
+
   const handleLogout = (e?: React.MouseEvent) => {
     if (e && typeof e.stopPropagation === 'function') {
       e.stopPropagation();
@@ -1692,7 +1703,14 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               title="Modelos & Rotinas" 
               isSub
               onClick={() => navigate('/checklist/builder')}
-              isActive={window.location.pathname === '/checklist/builder'}
+              isActive={location.pathname === '/checklist/builder'}
+            />
+            <NavItem 
+              icon={<CalendarDays size={16} className="text-emerald-400" />} 
+              title="RH, Quadro & Escala 5x2" 
+              isSub
+              onClick={() => navigate('/checklist/rh')}
+              isActive={location.pathname === '/checklist/rh' || location.pathname === '/checklist/escala'}
             />
             <NavItem 
                icon={<Smartphone size={16} className="text-indigo-400" />} 
@@ -1706,7 +1724,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               title="Configurações" 
               isSub
               onClick={() => navigate('/checklist/settings')}
-              isActive={window.location.pathname === '/checklist/settings'}
+              isActive={location.pathname === '/checklist/settings'}
             />
           </CollapsibleSection>
 
