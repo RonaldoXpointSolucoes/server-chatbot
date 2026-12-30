@@ -114,3 +114,40 @@ test('mergeCompanyFormulaRules suporta horário de abertura/fechamento e janela 
   assert.equal(customHours.businessCloseHourSec, 22 * 3600 + 30 * 60);
   assert.equal(customHours.midnightRolloverSec, 8 * 3600);
 });
+
+test('normalizePdvPayment reconhece TICKET, VOUCHER, VR exato, BEN, VEROCARD, ALELO, SODEXO, PLUXEE e bandeiras CABAL/HIPER/AMEX/DINERS', () => {
+  const cfg = DEFAULT_FORMULA_CONFIG;
+
+  for (const [forma, admin] of [
+    ['TICKET', 'TICKET'],
+    ['VOUCHER', 'VOUCHER'],
+    ['CARTÃO', 'VR'],
+    ['VR', 'VR'],
+    ['BEN', 'BEN VISA VALE'],
+    ['VEROCARD', 'VEROCARD'],
+    ['ALELO', 'ALELO REFEICAO'],
+    ['SODEXO', 'ALIMENTACAO'],
+    ['PLUXEE', 'PLUXEE']
+  ]) {
+    const res = normalizePdvPayment(forma, admin, cfg);
+    assert.deepEqual(
+      { category: res.category, subType: res.subType },
+      { category: 'cartao', subType: 'voucher' },
+      `Esperava cartao/voucher para ${forma} | ${admin}`
+    );
+  }
+
+  for (const [forma, admin] of [
+    ['CABAL', 'CABAL CREDITO'],
+    ['HIPER', 'HIPERCARD'],
+    ['AMEX', 'AMEX'],
+    ['DINERS', 'DINERS']
+  ]) {
+    const res = normalizePdvPayment(forma, admin, cfg);
+    assert.deepEqual(
+      { category: res.category, subType: res.subType },
+      { category: 'cartao', subType: 'credito' },
+      `Esperava cartao/credito para ${forma} | ${admin}`
+    );
+  }
+});

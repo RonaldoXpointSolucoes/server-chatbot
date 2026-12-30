@@ -226,8 +226,18 @@ function getRowIdentityKeysForDedup(fileType, row) {
 }
 
 function getBankScopeToken(parsed) {
+  const ft = String(parsed?.fileType || '').trim();
   const sum = parsed?.summary && typeof parsed.summary === 'object' ? parsed.summary : {};
   const firstRow = Array.isArray(parsed?.rows) && parsed.rows.length > 0 ? parsed.rows[0] : {};
+  if (ft === 'adquirente_rede') {
+    const terms = Array.isArray(sum.terminalCodes) && sum.terminalCodes.length > 0
+      ? sum.terminalCodes.join(',')
+      : String(firstRow?.terminalCode || '').trim();
+    const cnpjs = Array.isArray(sum.cnpjs) && sum.cnpjs.length > 0
+      ? sum.cnpjs.join(',')
+      : String(firstRow?.cnpj || '').replace(/\D/g, '');
+    return `rede|${terms}|${cnpjs}`;
+  }
   return `${sum.bankKey || firstRow?.bankKey || ''}|${sum.acctLast4 || firstRow?.acctLast4 || ''}|${sum.bankCode || firstRow?.bankCode || ''}`;
 }
 

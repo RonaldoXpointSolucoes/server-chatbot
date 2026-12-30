@@ -13,7 +13,8 @@ import {
   bootstrapRoutineFromSessions,
   mergeRoutineProfiles,
   toggleRoutineBankExpected,
-  toggleRoutineReportExpected
+  toggleRoutineReportExpected,
+  setRoutineReconciliationScope
 } from './cashCompanyRoutineHelper.mjs';
 
 function createMemoryStorage() {
@@ -465,4 +466,26 @@ test('learnRoutineFromParsedFiles e mergeRoutineProfiles persistem e mesclam utc
     utcCutoffTerminals: ['6553606', '9999999']
   });
   assert.deepEqual(merged.utcCutoffTerminals, ['6553598', '6553606', '9999999']);
+});
+
+test('setRoutineReconciliationScope persiste preferência (auto | sales_only | full_cash) em normalizeRoutineProfile e mergeRoutineProfiles', () => {
+  const empty = createEmptyRoutineProfile();
+  assert.equal(empty.reconciliationScope, 'auto');
+
+  const salesOnly = setRoutineReconciliationScope(empty, 'sales_only');
+  assert.equal(salesOnly.reconciliationScope, 'sales_only');
+  assert.ok(salesOnly.updatedAt);
+
+  const normalized = normalizeRoutineProfile(JSON.parse(JSON.stringify(salesOnly)));
+  assert.equal(normalized.reconciliationScope, 'sales_only');
+
+  const invalidFallback = setRoutineReconciliationScope(salesOnly, 'invalido');
+  assert.equal(invalidFallback.reconciliationScope, 'auto');
+
+  const fullCash = setRoutineReconciliationScope(empty, 'full_cash');
+  const merged = mergeRoutineProfiles(
+    { ...empty, updatedAt: '2026-12-01T10:00:00Z', reconciliationScope: 'auto' },
+    { ...fullCash, updatedAt: '2026-12-02T10:00:00Z' }
+  );
+  assert.equal(merged.reconciliationScope, 'full_cash');
 });

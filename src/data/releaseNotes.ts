@@ -712,6 +712,72 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.0.9',
+    date: '29/12/2026',
+    summary:
+      'Conferência de Caixa SaaS Multi-Empresa: Checklist Adaptativo (Sem C6/OFX/Caixa Cego Obrigatórios), Foco Conciliar Vendas vs Caixa Completo, Auto-Match PIX Maquininha × Cartão PDV, Splits 12h Rede (Múltiplos Terminais) e Ponte Unificada de Diferenças (v9.0.9)',
+    notes: [
+      {
+        id: 'v9-0-9-saas-sales-reconciliation-focus-and-adaptive-checklist',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Modo SaaS "Conciliar Vendas" vs "Caixa Completo" + Checklist Adaptativo por Empresa',
+        description:
+          'Adapta automaticamente a Conferência de Caixa ao perfil operacional de cada cliente SaaS: empresas que operam apenas com Rede (sem C6 Bank/C6 Pay/OFX) e sem relatório de Caixa Cego (.txt) atingem 100% no Checklist sem cobranças indevidas, e caixas sem sangria/contagem física abrem automaticamente no foco "💳 Conciliar Vendas" sem misturar vendas em dinheiro da gaveta na diferença das vendas digitais.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa (/conferencia-caixa) • Cabeçalho & Checklist SaaS',
+          purpose:
+            'Permitir que empresas focadas na conciliação de vendas de maquininhas (ex: múltiplos terminais Rede) enxerguem imediatamente a diferença real das vendas digitais sem falsos alertas de C6 Pay, OFX, Caixa Cego ou falta artificial de gaveta física não contada.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Abra ou crie uma conferência do dia',
+            '3. No Cabeçalho Superior (ao lado de "Resumido | Detalhado"), alterne entre "💳 Conciliar Vendas" e "💵 Caixa Completo"'
+          ],
+          howToTest: [
+            '1. Acesse Conferência Caixa (/conferencia-caixa) em uma empresa que utiliza apenas maquininhas Rede e relatórios DataDivas sem Caixa Cego.',
+            '2. Observe o Checklist 100% verde (exibindo C6 Pay, OFX e Caixa Cego apenas como opcionais não exigidos) e o seletor ativo em "💳 Conciliar Vendas".',
+            '3. Confira que a Diferença no topo reflete exclusivamente o confronto real das vendas digitais (Cartão + Voucher + PIX Maquininha), podendo clicar em "💵 Caixa Completo" a qualquer momento se desejar contar a gaveta física.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência de Caixa (/conferencia-caixa) ➔ Barra Superior do Workspace',
+            contextElements: ['⚡ Resumido | 🔬 Detalhado', 'Checklist 100%', '💵 Caixa Completo'],
+            targetButtonLabel: '💳 Conciliar Vendas 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra superior da Conferência de Caixa, imediatamente ao lado do seletor Resumido / Detalhado',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v9-0-9-improvement-rede-multi-terminal-pos-pix-12h-splits',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Auto-Conciliação Cartão PDV ↔ PIX Maquininha, Múltiplos CSVs Rede (12h) e Detecção de 10% Retirados',
+        description:
+          'Concilia automaticamente vendas lançadas como Cartão/Ticket no PDV e pagas via PIX QR Code na própria maquininha (Rede/C6 Pay), aplica o ajuste de relógio 12h vespertino da Rede também em divisões de conta (Splits 1:N e N:1 entre múltiplos terminais) e sugere automaticamente mesas em que a taxa de serviço de 10% foi retirada na maquininha.'
+      },
+      {
+        id: 'v9-0-9-fix-ticket-voucher-normalization-and-unified-diff-bridge',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+        title:
+          'Normalização Automática de Vendas TICKET/Voucher (Fim do Ajuste RelConf/tol.) e Ponte Unificada Cartão + PIX',
+        description:
+          'Corrige a classificação de recebimentos "TICKET / VOUCHER" na PlanilhaRecebimento (inclusive curando sessões já salvas na nuvem sem reenviar arquivos), eliminando a divergência artificial contra o RelConferencia e exibindo no detalhamento de Cartões/PIX a soma consolidada idêntica ao painel principal.'
+      }
+    ]
+  },
+  {
     version: '9.0.8',
     date: '28/12/2026',
     summary:

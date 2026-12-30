@@ -472,10 +472,13 @@ function parseRedeMatrix(rawMatrix, fmtMatrix) {
     bandeira: 'BANDEIRA',
     nsu: 'NSU/CV',
     transactionId: 'ID TRANSACAO',
-    terminalCode: 'CODIGO DA MAQUININHA'
+    terminalCode: 'CODIGO DA MAQUININHA',
+    cnpj: 'CNPJ'
   });
   const rows = [];
   const distinctDates = new Set();
+  const terminalCodesSet = new Set();
+  const cnpjsSet = new Set();
   let minDate = '';
   let maxDate = '';
 
@@ -503,9 +506,22 @@ function parseRedeMatrix(rawMatrix, fmtMatrix) {
     }
 
     const modalidadeRaw = col.modalidade !== -1 ? String(fmt[col.modalidade] ?? '').trim() : '';
+    const bandeiraRaw = col.bandeira !== -1 ? String(fmt[col.bandeira] ?? '').trim() : '';
     const modUpper = normalizeAsciiUpper(modalidadeRaw);
+    const bandUpper = normalizeAsciiUpper(bandeiraRaw);
     const category = modUpper.includes('PIX') ? 'pix' : 'cartao';
-    const subType = modUpper.includes('PIX') ? 'pix' : modUpper.includes('DEBIT') ? 'debito' : 'credito';
+    const subType = modUpper.includes('PIX')
+      ? 'pix'
+      : modUpper.includes('DEBIT')
+        ? 'debito'
+        : modUpper.includes('VOUCHER') ||
+            bandUpper.includes('ALELO') ||
+            bandUpper.includes('TICKET') ||
+            bandUpper.includes('SODEXO') ||
+            bandUpper.includes('PLUXEE') ||
+            /\bVR\b/.test(bandUpper)
+          ? 'voucher'
+          : 'credito';
 
     const amountCents = parseMoneyToCents(col.valor !== -1 ? raw[col.valor] : undefined);
     const feeCents = Math.abs(parseMoneyToCents(col.taxas !== -1 ? raw[col.taxas] : undefined));
@@ -514,6 +530,14 @@ function parseRedeMatrix(rawMatrix, fmtMatrix) {
       ? parseMoneyToCents(netRaw)
       : amountCents - feeCents;
 
+    const terminalCode = col.terminalCode !== -1 ? String(fmt[col.terminalCode] ?? '').trim() : '';
+    const cleanTerm = terminalCode && terminalCode !== '-' ? terminalCode : '';
+    if (cleanTerm) terminalCodesSet.add(cleanTerm);
+
+    const rawCnpj = col.cnpj !== -1 ? String(fmt[col.cnpj] ?? '').trim() : '';
+    const cleanCnpj = rawCnpj.replace(/\D/g, '');
+    if (cleanCnpj) cnpjsSet.add(cleanCnpj);
+
     rows.push({
       rowIndex: i + 1,
       source: 'rede',
@@ -521,13 +545,14 @@ function parseRedeMatrix(rawMatrix, fmtMatrix) {
       statusRaw: status,
       category,
       subType,
-      bandeira: col.bandeira !== -1 ? String(fmt[col.bandeira] ?? '').trim() : '',
+      bandeira: bandeiraRaw,
       amountCents,
       feeCents,
       netCents,
       nsu: col.nsu !== -1 ? String(fmt[col.nsu] ?? '').trim() : '',
       transactionId: col.transactionId !== -1 ? String(fmt[col.transactionId] ?? '').trim() : '',
-      terminalCode: col.terminalCode !== -1 ? String(fmt[col.terminalCode] ?? '').trim() : '',
+      terminalCode,
+      ...(cleanCnpj ? { cnpj: cleanCnpj } : {}),
       dateStr: dt.dateStr,
       timeStr: dt.timeStr,
       secondsOfDay: dt.secondsOfDay,
@@ -545,7 +570,9 @@ function parseRedeMatrix(rawMatrix, fmtMatrix) {
     summary: {
       totalRows: rows.length,
       approvedRows: rows.filter(r => r.isApproved).length,
-      distinctDatesCount: distinctDates.size
+      distinctDatesCount: distinctDates.size,
+      terminalCodes: Array.from(terminalCodesSet).sort(),
+      cnpjs: Array.from(cnpjsSet).sort()
     }
   };
 }

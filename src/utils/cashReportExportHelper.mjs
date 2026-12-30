@@ -223,6 +223,13 @@ function resolveExportContext({ result = null, session = null, storeName = '', m
     : Array.isArray(snap.mirrorRows)
       ? snap.mirrorRows
       : [];
+  const cashMirrorRowForScope = mirrorRows.find((r) => r && r.key === 'saldo_dinheiro') || null;
+  const reconciliationScope =
+    res.reconciliationScope === 'sales_only' ||
+    inputs.reconciliationScope === 'sales_only' ||
+    Boolean(cashMirrorRowForScope?.isExcludedFromScope)
+      ? 'sales_only'
+      : 'full_cash';
   const drawer = res.cashDrawerSummary || snap.cashDrawerSummary || {};
   const metrics = res.financialMetrics || snap.financialMetrics || {};
   const audit = res.auditInsights || snap.auditInsights || null;
@@ -305,6 +312,7 @@ function resolveExportContext({ result = null, session = null, storeName = '', m
     shiftLabel,
     dateBr,
     isClosed,
+    reconciliationScope,
     statusCode,
     statusInfo,
     healthScore,
@@ -416,20 +424,29 @@ export function buildCashWhatsappSummaryMessage(params = {}) {
     lines.push(`• Ticket: PDV ${formatCentsBr(ticketRow.systemCents)} × Real ${formatCentsBr(ticketRow.realCents)}`);
   }
 
-  lines.push(
-    '',
-    '💵 *GAVETA DE DINHEIRO*',
-    `• Fundo Manhã: ${formatCentsBr(ctx.drawer.fundoManhaCents)} | Venda Dinheiro: ${formatCentsBr(ctx.drawer.vendaDinheiroCents)}`,
-    `• Sangria: ${formatCentsBr(ctx.drawer.sangriaCents)}${ctx.drawer.sangriaIntermediariaCents > 0 ? ` | Sangria Turno: ${formatCentsBr(ctx.drawer.sangriaIntermediariaCents)}` : ''} | Saídas/Pagtos: ${formatCentsBr(ctx.drawer.saidasPagamentosCents + ctx.drawer.outrasSaidasCents)}`,
-    `• Esperado em Gaveta: ${formatCentsBr(ctx.drawer.expectedCashCents)}`,
-    `• Contado na Gaveta: ${ctx.drawer.countedCents !== null ? formatCentsBr(ctx.drawer.countedCents) : 'Não informado'} (Espelho PDV: ${formatCentsBr(cashRow.systemCents)})`
-  );
-  if (ctx.drawer.manualCashAdjustments.length > 0) {
-    lines.push(`  ↳ Justificativas manuais (${ctx.drawer.manualCashAdjustments.length}):`);
-    for (const adj of ctx.drawer.manualCashAdjustments) {
-      const sign = adj.direction === 'inflow' ? '(+)' : '(-)';
-      const opSuffix = adj.operator ? ` • ${adj.operator}` : '';
-      lines.push(`    • ${sign} ${adj.description}: ${formatCentsBr(adj.amountCents)}${opSuffix}`);
+  if (ctx.reconciliationScope === 'sales_only') {
+    const cashSalesInfoCents = safeInt(cashRow.systemCents || ctx.drawer.vendaDinheiroCents, 0);
+    lines.push(
+      '',
+      '💵 *DINHEIRO NO PDV (FORA DO FOCO VENDAS)*',
+      `• Vendas em Dinheiro no PDV: ${formatCentsBr(cashSalesInfoCents)} _(Gaveta física opcional — fora do foco Conciliar Vendas)_`
+    );
+  } else {
+    lines.push(
+      '',
+      '💵 *GAVETA DE DINHEIRO*',
+      `• Fundo Manhã: ${formatCentsBr(ctx.drawer.fundoManhaCents)} | Venda Dinheiro: ${formatCentsBr(ctx.drawer.vendaDinheiroCents)}`,
+      `• Sangria: ${formatCentsBr(ctx.drawer.sangriaCents)}${ctx.drawer.sangriaIntermediariaCents > 0 ? ` | Sangria Turno: ${formatCentsBr(ctx.drawer.sangriaIntermediariaCents)}` : ''} | Saídas/Pagtos: ${formatCentsBr(ctx.drawer.saidasPagamentosCents + ctx.drawer.outrasSaidasCents)}`,
+      `• Esperado em Gaveta: ${formatCentsBr(ctx.drawer.expectedCashCents)}`,
+      `• Contado na Gaveta: ${ctx.drawer.countedCents !== null ? formatCentsBr(ctx.drawer.countedCents) : 'Não informado'} (Espelho PDV: ${formatCentsBr(cashRow.systemCents)})`
+    );
+    if (ctx.drawer.manualCashAdjustments.length > 0) {
+      lines.push(`  ↳ Justificativas manuais (${ctx.drawer.manualCashAdjustments.length}):`);
+      for (const adj of ctx.drawer.manualCashAdjustments) {
+        const sign = adj.direction === 'inflow' ? '(+)' : '(-)';
+        const opSuffix = adj.operator ? ` • ${adj.operator}` : '';
+        lines.push(`    • ${sign} ${adj.description}: ${formatCentsBr(adj.amountCents)}${opSuffix}`);
+      }
     }
   }
 
@@ -565,6 +582,17 @@ export function buildCashPdfReportHtml(params = {}) {
     visibleMirrorRows.length > 0
       ? visibleMirrorRows
           .map((row) => {
+            if (row.isExcludedFromScope) {
+              return `<tr>
+              <td>
+                <div class="row-title">${escapeHtml(row.label || row.key || '')}</div>
+                <div class="row-note">${escapeHtml(row.sourceNote || 'Opcional • Fora do foco Conciliar Vendas')}</div>
+              </td>
+              <td class="num">${escapeHtml(formatCentsBr(row.systemCents))}</td>
+              <td class="num muted">Fora do escopo</td>
+              <td class="num muted">—</td>
+            </tr>`;
+            }
             const diff = safeInt(row.diffCents, 0);
             const diffClass = diff < 0 ? 'neg' : diff > 0 ? 'pos' : 'zero';
             return `<tr>

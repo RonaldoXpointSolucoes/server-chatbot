@@ -3069,3 +3069,222 @@ test('evita falso positivo (+R$ 83,00) quando PlanilhaRecebimento (vendas_do_dia
   assert.ok(crossWarn && crossWarn.severity === 'info', 'Divergência explicada pela planilha analítica completa deve gerar info discreto');
 });
 
+test('Cenário Granja 27/12/2026: auto-cura TICKET (R$ 388,15), auto-concilia pos_pix_as_card, detecta splits 12h da Rede + taxa -10% e separa sales_only (-R$ 531,30) vs full_cash (-R$ 1.187,19)', async () => {
+  // Simula PlanilhaRecebimento já salva no Supabase onde os 3 TICKET (236,03 + 34,99 + 117,13 = 388,15) vieram com category: 'outros'
+  const pdvGranja = {
+    fileName: 'PlanilhaRecebimento.xlsx',
+    fileType: 'pdv_vendas',
+    status: 'ok',
+    periodStart: '2026-12-27',
+    periodEnd: '2026-12-27',
+    rows: [
+      // Dinheiro no PDV: R$ 655,89 (2 vendas: R$ 69,90 que roubava Mesa 373 + R$ 585,99)
+      { rowIndex: 1, numero: '394', modulo: 'MESA', origem: 'MESA', amountCents: 6990, category: 'dinheiro', subType: 'dinheiro', formaPagto: 'DINHEIRO', administradora: 'DINHEIRO', dateStr: '2026-12-27', timeStr: '13:25:13', secondsOfDay: 13 * 3600 + 25 * 60 + 13 },
+      { rowIndex: 2, numero: '208', modulo: 'MESA', origem: 'MESA', amountCents: 58599, category: 'dinheiro', subType: 'dinheiro', formaPagto: 'DINHEIRO', administradora: 'DINHEIRO', dateStr: '2026-12-27', timeStr: '12:30:00', secondsOfDay: 12 * 3600 + 30 * 60 },
+      // 3 TICKET salvos como 'outros' que devem sofrer auto-cura para cartao/voucher (soma = R$ 388,15)
+      { rowIndex: 21, numero: '217', modulo: 'MESA', origem: 'MESA', amountCents: 23603, category: 'outros', subType: 'outros', formaPagto: 'TICKET', administradora: 'TICKET', dateStr: '2026-12-27', timeStr: '12:45:14', secondsOfDay: 12 * 3600 + 45 * 60 + 14 },
+      { rowIndex: 53, numero: '001', modulo: 'MESA', origem: 'MESA', amountCents: 3499, category: 'outros', subType: 'outros', formaPagto: 'TICKET', administradora: 'TICKET', dateStr: '2026-12-27', timeStr: '14:06:37', secondsOfDay: 14 * 3600 + 6 * 60 + 37 },
+      { rowIndex: 77, numero: '406', modulo: 'MESA', origem: 'MESA', amountCents: 11713, category: 'outros', subType: 'outros', formaPagto: 'TICKET', administradora: 'TICKET', dateStr: '2026-12-27', timeStr: '14:45:57', secondsOfDay: 14 * 3600 + 45 * 60 + 57 },
+      // Venda Cartão PDV paga via PIX na maquininha Rede em horário 12h (Passe 3C pos_pix_as_card)
+      { rowIndex: 60, numero: '112', modulo: 'MESA', origem: 'MESA', amountCents: 18540, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'VISA', dateStr: '2026-12-27', timeStr: '15:20:15', secondsOfDay: 15 * 3600 + 20 * 60 + 15 },
+      // Splits 1:N em horário 12h da Rede (com tolerância de divisão de 1c e 3c + combinação Cartão + PIX Rede)
+      { rowIndex: 80, numero: '217', modulo: 'MESA', origem: 'MESA', amountCents: 104090, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'VISA', dateStr: '2026-12-27', timeStr: '14:51:59', secondsOfDay: 14 * 3600 + 51 * 60 + 59 },
+      { rowIndex: 90, numero: '381', modulo: 'MESA', origem: 'MESA', amountCents: 40084, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'VISA', dateStr: '2026-12-27', timeStr: '15:38:47', secondsOfDay: 15 * 3600 + 38 * 60 + 47 },
+      { rowIndex: 95, numero: '226', modulo: 'MESA', origem: 'MESA', amountCents: 25575, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'VISA', dateStr: '2026-12-27', timeStr: '14:42:40', secondsOfDay: 14 * 3600 + 42 * 60 + 40 },
+      // Agrupamento N:1 em horário 12h da Rede (Mesas 042 + 283 = R$ 294,25)
+      { rowIndex: 101, numero: '042', modulo: 'MESA', origem: 'MESA', amountCents: 6145, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'VISA', dateStr: '2026-12-27', timeStr: '16:09:17', secondsOfDay: 16 * 3600 + 9 * 60 + 17 },
+      { rowIndex: 102, numero: '283', modulo: 'MESA', origem: 'MESA', amountCents: 11840, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'VISA', dateStr: '2026-12-27', timeStr: '16:09:43', secondsOfDay: 16 * 3600 + 9 * 60 + 43 },
+      { rowIndex: 103, numero: '283', modulo: 'MESA', origem: 'MESA', amountCents: 11440, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'VISA', dateStr: '2026-12-27', timeStr: '16:10:01', secondsOfDay: 16 * 3600 + 10 * 60 + 1 },
+      // Remoção de 10% na maquininha (Mesa 373: PDV 76,89 c/ 10% vs Rede 69,90 s/ 10%; Mesa 224: PDV 275,55 vs Rede PIX 250,50)
+      { rowIndex: 110, numero: '373', modulo: 'MESA', origem: 'MESA', amountCents: 7689, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'VISA', dateStr: '2026-12-27', timeStr: '13:52:57', secondsOfDay: 13 * 3600 + 52 * 60 + 57 },
+      { rowIndex: 111, numero: '224', modulo: 'MESA', origem: 'MESA', amountCents: 27555, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'VISA', dateStr: '2026-12-27', timeStr: '15:14:24', secondsOfDay: 15 * 3600 + 14 * 60 + 24 },
+      // Venda sem par para compor a diferença digital exata de -R$ 531,30 (-53130c = +1c +3c -699c -2505c -49930c)
+      { rowIndex: 150, numero: '145', modulo: 'MESA', origem: 'MESA', amountCents: 49930, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'VISA', dateStr: '2026-12-27', timeStr: '17:22:14', secondsOfDay: 17 * 3600 + 22 * 60 + 14 },
+      // Base já batida 1:1 para completar R$ 32.051,72 de Cartão PDV
+      { rowIndex: 160, numero: '500', modulo: 'MESA', origem: 'MESA', amountCents: 2863469, category: 'cartao', subType: 'credito', formaPagto: 'CARTÃO', administradora: 'VISA', dateStr: '2026-12-27', timeStr: '12:10:00', secondsOfDay: 12 * 3600 + 10 * 60 }
+    ]
+  };
+
+  const relConfGranja = {
+    fileName: 'RelConferencia.xlsx',
+    fileType: 'rel_conferencia',
+    status: 'ok',
+    periodStart: '27 Dez',
+    periodEnd: '27 Dez',
+    summary: {
+      headerLabel: '27 Dez',
+      parsedCategoryCount: 4,
+      cashBlock: {
+        fundoManhaCents: 0,
+        vendaDinheiroCents: 65589,
+        fundoNoiteCents: 0,
+        outrasEntradasCents: 0,
+        sangriaManhaCents: 0,
+        sangriaNoiteCents: 0,
+        saidasPagamentosCents: 0,
+        outrasSaidasCents: 0
+      },
+      systemRows: {
+        saldo_dinheiro: 65589,
+        cartao: 3205172,
+        pix: 0,
+        pendentes: 0,
+        ticket: 0,
+        outros: 0
+      },
+      realRows: {}
+    }
+  };
+
+  const finalTxtGranja = {
+    fileName: 'Final.txt',
+    fileType: 'fechamento_txt',
+    status: 'ok',
+    periodStart: '2026-12-27',
+    periodEnd: '2026-12-27',
+    summary: {
+      storeName: 'ESSENCIA GRANJA',
+      operatorName: 'XPOINT(TECNICO)',
+      fundoCaixaCents: 0,
+      sangriaCents: 0,
+      saidasTotalCents: 0,
+      saldoDinheiroCents: 65589
+    }
+  };
+
+  // 3 arquivos CSV distintos da Rede (SN713890, SV363956, KN325867) com horários 12h vespertinos (01:xx..04:xx)
+  const redePos1 = {
+    fileName: 'Rede_SN713890.csv',
+    fileType: 'adquirente_rede',
+    status: 'ok',
+    periodStart: '2026-12-27',
+    periodEnd: '2026-12-27',
+    summary: { terminalCodes: ['SN713890'], cnpjs: ['24977778000113'] },
+    rows: [
+      { rowIndex: 1, source: 'rede', isApproved: true, category: 'cartao', subType: 'voucher', bandeira: 'Ticket', amountCents: 15800, feeCents: 0, netCents: 15800, nsu: 'N1', terminalCode: 'SN713890', dateStr: '2026-12-27', timeStr: '02:45:00', secondsOfDay: 2 * 3600 + 45 * 60, hasTime: true },
+      { rowIndex: 2, source: 'rede', isApproved: true, category: 'cartao', subType: 'credito', bandeira: 'Mastercard', amountCents: 9775, feeCents: 100, netCents: 9675, nsu: 'N2', terminalCode: 'SN713890', dateStr: '2026-12-27', timeStr: '02:45:30', secondsOfDay: 2 * 3600 + 45 * 60 + 30, hasTime: true },
+      { rowIndex: 3, source: 'rede', isApproved: true, category: 'cartao', subType: 'debito', bandeira: 'Visa', amountCents: 30000, feeCents: 210, netCents: 29790, nsu: 'N3', terminalCode: 'SN713890', dateStr: '2026-12-27', timeStr: '03:38:31', secondsOfDay: 3 * 3600 + 38 * 60 + 31, hasTime: true },
+      { rowIndex: 4, source: 'rede', isApproved: true, category: 'cartao', subType: 'credito', bandeira: 'Visa', amountCents: 29425, feeCents: 500, netCents: 28925, nsu: 'N4', terminalCode: 'SN713890', dateStr: '2026-12-27', timeStr: '04:10:05', secondsOfDay: 4 * 3600 + 10 * 60 + 5, hasTime: true }
+    ]
+  };
+  const redePos2 = {
+    fileName: 'Rede_SV363956.csv',
+    fileType: 'adquirente_rede',
+    status: 'ok',
+    periodStart: '2026-12-27',
+    periodEnd: '2026-12-27',
+    summary: { terminalCodes: ['SV363956'], cnpjs: ['24977778000113'] },
+    rows: [
+      { rowIndex: 1, source: 'rede', isApproved: true, category: 'cartao', subType: 'credito', bandeira: 'Mastercard', amountCents: 10087, feeCents: 170, netCents: 9917, nsu: 'N5', terminalCode: 'SV363956', dateStr: '2026-12-27', timeStr: '03:38:38', secondsOfDay: 3 * 3600 + 38 * 60 + 38, hasTime: true }
+    ]
+  };
+  const redePos3 = {
+    fileName: 'Rede_KN325867.csv',
+    fileType: 'adquirente_rede',
+    status: 'ok',
+    periodStart: '2026-12-27',
+    periodEnd: '2026-12-27',
+    summary: { terminalCodes: ['KN325867'], cnpjs: ['33560480000102'] },
+    rows: [
+      // Pares exatos dos 3 TICKET (236,03 Master, 34,99 PIX Rede, 117,13 Master Déb)
+      { rowIndex: 1, source: 'rede', isApproved: true, category: 'cartao', subType: 'credito', bandeira: 'Mastercard', amountCents: 23603, feeCents: 400, netCents: 23203, nsu: '176475776', terminalCode: 'KN325867', dateStr: '2026-12-27', timeStr: '12:41:32', secondsOfDay: 12 * 3600 + 41 * 60 + 32, hasTime: true },
+      { rowIndex: 2, source: 'rede', isApproved: true, category: 'pix', subType: 'pix', bandeira: '', amountCents: 3499, feeCents: 0, netCents: 3499, transactionId: 'TX_PIX_3499', terminalCode: 'KN325867', dateStr: '2026-12-27', timeStr: '02:06:26', secondsOfDay: 2 * 3600 + 6 * 60 + 26, hasTime: true },
+      { rowIndex: 3, source: 'rede', isApproved: true, category: 'cartao', subType: 'debito', bandeira: 'Mastercard', amountCents: 11713, feeCents: 82, netCents: 11631, nsu: '180218538', terminalCode: 'KN325867', dateStr: '2026-12-27', timeStr: '02:46:07', secondsOfDay: 2 * 3600 + 46 * 60 + 7, hasTime: true },
+      // Par pos_pix_as_card 12h para Mesa 112 (R$ 185,40)
+      { rowIndex: 4, source: 'rede', isApproved: true, category: 'pix', subType: 'pix', bandeira: '', amountCents: 18540, feeCents: 0, netCents: 18540, transactionId: 'TX_PIX_18540', terminalCode: 'KN325867', dateStr: '2026-12-27', timeStr: '03:20:10', secondsOfDay: 3 * 3600 + 20 * 60 + 10, hasTime: true },
+      // Split 3 x R$ 346,97 (2 Cartão + 1 PIX = R$ 1.040,91) para Mesa 217 (R$ 1.040,90)
+      { rowIndex: 5, source: 'rede', isApproved: true, category: 'cartao', subType: 'debito', bandeira: 'Mastercard', amountCents: 34697, feeCents: 240, netCents: 34457, nsu: 'N217A', terminalCode: 'KN325867', dateStr: '2026-12-27', timeStr: '02:51:02', secondsOfDay: 2 * 3600 + 51 * 60 + 2, hasTime: true },
+      { rowIndex: 6, source: 'rede', isApproved: true, category: 'cartao', subType: 'debito', bandeira: 'Visa', amountCents: 34697, feeCents: 240, netCents: 34457, nsu: 'N217B', terminalCode: 'KN325867', dateStr: '2026-12-27', timeStr: '02:51:18', secondsOfDay: 2 * 3600 + 51 * 60 + 18, hasTime: true },
+      { rowIndex: 7, source: 'rede', isApproved: true, category: 'pix', subType: 'pix', bandeira: '', amountCents: 34697, feeCents: 0, netCents: 34697, transactionId: 'TX217C', terminalCode: 'KN325867', dateStr: '2026-12-27', timeStr: '02:51:33', secondsOfDay: 2 * 3600 + 51 * 60 + 33, hasTime: true },
+      // Remoções de 10% na maquininha: Mesa 373 (69,90) e Mesa 224 (PIX 250,50)
+      { rowIndex: 8, source: 'rede', isApproved: true, category: 'cartao', subType: 'credito', bandeira: 'Mastercard', amountCents: 6990, feeCents: 118, netCents: 6872, nsu: 'N373', terminalCode: 'KN325867', dateStr: '2026-12-27', timeStr: '01:53:30', secondsOfDay: 1 * 3600 + 53 * 60 + 30, hasTime: true },
+      { rowIndex: 9, source: 'rede', isApproved: true, category: 'pix', subType: 'pix', bandeira: '', amountCents: 25050, feeCents: 0, netCents: 25050, transactionId: 'TX224', terminalCode: 'KN325867', dateStr: '2026-12-27', timeStr: '03:14:22', secondsOfDay: 3 * 3600 + 14 * 60 + 22, hasTime: true },
+      // Base batida 1:1
+      { rowIndex: 10, source: 'rede', isApproved: true, category: 'cartao', subType: 'credito', bandeira: 'Visa', amountCents: 2863469, feeCents: 0, netCents: 2863469, nsu: 'N500', terminalCode: 'KN325867', dateStr: '2026-12-27', timeStr: '12:10:05', secondsOfDay: 12 * 3600 + 10 * 60 + 5, hasTime: true }
+    ]
+  };
+
+  // Mesmo com manualInputs legado { cashCountedCents: 0, cashDrawerZeroConfirmed: true } salvo no Supabase, resolve sales_only!
+  const resSales = runCashReconciliation({
+    parsedFiles: [pdvGranja, relConfGranja, finalTxtGranja, redePos1, redePos2, redePos3],
+    manualInputs: { cashCountedCents: 0, cashDrawerZeroConfirmed: true }
+  });
+
+  assert.equal(resSales.reconciliationScope, 'sales_only');
+  assert.equal(resSales.reconciliationScopeSource, 'auto');
+  assert.equal(resSales.systemTotalCents, 3205172);
+  assert.equal(resSales.realTotalCents, 3152042);
+  assert.equal(resSales.diffTotalCents, -53130);
+  assert.equal(resSales.cashDrawerPhysicalSystemCents, 65589);
+
+  // Zero alerta falso de divergência Planilha × RelConferencia (R$ 388,15 curados!) e zero alerta de gaveta
+  assert.equal(
+    resSales.periodDiagnostics.validationWarnings.some((w) => w.code === 'digital_system_cross_mismatch'),
+    false
+  );
+  assert.equal(
+    resSales.periodDiagnostics.validationWarnings.some((w) => w.code.startsWith('cash_drawer_')),
+    false
+  );
+
+  // Checklist 100% verde sem C6 Pay, sem OFX e sem Caixa Cego
+  assert.equal(resSales.reportCompleteness.percent, 100);
+  assert.equal(resSales.reportCompleteness.isComplete, true);
+  assert.deepEqual(resSales.reportCompleteness.warnings, []);
+
+  // Passe 3C auto-conciliou os 2 PIX da maquininha (34,99 do TICKET curado + 185,40 da Mesa 112)
+  assert.equal(resSales.posPixMatchedToCardCount, 2);
+  assert.equal(resSales.posPixMatchedToCardCents, 3499 + 18540);
+
+  // Sugestões precisas: 2 service_fee_removed (Mesa 373 R$ 76,89->69,90 sem ser roubada pelo Dinheiro 69,90! e Mesa 224 R$ 275,55->PIX 250,50),
+  // 3 split_1_to_n (217, 381, 226) e 1 grouped_n_to_1 (294,25)
+  const feeSugs = resSales.suggestions.filter((s) => s.reasonType === 'service_fee_removed');
+  assert.equal(feeSugs.length, 2);
+  assert.equal(resSales.suggestions.some((s) => s.reasonType === 'swapped_method' && s.amountCents === 6990), false);
+  const splitSugs = resSales.suggestions.filter((s) => s.reasonType === 'split_1_to_n');
+  assert.equal(splitSugs.length, 3);
+  assert.ok(splitSugs.some((s) => s.amountCents === 104090 && s.diffCents === 1 && s.realItems.length === 3));
+  assert.ok(splitSugs.some((s) => s.amountCents === 40084 && s.diffCents === 3 && s.realItems.length === 2));
+  assert.ok(splitSugs.some((s) => s.amountCents === 25575 && s.realItems.length === 2));
+  assert.ok(resSales.suggestions.some((s) => s.reasonType === 'grouped_n_to_1' && s.amountCents === 29425 && s.systemItems.length === 3));
+
+  // Ao trocar explicitamente para Caixa Completo ('full_cash') com gaveta tocada em R$ 0,00 -> inclui -R$ 655,89 (-R$ 1.187,19)
+  const resFullCash = runCashReconciliation({
+    parsedFiles: [pdvGranja, relConfGranja, finalTxtGranja, redePos1, redePos2, redePos3],
+    manualInputs: {
+      reconciliationScope: 'full_cash',
+      cashCountedCents: 0,
+      cashDrawerZeroConfirmed: true,
+      cashCountedTouched: true
+    }
+  });
+  assert.equal(resFullCash.reconciliationScope, 'full_cash');
+  assert.equal(resFullCash.systemTotalCents, 3270761);
+  assert.equal(resFullCash.realTotalCents, 3152042);
+  assert.equal(resFullCash.diffTotalCents, -118719);
+
+  // Também valida os 3 CSVs reais de 27/12/2026 em disco quando disponíveis no ambiente
+  const granjaCsvDir = 'C:/Users/NOTE-(FORM)02JUL26/.gemini/antigravity/brain/b109946a-0314-47ce-9600-0e4cd24c2455/.user_uploaded';
+  const realCsvPaths = [
+    `${granjaCsvDir}/media_1798590898010_0f96ad53.csv`,
+    `${granjaCsvDir}/media_1798590898022_4b2169aa.csv`,
+    `${granjaCsvDir}/media_1798590898010_dafc57d1.csv`
+  ];
+  if (realCsvPaths.every((p) => fs.existsSync(p))) {
+    const parsedRealRede = await Promise.all(
+      realCsvPaths.map((p, i) =>
+        parseUploadedCashFile({ fileName: `Rede_POS_${i + 1}.csv`, textContent: fs.readFileSync(p, 'utf8') })
+      )
+    );
+    const resRealCsvs = runCashReconciliation({
+      parsedFiles: [relConfGranja, ...parsedRealRede]
+    });
+    assert.equal(resRealCsvs.reconciliationScope, 'sales_only');
+    assert.equal(resRealCsvs.realTotalCents, 3152042);
+    assert.equal(resRealCsvs.financialMetrics.cardBreakdown.redeCardCents, 2336644);
+    assert.equal(resRealCsvs.financialMetrics.pixBreakdown.redePixCents, 815398);
+    assert.equal(resRealCsvs.notAuthorizedItems.length, 11);
+    assert.equal(resRealCsvs.outOfPeriodItems.length, 0);
+  }
+});
+

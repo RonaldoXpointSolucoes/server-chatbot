@@ -5,6 +5,7 @@ import {
   DEFAULT_FORMULA_CONFIG,
   isC6PayUtcNightShiftRow,
   normalizeAsciiUpper,
+  normalizePdvPayment,
   resolveOperationalRolloverCutoffSec
 } from './cashFormulaRules.mjs';
 import { addDaysIso } from './cashFileParsers.mjs';
@@ -264,7 +265,11 @@ function normalizeFileNameForDup(name) {
 function buildRealFileContentFingerprint(f) {
   const rows = Array.isArray(f?.rows) ? f.rows : [];
   const sum = f?.summary || {};
-  const bankScope = `${sum.bankKey || ''}|${sum.acctLast4 || ''}|${sum.bankCode || ''}`;
+  const redeScope =
+    f?.fileType === 'adquirente_rede'
+      ? `|${Array.isArray(sum.terminalCodes) ? sum.terminalCodes.join(',') : ''}|${Array.isArray(sum.cnpjs) ? sum.cnpjs.join(',') : ''}`
+      : '';
+  const bankScope = `${sum.bankKey || ''}|${sum.acctLast4 || ''}|${sum.bankCode || ''}${redeScope}`;
   if (rows.length === 0) {
     return `empty|${f?.fileType || ''}|${bankScope}|${f?.periodStart || ''}|${f?.periodEnd || ''}|${normalizeFileNameForDup(f?.fileName)}`;
   }
@@ -385,6 +390,49 @@ function getTimeDiffSec(a, b) {
   return Math.abs((a.secondsOfDay || 0) - (b.secondsOfDay || 0));
 }
 
+export function isRedeAfternoon12hCandidate(redeItem, otherItem) {
+  if (!redeItem || !otherItem) return false;
+  if (redeItem.source !== 'rede' || otherItem.source === 'rede') return false;
+  const redeSec = Number(redeItem.secondsOfDay || 0);
+  const otherSec = Number(otherItem.secondsOfDay || 0);
+  // Relatórios da Rede exportam 13:00..23:59 (01:00 PM..11:59 PM) como 01:00..11:59 sem AM/PM
+  return redeSec >= 3600 && redeSec < 12 * 3600 && otherSec >= 12 * 3600;
+}
+
+export function getEffectiveTimeDiffResult(itemA, itemB) {
+  const baseDiff = getTimeDiffSec(itemA, itemB);
+  if (isRedeAfternoon12hCandidate(itemA, itemB)) {
+    const pmDiff = getTimeDiffSec(
+      { ...itemA, secondsOfDay: Number(itemA.secondsOfDay || 0) + 12 * 3600 },
+      itemB
+    );
+    if (pmDiff < baseDiff) {
+      return { dt: pmDiff, usedRede12hShift: true };
+    }
+  } else if (isRedeAfternoon12hCandidate(itemB, itemA)) {
+    const pmDiff = getTimeDiffSec(itemA, {
+      ...itemB,
+      secondsOfDay: Number(itemB.secondsOfDay || 0) + 12 * 3600
+    });
+    if (pmDiff < baseDiff) {
+      return { dt: pmDiff, usedRede12hShift: true };
+    }
+  }
+  return { dt: baseDiff, usedRede12hShift: false };
+}
+
+export function getEffectiveTimeDiffSec(itemA, itemB) {
+  return getEffectiveTimeDiffResult(itemA, itemB).dt;
+}
+
+function getEffectiveSecondsOfDayForPair(item, counterpart) {
+  const baseSec = Number(item?.secondsOfDay || 0);
+  if (isRedeAfternoon12hCandidate(item, counterpart)) {
+    return baseSec + 12 * 3600;
+  }
+  return baseSec;
+}
+
 function getTerminalAffinityPenalty(pdvItem, realItem) {
   const term = String(pdvItem.terminalName || '').toUpperCase();
   if (term.includes('REDE')) {
@@ -400,7 +448,7 @@ function findBestSubsetSums(targetCents, candidates, maxLen, tolCents, maxWindow
   const { maxAfterTargetSec = Infinity } = options || {};
   const pool = candidates
     .filter((c) => {
-      if (!(c.amountCents > 0 && c.amountCents < targetCents && getTimeDiffSec(c, targetItem) <= maxWindowSec)) {
+      if (!(c.amountCents > 0 && c.amountCents < targetCents && getEffectiveTimeDiffSec(c, targetItem) <= maxWindowSec)) {
         return false;
       }
       if (
@@ -409,14 +457,17 @@ function findBestSubsetSums(targetCents, candidates, maxLen, tolCents, maxWindow
         targetItem?.dateStr &&
         c.dateStr === targetItem.dateStr &&
         Number(c.secondsOfDay || 0) > 0 &&
-        Number(targetItem.secondsOfDay || 0) > 0 &&
-        Number(c.secondsOfDay) - Number(targetItem.secondsOfDay) > maxAfterTargetSec
+        Number(targetItem.secondsOfDay || 0) > 0
       ) {
-        return false;
+        const effCandSec = getEffectiveSecondsOfDayForPair(c, targetItem);
+        const effTargetSec = getEffectiveSecondsOfDayForPair(targetItem, c);
+        if (effCandSec - effTargetSec > maxAfterTargetSec) {
+          return false;
+        }
       }
       return true;
     })
-    .sort((a, b) => getTimeDiffSec(a, targetItem) - getTimeDiffSec(b, targetItem))
+    .sort((a, b) => getEffectiveTimeDiffSec(a, targetItem) - getEffectiveTimeDiffSec(b, targetItem))
     .slice(0, 22);
 
   if (pool.length < 2) return null;
@@ -426,7 +477,7 @@ function findBestSubsetSums(targetCents, candidates, maxLen, tolCents, maxWindow
   function dfs(startIdx, chosen, sum) {
     if (chosen.length >= 2) {
       if (Math.abs(sum - targetCents) <= tolCents) {
-        const span = Math.max(...chosen.map(c => getTimeDiffSec(c, targetItem)));
+        const span = Math.max(...chosen.map(c => getEffectiveTimeDiffSec(c, targetItem)));
         if (span < bestSpan) {
           bestSpan = span;
           best = [...chosen];
@@ -534,33 +585,33 @@ function buildProximityDigitalSuggestions({
 
     for (const real of realItems) {
       if (usedReal.has(real.id) || ignoredIds.has(real.id) || reservedSugReal.has(real.id)) continue;
-      if (sys.category !== real.category) continue;
+      const isPosPixVsCard =
+        sys.category === 'cartao' &&
+        real.category === 'pix' &&
+        (real.source === 'rede' || real.source === 'c6pay');
+      if (sys.category !== real.category && !isPosPixVsCard) continue;
 
       const rawDiff = real.amountCents - sys.amountCents;
       const absDiff = Math.abs(rawDiff);
-      if (absDiff < minDiffCents || absDiff > maxDiffCents) continue;
+      const dt = getEffectiveTimeDiffSec(sys, real);
+      if (dt > maxWindowSec) continue;
+
+      const dynamicMaxDiff =
+        reasonType === 'high_similarity' && dt <= 900
+          ? Math.max(maxDiffCents, Math.round(sys.amountCents * 0.12))
+          : maxDiffCents;
+      if (absDiff < minDiffCents || absDiff > dynamicMaxDiff) continue;
 
       const similarityPct = computeAmountSimilarityPct(sys.amountCents, real.amountCents);
       if (similarityPct < minSimilarityPct) continue;
 
-      let dt = getTimeDiffSec(sys, real);
-      if (
-        dt > maxWindowSec &&
-        real.source === 'rede' &&
-        (real.secondsOfDay || 0) < 12 * 3600 &&
-        (sys.secondsOfDay || 0) >= 12 * 3600
-      ) {
-        const dtPm = getTimeDiffSec(sys, { ...real, secondsOfDay: (real.secondsOfDay || 0) + 12 * 3600 });
-        if (dtPm <= maxWindowSec) dt = dtPm;
-      }
-      if (dt > maxWindowSec) continue;
-
       const isDelivery = isDeliveryOrderItem(sys);
       const deliveryBoost = reasonType === 'high_similarity' && isDelivery && rawDiff > 0 ? 0 : 10000;
+      const crossCatPenalty = sys.category === real.category ? 0 : 25000;
       const score =
         reasonType === 'high_similarity'
-          ? (100 - similarityPct) * 100000 + deliveryBoost + dt
-          : absDiff * 100000 + dt;
+          ? (100 - similarityPct) * 100000 + crossCatPenalty + deliveryBoost + dt
+          : absDiff * 100000 + crossCatPenalty + dt;
 
       candidates.push({ sys, real, rawDiff, absDiff, similarityPct, isDelivery, dt, score });
     }
@@ -698,7 +749,7 @@ function buildCashSimilarityBankSuggestions({
       const sugId = `sug_cash_sim_${sys.id}_${real.id}`;
       if (rejectedSuggestionIds.has(sugId)) continue;
 
-      const dt = getTimeDiffSec(sys, real);
+      const dt = getEffectiveTimeDiffSec(sys, real);
       const isDelivery = isDeliveryOrderItem(sys);
       const outOfWindowPenalty = dt <= Math.max(swapWindowSec, 2 * 3600) ? 0 : 1000000;
       const score = absDiff * 1000 + (isDelivery ? 0 : 5000) + outOfWindowPenalty + dt;
@@ -2215,6 +2266,7 @@ function buildPeriodDiagnostics({
   overrides,
   suggestions = [],
   missingInBank = [],
+  reconciliationScope = 'full_cash',
   rolloverWindowSec = OPERATIONAL_DAY_CUTOFF_SEC,
   businessOpenHourSec = 8 * 3600
 }) {
@@ -2347,53 +2399,74 @@ function buildPeriodDiagnostics({
   }
 
   if (sysCartao > 0 && redeFiles.length === 0 && c6PayFiles.length === 0) {
+    const activeChannels = reportCompleteness?.activeChannels || null;
+    const onlyRedeExpected = Boolean(activeChannels?.expectsRede && !activeChannels?.expectsC6Pay);
+    const onlyC6Expected = Boolean(activeChannels?.expectsC6Pay && !activeChannels?.expectsRede);
+    const bothExpected = Boolean(activeChannels?.expectsRede && activeChannels?.expectsC6Pay);
+    const missingTitle = onlyRedeExpected
+      ? 'Relatório da Maquininha Rede não importado'
+      : onlyC6Expected
+        ? 'Relatório da Maquininha C6 Pay não importado'
+        : bothExpected
+          ? 'Maquininhas Rede / C6 Pay não importadas'
+          : 'Relatório de Maquininha de Cartão não importado';
+    const missingTargetLabel = onlyRedeExpected
+      ? 'da maquininha Rede'
+      : onlyC6Expected
+        ? 'da maquininha C6 Pay'
+        : bothExpected
+          ? 'da Rede ou C6 Pay'
+          : 'da maquininha de cartão';
     validationWarnings.push({
       code: 'missing_card_acquirers',
       severity: missingHabitualAcquirers.length > 0 ? 'error' : 'warning',
-      title: 'Maquininhas Rede / C6 Pay não importadas',
-      message: `O PDV registrou ${cardSysCount} venda(s) em cartão (${formatBrlDiagnostic(sysCartao)}), mas nenhum arquivo da Rede ou C6 Pay foi enviado. Esses ${formatBrlDiagnostic(sysCartao)} ficam como falta até você importar os relatórios das maquininhas.`
+      title: missingTitle,
+      message: `O PDV registrou ${cardSysCount} venda(s) em cartão (${formatBrlDiagnostic(sysCartao)}), mas nenhum arquivo ${missingTargetLabel} foi enviado. Esses ${formatBrlDiagnostic(sysCartao)} ficam como falta até você importar o relatório de vendas.`
     });
   }
 
+  const isSalesOnlyScope = reconciliationScope === 'sales_only';
   const realCashGapCents =
     cashRealMirrorCents !== null && cashRealMirrorCents !== undefined
       ? Math.abs(Number(cashRealMirrorCents) - Number(sysSaldoDinheiro || 0))
       : Math.max(0, Number(expectedAfterSangriaCents || 0));
 
-  if (
-    txtSum.saldoDinheiroCents > 0 &&
-    countedCents === 0 &&
-    !cashDrawerZeroConfirmed &&
-    expectedAfterSangriaCents > 100 &&
-    realCashGapCents > 100
-  ) {
-    validationWarnings.push({
-      code: 'cash_drawer_txt_hint',
-      severity: 'warning',
-      title: 'Saldo em dinheiro na gaveta zerado',
-      message: `A Fita Mov.Caixa (.txt) informa saldo esperado de ${formatBrlDiagnostic(txtSum.saldoDinheiroCents)} (restando ${formatBrlDiagnostic(expectedAfterSangriaCents)} após sangria), enquanto o campo "Dinheiro Contado" está com R$ 0,00. Confira a contagem física na aba Espelho.`
-    });
-  } else if (sysSaldoDinheiro !== 0 && countedCents === null && relConfFile?.summary?.realRows?.saldo_dinheiro === undefined) {
-    validationWarnings.push({
-      code: 'cash_drawer_uninformed',
-      severity: 'info',
-      title: 'Falta informar o dinheiro contado na gaveta',
-      message: `Informe na aba Espelho quanto havia na gaveta após sangria (esperado pelo sistema: ${formatSignedBrlDiagnostic(expectedAfterSangriaCents)}).`
-    });
-  }
+  if (!isSalesOnlyScope) {
+    if (
+      txtSum.saldoDinheiroCents > 0 &&
+      countedCents === 0 &&
+      !cashDrawerZeroConfirmed &&
+      expectedAfterSangriaCents > 100 &&
+      realCashGapCents > 100
+    ) {
+      validationWarnings.push({
+        code: 'cash_drawer_txt_hint',
+        severity: 'warning',
+        title: 'Saldo em dinheiro na gaveta zerado',
+        message: `A Fita Mov.Caixa (.txt) informa saldo esperado de ${formatBrlDiagnostic(txtSum.saldoDinheiroCents)} (restando ${formatBrlDiagnostic(expectedAfterSangriaCents)} após sangria), enquanto o campo "Dinheiro Contado" está com R$ 0,00. Confira a contagem física na aba Espelho.`
+      });
+    } else if (sysSaldoDinheiro !== 0 && countedCents === null && relConfFile?.summary?.realRows?.saldo_dinheiro === undefined) {
+      validationWarnings.push({
+        code: 'cash_drawer_uninformed',
+        severity: 'info',
+        title: 'Falta informar o dinheiro contado na gaveta',
+        message: `Informe na aba Espelho quanto havia na gaveta após sangria (esperado pelo sistema: ${formatSignedBrlDiagnostic(expectedAfterSangriaCents)}).`
+      });
+    }
 
-  if (drawerDiagnosis && (drawerDiagnosis.isSystemNegative || (drawerDiagnosis.missingInitialFund && realCashGapCents >= 5000))) {
-    const prevPart = drawerDiagnosis.previousSession
-      ? ` O caixa anterior (${formatIsoBr(drawerDiagnosis.previousSession.referenceDate)}) encerrou com ${formatBrlDiagnostic(drawerDiagnosis.previousSession.cashSangriaCents)} em SANGRIA CX. RET (com esse fundo inicial, a diferença cairia para ${drawerDiagnosis.previousSession.simulatedDiffCents > 0 ? '+' : ''}${formatSignedBrlDiagnostic(drawerDiagnosis.previousSession.simulatedDiffCents)}).`
-      : '';
-    validationWarnings.push({
-      code: 'cash_drawer_negative_balance',
-      severity: 'error',
-      title: drawerDiagnosis.isSystemNegative
-        ? `Sistema Dinheiro negativo (${formatSignedBrlDiagnostic(drawerDiagnosis.systemSaldoCents)})${drawerDiagnosis.missingInitialFund ? ' • Sem Fundo de Caixa Inicial' : ''}`
-        : 'Gaveta sem Fundo de Caixa Inicial (R$ 0,00)',
-      message: `${drawerDiagnosis.missingInitialFund ? 'Fundo de Caixa / Suprimento veio R$ 0,00 no PDV/TXT enquanto houve saídas/sangrias na gaveta.' : 'As saídas em dinheiro superaram as entradas no PDV.'}${drawerDiagnosis.txtSaldoDinheiroCents !== null && drawerDiagnosis.txtSaldoDinheiroCents < 0 ? ` Fita Mov.Caixa aponta ${formatSignedBrlDiagnostic(drawerDiagnosis.txtSaldoDinheiroCents)}.` : ''}${prevPart}`
-    });
+    if (drawerDiagnosis && (drawerDiagnosis.isSystemNegative || (drawerDiagnosis.missingInitialFund && realCashGapCents >= 5000))) {
+      const prevPart = drawerDiagnosis.previousSession
+        ? ` O caixa anterior (${formatIsoBr(drawerDiagnosis.previousSession.referenceDate)}) encerrou com ${formatBrlDiagnostic(drawerDiagnosis.previousSession.cashSangriaCents)} em SANGRIA CX. RET (com esse fundo inicial, a diferença cairia para ${drawerDiagnosis.previousSession.simulatedDiffCents > 0 ? '+' : ''}${formatSignedBrlDiagnostic(drawerDiagnosis.previousSession.simulatedDiffCents)}).`
+        : '';
+      validationWarnings.push({
+        code: 'cash_drawer_negative_balance',
+        severity: 'error',
+        title: drawerDiagnosis.isSystemNegative
+          ? `Sistema Dinheiro negativo (${formatSignedBrlDiagnostic(drawerDiagnosis.systemSaldoCents)})${drawerDiagnosis.missingInitialFund ? ' • Sem Fundo de Caixa Inicial' : ''}`
+          : 'Gaveta sem Fundo de Caixa Inicial (R$ 0,00)',
+        message: `${drawerDiagnosis.missingInitialFund ? 'Fundo de Caixa / Suprimento veio R$ 0,00 no PDV/TXT enquanto houve saídas/sangrias na gaveta.' : 'As saídas em dinheiro superaram as entradas no PDV.'}${drawerDiagnosis.txtSaldoDinheiroCents !== null && drawerDiagnosis.txtSaldoDinheiroCents < 0 ? ` Fita Mov.Caixa aponta ${formatSignedBrlDiagnostic(drawerDiagnosis.txtSaldoDinheiroCents)}.` : ''}${prevPart}`
+      });
+    }
   }
 
   if (sysPendentes > 0 && overrides.pendentes === undefined && relConfFile?.summary?.realRows?.pendentes === undefined) {
@@ -2845,21 +2918,35 @@ export function runCashReconciliation({
   let mesaPdvSalesCents = 0;
 
   for (const [idx, row] of (pdvFile?.rows || []).entries()) {
-    const cat = row.category || 'outros';
+    let cat = row.category || 'outros';
+    let subType = row.subType || cat;
+    // Auto-cura em tempo de execução de sessões já salvas (ex.: TICKET / VOUCHER salvo anteriormente como 'outros')
+    if (cat === 'outros' && subType !== 'consumo_interno' && subType !== 'sem_bandeira') {
+      const rawForma = row.formaPagto || row.paymentMethodRaw || row.methodRaw || '';
+      const rawAdmin = row.administradora || '';
+      const rawDesc = row.description || '';
+      if (rawForma || rawAdmin || rawDesc) {
+        const healed = normalizePdvPayment(rawForma || rawDesc, rawAdmin, cfg);
+        if (healed.category && healed.category !== 'outros') {
+          cat = healed.category;
+          subType = healed.subType || healed.category;
+        }
+      }
+    }
     const isPendingSettlement = normalizeAsciiUpper(row.modulo || '').includes('PAGTO NP');
     const modUpperPdv = normalizeAsciiUpper(row.modulo || '');
     if (cat === 'dinheiro') pdvTotals.dinheiro += row.amountCents;
     else if (cat === 'pix') {
       pdvTotals.pix += row.amountCents;
       if (isPendingSettlement) pagtoNpPixCents += row.amountCents;
-      else if (row.subType === 'pago_online_pix') pagoOnlinePixCents += row.amountCents;
+      else if (subType === 'pago_online_pix') pagoOnlinePixCents += row.amountCents;
       else regularPixCents += row.amountCents;
     } else if (cat === 'cartao') pdvTotals.cartao += row.amountCents;
     else if (cat === 'pendente') pdvTotals.pendente += row.amountCents;
     else if (cat === 'ifood') pdvTotals.ifood += row.amountCents;
     else if (cat === 'ticket') pdvTotals.ticket += row.amountCents;
-    else if (row.subType === 'consumo_interno') pdvTotals.consumoInterno += row.amountCents;
-    else if (row.subType === 'sem_bandeira') pdvTotals.semBandeira += row.amountCents;
+    else if (subType === 'consumo_interno') pdvTotals.consumoInterno += row.amountCents;
+    else if (subType === 'sem_bandeira') pdvTotals.semBandeira += row.amountCents;
     else pdvTotals.outros += row.amountCents;
 
     if (modUpperPdv.includes('MESA')) {
@@ -2873,7 +2960,7 @@ export function runCashReconciliation({
         side: 'system',
         source: 'pdv',
         category: cat,
-        subCategory: isPendingSettlement ? 'pagto_np' : (row.subType || cat),
+        subCategory: isPendingSettlement ? 'pagto_np' : subType,
         amountCents: row.amountCents,
         netAmountCents: row.amountCents,
         feeCents: 0,
@@ -3151,8 +3238,8 @@ export function runCashReconciliation({
       }
       const refToken = String(row.nsu || row.transactionId || '').trim();
       const redeBaseKey = refToken
-        ? `rede_id|${row.dateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${row.subType || ''}|${refToken}`
-        : `rede_row|${row.dateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${row.subType || ''}|${String(row.bandeira || '').toUpperCase()}|${row.terminalCode || ''}`;
+        ? `rede_id|${cleanRedeCode}|${row.dateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${row.subType || ''}|${refToken}`
+        : `rede_row|${cleanRedeCode}|${row.dateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${row.subType || ''}|${String(row.bandeira || '').toUpperCase()}|${row.terminalCode || ''}`;
       if (checkCrossFileDuplicate(currentFileIdx, fileKeyCounts, redeBaseKey, fileStat, row.amountCents, row.isApproved && row.amountCents > 0)) {
         continue;
       }
@@ -3476,7 +3563,7 @@ export function runCashReconciliation({
     }
   }
 
-  // 3. Passe 3 — Conciliação Exata 1:1 (mesma categoria digital: pix↔pix ou cartao↔cartao)
+  // 3. Passe 3 + 3B — Conciliação Exata 1:1 (mesma categoria digital: pix↔pix ou cartao↔cartao, contemplando relógio 12h da Rede)
   const exactCandidates = [];
   for (const sys of systemItems) {
     if (usedSys.has(sys.id) || ignoredIds.has(sys.id)) continue;
@@ -3487,12 +3574,12 @@ export function runCashReconciliation({
       if (sys.category !== real.category) continue;
       const amtDiff = Math.abs(sys.amountCents - real.amountCents);
       if (amtDiff > tol) continue;
-      const dt = getTimeDiffSec(sys, real);
+      const { dt, usedRede12hShift } = getEffectiveTimeDiffResult(sys, real);
       if (dt > cfg.exactMatchWindowSec) continue;
 
       const penalty = getTerminalAffinityPenalty(sys, real);
       const score = amtDiff * 100000 + penalty * 1800 + dt;
-      exactCandidates.push({ sys, real, dt, score });
+      exactCandidates.push({ sys, real, dt, usedRede12hShift, score });
     }
   }
 
@@ -3502,50 +3589,57 @@ export function runCashReconciliation({
     usedSys.add(cand.sys.id);
     usedReal.add(cand.real.id);
     matchedPairs.push({
-      id: `match_exact_${cand.sys.id}_${cand.real.id}`,
+      id: cand.usedRede12hShift
+        ? `match_exact_pm_${cand.sys.id}_${cand.real.id}`
+        : `match_exact_${cand.sys.id}_${cand.real.id}`,
       matchType: 'matched_exact',
       reasonType: 'exact_1_to_1',
-      reasonText: `Bateu 1:1 (${cand.dt}s de diferença)`,
+      reasonText: cand.usedRede12hShift
+        ? `Bateu 1:1 (Rede formato 12h +12h • ${cand.dt}s)`
+        : `Bateu 1:1 (${cand.dt}s de diferença)`,
       systemItems: [cand.sys],
       realItems: [cand.real],
       amountCents: cand.sys.amountCents
     });
   }
 
-  // 3B. Passe complementar Rede 12h AM/PM (relatórios Rede exportam ex: 02:19 / 08:45 para 14:19 / 20:45 sem AM/PM)
-  const redePmCandidates = [];
+  // 3B.2 / Passe 3C (pos_pix_as_card) — Auto-concilia 1:1 vendas lançadas como Cartão no PDV pagas via PIX na maquininha (Rede / C6 Pay)
+  const posPixAsCardCandidates = [];
   for (const sys of systemItems) {
     if (usedSys.has(sys.id) || ignoredIds.has(sys.id)) continue;
-    if (sys.category !== 'pix' && sys.category !== 'cartao') continue;
-    if ((sys.secondsOfDay || 0) < 12 * 3600) continue;
+    if (sys.category !== 'cartao') continue;
 
     for (const real of realItems) {
       if (usedReal.has(real.id) || ignoredIds.has(real.id)) continue;
-      if (real.source !== 'rede' || sys.category !== real.category) continue;
-      if ((real.secondsOfDay || 0) >= 12 * 3600) continue;
+      if (real.category !== 'pix' || (real.source !== 'rede' && real.source !== 'c6pay')) continue;
       const amtDiff = Math.abs(sys.amountCents - real.amountCents);
       if (amtDiff > tol) continue;
-
-      const dtPm = getTimeDiffSec(sys, { ...real, secondsOfDay: (real.secondsOfDay || 0) + 12 * 3600 });
-      if (dtPm > cfg.exactMatchWindowSec) continue;
+      const { dt, usedRede12hShift } = getEffectiveTimeDiffResult(sys, real);
+      if (dt > cfg.exactMatchWindowSec) continue;
 
       const penalty = getTerminalAffinityPenalty(sys, real);
-      redePmCandidates.push({ sys, real, dtPm, score: amtDiff * 100000 + penalty * 1800 + dtPm });
+      const score = amtDiff * 100000 + penalty * 1800 + dt;
+      posPixAsCardCandidates.push({ sys, real, dt, usedRede12hShift, score });
     }
   }
-  redePmCandidates.sort((a, b) => a.score - b.score);
-  for (const cand of redePmCandidates) {
+
+  posPixAsCardCandidates.sort((a, b) => a.score - b.score);
+  for (const cand of posPixAsCardCandidates) {
     if (usedSys.has(cand.sys.id) || usedReal.has(cand.real.id)) continue;
     usedSys.add(cand.sys.id);
     usedReal.add(cand.real.id);
+    const diffCents = cand.real.amountCents - cand.sys.amountCents;
     matchedPairs.push({
-      id: `match_exact_pm_${cand.sys.id}_${cand.real.id}`,
+      id: `match_pospix_${cand.sys.id}_${cand.real.id}`,
       matchType: 'matched_exact',
-      reasonType: 'exact_1_to_1',
-      reasonText: `Bateu 1:1 (Rede formato 12h +12h • ${cand.dtPm}s)`,
+      reasonType: 'pos_pix_as_card',
+      reasonText: cand.usedRede12hShift
+        ? 'Pago via PIX na maquininha (lançado como Cartão no PDV • Rede 12h)'
+        : 'Pago via PIX na maquininha (lançado como Cartão no PDV)',
       systemItems: [cand.sys],
       realItems: [cand.real],
-      amountCents: cand.sys.amountCents
+      amountCents: cand.sys.amountCents,
+      ...(diffCents !== 0 ? { diffCents } : {})
     });
   }
 
@@ -3781,30 +3875,155 @@ export function runCashReconciliation({
     previousSessionContext: resolvedPreviousSession
   });
 
-  // 4. Passe 4 — Sugestões: Trocas de forma de pagamento & Split 1:N / N:1
+  // Resolver escopo de conciliação ('sales_only' vs 'full_cash') antes dos passes que dependem da gaveta
+  const resolveReconciliationScope = () => {
+    if (manualInputs?.reconciliationScope === 'sales_only' || manualInputs?.reconciliationScope === 'full_cash') {
+      return { scope: manualInputs.reconciliationScope, source: 'manual' };
+    }
+    const routineScope = companyRoutineProfile?.reconciliationScope;
+    if (routineScope === 'sales_only' || routineScope === 'full_cash') {
+      return { scope: routineScope, source: 'routine' };
+    }
+
+    const hasTouchedDrawer = Boolean(manualInputs?.cashCountedTouched);
+    const hasNonZeroCounted =
+      baseCashDrawer.countedCents !== null &&
+      baseCashDrawer.countedCents !== undefined &&
+      Number(baseCashDrawer.countedCents) !== 0;
+    const hasExplicitZeroWithoutAutoPatch =
+      manualInputs?.cashCountedCents === 0 && manualInputs?.cashDrawerZeroConfirmed !== true;
+    const hasSaldoDinheiroOverride = baseCashDrawer.overrides?.saldo_dinheiro !== undefined;
+    const hasRelConfRealDinheiro = relConfFile?.summary?.realRows?.saldo_dinheiro !== undefined;
+    const hasSummaryTxt = Boolean(summaryTxtFile);
+    const hasSangria =
+      Number(baseCashDrawer.sangriaCents || 0) > 0 ||
+      Number(baseCashDrawer.sangriaIntermediariaCents || 0) > 0 ||
+      manualInputs?.sangriaOverrideCents != null;
+    const hasFundoOrEntradas =
+      Number(baseCashDrawer.fundoManhaCents || 0) > 0 ||
+      Number(baseCashDrawer.fundoNoiteCents || 0) > 0 ||
+      Number(baseCashDrawer.outrasEntradasCents || 0) > 0 ||
+      manualInputs?.fundoManhaOverrideCents != null ||
+      manualInputs?.fundoNoiteOverrideCents != null ||
+      manualInputs?.outrasEntradasOverrideCents != null;
+    const hasSaidas =
+      Number(baseCashDrawer.saidasPagamentosCents || 0) > 0 ||
+      Number(baseCashDrawer.outrasSaidasCents || 0) > 0 ||
+      manualInputs?.saidasPagamentosOverrideCents != null ||
+      manualInputs?.outrasSaidasOverrideCents != null;
+    const hasManualAdjustments =
+      Array.isArray(baseCashDrawer.manualCashAdjustments) && baseCashDrawer.manualCashAdjustments.length > 0;
+
+    if (
+      hasTouchedDrawer ||
+      hasNonZeroCounted ||
+      hasExplicitZeroWithoutAutoPatch ||
+      hasSaldoDinheiroOverride ||
+      hasRelConfRealDinheiro ||
+      hasSummaryTxt ||
+      hasSangria ||
+      hasFundoOrEntradas ||
+      hasSaidas ||
+      hasManualAdjustments
+    ) {
+      return { scope: 'full_cash', source: 'auto' };
+    }
+
+    return { scope: 'sales_only', source: 'auto' };
+  };
+
+  const { scope: reconciliationScope, source: reconciliationScopeSource } = resolveReconciliationScope();
+  const isSalesOnlyScope = reconciliationScope === 'sales_only';
+
+  // 4. Passe 4 — Sugestões: Remoção de 10% na Maquininha, Trocas de forma de pagamento & Split 1:N / N:1
   const suggestions = [];
+  const reservedSugSys = new Set();
+  const reservedSugReal = new Set();
+
+  // 4.0 Sugestão de alta prioridade: Remoção da Taxa de Serviço 10% na Maquininha (antes de swapped_method genérico com dinheiro)
+  const serviceFeeRemovedCandidates = [];
+  for (const sys of systemItems) {
+    if (usedSys.has(sys.id) || ignoredIds.has(sys.id) || reservedSugSys.has(sys.id)) continue;
+    if (sys.category !== 'cartao' && sys.category !== 'pix') continue;
+
+    for (const real of realItems) {
+      if (usedReal.has(real.id) || ignoredIds.has(real.id) || reservedSugReal.has(real.id)) continue;
+      if (real.source !== 'rede' && real.source !== 'c6pay') continue;
+      if (real.category !== 'cartao' && real.category !== 'pix') continue;
+      if (Number(real.amountCents || 0) < 500 || sys.amountCents <= real.amountCents + tol) continue;
+
+      const expectedWithFeeCents = Math.round(real.amountCents * 1.10);
+      const feeFormulaDelta = Math.abs(expectedWithFeeCents - sys.amountCents);
+      if (feeFormulaDelta > 15) continue;
+
+      const dt = getEffectiveTimeDiffSec(sys, real);
+      if (dt > 900) continue;
+
+      const crossCatPenalty = sys.category === real.category ? 0 : 120;
+      const score = feeFormulaDelta * 10000 + crossCatPenalty + dt;
+      serviceFeeRemovedCandidates.push({ sys, real, dt, feeFormulaDelta, score });
+    }
+  }
+
+  serviceFeeRemovedCandidates.sort((a, b) => a.score - b.score);
+  for (const cand of serviceFeeRemovedCandidates) {
+    if (usedSys.has(cand.sys.id) || usedReal.has(cand.real.id)) continue;
+    if (reservedSugSys.has(cand.sys.id) || reservedSugReal.has(cand.real.id)) continue;
+
+    const sugId = `sug_fee10_${cand.sys.id}_${cand.real.id}`;
+    if (rejectedSuggestionIds.has(sugId)) continue;
+
+    reservedSugSys.add(cand.sys.id);
+    reservedSugReal.add(cand.real.id);
+
+    const rawDiff = cand.real.amountCents - cand.sys.amountCents;
+    const similarityPct = computeAmountSimilarityPct(cand.sys.amountCents, cand.real.amountCents);
+    const refLabel = cand.sys.referenceCode ? ` (${cand.sys.referenceCode})` : '';
+    const acqLabel = cand.real.source === 'rede' ? 'Rede' : 'C6 Pay';
+    const suggestionObj = {
+      id: sugId,
+      reasonType: 'service_fee_removed',
+      reasonText: `Taxa 10% retirada na maquininha: PDV fechou ${formatBrlDiagnostic(cand.sys.amountCents)}${refLabel} com 10% (${cand.sys.timeStr}), mas cliente pagou ${formatBrlDiagnostic(cand.real.amountCents)} sem 10% na ${acqLabel} (${cand.real.category.toUpperCase()} • ${cand.real.timeStr}) • dif. -${formatBrlDiagnostic(Math.abs(rawDiff))}`,
+      amountCents: cand.sys.amountCents,
+      diffCents: rawDiff,
+      similarityPct,
+      systemIds: [cand.sys.id],
+      realIds: [cand.real.id],
+      systemItems: [cand.sys],
+      realItems: [cand.real]
+    };
+
+    if (confirmedSuggestionIds.has(sugId)) {
+      usedSys.add(cand.sys.id);
+      usedReal.add(cand.real.id);
+      matchedPairs.push({
+        id: `match_conf_${sugId}`,
+        matchType: 'matched_manual',
+        reasonType: 'service_fee_removed',
+        reasonText: suggestionObj.reasonText,
+        systemItems: [cand.sys],
+        realItems: [cand.real],
+        amountCents: cand.sys.amountCents,
+        diffCents: rawDiff
+      });
+    } else {
+      suggestions.push(suggestionObj);
+    }
+  }
+
   const swapCandidates = [];
   for (const sys of systemItems) {
-    if (usedSys.has(sys.id) || ignoredIds.has(sys.id)) continue;
+    if (usedSys.has(sys.id) || ignoredIds.has(sys.id) || reservedSugSys.has(sys.id)) continue;
     if (!isReconcilablePdvCategory(sys.category)) continue;
 
     for (const real of realItems) {
-      if (usedReal.has(real.id) || ignoredIds.has(real.id)) continue;
+      if (usedReal.has(real.id) || ignoredIds.has(real.id) || reservedSugReal.has(real.id)) continue;
       const amtDiff = Math.abs(sys.amountCents - real.amountCents);
       if (amtDiff > tol) continue;
-      let dt = getTimeDiffSec(sys, real);
       const maxSwapWindow = swapEligiblePostCloseIds.has(real.id)
         ? postCloseDelayWindowSec
         : cfg.swapWindowSec;
-      if (
-        dt > maxSwapWindow &&
-        real.source === 'rede' &&
-        (real.secondsOfDay || 0) < 12 * 3600 &&
-        (sys.secondsOfDay || 0) >= 12 * 3600
-      ) {
-        const dtPm = getTimeDiffSec(sys, { ...real, secondsOfDay: (real.secondsOfDay || 0) + 12 * 3600 });
-        if (dtPm <= cfg.swapWindowSec) dt = dtPm;
-      }
+      const dt = getEffectiveTimeDiffSec(sys, real);
       if (dt > maxSwapWindow) continue;
 
       const prio = sys.category === 'dinheiro' ? 0 : 900;
@@ -3813,8 +4032,6 @@ export function runCashReconciliation({
   }
 
   swapCandidates.sort((a, b) => a.score - b.score);
-  const reservedSugSys = new Set();
-  const reservedSugReal = new Set();
 
   for (const cand of swapCandidates) {
     if (usedSys.has(cand.sys.id) || usedReal.has(cand.real.id)) continue;
@@ -3854,12 +4071,13 @@ export function runCashReconciliation({
     }
   }
 
-  // Split 1:N (1 venda PDV = soma de 2..4 entradas reais)
+  // Split 1:N (1 venda PDV = soma de 2..4 entradas reais, combinando cartão + PIX de maquininha com tolerância de divisão)
   for (const sys of systemItems) {
     if (usedSys.has(sys.id) || ignoredIds.has(sys.id) || reservedSugSys.has(sys.id)) continue;
     if (!isReconcilablePdvCategory(sys.category)) continue;
     const freeReal = realItems.filter(r => !usedReal.has(r.id) && !ignoredIds.has(r.id) && !reservedSugReal.has(r.id));
-    const subset = findBestSubsetSums(sys.amountCents, freeReal, 4, tol, cfg.splitWindowSec, sys);
+    const splitTol = sys.category === 'cartao' ? Math.max(tol, 5) : tol;
+    const subset = findBestSubsetSums(sys.amountCents, freeReal, 4, splitTol, cfg.splitWindowSec, sys);
     if (!subset) continue;
 
     const sugId = `sug_split_${sys.id}_${subset.map(r => r.id).join('_')}`;
@@ -3867,11 +4085,15 @@ export function runCashReconciliation({
     reservedSugSys.add(sys.id);
     subset.forEach(r => reservedSugReal.add(r.id));
 
+    const realSumCents = subset.reduce((acc, r) => acc + Number(r.amountCents || 0), 0);
+    const splitDiffCents = realSumCents - sys.amountCents;
+
     const suggestionObj = {
       id: sugId,
       reasonType: 'split_1_to_n',
       reasonText: `1 venda no PDV (${sys.timeStr}) equivale à soma de ${subset.length} entradas reais`,
       amountCents: sys.amountCents,
+      ...(splitDiffCents !== 0 ? { diffCents: splitDiffCents } : {}),
       systemIds: [sys.id],
       realIds: subset.map(r => r.id),
       systemItems: [sys],
@@ -3887,7 +4109,8 @@ export function runCashReconciliation({
         reasonText: suggestionObj.reasonText,
         systemItems: [sys],
         realItems: subset,
-        amountCents: sys.amountCents
+        amountCents: sys.amountCents,
+        ...(splitDiffCents !== 0 ? { diffCents: splitDiffCents } : {})
       });
     } else {
       suggestions.push(suggestionObj);
@@ -3896,24 +4119,28 @@ export function runCashReconciliation({
 
   // Agrupado N:1 (soma de 2..4 vendas PDV = 1 entrada real, respeitando causalidade e coerência da gaveta)
   const initialSwappedDinheiroCents = sumDinheiroMatchedToDigital(matchedPairs);
-  const availableCashShortageForGroupCents = baseCashDrawer.hasCashRealForCoherence
-    ? Math.max(0, -(baseCashDrawer.baseDrawerDiffCents + initialSwappedDinheiroCents))
-    : Infinity;
+  const effectiveHasCashRealForGroup = !isSalesOnlyScope && baseCashDrawer.hasCashRealForCoherence;
+  const availableCashShortageForGroupCents = isSalesOnlyScope
+    ? 0
+    : baseCashDrawer.hasCashRealForCoherence
+      ? Math.max(0, -(baseCashDrawer.baseDrawerDiffCents + initialSwappedDinheiroCents))
+      : Infinity;
 
   for (const real of realItems) {
     if (usedReal.has(real.id) || ignoredIds.has(real.id) || reservedSugReal.has(real.id)) continue;
+    const groupTol = (real.source === 'rede' || real.source === 'c6pay') ? Math.max(tol, 5) : tol;
     const freeSys = systemItems.filter(
       (s) =>
         !usedSys.has(s.id) &&
         !ignoredIds.has(s.id) &&
         !reservedSugSys.has(s.id) &&
         isReconcilablePdvCategory(s.category) &&
-        !(s.category === 'dinheiro' && baseCashDrawer.hasCashRealForCoherence && availableCashShortageForGroupCents < Math.max(tol, 100))
+        !(s.category === 'dinheiro' && (isSalesOnlyScope || (effectiveHasCashRealForGroup && availableCashShortageForGroupCents < Math.max(tol, 100))))
     );
-    let subset = findBestSubsetSums(real.amountCents, freeSys, 4, tol, cfg.splitWindowSec, real, {
+    let subset = findBestSubsetSums(real.amountCents, freeSys, 4, groupTol, cfg.splitWindowSec, real, {
       maxAfterTargetSec: 45 * 60
     });
-    if (subset && baseCashDrawer.hasCashRealForCoherence) {
+    if (subset && effectiveHasCashRealForGroup) {
       const subsetDinheiroCents = subset
         .filter((s) => s.category === 'dinheiro')
         .reduce((acc, s) => acc + Number(s.amountCents || 0), 0);
@@ -3922,7 +4149,7 @@ export function runCashReconciliation({
           real.amountCents,
           freeSys.filter((s) => s.category !== 'dinheiro'),
           4,
-          tol,
+          groupTol,
           cfg.splitWindowSec,
           real,
           { maxAfterTargetSec: 45 * 60 }
@@ -3935,6 +4162,9 @@ export function runCashReconciliation({
     if (rejectedSuggestionIds.has(sugId)) continue;
     reservedSugReal.add(real.id);
     subset.forEach(s => reservedSugSys.add(s.id));
+
+    const sysSumCents = subset.reduce((acc, s) => acc + Number(s.amountCents || 0), 0);
+    const groupDiffCents = real.amountCents - sysSumCents;
 
     const hasDeliveryInSubset = subset.some((s) => isDeliveryOrderItem(s));
     const hasNonDeliveryInSubset = subset.some((s) => !isDeliveryOrderItem(s));
@@ -3949,6 +4179,7 @@ export function runCashReconciliation({
       reasonText: `Soma de ${subset.length} vendas do PDV equivale a 1 entrada em ${real.source.toUpperCase()} (${real.timeStr})${mixedDeliveryHint}`,
       ...(hasDeliveryInSubset ? { isDelivery: true } : {}),
       amountCents: real.amountCents,
+      ...(groupDiffCents !== 0 ? { diffCents: groupDiffCents } : {}),
       systemIds: subset.map(s => s.id),
       realIds: [real.id],
       systemItems: subset,
@@ -3964,7 +4195,8 @@ export function runCashReconciliation({
         reasonText: suggestionObj.reasonText,
         systemItems: subset,
         realItems: [real],
-        amountCents: real.amountCents
+        amountCents: real.amountCents,
+        ...(groupDiffCents !== 0 ? { diffCents: groupDiffCents } : {})
       });
     } else {
       suggestions.push(suggestionObj);
@@ -4003,22 +4235,24 @@ export function runCashReconciliation({
     swapWindowSec: cfg.swapWindowSec
   });
 
-  // 4B.2 Sugestões de alta semelhança para vendas lançadas em Dinheiro vs Sobras no Banco/Maquininha
-  buildCashSimilarityBankSuggestions({
-    systemItems,
-    realItems,
-    usedSys,
-    usedReal,
-    ignoredIds,
-    reservedSugSys,
-    reservedSugReal,
-    rejectedSuggestionIds,
-    confirmedSuggestionIds,
-    matchedPairs,
-    suggestions,
-    tol,
-    swapWindowSec: cfg.swapWindowSec
-  });
+  // 4B.2 Sugestões de alta semelhança para vendas lançadas em Dinheiro vs Sobras no Banco/Maquininha (somente quando gaveta faz parte do escopo)
+  if (!isSalesOnlyScope) {
+    buildCashSimilarityBankSuggestions({
+      systemItems,
+      realItems,
+      usedSys,
+      usedReal,
+      ignoredIds,
+      reservedSugSys,
+      reservedSugReal,
+      rejectedSuggestionIds,
+      confirmedSuggestionIds,
+      matchedPairs,
+      suggestions,
+      tol,
+      swapWindowSec: cfg.swapWindowSec
+    });
+  }
 
   // 4C. Sugestões de Madrugada Bancária D+1 (antes da abertura do estabelecimento, ex: 01h-07:30 quando abre às 08:00)
   buildOvernightRolloverSuggestions({
@@ -4141,6 +4375,10 @@ export function runCashReconciliation({
   const sysSemBandeira = relSys.sem_bandeira ?? 0;
   const sysOutros = Math.max(0, (relSys.outros ?? pdvTotals.outros) + reclassifiedDeltaByCat.outros);
 
+  // Correlação e Auditoria Completa Adaptativa por Empresa
+  const reportCompleteness = assessCashReportCompleteness(parsedFiles, companyRoutineProfile);
+  const activeChannels = reportCompleteness?.activeChannels || null;
+
   const makeMirrorRow = (key, label, systemCents, computedRealCents, isAuto = false, sourceNote = '') => {
     const realCents = overrides[key] !== undefined ? overrides[key] : computedRealCents;
     const hasRealInput = realCents !== null && realCents !== undefined;
@@ -4148,70 +4386,132 @@ export function runCashReconciliation({
     return { key, label, systemCents, realCents: realCents ?? 0, hasRealInput, diffCents, isAuto, sourceNote };
   };
 
+  const hasRedeChannel = redeFiles.length > 0 || Boolean(activeChannels?.expectsRede);
+  const hasC6PayChannel = c6PayFiles.length > 0 || Boolean(activeChannels?.expectsC6Pay);
+  const cardChannelLabel =
+    hasRedeChannel && !hasC6PayChannel
+      ? 'Rede'
+      : hasC6PayChannel && !hasRedeChannel
+        ? 'C6 Pay'
+        : hasRedeChannel && hasC6PayChannel
+          ? 'Rede + C6 Pay'
+          : 'Maquininha de Cartão';
+  const cardSourceNote =
+    sysCartao > 0 && redeFiles.length === 0 && c6PayFiles.length === 0
+      ? `${cardChannelLabel} (arquivos ainda não importados)`
+      : cardChannelLabel;
+
+  const hasOfxChannel = ofxFiles.length > 0 || Boolean(activeChannels?.expectsOfx);
+  const pixSourceParts = [];
+  if (hasOfxChannel) pixSourceParts.push('OFX');
+  if (redeFiles.length > 0 || pixBreakdown.redePixCents > 0) pixSourceParts.push('Rede PIX');
+  if (c6PayFiles.length > 0 || pixBreakdown.c6PayPostCutoffCents > 0) pixSourceParts.push('C6 Pay pós-corte');
+  const pixSourceNote = pixSourceParts.length > 0 ? pixSourceParts.join(' + ') : 'PIX Digital';
+
+  const cashDrawerMirrorRow = isSalesOnlyScope
+    ? {
+        key: 'saldo_dinheiro',
+        label: 'Saldo em Dinheiro',
+        systemCents: sysSaldoDinheiro,
+        realCents: 0,
+        hasRealInput: false,
+        diffCents: 0,
+        isAuto: false,
+        sourceNote: 'Vendas em dinheiro no PDV (fora do foco Conciliar Vendas)',
+        isExcludedFromScope: true
+      }
+    : makeMirrorRow(
+        'saldo_dinheiro',
+        'Saldo em Dinheiro',
+        sysSaldoDinheiro,
+        cashRealMirrorCents,
+        false,
+        swappedToDigitalCents > 0
+          ? `R$ ${(swappedToDigitalCents / 100).toFixed(2)} recebidos via Pix/Cartão (compensa no Total Geral)`
+          : ''
+      );
+
   const mirrorRows = [
-    makeMirrorRow(
-      'saldo_dinheiro',
-      'Saldo em Dinheiro',
-      sysSaldoDinheiro,
-      cashRealMirrorCents,
-      false,
-      swappedToDigitalCents > 0
-        ? `R$ ${(swappedToDigitalCents / 100).toFixed(2)} recebidos via Pix/Cartão (compensa no Total Geral)`
-        : ''
-    ),
+    cashDrawerMirrorRow,
     makeMirrorRow(
       'cartao',
       'Crédito, Débito e Voucher',
       sysCartao,
       realCartaoCents,
       true,
-      sysCartao > 0 && redeFiles.length === 0 && c6PayFiles.length === 0
-        ? 'Rede + C6 Pay (arquivos ainda não importados)'
-        : 'Rede + C6 Pay'
+      cardSourceNote
     ),
     makeMirrorRow('ifood', 'iFood', sysIfood, relConfFile?.summary?.realRows?.ifood ?? (sysIfood === 0 ? 0 : null), false),
     makeMirrorRow('pendentes', 'Pendentes', sysPendentes, relConfFile?.summary?.realRows?.pendentes ?? (sysPendentes === 0 ? 0 : null), false),
-    makeMirrorRow('pix', 'Pix', sysPix, realPixCents, true, 'OFX + Rede PIX + C6 Pay pós-corte'),
+    makeMirrorRow('pix', 'Pix', sysPix, realPixCents, true, pixSourceNote),
     makeMirrorRow('pago_online', 'Pago Online', sysPagoOnline, relConfFile?.summary?.realRows?.pago_online ?? (sysPagoOnline === 0 ? 0 : null), false),
     makeMirrorRow('ticket', 'Ticket', sysTicket, relConfFile?.summary?.realRows?.ticket ?? (sysTicket === 0 ? 0 : null), false),
     makeMirrorRow('sem_bandeira', 'Sem Bandeira*', sysSemBandeira, relConfFile?.summary?.realRows?.sem_bandeira ?? 0, false),
     makeMirrorRow('outros', 'Outros', sysOutros, relConfFile?.summary?.realRows?.outros ?? (sysOutros === 0 ? 0 : null), false)
   ];
 
-  const systemTotalCents = mirrorRows.reduce((s, r) => s + r.systemCents, 0);
-  const realTotalCents = mirrorRows.reduce((s, r) => s + r.realCents, 0);
+  const salesRows = mirrorRows.filter((r) => r.key !== 'saldo_dinheiro');
+  const salesSystemTotalCents = salesRows.reduce((s, r) => s + r.systemCents, 0);
+  const salesRealTotalCents = salesRows.reduce((s, r) => s + r.realCents, 0);
+  const salesDiffCents = salesRealTotalCents - salesSystemTotalCents;
+
+  const scopedMirrorRows = mirrorRows.filter((r) => !r.isExcludedFromScope);
+  const systemTotalCents = scopedMirrorRows.reduce((s, r) => s + r.systemCents, 0);
+  const realTotalCents = scopedMirrorRows.reduce((s, r) => s + r.realCents, 0);
   const diffTotalCents = realTotalCents - systemTotalCents;
 
-  // Diferença apenas das linhas efetivamente apuradas/informadas (evita que Pendentes não digitados forcem falsa FALTA)
-  const confirmedDiffCents = mirrorRows.filter(r => r.hasRealInput).reduce((s, r) => s + r.diffCents, 0);
+  // Diferença apenas das linhas efetivamente apuradas/informadas dentro do escopo ativo
+  const confirmedDiffCents = scopedMirrorRows.filter(r => r.hasRealInput).reduce((s, r) => s + r.diffCents, 0);
 
   const digitalSystemTotal = sysCartao + sysPix;
   const digitalRealTotal = realCartaoCents + realPixCents;
   const digitalDiffCents = digitalRealTotal - digitalSystemTotal;
 
-  const hasCashRealInformedFromDrawer = hasCashRealInformed;
-  const cashMirrorRow = mirrorRows.find((r) => r.key === 'saldo_dinheiro') || null;
-  const cashDrawerDiffCents = cashMirrorRow ? Number(cashMirrorRow.diffCents || 0) : 0;
+  let posPixMatchedToCardCents = 0;
+  let posPixMatchedToCardCount = 0;
+  for (const pair of matchedPairs) {
+    const hasCardSys = (pair.systemItems || []).some((s) => s?.category === 'cartao');
+    if (!hasCardSys) continue;
+    for (const r of pair.realItems || []) {
+      if (r?.category === 'pix' && (r.source === 'rede' || r.source === 'c6pay')) {
+        posPixMatchedToCardCents += Number(r.amountCents || 0);
+        posPixMatchedToCardCount += 1;
+      }
+    }
+  }
 
-  // 5B. Sugestões inteligentes de gaveta: pedidos Delivery/PDV em Dinheiro compatíveis com falta (-R$) -> Nota Pendente
-  // ou pedidos Pendentes/Faltas compatíveis com sobra física (+R$) -> Dinheiro
-  buildDrawerCashAnomalySuggestions({
-    systemItems,
-    missingInBank,
-    usedSys,
-    ignoredIds,
-    reservedSugSys,
-    rejectedSuggestionIds,
-    suggestions,
-    hasCashRealInformed: hasCashRealInformedFromDrawer,
-    cashDrawerDiffCents,
-    swappedToDigitalCents,
-    tol
-  });
+  const effectiveHasCashRealInformed = isSalesOnlyScope ? false : hasCashRealInformed;
+  const effectiveCountedCents =
+    isSalesOnlyScope && !manualInputs?.cashCountedTouched && countedCents === 0 && cashDrawerZeroConfirmed
+      ? null
+      : countedCents;
+  const cashMirrorRow = mirrorRows.find((r) => r.key === 'saldo_dinheiro') || null;
+  const cashDrawerDiffCents = isSalesOnlyScope ? 0 : (cashMirrorRow ? Number(cashMirrorRow.diffCents || 0) : 0);
+
+  // 5B. Sugestões inteligentes de gaveta (somente quando escopo inclui a gaveta física)
+  if (!isSalesOnlyScope) {
+    buildDrawerCashAnomalySuggestions({
+      systemItems,
+      missingInBank,
+      usedSys,
+      ignoredIds,
+      reservedSugSys,
+      rejectedSuggestionIds,
+      suggestions,
+      hasCashRealInformed: effectiveHasCashRealInformed,
+      cashDrawerDiffCents,
+      swappedToDigitalCents,
+      tol
+    });
+  }
 
   // Score de saúde (0-100): reflete divergência proporcional + pendências abertas sem mascarar faltas
-  const baseVolume = Math.max(digitalSystemTotal, systemTotalCents, 1);
-  const absFocusDiff = hasCashRealInformed ? Math.abs(confirmedDiffCents) : Math.abs(digitalDiffCents);
+  const baseVolume = isSalesOnlyScope
+    ? Math.max(salesSystemTotalCents, digitalSystemTotal, 1)
+    : Math.max(digitalSystemTotal, systemTotalCents, 1);
+  const absFocusDiff = isSalesOnlyScope
+    ? Math.abs(confirmedDiffCents)
+    : (effectiveHasCashRealInformed ? Math.abs(confirmedDiffCents) : Math.abs(digitalDiffCents));
   const diffRatio = Math.min(1, absFocusDiff / baseVolume);
   const smallDiffSugCount = suggestions.filter(
     (s) => s.reasonType === 'small_diff' || s.reasonType === 'high_similarity'
@@ -4225,8 +4525,16 @@ export function runCashReconciliation({
   const smallDiffSugPenaltyPts = smallDiffSugCount * 1.5;
   const missingPenaltyPts = missingInBank.length * 3;
   const extraPenaltyPts = extraInBank.length * 2;
-  const unmatchedPenalty =
+  const rawUnmatchedPenalty =
     structuralSugPenaltyPts + smallDiffSugPenaltyPts + missingPenaltyPts + extraPenaltyPts;
+  const unmatchedVolumeCents =
+    missingInBank.reduce((s, x) => s + Number(x.amountCents || 0), 0) +
+    extraInBank.reduce((s, x) => s + Number(x.amountCents || 0), 0);
+  const unmatchedPenaltyCap = Math.max(
+    35,
+    Math.min(85, Math.round((unmatchedVolumeCents / Math.max(baseVolume * 2, 1)) * 100) + 25)
+  );
+  const unmatchedPenalty = Math.min(rawUnmatchedPenalty, unmatchedPenaltyCap);
   const rawScore = Math.max(0, Math.min(100, Math.round((1 - diffRatio * 2.5) * 100 - unmatchedPenalty)));
   const totalPenaltyPts = Math.max(0, 100 - rawScore);
   const healthBreakdown = {
@@ -4263,7 +4571,9 @@ export function runCashReconciliation({
   if (nonDrawerSugCount > 0 && absFocusDiff <= Math.max(tol, 100)) {
     status = 'attention';
   } else if (absFocusDiff > Math.max(tol, 100)) {
-    const referenceDiff = hasCashRealInformed ? confirmedDiffCents : digitalDiffCents;
+    const referenceDiff = isSalesOnlyScope
+      ? confirmedDiffCents
+      : (effectiveHasCashRealInformed ? confirmedDiffCents : digitalDiffCents);
     status = referenceDiff < 0 ? 'shortage' : 'surplus';
   } else if (missingInBank.length > 0 || extraInBank.length > 0) {
     status = 'attention';
@@ -4271,9 +4581,6 @@ export function runCashReconciliation({
 
   const totalMdrFeeCents = activeRealItems.reduce((s, r) => s + (r.feeCents || 0), 0);
   const totalNetDigitalCents = activeRealItems.reduce((s, r) => s + (r.netAmountCents ?? r.amountCents), 0);
-
-  // Correlação e Auditoria Completa (7 DataDivas + 3 Banco)
-  const reportCompleteness = assessCashReportCompleteness(parsedFiles, companyRoutineProfile);
 
   const relConfPagoOnlineCents = relSys.pago_online !== undefined ? Number(relSys.pago_online) : null;
   const pixComposition = {
@@ -4312,9 +4619,9 @@ export function runCashReconciliation({
     txtSum,
     summaryTxtFile,
     outflowClassification,
-    countedCents,
-    cashDrawerZeroConfirmed,
-    cashRealMirrorCents,
+    countedCents: effectiveCountedCents,
+    cashDrawerZeroConfirmed: isSalesOnlyScope ? false : cashDrawerZeroConfirmed,
+    cashRealMirrorCents: isSalesOnlyScope ? null : cashRealMirrorCents,
     expectedAfterSangriaCents,
     sysSaldoDinheiro,
     drawerDiagnosis: baseCashDrawer.drawerDiagnosis,
@@ -4330,6 +4637,7 @@ export function runCashReconciliation({
     overrides,
     suggestions,
     missingInBank,
+    reconciliationScope,
     rolloverWindowSec,
     businessOpenHourSec
   });
@@ -4365,6 +4673,14 @@ export function runCashReconciliation({
     realTotalCents,
     diffTotalCents,
     digitalDiffCents,
+    reconciliationScope,
+    reconciliationScopeSource,
+    salesSystemTotalCents,
+    salesRealTotalCents,
+    salesDiffCents,
+    cashDrawerPhysicalSystemCents: sysSaldoDinheiro,
+    posPixMatchedToCardCents,
+    posPixMatchedToCardCount,
     mirrorRows,
     reportCompleteness,
     periodDiagnostics,
@@ -4389,7 +4705,7 @@ export function runCashReconciliation({
       expectedTotalCents,
       expectedAfterSangriaCents,
       adjustedCashExpectedCents,
-      countedCents,
+      countedCents: effectiveCountedCents,
       swappedToDigitalCents,
       manualOutflowsCents,
       manualInflowsCents,

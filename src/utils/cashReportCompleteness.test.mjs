@@ -15,7 +15,7 @@ import {
 } from './cashCompanyRoutineHelper.mjs';
 import { runCashReconciliation } from './cashReconciliationEngine.mjs';
 
-test('assessCashReportCompleteness tracks all 7 DataDivas and 3 bank reports and warns accurately on missing files', () => {
+test('assessCashReportCompleteness adapta checklist SaaS sem cobrar Caixa Cego/C6 Pay/OFX não utilizados e valida 10/10 quando completos', () => {
   assert.equal(DATADIVAS_REPORT_SPECS.length, 7);
   assert.equal(BANK_REPORT_SPECS.length, 3);
 
@@ -27,18 +27,21 @@ test('assessCashReportCompleteness tracks all 7 DataDivas and 3 bank reports and
     { parsed: { status: 'password_required', fileType: 'adquirente_c6pay' } }
   ]);
 
+  // Tenant novo sem rotina aprendida: cobra apenas os relatórios presentes/tentados (sem exigir Caixa Cego nem Rede)
   assert.equal(partial.system.presentCount, 3);
-  assert.equal(partial.system.totalExpected, 7);
-  assert.equal(partial.system.missing.length, 4);
+  assert.equal(partial.system.totalExpected, 3);
+  assert.equal(partial.system.missing.length, 0);
   assert.equal(partial.bank.presentCount, 1);
-  assert.equal(partial.bank.totalExpected, 3);
-  assert.equal(partial.bank.missing.length, 2);
+  assert.equal(partial.bank.totalExpected, 2);
+  assert.equal(partial.bank.missing.length, 1);
+  assert.equal(partial.bank.missing[0].fileType, 'adquirente_c6pay');
   assert.equal(partial.totalPresent, 4);
-  assert.equal(partial.totalExpected, 10);
+  assert.equal(partial.totalExpected, 5);
   assert.equal(partial.isComplete, false);
-  assert.equal(partial.warnings.length, 2);
-  assert.match(partial.warnings[0], /4 de 7/);
-  assert.match(partial.warnings[1], /C6 Pay/);
+  assert.equal(partial.warnings.length, 1);
+  assert.match(partial.warnings[0], /C6 Pay/);
+  assert.ok(partial.optionalAvailableItems.some((i) => i.fileType === 'fechamento_resumo_txt' && i.isOptionalAvailable));
+  assert.ok(partial.optionalAvailableItems.some((i) => i.fileType === 'adquirente_rede' && i.isOptionalAvailable));
 
   const complete = assessCashReportCompleteness([
     ...DATADIVAS_REPORT_SPECS.map((s) => ({ status: 'ok', fileType: s.fileType })),
@@ -50,6 +53,55 @@ test('assessCashReportCompleteness tracks all 7 DataDivas and 3 bank reports and
   assert.equal(complete.percent, 100);
   assert.equal(complete.isComplete, true);
   assert.equal(complete.warnings.length, 0);
+});
+
+test('assessCashReportCompleteness entrega Checklist 100% para cliente exclusivo Rede sem OFX e sem Caixa Cego (cenário Granja) e slot neutro quando nenhuma maquininha foi enviada', () => {
+  const granjaFiles = [
+    { status: 'ok', fileType: 'pdv_vendas', rows: [{ category: 'cartao', amountCents: 3205172 }] },
+    { status: 'ok', fileType: 'rel_conferencia', summary: { systemRows: { cartao: 3205172, pix: 0 } } },
+    { status: 'ok', fileType: 'fechamento_txt' },
+    { status: 'ok', fileType: 'pdv_itens_vendidos' },
+    { status: 'ok', fileType: 'pdv_cancelamentos' },
+    { status: 'ok', fileType: 'pdv_descontos' },
+    { status: 'ok', fileType: 'adquirente_rede', rows: [{ isApproved: true, category: 'pix', amountCents: 815398 }] }
+  ];
+
+  const granjaComp = assessCashReportCompleteness(granjaFiles, null);
+  assert.equal(granjaComp.percent, 100);
+  assert.equal(granjaComp.isComplete, true);
+  assert.deepEqual(granjaComp.warnings, []);
+  assert.deepEqual(granjaComp.activeChannels, {
+    hasOfx: false,
+    hasRede: true,
+    hasC6Pay: false,
+    expectsOfx: false,
+    expectsRede: true,
+    expectsC6Pay: false,
+    expectsCaixaCego: false,
+    expectsMovCaixaTxt: true
+  });
+  const optTypes = granjaComp.optionalAvailableItems.map((i) => i.fileType);
+  assert.ok(optTypes.includes('fechamento_resumo_txt'));
+  assert.ok(optTypes.includes('extrato_ofx'));
+  assert.ok(optTypes.includes('adquirente_c6pay'));
+
+  // Novo tenant com vendas em cartão e PIX no PDV mas nenhum banco/maquininha enviado ainda -> 1 slot neutro Maquininha + 1 OFX
+  const brandNewNoBank = assessCashReportCompleteness([
+    {
+      status: 'ok',
+      fileType: 'pdv_vendas',
+      rows: [
+        { category: 'cartao', amountCents: 15000 },
+        { category: 'pix', amountCents: 5000 }
+      ]
+    },
+    { status: 'ok', fileType: 'rel_conferencia' }
+  ]);
+  assert.equal(brandNewNoBank.isComplete, false);
+  assert.deepEqual(
+    brandNewNoBank.bank.items.map((i) => i.shortLabel),
+    ['Extrato Banco (OFX)', 'Maquininha de Cartão']
+  );
 });
 
 

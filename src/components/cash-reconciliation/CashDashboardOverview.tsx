@@ -223,16 +223,72 @@ export function CashDashboardOverview({
       ...(DATADIVAS_REPORT_SPECS as ReadonlyArray<RoutineSpecItem>),
       ...(BANK_REPORT_SPECS as ReadonlyArray<RoutineSpecItem>).slice(1)
     ];
+    const reportsMap = routineProfile?.reports || {};
+    const hasLearnedAnyReport = Object.values(reportsMap).some(
+      (r) => r && Number(r.seenCount || 0) > 0 && r.enabled !== false
+    );
+    const hasLearnedAnyAcquirer = ['adquirente_rede', 'adquirente_c6pay'].some((ft) => {
+      const e = reportsMap[ft];
+      return Boolean(e && Number(e.seenCount || 0) > 0 && e.enabled !== false);
+    });
+
     return specs.map((spec) => {
-      const entry = routineProfile?.reports?.[spec.fileType];
+      const entry = reportsMap[spec.fileType];
+      const seenCount = entry ? Number(entry.seenCount || 0) : 0;
+      const isCaixaCego = spec.fileType === 'fechamento_resumo_txt';
+      const isAcquirer = spec.fileType === 'adquirente_rede' || spec.fileType === 'adquirente_c6pay';
+      const isCoreSalesPdv = spec.fileType === 'pdv_vendas' || spec.fileType === 'rel_conferencia';
+
+      let isExpectedByRoutine = false;
+      let isExplicitlyDismissed = false;
+
+      if (entry) {
+        if (entry.enabled === false) {
+          isExplicitlyDismissed = seenCount > 0;
+          isExpectedByRoutine = false;
+        } else if (isCaixaCego) {
+          // Caixa Cego é sempre opcional; não é exigido como obrigatório mesmo se enviado uma vez
+          isExpectedByRoutine = false;
+        } else {
+          isExpectedByRoutine = seenCount > 0 || !isAcquirer;
+        }
+      } else {
+        // Nunca enviado nesta empresa: só exige o núcleo básico de vendas PDV quando ainda não há rotina aprendida
+        if (isCaixaCego || isAcquirer) {
+          isExpectedByRoutine = false;
+        } else if (hasLearnedAnyReport) {
+          isExpectedByRoutine = false;
+        } else {
+          isExpectedByRoutine = isCoreSalesPdv;
+        }
+      }
+
       return {
         fileType: spec.fileType,
         label: spec.shortLabel || spec.label,
-        seenCount: entry ? Number(entry.seenCount || 0) : 0,
-        enabled: entry ? entry.enabled !== false : true
+        seenCount,
+        enabled: isExpectedByRoutine,
+        isOptionalNotRequired: !isExpectedByRoutine && !isExplicitlyDismissed,
+        hasLearnedAnyAcquirer
       };
     });
   }, [routineProfile?.reports]);
+
+  const optionalNotRequiredLabels = useMemo(() => {
+    const labels: string[] = [];
+    const activeLearnedBanksList = learnedBanks.filter((b) => b.enabled !== false);
+    for (const rep of routineReports) {
+      if (!rep.isOptionalNotRequired) continue;
+      if (rep.fileType === 'fechamento_resumo_txt') labels.push('Caixa Cego');
+      else if (rep.fileType === 'adquirente_c6pay') labels.push('C6 Pay');
+      else if (rep.fileType === 'adquirente_rede') labels.push('Rede');
+      else labels.push(rep.label);
+    }
+    if (activeLearnedBanksList.length === 0) {
+      labels.push('OFX');
+    }
+    return Array.from(new Set(labels));
+  }, [routineReports, learnedBanks]);
 
   const formattedWhatsapp = useMemo(() => {
     const raw = String(savedWhatsappPhone || '').trim();
@@ -271,8 +327,9 @@ export function CashDashboardOverview({
   const formattedNetBalance = `${netBalanceCents > 0 ? '+' : netBalanceCents < 0 ? '-' : ''}${formatCents(Math.abs(netBalanceCents))}`;
   const activeBanksCount = learnedBanks.filter((b) => b.enabled !== false).length;
   const activeAcquirers = routineReports.filter(
-    (r) => (r.fileType === 'adquirente_rede' || r.fileType === 'adquirente_c6pay') && r.enabled
+    (r) => (r.fileType === 'adquirente_rede' || r.fileType === 'adquirente_c6pay') && r.enabled && r.seenCount > 0
   );
+  const expectedRoutineReports = routineReports.filter((r) => !r.isOptionalNotRequired);
   const totalActiveBankAndAcquirerCount = activeBanksCount + activeAcquirers.length;
 
   return (
@@ -487,15 +544,15 @@ export function CashDashboardOverview({
               <Landmark size={13} className="text-cyan-500 shrink-0" />
               <span>Bancos &amp; Rotina Aprendida</span>
             </span>
-            <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[10px] font-black whitespace-nowrap shrink-0">
-              {totalActiveBankAndAcquirerCount} ativo(s)
+            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-black whitespace-nowrap shrink-0">
+              {totalActiveBankAndAcquirerCount > 0 ? `Checklist 100% • ${totalActiveBankAndAcquirerCount} canal(is)` : 'Rotina adaptativa'}
             </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 min-h-[26px]">
             {learnedBanks.length === 0 && activeAcquirers.length === 0 ? (
               <span className="text-[11px] text-slate-500 dark:text-[#8696a0]">
-                Bancos serão aprendidos ao importar OFX.
+                Canais aprendidos automaticamente ao importar relatórios.
               </span>
             ) : (
               <>
@@ -527,6 +584,20 @@ export function CashDashboardOverview({
               </>
             )}
           </div>
+
+          {optionalNotRequiredLabels.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1 text-[10px] text-slate-500 dark:text-[#8696a0]">
+              <span className="font-semibold">Opcionais (não exigidos):</span>
+              {optionalNotRequiredLabels.slice(0, 4).map((lbl) => (
+                <span
+                  key={`kpi_opt_${lbl}`}
+                  className="px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-[#111b21] border border-slate-200/80 dark:border-[#2a3942] text-slate-600 dark:text-[#aebac1] font-medium"
+                >
+                  {lbl}
+                </span>
+              ))}
+            </div>
+          )}
 
           <div className="pt-1 border-t border-slate-200/70 dark:border-[#2a3942] flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
             <div className="flex items-center gap-1.5 min-w-0">
@@ -639,13 +710,19 @@ export function CashDashboardOverview({
             </div>
 
             {/* Relatórios habituais */}
-            <div className="space-y-2">
-              <p className="text-[10.5px] font-black uppercase tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5">
-                <FileSpreadsheet size={13} className="text-indigo-500" />
-                Relatórios do Dia (DataDivas & Maquininhas)
-              </p>
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[10.5px] font-black uppercase tracking-wider text-slate-500 dark:text-[#aebac1] flex items-center gap-1.5">
+                  <FileSpreadsheet size={13} className="text-indigo-500" />
+                  Relatórios Esperados da Empresa ({expectedRoutineReports.filter((r) => r.enabled).length})
+                </p>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[10px] font-black">
+                  <CheckCircle2 size={11} />
+                  Checklist 100% Adaptado
+                </span>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                {routineReports.map((rep) => (
+                {expectedRoutineReports.map((rep) => (
                   <div
                     key={rep.fileType}
                     className="rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-slate-50/75 dark:bg-[#111b21]/80 px-2.5 py-2 flex items-center justify-between gap-2 text-xs"
@@ -655,7 +732,7 @@ export function CashDashboardOverview({
                         {rep.label}
                       </p>
                       <p className="text-[10px] text-slate-500 dark:text-[#8696a0]">
-                        {rep.seenCount > 0 ? `${rep.seenCount}x enviado` : 'Padrão'}
+                        {rep.seenCount > 0 ? `${rep.seenCount}x enviado` : 'Base PDV'}
                       </p>
                     </div>
                     {onToggleRoutineReport && (
@@ -674,6 +751,22 @@ export function CashDashboardOverview({
                   </div>
                 ))}
               </div>
+
+              {optionalNotRequiredLabels.length > 0 && (
+                <div className="rounded-xl border border-slate-200/75 dark:border-[#2a3942] bg-slate-50/60 dark:bg-[#111b21]/50 px-3 py-2 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                  <span className="font-semibold text-slate-500 dark:text-[#8696a0]">
+                    Opcionais (não exigidos):
+                  </span>
+                  {optionalNotRequiredLabels.map((lbl) => (
+                    <span
+                      key={`routine_opt_${lbl}`}
+                      className="px-2 py-0.5 rounded-full bg-white dark:bg-[#202c33] border border-slate-200 dark:border-[#2a3942] text-slate-600 dark:text-[#aebac1] font-semibold"
+                    >
+                      {lbl}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>

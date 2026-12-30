@@ -1997,4 +1997,117 @@ test('buildSessionPersistencePayload compacta C6 Pay single-day de D-1 (15/12) s
   assert.equal(saved18.rows.length, 1, 'Venda matinal de 18/12 às 08:43:01 deve ser preservada no caixa de 18/12');
 });
 
+test('SaaS Rede-only & sales_only: filterAndSortDetailItems ignora Rede 12h em onlyMadrugada, buildDefaultManualInputsPatch não injeta 0 sem sangria, e ponte digital + validação express funcionam sem C6/OFX', async () => {
+  const {
+    filterAndSortDetailItems,
+    buildDefaultManualInputsPatch,
+    buildMirrorRowDetails,
+    buildMirrorExpressValidation,
+    buildCashHealthActionPlan,
+    buildGeneralDiffSummary
+  } = await import('./cashReconciliationServiceHelper.mjs');
+
+  // 1) Rede 12h vespertino (02:13 = 14:13) não entra em onlyMadrugada; OFX 03:20 e Rede 00:15 entram
+  const mixedMadrugada = [
+    { id: 'rede_pm', source: 'rede', amountCents: 13178, timeStr: '02:58:48', secondsOfDay: 2 * 3600 + 58 * 60 + 48 },
+    { id: 'rede_am0', source: 'rede', amountCents: 5000, timeStr: '00:15:00', secondsOfDay: 15 * 60 },
+    { id: 'ofx_mad', source: 'ofx', amountCents: 9000, timeStr: '03:20:00', secondsOfDay: 3 * 3600 + 20 * 60 }
+  ];
+  assert.deepEqual(
+    filterAndSortDetailItems(mixedMadrugada, { onlyMadrugada: true }).map((i) => i.id),
+    ['ofx_mad', 'rede_am0']
+  );
+
+  // 2) buildDefaultManualInputsPatch NÃO auto-zera gaveta quando sangriaCents === 0 && !hasSummaryTxt ou sales_only
+  const noSangriaResult = {
+    reconciliationScope: 'sales_only',
+    mirrorRows: [
+      { key: 'saldo_dinheiro', systemCents: 65589, realCents: 0, isExcludedFromScope: true },
+      { key: 'pendentes', systemCents: 15000, realCents: 0 }
+    ],
+    cashDrawerSummary: { sangriaCents: 0, sangriaIntermediariaCents: 0, caixaCegoDinheiro: null }
+  };
+  const patchSalesOnly = buildDefaultManualInputsPatch({}, noSangriaResult, { isClosedSession: false });
+  assert.deepEqual(patchSalesOnly, {
+    categoryRealOverrides: { pendentes: 15000 },
+    pendentesAutoSynced: true
+  });
+  assert.equal(patchSalesOnly.cashCountedCents, undefined);
+
+  // 3) Ponte digital consolidada (Cartão -8.685,28 + PIX +8.153,98 = -531,30) + PAYGO isApplicable=false
+  const granjaLikeResult = {
+    referenceDate: '2026-12-27',
+    reconciliationScope: 'sales_only',
+    systemTotalCents: 3205172,
+    realTotalCents: 3152042,
+    diffTotalCents: -53130,
+    digitalDiffCents: -53130,
+    posPixMatchedToCardCents: 678276,
+    posPixMatchedToCardCount: 31,
+    mirrorRows: [
+      { key: 'saldo_dinheiro', label: 'Saldo em Dinheiro', systemCents: 65589, realCents: 0, hasRealInput: false, diffCents: 0, isExcludedFromScope: true },
+      { key: 'cartao', label: 'Crédito, Débito e Voucher', systemCents: 3205172, realCents: 2336644, hasRealInput: true, diffCents: -868528, isAuto: true, sourceNote: 'Rede' },
+      { key: 'pix', label: 'Pix', systemCents: 0, realCents: 815398, hasRealInput: true, diffCents: 815398, isAuto: true, sourceNote: 'Rede PIX' },
+      { key: 'pendentes', label: 'Pendentes', systemCents: 0, realCents: 0, hasRealInput: true, diffCents: 0, isAuto: false }
+    ],
+    matchedPairs: [
+      {
+        id: 'mp_pospix',
+        matchType: 'matched_exact',
+        reasonType: 'pos_pix_as_card',
+        systemItems: [{ id: 's_c1', category: 'cartao', amountCents: 678276 }],
+        realItems: [{ id: 'r_p1', source: 'rede', category: 'pix', amountCents: 678276 }],
+        amountCents: 678276
+      }
+    ],
+    missingInBank: [{ id: 'm_c1', category: 'cartao', amountCents: 658709 }],
+    extraInBank: [
+      { id: 'e_c1', source: 'rede', category: 'cartao', amountCents: 468457 },
+      { id: 'e_p1', source: 'rede', category: 'pix', amountCents: 137122 }
+    ],
+    suggestions: [],
+    cashDrawerSummary: { sangriaCents: 0, countedCents: null },
+    financialMetrics: {
+      cardBreakdown: { redeCardCents: 2336644, c6PayCardCents: 0 },
+      pixBreakdown: { ofxCents: 0, redePixCents: 815398, c6PayPostCutoffCents: 0 }
+    },
+    reportCompleteness: {
+      activeChannels: {
+        hasOfx: false,
+        hasRede: true,
+        hasC6Pay: false,
+        expectsOfx: false,
+        expectsRede: true,
+        expectsC6Pay: false,
+        expectsCaixaCego: false,
+        expectsMovCaixaTxt: true
+      }
+    }
+  };
+
+  const cardDetails = buildMirrorRowDetails(granjaLikeResult, 'cartao');
+  assert.equal(cardDetails.reconciliationBridge.posPixCompensatedCents, 678276);
+  assert.equal(cardDetails.reconciliationBridge.relConfHeaderDeltaCents, 0);
+  assert.equal(cardDetails.reconciliationBridge.matchedRoundingDeltaCents, 0);
+  assert.equal(cardDetails.reconciliationBridge.digitalConsolidatedDiffCents, -53130);
+  assert.equal(cardDetails.reconciliationBridge.hasDigitalCrossCompensation, true);
+
+  const express = buildMirrorExpressValidation(granjaLikeResult, [
+    { fileType: 'adquirente_rede' },
+    { fileType: 'adquirente_rede' },
+    { fileType: 'adquirente_rede' }
+  ]);
+  assert.equal(express.paygoSettlementProof.isApplicable, false);
+  assert.equal(express.confidenceChecks.every((c) => c.status === 'ok'), true);
+  assert.equal(express.confidenceChecks.find((c) => c.id === 'maquininhas')?.detail, 'Rede ✓ (3 arq.)');
+  assert.equal(express.rowValidations.saldo_dinheiro.status, 'ok');
+
+  const plan = buildCashHealthActionPlan(granjaLikeResult);
+  assert.equal(plan.steps.some((s) => s.key === 'drawer'), false);
+
+  const diffSum = buildGeneralDiffSummary(granjaLikeResult);
+  assert.equal(diffSum.cashDrawerDiffCents, 0);
+  assert.equal(diffSum.uninformedMirrorRows.length, 0);
+});
+
 

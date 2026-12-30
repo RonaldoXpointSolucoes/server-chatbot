@@ -111,6 +111,14 @@ export function CashReportCompletenessBanner({
   if (!completeness) return null;
 
   const { system, bank, isComplete, percent, totalPresent, totalExpected, warnings } = completeness;
+  const optionalItems = completeness.optionalAvailableItems || [];
+  const formatOptionalShortName = (fileType: string, fallback: string) => {
+    if (fileType === 'fechamento_resumo_txt') return 'Caixa Cego';
+    if (fileType === 'adquirente_c6pay') return 'C6 Pay';
+    if (fileType === 'adquirente_rede') return 'Rede';
+    if (fileType === 'extrato_ofx' || fileType === 'extrato_generico') return 'OFX';
+    return fallback;
+  };
   const activeLearnedBanks = learnedBanks.filter((b) => b.enabled !== false);
   const dismissedLearnedBanks = learnedBanks.filter((b) => b.enabled === false);
   const hasAnyLearnedBank = learnedBanks.length > 0;
@@ -137,6 +145,11 @@ export function CashReportCompletenessBanner({
               <span className="font-black text-slate-900 dark:text-white">
                 Checklist dos Relatórios ({totalPresent}/{totalExpected} • {percent}%)
               </span>
+              {isComplete && (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/35 font-black text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                  Checklist 100%
+                </span>
+              )}
               <span className="px-2 py-0.5 rounded-full bg-white/80 dark:bg-[#111b21] border border-slate-200 dark:border-[#2a3942] font-bold text-[11px] text-slate-700 dark:text-[#d1d7db]">
                 DataDivas: {system.presentCount}/{system.totalExpected}
               </span>
@@ -150,6 +163,23 @@ export function CashReportCompletenessBanner({
                 </span>
               )}
             </div>
+
+            {optionalItems.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-[10.5px] font-semibold text-slate-500 dark:text-[#8696a0]">
+                  Opcionais (não exigidos):
+                </span>
+                {optionalItems.map((opt) => (
+                  <span
+                    key={`opt_${opt.fileType}`}
+                    title={opt.hint}
+                    className="px-2 py-0.5 rounded-full bg-white/75 dark:bg-[#111b21]/75 border border-slate-200/80 dark:border-[#2a3942] text-[10px] font-semibold text-slate-600 dark:text-[#aebac1]"
+                  >
+                    {formatOptionalShortName(opt.fileType, opt.shortLabel || opt.label)}
+                  </span>
+                ))}
+              </div>
+            )}
 
             {hasAnyLearnedBank && (
               <div className="flex flex-wrap items-center gap-1.5">
@@ -339,7 +369,12 @@ export function CashReportCompletenessBanner({
               {bank.items.map((item) => {
                 const isLearned = Boolean(item.isLearnedBank && item.bankKey);
                 const canToggleBank = Boolean(isLearned && item.bankKey && onToggleRoutineBank);
-                const canToggleAcquirer = Boolean(!item.isLearnedBank && item.fileType !== 'extrato_ofx' && onToggleRoutineReport);
+                const canToggleAcquirer = Boolean(
+                  !item.isLearnedBank &&
+                    item.fileType !== 'extrato_ofx' &&
+                    item.fileType !== 'adquirente_cartao' &&
+                    onToggleRoutineReport
+                );
                 const isBankEnabled = item.enabled !== false;
                 const zeroStatsForType = item.present
                   ? (sourcePeriodStats || []).filter((st) => {

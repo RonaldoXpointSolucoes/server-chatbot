@@ -36,6 +36,7 @@ import {
   CashPendingAgendaItem,
   CashReconciliationItem,
   CashReconciliationResult,
+  CashReconciliationScope,
   CashSuggestion,
   ParsedCashFileResult,
   SavedCashFilePassword,
@@ -145,6 +146,7 @@ interface CashReconciliationWorkbenchProps {
   selectedMirrorKey?: string | null;
   onSelectMirrorKey?: (key: string | null) => void;
   onUpdateManualInputs: (patch: Partial<CashManualInputs>) => void;
+  onChangeReconciliationScope?: (scope: CashReconciliationScope) => void;
   onConfirmSuggestion: (suggestionId: string) => void;
   onRejectSuggestion: (suggestionId: string) => void;
   onManualLink: (systemIds: string[], realIds: string[], note?: string) => void;
@@ -212,6 +214,7 @@ export function CashReconciliationWorkbench({
   selectedMirrorKey: controlledMirrorKey,
   onSelectMirrorKey,
   onUpdateManualInputs,
+  onChangeReconciliationScope,
   onConfirmSuggestion,
   onRejectSuggestion,
   onManualLink,
@@ -512,6 +515,39 @@ export function CashReconciliationWorkbench({
 
   const drawer = result.cashDrawerSummary || {};
   const metrics = result.financialMetrics || {};
+  const isSalesOnly = result.reconciliationScope === 'sales_only';
+  const ac = result.reportCompleteness?.activeChannels;
+  const redeCardCents = Number(metrics.cardBreakdown?.redeCardCents || 0);
+  const c6PayCardCents = Number(metrics.cardBreakdown?.c6PayCardCents || 0);
+  const usesRede = Boolean(
+    ac?.hasRede ||
+      ac?.expectsRede ||
+      redeCardCents > 0 ||
+      Number(metrics.pixBreakdown?.redePixCents || 0) > 0
+  );
+  const usesC6Pay = Boolean(
+    ac?.hasC6Pay ||
+      ac?.expectsC6Pay ||
+      c6PayCardCents > 0 ||
+      Number(metrics.pixBreakdown?.c6PayPostCutoffCents || 0) > 0
+  );
+  const handleActivateFullCashDrawer = () => {
+    if (onChangeReconciliationScope) {
+      onChangeReconciliationScope('full_cash');
+    } else {
+      onUpdateManualInputs({ reconciliationScope: 'full_cash' });
+    }
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        const el = document.querySelector<HTMLInputElement>('[data-cash-counted-input="true"]');
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.focus();
+          el.select();
+        }
+      }, 60);
+    }
+  };
   const cashRow = (result.mirrorRows || []).find((r) => r.key === 'saldo_dinheiro') || null;
   const dateBadge = formatDateHeaderBadge(result.referenceDate, result.periodEnd || result.referenceDate);
   const mirrorVisibility = useMemo(
@@ -586,6 +622,80 @@ export function CashReconciliationWorkbench({
           <div className="space-y-5">
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
               {/* Entrada Manual de Dinheiro Contado & Sangria */}
+              {isSalesOnly ? (
+                <div className="lg:col-span-1 rounded-2xl border border-slate-200/85 dark:border-[#2a3942] bg-slate-50/80 dark:bg-[#111b21]/70 p-4 space-y-3.5 self-start">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-[#e9edef]">
+                      Fechamento Físico da Gaveta
+                    </h4>
+                    <span className="px-2 py-0.5 rounded-full bg-indigo-500/12 border border-indigo-500/30 text-[10px] font-black text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                      Foco Vendas
+                    </span>
+                  </div>
+
+                  <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/[0.06] p-3 space-y-2 text-xs">
+                    <p className="font-bold text-slate-800 dark:text-[#e9edef] leading-snug">
+                      Modo Conciliação de Vendas Ativo — A gaveta física não afeta a diferença das vendas
+                    </p>
+                    <p className="text-[11px] text-slate-600 dark:text-[#aebac1] leading-relaxed">
+                      As vendas em dinheiro no PDV permanecem registradas para consulta, sem gerar falta artificial quando a gaveta não foi contada.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setExpandedMirrorKey('saldo_dinheiro')}
+                      className="w-full flex items-center justify-between gap-2 rounded-lg bg-white/85 dark:bg-[#202c33] border border-slate-200/80 dark:border-[#2a3942] hover:border-[#00a884]/60 px-2.5 py-2 text-left transition-colors"
+                    >
+                      <span className="text-[11px] font-semibold text-slate-600 dark:text-[#aebac1]">
+                        Vendas Dinheiro PDV:
+                      </span>
+                      <strong className="text-xs font-black text-slate-900 dark:text-white tabular-nums">
+                        {formatCents(drawer.vendaDinheiroCents)}
+                      </strong>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleActivateFullCashDrawer}
+                    className="w-full py-2.5 px-3.5 rounded-xl bg-[#00a884] hover:bg-[#008f6f] text-white text-xs font-black shadow-sm active:scale-[0.99] transition-all flex items-center justify-center gap-1.5"
+                  >
+                    <span>Contar Gaveta Física</span>
+                    <ChevronRight size={14} />
+                  </button>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 dark:text-[#d1d7db] mb-1">
+                      Observações da Conferência
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={notesText}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNotesText(val);
+                        if (notesDebounceTimerRef.current !== null) {
+                          clearTimeout(notesDebounceTimerRef.current);
+                        }
+                        notesDebounceTimerRef.current = setTimeout(() => {
+                          notesDebounceTimerRef.current = null;
+                          onUpdateManualInputs({ notes: val });
+                        }, 250);
+                      }}
+                      onBlur={() => {
+                        if (notesDebounceTimerRef.current !== null) {
+                          clearTimeout(notesDebounceTimerRef.current);
+                          notesDebounceTimerRef.current = null;
+                        }
+                        if ((manualInputs.notes || '') !== notesTextRef.current) {
+                          onUpdateManualInputs({ notes: notesTextRef.current });
+                        }
+                      }}
+                      placeholder="Ex.: Conferência das vendas PDV × Maquininhas..."
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-[#2a3942] bg-white dark:bg-[#111b21] text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#00a884]"
+                    />
+                  </div>
+                </div>
+              ) : (
               <div className="lg:col-span-1 rounded-2xl border border-emerald-500/25 bg-emerald-500/5 p-4 space-y-3">
                 <h4 className="text-xs font-black uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
                   Fechamento Físico da Gaveta
@@ -737,6 +847,7 @@ export function CashReconciliationWorkbench({
                         onUpdateManualInputs({
                           cashCountedCents: 0,
                           cashDrawerZeroConfirmed: true,
+                          cashCountedTouched: true,
                           categoryRealOverrides: nextOverrides
                         });
                       }}
@@ -760,12 +871,14 @@ export function CashReconciliationWorkbench({
                         onUpdateManualInputs({
                           cashCountedCents: parsed,
                           cashDrawerZeroConfirmed: false,
+                          cashCountedTouched: true,
                           categoryRealOverrides: nextOverrides
                         });
                       } else {
                         onUpdateManualInputs({
                           cashCountedCents: parsed,
-                          cashDrawerZeroConfirmed: false
+                          cashDrawerZeroConfirmed: false,
+                          cashCountedTouched: true
                         });
                       }
                     }}
@@ -1112,6 +1225,7 @@ export function CashReconciliationWorkbench({
                   />
                 </div>
               </div>
+              )}
 
               {/* Painel Conferência Express + Tabela Espelho SISTEMA x REAL x DIF */}
               <div className="lg:col-span-2 space-y-3 min-w-0">
@@ -1128,6 +1242,7 @@ export function CashReconciliationWorkbench({
                   editingMirrorKey={editingMirrorKey}
                   onSetEditingMirrorKey={setEditingMirrorKey}
                   onUpdateManualInputs={onUpdateManualInputs}
+                  onChangeReconciliationScope={onChangeReconciliationScope}
                   onOpenDrawerDetail={() => setDrawerDetailTab('dinheiro')}
                   onOpenChecklist={onOpenChecklist}
                   onOpenSugestoes={() => setActiveTab('sugestoes')}
@@ -1150,7 +1265,7 @@ export function CashReconciliationWorkbench({
                   }}
                 />
 
-                {(() => {
+                {!isSalesOnly && (() => {
                   const cashAnomalies = (result.suggestions || []).filter(
                     (s) =>
                       s.reasonType === 'cash_to_pending' ||
@@ -1310,6 +1425,31 @@ export function CashReconciliationWorkbench({
               </div>
             ) : (
               <div className="space-y-3">
+                {(() => {
+                  const posPixSugCount = (result.suggestions || []).filter(
+                    (s) => s.reasonType === 'pos_pix_as_card'
+                  ).length;
+                  const feeRemovedSugCount = (result.suggestions || []).filter(
+                    (s) => s.reasonType === 'service_fee_removed'
+                  ).length;
+                  if (posPixSugCount === 0 && feeRemovedSugCount === 0) return null;
+                  return (
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      {posPixSugCount > 0 && (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-teal-500/15 border border-teal-500/35 text-teal-700 dark:text-teal-300 font-black">
+                          <Sparkles size={12} />
+                          Pago via PIX na Maquininha ({posPixSugCount})
+                        </span>
+                      )}
+                      {feeRemovedSugCount > 0 && (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-800 dark:text-amber-200 font-black">
+                          <Sparkles size={12} />
+                          Taxa 10% Retirada na Maquininha ({feeRemovedSugCount})
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
                 {(result.suggestions || []).map((sug: CashSuggestion) => (
                   <CashSuggestionCard
                     key={sug.id}
@@ -1430,7 +1570,17 @@ export function CashReconciliationWorkbench({
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
                 <AlertTriangle size={15} className="text-amber-500 shrink-0 mt-0.5" />
                 <span>
-                  As vendas em <strong>Cartão</strong> aparecem aqui porque os relatórios das maquininhas <strong>Rede</strong> e <strong>C6 Pay</strong> ainda não foram importados nesta conferência.
+                  As vendas em <strong>Cartão</strong> aparecem aqui porque{' '}
+                  {usesRede && !usesC6Pay ? (
+                    <>o relatório da maquininha <strong>Rede</strong> ainda não foi importado</>
+                  ) : usesC6Pay && !usesRede ? (
+                    <>o relatório da maquininha <strong>C6 Pay</strong> ainda não foi importado</>
+                  ) : usesRede && usesC6Pay ? (
+                    <>os relatórios das maquininhas <strong>Rede</strong> e <strong>C6 Pay</strong> ainda não foram importados</>
+                  ) : (
+                    <>o relatório da maquininha de cartão ainda não foi importado</>
+                  )}{' '}
+                  nesta conferência.
                 </span>
               </div>
             )}
@@ -1979,23 +2129,25 @@ export function CashReconciliationWorkbench({
               )}
             </div>
 
-            <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] p-4 space-y-2">
-              <h4 className="font-black uppercase text-[11px] text-slate-600 dark:text-[#aebac1]">
-                PIX C6 Pay Deduplicados c/ OFX ({result.deduplicatedItems?.length || 0})
-              </h4>
-              {result.deduplicatedItems?.length ? (
-                <div className="divide-y divide-slate-100 dark:divide-[#2a3942]">
-                  {result.deduplicatedItems.map((dp: CashReconciliationItem) => (
-                    <div key={dp.id} className="py-1.5 flex justify-between">
-                      <span className="text-slate-600 dark:text-[#aebac1]">{dp.timeStr} • {dp.matchReason}</span>
-                      <strong className="tabular-nums text-cyan-600 dark:text-cyan-400">{formatCents(dp.amountCents)}</strong>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="text-slate-400">Nenhuma duplicidade detectada.</p>
-              )}
-            </div>
+            {(usesC6Pay || (result.deduplicatedItems?.length || 0) > 0) && (
+              <div className="rounded-2xl border border-slate-200 dark:border-[#2a3942] p-4 space-y-2">
+                <h4 className="font-black uppercase text-[11px] text-slate-600 dark:text-[#aebac1]">
+                  PIX C6 Pay Deduplicados c/ OFX ({result.deduplicatedItems?.length || 0})
+                </h4>
+                {result.deduplicatedItems?.length ? (
+                  <div className="divide-y divide-slate-100 dark:divide-[#2a3942]">
+                    {result.deduplicatedItems.map((dp: CashReconciliationItem) => (
+                      <div key={dp.id} className="py-1.5 flex justify-between">
+                        <span className="text-slate-600 dark:text-[#aebac1]">{dp.timeStr} • {dp.matchReason}</span>
+                        <strong className="tabular-nums text-cyan-600 dark:text-cyan-400">{formatCents(dp.amountCents)}</strong>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-slate-400">Nenhuma duplicidade detectada.</p>
+                )}
+              </div>
+            )}
 
             <CashBlindCloseReportCard
               parsedFiles={parsedFiles}
@@ -2043,7 +2195,13 @@ export function CashReconciliationWorkbench({
                 type="text"
                 value={aiQuestion}
                 onChange={(e) => setAiQuestion(e.target.value)}
-                placeholder="Dúvida opcional para a IA (ex.: Por que sobrou R$ 33,00 na C6 Pay?)"
+                placeholder={
+                  usesC6Pay
+                    ? 'Dúvida opcional para a IA (ex.: Por que sobrou R$ 33,00 na C6 Pay?)'
+                    : usesRede
+                      ? 'Dúvida opcional para a IA (ex.: Por que sobrou R$ 33,00 na Rede?)'
+                      : 'Dúvida opcional para a IA (ex.: Por que sobrou R$ 33,00 na maquininha?)'
+                }
                 className="w-full px-3 py-2 rounded-xl border border-indigo-500/20 bg-white/90 dark:bg-[#111b21] text-xs text-slate-800 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
               />
 
@@ -2229,6 +2387,8 @@ export function CashReconciliationWorkbench({
               <SavedPosTerminalsCard
                 detectedTerminals={detectedPosTerminals}
                 posNicknames={posNicknames}
+                usesC6Pay={usesC6Pay}
+                usesRede={usesRede}
                 onEditPosNickname={onEditPosNickname}
                 onDeletePosNickname={onDeletePosNickname}
               />
@@ -2494,17 +2654,22 @@ function SavedFilePasswordsCard({
 function SavedPosTerminalsCard({
   detectedTerminals,
   posNicknames,
+  usesC6Pay = false,
+  usesRede = true,
   onEditPosNickname,
   onDeletePosNickname
 }: {
   detectedTerminals: DetectedPosTerminalSummary[];
   posNicknames: Record<string, PosTerminalNicknameEntry>;
+  usesC6Pay?: boolean;
+  usesRede?: boolean;
   onEditPosNickname?: (terminalCode?: string, acquirer?: string) => void;
   onDeletePosNickname?: (code: string, ruleId?: string) => Promise<void> | void;
 }) {
   const savedEntries = Object.values(posNicknames || {});
   const detectedCodes = new Set(detectedTerminals.map((t) => t.code));
   const extraSavedOnly = savedEntries.filter((e) => !detectedCodes.has(e.code));
+  const defaultAcquirer = detectedTerminals[0]?.acquirer || (usesC6Pay ? 'c6pay' : 'rede');
 
   return (
     <div className="rounded-2xl border border-cyan-500/25 bg-cyan-500/[0.04] p-4 space-y-3">
@@ -2512,16 +2677,18 @@ function SavedPosTerminalsCard({
         <div>
           <h4 className="text-xs font-black uppercase tracking-wider text-cyan-700 dark:text-cyan-300 flex items-center gap-1.5">
             <CreditCard size={13} />
-            Maquininhas Memorizadas (PDC ➔ POS) ({savedEntries.length} apelido(s) • {detectedTerminals.length} detectada(s) no caixa)
+            Maquininhas Memorizadas ({savedEntries.length} apelido(s) • {detectedTerminals.length} detectada(s) no caixa)
           </h4>
           <p className="text-[11px] text-slate-500 dark:text-[#8696a0] mt-0.5">
-            Associe códigos PDC da C6 Pay / Rede a nomes fáceis (ex.: POS 01, POS 02, POS Totem) para identificar rapidamente onde passou cada transação.
+            {usesRede && !usesC6Pay
+              ? 'Associe códigos de terminal da Rede a nomes fáceis (ex.: POS 01, POS 02, Salão) para identificar onde passou cada transação.'
+              : 'Associe códigos de terminal / PDC das maquininhas a nomes fáceis (ex.: POS 01, POS 02, POS Totem) para identificar rapidamente onde passou cada transação.'}
           </p>
         </div>
         {onEditPosNickname && (
           <button
             type="button"
-            onClick={() => onEditPosNickname(detectedTerminals[0]?.code || '', detectedTerminals[0]?.acquirer || 'c6pay')}
+            onClick={() => onEditPosNickname(detectedTerminals[0]?.code || '', defaultAcquirer)}
             className="px-3 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-700 text-white text-[11px] font-black inline-flex items-center gap-1.5 transition-colors"
           >
             <Tag size={12} /> Identificar Maquininha
@@ -2531,7 +2698,7 @@ function SavedPosTerminalsCard({
 
       {detectedTerminals.length === 0 && extraSavedOnly.length === 0 ? (
         <p className="text-[11px] text-slate-500 dark:text-[#8696a0] py-2">
-          Nenhuma maquininha PDC detectada nos arquivos carregados ainda. Clique em &quot;Identificar Maquininha&quot; para pré-cadastrar um PDC.
+          Nenhuma maquininha detectada nos arquivos carregados ainda. Clique em &quot;Identificar Maquininha&quot; para cadastrar um terminal.
         </p>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">

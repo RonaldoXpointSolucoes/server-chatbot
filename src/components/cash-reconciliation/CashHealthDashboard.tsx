@@ -38,6 +38,7 @@ import {
   CashPendingAgendaItem,
   CashReconciliationItem,
   CashReconciliationResult,
+  CashReconciliationScope,
   CashSessionOwnerIntelligence,
   ParsedCashFileResult,
   formatCents
@@ -410,6 +411,7 @@ interface CashHealthDashboardProps {
   onEditPosNickname?: (terminalCode: string, acquirer?: string) => void;
   historicalSessions?: CashSessionRow[];
   onUpdateManualInputs?: (patch: Partial<CashManualInputs>) => void;
+  onChangeReconciliationScope?: (scope: CashReconciliationScope) => void;
   onOpenDetailedAt?: (tab?: any, mirrorKey?: string | null) => void;
   onOpenMirrorCategory?: (mirrorKey: string) => void;
   onOpenGeneralDiff?: (tab?: GeneralDiffTabKey) => void;
@@ -463,6 +465,7 @@ export function CashHealthDashboard({
   onEditPosNickname,
   historicalSessions = [],
   onUpdateManualInputs,
+  onChangeReconciliationScope,
   onOpenDetailedAt,
   onOpenMirrorCategory,
   onOpenGeneralDiff,
@@ -549,6 +552,33 @@ export function CashHealthDashboard({
   };
   const drawer = result.cashDrawerSummary || {};
   const metrics = result.financialMetrics || {};
+  const isSalesOnly = result.reconciliationScope === 'sales_only';
+  const ac = result.reportCompleteness?.activeChannels;
+  const redeCardCents = Number(metrics.cardBreakdown?.redeCardCents || 0);
+  const c6PayCardCents = Number(metrics.cardBreakdown?.c6PayCardCents || 0);
+  const ofxPixCents = Number(metrics.pixBreakdown?.ofxCents || 0);
+  const redePixCents = Number(metrics.pixBreakdown?.redePixCents || 0);
+  const c6PayPostCutoffCents = Number(metrics.pixBreakdown?.c6PayPostCutoffCents || 0);
+  const hasOfx = Boolean(ac?.hasOfx || ofxPixCents > 0 || (metrics.pixBreakdown?.ofxByBank?.length || 0) > 0);
+  const expectsOfx = Boolean(ac?.expectsOfx);
+  const usesOfxForPix = Boolean(hasOfx || expectsOfx || ofxPixCents > 0);
+  const hasRede = Boolean(ac?.hasRede || redeCardCents > 0 || redePixCents > 0);
+  const expectsRede = Boolean(ac?.expectsRede);
+  const hasC6Pay = Boolean(ac?.hasC6Pay || c6PayCardCents > 0 || c6PayPostCutoffCents > 0);
+  const expectsC6Pay = Boolean(ac?.expectsC6Pay);
+  const showC6PayCard = Boolean(hasC6Pay || expectsC6Pay || c6PayCardCents > 0);
+  const showRedeCard = Boolean(hasRede || expectsRede || redeCardCents > 0);
+  const isRedePixOnly = !hasOfx && !expectsOfx && redePixCents > 0 && c6PayPostCutoffCents === 0;
+  const isC6PayPixOnly = !hasOfx && !expectsOfx && c6PayPostCutoffCents > 0 && redePixCents === 0;
+
+  const handleIncludeCashDrawer = (e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    if (onChangeReconciliationScope) {
+      onChangeReconciliationScope('full_cash');
+    } else {
+      onUpdateManualInputs?.({ reconciliationScope: 'full_cash' });
+    }
+  };
   const periodDiag = result.periodDiagnostics;
   const allValidationWarnings = periodDiag?.validationWarnings || [];
   const validationWarnings = isSummaryMode
@@ -742,6 +772,11 @@ export function CashHealthDashboard({
                 Caixa: {formatDateHeaderBadge(result.referenceDate, result.periodEnd || result.referenceDate)}
                 {result.operatorName ? ` • Op: ${result.operatorName}` : ''}
               </span>
+              {isSalesOnly && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-500/12 border border-indigo-500/35 text-xs font-black text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                  💳 Foco: Conciliar Vendas
+                </span>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
@@ -753,7 +788,7 @@ export function CashHealthDashboard({
               >
                 <div className="flex items-center justify-between gap-1">
                   <p className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#8696a0] truncate">
-                    Total Sistema (PDV)
+                    {isSalesOnly ? 'Vendas Conciliadas (PDV)' : 'Total Sistema (PDV)'}
                   </p>
                   <span className="text-[9.5px] font-bold text-indigo-500 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
                     Detalhar →
@@ -767,11 +802,11 @@ export function CashHealthDashboard({
                 type="button"
                 onClick={() => onOpenGeneralDiff?.('canais')}
                 className="min-w-0 overflow-hidden text-left group rounded-2xl bg-slate-50 dark:bg-[#111b21]/80 border border-slate-200/80 dark:border-[#2a3942] hover:border-emerald-500/60 px-3.5 sm:px-4 py-3 cursor-pointer active:scale-[0.98] transition-all"
-                title="Clique para conferir a origem dos valores reais (Maquininhas, OFX, Pendentes e Gaveta)"
+                title="Clique para conferir a origem dos valores reais"
               >
                 <div className="flex items-center justify-between gap-1">
                   <p className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#8696a0] truncate">
-                    Total Real Apurado
+                    {isSalesOnly ? 'Total Recebido (Real)' : 'Total Real Apurado'}
                   </p>
                   <span className="text-[9.5px] font-bold text-emerald-500 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
                     Origens →
@@ -785,11 +820,11 @@ export function CashHealthDashboard({
                 type="button"
                 onClick={() => onOpenGeneralDiff?.(hasDigitalPending ? 'tabela' : 'canais')}
                 className="min-w-0 overflow-hidden text-left group rounded-2xl bg-slate-50 dark:bg-[#111b21]/80 border border-slate-200/80 dark:border-[#2a3942] hover:border-[#00a884]/70 hover:bg-white dark:hover:bg-[#111b21] px-3.5 sm:px-4 py-3 cursor-pointer active:scale-[0.98] transition-all"
-                title="Clique para abrir todos os valores que ainda não foram conciliados no banco, maquininha e gaveta"
+                title="Clique para abrir todos os valores que ainda não foram conciliados"
               >
                 <div className="flex items-center justify-between gap-1">
                   <p className="uppercase text-[10px] font-black tracking-wider text-slate-500 dark:text-[#8696a0] truncate">
-                    Diferença Geral
+                    {isSalesOnly ? 'Diferença nas Vendas' : 'Diferença Geral'}
                   </p>
                   <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[#00a884]/15 text-[#008f6f] dark:text-[#00a884] text-[9.5px] font-black shrink-0 group-hover:bg-[#00a884] group-hover:text-white transition-colors">
                     Clique aqui <ChevronRight size={10} />
@@ -805,13 +840,17 @@ export function CashHealthDashboard({
                   {formattedDiff}
                 </p>
                 <p className="text-[10px] text-slate-500 dark:text-[#8696a0] truncate mt-0.5">
-                  {hasDigitalPending
-                    ? cashDrawerDiffCents !== 0
-                      ? `${result.missingInBank?.length || 0} venda(s) PDV • Gaveta ${formattedDrawerDiff}`
-                      : `${result.missingInBank?.length || 0} venda(s) PDV • ${result.extraInBank?.length || 0} receb. banco`
-                    : cashDrawerDiffCents !== 0
-                      ? `Gaveta ${formattedDrawerDiff} • Ver resumo por canal`
-                      : 'Ver resumo por canal e conciliados'}
+                  {isSalesOnly
+                    ? hasDigitalPending
+                      ? `${result.missingInBank?.length || 0} venda(s) PDV • ${result.extraInBank?.length || 0} receb. maquininha/banco`
+                      : 'Ver resumo por canal e vendas conciliadas'
+                    : hasDigitalPending
+                      ? cashDrawerDiffCents !== 0
+                        ? `${result.missingInBank?.length || 0} venda(s) PDV • Gaveta ${formattedDrawerDiff}`
+                        : `${result.missingInBank?.length || 0} venda(s) PDV • ${result.extraInBank?.length || 0} receb. banco`
+                      : cashDrawerDiffCents !== 0
+                        ? `Gaveta ${formattedDrawerDiff} • Ver resumo por canal`
+                        : 'Ver resumo por canal e conciliados'}
                 </p>
               </button>
             </div>
@@ -921,11 +960,19 @@ export function CashHealthDashboard({
               {result.isForcedBalanced
                 ? `Técnica real: ${result.rawHealthScore ?? result.healthScore}% • Diferença: ${formattedDiff}. Clique para revisar.`
                 : hasMissingCardAcquirers
-                  ? 'Importe Rede e C6 Pay para conciliar os cartões do PDV.'
-                  : drawer.countedCents === null
+                  ? showRedeCard && !showC6PayCard
+                    ? 'Importe o relatório da Rede para conciliar os cartões do PDV.'
+                    : showC6PayCard && !showRedeCard
+                      ? 'Importe o relatório da C6 Pay para conciliar os cartões do PDV.'
+                      : showRedeCard && showC6PayCard
+                        ? 'Importe Rede e C6 Pay para conciliar os cartões do PDV.'
+                        : 'Importe o relatório da maquininha para conciliar os cartões do PDV.'
+                  : !isSalesOnly && drawer.countedCents === null
                     ? 'Informe o Dinheiro Contado na gaveta na aba Espelho para finalizar o fechamento.'
                     : Math.abs(diffCents) <= 100 && !result.suggestions?.length && !result.missingInBank?.length && !result.extraInBank?.length
-                      ? 'Conferência conciliada dentro da tolerância.'
+                      ? isSalesOnly
+                        ? 'Vendas conciliadas dentro da tolerância.'
+                        : 'Conferência conciliada dentro da tolerância.'
                       : 'Clique aqui para ver exatamente o que falta resolver para 100%.'}
             </p>
           </button>
@@ -943,7 +990,17 @@ export function CashHealthDashboard({
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold text-slate-600 dark:text-[#aebac1] flex items-center gap-1.5 min-w-0 truncate">
               <PixLogoBadge compact />
-              <span className="truncate">OFX + Maquininhas</span>
+              <span className="truncate">
+                {isRedePixOnly
+                  ? 'PIX na Maquininha Rede'
+                  : isC6PayPixOnly
+                    ? 'PIX na Maquininha C6 Pay'
+                    : usesOfxForPix
+                      ? showRedeCard || showC6PayCard || redePixCents > 0 || c6PayPostCutoffCents > 0
+                        ? 'OFX + Maquininhas'
+                        : 'Extrato Bancário (OFX)'
+                      : 'PIX'}
+              </span>
             </span>
             <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap ${
               pixRow.diffCents === 0 ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
@@ -954,7 +1011,14 @@ export function CashHealthDashboard({
           <div className="mt-2.5 flex items-baseline justify-between gap-2">
             <div className="min-w-0">
               <p className="text-[10px] uppercase font-bold text-indigo-500 dark:text-indigo-300 truncate flex items-center gap-1">
-                Real Confirmado <BankOfxLogoBadge compact />
+                Real Confirmado{' '}
+                {isRedePixOnly ? (
+                  <RedeLogoBadge compact />
+                ) : isC6PayPixOnly ? (
+                  <C6PayLogoBadge compact />
+                ) : usesOfxForPix ? (
+                  <BankOfxLogoBadge bankLabel={metrics.pixBreakdown?.ofxByBank?.[0]?.bankLabel} compact />
+                ) : null}
               </p>
               <p className="text-base sm:text-lg font-black text-slate-900 dark:text-white tabular-nums whitespace-nowrap">{formatCents(pixRow.realCents)}</p>
             </div>
@@ -966,13 +1030,19 @@ export function CashHealthDashboard({
             </div>
           </div>
           {renderChannelBridgeNote(pixBridge)}
-          {!isSummaryMode && metrics.pixBreakdown && (metrics.pixBreakdown.ofxCents > 0 || metrics.pixBreakdown.redePixCents > 0 || metrics.pixBreakdown.c6PayPostCutoffCents > 0) && (
+          {!isSummaryMode && metrics.pixBreakdown && (ofxPixCents > 0 || redePixCents > 0 || c6PayPostCutoffCents > 0) && (
             <p className="text-[10px] text-slate-500 dark:text-[#8696a0] mt-1 truncate">
-              {metrics.pixBreakdown.ofxByBank?.length
-                ? metrics.pixBreakdown.ofxByBank.map((b) => `${b.bankLabel} ${formatCents(b.amountCents)}`).join(' • ')
-                : `OFX ${formatCents(metrics.pixBreakdown.ofxCents)}`}
-              {metrics.pixBreakdown.redePixCents > 0 ? ` • Rede PIX ${formatCents(metrics.pixBreakdown.redePixCents)}` : ''}
-              {metrics.pixBreakdown.c6PayPostCutoffCents > 0 ? ` • C6 Pós ${formatCents(metrics.pixBreakdown.c6PayPostCutoffCents)}` : ''}
+              {[
+                ...(usesOfxForPix
+                  ? [
+                      metrics.pixBreakdown.ofxByBank?.length
+                        ? metrics.pixBreakdown.ofxByBank.map((b) => `${b.bankLabel} ${formatCents(b.amountCents)}`).join(' • ')
+                        : `OFX ${formatCents(ofxPixCents)}`
+                    ]
+                  : []),
+                ...(redePixCents > 0 ? [`Rede PIX ${formatCents(redePixCents)}`] : []),
+                ...(c6PayPostCutoffCents > 0 ? [`C6 Pós ${formatCents(c6PayPostCutoffCents)}`] : [])
+              ].join(' • ')}
             </p>
           )}
           {!isSummaryMode && (result.crossDayDeductedByCat?.pix || 0) > 0 && (
@@ -991,8 +1061,17 @@ export function CashHealthDashboard({
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold text-slate-600 dark:text-[#aebac1] flex items-center gap-1.5 min-w-0 truncate">
               <CreditCard size={15} className="text-indigo-500 shrink-0" />
-              <RedeLogoBadge compact />
-              <C6PayLogoBadge compact />
+              {showRedeCard && <RedeLogoBadge compact />}
+              {showC6PayCard && <C6PayLogoBadge compact />}
+              {showRedeCard && !showC6PayCard && (
+                <span className="truncate">Cartões &amp; Vouchers (Rede)</span>
+              )}
+              {!showRedeCard && showC6PayCard && (
+                <span className="truncate">Cartões &amp; Vouchers (C6 Pay)</span>
+              )}
+              {!showRedeCard && !showC6PayCard && (
+                <span className="truncate">Cartões &amp; Vouchers</span>
+              )}
             </span>
             <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap ${
               cardRow.diffCents === 0 ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
@@ -1014,12 +1093,18 @@ export function CashHealthDashboard({
           </div>
           {hasMissingCardAcquirers ? (
             <p className="text-[10.5px] font-semibold text-amber-600 dark:text-amber-400 mt-1.5 truncate">
-              Aguardando upload Rede / C6 Pay
+              {showRedeCard && !showC6PayCard
+                ? 'Aguardando upload Rede'
+                : showC6PayCard && !showRedeCard
+                  ? 'Aguardando upload C6 Pay'
+                  : showRedeCard && showC6PayCard
+                    ? 'Aguardando upload Rede / C6 Pay'
+                    : 'Aguardando upload da maquininha'}
             </p>
           ) : (
             <>
               {renderChannelBridgeNote(cardBridge)}
-              {!isSummaryMode && metrics.cardBreakdown && (metrics.cardBreakdown.redeCardCents > 0 || metrics.cardBreakdown.c6PayCardCents > 0) && (
+              {!isSummaryMode && metrics.cardBreakdown && (redeCardCents > 0 || c6PayCardCents > 0 || showRedeCard || showC6PayCard) && (
                 <p className="text-[10px] text-slate-500 dark:text-[#8696a0] mt-1 truncate">
                   {acquirerComparison.hasMultipleSources && acquirerComparison.sources.length >= 2
                     ? acquirerComparison.sources
@@ -1027,7 +1112,10 @@ export function CashHealthDashboard({
                           `${s.label} ${formatCents(s.grossCents)} (${s.effectiveRatePct.toFixed(2).replace('.', ',')}%)`
                         )
                         .join(' • ')
-                    : `Rede ${formatCents(metrics.cardBreakdown.redeCardCents)} • C6 Pay ${formatCents(metrics.cardBreakdown.c6PayCardCents)}`}
+                    : [
+                        ...(showRedeCard || redeCardCents > 0 ? [`Rede ${formatCents(redeCardCents)}`] : []),
+                        ...(showC6PayCard ? [`C6 Pay ${formatCents(c6PayCardCents)}`] : [])
+                      ].join(' • ')}
                 </p>
               )}
               {!isSummaryMode && acquirerComparison.hasMultipleSources && acquirerComparison.headlineSavingsCents > 0 && (
@@ -1046,6 +1134,52 @@ export function CashHealthDashboard({
         </button>
 
         {/* Dinheiro */}
+        {isSalesOnly || cashDrawerRow?.isExcludedFromScope ? (
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => onOpenMirrorCategory?.('saldo_dinheiro')}
+            onKeyDown={(e) => {
+              if (e.target !== e.currentTarget) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onOpenMirrorCategory?.('saldo_dinheiro');
+              }
+            }}
+            className="min-w-0 overflow-hidden text-left rounded-2xl border border-slate-200/80 dark:border-[#2a3942] bg-slate-50/85 dark:bg-[#202c33]/70 hover:border-slate-400/60 backdrop-blur-md p-4 shadow-sm transition-all cursor-pointer flex flex-col justify-between"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-600 dark:text-[#aebac1] flex items-center gap-1.5 min-w-0 truncate">
+                <Banknote size={15} className="text-slate-500 dark:text-[#aebac1] shrink-0" />
+                <span className="truncate">Dinheiro em Gaveta</span>
+              </span>
+              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-slate-200/85 dark:bg-[#111b21] border border-slate-300/70 dark:border-[#2a3942] text-slate-600 dark:text-[#aebac1] shrink-0 whitespace-nowrap">
+                Fora do escopo (Foco Vendas)
+              </span>
+            </div>
+            <div className="mt-2.5 flex items-end justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[10px] uppercase font-bold text-slate-400 truncate">
+                  Vendas Dinheiro PDV
+                </p>
+                <p className="text-sm sm:text-base font-black text-slate-700 dark:text-[#e9edef] tabular-nums whitespace-nowrap">
+                  Vendas Dinheiro PDV: {formatCents(drawer.vendaDinheiroCents ?? cashDrawerRow?.systemCents ?? 0)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleIncludeCashDrawer}
+                className="px-2.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500 hover:text-white border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[10.5px] font-black shrink-0 whitespace-nowrap active:scale-95 transition-all"
+                title="Ativar fechamento completo com contagem física da gaveta"
+              >
+                Incluir Gaveta →
+              </button>
+            </div>
+            <p className="text-[10px] text-slate-500 dark:text-[#8696a0] mt-1.5 truncate">
+              Informativo • Não afeta a diferença das vendas conciliadas
+            </p>
+          </div>
+        ) : (
         <button
           type="button"
           onClick={() => onOpenMirrorCategory?.('saldo_dinheiro')}
@@ -1116,6 +1250,7 @@ export function CashHealthDashboard({
             </p>
           )}
         </button>
+        )}
 
         {/* Pendentes & Auditoria */}
         <button

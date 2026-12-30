@@ -583,6 +583,29 @@ test('parseUploadedCashFile lê Rede CSV 7 dias com UTF-8 BOM, ano de 2 dígitos
   assert.equal(res.rows[1].dateStr, '2026-11-27', 'Data DD/MM/YY deve normalizar para 2026-11-27');
   assert.equal(res.rows[1].amountCents, 8550);
   assert.equal(res.rows[2].isApproved, false);
+  assert.deepEqual(res.summary.terminalCodes, ['POS1']);
+});
+
+test('parseUploadedCashFile detecta modalidade VOUCHER e grava terminalCodes + cnpjs nos CSVs da Rede', async () => {
+  const redeVoucherCsv =
+    'data da venda;hora da venda;status da venda;valor da venda original;valor da venda atualizado;modalidade;tipo;bandeira;valor total das taxas descontadas (MDR+recebimento automático);valor líquido;NSU/CV;CNPJ;código da maquininha;ID Transação\r\n' +
+    '27/12/2026;03:49:44;aprovada;150,00;150,00;voucher;refeição;Alelo;0,00;150,00;181302470;24977778000113;SV363956;\r\n' +
+    '27/12/2026;04:46:18;pago;510,57;510,57;pix;pix não parcelado;;0,00;510,57;;24977778000113;SN713890;RESN7138900066299063NL8JJ0VTDF290A2\r\n';
+
+  const parsed = await parseUploadedCashFile({
+    fileName: 'Rede_Granja_27_12.csv',
+    textContent: redeVoucherCsv
+  });
+
+  assert.equal(parsed.status, 'ok');
+  assert.equal(parsed.fileType, 'adquirente_rede');
+  assert.equal(parsed.rows.length, 2);
+  assert.equal(parsed.rows[0].category, 'cartao');
+  assert.equal(parsed.rows[0].subType, 'voucher');
+  assert.equal(parsed.rows[1].category, 'pix');
+  assert.equal(parsed.rows[1].subType, 'pix');
+  assert.deepEqual(parsed.summary.terminalCodes, ['SN713890', 'SV363956']);
+  assert.deepEqual(parsed.summary.cnpjs, ['24977778000113']);
 });
 
 test('parseUploadedCashFile preserva valores negativos no Caixa Cego (CONTROLE e Saldo Final), extrai transferencias de mesas e sinal negativo final no Mov.Caixa', async () => {

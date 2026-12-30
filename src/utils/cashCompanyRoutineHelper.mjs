@@ -21,8 +21,15 @@ export function createEmptyRoutineProfile() {
     updatedAt: '',
     banks: {},
     reports: {},
-    utcCutoffTerminals: []
+    utcCutoffTerminals: [],
+    reconciliationScope: 'auto'
   };
+}
+
+export function normalizeRoutineReconciliationScope(rawScope) {
+  const s = String(rawScope || '').trim().toLowerCase();
+  if (s === 'sales_only' || s === 'full_cash') return s;
+  return 'auto';
 }
 
 function normalizeUtcCutoffTerminals(rawList) {
@@ -101,7 +108,8 @@ export function normalizeRoutineProfile(raw) {
     updatedAt: String(raw.updatedAt || '').trim(),
     banks,
     reports,
-    utcCutoffTerminals: normalizeUtcCutoffTerminals(raw.utcCutoffTerminals)
+    utcCutoffTerminals: normalizeUtcCutoffTerminals(raw.utcCutoffTerminals),
+    reconciliationScope: normalizeRoutineReconciliationScope(raw.reconciliationScope)
   };
 }
 
@@ -262,6 +270,13 @@ export function mergeRoutineProfiles(localProfile, remoteProfile) {
     }
   }
 
+  const resolvedScope =
+    primary.reconciliationScope && primary.reconciliationScope !== 'auto'
+      ? primary.reconciliationScope
+      : secondary.reconciliationScope && secondary.reconciliationScope !== 'auto' && !primary.updatedAt
+        ? secondary.reconciliationScope
+        : primary.reconciliationScope || secondary.reconciliationScope || 'auto';
+
   return {
     version: Math.max(primary.version, secondary.version, 1),
     updatedAt: primary.updatedAt || secondary.updatedAt,
@@ -270,7 +285,8 @@ export function mergeRoutineProfiles(localProfile, remoteProfile) {
     utcCutoffTerminals: normalizeUtcCutoffTerminals([
       ...(primary.utcCutoffTerminals || []),
       ...(secondary.utcCutoffTerminals || [])
-    ])
+    ]),
+    reconciliationScope: normalizeRoutineReconciliationScope(resolvedScope)
   };
 }
 
@@ -527,4 +543,20 @@ export function toggleRoutineReportExpected(profile, fileType, enabled) {
       };
   next.updatedAt = new Date().toISOString();
   return next;
+}
+
+/**
+ * Define o escopo preferencial de conciliação da empresa ('auto' | 'sales_only' | 'full_cash').
+ */
+export function setRoutineReconciliationScope(profile, scope) {
+  const next = normalizeRoutineProfile(profile);
+  const normalizedScope = normalizeRoutineReconciliationScope(scope);
+  if (next.reconciliationScope === normalizedScope) {
+    return next;
+  }
+  return {
+    ...next,
+    reconciliationScope: normalizedScope,
+    updatedAt: new Date().toISOString()
+  };
 }

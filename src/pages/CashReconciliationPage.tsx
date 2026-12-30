@@ -18,7 +18,8 @@ import {
   Calendar,
   ChevronDown,
   Zap,
-  Microscope
+  Microscope,
+  CheckCircle2
 } from 'lucide-react';
 import { useChatStore } from '../store/chatStore';
 import { parseUploadedCashFile } from '../utils/cashFileParsers.mjs';
@@ -39,6 +40,7 @@ import {
   bootstrapRoutineFromSessions,
   learnRoutineFromParsedFiles,
   mergeRoutineProfiles,
+  setRoutineReconciliationScope,
   toggleRoutineBankExpected,
   toggleRoutineReportExpected
 } from '../utils/cashCompanyRoutineHelper.mjs';
@@ -187,6 +189,7 @@ import {
   CashPendingAgendaItem,
   CashReconciliationItem,
   CashReconciliationResult,
+  CashReconciliationScope,
   CashReportCompleteness,
   CashResolutionAction,
   CompanyCashRoutineProfile,
@@ -2463,6 +2466,63 @@ export default function CashReconciliationPage() {
     await persistRoutineProfileChange(nextProfile, { fileType, enabled }, 'atualizar rotina de relatórios da empresa');
   };
 
+  const effectiveReconciliationScope: CashReconciliationScope =
+    reconciliationResult?.reconciliationScope ||
+    manualInputs.reconciliationScope ||
+    (routineProfile?.reconciliationScope === 'sales_only' || routineProfile?.reconciliationScope === 'full_cash'
+      ? routineProfile.reconciliationScope
+      : 'full_cash');
+
+  const handleChangeReconciliationScope = useCallback(
+    (nextScope: CashReconciliationScope) => {
+      setManualInputs((prev) => ({
+        ...prev,
+        reconciliationScope: nextScope
+      }));
+      const nextProfile = setRoutineReconciliationScope(
+        routineProfileRef.current,
+        nextScope
+      ) as CompanyCashRoutineProfile;
+      void persistRoutineProfileChange(
+        nextProfile,
+        { reconciliationScope: nextScope },
+        'atualizar foco de conciliação da empresa',
+        nextScope === 'sales_only'
+          ? 'Foco alterado para Conciliar Vendas (gaveta física opcional)!'
+          : 'Foco alterado para Caixa Completo (incluindo gaveta física)!'
+      );
+    },
+    []
+  );
+
+  const handleUpdateManualInputs = useCallback(
+    (patch: Partial<CashManualInputs>) => {
+      const touchesDrawerCount =
+        patch.cashCountedCents !== undefined ||
+        patch.cashDrawerZeroConfirmed !== undefined ||
+        (patch.categoryRealOverrides !== undefined &&
+          patch.categoryRealOverrides.saldo_dinheiro !==
+            manualInputsRef.current.categoryRealOverrides?.saldo_dinheiro);
+
+      setManualInputs((prev) => {
+        const currentScope =
+          reconciliationResultRef.current?.reconciliationScope ||
+          prev.reconciliationScope ||
+          (routineProfileRef.current?.reconciliationScope === 'sales_only' ? 'sales_only' : 'full_cash');
+        const shouldPromoteToFullCash =
+          touchesDrawerCount && currentScope === 'sales_only' && patch.reconciliationScope === undefined;
+
+        return {
+          ...prev,
+          ...patch,
+          ...(touchesDrawerCount ? { cashCountedTouched: true } : {}),
+          ...(shouldPromoteToFullCash ? { reconciliationScope: 'full_cash' as CashReconciliationScope } : {})
+        };
+      });
+    },
+    []
+  );
+
   const handleAddRoutineBank = async (bank: { bankCode: string; bankLabel: string; acctLast4?: string }) => {
     const bankCode = String(bank.bankCode || '').trim();
     const bankKey = bankCode ? `banco_${bankCode}` : `banco_${String(bank.bankLabel || 'ofx').toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
@@ -2979,38 +3039,71 @@ export default function CashReconciliationPage() {
 
             <div className="flex flex-wrap items-center justify-end gap-2 ml-auto">
               {viewMode === 'workspace' && (
-                <div
-                  role="group"
-                  aria-label="Modo de visualização da conferência"
-                  className="inline-flex items-center p-1 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 shadow-sm shrink-0"
-                >
-                  <button
-                    type="button"
-                    onClick={() => handleChangeWorkspaceDisplayMode('summary')}
-                    className={`px-3 py-1.5 min-h-[32px] rounded-lg text-xs font-black inline-flex items-center gap-1.5 transition-all active:scale-95 ${
-                      workspaceDisplayMode === 'summary'
-                        ? 'bg-[#00a884] text-white shadow-sm'
-                        : 'text-slate-600 dark:text-[#aebac1] hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                    title="Tela limpa focada em ver se o caixa bateu e o que precisa resolver agora"
+                <>
+                  <div
+                    role="group"
+                    aria-label="Foco da conciliação"
+                    className="inline-flex items-center p-1 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 shadow-sm shrink-0"
                   >
-                    <Zap size={13} />
-                    Resumido
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleChangeWorkspaceDisplayMode('detailed')}
-                    className={`px-3 py-1.5 min-h-[32px] rounded-lg text-xs font-black inline-flex items-center gap-1.5 transition-all active:scale-95 ${
-                      workspaceDisplayMode === 'detailed'
-                        ? 'bg-[#00a884] text-white shadow-sm'
-                        : 'text-slate-600 dark:text-[#aebac1] hover:text-slate-900 dark:hover:text-white'
-                    }`}
-                    title="Análise minuciosa completa com pedidos PDV, espelho, taxas e Fórmula 1"
+                    <button
+                      type="button"
+                      onClick={() => handleChangeReconciliationScope('sales_only')}
+                      className={`px-2.5 sm:px-3 py-1.5 min-h-[32px] rounded-lg text-xs font-black inline-flex items-center gap-1.5 transition-all active:scale-95 ${
+                        effectiveReconciliationScope === 'sales_only'
+                          ? 'bg-indigo-600 text-white shadow-sm'
+                          : 'text-slate-600 dark:text-[#aebac1] hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                      title="Conciliar apenas as vendas (PDV × Maquininhas/PIX), sem exigir contagem física da gaveta"
+                    >
+                      <span>💳 Conciliar Vendas</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleChangeReconciliationScope('full_cash')}
+                      className={`px-2.5 sm:px-3 py-1.5 min-h-[32px] rounded-lg text-xs font-black inline-flex items-center gap-1.5 transition-all active:scale-95 ${
+                        effectiveReconciliationScope === 'full_cash'
+                          ? 'bg-emerald-600 text-white shadow-sm'
+                          : 'text-slate-600 dark:text-[#aebac1] hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                      title="Fechamento completo incluindo contagem física de dinheiro na gaveta, fundo e sangrias"
+                    >
+                      <span>💵 Caixa Completo</span>
+                    </button>
+                  </div>
+
+                  <div
+                    role="group"
+                    aria-label="Modo de visualização da conferência"
+                    className="inline-flex items-center p-1 rounded-xl border border-slate-200 dark:border-[#2a3942] bg-white/90 dark:bg-[#202c33]/90 shadow-sm shrink-0"
                   >
-                    <Microscope size={13} />
-                    Detalhado
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => handleChangeWorkspaceDisplayMode('summary')}
+                      className={`px-3 py-1.5 min-h-[32px] rounded-lg text-xs font-black inline-flex items-center gap-1.5 transition-all active:scale-95 ${
+                        workspaceDisplayMode === 'summary'
+                          ? 'bg-[#00a884] text-white shadow-sm'
+                          : 'text-slate-600 dark:text-[#aebac1] hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                      title="Tela limpa focada em ver se o caixa bateu e o que precisa resolver agora"
+                    >
+                      <Zap size={13} />
+                      Resumido
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleChangeWorkspaceDisplayMode('detailed')}
+                      className={`px-3 py-1.5 min-h-[32px] rounded-lg text-xs font-black inline-flex items-center gap-1.5 transition-all active:scale-95 ${
+                        workspaceDisplayMode === 'detailed'
+                          ? 'bg-[#00a884] text-white shadow-sm'
+                          : 'text-slate-600 dark:text-[#aebac1] hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                      title="Análise minuciosa completa com pedidos PDV, espelho, taxas e Fórmula 1"
+                    >
+                      <Microscope size={13} />
+                      Detalhado
+                    </button>
+                  </div>
+                </>
               )}
 
               {sessions.length > 0 && (
@@ -3465,7 +3558,7 @@ export default function CashReconciliationPage() {
                   />
 
                   {/* Área de Upload */}
-                  <div ref={dropzoneContainerRef}>
+                  <div ref={dropzoneContainerRef} className="space-y-2">
                     <CashUploadDropzone
                       files={files}
                       isProcessing={isProcessingFiles}
@@ -3504,6 +3597,45 @@ export default function CashReconciliationPage() {
                       posNicknames={posNicknamesLookup}
                       onOpenPosNicknameModal={handleOpenPosNicknameModal}
                     />
+
+                    {files.length > 0 &&
+                      reportCompleteness &&
+                      (reportCompleteness.isComplete || (reportCompleteness.optionalAvailableItems?.length || 0) > 0) && (
+                        <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-white/75 dark:bg-[#202c33]/75 text-[11px]">
+                          {reportCompleteness.isComplete && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 font-black">
+                              <CheckCircle2 size={11} className="shrink-0" />
+                              Checklist 100%
+                            </span>
+                          )}
+                          {(reportCompleteness.optionalAvailableItems?.length || 0) > 0 && (
+                            <div className="flex flex-wrap items-center gap-1 text-slate-500 dark:text-[#8696a0]">
+                              <span className="font-semibold">Opcionais (não exigidos):</span>
+                              {reportCompleteness.optionalAvailableItems!.map((opt) => {
+                                const shortOpt =
+                                  opt.fileType === 'fechamento_resumo_txt'
+                                    ? 'Caixa Cego'
+                                    : opt.fileType === 'adquirente_c6pay'
+                                      ? 'C6 Pay'
+                                      : opt.fileType === 'adquirente_rede'
+                                        ? 'Rede'
+                                        : opt.fileType === 'extrato_ofx' || opt.fileType === 'extrato_generico'
+                                          ? 'OFX'
+                                          : opt.shortLabel || opt.label;
+                                return (
+                                  <span
+                                    key={`page_opt_${opt.fileType}`}
+                                    title={opt.hint}
+                                    className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-[#111b21] border border-slate-200/80 dark:border-[#2a3942] text-[10px] font-semibold text-slate-600 dark:text-[#aebac1]"
+                                  >
+                                    {shortOpt}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
                   </div>
 
                   {/* Conteúdo Principal vs Empty State */}
@@ -3518,7 +3650,7 @@ export default function CashReconciliationPage() {
                             Suba os arquivos do dia para iniciar a auditoria automática
                           </h2>
                           <p className="text-xs sm:text-sm text-slate-500 dark:text-[#8696a0]">
-                            Carregue juntos a <strong>PlanilhaRecebimento</strong>, a <strong>RelConferencia</strong>, o <strong>Fechamento .txt</strong>, os extratos <strong>OFX (C6 / Itaú)</strong> e os relatórios da <strong>Rede</strong> e <strong>C6 Pay</strong>. O sistema cruza tudo em segundos e mostra exatamente o que bateu, faltou ou sobrou.
+                            Carregue os relatórios do PDV (<strong>PlanilhaRecebimento</strong> / <strong>RelConferencia</strong>) e das maquininhas ou extratos que sua empresa utiliza (ex.: <strong>Rede</strong>, <strong>C6 Pay</strong> ou <strong>OFX</strong>). O checklist se adapta automaticamente à rotina da sua operação.
                           </p>
                         </div>
                       </div>
@@ -3710,9 +3842,8 @@ export default function CashReconciliationPage() {
                               onInspectInRawReport={handleInspectItemInRawReport}
                               onEditPosNickname={handleOpenPosNicknameModal}
                               historicalSessions={sessions}
-                              onUpdateManualInputs={(patch) => {
-                                setManualInputs((prev) => ({ ...prev, ...patch }));
-                              }}
+                              onUpdateManualInputs={handleUpdateManualInputs}
+                              onChangeReconciliationScope={handleChangeReconciliationScope}
                               onOpenDetailedAt={openDetailedAt}
                               onOpenMirrorCategory={(mirrorKey) => {
                                 if (workspaceDisplayMode === 'summary') {
@@ -3749,9 +3880,7 @@ export default function CashReconciliationPage() {
                                 isActiveSessionClosed={isActiveSessionClosed}
                                 isSaving={isSaving}
                                 isSendingWhatsapp={isSendingWhatsapp}
-                                onUpdateManualInputs={(patch) => {
-                                  setManualInputs((prev) => ({ ...prev, ...patch }));
-                                }}
+                                onUpdateManualInputs={handleUpdateManualInputs}
                                 onConfirmSuggestion={onConfirmSuggestionAction}
                                 onRejectSuggestion={onRejectSuggestionAction}
                                 onIgnoreItem={onIgnoreItemAction}
@@ -3794,9 +3923,8 @@ export default function CashReconciliationPage() {
                                 }}
                                 selectedMirrorKey={selectedMirrorKey}
                                 onSelectMirrorKey={setSelectedMirrorKey}
-                                onUpdateManualInputs={(patch) => {
-                                  setManualInputs((prev) => ({ ...prev, ...patch }));
-                                }}
+                                onUpdateManualInputs={handleUpdateManualInputs}
+                                onChangeReconciliationScope={handleChangeReconciliationScope}
                                 onConfirmSuggestion={onConfirmSuggestionAction}
                                 onRejectSuggestion={onRejectSuggestionAction}
                                 onManualLink={onManualLinkAction}
@@ -3939,7 +4067,7 @@ export default function CashReconciliationPage() {
                                 agendaItems={agendaItems}
                                 crossDaySuggestions={crossDayAgendaSuggestions}
                                 onUpdateManualInputs={(patch) => {
-                                  setManualInputs((prev) => ({ ...prev, ...patch }));
+                                  handleUpdateManualInputs(patch);
                                   if (patch.forcedBalanced !== undefined) {
                                     notifyToast(
                                       patch.forcedBalanced?.enabled

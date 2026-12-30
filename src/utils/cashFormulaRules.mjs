@@ -197,23 +197,59 @@ export function mergeCompanyFormulaRules(customRules = []) {
   return config;
 }
 
-function inferCardSubType(adminUpper) {
+function hasVoucherPaymentToken(textUpper) {
+  return (
+    textUpper.includes('VOUCHER') ||
+    textUpper.includes('REFEICAO') ||
+    textUpper.includes('ALIMENTACAO') ||
+    textUpper.includes('SODEXO') ||
+    textUpper.includes('ALELO') ||
+    textUpper.includes('TICKET') ||
+    textUpper.includes('PLUXEE') ||
+    textUpper.includes('VEROCARD') ||
+    /\bVR\b/.test(textUpper) ||
+    /\bBEN\b/.test(textUpper)
+  );
+}
+
+function hasCardPaymentToken(textUpper) {
+  return (
+    textUpper.includes('CARTAO') ||
+    textUpper.includes('CREDITO') ||
+    textUpper.includes('CREDIT') ||
+    textUpper.includes('DEBITO') ||
+    textUpper.includes('DEBIT') ||
+    textUpper.includes('ELECTRON') ||
+    textUpper.includes('MAESTRO') ||
+    textUpper.includes('VISA') ||
+    textUpper.includes('MASTER') ||
+    textUpper.includes('ELO') ||
+    textUpper.includes('REDE') ||
+    textUpper.includes('CABAL') ||
+    textUpper.includes('HIPER') ||
+    textUpper.includes('AMEX') ||
+    textUpper.includes('DINERS')
+  );
+}
+
+export function inferCardSubType(adminOrCombined) {
+  const adminUpper = normalizeAsciiUpper(adminOrCombined);
   if (adminUpper.includes('DEBIT') || adminUpper.includes('ELECTRON') || adminUpper.includes('MAESTRO')) {
     return 'debito';
   }
-  if (
-    adminUpper.includes('VOUCHER') ||
-    adminUpper.includes('REFEICAO') ||
-    adminUpper.includes('ALIMENTACAO') ||
-    adminUpper.includes('SODEXO') ||
-    adminUpper.includes('ALELO') ||
-    adminUpper.includes('TICKET') ||
-    adminUpper.includes('PLUXEE') ||
-    adminUpper.includes('VR ')
-  ) {
+  if (hasVoucherPaymentToken(adminUpper)) {
     return 'voucher';
   }
-  if (adminUpper.includes('CREDIT') || adminUpper.includes('ELO') || adminUpper.includes('VISA') || adminUpper.includes('MASTER') || adminUpper.includes('AMEX') || adminUpper.includes('HIPER')) {
+  if (
+    adminUpper.includes('CREDIT') ||
+    adminUpper.includes('ELO') ||
+    adminUpper.includes('VISA') ||
+    adminUpper.includes('MASTER') ||
+    adminUpper.includes('AMEX') ||
+    adminUpper.includes('HIPER') ||
+    adminUpper.includes('CABAL') ||
+    adminUpper.includes('DINERS')
+  ) {
     return 'credito';
   }
   return 'cartao';
@@ -232,7 +268,7 @@ export function normalizePdvPayment(formaPagto, administradora, config = DEFAULT
     if (rule.pattern && (admin.includes(rule.pattern) || forma.includes(rule.pattern) || combined.includes(rule.pattern))) {
       return {
         category: rule.category,
-        subType: rule.subType || (rule.category === 'cartao' ? inferCardSubType(admin) : rule.category),
+        subType: rule.subType || (rule.category === 'cartao' ? inferCardSubType(combined) : rule.category),
         matchedRule: `custom:${rule.pattern}`
       };
     }
@@ -265,8 +301,18 @@ export function normalizePdvPayment(formaPagto, administradora, config = DEFAULT
     return { category: 'pix', subType, matchedRule: 'default:pix' };
   }
 
-  if (forma.includes('CARTAO') || admin.includes('CREDITO') || admin.includes('DEBITO') || admin.includes('ELECTRON') || admin.includes('VISA') || admin.includes('MASTER') || admin.includes('ELO') || admin.includes('REDE')) {
-    return { category: 'cartao', subType: inferCardSubType(admin || forma), matchedRule: 'default:cartao' };
+  if (
+    hasVoucherPaymentToken(forma) ||
+    hasVoucherPaymentToken(admin) ||
+    hasCardPaymentToken(forma) ||
+    hasCardPaymentToken(admin)
+  ) {
+    const subType = inferCardSubType(combined);
+    return {
+      category: 'cartao',
+      subType,
+      matchedRule: subType === 'voucher' ? 'default:voucher' : 'default:cartao'
+    };
   }
 
   return { category: 'outros', subType: 'outros', matchedRule: 'default:fallback' };

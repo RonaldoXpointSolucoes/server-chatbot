@@ -207,3 +207,47 @@ test('filterIncomingCashFilesAgainstExisting recusa cópias duplicadas, reenvio 
   assert.equal(cleaned.removedDuplicates.length, 1);
   assert.deepEqual(cleaned.files.map((f) => f.id), ['ofx_17', 'pdv_txt']);
 });
+
+test('getBankScopeToken diferencia múltiplas maquininhas Rede (SN713890, SV363956, KN325867) na mesma data sem colisão de escopo', () => {
+  const posA = {
+    id: 'rede_sn',
+    fileName: 'Rede_27_12.csv',
+    fileSizeBytes: 4200,
+    parsed: {
+      fileType: 'adquirente_rede',
+      status: 'ok',
+      periodStart: '2026-12-27',
+      periodEnd: '2026-12-27',
+      summary: { terminalCodes: ['SN713890'], cnpjs: ['24977778000113'] },
+      rows: [
+        { dateStr: '2026-12-27', timeStr: '03:50:00', amountCents: 11000, subType: 'credito', bandeira: 'Mastercard', terminalCode: 'SN713890' }
+      ]
+    }
+  };
+  const posBDifferentTerminalSameSaleShape = {
+    id: 'rede_sv',
+    fileName: 'Rede_27_12 (1).csv',
+    fileSizeBytes: 4200,
+    parsed: {
+      fileType: 'adquirente_rede',
+      status: 'ok',
+      periodStart: '2026-12-27',
+      periodEnd: '2026-12-27',
+      summary: { terminalCodes: ['SV363956'], cnpjs: ['24977778000113'] },
+      rows: [
+        { dateStr: '2026-12-27', timeStr: '03:50:00', amountCents: 11000, subType: 'credito', bandeira: 'Mastercard', terminalCode: 'SV363956' }
+      ]
+    }
+  };
+  const posADuplicate = {
+    ...posA,
+    id: 'rede_sn_dup',
+    fileName: 'Rede_27_12 (2).csv'
+  };
+
+  const batch = filterIncomingCashFilesAgainstExisting([posA], [posBDifferentTerminalSameSaleShape, posADuplicate]);
+  assert.equal(batch.acceptedItems.length, 1);
+  assert.equal(batch.acceptedItems[0].id, 'rede_sv');
+  assert.equal(batch.rejectedDuplicates.length, 1);
+  assert.equal(batch.rejectedDuplicates[0].fileName, 'Rede_27_12 (2).csv');
+});

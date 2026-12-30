@@ -205,3 +205,30 @@ test('buildConfirmPendentesSystemPatch e buildConfirmCashZeroSangriaPatch geram 
     categoryRealOverrides: { outros: 500 }
   });
 });
+
+test('buildCashUrgencySummaryState suprime pendências de gaveta quando reconciliationScope === sales_only', () => {
+  const salesOnlyBalanced = buildCashUrgencySummaryState(
+    {
+      reconciliationScope: 'sales_only',
+      diffTotalCents: 0,
+      mirrorRows: [
+        { key: 'saldo_dinheiro', systemCents: 65589, realCents: 0, diffCents: 0, hasRealInput: false, isExcludedFromScope: true },
+        { key: 'cartao', systemCents: 3205172, realCents: 3205172, diffCents: 0, hasRealInput: true }
+      ],
+      suggestions: [],
+      missingInBank: [],
+      extraInBank: [],
+      periodDiagnostics: { validationWarnings: [] }
+    },
+    {
+      status: 'balanced',
+      missingSources: { missingDrawerInput: true, missingPendentesConfirm: false, missingAcquirers: false, missingOfx: false },
+      paygoSettlementProof: { isApplicable: false, status: 'not_applicable' }
+    }
+  );
+
+  assert.equal(salesOnlyBalanced.needsDrawerInput, false);
+  assert.equal(salesOnlyBalanced.needsDrawerResolution, false);
+  assert.equal(salesOnlyBalanced.cashDiffCents, 0);
+  assert.equal(salesOnlyBalanced.isCleanAndBalanced, true);
+});

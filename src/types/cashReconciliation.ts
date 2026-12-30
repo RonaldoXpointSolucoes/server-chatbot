@@ -1,3 +1,6 @@
+export type CashReconciliationScope = 'sales_only' | 'full_cash';
+export type CashReconciliationScopePreference = 'auto' | 'sales_only' | 'full_cash';
+
 export interface CashMirrorRow {
   key: string;
   label: string;
@@ -7,6 +10,7 @@ export interface CashMirrorRow {
   diffCents: number;
   isAuto: boolean;
   sourceNote: string;
+  isExcludedFromScope?: boolean;
 }
 
 export interface CashZeroClosureLink {
@@ -102,6 +106,7 @@ export interface CompanyCashRoutineProfile {
   banks: Record<string, LearnedBankRoutineEntry>;
   reports: Record<string, LearnedReportRoutineEntry>;
   utcCutoffTerminals?: string[];
+  reconciliationScope?: CashReconciliationScopePreference;
 }
 
 export interface CashReportSpecStatus {
@@ -121,6 +126,7 @@ export interface CashReportSpecStatus {
   seenCount?: number;
   lastSeenDate?: string;
   enabled?: boolean;
+  isOptionalAvailable?: boolean;
 }
 
 export interface CashReportCompleteness {
@@ -134,6 +140,17 @@ export interface CashReportCompleteness {
   habitualPresentCount?: number;
   habitualMissingCount?: number;
   learnedBanks?: LearnedBankRoutineEntry[];
+  optionalAvailableItems?: CashReportSpecStatus[];
+  activeChannels?: {
+    hasOfx: boolean;
+    hasRede: boolean;
+    hasC6Pay: boolean;
+    expectsOfx: boolean;
+    expectsRede: boolean;
+    expectsC6Pay: boolean;
+    expectsCaixaCego: boolean;
+    expectsMovCaixaTxt: boolean;
+  };
   system: {
     totalExpected: number;
     presentCount: number;
@@ -345,6 +362,8 @@ export interface CashSuggestion {
   id: string;
   reasonType:
     | 'swapped_method'
+    | 'pos_pix_as_card'
+    | 'service_fee_removed'
     | 'split_1_to_n'
     | 'grouped_n_to_1'
     | 'small_diff'
@@ -699,6 +718,14 @@ export interface CashReconciliationResult {
   realTotalCents: number;
   diffTotalCents: number;
   digitalDiffCents?: number;
+  reconciliationScope?: CashReconciliationScope;
+  reconciliationScopeSource?: 'manual' | 'routine' | 'auto';
+  salesSystemTotalCents?: number;
+  salesRealTotalCents?: number;
+  salesDiffCents?: number;
+  cashDrawerPhysicalSystemCents?: number;
+  posPixMatchedToCardCents?: number;
+  posPixMatchedToCardCount?: number;
   mirrorRows: CashMirrorRow[];
   cashDrawerSummary: CashDrawerSummary;
   systemItems?: CashReconciliationItem[];
@@ -772,6 +799,8 @@ export interface CashManualInputs {
   outrasSaidasOverrideCents?: number | null;
   manualCashAdjustments?: CashManualCashAdjustment[];
   cashDrawerZeroConfirmed?: boolean;
+  cashCountedTouched?: boolean;
+  reconciliationScope?: CashReconciliationScope | null;
   pendentesTouched?: boolean;
   pendentesAutoSynced?: boolean;
   outflowNotesByKey?: Record<string, string>;

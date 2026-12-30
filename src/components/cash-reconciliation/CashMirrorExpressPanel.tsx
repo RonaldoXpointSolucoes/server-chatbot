@@ -16,6 +16,7 @@ import {
   CashManualInputs,
   CashMirrorRow,
   CashReconciliationResult,
+  CashReconciliationScope,
   formatCents,
   getPrimaryDrawerDiagnosisText
 } from '../../types/cashReconciliation';
@@ -35,13 +36,14 @@ export type ExpressVerdictStatus =
   | 'needs_manual_confirm';
 
 export interface ExpressConfidenceCheck {
-  id: 'gaveta' | 'maquininhas' | 'extrato_pix' | 'pendentes_txt';
+  id: 'gaveta' | 'gaveta_contada' | 'maquininhas' | 'extrato_pix' | 'pendentes_txt' | string;
   label: string;
-  status: 'ok' | 'warning' | 'missing';
+  status: 'ok' | 'warning' | 'missing' | 'info' | 'neutral';
   detail: string;
   actionType:
     | 'open_drawer'
     | 'focus_cash'
+    | 'include_cash_drawer'
     | 'open_checklist'
     | 'focus_pendentes'
     | 'open_cartao'
@@ -50,7 +52,7 @@ export interface ExpressConfidenceCheck {
 }
 
 export interface ExpressRowValidation {
-  status: 'ok' | 'surplus' | 'shortage' | 'uninformed' | 'missing_source' | 'info';
+  status: 'ok' | 'surplus' | 'shortage' | 'uninformed' | 'missing_source' | 'info' | 'excluded_scope';
   badgeLabel: string;
   hint: string;
   canConfirmSystem: boolean;
@@ -58,6 +60,7 @@ export interface ExpressRowValidation {
 }
 
 export interface ExpressPaygoSettlementProof {
+  isApplicable?: boolean;
   status:
     | 'matched'
     | 'matched_consolidated'
@@ -65,7 +68,8 @@ export interface ExpressPaygoSettlementProof {
     | 'mismatch'
     | 'awaiting_business_day'
     | 'no_ofx'
-    | 'no_c6_card';
+    | 'no_c6_card'
+    | 'not_applicable';
   title: string;
   detail: string;
   expectedSettlementDate: string;
@@ -87,6 +91,7 @@ export interface ExpressQuickAction {
   action:
     | 'confirm_pendentes_system'
     | 'confirm_cash_zero_sangria'
+    | 'include_cash_drawer'
     | 'open_sugestoes'
     | 'open_checklist'
     | 'open_cross_day_agenda';
@@ -158,6 +163,7 @@ interface CashMirrorExpressPanelProps {
   editingMirrorKey: string | null;
   onSetEditingMirrorKey: React.Dispatch<React.SetStateAction<string | null>>;
   onUpdateManualInputs: (patch: Partial<CashManualInputs>) => void;
+  onChangeReconciliationScope?: (scope: CashReconciliationScope) => void;
   onOpenDrawerDetail: () => void;
   onOpenChecklist?: () => void;
   onOpenSugestoes: () => void;
@@ -224,6 +230,9 @@ function getConfidencePillStyle(status: ExpressConfidenceCheck['status']) {
       return 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-500/20';
     case 'missing':
       return 'border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200 hover:bg-rose-500/20';
+    case 'info':
+    case 'neutral':
+      return 'border-slate-300/80 dark:border-[#2a3942] bg-slate-100/80 dark:bg-[#111b21]/75 text-slate-700 dark:text-[#aebac1] hover:bg-slate-200/70 dark:hover:bg-[#1a262d]';
     case 'warning':
     default:
       return 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200 hover:bg-amber-500/20';
@@ -293,6 +302,7 @@ export function CashMirrorExpressPanel({
   editingMirrorKey,
   onSetEditingMirrorKey,
   onUpdateManualInputs,
+  onChangeReconciliationScope,
   onOpenDrawerDetail,
   onOpenChecklist,
   onOpenSugestoes,
@@ -301,10 +311,33 @@ export function CashMirrorExpressPanel({
   onIgnoreRealItems,
   onAlwaysIgnoreOfxOrigin
 }: CashMirrorExpressPanelProps) {
+  const isSalesOnly = result.reconciliationScope === 'sales_only';
+  const ac = result.reportCompleteness?.activeChannels;
+  const c6PayCardCents = Number(result.financialMetrics?.cardBreakdown?.c6PayCardCents || 0);
+  const hasC6PayContext = Boolean(
+    ac?.hasC6Pay ||
+      ac?.expectsC6Pay ||
+      c6PayCardCents > 0 ||
+      Number(validation.paygoSettlementProof?.c6NetCents || 0) > 0 ||
+      Number(validation.paygoSettlementProof?.c6GrossCents || 0) > 0
+  );
+  const showPaygoSettlementProof =
+    validation.paygoSettlementProof?.isApplicable !== false &&
+    validation.paygoSettlementProof?.status !== 'not_applicable' &&
+    hasC6PayContext;
+
   const verdictTheme = getVerdictTheme(validation.status);
   const paygoTheme = getPaygoProofTheme(validation.paygoSettlementProof.status);
   const pendentesSystemCents =
     (result.mirrorRows || []).find((r) => r.key === 'pendentes')?.systemCents ?? 0;
+
+  const activateFullCashScope = () => {
+    if (onChangeReconciliationScope) {
+      onChangeReconciliationScope('full_cash');
+    } else {
+      onUpdateManualInputs({ reconciliationScope: 'full_cash' });
+    }
+  };
 
   const confirmPendentesSystem = (targetSystemCents: number) => {
     const nextOverrides = { ...(manualInputs.categoryRealOverrides || {}) };
@@ -323,6 +356,15 @@ export function CashMirrorExpressPanel({
     }
     const nextOverrides = { ...(manualInputs.categoryRealOverrides || {}) };
     nextOverrides[row.key] = row.systemCents;
+    if (row.key === 'saldo_dinheiro') {
+      onUpdateManualInputs({
+        categoryRealOverrides: nextOverrides,
+        cashCountedTouched: true,
+        ...(isSalesOnly ? { reconciliationScope: 'full_cash' } : {})
+      });
+      if (isSalesOnly) onChangeReconciliationScope?.('full_cash');
+      return;
+    }
     onUpdateManualInputs({ categoryRealOverrides: nextOverrides });
   };
 
@@ -332,8 +374,11 @@ export function CashMirrorExpressPanel({
     onUpdateManualInputs({
       cashCountedCents: 0,
       cashDrawerZeroConfirmed: true,
+      cashCountedTouched: true,
+      ...(isSalesOnly ? { reconciliationScope: 'full_cash' } : {}),
       categoryRealOverrides: nextOverrides
     });
+    if (isSalesOnly) onChangeReconciliationScope?.('full_cash');
   };
 
   const handleConfidenceClick = (actionType: ExpressConfidenceCheck['actionType']) => {
@@ -341,7 +386,11 @@ export function CashMirrorExpressPanel({
     if (actionType === 'open_cartao') onSelectMirrorKey('cartao');
     else if (actionType === 'open_pix') onSelectMirrorKey('pix');
     else if (actionType === 'open_drawer') onOpenDrawerDetail();
-    else if (actionType === 'focus_cash') onFocusCashInput();
+    else if (actionType === 'include_cash_drawer') activateFullCashScope();
+    else if (actionType === 'focus_cash') {
+      if (isSalesOnly) activateFullCashScope();
+      onFocusCashInput();
+    }
     else if (actionType === 'open_checklist') onOpenChecklist?.();
     else if (actionType === 'focus_pendentes') {
       const el = document.querySelector<HTMLInputElement>('[data-mirror-input="pendentes"]');
@@ -358,6 +407,7 @@ export function CashMirrorExpressPanel({
   const handleQuickAction = (action: ExpressQuickAction['action']) => {
     if (action === 'confirm_pendentes_system') confirmPendentesSystem(pendentesSystemCents);
     else if (action === 'confirm_cash_zero_sangria') confirmCashZeroSangria();
+    else if (action === 'include_cash_drawer') activateFullCashScope();
     else if (action === 'open_sugestoes' || action === 'open_cross_day_agenda') onOpenSugestoes();
     else if (action === 'open_checklist') onOpenChecklist?.();
   };
@@ -420,8 +470,17 @@ export function CashMirrorExpressPanel({
             else nextOverrides[row.key] = parsed;
             onUpdateManualInputs({
               categoryRealOverrides: nextOverrides,
-              ...(row.key === 'pendentes' ? { pendentesTouched: true, pendentesAutoSynced: false } : {})
+              ...(row.key === 'pendentes' ? { pendentesTouched: true, pendentesAutoSynced: false } : {}),
+              ...(row.key === 'saldo_dinheiro'
+                ? {
+                    cashCountedTouched: true,
+                    ...(isSalesOnly ? { reconciliationScope: 'full_cash' } : {})
+                  }
+                : {})
             });
+            if (row.key === 'saldo_dinheiro' && isSalesOnly) {
+              onChangeReconciliationScope?.('full_cash');
+            }
           }}
           onBlur={() => {
             onSetEditingMirrorKey((curr) => (curr === row.key ? null : curr));
@@ -458,7 +517,7 @@ export function CashMirrorExpressPanel({
 
           <div className="sm:text-right shrink-0">
             <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-[#8696a0]">
-              Diferença Geral
+              {isSalesOnly ? 'Diferença nas Vendas' : 'Diferença Geral'}
             </div>
             <div className={`text-xl sm:text-2xl font-black tabular-nums ${verdictTheme.amount}`}>
               {formatSignedDiff(validation.totals.diffTotalCents)}
@@ -466,7 +525,8 @@ export function CashMirrorExpressPanel({
           </div>
         </div>
 
-        {result.cashDrawerSummary?.drawerDiagnosis &&
+        {!isSalesOnly &&
+          result.cashDrawerSummary?.drawerDiagnosis &&
           (result.cashDrawerSummary.drawerDiagnosis.isSystemNegative ||
             result.cashDrawerSummary.drawerDiagnosis.missingInitialFund) && (() => {
             const diag = result.cashDrawerSummary!.drawerDiagnosis!;
@@ -522,25 +582,40 @@ export function CashMirrorExpressPanel({
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
           <button
             type="button"
-            onClick={onOpenDrawerDetail}
-            title="Clique para abrir composição completa da gaveta (Fundo, Saídas e Sangrias)"
+            onClick={isSalesOnly ? activateFullCashScope : onOpenDrawerDetail}
+            title={
+              isSalesOnly
+                ? 'Modo Conciliar Vendas ativo — clique para incluir a contagem física da gaveta'
+                : 'Clique para abrir composição completa da gaveta (Fundo, Saídas e Sangrias)'
+            }
             className="text-left rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-white/70 dark:bg-[#0b141a]/60 hover:border-indigo-500/50 px-3 py-2 transition-colors"
           >
             <div className="flex items-center justify-between gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-[#8696a0]">
               <span>Gaveta (Dinheiro)</span>
-              <span className="text-indigo-500">Detalhar →</span>
+              <span className="text-indigo-500">{isSalesOnly ? 'Incluir →' : 'Detalhar →'}</span>
             </div>
-            <div
-              className={`text-sm font-black tabular-nums mt-0.5 ${
-                Math.abs(validation.totals.cashDiffCents) <= 10
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : validation.totals.cashDiffCents < 0
-                    ? 'text-rose-600 dark:text-rose-400'
-                    : 'text-indigo-600 dark:text-indigo-400'
-              }`}
-            >
-              {formatSignedDiff(validation.totals.cashDiffCents)}
-            </div>
+            {isSalesOnly ? (
+              <>
+                <div className="text-xs font-black text-slate-600 dark:text-[#aebac1] mt-0.5">
+                  Opcional • Fora do Foco
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-[#8696a0] tabular-nums truncate">
+                  PDV {formatCents(result.cashDrawerSummary?.vendaDinheiroCents ?? 0)}
+                </div>
+              </>
+            ) : (
+              <div
+                className={`text-sm font-black tabular-nums mt-0.5 ${
+                  Math.abs(validation.totals.cashDiffCents) <= 10
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : validation.totals.cashDiffCents < 0
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-indigo-600 dark:text-indigo-400'
+                }`}
+              >
+                {formatSignedDiff(validation.totals.cashDiffCents)}
+              </div>
+            )}
           </button>
 
           <div className="rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-white/70 dark:bg-[#0b141a]/60 px-3 py-2">
@@ -713,6 +788,8 @@ export function CashMirrorExpressPanel({
                 <CheckCircle2 size={14} className="shrink-0 mt-0.5" />
               ) : check.status === 'missing' ? (
                 <XCircle size={14} className="shrink-0 mt-0.5" />
+              ) : check.status === 'info' || check.status === 'neutral' ? (
+                <ShieldCheck size={14} className="shrink-0 mt-0.5 opacity-80" />
               ) : (
                 <AlertTriangle size={14} className="shrink-0 mt-0.5" />
               )}
@@ -767,7 +844,8 @@ export function CashMirrorExpressPanel({
       <div className="sm:hidden space-y-2.5">
         {visibleRows.map((row) => {
           const diff = Number(row.diffCents || 0);
-          const isEditable = !row.isAuto;
+          const isExcluded = Boolean(row.isExcludedFromScope);
+          const isEditable = !row.isAuto && !isExcluded;
           const isSelected = expandedMirrorKey === row.key;
           const rowVal = validation.rowValidations[row.key];
 
@@ -778,7 +856,9 @@ export function CashMirrorExpressPanel({
               className={`rounded-2xl border p-3.5 space-y-2.5 transition-all cursor-pointer ${
                 isSelected
                   ? 'border-[#00a884] bg-[#00a884]/10'
-                  : 'border-slate-200 dark:border-[#2a3942] bg-white/85 dark:bg-[#111b21]/85'
+                  : isExcluded
+                    ? 'border-slate-200/75 dark:border-[#2a3942]/80 bg-slate-50/75 dark:bg-[#111b21]/55 opacity-85'
+                    : 'border-slate-200 dark:border-[#2a3942] bg-white/85 dark:bg-[#111b21]/85'
               }`}
             >
               <div className="flex items-start justify-between gap-2">
@@ -794,13 +874,19 @@ export function CashMirrorExpressPanel({
                         AUTO
                       </span>
                     )}
-                    {rowVal && (
-                      <span className={`px-1.5 py-0.5 rounded-full border text-[9.5px] font-black ${getRowBadgeStyle(rowVal.status)}`}>
-                        {rowVal.badgeLabel}
+                    {isExcluded ? (
+                      <span className="px-2 py-0.5 rounded-full border border-slate-300/80 dark:border-[#2a3942] bg-slate-200/75 dark:bg-[#202c33] text-slate-600 dark:text-[#aebac1] text-[9.5px] font-black">
+                        Opcional • Fora do Foco Vendas
                       </span>
+                    ) : (
+                      rowVal && (
+                        <span className={`px-1.5 py-0.5 rounded-full border text-[9.5px] font-black ${getRowBadgeStyle(rowVal.status)}`}>
+                          {rowVal.badgeLabel}
+                        </span>
+                      )
                     )}
                   </div>
-                  {row.key === 'saldo_dinheiro' && (
+                  {row.key === 'saldo_dinheiro' && !isExcluded && (
                     <button
                       type="button"
                       onClick={(e) => {
@@ -816,14 +902,16 @@ export function CashMirrorExpressPanel({
 
                 <div
                   className={`text-sm font-black tabular-nums shrink-0 ${
-                    Math.abs(diff) <= 1
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : diff < 0
-                        ? 'text-rose-600 dark:text-rose-400'
-                        : 'text-indigo-600 dark:text-indigo-400'
+                    isExcluded
+                      ? 'text-slate-400 dark:text-[#8696a0]'
+                      : Math.abs(diff) <= 1
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : diff < 0
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-indigo-600 dark:text-indigo-400'
                   }`}
                 >
-                  {formatSignedDiff(diff)}
+                  {isExcluded ? '—' : formatSignedDiff(diff)}
                 </div>
               </div>
 
@@ -836,7 +924,18 @@ export function CashMirrorExpressPanel({
                 </div>
                 <div>
                   <div className="text-[10px] font-bold uppercase text-slate-500 dark:text-[#8696a0] mb-1">Real Apurado</div>
-                  {isEditable ? (
+                  {isExcluded ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        activateFullCashScope();
+                      }}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-emerald-500/35 bg-emerald-500/12 hover:bg-emerald-500 hover:text-white text-emerald-700 dark:text-emerald-300 text-[11px] font-black active:scale-95 transition-all"
+                    >
+                      Contar Gaveta →
+                    </button>
+                  ) : isEditable ? (
                     renderEditableRealControl(row, true)
                   ) : (
                     <div className="text-sm font-black text-slate-900 dark:text-white tabular-nums">
@@ -848,7 +947,7 @@ export function CashMirrorExpressPanel({
 
               {(rowVal?.hint || row.sourceNote) && (
                 <p className="text-[11px] text-slate-500 dark:text-[#8696a0] leading-snug">
-                  {rowVal?.hint || row.sourceNote}
+                  {isExcluded ? row.sourceNote || 'Vendas em dinheiro no PDV (fora do foco Conciliar Vendas)' : rowVal?.hint || row.sourceNote}
                 </p>
               )}
             </div>
@@ -857,7 +956,9 @@ export function CashMirrorExpressPanel({
 
         <div className="rounded-2xl border border-slate-300 dark:border-[#2a3942] bg-slate-100/90 dark:bg-[#111b21] p-3.5 flex items-center justify-between gap-3">
           <div>
-            <div className="text-xs font-black uppercase text-slate-900 dark:text-white">TOTAL GERAL</div>
+            <div className="text-xs font-black uppercase text-slate-900 dark:text-white">
+              {isSalesOnly ? 'TOTAL VENDAS CONCILIADAS' : 'TOTAL GERAL'}
+            </div>
             <div className="text-[11px] text-slate-600 dark:text-[#aebac1] tabular-nums">
               PDV {formatCents(result.systemTotalCents)} • Real {formatCents(result.realTotalCents)}
             </div>
@@ -890,7 +991,8 @@ export function CashMirrorExpressPanel({
           <tbody className="divide-y divide-slate-100 dark:divide-[#2a3942]/70 text-xs sm:text-sm">
             {visibleRows.map((row: CashMirrorRow) => {
               const diff = Number(row.diffCents || 0);
-              const isEditable = !row.isAuto;
+              const isExcluded = Boolean(row.isExcludedFromScope);
+              const isEditable = !row.isAuto && !isExcluded;
               const isSelected = expandedMirrorKey === row.key;
               const rowVal = validation.rowValidations[row.key];
 
@@ -902,7 +1004,9 @@ export function CashMirrorExpressPanel({
                   className={`cursor-pointer transition-colors ${
                     isSelected
                       ? 'bg-[#00a884]/10 dark:bg-[#00a884]/12'
-                      : 'hover:bg-slate-50/80 dark:hover:bg-[#1a262d]/60'
+                      : isExcluded
+                        ? 'bg-slate-50/60 dark:bg-[#111b21]/40 opacity-85 hover:opacity-100'
+                        : 'hover:bg-slate-50/80 dark:hover:bg-[#1a262d]/60'
                   }`}
                 >
                   <td className="py-2.5 px-3">
@@ -917,16 +1021,22 @@ export function CashMirrorExpressPanel({
                           AUTO
                         </span>
                       )}
-                      {rowVal && (
-                        <span
-                          className={`px-1.5 py-0.5 rounded-full border text-[9.5px] font-black whitespace-nowrap ${getRowBadgeStyle(
-                            rowVal.status
-                          )}`}
-                        >
-                          {rowVal.badgeLabel}
+                      {isExcluded ? (
+                        <span className="px-2 py-0.5 rounded-full border border-slate-300/80 dark:border-[#2a3942] bg-slate-200/75 dark:bg-[#202c33] text-slate-600 dark:text-[#aebac1] text-[9.5px] font-black whitespace-nowrap">
+                          Opcional • Fora do Foco Vendas
                         </span>
+                      ) : (
+                        rowVal && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full border text-[9.5px] font-black whitespace-nowrap ${getRowBadgeStyle(
+                              rowVal.status
+                            )}`}
+                          >
+                            {rowVal.badgeLabel}
+                          </span>
+                        )
                       )}
-                      {row.key === 'saldo_dinheiro' && (
+                      {row.key === 'saldo_dinheiro' && !isExcluded && (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -942,7 +1052,11 @@ export function CashMirrorExpressPanel({
                     </div>
                     {(row.sourceNote || rowVal?.hint) && (
                       <p className="text-[10.5px] pl-5 text-slate-500 dark:text-[#8696a0] mt-0.5">
-                        {row.sourceNote ? `${row.sourceNote}${rowVal?.hint ? ` • ${rowVal.hint}` : ''}` : rowVal?.hint}
+                        {isExcluded
+                          ? row.sourceNote || 'Vendas em dinheiro no PDV (gaveta física fora do foco Conciliar Vendas)'
+                          : row.sourceNote
+                            ? `${row.sourceNote}${rowVal?.hint ? ` • ${rowVal.hint}` : ''}`
+                            : rowVal?.hint}
                       </p>
                     )}
                   </td>
@@ -950,24 +1064,44 @@ export function CashMirrorExpressPanel({
                     {formatCents(row.systemCents)}
                   </td>
                   <td className="py-2.5 px-3 text-right font-bold text-slate-900 dark:text-white tabular-nums">
-                    {isEditable ? renderEditableRealControl(row, false) : formatCents(row.realCents)}
+                    {isExcluded ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          activateFullCashScope();
+                        }}
+                        className="px-2.5 py-1 rounded-lg border border-emerald-500/35 bg-emerald-500/12 hover:bg-emerald-500 hover:text-white text-emerald-700 dark:text-emerald-300 text-[10.5px] font-black whitespace-nowrap active:scale-95 transition-all"
+                        title="Mudar para Caixa Completo e contar a gaveta física"
+                      >
+                        Incluir Gaveta →
+                      </button>
+                    ) : isEditable ? (
+                      renderEditableRealControl(row, false)
+                    ) : (
+                      formatCents(row.realCents)
+                    )}
                   </td>
                   <td
                     className={`py-2.5 px-3 text-right font-black tabular-nums whitespace-nowrap ${
-                      Math.abs(diff) <= 1
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : diff < 0
-                          ? 'text-rose-600 dark:text-rose-400'
-                          : 'text-indigo-600 dark:text-indigo-400'
+                      isExcluded
+                        ? 'text-slate-400 dark:text-[#8696a0]'
+                        : Math.abs(diff) <= 1
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : diff < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-indigo-600 dark:text-indigo-400'
                     }`}
                   >
-                    {formatSignedDiff(diff)}
+                    {isExcluded ? '—' : formatSignedDiff(diff)}
                   </td>
                 </tr>
               );
             })}
             <tr className="bg-slate-100/90 dark:bg-[#0b141a]/90 font-black text-sm">
-              <td className="py-3 px-3 text-slate-900 dark:text-white">TOTAL GERAL</td>
+              <td className="py-3 px-3 text-slate-900 dark:text-white">
+                {isSalesOnly ? 'TOTAL VENDAS CONCILIADAS' : 'TOTAL GERAL'}
+              </td>
               <td className="py-3 px-3 text-right text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
                 {formatCents(result.systemTotalCents)}
               </td>
@@ -991,6 +1125,7 @@ export function CashMirrorExpressPanel({
       </div>
 
       {/* 4. Prova Bancária D+1 C6 Pay -> PAYGO ADMINISTR no OFX */}
+      {showPaygoSettlementProof && (
       <div className={`rounded-2xl border p-3 sm:p-3.5 space-y-2 text-xs backdrop-blur-sm ${paygoTheme.box}`}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 flex-wrap">
@@ -1025,6 +1160,7 @@ export function CashMirrorExpressPanel({
           Obs.: {validation.paygoSettlementProof.redeNote}
         </p>
       </div>
+      )}
     </div>
   );
 }

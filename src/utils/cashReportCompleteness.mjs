@@ -1,12 +1,13 @@
 /**
  * Catálogo oficial e validador adaptativo de completude dos relatórios recomendados
- * para conciliação completa: 7 relatórios do sistema DataDivas + Banco(s)/Maquininhas.
+ * para conciliação SaaS multi-tenant: DataDivas + Banco(s)/Maquininhas ativos por empresa.
  */
 
 import {
   extractBankMetaFromParsedFile,
   normalizeRoutineProfile
 } from './cashCompanyRoutineHelper.mjs';
+import { normalizePdvPayment } from './cashFormulaRules.mjs';
 
 export const DATADIVAS_REPORT_SPECS = Object.freeze([
   {
@@ -111,18 +112,69 @@ function buildBankItemFromRoutine(bankEntry, present) {
   };
 }
 
+const OPTIONAL_AUDIT_SYSTEM_TYPES = new Set([
+  'fechamento_txt',
+  'pdv_itens_vendidos',
+  'pdv_cancelamentos',
+  'pdv_descontos'
+]);
+
+function inspectUploadedFinancialSignals(parsedFiles = []) {
+  let hasPdvCardSales = false;
+  let hasPdvPixSales = false;
+  let hasPosPixCoverage = false;
+
+  for (const item of parsedFiles || []) {
+    const parsed = item?.parsed || item;
+    if (!parsed || parsed.status !== 'ok' || !parsed.fileType) continue;
+
+    if (parsed.fileType === 'pdv_vendas') {
+      for (const row of parsed.rows || []) {
+        const amt = Number(row?.amountCents || 0);
+        if (amt <= 0) continue;
+        let cat = row?.category || 'outros';
+        if (cat === 'outros' && row?.subType !== 'consumo_interno' && row?.subType !== 'sem_bandeira') {
+          const healed = normalizePdvPayment(row?.formaPagto || '', row?.administradora || '');
+          if (healed.category && healed.category !== 'outros') cat = healed.category;
+        }
+        if (cat === 'cartao' || cat === 'ticket') hasPdvCardSales = true;
+        else if (cat === 'pix') hasPdvPixSales = true;
+      }
+    } else if (parsed.fileType === 'rel_conferencia') {
+      const sysRows = parsed.summary?.systemRows || {};
+      if (Number(sysRows.cartao || 0) > 0 || Number(sysRows.ticket || 0) > 0) hasPdvCardSales = true;
+      if (Number(sysRows.pix || 0) > 0) hasPdvPixSales = true;
+    } else if (parsed.fileType === 'adquirente_rede' || parsed.fileType === 'adquirente_c6pay') {
+      for (const row of parsed.rows || []) {
+        if (row?.isApproved !== false && row?.category === 'pix' && Number(row?.amountCents || 0) > 0) {
+          hasPosPixCoverage = true;
+          break;
+        }
+      }
+    }
+  }
+
+  return { hasPdvCardSales, hasPdvPixSales, hasPosPixCoverage };
+}
+
 /**
  * Avalia quais relatórios do DataDivas e Banco(s)/Maquininhas foram importados com sucesso
- * e gera alertas claros para os faltantes, respeitando a rotina aprendida da empresa quando informada.
+ * e gera alertas claros para os faltantes, respeitando a rotina aprendida da empresa quando informada
+ * sem cobrar C6 Pay, Extrato OFX ou Caixa Cego de quem não opera com esses arquivos.
  */
 export function assessCashReportCompleteness(parsedFiles = [], companyProfile = null) {
   const presentTypes = new Set();
+  const attemptedTypes = new Set();
   const presentBankFilesByKey = new Map();
   let hasUnidentifiedBankUpload = false;
 
   for (const item of parsedFiles || []) {
     const parsed = item?.parsed || item;
-    if (!parsed || parsed.status !== 'ok' || !parsed.fileType) continue;
+    if (!parsed || !parsed.fileType) continue;
+    if (parsed.status !== 'ok') {
+      attemptedTypes.add(parsed.fileType);
+      continue;
+    }
     presentTypes.add(parsed.fileType);
 
     if (parsed.fileType === 'extrato_ofx' || parsed.fileType === 'extrato_generico') {
@@ -137,6 +189,8 @@ export function assessCashReportCompleteness(parsedFiles = [], companyProfile = 
     }
   }
 
+  const { hasPdvCardSales, hasPdvPixSales, hasPosPixCoverage } = inspectUploadedFinancialSignals(parsedFiles);
+
   const profile = companyProfile && typeof companyProfile === 'object'
     ? normalizeRoutineProfile(companyProfile)
     : null;
@@ -145,7 +199,22 @@ export function assessCashReportCompleteness(parsedFiles = [], companyProfile = 
   const hasLearnedReportsRecord = Boolean(profile && Object.keys(profile.reports || {}).length > 0);
   const hasLearnedRoutine = hasLearnedBanksRecord || hasLearnedReportsRecord;
 
-  const mapCatalogSpec = (spec, isBankSlot = false) => {
+  const optionalAvailableItems = [];
+  const pushOptionalSpec = (spec, reportEntry = null) => {
+    if (reportEntry && reportEntry.enabled === false) return;
+    optionalAvailableItems.push({
+      ...spec,
+      present: false,
+      isLearnedBank: false,
+      isHabitual: false,
+      seenCount: reportEntry ? Number(reportEntry.seenCount || 0) : 0,
+      lastSeenDate: reportEntry?.lastSeenDate || '',
+      enabled: false,
+      isOptionalAvailable: true
+    });
+  };
+
+  const mapCatalogSpec = (spec) => {
     const types = spec.acceptedTypes || [spec.fileType];
     const present = types.some((t) => presentTypes.has(t));
     const reportEntry = profile?.reports?.[spec.fileType];
@@ -157,33 +226,69 @@ export function assessCashReportCompleteness(parsedFiles = [], companyProfile = 
       isHabitual: Boolean(reportEntry && enabled),
       seenCount: reportEntry ? Number(reportEntry.seenCount || 0) : 0,
       lastSeenDate: reportEntry?.lastSeenDate || '',
-      enabled,
-      _excludeWhenDismissed: !isBankSlot && reportEntry && !enabled && !present
+      enabled
     };
   };
 
-  // 1. Bloco DataDivas (7 relatórios, omitindo apenas os explicitamente dispensados quando ausentes)
-  const systemItems = DATADIVAS_REPORT_SPECS
-    .map((spec) => mapCatalogSpec(spec, false))
-    .filter((item) => !item._excludeWhenDismissed)
-    .map(({ _excludeWhenDismissed, ...rest }) => rest);
+  // 1. Bloco DataDivas Adaptativo
+  // - fechamento_resumo_txt (Caixa Cego): NUNCA cobrado como faltante por padrão (só entra em systemItems se present === true)
+  // - fechamento_txt e auditoria (itens, cancelamentos, descontos): entram se presentes OU já aprendidos/habilitados na rotina
+  // - pdv_vendas e rel_conferencia: núcleo padrão de vendas (a menos que explicitamente dispensados)
+  const systemItems = [];
+  for (const spec of DATADIVAS_REPORT_SPECS) {
+    const mapped = mapCatalogSpec(spec);
+    const reportEntry = profile?.reports?.[spec.fileType];
 
-  // 2. Bloco Banco & Maquininhas
+    if (spec.fileType === 'fechamento_resumo_txt') {
+      if (mapped.present) {
+        systemItems.push(mapped);
+      } else {
+        pushOptionalSpec(spec, reportEntry);
+      }
+      continue;
+    }
+
+    if (OPTIONAL_AUDIT_SYSTEM_TYPES.has(spec.fileType)) {
+      const isAttempted = (spec.acceptedTypes || [spec.fileType]).some((t) => attemptedTypes.has(t));
+      const isLearnedAndEnabled = Boolean(reportEntry && reportEntry.enabled !== false);
+      if (mapped.present || isAttempted || isLearnedAndEnabled) {
+        systemItems.push(mapped);
+      } else if (!reportEntry) {
+        pushOptionalSpec(spec, null);
+      }
+      continue;
+    }
+
+    if (reportEntry && !mapped.enabled && !mapped.present) {
+      continue;
+    }
+    systemItems.push(mapped);
+  }
+
+  // 2. Bloco Banco & Maquininhas Adaptativo
   const bankItems = [];
+  const defaultOfxSpec = BANK_REPORT_SPECS[0];
+  const ofxTypes = defaultOfxSpec.acceptedTypes || [defaultOfxSpec.fileType];
+  const ofxPresent = ofxTypes.some((t) => presentTypes.has(t));
+  const ofxAttempted = ofxTypes.some((t) => attemptedTypes.has(t));
+
   if (!hasLearnedBanksRecord) {
-    const defaultOfxSpec = BANK_REPORT_SPECS[0];
-    const ofxPresent = (defaultOfxSpec.acceptedTypes || [defaultOfxSpec.fileType]).some((t) =>
-      presentTypes.has(t)
-    );
-    bankItems.push({
-      ...defaultOfxSpec,
-      present: ofxPresent,
-      isLearnedBank: false,
-      isHabitual: false,
-      seenCount: 0,
-      lastSeenDate: '',
-      enabled: true
-    });
+    const ofxReportEntry = profile?.reports?.extrato_ofx;
+    const ofxExplicitlyDismissed = Boolean(ofxReportEntry && ofxReportEntry.enabled === false);
+    const needsOfxForUncoveredPix = hasPdvPixSales && !hasPosPixCoverage;
+    if (ofxPresent || ofxAttempted || (!ofxExplicitlyDismissed && needsOfxForUncoveredPix)) {
+      bankItems.push({
+        ...defaultOfxSpec,
+        present: ofxPresent,
+        isLearnedBank: false,
+        isHabitual: false,
+        seenCount: 0,
+        lastSeenDate: '',
+        enabled: true
+      });
+    } else if (!ofxExplicitlyDismissed) {
+      pushOptionalSpec(defaultOfxSpec, ofxReportEntry);
+    }
   } else {
     const enabledBanks = learnedBankEntries
       .filter((b) => b && b.enabled !== false)
@@ -223,7 +328,7 @@ export function assessCashReportCompleteness(parsedFiles = [], companyProfile = 
 
     if (hasUnidentifiedBankUpload && bankItems.length === 0) {
       bankItems.push({
-        ...BANK_REPORT_SPECS[0],
+        ...defaultOfxSpec,
         present: true,
         isLearnedBank: false,
         isHabitual: false,
@@ -234,11 +339,52 @@ export function assessCashReportCompleteness(parsedFiles = [], companyProfile = 
     }
   }
 
-  for (const acquirerSpec of BANK_REPORT_SPECS.slice(1)) {
-    const mapped = mapCatalogSpec(acquirerSpec, false);
-    if (mapped._excludeWhenDismissed) continue;
-    const { _excludeWhenDismissed, ...rest } = mapped;
-    bankItems.push(rest);
+  // Adquirentes (Rede / C6 Pay): cobra apenas os presentes/tentados na sessão ou aprendidos na rotina
+  const acquirerSpecs = BANK_REPORT_SPECS.slice(1);
+  const acquirerEval = acquirerSpecs.map((spec) => {
+    const mapped = mapCatalogSpec(spec);
+    const reportEntry = profile?.reports?.[spec.fileType];
+    const isAttempted = (spec.acceptedTypes || [spec.fileType]).some((t) => attemptedTypes.has(t));
+    const isLearnedActive = Boolean(
+      reportEntry && reportEntry.enabled !== false && (Number(reportEntry.seenCount || 0) > 0 || reportEntry.enabled === true)
+    );
+    return { spec, mapped, reportEntry, isAttempted, isLearnedActive };
+  });
+
+  const hasAnyActiveOrLearnedAcquirer = acquirerEval.some(
+    (a) => a.mapped.present || a.isAttempted || a.isLearnedActive
+  );
+
+  if (hasAnyActiveOrLearnedAcquirer) {
+    for (const acq of acquirerEval) {
+      if (acq.mapped.present || acq.isAttempted || acq.isLearnedActive) {
+        bankItems.push(acq.mapped);
+      } else {
+        pushOptionalSpec(acq.spec, acq.reportEntry);
+      }
+    }
+  } else {
+    const allAcquirersDismissed = acquirerEval.every((a) => a.reportEntry && a.reportEntry.enabled === false);
+    if (hasPdvCardSales && !allAcquirersDismissed) {
+      bankItems.push({
+        fileType: 'adquirente_cartao',
+        acceptedTypes: ['adquirente_rede', 'adquirente_c6pay'],
+        label: 'Maquininha de Cartão',
+        shortLabel: 'Maquininha de Cartão',
+        priority: 'essential',
+        hint: 'Relatório de vendas em cartão da maquininha utilizada pela loja (ex.: Rede ou C6 Pay)',
+        present: false,
+        isLearnedBank: false,
+        isHabitual: false,
+        seenCount: 0,
+        lastSeenDate: '',
+        enabled: true
+      });
+    } else {
+      for (const acq of acquirerEval) {
+        pushOptionalSpec(acq.spec, acq.reportEntry);
+      }
+    }
   }
 
   const summarizeBlock = (items) => {
@@ -258,7 +404,7 @@ export function assessCashReportCompleteness(parsedFiles = [], companyProfile = 
 
   const totalExpected = system.totalExpected + bank.totalExpected;
   const totalPresent = system.presentCount + bank.presentCount;
-  const percent = totalExpected > 0 ? Math.round((totalPresent / totalExpected) * 100) : 0;
+  const percent = totalExpected > 0 ? Math.round((totalPresent / totalExpected) * 100) : 100;
 
   const warnings = [];
   if (system.missing.length > 0) {
@@ -287,6 +433,17 @@ export function assessCashReportCompleteness(parsedFiles = [], companyProfile = 
   const habitualPresent = habitualItems.filter((i) => i.present);
   const habitualMissing = habitualItems.filter((i) => !i.present);
 
+  const activeChannels = {
+    hasOfx: ofxPresent,
+    hasRede: presentTypes.has('adquirente_rede'),
+    hasC6Pay: presentTypes.has('adquirente_c6pay'),
+    expectsOfx: bankItems.some((i) => i.fileType === 'extrato_ofx'),
+    expectsRede: bankItems.some((i) => i.fileType === 'adquirente_rede'),
+    expectsC6Pay: bankItems.some((i) => i.fileType === 'adquirente_c6pay'),
+    expectsCaixaCego: systemItems.some((i) => i.fileType === 'fechamento_resumo_txt'),
+    expectsMovCaixaTxt: systemItems.some((i) => i.fileType === 'fechamento_txt')
+  };
+
   return {
     totalExpected,
     totalPresent,
@@ -297,6 +454,8 @@ export function assessCashReportCompleteness(parsedFiles = [], companyProfile = 
     habitualPresentCount: habitualPresent.length,
     habitualMissingCount: habitualMissing.length,
     learnedBanks: learnedBankEntries,
+    optionalAvailableItems,
+    activeChannels,
     system,
     bank,
     warnings

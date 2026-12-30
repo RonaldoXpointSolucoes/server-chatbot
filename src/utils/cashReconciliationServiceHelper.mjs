@@ -149,7 +149,11 @@ export function buildCashFileDedupKey(item) {
   if (parsed?.status === 'ok') {
     const rows = Array.isArray(parsed.rows) ? parsed.rows : [];
     const sum = parsed.summary || {};
-    const bankScope = `${sum.bankKey || ''}|${sum.acctLast4 || ''}|${sum.bankCode || ''}`;
+    const redeScope =
+      fType === 'adquirente_rede'
+        ? `|${Array.isArray(sum.terminalCodes) ? sum.terminalCodes.join(',') : ''}|${Array.isArray(sum.cnpjs) ? sum.cnpjs.join(',') : ''}`
+        : '';
+    const bankScope = `${sum.bankKey || ''}|${sum.acctLast4 || ''}|${sum.bankCode || ''}${redeScope}`;
     if (rows.length > 0) {
       const totalCents = rows.reduce((acc, r) => acc + Math.round(Number(r?.amountCents || 0)), 0);
       const sig = rows
@@ -569,6 +573,7 @@ export function buildMirrorRowDetails(result = {}, rowKey = '') {
   let crossCategoryRealInCents = 0;
   let crossCategorySysOutCents = 0;
   let sameCategoryDeltaCents = 0;
+  let posPixCompensatedCents = 0;
   const crossCategoryPairs = [];
 
   for (const pair of matchedPairs) {
@@ -583,14 +588,48 @@ export function buildMirrorRowDetails(result = {}, rowKey = '') {
       if (pairNet > 0) crossCategoryRealInCents += pairNet;
       else if (pairNet < 0) crossCategorySysOutCents += Math.abs(pairNet);
       if (pairNet !== 0) crossCategoryPairs.push(pair);
+      if (syss.some((s) => s?.category === 'cartao')) {
+        for (const r of reals) {
+          if (r?.category === 'pix' && (r.source === 'rede' || r.source === 'c6pay')) {
+            posPixCompensatedCents += Number(r.amountCents || 0);
+          }
+        }
+      }
     } else {
       sameCategoryDeltaCents += pairNet;
     }
   }
 
   const crossCategoryNetCents = crossCategoryRealInCents - crossCategorySysOutCents;
-  const mirrorDiffCents = mirrorRow ? Number(mirrorRow.diffCents || 0) : netPendingCents + crossCategoryNetCents;
+  const matchedRoundingDeltaCents = sameCategoryDeltaCents;
+  const mirrorDiffCents = mirrorRow
+    ? Number(mirrorRow.diffCents || 0)
+    : netPendingCents + crossCategoryNetCents + matchedRoundingDeltaCents;
   const otherDeltaCents = mirrorDiffCents - (netPendingCents + crossCategoryNetCents);
+  const relConfHeaderDeltaCents = mirrorRow
+    ? mirrorDiffCents - (netPendingCents + crossCategoryNetCents + matchedRoundingDeltaCents)
+    : 0;
+
+  const mirrorRowsList = Array.isArray(result?.mirrorRows) ? result.mirrorRows : [];
+  const cartaoMirror = mirrorRowsList.find((r) => r?.key === 'cartao') || null;
+  const pixMirror = mirrorRowsList.find((r) => r?.key === 'pix') || null;
+  const digitalConsolidatedDiffCents = Number.isFinite(Number(result?.digitalDiffCents))
+    ? Number(result.digitalDiffCents)
+    : Number(cartaoMirror?.diffCents || 0) + Number(pixMirror?.diffCents || 0);
+  const cartaoDiffVal = Number(cartaoMirror?.diffCents || 0);
+  const pixDiffVal = Number(pixMirror?.diffCents || 0);
+  const posPixTotalCents =
+    Number(result?.financialMetrics?.pixBreakdown?.redePixCents || 0) +
+    Number(result?.financialMetrics?.pixBreakdown?.c6PayPostCutoffCents || 0);
+  const hasDigitalCrossCompensation =
+    (rowKey === 'cartao' || rowKey === 'pix') &&
+    Boolean(
+      posPixCompensatedCents > 0 ||
+        Number(result?.posPixMatchedToCardCents || 0) > 0 ||
+        (cartaoDiffVal < -50 && pixDiffVal > 50) ||
+        (cartaoDiffVal > 50 && pixDiffVal < -50) ||
+        (posPixTotalCents > 0 && Number(pixMirror?.systemCents || 0) === 0 && Number(cartaoMirror?.systemCents || 0) > 0)
+    );
 
   return {
     categories,
@@ -610,7 +649,12 @@ export function buildMirrorRowDetails(result = {}, rowKey = '') {
       crossCategorySysOutCents,
       crossCategoryNetCents,
       sameCategoryDeltaCents,
+      matchedRoundingDeltaCents,
+      relConfHeaderDeltaCents,
       otherDeltaCents,
+      posPixCompensatedCents,
+      digitalConsolidatedDiffCents,
+      hasDigitalCrossCompensation,
       mirrorDiffCents,
       crossCategoryPairs
     }
@@ -673,6 +717,16 @@ export function findBestCandidateForSobra(sobraItem, systemPool = [], maxToleran
   return best;
 }
 
+function isItemInMadrugadaWindow(it) {
+  const sec = Number(it?.secondsOfDay || 0);
+  if (sec >= OPERATIONAL_DAY_CUTOFF_SEC) return false;
+  // Relatórios da Rede exportam 13:00..16:59 (vespertino) como 01:00..04:59 sem AM/PM
+  if (String(it?.source || '').toLowerCase() === 'rede' && sec >= 3600) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Filtra e ordena itens de Faltas/Sobras pelos critérios auxiliares do modal de conciliação.
  */
@@ -693,7 +747,7 @@ export function filterAndSortDetailItems(
     if (sourceFilter && sourceFilter !== 'all') {
       if (String(it.source || '').toLowerCase() !== String(sourceFilter).toLowerCase()) return false;
     }
-    if (onlyMadrugada && Number(it.secondsOfDay || 0) >= OPERATIONAL_DAY_CUTOFF_SEC) return false;
+    if (onlyMadrugada && !isItemInMadrugadaWindow(it)) return false;
     if (onlyWithCandidate && candidateMap && !candidateMap.has(it.id)) return false;
     if (qLower) {
       const hay = `${it.description || ''} ${it.referenceCode || ''} ${it.operatorName || ''} ${it.terminalName || ''} ${it.source || ''} ${it.timeStr || ''} ${(Number(it.amountCents || 0) / 100).toFixed(2)} ${(Number(it.amountCents || 0) / 100).toFixed(2).replace('.', ',')}`.toLowerCase();
@@ -1696,17 +1750,21 @@ export function buildGeneralDiffSummary(result = {}) {
   const suggestionsCents = sumAmounts(suggestions);
   const tableNetDigitalCents = extraCents - missingCents;
 
-  const divergentMirrorRows = mirrorRows.filter(
-    (r) => r && (Number(r.diffCents || 0) !== 0 || (r.hasRealInput === false && Number(r.systemCents || 0) > 0))
+  const cashDrawerRow = mirrorRows.find((r) => r && r.key === 'saldo_dinheiro') || null;
+  const isSalesOnly =
+    result?.reconciliationScope === 'sales_only' || Boolean(cashDrawerRow?.isExcludedFromScope);
+
+  const scopedMirrorRows = mirrorRows.filter((r) => r && !r.isExcludedFromScope);
+  const divergentMirrorRows = scopedMirrorRows.filter(
+    (r) => Number(r.diffCents || 0) !== 0 || (r.hasRealInput === false && Number(r.systemCents || 0) > 0)
   );
-  const uninformedMirrorRows = mirrorRows.filter(
-    (r) => r && r.hasRealInput === false && Number(r.systemCents || 0) > 0
+  const uninformedMirrorRows = scopedMirrorRows.filter(
+    (r) => r.hasRealInput === false && Number(r.systemCents || 0) > 0
   );
   const uninformedDiffCents = uninformedMirrorRows.reduce((acc, r) => acc + Number(r.diffCents || 0), 0);
 
-  const cashDrawerRow = mirrorRows.find((r) => r && r.key === 'saldo_dinheiro') || null;
-  const cashDrawerDiffCents = Number(cashDrawerRow?.diffCents || 0);
-  const cashDrawerHasRealInput = cashDrawerRow ? cashDrawerRow.hasRealInput !== false : true;
+  const cashDrawerDiffCents = isSalesOnly ? 0 : Number(cashDrawerRow?.diffCents || 0);
+  const cashDrawerHasRealInput = isSalesOnly ? true : (cashDrawerRow ? cashDrawerRow.hasRealInput !== false : true);
 
   const otherNonDigitalRows = mirrorRows.filter(
     (r) =>
@@ -2049,7 +2107,25 @@ export function buildDefaultManualInputsPatch(
 
   const hasCashCounted =
     current.cashCountedCents !== undefined && current.cashCountedCents !== null;
-  if (!hasCashCounted && current.cashDrawerZeroConfirmed === undefined) {
+  const effectiveScope = current.reconciliationScope || reconciliationResult.reconciliationScope || null;
+  const drawer = reconciliationResult.cashDrawerSummary || null;
+  const cashRow = Array.isArray(reconciliationResult.mirrorRows)
+    ? reconciliationResult.mirrorRows.find((r) => r && r.key === 'saldo_dinheiro')
+    : null;
+  const sangriaCents = drawer
+    ? Number(drawer.sangriaCents || 0) + Number(drawer.sangriaIntermediariaCents || 0)
+    : Number(cashRow?.realCents || 0);
+  const hasSummaryTxt = Boolean(
+    drawer?.caixaCegoDinheiro ||
+      drawer?.caixaCegoSangria ||
+      reconciliationResult.reportCompleteness?.activeChannels?.expectsCaixaCego
+  );
+  const canAutoZeroDrawer =
+    effectiveScope !== 'sales_only' &&
+    !cashRow?.isExcludedFromScope &&
+    (sangriaCents > 0 || hasSummaryTxt);
+
+  if (!hasCashCounted && current.cashDrawerZeroConfirmed === undefined && canAutoZeroDrawer) {
     patch.cashCountedCents = 0;
     patch.cashDrawerZeroConfirmed = true;
     changed = true;
@@ -2145,8 +2221,10 @@ export function buildCashHealthActionPlan(result = {}) {
 
   const mirrorRows = Array.isArray(result?.mirrorRows) ? result.mirrorRows : [];
   const cashRow = mirrorRows.find((r) => r && r.key === 'saldo_dinheiro') || null;
-  const cashDiffCents = Number(cashRow?.diffCents || 0);
-  const drawerUninformed = drawer.countedCents === null && !cashRow?.hasRealInput;
+  const isSalesOnly =
+    result?.reconciliationScope === 'sales_only' || Boolean(cashRow?.isExcludedFromScope);
+  const cashDiffCents = isSalesOnly ? 0 : Number(cashRow?.diffCents || 0);
+  const drawerUninformed = isSalesOnly ? false : (drawer.countedCents === null && !cashRow?.hasRealInput);
 
   const steps = [];
 
@@ -2357,6 +2435,7 @@ function evaluatePaygoSettlementProof({ result, parsedFiles, referenceDate }) {
   const redeNote = 'Rede liquida em outra conta bancária (não aparece neste extrato OFX C6).';
   const ofxInfo = collectPaygoSettlementsByDate(parsedFiles);
   const { expectedDate, companionDate, dayOfWeek } = resolveNextBusinessDayIso(referenceDate);
+  const activeChannels = result?.reportCompleteness?.activeChannels || null;
 
   const realPool = Array.isArray(result?.activeRealItems) && result.activeRealItems.length > 0
     ? result.activeRealItems
@@ -2387,11 +2466,44 @@ function evaluatePaygoSettlementProof({ result, parsedFiles, referenceDate }) {
     }
   }
 
+  const hasC6PayFileInList = (Array.isArray(parsedFiles) ? parsedFiles : []).some(
+    (f) => (f?.parsed?.fileType || f?.fileType) === 'adquirente_c6pay'
+  );
+  const hasC6PaySignal = Boolean(
+    activeChannels?.hasC6Pay ||
+      activeChannels?.expectsC6Pay ||
+      hasC6PayFileInList ||
+      c6GrossCents > 0 ||
+      Number(result?.financialMetrics?.cardBreakdown?.c6PayCardCents || 0) > 0 ||
+      ofxInfo.byDate.size > 0
+  );
+
   const companionStats = companionDate ? sumC6PayCardFromRawFiles(parsedFiles, companionDate) : { netCents: 0 };
   const companionNetCents = companionStats.netCents;
 
+  if (!hasC6PaySignal) {
+    return {
+      isApplicable: false,
+      status: 'not_applicable',
+      title: 'Prova bancária PAYGO não aplicável (empresa sem C6 Pay)',
+      detail: 'Esta conferência não utiliza maquininha C6 Pay.',
+      expectedSettlementDate: expectedDate,
+      c6NetCents: 0,
+      c6GrossCents: 0,
+      c6FeeCents: 0,
+      companionDate,
+      companionNetCents: 0,
+      paygoBankCents: null,
+      paygoCount: 0,
+      ofxPeriodStart: ofxInfo.ofxPeriodStart,
+      ofxPeriodEnd: ofxInfo.ofxPeriodEnd,
+      redeNote: ''
+    };
+  }
+
   if (!ofxInfo.hasOfxFile) {
     return {
+      isApplicable: true,
       status: 'no_ofx',
       title: 'Extrato OFX ausente para prova bancária PAYGO',
       detail: 'Envie o extrato OFX do dia útil seguinte para conferir a liquidação líquida da C6 Pay (PAYGO).',
@@ -2411,6 +2523,7 @@ function evaluatePaygoSettlementProof({ result, parsedFiles, referenceDate }) {
 
   if (c6NetCents <= 0) {
     return {
+      isApplicable: true,
       status: 'no_c6_card',
       title: 'Sem vendas C6 Pay de cartão nesta data',
       detail: 'Nenhuma venda de cartão C6 Pay apurada para confrontar com PAYGO no OFX.',
@@ -2434,6 +2547,7 @@ function evaluatePaygoSettlementProof({ result, parsedFiles, referenceDate }) {
 
   if (expectedDate && (!ofxInfo.ofxPeriodEnd || ofxInfo.ofxPeriodEnd < expectedDate) && !paygoEntry) {
     return {
+      isApplicable: true,
       status: 'awaiting_business_day',
       title: `Aguardando próximo dia útil (${formatDateBr(expectedDate)}) no OFX`,
       detail: `C6 Pay líquido de ${formatExpressBrl(c6NetCents)} cai na conta somente em ${formatDateBr(expectedDate)} via PAYGO ADMINISTR (OFX atual vai até ${formatDateBr(ofxInfo.ofxPeriodEnd)}).`,
@@ -2455,6 +2569,7 @@ function evaluatePaygoSettlementProof({ result, parsedFiles, referenceDate }) {
   const soloDiff = observedBankCents - c6NetCents;
   if (Math.abs(soloDiff) <= 10) {
     return {
+      isApplicable: true,
       status: 'matched',
       title: `Líquido C6 Pay comprovado no OFX (${formatDateBr(expectedDate)})`,
       detail: `PAYGO ADMINISTR depositou ${formatExpressBrl(observedBankCents)} em ${formatDateBr(expectedDate)} — bate com C6 Pay líquido (${formatExpressBrl(c6NetCents)}).`,
@@ -2475,6 +2590,7 @@ function evaluatePaygoSettlementProof({ result, parsedFiles, referenceDate }) {
   const combinedWeekendNet = c6NetCents + companionNetCents;
   if (companionNetCents > 0 && Math.abs(observedBankCents - combinedWeekendNet) <= 10) {
     return {
+      isApplicable: true,
       status: 'matched_consolidated',
       title: `Fim de semana C6 Pay comprovado no OFX de Segunda (${formatDateBr(expectedDate)})`,
       detail: `PAYGO de ${formatDateBr(expectedDate)} (${formatExpressBrl(observedBankCents)}) consolida ${formatDateBr(referenceDate)} (${formatExpressBrl(c6NetCents)}) + ${formatDateBr(companionDate)} (${formatExpressBrl(companionNetCents)}).`,
@@ -2495,6 +2611,7 @@ function evaluatePaygoSettlementProof({ result, parsedFiles, referenceDate }) {
   if ((dayOfWeek === 5 || dayOfWeek === 6) && observedBankCents > c6NetCents + 100) {
     const companionRemainderCents = observedBankCents - c6NetCents;
     return {
+      isApplicable: true,
       status: 'includes_weekend_companion',
       title: `PAYGO de Segunda (${formatDateBr(expectedDate)}) inclui Sexta + Sábado`,
       detail: `Banco creditou ${formatExpressBrl(observedBankCents)} (esta data líquida ${formatExpressBrl(c6NetCents)} + ${formatExpressBrl(companionRemainderCents)} referente a ${formatDateBr(companionDate)}).`,
@@ -2513,6 +2630,7 @@ function evaluatePaygoSettlementProof({ result, parsedFiles, referenceDate }) {
   }
 
   return {
+    isApplicable: true,
     status: 'mismatch',
     title: `Diferença entre C6 Pay líquido e PAYGO de ${formatDateBr(expectedDate)}`,
     detail: `C6 Pay líquido esperado ${formatExpressBrl(c6NetCents)} vs PAYGO no banco ${formatExpressBrl(observedBankCents)} (dif. ${formatExpressBrl(soloDiff)}).`,
@@ -2554,17 +2672,22 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
   const pixRow = getRow('pix');
   const pendentesRow = getRow('pendentes');
 
+  const isSalesOnly =
+    result?.reconciliationScope === 'sales_only' || Boolean(cashRow?.isExcludedFromScope);
+  const activeChannels = result?.reportCompleteness?.activeChannels || null;
+  const scopedRows = mirrorRows.filter((r) => r && !r.isExcludedFromScope);
+
   const systemTotalCents = result?.systemTotalCents != null
     ? Number(result.systemTotalCents)
-    : mirrorRows.reduce((s, r) => s + Number(r?.systemCents || 0), 0);
+    : scopedRows.reduce((s, r) => s + Number(r?.systemCents || 0), 0);
   const realTotalCents = result?.realTotalCents != null
     ? Number(result.realTotalCents)
-    : mirrorRows.reduce((s, r) => s + Number(r?.realCents || 0), 0);
+    : scopedRows.reduce((s, r) => s + Number(r?.realCents || 0), 0);
   const diffTotalCents = result?.diffTotalCents != null
     ? Number(result.diffTotalCents)
     : realTotalCents - systemTotalCents;
 
-  const cashDiffCents = Number(cashRow?.diffCents || 0);
+  const cashDiffCents = isSalesOnly ? 0 : Number(cashRow?.diffCents || 0);
   const cartaoDiffCents = Number(cartaoRow?.diffCents || 0);
   const pixDiffCents = Number(pixRow?.diffCents || 0);
   const pendentesDiffCents = Number(pendentesRow?.diffCents || 0);
@@ -2573,15 +2696,23 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
   const digitalDiffCents = cartaoDiffCents + pixDiffCents;
   const otherDiffCents = diffTotalCents - cashDiffCents - digitalDiffCents - pendentesDiffCents;
 
+  const parsedFileTypesList = Array.isArray(parsedFiles)
+    ? parsedFiles.map((f) => f?.parsed?.fileType || f?.fileType).filter(Boolean)
+    : [];
   const fileTypes = new Set([
-    ...(Array.isArray(parsedFiles) ? parsedFiles.map((f) => f?.fileType).filter(Boolean) : []),
+    ...parsedFileTypesList,
     ...sourcePeriodStats.map((s) => s?.fileType).filter(Boolean)
   ]);
+  const redeFilesCount = Math.max(
+    parsedFileTypesList.filter((ft) => ft === 'adquirente_rede').length,
+    sourcePeriodStats.filter((s) => s?.fileType === 'adquirente_rede').length
+  );
   const hasRedeFile = fileTypes.has('adquirente_rede') || Number(cardBreakdown.redeCardCents || 0) > 0;
   const hasC6PayFile = fileTypes.has('adquirente_c6pay') || Number(cardBreakdown.c6PayCardCents || 0) > 0;
   const hasAcquirerFiles = hasRedeFile || hasC6PayFile;
   const hasOfxFile =
     fileTypes.has('extrato_ofx') ||
+    fileTypes.has('extrato_generico') ||
     Number(pixBreakdown.ofxCents || 0) > 0 ||
     (Array.isArray(pixBreakdown.ofxByBank) && pixBreakdown.ofxByBank.length > 0);
   const hasDigitalPixEvidence =
@@ -2589,9 +2720,13 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
     Number(pixBreakdown.redePixCents || 0) > 0 ||
     Number(pixBreakdown.c6PayPostCutoffCents || 0) > 0;
 
-  const missingDrawerInput = Boolean(
-    cashRow && drawer.countedCents == null && !cashRow.hasRealInput && cashRow.systemCents !== 0
-  );
+  const expectsRede = activeChannels ? Boolean(activeChannels.expectsRede) : hasRedeFile;
+  const expectsC6Pay = activeChannels ? Boolean(activeChannels.expectsC6Pay) : hasC6PayFile;
+  const expectsOfx = activeChannels ? Boolean(activeChannels.expectsOfx) : false;
+
+  const missingDrawerInput = isSalesOnly
+    ? false
+    : Boolean(cashRow && drawer.countedCents == null && !cashRow.hasRealInput && cashRow.systemCents !== 0);
   const missingAcquirers = Boolean(
     cartaoRow && cartaoRow.systemCents > 0 && cartaoRow.realCents === 0 && !hasAcquirerFiles
   );
@@ -2613,7 +2748,7 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
     compensationExplanation =
       `Cartão (${formatExpressBrl(cartaoDiffCents)}) e PIX (${formatExpressBrl(pixDiffCents)}) se compensam parcialmente — ` +
       `Líquido Digital está em ${formatExpressBrl(digitalDiffCents)}.`;
-  } else if (swappedToDigitalCents > 0) {
+  } else if (swappedToDigitalCents > 0 && !isSalesOnly) {
     compensationExplanation =
       `Há ${formatExpressBrl(swappedToDigitalCents)} trocado entre Dinheiro e Digital já compensado na leitura da gaveta.`;
   }
@@ -2621,15 +2756,26 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
   const crossDayList = Array.isArray(options?.crossDaySuggestions) ? options.crossDaySuggestions : [];
   const cashMatchedWithAgendaCount = crossDayList.length;
 
+  const expectedAcquirersText =
+    expectsRede && !expectsC6Pay
+      ? 'o relatório da Rede'
+      : expectsC6Pay && !expectsRede
+        ? 'o relatório da C6 Pay'
+        : expectsRede && expectsC6Pay
+          ? 'Rede e C6 Pay'
+          : 'o relatório da maquininha';
+
   let status = 'balanced';
   let verdictLabel = 'CAIXA BATIDO';
-  let verdictSummary = 'Totais do PDV e das fontes reais fecham em equilíbrio.';
+  let verdictSummary = isSalesOnly
+    ? 'Vendas do PDV e recebimentos das fontes reais fecham em equilíbrio.'
+    : 'Totais do PDV e das fontes reais fecham em equilíbrio.';
 
   if (missingAcquirers || missingOfx) {
     status = 'blocked_missing_sources';
     verdictLabel = 'AGUARDANDO FONTES REAIS';
     verdictSummary = onlyOfxLoaded
-      ? 'Apenas OFX foi enviado: envie Rede e C6 Pay para validar Cartões antes de julgar falta.'
+      ? `Apenas OFX foi enviado: envie ${expectedAcquirersText} para validar Cartões antes de julgar falta.`
       : 'Falta relatório de maquininha ou extrato bancário para fechar a leitura real.';
   } else if ((missingDrawerInput || missingPendentesConfirm) && Math.abs(diffTotalCents) > 5) {
     status = 'needs_manual_confirm';
@@ -2640,14 +2786,19 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
   } else if (diffTotalCents > 5) {
     status = 'surplus';
     verdictLabel = 'SOBRA APURADA';
-    verdictSummary = `Recebimentos reais superam o PDV em ${formatExpressBrl(diffTotalCents)} (Digital ${formatExpressBrl(digitalDiffCents)} • Gaveta ${formatExpressBrl(cashDiffCents)}).`;
+    verdictSummary = isSalesOnly
+      ? `Recebimentos reais superam as vendas do PDV em ${formatExpressBrl(diffTotalCents)} (Digital ${formatExpressBrl(digitalDiffCents)}).`
+      : `Recebimentos reais superam o PDV em ${formatExpressBrl(diffTotalCents)} (Digital ${formatExpressBrl(digitalDiffCents)} • Gaveta ${formatExpressBrl(cashDiffCents)}).`;
   } else if (diffTotalCents < -5) {
     status = 'shortage';
     verdictLabel = 'FALTA APURADA';
-    verdictSummary = `Faltam ${formatExpressBrl(Math.abs(diffTotalCents))} no confronto geral (Digital ${formatExpressBrl(digitalDiffCents)} • Gaveta ${formatExpressBrl(cashDiffCents)}).`;
+    verdictSummary = isSalesOnly
+      ? `Faltam ${formatExpressBrl(Math.abs(diffTotalCents))} nas vendas conciliadas (Digital ${formatExpressBrl(digitalDiffCents)}).`
+      : `Faltam ${formatExpressBrl(Math.abs(diffTotalCents))} no confronto geral (Digital ${formatExpressBrl(digitalDiffCents)} • Gaveta ${formatExpressBrl(cashDiffCents)}).`;
   }
 
   const pendentesTxtCents = integrityChecks.txtDebtorsSumCents ?? integrityChecks.txtPendentesCents ?? null;
+  const hasTxtForPendentes = fileTypes.has('fechamento_txt') || pendentesTxtCents != null;
   const pendentesMatchTxt = pendentesTxtCents != null && pendentesRow
     ? Math.abs(Number(pendentesRow.systemCents || 0) - Number(pendentesTxtCents)) <= 5
     : Boolean(integrityChecks.pendentesMatchAcrossReports);
@@ -2662,49 +2813,97 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
     pendingDebtors: financialMetrics.pendingDebtors || []
   });
 
+  const missingExpectedAcquirer =
+    (expectsRede && !hasRedeFile) || (expectsC6Pay && !hasC6PayFile);
+  const acquirerDetailParts = [];
+  if (hasRedeFile || expectsRede) {
+    acquirerDetailParts.push(
+      hasRedeFile
+        ? (redeFilesCount > 1 ? `Rede ✓ (${redeFilesCount} arq.)` : 'Rede ✓')
+        : 'Rede pendente'
+    );
+  }
+  if (hasC6PayFile || expectsC6Pay) {
+    acquirerDetailParts.push(hasC6PayFile ? 'C6 Pay ✓' : 'C6 Pay pendente');
+  }
+  const acquirerCheckDetail = missingAcquirers
+    ? (expectsRede && !expectsC6Pay
+        ? 'Sem relatório Rede'
+        : expectsC6Pay && !expectsRede
+          ? 'Sem relatório C6 Pay'
+          : expectsRede && expectsC6Pay
+            ? 'Sem Rede e C6 Pay'
+            : 'Sem maquininha carregada')
+    : (acquirerDetailParts.join(' • ') || 'Sem vendas em cartão');
+
+  const pixCheckStatus = missingOfx
+    ? 'missing'
+    : (expectsOfx && !hasOfxFile ? 'warning' : 'ok');
+  const pixCheckLabel = hasOfxFile || expectsOfx || missingOfx
+    ? 'Extrato PIX'
+    : hasDigitalPixEvidence
+      ? 'PIX Maquininha'
+      : 'Canal PIX';
+  const pixCheckDetail = hasOfxFile
+    ? `OFX ${formatExpressBrl(pixBreakdown.ofxCents || pixRow?.realCents || 0)}`
+    : hasDigitalPixEvidence
+      ? (Number(pixBreakdown.redePixCents || 0) > 0 && Number(pixBreakdown.c6PayPostCutoffCents || 0) === 0
+          ? `Rede PIX ${formatExpressBrl(pixBreakdown.redePixCents)}`
+          : `Maquininhas PIX ${formatExpressBrl(Number(pixBreakdown.redePixCents || 0) + Number(pixBreakdown.c6PayPostCutoffCents || 0))}`)
+      : (missingOfx || expectsOfx ? 'Sem OFX carregado' : 'Sem PIX no período');
+
+  const noPendentesInPeriod =
+    Number(pendentesRow?.systemCents || 0) === 0 && Number(pendentesRow?.realCents || 0) === 0;
+
   const confidenceChecks = [
     {
       id: 'gaveta',
-      label: 'Gaveta Contada',
-      status: missingDrawerInput ? 'warning' : (Math.abs(cashDiffCents) <= 50 ? 'ok' : 'warning'),
-      detail: missingDrawerInput
-        ? 'Aguardando contagem ou Só Sangria'
-        : `Sangria ${formatExpressBrl(drawer.sangriaCents || 0)} • Dif. ${formatExpressBrl(cashDiffCents)}`,
+      label: isSalesOnly ? 'Gaveta (Opcional)' : 'Gaveta Contada',
+      status: isSalesOnly ? 'ok' : (missingDrawerInput ? 'warning' : (Math.abs(cashDiffCents) <= 50 ? 'ok' : 'warning')),
+      detail: isSalesOnly
+        ? (Number(cashRow?.systemCents || 0) > 0
+            ? `PDV ${formatExpressBrl(cashRow.systemCents)} • Fora do foco Vendas`
+            : 'Fora do foco Conciliar Vendas')
+        : missingDrawerInput
+          ? 'Aguardando contagem ou Só Sangria'
+          : `Sangria ${formatExpressBrl(drawer.sangriaCents || 0)} • Dif. ${formatExpressBrl(cashDiffCents)}`,
       actionType: 'focus_cash'
     },
     {
       id: 'maquininhas',
       label: 'Maquininhas',
-      status: missingAcquirers ? 'missing' : (hasRedeFile && hasC6PayFile ? 'ok' : 'warning'),
-      detail: missingAcquirers
-        ? 'Sem Rede e C6 Pay'
-        : `${hasRedeFile ? 'Rede ✓' : 'Rede pendente'} • ${hasC6PayFile ? 'C6 Pay ✓' : 'C6 Pay pendente'}`,
+      status: missingAcquirers
+        ? 'missing'
+        : (missingExpectedAcquirer ? 'warning' : (hasAcquirerFiles || Number(cartaoRow?.systemCents || 0) === 0 ? 'ok' : 'warning')),
+      detail: acquirerCheckDetail,
       actionType: missingAcquirers ? 'open_checklist' : 'open_cartao'
     },
     {
       id: 'extrato_pix',
-      label: 'Extrato PIX',
-      status: missingOfx ? 'missing' : (hasOfxFile ? 'ok' : 'warning'),
-      detail: hasOfxFile
-        ? `OFX ${formatExpressBrl(pixBreakdown.ofxCents || pixRow?.realCents || 0)}`
-        : (hasDigitalPixEvidence ? 'Sem OFX (só maquininhas)' : 'Sem OFX carregado'),
-      actionType: hasOfxFile ? 'open_pix' : 'open_checklist'
+      label: pixCheckLabel,
+      status: pixCheckStatus,
+      detail: pixCheckDetail,
+      actionType: (hasOfxFile || hasDigitalPixEvidence) ? 'open_pix' : 'open_checklist'
     },
     {
       id: 'pendentes_txt',
-      label: 'Pendentes = TXT',
-      status: missingPendentesConfirm
-        ? 'warning'
-        : (pendentesRow && Math.abs(pendentesDiffCents) <= 5 && (pendentesMatchTxt || pendingChecklist.isFullyVerified) ? 'ok' : 'warning'),
-      detail: missingPendentesConfirm
-        ? `Confirmar ${formatExpressBrl(pendentesRow?.systemCents || 0)}`
-        : pendingChecklist.isFullyVerified
-          ? `✓ ${pendingChecklist.totalCount}/${pendingChecklist.totalCount} conferidos OK`
-          : pendingChecklist.verifiedCount > 0
-            ? `Conferindo ${pendingChecklist.verifiedCount}/${pendingChecklist.totalCount} (faltam ${pendingChecklist.remainingCount})`
-            : (pendentesMatchTxt
-              ? `Batido (${formatExpressBrl(pendentesRow?.realCents || 0)})`
-              : `Dif. ${formatExpressBrl(pendentesDiffCents)}`),
+      label: hasTxtForPendentes ? 'Pendentes = TXT' : 'Notas Pendentes',
+      status: noPendentesInPeriod
+        ? 'ok'
+        : missingPendentesConfirm
+          ? 'warning'
+          : (pendentesRow && Math.abs(pendentesDiffCents) <= 5 && (pendentesMatchTxt || !hasTxtForPendentes || pendingChecklist.isFullyVerified) ? 'ok' : 'warning'),
+      detail: noPendentesInPeriod
+        ? 'Sem pendentes no dia'
+        : missingPendentesConfirm
+          ? `Confirmar ${formatExpressBrl(pendentesRow?.systemCents || 0)}`
+          : pendingChecklist.isFullyVerified
+            ? `✓ ${pendingChecklist.totalCount}/${pendingChecklist.totalCount} conferidos OK`
+            : pendingChecklist.verifiedCount > 0
+              ? `Conferindo ${pendingChecklist.verifiedCount}/${pendingChecklist.totalCount} (faltam ${pendingChecklist.remainingCount})`
+              : (pendentesMatchTxt || !hasTxtForPendentes
+                ? `Batido (${formatExpressBrl(pendentesRow?.realCents || 0)})`
+                : `Dif. ${formatExpressBrl(pendentesDiffCents)}`),
       actionType: 'focus_pendentes'
     }
   ];
@@ -2715,6 +2914,16 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
     if (!key) continue;
     const diff = Number(row?.diffCents || 0);
     if (key === 'saldo_dinheiro') {
+      if (isSalesOnly || row.isExcludedFromScope) {
+        rowValidations[key] = {
+          status: 'ok',
+          badgeLabel: 'Opcional • Foco Vendas',
+          hint: 'Modo Conciliar Vendas ativo — a gaveta física não afeta a diferença das vendas.',
+          canConfirmSystem: false,
+          canConfirmZeroDrawer: false
+        };
+        continue;
+      }
       const canConfirmZeroDrawer = Boolean(
         drawer.countedCents == null && !row.hasRealInput && Number(drawer.sangriaCents || 0) >= 0
       );
@@ -2743,14 +2952,21 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
       };
     } else if (key === 'cartao') {
       const noAcq = Boolean(row.systemCents > 0 && row.realCents === 0 && !hasAcquirerFiles);
+      const cardHintParts = [];
+      if (hasRedeFile || expectsRede) cardHintParts.push(`Rede ${formatExpressBrl(cardBreakdown.redeCardCents || 0)}`);
+      if (hasC6PayFile || expectsC6Pay) cardHintParts.push(`C6 Pay ${formatExpressBrl(cardBreakdown.c6PayCardCents || 0)}`);
+      const cardLoadedHint =
+        cardHintParts.length > 0
+          ? cardHintParts.join(' + ')
+          : `Cartões apurados: ${formatExpressBrl(row.realCents || 0)}`;
       rowValidations[key] = {
         status: noAcq ? 'missing_source' : (Math.abs(diff) <= 10 ? 'ok' : diff > 0 ? 'surplus' : 'shortage'),
         badgeLabel: noAcq
           ? (onlyOfxLoaded ? 'Só OFX enviado' : 'Sem Maquininhas')
           : (oppositeDigitalSigns ? 'Compensado c/ PIX' : Math.abs(diff) <= 10 ? 'Batido c/ Maq.' : diff > 0 ? 'Sobra Cartão' : 'Falta Cartão'),
         hint: noAcq
-          ? 'Extrato OFX só liquida PAYGO no D+1 útil. Envie os relatórios Rede e C6 Pay do dia.'
-          : `Rede ${formatExpressBrl(cardBreakdown.redeCardCents || 0)} + C6 Pay ${formatExpressBrl(cardBreakdown.c6PayCardCents || 0)}`,
+          ? `Envie ${expectedAcquirersText} do dia para conciliar as vendas em cartão.`
+          : cardLoadedHint,
         canConfirmSystem: false,
         canConfirmZeroDrawer: false
       };
@@ -2761,7 +2977,7 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
         : 'Contas a receber / pendências informadas no fechamento do operador.';
       let badgeLabel = !row.hasRealInput
         ? 'Confirmar = Sistema'
-        : (Math.abs(diff) <= 5 ? (pendentesMatchTxt ? 'Conferido = TXT' : 'Igual ao Sistema') : diff > 0 ? 'Maior que PDV' : 'Menor que PDV');
+        : (Math.abs(diff) <= 5 ? (pendentesMatchTxt && hasTxtForPendentes ? 'Conferido = TXT' : 'Igual ao Sistema') : diff > 0 ? 'Maior que PDV' : 'Menor que PDV');
       let hint = baseHint;
       if (row.hasRealInput && Math.abs(diff) <= 5 && pendingChecklist.totalCount > 0) {
         if (pendingChecklist.isFullyVerified) {
@@ -2781,14 +2997,24 @@ export function buildMirrorExpressValidation(result = {}, parsedFiles = [], opti
       };
     } else if (key === 'pix') {
       const noPixSource = Boolean(row.systemCents > 0 && row.realCents === 0 && !hasDigitalPixEvidence);
+      const pixHintParts = [];
+      if (hasOfxFile || Number(pixBreakdown.ofxCents || 0) > 0) {
+        pixHintParts.push(`OFX ${formatExpressBrl(pixBreakdown.ofxCents || 0)}`);
+      }
+      if (hasRedeFile || Number(pixBreakdown.redePixCents || 0) > 0) {
+        pixHintParts.push(`Rede PIX ${formatExpressBrl(pixBreakdown.redePixCents || 0)}`);
+      }
+      if (Number(pixBreakdown.c6PayPostCutoffCents || 0) > 0) {
+        pixHintParts.push(`C6 Pay PIX ${formatExpressBrl(pixBreakdown.c6PayPostCutoffCents || 0)}`);
+      }
       rowValidations[key] = {
         status: noPixSource ? 'missing_source' : (Math.abs(diff) <= 10 ? 'ok' : diff > 0 ? 'surplus' : 'shortage'),
         badgeLabel: noPixSource
-          ? 'Sem Extrato OFX'
+          ? (expectsOfx ? 'Sem Extrato OFX' : 'Sem Fonte PIX')
           : (oppositeDigitalSigns ? 'Compensado c/ Cartão' : Math.abs(diff) <= 10 ? 'PIX Batido' : diff > 0 ? 'Sobra PIX' : 'Falta PIX'),
         hint: noPixSource
-          ? 'Envie o extrato OFX bancário do período para confirmar as entradas PIX.'
-          : `OFX ${formatExpressBrl(pixBreakdown.ofxCents || 0)} + Rede PIX ${formatExpressBrl(pixBreakdown.redePixCents || 0)}`,
+          ? 'Envie o extrato OFX bancário ou relatório de PIX da maquininha para confirmar as entradas.'
+          : (pixHintParts.join(' + ') || 'Sem movimentação PIX'),
         canConfirmSystem: false,
         canConfirmZeroDrawer: false
       };

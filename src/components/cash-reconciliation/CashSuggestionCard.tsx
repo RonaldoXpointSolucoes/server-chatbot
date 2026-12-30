@@ -60,6 +60,8 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
   const isCashSimilarity = suggestion.reasonType === 'cash_similarity';
   const isHighSimilarity = suggestion.reasonType === 'high_similarity';
   const isNextDayBankDelay = suggestion.reasonType === 'next_day_bank_delay';
+  const isPosPixAsCard = suggestion.reasonType === 'pos_pix_as_card';
+  const isServiceFeeRemoved = suggestion.reasonType === 'service_fee_removed';
   const isDrawerAnomaly = isCashToPending || isSurplusToCash;
   const sysIds = (suggestion.systemIds?.length
     ? suggestion.systemIds
@@ -68,49 +70,61 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
 
   const badgeText = isNextDayBankDelay
     ? 'Madrugada D+1 • Delay Bancário'
-    : isCashToPending
-      ? 'Dinheiro → Nota Pendente'
-      : isSurplusToCash
-        ? 'Sobra Gaveta → Dinheiro'
-        : isCashSimilarity
-          ? `Alta Semelhança • Dinheiro ↔ ${
-              suggestion.suggestedTargetCategory
-                ? TARGET_LABEL[suggestion.suggestedTargetCategory]
-                : 'Banco'
-            }`
-          : isHighSimilarity
-            ? 'Alta Semelhança (Digital)'
-            : suggestion.reasonType === 'swapped_method'
-              ? 'Troca de Pagamento'
-              : suggestion.reasonType === 'split_1_to_n'
-                ? 'Pagamento Dividido (1:N)'
-                : suggestion.reasonType === 'small_diff'
-                  ? 'Pequena Diferença (Troco / Taxa)'
-                  : 'Agrupado (N:1)';
+    : isPosPixAsCard
+      ? 'Pago via PIX na Maquininha'
+      : isServiceFeeRemoved
+        ? 'Taxa 10% Retirada na Maquininha'
+        : isCashToPending
+          ? 'Dinheiro → Nota Pendente'
+          : isSurplusToCash
+            ? 'Sobra Gaveta → Dinheiro'
+            : isCashSimilarity
+              ? `Alta Semelhança • Dinheiro ↔ ${
+                  suggestion.suggestedTargetCategory
+                    ? TARGET_LABEL[suggestion.suggestedTargetCategory]
+                    : 'Banco'
+                }`
+              : isHighSimilarity
+                ? 'Alta Semelhança (Digital)'
+                : suggestion.reasonType === 'swapped_method'
+                  ? 'Troca de Pagamento'
+                  : suggestion.reasonType === 'split_1_to_n'
+                    ? 'Pagamento Dividido (1:N)'
+                    : suggestion.reasonType === 'small_diff'
+                      ? 'Pequena Diferença (Troco / Taxa)'
+                      : 'Agrupado (N:1)';
 
   const cardToneClass = isNextDayBankDelay
     ? 'border-violet-500/40 bg-violet-500/[0.06]'
-    : isCashToPending
-      ? 'border-orange-500/35 bg-orange-500/[0.06]'
-      : isSurplusToCash
-        ? 'border-teal-500/35 bg-teal-500/[0.06]'
-        : isCashSimilarity
-          ? 'border-cyan-500/35 bg-cyan-500/[0.06]'
-          : isHighSimilarity
-            ? 'border-indigo-500/35 bg-indigo-500/[0.06]'
-            : 'border-amber-500/30 bg-amber-500/5';
+    : isPosPixAsCard
+      ? 'border-teal-500/40 bg-teal-500/[0.06]'
+      : isServiceFeeRemoved
+        ? 'border-amber-500/45 bg-amber-500/[0.07]'
+        : isCashToPending
+          ? 'border-orange-500/35 bg-orange-500/[0.06]'
+          : isSurplusToCash
+            ? 'border-teal-500/35 bg-teal-500/[0.06]'
+            : isCashSimilarity
+              ? 'border-cyan-500/35 bg-cyan-500/[0.06]'
+              : isHighSimilarity
+                ? 'border-indigo-500/35 bg-indigo-500/[0.06]'
+                : 'border-amber-500/30 bg-amber-500/5';
 
   const badgeToneClass = isNextDayBankDelay
     ? 'bg-violet-500/20 text-violet-700 dark:text-violet-300'
-    : isCashToPending
-      ? 'bg-orange-500/20 text-orange-700 dark:text-orange-300'
-      : isSurplusToCash
-        ? 'bg-teal-500/20 text-teal-700 dark:text-teal-300'
-        : isCashSimilarity
-          ? 'bg-cyan-500/20 text-cyan-700 dark:text-cyan-300'
-          : isHighSimilarity
-            ? 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-300'
-            : 'bg-amber-500/20 text-amber-700 dark:text-amber-300';
+    : isPosPixAsCard
+      ? 'bg-teal-500/20 text-teal-700 dark:text-teal-300'
+      : isServiceFeeRemoved
+        ? 'bg-amber-500/25 text-amber-800 dark:text-amber-200'
+        : isCashToPending
+          ? 'bg-orange-500/20 text-orange-700 dark:text-orange-300'
+          : isSurplusToCash
+            ? 'bg-teal-500/20 text-teal-700 dark:text-teal-300'
+            : isCashSimilarity
+              ? 'bg-cyan-500/20 text-cyan-700 dark:text-cyan-300'
+              : isHighSimilarity
+                ? 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-300'
+                : 'bg-amber-500/20 text-amber-700 dark:text-amber-300';
 
   const canQuickReclassify = Boolean(
     onReclassifySystemItems && sysIds.length > 0 && suggestion.suggestedTargetCategory

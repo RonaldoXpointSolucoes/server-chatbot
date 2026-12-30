@@ -14,6 +14,7 @@ import {
   Filter,
   Sparkles,
   ArrowUpDown,
+  ArrowLeftRight,
   Clock,
   Table2,
   Calendar,
@@ -110,6 +111,11 @@ interface ReconciliationBridgeData {
   sameCategoryDeltaCents: number;
   otherDeltaCents: number;
   mirrorDiffCents: number;
+  posPixCompensatedCents?: number;
+  relConfHeaderDeltaCents?: number;
+  matchedRoundingDeltaCents?: number;
+  digitalConsolidatedDiffCents?: number;
+  hasDigitalCrossCompensation?: boolean;
   crossCategoryPairs: NonNullable<CashReconciliationResult['matchedPairs']>;
 }
 
@@ -439,6 +445,55 @@ export function CashMirrorRowDetailPanel({
   const matchedTotalCents = matchedPairs.reduce((acc, m) => acc + Number(m.amountCents || 0), 0);
   const filteredExtraCents = filteredExtra.reduce((acc, ex) => acc + Number(ex.amountCents || 0), 0);
   const hasRede12hPairs = matchedPairs.some((p) => String(p.reasonText || '').includes('12h'));
+  const ac = result.reportCompleteness?.activeChannels;
+  const hasOfxPairs = matchedPairs.some((p) => (p.realItems || []).some((r) => String(r.source || '').toLowerCase() === 'ofx'));
+  const hasRedePairs = matchedPairs.some((p) => (p.realItems || []).some((r) => String(r.source || '').toLowerCase() === 'rede'));
+  const hasC6PayPairs = matchedPairs.some((p) => (p.realItems || []).some((r) => String(r.source || '').toLowerCase() === 'c6pay'));
+  const showOfxSourceFilter = Boolean(ac?.hasOfx || ac?.expectsOfx || hasOfxPairs);
+  const showRedeSourceFilter = Boolean(ac?.hasRede || ac?.expectsRede || hasRedePairs || Number(result.financialMetrics?.cardBreakdown?.redeCardCents || 0) > 0);
+  const showC6PaySourceFilter = Boolean(ac?.hasC6Pay || ac?.expectsC6Pay || hasC6PayPairs || Number(result.financialMetrics?.cardBreakdown?.c6PayCardCents || 0) > 0);
+
+  const resolvedRelConfHeaderDeltaCents =
+    reconciliationBridge.relConfHeaderDeltaCents !== undefined
+      ? Number(reconciliationBridge.relConfHeaderDeltaCents || 0)
+      : Number(reconciliationBridge.otherDeltaCents || 0) - Number(reconciliationBridge.sameCategoryDeltaCents || 0);
+  const resolvedMatchedRoundingDeltaCents =
+    reconciliationBridge.matchedRoundingDeltaCents !== undefined
+      ? Number(reconciliationBridge.matchedRoundingDeltaCents || 0)
+      : Number(reconciliationBridge.sameCategoryDeltaCents || 0);
+
+  const cardMirrorRow = useMemo(
+    () => (result.mirrorRows || []).find((r) => r.key === 'cartao') || null,
+    [result.mirrorRows]
+  );
+  const pixMirrorRow = useMemo(
+    () => (result.mirrorRows || []).find((r) => r.key === 'pix') || null,
+    [result.mirrorRows]
+  );
+  const redePixCents = Number(result.financialMetrics?.pixBreakdown?.redePixCents || 0);
+  const c6PosPixCents = Number(result.financialMetrics?.pixBreakdown?.c6PayPostCutoffCents || 0);
+  const posPixTotalCents = redePixCents + c6PosPixCents;
+  const sysPixCents = Number(pixMirrorRow?.systemCents || 0);
+  const isDigitalCardOrPixRow = row.key === 'cartao' || row.key === 'pix';
+  const showDigitalConsolidatedBridge =
+    isDigitalCardOrPixRow &&
+    Boolean(
+      reconciliationBridge.hasDigitalCrossCompensation ||
+        (posPixTotalCents > 0 && sysPixCents === 0) ||
+        reconciliationBridge.crossCategoryNetCents !== 0
+    );
+  const consolidatedDigitalDiffCents =
+    reconciliationBridge.digitalConsolidatedDiffCents !== undefined
+      ? Number(reconciliationBridge.digitalConsolidatedDiffCents || 0)
+      : Number(cardMirrorRow?.diffCents || 0) + Number(pixMirrorRow?.diffCents || 0);
+  const formatSignedCents = (val: number) =>
+    `${val > 0 ? '+' : val < 0 ? '-' : ''}${formatCents(Math.abs(val))}`;
+  const crossCompLabel =
+    row.key === 'cartao'
+      ? '⇄ Compensado c/ PIX Maquininha'
+      : row.key === 'pix'
+        ? '⇄ Compensado c/ Cartão PDV'
+        : '⇄ Compensado entre canais';
   const targetChoicesForCategory = (cat: string): CashSystemCategoryTarget[] =>
     (['dinheiro', 'cartao', 'pix', 'pendente'] as CashSystemCategoryTarget[]).filter((c) => c !== cat);
 
@@ -507,15 +562,18 @@ export function CashMirrorRowDetailPanel({
               )}
               <span
                 className={`px-2.5 py-0.5 rounded-full text-xs font-black tabular-nums ${
-                  Math.abs(diff) <= 1
-                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-                    : diff < 0
-                      ? 'bg-rose-500/15 text-rose-700 dark:text-rose-400'
-                      : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
+                  row.isExcludedFromScope
+                    ? 'bg-slate-500/15 text-slate-600 dark:text-slate-300'
+                    : Math.abs(diff) <= 1
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                      : diff < 0
+                        ? 'bg-rose-500/15 text-rose-700 dark:text-rose-400'
+                        : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-400'
                 }`}
               >
-                Diferença: {diff > 0 ? '+' : ''}
-                {formatCents(diff)}
+                {row.isExcludedFromScope
+                  ? 'Opcional • Fora do Foco Vendas'
+                  : `Diferença: ${diff > 0 ? '+' : ''}${formatCents(diff)}`}
               </span>
             </div>
 
@@ -565,50 +623,80 @@ export function CashMirrorRowDetailPanel({
           {(row.isAuto ||
             reconciliationBridge.extraCents > 0 ||
             reconciliationBridge.missingCents > 0 ||
-            reconciliationBridge.crossCategoryNetCents !== 0) && (
-            <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#111b21]/80 px-3 py-2 text-[11px]">
-              <span className="font-black uppercase tracking-wider text-slate-500 dark:text-[#8696a0] mr-1">
-                Composição da diferença:
-              </span>
-              <button
-                type="button"
-                onClick={() => setActiveTab('sobras')}
-                className="px-2 py-0.5 rounded-lg bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 font-bold hover:bg-indigo-500/20 tabular-nums transition-colors"
-                title="Clique para ir para Sobras no Banco"
-              >
-                + Sobras: {formatCents(reconciliationBridge.extraCents)}
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('faltas')}
-                className="px-2 py-0.5 rounded-lg bg-rose-500/10 text-rose-700 dark:text-rose-300 font-bold hover:bg-rose-500/20 tabular-nums transition-colors"
-                title="Clique para ir para Faltas no PDV"
-              >
-                − Faltas: {formatCents(reconciliationBridge.missingCents)}
-              </button>
-              {reconciliationBridge.crossCategoryNetCents !== 0 && (
+            reconciliationBridge.crossCategoryNetCents !== 0 ||
+            resolvedRelConfHeaderDeltaCents !== 0 ||
+            resolvedMatchedRoundingDeltaCents !== 0) && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200/80 dark:border-[#2a3942] bg-white/80 dark:bg-[#111b21]/80 px-3 py-2 text-[11px]">
+                <span className="font-black uppercase tracking-wider text-slate-500 dark:text-[#8696a0] mr-1">
+                  Composição da diferença:
+                </span>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('conciliados')}
-                  className="px-2 py-0.5 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-bold hover:bg-emerald-500/20 tabular-nums transition-colors"
-                  title="Lançamentos recebidos nesta forma cujo PDV estava em outra categoria (já conciliados em Conciliados Auto)"
+                  onClick={() => setActiveTab('sobras')}
+                  className="px-2 py-0.5 rounded-lg bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 font-bold hover:bg-indigo-500/20 tabular-nums transition-colors"
+                  title="Clique para ir para Sobras no Banco / Maquininha"
                 >
-                  {reconciliationBridge.crossCategoryNetCents > 0 ? '+' : '−'} Trocas já conciliadas:{' '}
-                  {formatCents(Math.abs(reconciliationBridge.crossCategoryNetCents))}
+                  + Sobras: {formatCents(reconciliationBridge.extraCents)}
                 </button>
-              )}
-              {Math.abs(reconciliationBridge.otherDeltaCents) > 0 && (
-                <span
-                  className="px-2 py-0.5 rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-300 font-bold tabular-nums"
-                  title="Ajuste de cabeçalho RelConferencia / arredondamento dentro da tolerância"
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('faltas')}
+                  className="px-2 py-0.5 rounded-lg bg-rose-500/10 text-rose-700 dark:text-rose-300 font-bold hover:bg-rose-500/20 tabular-nums transition-colors"
+                  title="Clique para ir para Faltas no PDV"
                 >
-                  {reconciliationBridge.otherDeltaCents > 0 ? '+' : '−'} Ajuste RelConf/tol.:{' '}
-                  {formatCents(Math.abs(reconciliationBridge.otherDeltaCents))}
+                  − Faltas: {formatCents(reconciliationBridge.missingCents)}
+                </button>
+                {reconciliationBridge.crossCategoryNetCents !== 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('conciliados')}
+                    className="px-2 py-0.5 rounded-lg bg-emerald-500/12 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-bold hover:bg-emerald-500/20 tabular-nums transition-colors"
+                    title="Vendas conciliadas cruzando formas de pagamento (ex.: PDV lançou Cartão e cliente pagou via PIX na maquininha)"
+                  >
+                    {crossCompLabel}: {reconciliationBridge.crossCategoryNetCents > 0 ? '+' : '−'}
+                    {formatCents(Math.abs(reconciliationBridge.crossCategoryNetCents))}
+                  </button>
+                )}
+                {resolvedRelConfHeaderDeltaCents !== 0 && (
+                  <span
+                    className="px-2 py-0.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-700 dark:text-amber-300 font-bold tabular-nums"
+                    title="Diferença entre o total consolidado na RelConferencia e a soma individual dos itens desta categoria na PlanilhaRecebimento"
+                  >
+                    {resolvedRelConfHeaderDeltaCents > 0 ? '+' : '−'} Dif. Resumo RelConferencia × Planilha PDV:{' '}
+                    {formatCents(Math.abs(resolvedRelConfHeaderDeltaCents))}
+                  </span>
+                )}
+                {resolvedMatchedRoundingDeltaCents !== 0 && (
+                  <span
+                    className="px-2 py-0.5 rounded-lg bg-slate-500/10 border border-slate-400/25 text-slate-700 dark:text-slate-300 font-bold tabular-nums"
+                    title="Centavos de arredondamento nos vínculos conciliados dentro da tolerância"
+                  >
+                    {resolvedMatchedRoundingDeltaCents > 0 ? '+' : '−'} Arredondamento vínculos:{' '}
+                    {formatCents(Math.abs(resolvedMatchedRoundingDeltaCents))}
+                  </span>
+                )}
+                <span className="ml-auto font-black text-slate-800 dark:text-white tabular-nums">
+                  = {diff > 0 ? '+' : ''}{formatCents(diff)}
                 </span>
+              </div>
+
+              {showDigitalConsolidatedBridge && (
+                <div className="rounded-xl border border-teal-500/35 bg-gradient-to-r from-teal-500/10 via-cyan-500/5 to-indigo-500/10 px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-500/20 border border-teal-500/35 text-teal-800 dark:text-teal-200 font-black tabular-nums">
+                      <ArrowLeftRight size={13} className="shrink-0" />
+                      Consolidado Vendas Digitais (Cartão + PIX Maquininha):{' '}
+                      {formatSignedCents(consolidatedDigitalDiffCents)}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-medium text-slate-700 dark:text-[#d1d7db] leading-snug">
+                    {sysPixCents === 0 && posPixTotalCents > 0
+                      ? `O PDV lançou todas as vendas em Cartão, mas ${formatCents(posPixTotalCents)} entraram via PIX na maquininha. Somando Cartão (${formatSignedCents(Number(cardMirrorRow?.diffCents || 0))}) + PIX (${formatSignedCents(Number(pixMirrorRow?.diffCents || 0))}), a diferença real das vendas digitais é exatamente igual ao painel principal.`
+                      : `Parte das vendas em Cartão no PDV entrou via PIX na maquininha (${formatCents(posPixTotalCents || Math.abs(reconciliationBridge.crossCategoryNetCents))}). Somando Cartão (${formatSignedCents(Number(cardMirrorRow?.diffCents || 0))}) + PIX (${formatSignedCents(Number(pixMirrorRow?.diffCents || 0))}), a diferença real das vendas digitais é exatamente igual ao painel principal.`}
+                  </p>
+                </div>
               )}
-              <span className="ml-auto font-black text-slate-800 dark:text-white tabular-nums">
-                = {diff > 0 ? '+' : ''}{formatCents(diff)}
-              </span>
             </div>
           )}
 
@@ -750,9 +838,9 @@ export function CashMirrorRowDetailPanel({
               </span>
               {[
                 { key: 'all', label: `Todos (${matchedPairs.length})` },
-                { key: 'ofx', label: 'OFX Banco' },
-                { key: 'rede', label: 'Rede' },
-                { key: 'c6pay', label: 'C6 Pay' },
+                ...(showOfxSourceFilter ? [{ key: 'ofx', label: 'OFX Banco' }] : []),
+                ...(showRedeSourceFilter ? [{ key: 'rede', label: 'Rede' }] : []),
+                ...(showC6PaySourceFilter ? [{ key: 'c6pay', label: 'C6 Pay' }] : []),
                 ...(hasRede12hPairs ? [{ key: 'rede_12h', label: 'Rede 12h ajustado' }] : []),
                 { key: 'manual', label: 'Manuais / Confirmados' }
               ].map((opt) => (
@@ -1368,6 +1456,16 @@ export function CashMirrorRowDetailPanel({
                             </div>
 
                             <div className="md:col-span-2 flex md:flex-col items-center md:items-end justify-between gap-1">
+                              {pair.reasonType === 'pos_pix_as_card' && (
+                                <span className="px-2 py-0.5 rounded-full bg-teal-500/15 border border-teal-500/30 text-teal-700 dark:text-teal-300 text-[9.5px] font-black whitespace-nowrap">
+                                  Pago via PIX na Maquininha
+                                </span>
+                              )}
+                              {pair.reasonType === 'service_fee_removed' && (
+                                <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/35 text-amber-800 dark:text-amber-200 text-[9.5px] font-black whitespace-nowrap">
+                                  Taxa 10% Retirada na Maquininha
+                                </span>
+                              )}
                               <span className="text-[10.5px] text-slate-500 dark:text-[#8696a0] md:text-right">
                                 {pair.reasonText}
                               </span>

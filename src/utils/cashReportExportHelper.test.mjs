@@ -430,3 +430,58 @@ test('buildCashWhatsappSummaryMessage and buildCashPdfReportHtml render Visão d
   assert.doesNotMatch(html, /<script>/i);
   assert.doesNotMatch(html, /NaN|undefined/);
 });
+
+test('buildCashWhatsappSummaryMessage e buildCashPdfReportHtml adaptam seção de dinheiro no foco Conciliar Vendas (sales_only)', () => {
+  const salesOnlyResult = {
+    referenceDate: '2026-12-27',
+    storeName: 'ESSENCIA GRANJA',
+    operatorName: 'XPOINT',
+    reconciliationScope: 'sales_only',
+    status: 'shortage',
+    healthScore: 60,
+    systemTotalCents: 3205172,
+    realTotalCents: 3152042,
+    diffTotalCents: -53130,
+    mirrorRows: [
+      {
+        key: 'saldo_dinheiro',
+        label: 'Saldo em Dinheiro',
+        systemCents: 65589,
+        realCents: 0,
+        hasRealInput: false,
+        diffCents: 0,
+        isExcludedFromScope: true,
+        sourceNote: 'Vendas em dinheiro no PDV (fora do foco Conciliar Vendas)'
+      },
+      {
+        key: 'cartao',
+        label: 'Crédito, Débito e Voucher',
+        systemCents: 3205172,
+        realCents: 2336644,
+        hasRealInput: true,
+        diffCents: -868528,
+        sourceNote: 'Rede'
+      },
+      {
+        key: 'pix',
+        label: 'Pix',
+        systemCents: 0,
+        realCents: 815398,
+        hasRealInput: true,
+        diffCents: 815398,
+        sourceNote: 'Rede PIX'
+      }
+    ],
+    cashDrawerSummary: { vendaDinheiroCents: 65589, countedCents: null }
+  };
+
+  const whatsapp = buildCashWhatsappSummaryMessage({ result: salesOnlyResult });
+  assert.match(whatsapp, /R\$ 32\.051,72/);
+  assert.match(whatsapp, /-R\$ 531,30/);
+  assert.match(whatsapp, /FORA DO FOCO VENDAS/i);
+  assert.match(whatsapp, /R\$ 655,89/);
+
+  const html = buildCashPdfReportHtml({ result: salesOnlyResult });
+  assert.match(html, /Fora do escopo/);
+  assert.match(html, /-R\$ 531,30/);
+});

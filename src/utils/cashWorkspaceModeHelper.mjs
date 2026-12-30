@@ -92,12 +92,14 @@ export function buildCashUrgencySummaryState(result = {}, validation = {}, optio
 
   const mirrorRows = Array.isArray(result?.mirrorRows) ? result.mirrorRows : [];
   const cashRow = mirrorRows.find((r) => r?.key === 'saldo_dinheiro') || null;
-  const cashDiffCents = Number(cashRow?.diffCents || 0);
+  const isSalesOnly =
+    result?.reconciliationScope === 'sales_only' || Boolean(cashRow?.isExcludedFromScope);
+  const cashDiffCents = isSalesOnly ? 0 : Number(cashRow?.diffCents || 0);
   const diffTotalCents = Number(result?.diffTotalCents || 0);
 
   const missingSources = validation?.missingSources || {};
-  const needsDrawerInput = Boolean(missingSources.missingDrawerInput);
-  const needsDrawerResolution = needsDrawerInput || Math.abs(cashDiffCents) > 100;
+  const needsDrawerInput = isSalesOnly ? false : Boolean(missingSources.missingDrawerInput);
+  const needsDrawerResolution = isSalesOnly ? false : (needsDrawerInput || Math.abs(cashDiffCents) > 100);
   const needsPendentesConfirm = Boolean(missingSources.missingPendentesConfirm);
   const hasMissingRealSources = Boolean(missingSources.missingAcquirers || missingSources.missingOfx);
 
