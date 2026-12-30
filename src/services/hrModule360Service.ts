@@ -15,8 +15,13 @@ import type {
   HrAttendanceEventSource,
   HrAttendanceEventStatus,
   HrAttendanceEventType,
+  HrAuditAction,
+  HrAuditActor,
+  HrAuditFieldDiff,
+  HrAuditLogRecord,
   HrBankInfo,
   HrCollaborator360,
+  HrCollaboratorHistoricalDossier,
   HrContractType,
   HrEmergencyContact,
   HrEstablishmentContextSettings,
@@ -36,6 +41,8 @@ import type {
   HrVacationRecord,
   HrVacationStatus,
   HrWeekdayKey,
+  HrWorkScheduleOverride,
+  HrWorkforceSlotStatus,
   NoticePeriodType,
   ParsedPayrollImportBatch,
   TerminationModality,
@@ -44,6 +51,16 @@ import type {
   TimeclockProviderKey,
   UpsertHrCollaborator360Input
 } from '../types/hrModule360.ts';
+
+export type {
+  HrAuditAction,
+  HrAuditActor,
+  HrAuditFieldDiff,
+  HrAuditLogRecord,
+  HrCollaboratorHistoricalDossier,
+  HrWorkScheduleOverride,
+  HrWorkforceSlotStatus
+};
 
 import { evaluateEstablishmentReadiness } from '../utils/hrCltCalculations.mjs';
 import { normalizeCpfDigits } from '../utils/hrPayrollParser.mjs';
@@ -108,6 +125,34 @@ export interface HrModuleCargoRecord {
   targetHeadcount: number;
 }
 
+export interface HrModuleChecklistRecord {
+  id: string;
+  title: string;
+  sectorId: string | null;
+  sectorName: string | null;
+  isActive: boolean;
+  responsibleIds?: string[];
+  cargoIds?: string[];
+}
+
+export interface HrModuleWorkforceSlotRecord {
+  id: string;
+  slotCode: string | null;
+  roleTitle: string;
+  sectorId: string | null;
+  sectorName: string | null;
+  cargoId: string | null;
+  status: HrWorkforceSlotStatus;
+  profileId: string | null;
+  contractualStartTime: string;
+  contractualEndTime: string;
+  breakMinutes: number;
+  scaleRegime: HrScaleRegime;
+  unitId?: string | null;
+  baseSalary?: number | null;
+  workDays?: HrWeekdayKey[];
+}
+
 export interface HrModule360OverviewData {
   tenantId: string;
   activeUnitId: string | null;
@@ -119,11 +164,92 @@ export interface HrModule360OverviewData {
   cargos: HrModuleCargoRecord[];
   sectors: HrModuleSectorRecord[];
   units: HrModuleUnitRecord[];
+  checklists: HrModuleChecklistRecord[];
+  workforceSlots: HrModuleWorkforceSlotRecord[];
   vacations: HrVacationRecord[];
   payrollCompetencies: HrPayrollCompetency[];
   terminationSimulations: HrTerminationSimulationRecord[];
   timeclockConfig: HrTimeclockConfig;
   recentAttendanceEvents: HrAttendanceEvent[];
+}
+
+export interface HrCollaboratorSlotAction {
+  mode: 'keep' | 'link_slot' | 'create_slot' | 'release_slot';
+  targetSlotId?: string | null;
+  slotTitle?: string;
+  slotCode?: string | null;
+  sectorId?: string | null;
+  cargoId?: string | null;
+  unitId?: string | null;
+  contractualStartTime?: string;
+  contractualEndTime?: string;
+  breakMinutes?: number;
+  scaleRegime?: HrScaleRegime;
+  workDays?: HrWeekdayKey[];
+}
+
+export interface UpsertCollaborator360Options extends HrModule360ServiceOptions {
+  actor?: Partial<HrAuditActor> | null;
+  reason?: string | null;
+  clearPin?: boolean;
+  generateNewPin?: boolean;
+  slotAction?: HrCollaboratorSlotAction;
+  syncAssignedChecklistIds?: string[];
+  skipAuditLog?: boolean;
+}
+
+export interface CreateCargoQuickInput {
+  name: string;
+  sectorId?: string | null;
+  salary?: number | null;
+  startTime?: string;
+  endTime?: string;
+  workDays?: HrWeekdayKey[];
+  scaleRegime?: HrScaleRegime;
+  targetHeadcount?: number;
+}
+
+export interface TerminateCollaborator360Params {
+  profileId: string;
+  terminationDate: string;
+  terminationModality?: TerminationModality | string | null;
+  terminationReason?: string | null;
+  terminationNotes?: string | null;
+  rehireEligible?: boolean;
+  releaseWorkforceSlotAsVacancy?: boolean;
+  removeFromActiveChecklists?: boolean;
+  clearTotemPin?: boolean;
+}
+
+export interface ReactivateCollaborator360Params {
+  profileId: string;
+  lifecycleStatus?: HrLifecycleStatus;
+  hireDate?: string | null;
+  cargoId?: string | null;
+  sectorId?: string | null;
+  targetSlotId?: string | null;
+  reason?: string | null;
+}
+
+export interface DeleteCollaborator360Params {
+  profileId: string;
+  reason: string;
+  releaseWorkforceSlotAsVacancy?: boolean;
+}
+
+export interface DeleteCollaborator360Result {
+  ok: true;
+  deletedProfileId: string;
+  targetCollaboratorName: string;
+  releasedSlotIds: string[];
+  auditLog: HrAuditLogRecord;
+}
+
+export interface FetchHrAuditLogsFilters {
+  targetCollaboratorId?: string | null;
+  action?: HrAuditAction | string | null;
+  search?: string | null;
+  limit?: number;
 }
 
 export interface SaveImportedPayrollBatchOptions extends HrModule360ServiceOptions {
@@ -200,6 +326,67 @@ const VALID_TAX_REGIMES = new Set<HrTaxRegime>([
 ]);
 
 const VALID_SCALE_REGIMES = new Set<HrScaleRegime>(['5x2', '6x1', '12x36', 'custom']);
+
+const VALID_SLOT_STATUSES = new Set<HrWorkforceSlotStatus>([
+  'hired',
+  'open_vacancy',
+  'on_leave',
+  'inactive'
+]);
+
+const VALID_OPERATIONAL_ROLES = new Set<string>([
+  'operator',
+  'manager',
+  'company_admin',
+  'super_admin'
+]);
+
+const VALID_AUDIT_ACTIONS = new Set<HrAuditAction>([
+  'create',
+  'update',
+  'terminate',
+  'reactivate',
+  'delete',
+  'slot_change',
+  'access_change'
+]);
+
+const TERMINATION_MODALITY_LABELS_PT: Record<string, string> = {
+  sem_justa_causa: 'Dispensa sem Justa Causa',
+  acordo_mutuo: 'Acordo Mútuo (Art. 484-A CLT)',
+  pedido_demissao: 'Pedido de Demissão',
+  termino_experiencia_prazo: 'Término de Experiência no Prazo',
+  termino_experiencia_antecipado_empregador: 'Rescisão Antecipada da Experiência (Empregador)',
+  termino_experiencia_antecipado_empregado: 'Rescisão Antecipada da Experiência (Empregado)',
+  justa_causa: 'Dispensa por Justa Causa (Art. 482 CLT)'
+};
+
+const CONTRACT_TYPE_LABELS_PT: Record<string, string> = {
+  clt: 'CLT Efetivo',
+  experiencia: 'Experiência',
+  intermitente: 'Intermitente',
+  pj: 'PJ',
+  estagio: 'Estágio',
+  aprendiz: 'Jovem Aprendiz',
+  temporario: 'Temporário'
+};
+
+const LIFECYCLE_STATUS_LABELS_PT: Record<string, string> = {
+  onboarding: 'Em Admissão',
+  experiencia: 'Em Experiência',
+  active: 'Ativo',
+  vacation: 'Em Férias',
+  on_leave: 'Afastado',
+  notice_period: 'Aviso Prévio',
+  terminated: 'Desligado'
+};
+
+const OPERATIONAL_ROLE_LABELS_PT: Record<string, string> = {
+  operator: 'Operador / Colaborador',
+  manager: 'Gerente / Liderança',
+  company_admin: 'Administrador da Empresa',
+  super_admin: 'Super Admin'
+};
 
 const VALID_PAYROLL_TYPES = new Set<HrPayrollType>([
   'mensal',
@@ -583,7 +770,10 @@ function mapEstablishmentSettingsRow(
     onboardingCompleted,
     defaultScaleRegime,
     legislationRegime,
-    legislationRegimeYear: toIntNumber(row?.legislation_regime_year, preset.year || 2026),
+    legislationRegimeYear: toIntNumber(
+      row?.legislation_regime_year,
+      (preset as { year?: number }).year || 2026
+    ),
     legalWeeklyHours: toFiniteNumber(
       row?.legal_weekly_hours,
       preset.weeklyLegalHours || DEFAULT_CLT_WEEKLY_HOURS
@@ -646,7 +836,17 @@ function mapCollaborator360Row(
   const email = String(row.email ?? '').trim();
   const emailLower = email.toLowerCase();
   const pin = toCleanStringOrNull(row.pin);
-  const isActive = row.is_active !== false;
+
+  const rawLifecycle = String(
+    row.lifecycle_status ?? (row.is_active !== false ? 'active' : 'terminated')
+  ).trim() as HrLifecycleStatus;
+  const lifecycleStatus: HrLifecycleStatus = VALID_LIFECYCLE_STATUSES.has(rawLifecycle)
+    ? rawLifecycle
+    : row.is_active !== false
+      ? 'active'
+      : 'terminated';
+
+  const isActive = row.is_active !== false && lifecycleStatus !== 'terminated';
 
   const linkedSlot = ctx.slotByProfileId.get(id) ?? null;
   const cargoId =
@@ -669,12 +869,13 @@ function mapCollaborator360Row(
     ? matchedTenantUser.allowed_instances
     : [];
 
-  // Count distinct active checklists assigned directly via responsible_ids, slot.checklist_ids, or cargo_ids
+  // Count distinct active checklists & collect individual assignedChecklistIds
   const slotChecklistSet = new Set<string>(
     Array.isArray(linkedSlot?.checklist_ids)
       ? linkedSlot.checklist_ids.map((cid: any) => String(cid))
       : []
   );
+  const assignedChecklistIds: string[] = [];
   let assignedChecklistsCount = 0;
   for (const chk of ctx.checklists) {
     if (chk?.is_active === false) continue;
@@ -686,11 +887,15 @@ function mapCollaborator360Row(
       ? chk.cargo_ids.map((cid: any) => String(cid))
       : [];
 
-    if (
-      respIds.includes(id) ||
-      (chkId && slotChecklistSet.has(chkId)) ||
-      (cargoId && cargoIds.includes(cargoId))
-    ) {
+    const isDirectResponsible = respIds.includes(id);
+    const isViaSlot = Boolean(isActive && chkId && slotChecklistSet.has(chkId));
+    const isViaCargo = Boolean(isActive && cargoId && cargoIds.includes(cargoId));
+
+    if ((isDirectResponsible || isViaSlot) && chkId && !assignedChecklistIds.includes(chkId)) {
+      assignedChecklistIds.push(chkId);
+    }
+
+    if (isDirectResponsible || isViaSlot || isViaCargo) {
       assignedChecklistsCount += 1;
     }
   }
@@ -700,20 +905,45 @@ function mapCollaborator360Row(
     ? rawContractType
     : 'clt';
 
-  const rawLifecycle = String(
-    row.lifecycle_status ?? (isActive ? 'active' : 'terminated')
-  ).trim() as HrLifecycleStatus;
-  const lifecycleStatus: HrLifecycleStatus = VALID_LIFECYCLE_STATUSES.has(rawLifecycle)
-    ? rawLifecycle
-    : isActive
-      ? 'active'
-      : 'terminated';
-
   const baseSalary =
     toFiniteOrNull(row.base_salary) ??
     (linkedSlot ? toFiniteOrNull(linkedSlot.base_salary) : null) ??
     cargo?.salary ??
     null;
+
+  const workScheduleOverride = toPlainObject<HrWorkScheduleOverride>(row.work_schedule_override);
+
+  const workforceSlotStatus: HrWorkforceSlotStatus | null = linkedSlot
+    ? VALID_SLOT_STATUSES.has(linkedSlot.status)
+      ? (linkedSlot.status as HrWorkforceSlotStatus)
+      : 'hired'
+    : null;
+
+  const slotStartTime = linkedSlot
+    ? normalizeTimeHHMM(linkedSlot.contractual_start_time, '11:00')
+    : workScheduleOverride.contractualStartTime
+      ? normalizeTimeHHMM(workScheduleOverride.contractualStartTime, '08:00')
+      : null;
+
+  const slotEndTime = linkedSlot
+    ? normalizeTimeHHMM(linkedSlot.contractual_end_time, '23:00')
+    : workScheduleOverride.contractualEndTime
+      ? normalizeTimeHHMM(workScheduleOverride.contractualEndTime, '18:00')
+      : null;
+
+  const slotBreakMinutes = linkedSlot
+    ? Math.max(0, toIntNumber(linkedSlot.break_minutes, 60))
+    : workScheduleOverride.breakMinutes !== null && workScheduleOverride.breakMinutes !== undefined
+      ? Math.max(0, toIntNumber(workScheduleOverride.breakMinutes, 60))
+      : null;
+
+  const slotScaleRegime: HrScaleRegime | null = linkedSlot
+    ? VALID_SCALE_REGIMES.has(linkedSlot.scale_regime)
+      ? (linkedSlot.scale_regime as HrScaleRegime)
+      : '5x2'
+    : workScheduleOverride.scaleRegime && VALID_SCALE_REGIMES.has(workScheduleOverride.scaleRegime)
+      ? (workScheduleOverride.scaleRegime as HrScaleRegime)
+      : null;
 
   return {
     id,
@@ -758,6 +988,15 @@ function mapCollaborator360Row(
     hrNotes: toCleanStringOrNull(row.hr_notes),
     hrMetadata: toPlainObject(row.hr_metadata),
 
+    archivedAt:
+      toCleanStringOrNull(row.archived_at) ??
+      (!isActive && row.updated_at ? String(row.updated_at) : null),
+    terminatedByName: toCleanStringOrNull(row.terminated_by_name),
+    terminationModality: toCleanStringOrNull(row.termination_modality),
+    terminationNotes: toCleanStringOrNull(row.termination_notes),
+    rehireEligible: row.rehire_eligible !== false,
+    workScheduleOverride,
+
     hasChatLogin: Boolean(matchedTenantUser),
     chatRole: matchedTenantUser ? toCleanStringOrNull(matchedTenantUser.role) : null,
     allowedInstancesCount: allowedInstances.length,
@@ -770,11 +1009,759 @@ function mapCollaborator360Row(
     sectorIds: userSectorIds,
     workforceSlotId: linkedSlot ? String(linkedSlot.id) : null,
     slotCode: linkedSlot ? toCleanStringOrNull(linkedSlot.slot_code) : null,
+    workforceSlotStatus,
+    slotStartTime,
+    slotEndTime,
+    slotBreakMinutes,
+    slotScaleRegime,
+    assignedChecklistIds,
     assignedChecklistsCount,
 
     createdAt: row.created_at ? String(row.created_at) : undefined,
     updatedAt: row.updated_at ? String(row.updated_at) : undefined
   };
+}
+
+function mapChecklistOverviewRow(
+  row: any,
+  sectorsById: Map<string, HrModuleSectorRecord>
+): HrModuleChecklistRecord {
+  const sectorId = toCleanStringOrNull(row.sector_id);
+  return {
+    id: String(row.id),
+    title: String(row.title ?? 'Checklist'),
+    sectorId,
+    sectorName: sectorId ? sectorsById.get(sectorId)?.name ?? null : null,
+    isActive: row.is_active !== false,
+    responsibleIds: Array.isArray(row.responsible_ids)
+      ? row.responsible_ids.map((r: any) => String(r)).filter(Boolean)
+      : [],
+    cargoIds: Array.isArray(row.cargo_ids)
+      ? row.cargo_ids.map((c: any) => String(c)).filter(Boolean)
+      : []
+  };
+}
+
+function mapWorkforceSlotOverviewRow(
+  row: any,
+  sectorsById: Map<string, HrModuleSectorRecord>
+): HrModuleWorkforceSlotRecord {
+  const sectorId = toCleanStringOrNull(row.sector_id);
+  const status: HrWorkforceSlotStatus = VALID_SLOT_STATUSES.has(row.status)
+    ? (row.status as HrWorkforceSlotStatus)
+    : 'hired';
+  const scaleRegime: HrScaleRegime = VALID_SCALE_REGIMES.has(row.scale_regime)
+    ? (row.scale_regime as HrScaleRegime)
+    : '5x2';
+
+  return {
+    id: String(row.id),
+    slotCode: toCleanStringOrNull(row.slot_code),
+    roleTitle: String(row.title ?? row.role_title ?? 'Posição'),
+    sectorId,
+    sectorName: sectorId ? sectorsById.get(sectorId)?.name ?? null : null,
+    cargoId: toCleanStringOrNull(row.cargo_id),
+    status,
+    profileId: toCleanStringOrNull(row.profile_id),
+    contractualStartTime: normalizeTimeHHMM(row.contractual_start_time, '11:00'),
+    contractualEndTime: normalizeTimeHHMM(row.contractual_end_time, '23:00'),
+    breakMinutes: Math.max(0, toIntNumber(row.break_minutes, 60)),
+    scaleRegime,
+    unitId: toCleanStringOrNull(row.unit_id),
+    baseSalary: toFiniteOrNull(row.base_salary),
+    workDays: normalizeWeekdayArray(row.work_days, ['seg', 'ter', 'qua', 'qui', 'sex'])
+  };
+}
+
+function mapHrAuditLogRow(row: any): HrAuditLogRecord {
+  const rawAction = String(row.action ?? 'update') as HrAuditAction;
+  const action: HrAuditAction = VALID_AUDIT_ACTIONS.has(rawAction) ? rawAction : 'update';
+
+  return {
+    id: String(row.id),
+    tenantId: String(row.tenant_id),
+    entityType: String(row.entity_type ?? 'collaborator'),
+    entityId: toCleanStringOrNull(row.entity_id),
+    targetCollaboratorId: toCleanStringOrNull(row.target_collaborator_id),
+    targetCollaboratorName: String(row.target_collaborator_name ?? 'Colaborador'),
+    action,
+    actorUserId: toCleanStringOrNull(row.actor_user_id),
+    actorName: String(row.actor_name ?? 'Sistema'),
+    actorEmail: toCleanStringOrNull(row.actor_email),
+    actorRole: toCleanStringOrNull(row.actor_role),
+    summary: String(row.summary ?? ''),
+    reason: toCleanStringOrNull(row.reason),
+    changedFields: Array.isArray(row.changed_fields)
+      ? (row.changed_fields as HrAuditFieldDiff[])
+      : [],
+    beforeSnapshot:
+      row.before_snapshot && typeof row.before_snapshot === 'object'
+        ? toPlainObject(row.before_snapshot)
+        : null,
+    afterSnapshot:
+      row.after_snapshot && typeof row.after_snapshot === 'object'
+        ? toPlainObject(row.after_snapshot)
+        : null,
+    metadata: toPlainObject(row.metadata),
+    createdAt: row.created_at ? String(row.created_at) : new Date().toISOString()
+  };
+}
+
+// ============================================================================
+// Actor Resolution, Field-by-Field Diffs & Dual Audit Logging
+// ============================================================================
+
+function readWebStorageValue(key: string): string | null {
+  const g = globalThis as any;
+  for (const storeName of ['sessionStorage', 'localStorage']) {
+    try {
+      const storage = g?.[storeName];
+      if (storage && typeof storage.getItem === 'function') {
+        const val = toCleanStringOrNull(storage.getItem(key));
+        if (val) return val;
+      }
+    } catch {
+      // Ignore storage access errors in sandboxed/Node contexts
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves the real logged-in actor who altered, terminated, reactivated, or deleted a collaborator.
+ * Order:
+ *   1. `explicitActor`
+ *   2. `useChatStore` / `sessionStorage` & `localStorage` (`current_user_*`, `client_user`, `admin_user`, `auth_user`, `user_info`)
+ *   3. `supabase.auth.getUser()` (and `tenant_users` lookup if email is known without display name)
+ */
+export async function resolveCurrentHrActor(
+  explicitActor?: Partial<HrAuditActor> | null,
+  options?: HrModule360ServiceOptions
+): Promise<HrAuditActor> {
+  let userId = toCleanStringOrNull(explicitActor?.userId);
+  let name = toCleanStringOrNull(explicitActor?.name);
+  let email = toCleanStringOrNull(explicitActor?.email);
+  let role = toCleanStringOrNull(explicitActor?.role);
+
+  if (name && (email || userId)) {
+    return { userId, name, email, role };
+  }
+
+  // 1. Direct string storage keys used across ChatBoot
+  userId =
+    userId ??
+    readWebStorageValue('current_user_id') ??
+    readWebStorageValue('current_user_agent_id');
+  name =
+    name ??
+    readWebStorageValue('current_user_full_name') ??
+    readWebStorageValue('current_user_name');
+  email = email ?? readWebStorageValue('current_user_email');
+  role = role ?? readWebStorageValue('current_user_role');
+
+  // 2. JSON object storage keys (`client_user`, `admin_user`, `auth_user`, `user_info`, `current_user`)
+  for (const jsonKey of ['client_user', 'admin_user', 'auth_user', 'user_info', 'current_user']) {
+    if (name && email && userId && role) break;
+    const rawJson = readWebStorageValue(jsonKey);
+    if (!rawJson || !rawJson.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed && typeof parsed === 'object') {
+        userId =
+          userId ??
+          toCleanStringOrNull(parsed.userId ?? parsed.user_id ?? parsed.id);
+        name =
+          name ??
+          toCleanStringOrNull(
+            parsed.full_name ??
+              parsed.fullName ??
+              parsed.name ??
+              parsed.user_metadata?.full_name ??
+              parsed.user_metadata?.name
+          );
+        email = email ?? toCleanStringOrNull(parsed.email);
+        role =
+          role ??
+          toCleanStringOrNull(
+            parsed.role ?? parsed.user_metadata?.role ?? parsed.app_metadata?.role
+          );
+      }
+    } catch {
+      // Ignore malformed JSON
+    }
+  }
+
+  // 3. Browser Zustand store (`useChatStore`) when running in browser runtime
+  if (typeof window !== 'undefined' && (!name || !email || !userId)) {
+    try {
+      const storeMod: any = await import('../store/chatStore');
+      const state = storeMod?.useChatStore?.getState?.();
+      if (state) {
+        const agents: any[] = Array.isArray(state.agents) ? state.agents : [];
+        if (email && agents.length > 0) {
+          const matchedAgent = agents.find(
+            (a) => String(a?.email ?? '').trim().toLowerCase() === email!.toLowerCase()
+          );
+          if (matchedAgent) {
+            userId = userId ?? toCleanStringOrNull(matchedAgent.id);
+            name = name ?? toCleanStringOrNull(matchedAgent.full_name ?? matchedAgent.name);
+            role = role ?? toCleanStringOrNull(matchedAgent.role);
+          }
+        }
+      }
+    } catch {
+      // Safe fallback when chatStore isn't loaded
+    }
+  }
+
+  // 4. `supabase.auth.getUser()` fallback
+  let client: any = options?.client ?? overrideDefaultClient ?? cachedDefaultClient;
+  if (!client && (!name || !email)) {
+    try {
+      client = await resolveSupabaseClient(options);
+    } catch {
+      client = null;
+    }
+  }
+
+  if ((!name || !email || !userId) && typeof client?.auth?.getUser === 'function') {
+    try {
+      const authRes = await client.auth.getUser();
+      const authUser = authRes?.data?.user;
+      if (authUser) {
+        userId = userId ?? toCleanStringOrNull(authUser.id);
+        email = email ?? toCleanStringOrNull(authUser.email);
+        name =
+          name ??
+          toCleanStringOrNull(
+            authUser.user_metadata?.full_name ??
+              authUser.user_metadata?.name ??
+              authUser.user_metadata?.display_name
+          );
+        role =
+          role ??
+          toCleanStringOrNull(authUser.user_metadata?.role ?? authUser.app_metadata?.role);
+      }
+    } catch {
+      // Ignore auth lookup errors in service-role / mock environments
+    }
+  }
+
+  // 5. Enrich human name from `tenant_users` when email is known without name
+  if (!name && email && typeof client?.from === 'function') {
+    try {
+      const { data: tuRows } = await client
+        .from('tenant_users')
+        .select('id,full_name,role,email')
+        .eq('email', email)
+        .limit(1);
+      if (Array.isArray(tuRows) && tuRows.length > 0) {
+        const tu = tuRows[0];
+        name = toCleanStringOrNull(tu.full_name);
+        userId = userId ?? toCleanStringOrNull(tu.id);
+        role = role ?? toCleanStringOrNull(tu.role);
+      }
+    } catch {
+      // Ignore optional lookup errors
+    }
+  }
+
+  return {
+    userId: userId ?? null,
+    name: name ?? email ?? 'Administrador do Sistema',
+    email: email ?? null,
+    role: role ?? null
+  };
+}
+
+interface DiffFieldDescriptor {
+  field: string;
+  label: string;
+  extract: (record: Record<string, any>) => unknown;
+  format?: (val: unknown) => unknown;
+}
+
+function readNested(obj: any, camelKey: string, snakeKey?: string): any {
+  if (!obj || typeof obj !== 'object') return undefined;
+  if (obj[camelKey] !== undefined) return obj[camelKey];
+  if (snakeKey && obj[snakeKey] !== undefined) return obj[snakeKey];
+  return undefined;
+}
+
+function normalizeComparableValue(val: unknown): unknown {
+  if (val === undefined || val === null || val === '') return null;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return Number.isFinite(val) ? round2(val) : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (Array.isArray(val)) {
+    const cleaned = Array.from(
+      new Set(val.map((item) => String(item ?? '').trim()).filter(Boolean))
+    ).sort();
+    return cleaned;
+  }
+  if (typeof val === 'object') {
+    const entries = Object.entries(val as Record<string, unknown>)
+      .map(([k, v]) => [k, normalizeComparableValue(v)] as const)
+      .filter(([, v]) => v !== null && !(Array.isArray(v) && v.length === 0))
+      .sort(([a], [b]) => a.localeCompare(b));
+    if (entries.length === 0) return null;
+    return Object.fromEntries(entries);
+  }
+  return String(val);
+}
+
+function areComparableValuesEqual(a: unknown, b: unknown): boolean {
+  const na = normalizeComparableValue(a);
+  const nb = normalizeComparableValue(b);
+  return JSON.stringify(na) === JSON.stringify(nb);
+}
+
+const COLLABORATOR_DIFF_DESCRIPTORS: DiffFieldDescriptor[] = [
+  { field: 'name', label: 'Nome Completo', extract: (r) => readNested(r, 'name') },
+  { field: 'email', label: 'E-mail', extract: (r) => readNested(r, 'email') },
+  { field: 'phone', label: 'Telefone / WhatsApp', extract: (r) => readNested(r, 'phone') },
+  {
+    field: 'cpf',
+    label: 'CPF',
+    extract: (r) => {
+      const raw = readNested(r, 'cpf');
+      return raw ? normalizeCpfDigits(String(raw)) || toCleanStringOrNull(raw) : null;
+    }
+  },
+  { field: 'pisPasep', label: 'PIS / PASEP', extract: (r) => readNested(r, 'pisPasep', 'pis_pasep') },
+  { field: 'rg', label: 'RG', extract: (r) => readNested(r, 'rg') },
+  { field: 'birthDate', label: 'Data de Nascimento', extract: (r) => readNested(r, 'birthDate', 'birth_date') },
+  { field: 'avatarUrl', label: 'Foto / Avatar', extract: (r) => readNested(r, 'avatarUrl', 'avatar_url') },
+
+  // Address
+  {
+    field: 'addressInfo.zipCode',
+    label: 'CEP',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'addressInfo', 'address_info')?.zipCode)
+  },
+  {
+    field: 'addressInfo.street',
+    label: 'Endereço (Logradouro)',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'addressInfo', 'address_info')?.street)
+  },
+  {
+    field: 'addressInfo.number',
+    label: 'Número (Endereço)',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'addressInfo', 'address_info')?.number)
+  },
+  {
+    field: 'addressInfo.complement',
+    label: 'Complemento',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'addressInfo', 'address_info')?.complement)
+  },
+  {
+    field: 'addressInfo.neighborhood',
+    label: 'Bairro',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'addressInfo', 'address_info')?.neighborhood)
+  },
+  {
+    field: 'addressInfo.city',
+    label: 'Cidade',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'addressInfo', 'address_info')?.city)
+  },
+  {
+    field: 'addressInfo.state',
+    label: 'UF',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'addressInfo', 'address_info')?.state)
+  },
+
+  // Emergency Contact
+  {
+    field: 'emergencyContact.name',
+    label: 'Contato de Emergência (Nome)',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'emergencyContact', 'emergency_contact')?.name)
+  },
+  {
+    field: 'emergencyContact.relationship',
+    label: 'Contato de Emergência (Parentesco)',
+    extract: (r) =>
+      toCleanStringOrNull(readNested(r, 'emergencyContact', 'emergency_contact')?.relationship)
+  },
+  {
+    field: 'emergencyContact.phone',
+    label: 'Contato de Emergência (Telefone)',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'emergencyContact', 'emergency_contact')?.phone)
+  },
+
+  // Contract, Lifecycle & Termination
+  {
+    field: 'contractType',
+    label: 'Tipo de Contrato',
+    extract: (r) => readNested(r, 'contractType', 'contract_type'),
+    format: (v) => (v ? CONTRACT_TYPE_LABELS_PT[String(v)] ?? v : null)
+  },
+  {
+    field: 'lifecycleStatus',
+    label: 'Status no Ciclo de RH',
+    extract: (r) => readNested(r, 'lifecycleStatus', 'lifecycle_status'),
+    format: (v) => (v ? LIFECYCLE_STATUS_LABELS_PT[String(v)] ?? v : null)
+  },
+  {
+    field: 'isActive',
+    label: 'Cadastro Ativo',
+    extract: (r) => {
+      const v = readNested(r, 'isActive', 'is_active');
+      return v === undefined ? null : Boolean(v);
+    }
+  },
+  { field: 'hireDate', label: 'Data de Admissão', extract: (r) => readNested(r, 'hireDate', 'hire_date') },
+  {
+    field: 'probationEndsAt',
+    label: 'Fim da Experiência',
+    extract: (r) => readNested(r, 'probationEndsAt', 'probation_ends_at')
+  },
+  { field: 'cbo', label: 'CBO', extract: (r) => readNested(r, 'cbo') },
+  {
+    field: 'cargo',
+    label: 'Cargo',
+    extract: (r) => readNested(r, 'cargoName') ?? readNested(r, 'cargoId', 'cargo_id')
+  },
+  {
+    field: 'sector',
+    label: 'Setor Principal',
+    extract: (r) => readNested(r, 'sectorName') ?? readNested(r, 'sectorId', 'sector_id')
+  },
+  {
+    field: 'terminationDate',
+    label: 'Data de Desligamento',
+    extract: (r) => readNested(r, 'terminationDate', 'termination_date')
+  },
+  {
+    field: 'terminationModality',
+    label: 'Modalidade de Desligamento',
+    extract: (r) => readNested(r, 'terminationModality', 'termination_modality'),
+    format: (v) => (v ? TERMINATION_MODALITY_LABELS_PT[String(v)] ?? v : null)
+  },
+  {
+    field: 'terminationReason',
+    label: 'Motivo do Desligamento',
+    extract: (r) => readNested(r, 'terminationReason', 'termination_reason')
+  },
+  {
+    field: 'terminationNotes',
+    label: 'Observações do Desligamento',
+    extract: (r) => readNested(r, 'terminationNotes', 'termination_notes')
+  },
+  {
+    field: 'rehireEligible',
+    label: 'Elegível para Recontratação',
+    extract: (r) => {
+      const v = readNested(r, 'rehireEligible', 'rehire_eligible');
+      return v === undefined ? true : Boolean(v);
+    }
+  },
+
+  // Compensation & Benefits
+  {
+    field: 'baseSalary',
+    label: 'Salário Base (R$)',
+    extract: (r) => toFiniteOrNull(readNested(r, 'baseSalary', 'base_salary'))
+  },
+  {
+    field: 'dependentsCount',
+    label: 'Dependentes IRRF',
+    extract: (r) => toIntNumber(readNested(r, 'dependentsCount', 'dependents_count'), 0)
+  },
+  {
+    field: 'vtOptIn',
+    label: 'Optante Vale-Transporte',
+    extract: (r) => Boolean(readNested(r, 'vtOptIn', 'vt_opt_in'))
+  },
+  {
+    field: 'vtDaily',
+    label: 'Vale-Transporte Diário (R$)',
+    extract: (r) => round2(toFiniteNumber(readNested(r, 'vtDaily', 'vt_daily'), 0))
+  },
+  {
+    field: 'vrDaily',
+    label: 'Vale-Refeição Diário (R$)',
+    extract: (r) => round2(toFiniteNumber(readNested(r, 'vrDaily', 'vr_daily'), 0))
+  },
+  {
+    field: 'vaMonthly',
+    label: 'Vale-Alimentação Mensal (R$)',
+    extract: (r) => round2(toFiniteNumber(readNested(r, 'vaMonthly', 'va_monthly'), 0))
+  },
+  {
+    field: 'healthBenefitMonthly',
+    label: 'Plano de Saúde Mensal (R$)',
+    extract: (r) =>
+      round2(toFiniteNumber(readNested(r, 'healthBenefitMonthly', 'health_benefit_monthly'), 0))
+  },
+
+  // Banking & PIX
+  { field: 'pixKeyType', label: 'Tipo de Chave PIX', extract: (r) => readNested(r, 'pixKeyType', 'pix_key_type') },
+  { field: 'pixKey', label: 'Chave PIX', extract: (r) => readNested(r, 'pixKey', 'pix_key') },
+  {
+    field: 'bankInfo.bankCode',
+    label: 'Código do Banco',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'bankInfo', 'bank_info')?.bankCode)
+  },
+  {
+    field: 'bankInfo.bankName',
+    label: 'Banco',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'bankInfo', 'bank_info')?.bankName)
+  },
+  {
+    field: 'bankInfo.branch',
+    label: 'Agência Bancária',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'bankInfo', 'bank_info')?.branch)
+  },
+  {
+    field: 'bankInfo.account',
+    label: 'Conta Bancária',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'bankInfo', 'bank_info')?.account)
+  },
+  {
+    field: 'bankInfo.accountDigit',
+    label: 'Dígito da Conta',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'bankInfo', 'bank_info')?.accountDigit)
+  },
+  {
+    field: 'bankInfo.accountType',
+    label: 'Tipo de Conta Bancária',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'bankInfo', 'bank_info')?.accountType)
+  },
+  {
+    field: 'bankInfo.holderName',
+    label: 'Titular da Conta',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'bankInfo', 'bank_info')?.holderName)
+  },
+  {
+    field: 'bankInfo.holderDocument',
+    label: 'CPF/CNPJ do Titular',
+    extract: (r) => toCleanStringOrNull(readNested(r, 'bankInfo', 'bank_info')?.holderDocument)
+  },
+
+  // DP & External Systems
+  {
+    field: 'accountingCode',
+    label: 'Código na Contabilidade',
+    extract: (r) => readNested(r, 'accountingCode', 'accounting_code')
+  },
+  {
+    field: 'esocialMatricula',
+    label: 'Matrícula eSocial',
+    extract: (r) => readNested(r, 'esocialMatricula', 'esocial_matricula')
+  },
+  {
+    field: 'timeclockEmployeeId',
+    label: 'ID no Relógio de Ponto',
+    extract: (r) => readNested(r, 'timeclockEmployeeId', 'timeclock_employee_id')
+  },
+  { field: 'hrNotes', label: 'Observações de RH / DP', extract: (r) => readNested(r, 'hrNotes', 'hr_notes') },
+
+  // Access, PIN, Permissions, 5x2 Slot & Checklists
+  {
+    field: 'role',
+    label: 'Nível de Acesso Operacional',
+    extract: (r) => readNested(r, 'role'),
+    format: (v) => (v ? OPERATIONAL_ROLE_LABELS_PT[String(v)] ?? v : null)
+  },
+  {
+    field: 'pin',
+    label: 'PIN do Totem / Ponto',
+    extract: (r) => readNested(r, 'pin') ?? readNested(r, 'totemPin')
+  },
+  {
+    field: 'unitIds',
+    label: 'Unidades Permitidas',
+    extract: (r) => (Array.isArray(r?.unitIds) ? r.unitIds : null)
+  },
+  {
+    field: 'sectorIds',
+    label: 'Setores Permitidos',
+    extract: (r) => (Array.isArray(r?.sectorIds) ? r.sectorIds : null)
+  },
+  {
+    field: 'workforceSlot',
+    label: 'Posição na Escala 5x2 (Vaga)',
+    extract: (r) => {
+      const code = toCleanStringOrNull(readNested(r, 'slotCode', 'slot_code'));
+      const slotId = toCleanStringOrNull(readNested(r, 'workforceSlotId', 'workforce_slot_id'));
+      return code ? `Vaga #${code}` : slotId;
+    }
+  },
+  {
+    field: 'slotScaleRegime',
+    label: 'Regime de Escala',
+    extract: (r) => readNested(r, 'slotScaleRegime')
+  },
+  {
+    field: 'slotStartTime',
+    label: 'Horário Contratual (Entrada)',
+    extract: (r) => readNested(r, 'slotStartTime')
+  },
+  {
+    field: 'slotEndTime',
+    label: 'Horário Contratual (Saída)',
+    extract: (r) => readNested(r, 'slotEndTime')
+  },
+  {
+    field: 'slotBreakMinutes',
+    label: 'Intervalo Intrajornada (min)',
+    extract: (r) => {
+      const v = readNested(r, 'slotBreakMinutes');
+      return v === undefined || v === null ? null : toIntNumber(v, 60);
+    }
+  },
+  {
+    field: 'workScheduleOverride',
+    label: 'Jornada Personalizada (Override)',
+    extract: (r) => readNested(r, 'workScheduleOverride', 'work_schedule_override')
+  },
+  {
+    field: 'assignedChecklistIds',
+    label: 'Checklists Operacionais Vinculados',
+    extract: (r) => (Array.isArray(r?.assignedChecklistIds) ? r.assignedChecklistIds : null)
+  }
+];
+
+/**
+ * Computes clean, human-readable `pt-BR` field-by-field diffs covering every personal,
+ * address, emergency, contract, salary, benefit, banking, PIN, role, slot, and checklist field.
+ */
+export function computeCollaboratorFieldDiffs(
+  before: Partial<HrCollaborator360> | Record<string, unknown> | null | undefined,
+  after: Partial<HrCollaborator360> | Record<string, unknown> | null | undefined
+): HrAuditFieldDiff[] {
+  const beforeObj = before && typeof before === 'object' ? (before as Record<string, any>) : {};
+  const afterObj = after && typeof after === 'object' ? (after as Record<string, any>) : {};
+  const hasBefore = Boolean(before && typeof before === 'object' && Object.keys(beforeObj).length > 0);
+  const hasAfter = Boolean(after && typeof after === 'object' && Object.keys(afterObj).length > 0);
+
+  const diffs: HrAuditFieldDiff[] = [];
+
+  for (const desc of COLLABORATOR_DIFF_DESCRIPTORS) {
+    const rawBefore = hasBefore ? desc.extract(beforeObj) : null;
+    const rawAfter = hasAfter ? desc.extract(afterObj) : null;
+
+    if (areComparableValuesEqual(rawBefore, rawAfter)) continue;
+
+    const normBefore = normalizeComparableValue(rawBefore);
+    const normAfter = normalizeComparableValue(rawAfter);
+
+    // Skip falsy default diffs on fresh insert (e.g. 0 -> 0 or false -> false when before was empty)
+    if (!hasBefore && (normAfter === null || normAfter === false || normAfter === 0)) {
+      continue;
+    }
+
+    diffs.push({
+      field: desc.field,
+      label: desc.label,
+      before: desc.format ? desc.format(normBefore) : normBefore,
+      after: desc.format ? desc.format(normAfter) : normAfter
+    });
+  }
+
+  return diffs;
+}
+
+async function writeHrCollaboratorAuditLog(params: {
+  client: any;
+  tenantId: string;
+  targetCollaboratorId: string;
+  targetCollaboratorName: string;
+  action: HrAuditAction;
+  actor: HrAuditActor;
+  summary: string;
+  reason?: string | null;
+  changedFields?: HrAuditFieldDiff[];
+  beforeSnapshot?: Record<string, unknown> | null;
+  afterSnapshot?: Record<string, unknown> | null;
+  beforeDbRow?: Record<string, unknown> | null;
+  afterDbRow?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown>;
+}): Promise<HrAuditLogRecord> {
+  const nowIso = new Date().toISOString();
+  const auditId = generateUuid();
+  const changedFields = Array.isArray(params.changedFields) ? params.changedFields : [];
+  const cleanReason = toCleanStringOrNull(params.reason);
+
+  const auditPayload: Record<string, unknown> = {
+    id: auditId,
+    tenant_id: params.tenantId,
+    entity_type: 'collaborator',
+    entity_id: params.targetCollaboratorId,
+    target_collaborator_id: params.targetCollaboratorId,
+    target_collaborator_name: params.targetCollaboratorName,
+    action: params.action,
+    actor_user_id: toCleanStringOrNull(params.actor.userId),
+    actor_name: String(params.actor.name || 'Administrador do Sistema').trim(),
+    actor_email: toCleanStringOrNull(params.actor.email),
+    actor_role: toCleanStringOrNull(params.actor.role),
+    summary: params.summary,
+    reason: cleanReason,
+    changed_fields: changedFields,
+    before_snapshot: params.beforeSnapshot ?? null,
+    after_snapshot: params.afterSnapshot ?? null,
+    metadata: toPlainObject(params.metadata),
+    created_at: nowIso
+  };
+
+  let savedAuditRow: any = auditPayload;
+  const { data: insertedAudit, error: auditErr } = await params.client
+    .from('hr_audit_logs')
+    .insert(auditPayload)
+    .select('*')
+    .single();
+
+  if (!auditErr && insertedAudit) {
+    savedAuditRow = insertedAudit;
+  }
+
+  // Best-effort mirror to `public.operation_logs` (`INSERT` | `UPDATE` | `DELETE` on `users_profiles`)
+  try {
+    const opAction: 'INSERT' | 'UPDATE' | 'DELETE' =
+      params.action === 'create' ? 'INSERT' : params.action === 'delete' ? 'DELETE' : 'UPDATE';
+
+    const beforeState =
+      opAction === 'INSERT'
+        ? null
+        : params.beforeDbRow ?? params.beforeSnapshot ?? null;
+
+    const afterState =
+      opAction === 'DELETE'
+        ? {
+            reason: cleanReason,
+            _audit_action: 'delete',
+            _audit_summary: params.summary,
+            actor_name: params.actor.name,
+            actor_email: toCleanStringOrNull(params.actor.email),
+            actor_role: toCleanStringOrNull(params.actor.role),
+            before_snapshot: params.beforeSnapshot ?? null
+          }
+        : {
+            ...(params.afterDbRow ?? params.afterSnapshot ?? {}),
+            _audit_action: params.action,
+            _audit_summary: params.summary,
+            ...(cleanReason ? { reason: cleanReason } : {}),
+            _changed_fields: changedFields.map((f) => f.label)
+          };
+
+    await params.client.from('operation_logs').insert({
+      tenant_id: params.tenantId,
+      user_name: String(params.actor.name || 'Administrador do Sistema').trim(),
+      action: opAction,
+      table_name: 'users_profiles',
+      record_id: String(params.targetCollaboratorId),
+      before_state: beforeState,
+      after_state: afterState,
+      created_at: nowIso
+    });
+  } catch {
+    // Best-effort mirror: never block HR transaction if operation_logs is unreachable
+  }
+
+  return mapHrAuditLogRow(savedAuditRow);
 }
 
 function mapVacationRow(row: any, profileNamesById?: Map<string, string>): HrVacationRecord {
@@ -1078,7 +2065,11 @@ export async function fetchHrModule360Overview(
       .select('*')
       .eq('tenant_id', tid)
       .order('sort_order', { ascending: true }),
-    client.from('checklists').select('id,tenant_id,title,is_active,responsible_ids,cargo_ids').eq('tenant_id', tid),
+    client
+      .from('checklists')
+      .select('id,tenant_id,sector_id,title,is_active,responsible_ids,cargo_ids')
+      .eq('tenant_id', tid)
+      .order('title', { ascending: true }),
     client.from('hr_tenant_settings').select('*').eq('tenant_id', tid),
     client
       .from('hr_vacations')
@@ -1205,8 +2196,20 @@ export async function fetchHrModule360Overview(
       slotByProfileId.set(String(s.profile_id), s);
     }
   }
+  for (const s of allSlots) {
+    if (s?.profile_id && !slotByProfileId.has(String(s.profile_id))) {
+      slotByProfileId.set(String(s.profile_id), s);
+    }
+  }
 
-  const checklists = Array.isArray(checklistsRes?.data) ? checklistsRes.data : [];
+  const rawChecklists = Array.isArray(checklistsRes?.data) ? checklistsRes.data : [];
+  const checklists: HrModuleChecklistRecord[] = rawChecklists.map((r: any) =>
+    mapChecklistOverviewRow(r, sectorsById)
+  );
+  const overviewSlotsSource = requestedUnitId ? scopedSlots : allSlots;
+  const workforceSlots: HrModuleWorkforceSlotRecord[] = overviewSlotsSource.map((r: any) =>
+    mapWorkforceSlotOverviewRow(r, sectorsById)
+  );
 
   const collaborators: HrCollaborator360[] = rawProfiles.map((row: any) =>
     mapCollaborator360Row(row, {
@@ -1217,7 +2220,7 @@ export async function fetchHrModule360Overview(
       slotByProfileId,
       unitIdsByUserId,
       sectorIdsByUserId,
-      checklists
+      checklists: rawChecklists
     })
   );
 
@@ -1240,9 +2243,14 @@ export async function fetchHrModule360Overview(
     companySettings
   });
 
+  // Strictly ignore terminated / inactive collaborators in establishment readiness so Desligados never pollute pending counts
+  const activeCollaboratorsForReadiness = collaborators.filter(
+    (c) => c.isActive && c.lifecycleStatus !== 'terminated'
+  );
+
   const readiness = evaluateEstablishmentReadiness({
     settings: settings as unknown as Record<string, unknown>,
-    collaborators: collaborators as unknown as Array<Record<string, unknown>>,
+    collaborators: activeCollaboratorsForReadiness as unknown as Array<Record<string, unknown>>,
     slots: scopedSlots,
     sectors: sectors as unknown as Array<Record<string, unknown>>
   });
@@ -1285,6 +2293,8 @@ export async function fetchHrModule360Overview(
     cargos,
     sectors,
     units,
+    checklists,
+    workforceSlots,
     vacations,
     payrollCompetencies,
     terminationSimulations,
@@ -1294,13 +2304,192 @@ export async function fetchHrModule360Overview(
 }
 
 // ============================================================================
-// 2. Collaborator 360º Upsert (`upsertCollaborator360`)
+// 2. Collaborator 360º Lifecycle, Cargo Quick-Create, Termination, Reactivation,
+//    Safe Permanent Deletion & Historical Dossier
 // ============================================================================
+
+async function syncCollaboratorChecklistAssignments(
+  client: any,
+  tenantId: string,
+  profileId: string,
+  wantedChecklistIds: string[],
+  syncLinkedSlotChecklists = true
+): Promise<void> {
+  const cleanWanted = Array.from(
+    new Set(wantedChecklistIds.map((cid) => String(cid ?? '').trim()).filter(Boolean))
+  );
+  const wantedSet = new Set<string>(cleanWanted);
+
+  const { data: allChecklists, error } = await client
+    .from('checklists')
+    .select('id,tenant_id,responsible_ids')
+    .eq('tenant_id', tenantId);
+
+  if (error) {
+    throw new Error(`Falha ao sincronizar checklists do colaborador: ${error.message}`);
+  }
+
+  const nowIso = new Date().toISOString();
+  for (const chk of Array.isArray(allChecklists) ? allChecklists : []) {
+    const chkId = String(chk.id);
+    const currentResp: string[] = Array.isArray(chk.responsible_ids)
+      ? chk.responsible_ids.map((r: any) => String(r)).filter(Boolean)
+      : [];
+    const hasNow = currentResp.includes(profileId);
+    const shouldHave = wantedSet.has(chkId);
+
+    if (shouldHave && !hasNow) {
+      await client
+        .from('checklists')
+        .update({ responsible_ids: [...currentResp, profileId], updated_at: nowIso })
+        .eq('tenant_id', tenantId)
+        .eq('id', chkId);
+    } else if (!shouldHave && hasNow) {
+      await client
+        .from('checklists')
+        .update({
+          responsible_ids: currentResp.filter((rid) => rid !== profileId),
+          updated_at: nowIso
+        })
+        .eq('tenant_id', tenantId)
+        .eq('id', chkId);
+    }
+  }
+
+  if (syncLinkedSlotChecklists) {
+    await client
+      .from('hr_workforce_slots')
+      .update({ checklist_ids: cleanWanted, updated_at: nowIso })
+      .eq('tenant_id', tenantId)
+      .eq('profile_id', profileId);
+  }
+}
+
+async function removeCollaboratorFromActiveChecklists(
+  client: any,
+  tenantId: string,
+  profileId: string,
+  onlyActiveChecklists = true
+): Promise<void> {
+  const { data: allChecklists } = await client
+    .from('checklists')
+    .select('id,tenant_id,is_active,responsible_ids')
+    .eq('tenant_id', tenantId);
+
+  const nowIso = new Date().toISOString();
+  for (const chk of Array.isArray(allChecklists) ? allChecklists : []) {
+    if (onlyActiveChecklists && chk?.is_active === false) continue;
+    const currentResp: string[] = Array.isArray(chk.responsible_ids)
+      ? chk.responsible_ids.map((r: any) => String(r)).filter(Boolean)
+      : [];
+    if (currentResp.includes(profileId)) {
+      await client
+        .from('checklists')
+        .update({
+          responsible_ids: currentResp.filter((rid) => rid !== profileId),
+          updated_at: nowIso
+        })
+        .eq('tenant_id', tenantId)
+        .eq('id', String(chk.id));
+    }
+  }
+}
+
+export async function createCargoQuick(
+  tenantId: string,
+  input: CreateCargoQuickInput,
+  options?: HrModule360ServiceOptions
+): Promise<HrModuleCargoRecord> {
+  const tid = requireTenantId(tenantId);
+  const client = await resolveSupabaseClient(options);
+
+  const cleanName = String(input?.name ?? '').trim();
+  if (!cleanName) {
+    throw new Error('Informe o nome do cargo.');
+  }
+
+  const sectorId = toCleanStringOrNull(input.sectorId);
+  const [sectorsRes, existingCargosRes] = await Promise.all([
+    client.from('sectors').select('*').eq('tenant_id', tid),
+    client.from('cargos').select('*').eq('tenant_id', tid)
+  ]);
+
+  const sectorsById = new Map<string, HrModuleSectorRecord>(
+    (Array.isArray(sectorsRes?.data) ? sectorsRes.data : []).map((s: any) => {
+      const mapped = mapSectorRow(s);
+      return [mapped.id, mapped];
+    })
+  );
+
+  const existingCargos = Array.isArray(existingCargosRes?.data) ? existingCargosRes.data : [];
+  const matchedExisting = existingCargos.find(
+    (c: any) =>
+      String(c?.name ?? '').trim().toLowerCase() === cleanName.toLowerCase() &&
+      (!sectorId || !c?.sector_id || String(c.sector_id) === sectorId)
+  );
+
+  if (matchedExisting) {
+    const patch: Record<string, unknown> = {
+      is_active: true,
+      updated_at: new Date().toISOString()
+    };
+    if (sectorId && !matchedExisting.sector_id) patch.sector_id = sectorId;
+    if (input.salary !== undefined && toFiniteOrNull(input.salary) !== null) {
+      patch.salary = toFiniteOrNull(input.salary);
+    }
+    const { data: updated, error: updErr } = await client
+      .from('cargos')
+      .update(patch)
+      .eq('tenant_id', tid)
+      .eq('id', String(matchedExisting.id))
+      .select('*')
+      .single();
+    if (updErr) {
+      throw new Error(`Falha ao reativar/atualizar cargo: ${updErr.message}`);
+    }
+    return mapCargoRow(updated, sectorsById);
+  }
+
+  const scaleRegime: HrScaleRegime =
+    input.scaleRegime && VALID_SCALE_REGIMES.has(input.scaleRegime) ? input.scaleRegime : '5x2';
+
+  const insertPayload: Record<string, unknown> = {
+    id: generateUuid(),
+    tenant_id: tid,
+    sector_id: sectorId,
+    name: cleanName,
+    start_time: normalizeTimeHHMM(input.startTime, '08:00'),
+    end_time: normalizeTimeHHMM(input.endTime, '18:00'),
+    work_days: normalizeWeekdayArray(input.workDays, ['seg', 'ter', 'qua', 'qui', 'sex']),
+    salary: toFiniteOrNull(input.salary),
+    is_active: true,
+    scale_regime: scaleRegime,
+    legal_weekly_hours: DEFAULT_CLT_WEEKLY_HOURS,
+    legal_daily_minutes: DEFAULT_CLT_LEGAL_DAILY_MINUTES,
+    monthly_divisor: DEFAULT_CLT_MONTHLY_DIVISOR,
+    overtime_rate_weekday: 1.5,
+    overtime_rate_holiday: 2.0,
+    target_headcount: Math.max(1, toIntNumber(input.targetHeadcount, 1)),
+    updated_at: new Date().toISOString()
+  };
+
+  const { data: created, error: insErr } = await client
+    .from('cargos')
+    .insert(insertPayload)
+    .select('*')
+    .single();
+
+  if (insErr) {
+    throw new Error(`Falha ao criar novo cargo: ${insErr.message}`);
+  }
+
+  return mapCargoRow(created, sectorsById);
+}
 
 export async function upsertCollaborator360(
   tenantId: string,
   input: UpsertHrCollaborator360Input,
-  options?: HrModule360ServiceOptions
+  options?: UpsertCollaborator360Options
 ): Promise<HrCollaborator360> {
   const tid = requireTenantId(tenantId);
   const client = await resolveSupabaseClient(options);
@@ -1311,7 +2500,9 @@ export async function upsertCollaborator360(
   }
 
   let existingRow: any | null = null;
+  let beforeCollab: HrCollaborator360 | null = null;
   const targetId = toCleanStringOrNull(input?.id);
+
   if (targetId) {
     const { data, error } = await client
       .from('users_profiles')
@@ -1323,14 +2514,19 @@ export async function upsertCollaborator360(
     }
     if (Array.isArray(data) && data.length > 0) {
       existingRow = data[0];
+      const preOverview = await fetchHrModule360Overview(tid, toCleanStringOrNull(input.unitId), {
+        client
+      });
+      beforeCollab = preOverview.collaborators.find((c) => c.id === String(existingRow.id)) ?? null;
     }
   }
 
+  const nowIso = new Date().toISOString();
   const profileId = existingRow ? String(existingRow.id) : targetId || generateUuid();
   const explicitPin = toCleanStringOrNull(input?.pin);
   const normalizedCpfDigits = input?.cpf !== undefined ? normalizeCpfDigits(input.cpf) : undefined;
 
-  // Lifecycle <-> isActive alignment
+  // Lifecycle <-> isActive <-> archived_at alignment
   let nextIsActive: boolean =
     input?.isActive !== undefined
       ? Boolean(input.isActive)
@@ -1347,9 +2543,11 @@ export async function upsertCollaborator360(
           ? 'active'
           : 'terminated';
 
-  if (input?.lifecycleStatus === 'terminated' && input?.isActive === undefined) {
+  if (input?.lifecycleStatus === 'terminated') {
     nextIsActive = false;
-  } else if (input?.isActive === false && input?.lifecycleStatus === undefined) {
+    nextLifecycle = 'terminated';
+  } else if (input?.isActive === false) {
+    nextIsActive = false;
     nextLifecycle = 'terminated';
   } else if (
     input?.isActive === true &&
@@ -1357,6 +2555,8 @@ export async function upsertCollaborator360(
     nextLifecycle === 'terminated'
   ) {
     nextLifecycle = 'active';
+  } else if (input?.lifecycleStatus && input?.isActive === undefined) {
+    nextIsActive = true;
   }
 
   const contractType: HrContractType =
@@ -1371,18 +2571,39 @@ export async function upsertCollaborator360(
     is_active: nextIsActive,
     contract_type: contractType,
     lifecycle_status: nextLifecycle,
-    updated_at: new Date().toISOString()
+    updated_at: nowIso
   };
 
+  if (nextLifecycle === 'terminated' || !nextIsActive) {
+    payload.archived_at =
+      toCleanStringOrNull(input.archivedAt) ??
+      toCleanStringOrNull(existingRow?.archived_at) ??
+      nowIso;
+  } else if (input.archivedAt !== undefined) {
+    payload.archived_at = toCleanStringOrNull(input.archivedAt);
+  } else if (existingRow?.archived_at) {
+    payload.archived_at = null;
+  }
+
+  const cleanRequestedRole = toCleanStringOrNull(input.role);
+  const validatedRole =
+    cleanRequestedRole && VALID_OPERATIONAL_ROLES.has(cleanRequestedRole)
+      ? cleanRequestedRole
+      : null;
+
   if (existingRow) {
-    // Preserve existing email, role, and PIN unless explicitly supplied
+    // Preserve existing email, role, and PIN unless explicitly supplied / cleared / regenerated
     if (input.email !== undefined && toCleanStringOrNull(input.email)) {
       payload.email = toCleanStringOrNull(input.email);
     }
-    if (input.role !== undefined && toCleanStringOrNull(input.role)) {
-      payload.role = toCleanStringOrNull(input.role);
+    if (validatedRole) {
+      payload.role = validatedRole;
     }
-    if (explicitPin) {
+    if (options?.clearPin === true) {
+      payload.pin = null;
+    } else if (options?.generateNewPin === true) {
+      payload.pin = await generateUniqueCollaboratorPin(client);
+    } else if (explicitPin) {
       if (!FIVE_DIGIT_PIN_REGEX.test(explicitPin)) {
         throw new Error('O PIN do Totem deve conter exatamente 5 dígitos numéricos.');
       }
@@ -1393,8 +2614,12 @@ export async function upsertCollaborator360(
     payload.tenant_id = tid;
     payload.email =
       toCleanStringOrNull(input.email) ?? buildFallbackInternalEmail(cleanName, profileId);
-    payload.role = toCleanStringOrNull(input.role) ?? 'operator';
-    if (explicitPin) {
+    payload.role = validatedRole ?? 'operator';
+    if (options?.clearPin === true) {
+      payload.pin = null;
+    } else if (options?.generateNewPin === true) {
+      payload.pin = await generateUniqueCollaboratorPin(client);
+    } else if (explicitPin) {
       if (!FIVE_DIGIT_PIN_REGEX.test(explicitPin)) {
         throw new Error('O PIN do Totem deve conter exatamente 5 dígitos numéricos.');
       }
@@ -1404,7 +2629,7 @@ export async function upsertCollaborator360(
     }
   }
 
-  // Optional additive 360º fields (only mutate columns explicitly provided on patch, or defaults on insert)
+  // Optional additive 360º fields
   if (input.phone !== undefined) payload.phone = toCleanStringOrNull(input.phone);
   if (input.avatarUrl !== undefined) payload.avatar_url = toCleanStringOrNull(input.avatarUrl);
   if (input.cpf !== undefined) {
@@ -1420,18 +2645,38 @@ export async function upsertCollaborator360(
   if (input.terminationReason !== undefined) {
     payload.termination_reason = toCleanStringOrNull(input.terminationReason);
   }
+  if (input.terminationModality !== undefined) {
+    payload.termination_modality = toCleanStringOrNull(input.terminationModality);
+  }
+  if (input.terminationNotes !== undefined) {
+    payload.termination_notes = toCleanStringOrNull(input.terminationNotes);
+  }
+  if (input.terminatedByName !== undefined) {
+    payload.terminated_by_name = toCleanStringOrNull(input.terminatedByName);
+  }
+  if (input.rehireEligible !== undefined) {
+    payload.rehire_eligible = Boolean(input.rehireEligible);
+  }
   if (input.probationEndsAt !== undefined) {
     payload.probation_ends_at = toCleanStringOrNull(input.probationEndsAt);
   }
   if (input.cbo !== undefined) payload.cbo = toCleanStringOrNull(input.cbo);
   if (input.cargoId !== undefined) payload.cargo_id = toCleanStringOrNull(input.cargoId);
   if (input.baseSalary !== undefined) payload.base_salary = toFiniteOrNull(input.baseSalary);
-  if (input.vtDaily !== undefined) payload.vt_daily = round2(Math.max(0, toFiniteNumber(input.vtDaily, 0)));
+  if (input.vtDaily !== undefined) {
+    payload.vt_daily = round2(Math.max(0, toFiniteNumber(input.vtDaily, 0)));
+  }
   if (input.vtOptIn !== undefined) payload.vt_opt_in = Boolean(input.vtOptIn);
-  if (input.vrDaily !== undefined) payload.vr_daily = round2(Math.max(0, toFiniteNumber(input.vrDaily, 0)));
-  if (input.vaMonthly !== undefined) payload.va_monthly = round2(Math.max(0, toFiniteNumber(input.vaMonthly, 0)));
+  if (input.vrDaily !== undefined) {
+    payload.vr_daily = round2(Math.max(0, toFiniteNumber(input.vrDaily, 0)));
+  }
+  if (input.vaMonthly !== undefined) {
+    payload.va_monthly = round2(Math.max(0, toFiniteNumber(input.vaMonthly, 0)));
+  }
   if (input.healthBenefitMonthly !== undefined) {
-    payload.health_benefit_monthly = round2(Math.max(0, toFiniteNumber(input.healthBenefitMonthly, 0)));
+    payload.health_benefit_monthly = round2(
+      Math.max(0, toFiniteNumber(input.healthBenefitMonthly, 0))
+    );
   }
   if (input.dependentsCount !== undefined) {
     payload.dependents_count = Math.max(0, toIntNumber(input.dependentsCount, 0));
@@ -1454,6 +2699,9 @@ export async function upsertCollaborator360(
   }
   if (input.hrNotes !== undefined) payload.hr_notes = toCleanStringOrNull(input.hrNotes);
   if (input.hrMetadata !== undefined) payload.hr_metadata = toPlainObject(input.hrMetadata);
+  if (input.workScheduleOverride !== undefined) {
+    payload.work_schedule_override = toPlainObject(input.workScheduleOverride);
+  }
 
   if (existingRow) {
     const { error: updErr } = await client
@@ -1471,8 +2719,11 @@ export async function upsertCollaborator360(
     }
   }
 
-  // Additive sync of unit & sector permissions (never touches tenant_users!)
+  // Multi-unit & multi-sector permissions sync (never touches tenant_users!)
   let resolvedUnitId = toCleanStringOrNull(input.unitId);
+  if (!resolvedUnitId && Array.isArray(input.unitIds) && input.unitIds.length > 0) {
+    resolvedUnitId = toCleanStringOrNull(input.unitIds[0]);
+  }
   if (!resolvedUnitId && !existingRow) {
     const { data: unitRows } = await client
       .from('units')
@@ -1484,7 +2735,21 @@ export async function upsertCollaborator360(
     }
   }
 
-  if (resolvedUnitId) {
+  if (Array.isArray(input.unitIds)) {
+    const desiredUnits = Array.from(
+      new Set(
+        [...input.unitIds, ...(resolvedUnitId ? [resolvedUnitId] : [])]
+          .map((u) => String(u ?? '').trim())
+          .filter(Boolean)
+      )
+    );
+    await client.from('user_unit_permissions').delete().eq('user_id', profileId);
+    if (desiredUnits.length > 0) {
+      await client
+        .from('user_unit_permissions')
+        .insert(desiredUnits.map((uid) => ({ user_id: profileId, unit_id: uid })));
+    }
+  } else if (resolvedUnitId) {
     const { data: existingUnitPerm } = await client
       .from('user_unit_permissions')
       .select('user_id,unit_id')
@@ -1505,18 +2770,36 @@ export async function upsertCollaborator360(
         ? toCleanStringOrNull(existingRow.cargo_id)
         : null;
 
-  if (!resolvedSectorId && effectiveCargoId) {
+  let resolvedCargoName: string | null = null;
+  if (effectiveCargoId) {
     const { data: cargoRows } = await client
       .from('cargos')
-      .select('id,sector_id')
+      .select('id,name,sector_id')
       .eq('tenant_id', tid)
       .eq('id', effectiveCargoId);
-    if (Array.isArray(cargoRows) && cargoRows.length > 0 && cargoRows[0]?.sector_id) {
-      resolvedSectorId = String(cargoRows[0].sector_id);
+    if (Array.isArray(cargoRows) && cargoRows.length > 0) {
+      resolvedCargoName = toCleanStringOrNull(cargoRows[0]?.name);
+      if (!resolvedSectorId && cargoRows[0]?.sector_id) {
+        resolvedSectorId = String(cargoRows[0].sector_id);
+      }
     }
   }
 
-  if (resolvedSectorId) {
+  if (Array.isArray(input.sectorIds)) {
+    const desiredSectors = Array.from(
+      new Set(
+        [...input.sectorIds, ...(resolvedSectorId ? [resolvedSectorId] : [])]
+          .map((s) => String(s ?? '').trim())
+          .filter(Boolean)
+      )
+    );
+    await client.from('user_sector_permissions').delete().eq('user_id', profileId);
+    if (desiredSectors.length > 0) {
+      await client
+        .from('user_sector_permissions')
+        .insert(desiredSectors.map((sid) => ({ user_id: profileId, sector_id: sid })));
+    }
+  } else if (resolvedSectorId) {
     const { data: existingSecPerm } = await client
       .from('user_sector_permissions')
       .select('user_id,sector_id')
@@ -1529,31 +2812,934 @@ export async function upsertCollaborator360(
     }
   }
 
-  // Sync base_salary / cargo_id / sector_id to any linked hr_workforce_slots row
-  const slotPatch: Record<string, unknown> = {};
-  if (input.baseSalary !== undefined) slotPatch.base_salary = toFiniteOrNull(input.baseSalary);
-  if (input.cargoId !== undefined && toCleanStringOrNull(input.cargoId)) {
-    slotPatch.cargo_id = toCleanStringOrNull(input.cargoId);
-  }
-  if (input.sectorId !== undefined && toCleanStringOrNull(input.sectorId)) {
-    slotPatch.sector_id = toCleanStringOrNull(input.sectorId);
-  }
+  // 5x2 Workforce Slot linking / creating / releasing / syncing
+  const slotAction = options?.slotAction;
+  const slotMode = slotAction?.mode ?? 'keep';
 
-  if (Object.keys(slotPatch).length > 0) {
-    slotPatch.updated_at = new Date().toISOString();
+  const effectiveStartTime = slotAction?.contractualStartTime ?? input.slotStartTime ?? undefined;
+  const effectiveEndTime = slotAction?.contractualEndTime ?? input.slotEndTime ?? undefined;
+  const effectiveBreakMinutes =
+    slotAction?.breakMinutes ??
+    (input.slotBreakMinutes !== null && input.slotBreakMinutes !== undefined
+      ? input.slotBreakMinutes
+      : undefined);
+  const effectiveScaleRegime =
+    slotAction?.scaleRegime ??
+    (input.slotScaleRegime && VALID_SCALE_REGIMES.has(input.slotScaleRegime)
+      ? input.slotScaleRegime
+      : undefined);
+
+  if (slotMode === 'release_slot') {
     await client
       .from('hr_workforce_slots')
-      .update(slotPatch)
+      .update({ profile_id: null, status: 'open_vacancy', updated_at: nowIso })
       .eq('tenant_id', tid)
       .eq('profile_id', profileId);
+  } else if (slotMode === 'link_slot') {
+    const targetSlotId = toCleanStringOrNull(slotAction?.targetSlotId);
+    const { data: occupiedSlots } = await client
+      .from('hr_workforce_slots')
+      .select('id')
+      .eq('tenant_id', tid)
+      .eq('profile_id', profileId);
+
+    for (const occ of Array.isArray(occupiedSlots) ? occupiedSlots : []) {
+      if (!targetSlotId || String(occ.id) !== targetSlotId) {
+        await client
+          .from('hr_workforce_slots')
+          .update({ profile_id: null, status: 'open_vacancy', updated_at: nowIso })
+          .eq('tenant_id', tid)
+          .eq('id', String(occ.id));
+      }
+    }
+
+    if (targetSlotId) {
+      const linkPatch: Record<string, unknown> = {
+        profile_id: nextIsActive ? profileId : null,
+        status: nextIsActive ? 'hired' : 'open_vacancy',
+        updated_at: nowIso
+      };
+      if (input.baseSalary !== undefined && toFiniteOrNull(input.baseSalary) !== null) {
+        linkPatch.base_salary = toFiniteOrNull(input.baseSalary);
+      }
+      if (slotAction?.slotTitle) linkPatch.title = String(slotAction.slotTitle).trim();
+      if (effectiveCargoId) linkPatch.cargo_id = effectiveCargoId;
+      if (resolvedSectorId) linkPatch.sector_id = resolvedSectorId;
+      if (effectiveStartTime) {
+        linkPatch.contractual_start_time = normalizeTimeHHMM(effectiveStartTime, '11:00');
+      }
+      if (effectiveEndTime) {
+        linkPatch.contractual_end_time = normalizeTimeHHMM(effectiveEndTime, '23:00');
+      }
+      if (effectiveBreakMinutes !== undefined) {
+        linkPatch.break_minutes = Math.max(0, toIntNumber(effectiveBreakMinutes, 60));
+      }
+      if (effectiveScaleRegime && VALID_SCALE_REGIMES.has(effectiveScaleRegime)) {
+        linkPatch.scale_regime = effectiveScaleRegime;
+      }
+      if (slotAction?.workDays) {
+        linkPatch.work_days = normalizeWeekdayArray(slotAction.workDays, [
+          'seg',
+          'ter',
+          'qua',
+          'qui',
+          'sex'
+        ]);
+      }
+
+      const { data: linkedRows } = await client
+        .from('hr_workforce_slots')
+        .update(linkPatch)
+        .eq('tenant_id', tid)
+        .eq('id', targetSlotId)
+        .select('*');
+
+      const linkedRow = Array.isArray(linkedRows) && linkedRows.length > 0 ? linkedRows[0] : null;
+      if (linkedRow && !effectiveCargoId && linkedRow.cargo_id) {
+        await client
+          .from('users_profiles')
+          .update({ cargo_id: String(linkedRow.cargo_id), updated_at: nowIso })
+          .eq('tenant_id', tid)
+          .eq('id', profileId);
+      }
+    }
+  } else if (slotMode === 'create_slot') {
+    await client
+      .from('hr_workforce_slots')
+      .update({ profile_id: null, status: 'open_vacancy', updated_at: nowIso })
+      .eq('tenant_id', tid)
+      .eq('profile_id', profileId);
+
+    const { data: existingSlots } = await client
+      .from('hr_workforce_slots')
+      .select('id,slot_number,slot_code,sort_order,unit_id')
+      .eq('tenant_id', tid);
+
+    const slotList = Array.isArray(existingSlots) ? existingSlots : [];
+    const usedCodes = new Set<string>(
+      slotList.map((s: any) => String(s?.slot_code ?? '').trim()).filter(Boolean)
+    );
+    let maxNum = slotList.reduce((acc: number, s: any) => {
+      const n1 = toIntNumber(s?.slot_number, 0);
+      const n2 = toIntNumber(s?.slot_code, 0);
+      return Math.max(acc, n1, n2);
+    }, 0);
+    let nextNum = maxNum + 1;
+    let candidateCode =
+      toCleanStringOrNull(slotAction?.slotCode) ?? String(nextNum).padStart(2, '0');
+    while (usedCodes.has(candidateCode)) {
+      nextNum += 1;
+      candidateCode = String(nextNum).padStart(2, '0');
+    }
+    const maxSortOrder = slotList.reduce(
+      (acc: number, s: any) => Math.max(acc, toIntNumber(s?.sort_order, 0)),
+      0
+    );
+
+    let slotUnitId = toCleanStringOrNull(slotAction?.unitId) ?? resolvedUnitId;
+    if (!slotUnitId) {
+      const { data: unitRows } = await client
+        .from('units')
+        .select('id,is_active')
+        .eq('tenant_id', tid);
+      if (Array.isArray(unitRows) && unitRows.length > 0) {
+        const activeU = unitRows.find((u: any) => u.is_active !== false) ?? unitRows[0];
+        slotUnitId = activeU?.id ? String(activeU.id) : null;
+      }
+    }
+
+    const slotTitle =
+      toCleanStringOrNull(slotAction?.slotTitle) ?? resolvedCargoName ?? cleanName;
+
+    const newSlotPayload: Record<string, unknown> = {
+      id: generateUuid(),
+      tenant_id: tid,
+      unit_id: slotUnitId,
+      sector_id: toCleanStringOrNull(slotAction?.sectorId) ?? resolvedSectorId,
+      cargo_id: toCleanStringOrNull(slotAction?.cargoId) ?? effectiveCargoId,
+      profile_id: nextIsActive ? profileId : null,
+      slot_number: nextNum,
+      slot_code: candidateCode,
+      title: slotTitle,
+      status: nextIsActive ? 'hired' : 'open_vacancy',
+      vacancy_urgency: 'normal',
+      scale_regime:
+        effectiveScaleRegime && VALID_SCALE_REGIMES.has(effectiveScaleRegime)
+          ? effectiveScaleRegime
+          : '5x2',
+      legal_weekly_hours: DEFAULT_CLT_WEEKLY_HOURS,
+      legal_daily_minutes: DEFAULT_CLT_LEGAL_DAILY_MINUTES,
+      monthly_divisor: DEFAULT_CLT_MONTHLY_DIVISOR,
+      contractual_start_time: normalizeTimeHHMM(effectiveStartTime, '11:00'),
+      contractual_end_time: normalizeTimeHHMM(effectiveEndTime, '23:00'),
+      break_minutes:
+        effectiveBreakMinutes !== undefined ? Math.max(0, toIntNumber(effectiveBreakMinutes, 60)) : 60,
+      work_days: normalizeWeekdayArray(slotAction?.workDays, ['seg', 'ter', 'qua', 'qui', 'sex']),
+      base_salary:
+        input.baseSalary !== undefined
+          ? toFiniteOrNull(input.baseSalary)
+          : toFiniteOrNull(existingRow?.base_salary),
+      overtime_rate_weekday: 1.5,
+      overtime_rate_holiday: 2.0,
+      checklist_ids: [],
+      sort_order: maxSortOrder + 1,
+      created_at: nowIso,
+      updated_at: nowIso
+    };
+
+    const { error: slotInsErr } = await client.from('hr_workforce_slots').insert(newSlotPayload);
+    if (slotInsErr) {
+      throw new Error(`Falha ao criar nova posição na escala 5x2: ${slotInsErr.message}`);
+    }
+  } else {
+    // mode === 'keep': sync salary, cargo, sector, and optional schedule fields onto linked slot
+    const slotPatch: Record<string, unknown> = {};
+    if (input.baseSalary !== undefined) slotPatch.base_salary = toFiniteOrNull(input.baseSalary);
+    if (input.cargoId !== undefined && toCleanStringOrNull(input.cargoId)) {
+      slotPatch.cargo_id = toCleanStringOrNull(input.cargoId);
+    }
+    if (input.sectorId !== undefined && toCleanStringOrNull(input.sectorId)) {
+      slotPatch.sector_id = toCleanStringOrNull(input.sectorId);
+    }
+    if (slotAction?.slotTitle) slotPatch.title = String(slotAction.slotTitle).trim();
+    if (effectiveStartTime) {
+      slotPatch.contractual_start_time = normalizeTimeHHMM(effectiveStartTime, '11:00');
+    }
+    if (effectiveEndTime) {
+      slotPatch.contractual_end_time = normalizeTimeHHMM(effectiveEndTime, '23:00');
+    }
+    if (effectiveBreakMinutes !== undefined) {
+      slotPatch.break_minutes = Math.max(0, toIntNumber(effectiveBreakMinutes, 60));
+    }
+    if (effectiveScaleRegime && VALID_SCALE_REGIMES.has(effectiveScaleRegime)) {
+      slotPatch.scale_regime = effectiveScaleRegime;
+    }
+
+    if (Object.keys(slotPatch).length > 0) {
+      slotPatch.updated_at = nowIso;
+      await client
+        .from('hr_workforce_slots')
+        .update(slotPatch)
+        .eq('tenant_id', tid)
+        .eq('profile_id', profileId);
+    }
   }
 
-  const overview = await fetchHrModule360Overview(tid, resolvedUnitId, { client });
+  // Checklist assignment toggling (`public.checklists.responsible_ids`)
+  const checklistIdsToSync =
+    options?.syncAssignedChecklistIds !== undefined
+      ? options.syncAssignedChecklistIds
+      : input.assignedChecklistIds !== undefined
+        ? input.assignedChecklistIds
+        : undefined;
+
+  if (Array.isArray(checklistIdsToSync)) {
+    await syncCollaboratorChecklistAssignments(client, tid, profileId, checklistIdsToSync, true);
+  }
+
+  const [{ data: afterRows }, overview] = await Promise.all([
+    client.from('users_profiles').select('*').eq('tenant_id', tid).eq('id', profileId),
+    fetchHrModule360Overview(tid, resolvedUnitId, { client })
+  ]);
+
+  const afterDbRow = Array.isArray(afterRows) && afterRows.length > 0 ? afterRows[0] : payload;
   const saved = overview.collaborators.find((c) => c.id === profileId);
   if (!saved) {
     throw new Error('Colaborador salvo, porém não encontrado na releitura da visão 360º.');
   }
+
+  if (options?.skipAuditLog !== true) {
+    const actor = await resolveCurrentHrActor(options?.actor, { client });
+    const changedFields = existingRow
+      ? computeCollaboratorFieldDiffs(beforeCollab, saved)
+      : computeCollaboratorFieldDiffs(null, saved);
+
+    let auditAction: HrAuditAction = 'update';
+    if (!existingRow) {
+      auditAction = 'create';
+    } else if (beforeCollab?.lifecycleStatus !== 'terminated' && saved.lifecycleStatus === 'terminated') {
+      auditAction = 'terminate';
+    } else if (beforeCollab?.lifecycleStatus === 'terminated' && saved.lifecycleStatus !== 'terminated') {
+      auditAction = 'reactivate';
+    } else if (
+      slotMode !== 'keep' &&
+      beforeCollab?.workforceSlotId !== saved.workforceSlotId &&
+      changedFields.length > 0 &&
+      changedFields.every((f) => f.field === 'workforceSlot' || f.field.startsWith('slot'))
+    ) {
+      auditAction = 'slot_change';
+    } else if (
+      (options?.clearPin || options?.generateNewPin || input.pin !== undefined || input.role !== undefined) &&
+      changedFields.length > 0 &&
+      changedFields.every((f) => ['pin', 'role', 'unitIds', 'sectorIds'].includes(f.field))
+    ) {
+      auditAction = 'access_change';
+    }
+
+    const diffLabels = changedFields.slice(0, 5).map((f) => f.label);
+    const extraCount = Math.max(0, changedFields.length - 5);
+    const summary =
+      auditAction === 'create'
+        ? `Cadastrou o colaborador "${saved.name}"${saved.cargoName ? ` (${saved.cargoName})` : ''}`
+        : auditAction === 'terminate'
+          ? `Desligou o colaborador "${saved.name}"${saved.terminationDate ? ` em ${saved.terminationDate}` : ''}`
+          : auditAction === 'reactivate'
+            ? `Reativou o colaborador "${saved.name}" no quadro ativo`
+            : auditAction === 'slot_change'
+              ? `Alterou vínculo de escala 5x2 de "${saved.name}"${saved.slotCode ? ` para Vaga #${saved.slotCode}` : ' (desvinculado da vaga)'}`
+              : auditAction === 'access_change'
+                ? `Atualizou credenciais/acessos de "${saved.name}" (${diffLabels.join(', ')})`
+                : changedFields.length > 0
+                  ? `Editou ficha 360º de "${saved.name}" (${diffLabels.join(', ')}${extraCount > 0 ? ` +${extraCount}` : ''})`
+                  : `Revisou e salvou ficha 360º de "${saved.name}"`;
+
+    await writeHrCollaboratorAuditLog({
+      client,
+      tenantId: tid,
+      targetCollaboratorId: profileId,
+      targetCollaboratorName: saved.name,
+      action: auditAction,
+      actor,
+      summary,
+      reason: options?.reason ?? input.terminationReason ?? null,
+      changedFields,
+      beforeSnapshot: beforeCollab ? (beforeCollab as unknown as Record<string, unknown>) : null,
+      afterSnapshot: saved as unknown as Record<string, unknown>,
+      beforeDbRow: existingRow ?? null,
+      afterDbRow
+    });
+  }
+
   return saved;
+}
+
+export async function terminateCollaborator360(
+  tenantId: string,
+  params: TerminateCollaborator360Params,
+  options?: HrModule360ServiceOptions & { actor?: Partial<HrAuditActor> | null }
+): Promise<HrCollaborator360> {
+  const tid = requireTenantId(tenantId);
+  const profileId = toCleanStringOrNull(params?.profileId);
+  if (!profileId) {
+    throw new Error('Identificador do colaborador (profileId) é obrigatório para o desligamento.');
+  }
+
+  const terminationDate =
+    toCleanStringOrNull(params?.terminationDate) ?? new Date().toISOString().slice(0, 10);
+
+  const client = await resolveSupabaseClient(options);
+  const [{ data: existingRows, error: findErr }, preOverview] = await Promise.all([
+    client.from('users_profiles').select('*').eq('tenant_id', tid).eq('id', profileId),
+    fetchHrModule360Overview(tid, null, { client })
+  ]);
+
+  if (findErr) {
+    throw new Error(`Falha ao localizar colaborador para desligamento: ${findErr.message}`);
+  }
+  const existingRow = Array.isArray(existingRows) && existingRows.length > 0 ? existingRows[0] : null;
+  if (!existingRow) {
+    throw new Error('Colaborador não encontrado nesta empresa.');
+  }
+
+  const beforeCollab = preOverview.collaborators.find((c) => c.id === profileId) ?? null;
+  const actor = await resolveCurrentHrActor(options?.actor, { client });
+  const nowIso = new Date().toISOString();
+
+  const modality = toCleanStringOrNull(params.terminationModality);
+  const reason = toCleanStringOrNull(params.terminationReason);
+  const notes = toCleanStringOrNull(params.terminationNotes);
+  const rehireEligible = params.rehireEligible !== undefined ? Boolean(params.rehireEligible) : true;
+
+  const updatePayload: Record<string, unknown> = {
+    is_active: false,
+    lifecycle_status: 'terminated',
+    archived_at: nowIso,
+    termination_date: terminationDate,
+    termination_modality: modality,
+    termination_reason: reason,
+    termination_notes: notes,
+    terminated_by_name: actor.name,
+    rehire_eligible: rehireEligible,
+    updated_at: nowIso
+  };
+
+  if (params.clearTotemPin === true) {
+    updatePayload.pin = null;
+  }
+
+  const { error: updErr } = await client
+    .from('users_profiles')
+    .update(updatePayload)
+    .eq('tenant_id', tid)
+    .eq('id', profileId);
+
+  if (updErr) {
+    throw new Error(`Falha ao registrar desligamento do colaborador: ${updErr.message}`);
+  }
+
+  const releasedSlotCodes: string[] = [];
+  if (params.releaseWorkforceSlotAsVacancy !== false) {
+    const { data: occSlots } = await client
+      .from('hr_workforce_slots')
+      .select('id,slot_code')
+      .eq('tenant_id', tid)
+      .eq('profile_id', profileId);
+
+    for (const s of Array.isArray(occSlots) ? occSlots : []) {
+      if (s?.slot_code) releasedSlotCodes.push(String(s.slot_code));
+      await client
+        .from('hr_workforce_slots')
+        .update({ profile_id: null, status: 'open_vacancy', updated_at: nowIso })
+        .eq('tenant_id', tid)
+        .eq('id', String(s.id));
+    }
+  }
+
+  if (params.removeFromActiveChecklists !== false) {
+    await removeCollaboratorFromActiveChecklists(client, tid, profileId, true);
+  }
+
+  const [{ data: afterRows }, postOverview] = await Promise.all([
+    client.from('users_profiles').select('*').eq('tenant_id', tid).eq('id', profileId),
+    fetchHrModule360Overview(tid, null, { client })
+  ]);
+
+  const afterDbRow = Array.isArray(afterRows) && afterRows.length > 0 ? afterRows[0] : updatePayload;
+  const terminated = postOverview.collaborators.find((c) => c.id === profileId);
+  if (!terminated) {
+    throw new Error('Colaborador desligado, porém não localizado no arquivo 360º.');
+  }
+
+  const changedFields = computeCollaboratorFieldDiffs(beforeCollab, terminated);
+  const modalityLabel = modality ? TERMINATION_MODALITY_LABELS_PT[modality] ?? modality : null;
+  const slotSuffix =
+    releasedSlotCodes.length > 0
+      ? ` • Vaga #${releasedSlotCodes.join(', #')} liberada como Vaga Aberta`
+      : '';
+  const summary = `Desligou o colaborador "${terminated.name}" em ${terminationDate}${modalityLabel ? ` (${modalityLabel})` : ''}${reason ? ` — Motivo: ${reason}` : ''}${slotSuffix}`;
+
+  await writeHrCollaboratorAuditLog({
+    client,
+    tenantId: tid,
+    targetCollaboratorId: profileId,
+    targetCollaboratorName: terminated.name,
+    action: 'terminate',
+    actor,
+    summary,
+    reason: reason ?? modalityLabel,
+    changedFields,
+    beforeSnapshot: beforeCollab ? (beforeCollab as unknown as Record<string, unknown>) : null,
+    afterSnapshot: terminated as unknown as Record<string, unknown>,
+    beforeDbRow: existingRow,
+    afterDbRow,
+    metadata: {
+      terminationDate,
+      terminationModality: modality,
+      rehireEligible,
+      releasedSlotCodes,
+      removedFromActiveChecklists: params.removeFromActiveChecklists !== false,
+      clearedTotemPin: Boolean(params.clearTotemPin)
+    }
+  });
+
+  return terminated;
+}
+
+export async function reactivateCollaborator360(
+  tenantId: string,
+  params: ReactivateCollaborator360Params,
+  options?: HrModule360ServiceOptions & { actor?: Partial<HrAuditActor> | null }
+): Promise<HrCollaborator360> {
+  const tid = requireTenantId(tenantId);
+  const profileId = toCleanStringOrNull(params?.profileId);
+  if (!profileId) {
+    throw new Error('Identificador do colaborador (profileId) é obrigatório para reativação.');
+  }
+
+  const client = await resolveSupabaseClient(options);
+  const [{ data: existingRows, error: findErr }, preOverview] = await Promise.all([
+    client.from('users_profiles').select('*').eq('tenant_id', tid).eq('id', profileId),
+    fetchHrModule360Overview(tid, null, { client })
+  ]);
+
+  if (findErr) {
+    throw new Error(`Falha ao localizar colaborador para reativação: ${findErr.message}`);
+  }
+  const existingRow = Array.isArray(existingRows) && existingRows.length > 0 ? existingRows[0] : null;
+  if (!existingRow) {
+    throw new Error('Colaborador não encontrado nesta empresa.');
+  }
+
+  const beforeCollab = preOverview.collaborators.find((c) => c.id === profileId) ?? null;
+  const actor = await resolveCurrentHrActor(options?.actor, { client });
+  const nowIso = new Date().toISOString();
+
+  const nextLifecycle: HrLifecycleStatus =
+    params.lifecycleStatus &&
+    VALID_LIFECYCLE_STATUSES.has(params.lifecycleStatus) &&
+    params.lifecycleStatus !== 'terminated'
+      ? params.lifecycleStatus
+      : 'active';
+
+  const updatePayload: Record<string, unknown> = {
+    is_active: true,
+    lifecycle_status: nextLifecycle,
+    archived_at: null,
+    termination_date: null,
+    termination_modality: null,
+    termination_reason: null,
+    termination_notes: null,
+    terminated_by_name: null,
+    updated_at: nowIso
+  };
+
+  if (params.hireDate !== undefined && toCleanStringOrNull(params.hireDate)) {
+    updatePayload.hire_date = toCleanStringOrNull(params.hireDate);
+  }
+  if (params.cargoId !== undefined) {
+    updatePayload.cargo_id = toCleanStringOrNull(params.cargoId);
+  }
+  if (!toCleanStringOrNull(existingRow.pin)) {
+    updatePayload.pin = await generateUniqueCollaboratorPin(client);
+  }
+
+  const { error: updErr } = await client
+    .from('users_profiles')
+    .update(updatePayload)
+    .eq('tenant_id', tid)
+    .eq('id', profileId);
+
+  if (updErr) {
+    throw new Error(`Falha ao reativar colaborador: ${updErr.message}`);
+  }
+
+  const cleanSectorId = toCleanStringOrNull(params.sectorId);
+  if (cleanSectorId) {
+    const { data: existingSecPerm } = await client
+      .from('user_sector_permissions')
+      .select('user_id,sector_id')
+      .eq('user_id', profileId)
+      .eq('sector_id', cleanSectorId);
+    if (!Array.isArray(existingSecPerm) || existingSecPerm.length === 0) {
+      await client
+        .from('user_sector_permissions')
+        .insert({ user_id: profileId, sector_id: cleanSectorId });
+    }
+  }
+
+  const targetSlotId = toCleanStringOrNull(params.targetSlotId);
+  if (targetSlotId) {
+    const slotPatch: Record<string, unknown> = {
+      profile_id: profileId,
+      status: 'hired',
+      updated_at: nowIso
+    };
+    if (params.cargoId) slotPatch.cargo_id = toCleanStringOrNull(params.cargoId);
+    if (cleanSectorId) slotPatch.sector_id = cleanSectorId;
+    await client
+      .from('hr_workforce_slots')
+      .update(slotPatch)
+      .eq('tenant_id', tid)
+      .eq('id', targetSlotId);
+  }
+
+  const [{ data: afterRows }, postOverview] = await Promise.all([
+    client.from('users_profiles').select('*').eq('tenant_id', tid).eq('id', profileId),
+    fetchHrModule360Overview(tid, null, { client })
+  ]);
+
+  const afterDbRow = Array.isArray(afterRows) && afterRows.length > 0 ? afterRows[0] : updatePayload;
+  const reactivated = postOverview.collaborators.find((c) => c.id === profileId);
+  if (!reactivated) {
+    throw new Error('Colaborador reativado, porém não localizado na releitura 360º.');
+  }
+
+  const changedFields = computeCollaboratorFieldDiffs(beforeCollab, reactivated);
+  const summary = `Reativou o colaborador "${reactivated.name}" no quadro ativo${reactivated.slotCode ? ` (Vaga #${reactivated.slotCode})` : ''}`;
+
+  await writeHrCollaboratorAuditLog({
+    client,
+    tenantId: tid,
+    targetCollaboratorId: profileId,
+    targetCollaboratorName: reactivated.name,
+    action: 'reactivate',
+    actor,
+    summary,
+    reason: toCleanStringOrNull(params.reason),
+    changedFields,
+    beforeSnapshot: beforeCollab ? (beforeCollab as unknown as Record<string, unknown>) : null,
+    afterSnapshot: reactivated as unknown as Record<string, unknown>,
+    beforeDbRow: existingRow,
+    afterDbRow
+  });
+
+  return reactivated;
+}
+
+export async function deleteCollaborator360(
+  tenantId: string,
+  params: DeleteCollaborator360Params,
+  options?: HrModule360ServiceOptions & { actor?: Partial<HrAuditActor> | null }
+): Promise<DeleteCollaborator360Result> {
+  const tid = requireTenantId(tenantId);
+  const profileId = toCleanStringOrNull(params?.profileId);
+  if (!profileId) {
+    throw new Error('Identificador do colaborador (profileId) é obrigatório para exclusão.');
+  }
+
+  const cleanReason = String(params?.reason ?? '').trim();
+  if (!cleanReason) {
+    throw new Error(
+      'Informe obrigatoriamente o motivo da exclusão permanente para registro no log de auditoria.'
+    );
+  }
+
+  const client = await resolveSupabaseClient(options);
+  const [
+    { data: existingRows, error: findErr },
+    preOverview,
+    payrollEntriesRes,
+    vacationsRes,
+    termSimRes,
+    attendanceRes
+  ] = await Promise.all([
+    client.from('users_profiles').select('*').eq('tenant_id', tid).eq('id', profileId),
+    fetchHrModule360Overview(tid, null, { client }),
+    client.from('hr_payroll_entries').select('*').eq('tenant_id', tid).eq('profile_id', profileId),
+    client.from('hr_vacations').select('*').eq('tenant_id', tid).eq('profile_id', profileId),
+    client
+      .from('hr_termination_simulations')
+      .select('*')
+      .eq('tenant_id', tid)
+      .eq('profile_id', profileId),
+    client.from('hr_attendance_events').select('*').eq('tenant_id', tid).eq('profile_id', profileId)
+  ]);
+
+  if (findErr) {
+    throw new Error(`Falha ao verificar colaborador antes da exclusão: ${findErr.message}`);
+  }
+  const existingRow = Array.isArray(existingRows) && existingRows.length > 0 ? existingRows[0] : null;
+  if (!existingRow) {
+    throw new Error('Colaborador não encontrado nesta empresa.');
+  }
+
+  const beforeCollab = preOverview.collaborators.find((c) => c.id === profileId) ?? null;
+  const collabName =
+    beforeCollab?.name ?? (String(existingRow.name ?? 'Colaborador').trim() || 'Colaborador');
+  const actor = await resolveCurrentHrActor(options?.actor, { client });
+  const nowIso = new Date().toISOString();
+
+  const payrollRows = Array.isArray(payrollEntriesRes?.data) ? payrollEntriesRes.data : [];
+  const vacationRows = Array.isArray(vacationsRes?.data) ? vacationsRes.data : [];
+  const termSimRows = Array.isArray(termSimRes?.data) ? termSimRes.data : [];
+  const attendanceRows = Array.isArray(attendanceRes?.data) ? attendanceRes.data : [];
+
+  const beforeSnapshot: Record<string, unknown> = {
+    ...(beforeCollab ? (beforeCollab as unknown as Record<string, unknown>) : {}),
+    id: profileId,
+    tenantId: tid,
+    name: collabName,
+    rawProfile: existingRow,
+    deletedAt: nowIso,
+    deletedBy: actor.name,
+    deleteReason: cleanReason,
+    historicalCounts: {
+      payrollEntries: payrollRows.length,
+      vacations: vacationRows.length,
+      terminationSimulations: termSimRows.length,
+      attendanceEvents: attendanceRows.length
+    },
+    preservedHistory: {
+      payrollEntries: payrollRows,
+      vacations: vacationRows,
+      terminationSimulations: termSimRows,
+      attendanceEvents: attendanceRows
+    }
+  };
+
+  // Preserve original_profile_id on payroll entries & TRCT simulations before unlinking
+  for (const pe of payrollRows) {
+    const nextMeta = { ...toPlainObject(pe.metadata), original_profile_id: profileId };
+    await client
+      .from('hr_payroll_entries')
+      .update({ profile_id: null, metadata: nextMeta, updated_at: nowIso })
+      .eq('tenant_id', tid)
+      .eq('id', String(pe.id));
+  }
+  for (const ts of termSimRows) {
+    const nextBreakdown = { ...toPlainObject(ts.breakdown), profileId };
+    await client
+      .from('hr_termination_simulations')
+      .update({ profile_id: null, breakdown: nextBreakdown, updated_at: nowIso })
+      .eq('tenant_id', tid)
+      .eq('id', String(ts.id));
+  }
+
+  // Release / unlink any occupied 5x2 Workforce Slots
+  const releasedSlotIds: string[] = [];
+  const { data: occSlots } = await client
+    .from('hr_workforce_slots')
+    .select('id,slot_code')
+    .eq('tenant_id', tid)
+    .eq('profile_id', profileId);
+
+  for (const s of Array.isArray(occSlots) ? occSlots : []) {
+    releasedSlotIds.push(String(s.id));
+    await client
+      .from('hr_workforce_slots')
+      .update({
+        profile_id: null,
+        ...(params.releaseWorkforceSlotAsVacancy !== false ? { status: 'open_vacancy' } : {}),
+        updated_at: nowIso
+      })
+      .eq('tenant_id', tid)
+      .eq('id', String(s.id));
+  }
+
+  // Clean checklists.responsible_ids, unit permissions, sector permissions & nullable alert FKs
+  await removeCollaboratorFromActiveChecklists(client, tid, profileId, false);
+  await client.from('user_unit_permissions').delete().eq('user_id', profileId);
+  await client.from('user_sector_permissions').delete().eq('user_id', profileId);
+
+  try {
+    await client.from('alerts').update({ user_id: null }).eq('user_id', profileId);
+    await client.from('alerts').update({ resolved_by: null }).eq('resolved_by', profileId);
+  } catch {
+    // Best-effort cleanup for optional alerts table
+  }
+
+  // Permanently delete ONLY `users_profiles` row (NEVER deletes `tenant_users` admin logins!)
+  const { error: delErr } = await client
+    .from('users_profiles')
+    .delete()
+    .eq('tenant_id', tid)
+    .eq('id', profileId);
+
+  if (delErr) {
+    throw new Error(
+      `Não foi possível excluir permanentemente "${collabName}" pois há registros operacionais históricos vinculados (${delErr.message}). Utilize "Desligar Colaborador" para arquivá-lo em Desligados preservando o histórico.`
+    );
+  }
+
+  const summary = `Excluiu permanentemente o colaborador "${collabName}" — Motivo: ${cleanReason}`;
+  const auditLog = await writeHrCollaboratorAuditLog({
+    client,
+    tenantId: tid,
+    targetCollaboratorId: profileId,
+    targetCollaboratorName: collabName,
+    action: 'delete',
+    actor,
+    summary,
+    reason: cleanReason,
+    changedFields: computeCollaboratorFieldDiffs(beforeCollab ?? existingRow, null),
+    beforeSnapshot,
+    afterSnapshot: null,
+    beforeDbRow: existingRow,
+    afterDbRow: null,
+    metadata: {
+      releasedSlotIds,
+      historicalCounts: beforeSnapshot.historicalCounts
+    }
+  });
+
+  return {
+    ok: true,
+    deletedProfileId: profileId,
+    targetCollaboratorName: collabName,
+    releasedSlotIds,
+    auditLog
+  };
+}
+
+export async function fetchHrAuditLogs(
+  tenantId: string,
+  filters?: FetchHrAuditLogsFilters,
+  options?: HrModule360ServiceOptions
+): Promise<HrAuditLogRecord[]> {
+  const tid = requireTenantId(tenantId);
+  const client = await resolveSupabaseClient(options);
+
+  let query = client.from('hr_audit_logs').select('*').eq('tenant_id', tid);
+
+  const targetId = toCleanStringOrNull(filters?.targetCollaboratorId);
+  if (targetId) {
+    query = query.eq('target_collaborator_id', targetId);
+  }
+
+  const actionFilter = toCleanStringOrNull(filters?.action);
+  if (actionFilter && actionFilter !== 'all') {
+    query = query.eq('action', actionFilter);
+  }
+
+  query = query.order('created_at', { ascending: false });
+
+  const requestedLimit =
+    filters?.limit && Number(filters.limit) > 0 ? Math.trunc(Number(filters.limit)) : 100;
+  const searchRaw = toCleanStringOrNull(filters?.search);
+  const fetchCap = searchRaw ? Math.max(requestedLimit * 4, 300) : requestedLimit;
+
+  if (typeof query.limit === 'function') {
+    query = query.limit(fetchCap);
+  }
+
+  const { data, error } = await query;
+  if (error) {
+    throw new Error(`Falha ao carregar trilha de auditoria do RH: ${error.message}`);
+  }
+
+  let mapped = (Array.isArray(data) ? data : []).map(mapHrAuditLogRow);
+
+  if (searchRaw) {
+    const needle = searchRaw
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    mapped = mapped.filter((item) => {
+      const hay = [
+        item.targetCollaboratorName,
+        item.actorName,
+        item.actorEmail ?? '',
+        item.summary,
+        item.reason ?? '',
+        item.action,
+        ...item.changedFields.map((f) => `${f.label} ${String(f.before ?? '')} ${String(f.after ?? '')}`)
+      ]
+        .join(' ')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+      return hay.includes(needle);
+    });
+  }
+
+  return mapped.slice(0, requestedLimit);
+}
+
+export async function fetchCollaboratorHistoricalDossier(
+  tenantId: string,
+  profileId: string,
+  options?: HrModule360ServiceOptions
+): Promise<HrCollaboratorHistoricalDossier> {
+  const tid = requireTenantId(tenantId);
+  const pid = toCleanStringOrNull(profileId);
+  if (!pid) {
+    throw new Error('Identificador do colaborador é obrigatório para carregar o dossiê histórico.');
+  }
+
+  const client = await resolveSupabaseClient(options);
+
+  const [overview, auditLogs, payrollRes, vacationsRes, termSimRes, attendanceRes] =
+    await Promise.all([
+      fetchHrModule360Overview(tid, null, { client }),
+      fetchHrAuditLogs(tid, { targetCollaboratorId: pid, limit: 250 }, { client }),
+      client
+        .from('hr_payroll_entries')
+        .select('*')
+        .eq('tenant_id', tid)
+        .order('competence', { ascending: false }),
+      client
+        .from('hr_vacations')
+        .select('*')
+        .eq('tenant_id', tid)
+        .eq('profile_id', pid)
+        .order('acquisitive_start', { ascending: false }),
+      client
+        .from('hr_termination_simulations')
+        .select('*')
+        .eq('tenant_id', tid)
+        .order('created_at', { ascending: false }),
+      client
+        .from('hr_attendance_events')
+        .select('*')
+        .eq('tenant_id', tid)
+        .eq('profile_id', pid)
+        .order('work_date', { ascending: false })
+    ]);
+
+  const collaborator = overview.collaborators.find((c) => c.id === pid) ?? null;
+
+  const deleteAudit =
+    auditLogs.find((l) => l.action === 'delete' && l.beforeSnapshot) ??
+    (!collaborator ? auditLogs.find((l) => l.beforeSnapshot) ?? null : null);
+  const deletedSnapshot = !collaborator ? deleteAudit?.beforeSnapshot ?? null : null;
+
+  const fallbackName =
+    collaborator?.name ??
+    toCleanStringOrNull((deletedSnapshot as any)?.name) ??
+    deleteAudit?.targetCollaboratorName ??
+    null;
+  const profileNamesById = new Map<string, string>();
+  if (fallbackName) profileNamesById.set(pid, fallbackName);
+
+  const preservedHistory = toPlainObject((deletedSnapshot as any)?.preservedHistory);
+
+  // Merge live payroll entries (`profile_id === pid` or `metadata.original_profile_id === pid`) + preserved snapshot rows
+  const livePayrollRows = (Array.isArray(payrollRes?.data) ? payrollRes.data : []).filter(
+    (r: any) =>
+      String(r?.profile_id ?? '') === pid ||
+      String(r?.metadata?.original_profile_id ?? '') === pid
+  );
+  const snapPayrollRows = Array.isArray(preservedHistory.payrollEntries)
+    ? preservedHistory.payrollEntries
+    : [];
+  const payrollSeen = new Set<string>();
+  const payrollEntries: HrPayrollEntry[] = [];
+  for (const r of [...livePayrollRows, ...snapPayrollRows]) {
+    const key = String(r?.id ?? `${r?.competence}-${r?.collaborator_name}`);
+    if (payrollSeen.has(key)) continue;
+    payrollSeen.add(key);
+    payrollEntries.push(mapPayrollEntryRow(r));
+  }
+
+  const liveVacRows = Array.isArray(vacationsRes?.data) ? vacationsRes.data : [];
+  const snapVacRows = Array.isArray(preservedHistory.vacations) ? preservedHistory.vacations : [];
+  const vacSeen = new Set<string>();
+  const vacations: HrVacationRecord[] = [];
+  for (const r of [...liveVacRows, ...snapVacRows]) {
+    const key = String(r?.id ?? `${r?.acquisitive_start}-${r?.split_installment}`);
+    if (vacSeen.has(key)) continue;
+    vacSeen.add(key);
+    vacations.push(mapVacationRow(r, profileNamesById));
+  }
+
+  const liveSimRows = (Array.isArray(termSimRes?.data) ? termSimRes.data : []).filter(
+    (r: any) =>
+      String(r?.profile_id ?? '') === pid || String(r?.breakdown?.profileId ?? '') === pid
+  );
+  const snapSimRows = Array.isArray(preservedHistory.terminationSimulations)
+    ? preservedHistory.terminationSimulations
+    : [];
+  const simSeen = new Set<string>();
+  const terminationSimulations: HrTerminationSimulationRecord[] = [];
+  for (const r of [...liveSimRows, ...snapSimRows]) {
+    const key = String(r?.id ?? `${r?.termination_date}-${r?.modality}`);
+    if (simSeen.has(key)) continue;
+    simSeen.add(key);
+    terminationSimulations.push(mapTerminationSimulationRow(r));
+  }
+
+  const liveAttRows = Array.isArray(attendanceRes?.data) ? attendanceRes.data : [];
+  const snapAttRows = Array.isArray(preservedHistory.attendanceEvents)
+    ? preservedHistory.attendanceEvents
+    : [];
+  const attSeen = new Set<string>();
+  const attendanceEvents: HrAttendanceEvent[] = [];
+  for (const r of [...liveAttRows, ...snapAttRows]) {
+    const key = String(r?.id ?? `${r?.work_date}-${r?.event_type}`);
+    if (attSeen.has(key)) continue;
+    attSeen.add(key);
+    attendanceEvents.push(mapAttendanceEventRow(r, profileNamesById));
+  }
+
+  return {
+    collaborator,
+    deletedSnapshot,
+    auditLogs,
+    payrollEntries,
+    vacations,
+    terminationSimulations,
+    attendanceEvents
+  };
 }
 
 // ============================================================================
@@ -1652,9 +3838,12 @@ export async function upsertEstablishmentContextSettings(
     legislation_regime: nextRegime,
     legislation_regime_year:
       patch.legislationRegimeYear !== undefined
-        ? toIntNumber(patch.legislationRegimeYear, preset.year || 2026)
+        ? toIntNumber(
+            patch.legislationRegimeYear,
+            (preset as { year?: number }).year || 2026
+          )
         : regimeChanged
-          ? preset.year || 2026
+          ? (preset as { year?: number }).year || 2026
           : current.legislationRegimeYear,
     legal_weekly_hours: nextWeeklyHours,
     legal_daily_minutes: nextDailyMinutes,

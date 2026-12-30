@@ -25,7 +25,8 @@ import {
   Search,
   X,
   Menu,
-  Edit3
+  Edit3,
+  Users
 } from 'lucide-react';
 import { useChatStore } from '../../store/chatStore';
 import { RhModuleHeaderNav } from '../../components/rh/RhModuleHeaderNav';
@@ -239,6 +240,10 @@ function maskCpf(raw: string | null | undefined): string {
   return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9)}`;
 }
 
+function isTerminatedCollaborator(c: HrCollaborator360): boolean {
+  return c.lifecycleStatus === 'terminated' || c.isActive === false;
+}
+
 export default function RhTimeclockPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -265,6 +270,7 @@ export default function RhTimeclockPage() {
   const [loading, setLoading] = useState<boolean>(true);
   const [savingEvent, setSavingEvent] = useState<boolean>(false);
   const [savingConfig, setSavingConfig] = useState<boolean>(false);
+  const [showTerminated, setShowTerminated] = useState<boolean>(false);
   const [toast, setToast] = useState<ToastBanner | null>(null);
 
   // =========================================================================
@@ -329,12 +335,48 @@ export default function RhTimeclockPage() {
     );
   }, [overview?.readiness]);
 
-  const activeCollaborators = useMemo<HrCollaborator360[]>(() => {
-    if (!overview?.collaborators) return [];
-    return overview.collaborators.filter(
-      (c) => c.isActive !== false && c.lifecycleStatus !== 'terminated'
-    );
-  }, [overview?.collaborators]);
+  const allCollaborators = useMemo<HrCollaborator360[]>(
+    () => overview?.collaborators || [],
+    [overview?.collaborators]
+  );
+
+  const collaboratorsById = useMemo(() => {
+    const map = new Map<string, HrCollaborator360>();
+    for (const c of allCollaborators) map.set(c.id, c);
+    return map;
+  }, [allCollaborators]);
+
+  const activeCollaborators = useMemo<HrCollaborator360[]>(
+    () => allCollaborators.filter((c) => !isTerminatedCollaborator(c)),
+    [allCollaborators]
+  );
+
+  const terminatedCollaborators = useMemo<HrCollaborator360[]>(
+    () => allCollaborators.filter(isTerminatedCollaborator),
+    [allCollaborators]
+  );
+
+  const terminatedProfileIds = useMemo(
+    () => new Set(terminatedCollaborators.map((c) => c.id)),
+    [terminatedCollaborators]
+  );
+
+  const targetedTerminatedCollab = useMemo(
+    () =>
+      queryProfileId
+        ? terminatedCollaborators.find((c) => c.id === queryProfileId) || null
+        : null,
+    [queryProfileId, terminatedCollaborators]
+  );
+
+  const visibleCollaborators = useMemo<HrCollaborator360[]>(() => {
+    return allCollaborators.filter((c) => {
+      if (!isTerminatedCollaborator(c)) return true;
+      if (showTerminated) return true;
+      if (queryProfileId && c.id === queryProfileId) return true;
+      return false;
+    });
+  }, [allCollaborators, showTerminated, queryProfileId]);
 
   const hydrateConfigForm = useCallback((cfg: HrTimeclockConfig) => {
     setCfgProvider(cfg.provider || 'totem_pin');
@@ -408,13 +450,14 @@ export default function RhTimeclockPage() {
   }, [loadTimeclockData]);
 
   useEffect(() => {
-    if (!formProfileId && activeCollaborators.length > 0) {
+    if (!formProfileId && visibleCollaborators.length > 0) {
       const target =
-        (queryProfileId && activeCollaborators.find((c) => c.id === queryProfileId)) ||
-        activeCollaborators[0];
+        (queryProfileId && visibleCollaborators.find((c) => c.id === queryProfileId)) ||
+        activeCollaborators[0] ||
+        visibleCollaborators[0];
       if (target) setFormProfileId(target.id);
     }
-  }, [activeCollaborators, formProfileId, queryProfileId]);
+  }, [visibleCollaborators, activeCollaborators, formProfileId, queryProfileId]);
 
   const selectedEventSpec = useMemo(
     () =>
@@ -426,7 +469,7 @@ export default function RhTimeclockPage() {
   // Legal impact simulation when recording an unjustified absence for formProfileId
   const unjustifiedImpactPreview = useMemo(() => {
     if (formEventType !== 'absence_unjustified' || !formProfileId) return null;
-    const collab = activeCollaborators.find((c) => c.id === formProfileId);
+    const collab = collaboratorsById.get(formProfileId);
     const existingCount = events.filter(
       (ev) =>
         ev.profileId === formProfileId &&
@@ -445,10 +488,19 @@ export default function RhTimeclockPage() {
       daysAfter,
       reducesVacationTier: daysAfter < daysBefore
     };
-  }, [formEventType, formProfileId, activeCollaborators, events, editingEventId]);
+  }, [formEventType, formProfileId, collaboratorsById, events, editingEventId]);
 
   const filteredEvents = useMemo(() => {
     return events.filter((ev) => {
+      if (
+        ev.profileId &&
+        terminatedProfileIds.has(ev.profileId) &&
+        !showTerminated &&
+        !(queryProfileId && ev.profileId === queryProfileId) &&
+        filterProfileId !== ev.profileId
+      ) {
+        return false;
+      }
       if (filterProfileId !== 'all' && ev.profileId !== filterProfileId) {
         return false;
       }
@@ -460,13 +512,28 @@ export default function RhTimeclockPage() {
       if (filterEndDate && d > filterEndDate) return false;
       return true;
     });
-  }, [events, filterProfileId, filterEventType, filterStartDate, filterEndDate]);
+  }, [
+    events,
+    terminatedProfileIds,
+    showTerminated,
+    queryProfileId,
+    filterProfileId,
+    filterEventType,
+    filterStartDate,
+    filterEndDate
+  ]);
 
   const eventSummaryCounts = useMemo(() => {
+    const kpiEvents =
+      showTerminated || filterProfileId !== 'all'
+        ? filteredEvents
+        : filteredEvents.filter(
+            (ev) => !ev.profileId || !terminatedProfileIds.has(ev.profileId)
+          );
     let unjustified = 0;
     let medicalAndJustified = 0;
     let adjustmentsAndPunches = 0;
-    for (const ev of filteredEvents) {
+    for (const ev of kpiEvents) {
       if (ev.status === 'rejected') continue;
       if (ev.eventType === 'absence_unjustified') unjustified += 1;
       else if (
@@ -479,17 +546,17 @@ export default function RhTimeclockPage() {
       }
     }
     return {
-      total: filteredEvents.length,
+      total: kpiEvents.length,
       unjustified,
       medicalAndJustified,
       adjustmentsAndPunches
     };
-  }, [filteredEvents]);
+  }, [filteredEvents, showTerminated, filterProfileId, terminatedProfileIds]);
 
   // Collaborator Timeclock Identifier Readiness
   const collaboratorReadinessRows = useMemo(() => {
     const q = readinessSearch.trim().toLowerCase();
-    return activeCollaborators
+    return visibleCollaborators
       .filter((c) => {
         if (!q) return true;
         return `${c.name} ${c.cargoName || c.role || ''} ${c.pisPasep || ''} ${c.timeclockEmployeeId || ''}`
@@ -514,6 +581,7 @@ export default function RhTimeclockPage() {
 
         return {
           collaborator: c,
+          isTerminated: isTerminatedCollaborator(c),
           hasCpf,
           hasPis,
           hasTimeclockId,
@@ -522,11 +590,19 @@ export default function RhTimeclockPage() {
           isReady
         };
       });
-  }, [activeCollaborators, readinessSearch, cfgProvider]);
+  }, [visibleCollaborators, readinessSearch, cfgProvider]);
+
+  const readinessKpiPool = useMemo(
+    () =>
+      showTerminated
+        ? collaboratorReadinessRows
+        : collaboratorReadinessRows.filter((r) => !r.isTerminated),
+    [collaboratorReadinessRows, showTerminated]
+  );
 
   const mappedIdentifiersCount = useMemo(
-    () => collaboratorReadinessRows.filter((r) => r.isReadyForAfdOrApi).length,
-    [collaboratorReadinessRows]
+    () => readinessKpiPool.filter((r) => r.isReadyForAfdOrApi).length,
+    [readinessKpiPool]
   );
 
   const resetEventForm = () => {
@@ -554,7 +630,7 @@ export default function RhTimeclockPage() {
 
     setSavingEvent(true);
     try {
-      const collab = activeCollaborators.find((c) => c.id === formProfileId);
+      const collab = collaboratorsById.get(formProfileId);
       const punchedAtIso =
         selectedEventSpec.needsClockTime && formClockTime
           ? new Date(`${formWorkDate}T${formClockTime}:00`).toISOString()
@@ -749,6 +825,36 @@ export default function RhTimeclockPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setShowTerminated((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border transition ${
+                showTerminated
+                  ? 'bg-amber-500/15 border-amber-500/50 text-amber-700 dark:text-amber-300 shadow-sm'
+                  : 'bg-slate-50 dark:bg-[#182229] border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-amber-500/40'
+              }`}
+              title="Exibir ou ocultar colaboradores desligados nas tabelas, seletores e histórico"
+            >
+              <Users
+                size={14}
+                className={showTerminated ? 'text-amber-500' : 'text-slate-400'}
+              />
+              <span>
+                Mostrar Desligados / Histórico ({terminatedCollaborators.length})
+              </span>
+              {showTerminated && (
+                <span className="px-1.5 py-0.5 rounded-md bg-amber-500/20 text-[10px] font-extrabold">
+                  Ativo
+                </span>
+              )}
+            </button>
+
+            {!showTerminated && targetedTerminatedCollab && (
+              <span className="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                Dossiê Histórico: {targetedTerminatedCollab.name} (Desligado)
+              </span>
+            )}
+
             {overview?.units && overview.units.length > 1 && (
               <select
                 value={selectedUnitId || ''}
@@ -852,10 +958,11 @@ export default function RhTimeclockPage() {
                   className="w-full px-3 py-2 rounded-xl text-xs font-bold bg-white dark:bg-[#111b21] border border-slate-200 dark:border-white/10"
                 >
                   <option value="">Selecione o colaborador...</option>
-                  {activeCollaborators.map((c) => (
+                  {visibleCollaborators.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name} {c.cargoName ? `(${c.cargoName})` : ''}{' '}
                       {c.slotCode ? `• Posto #${c.slotCode}` : ''}
+                      {isTerminatedCollaborator(c) ? ' [Desligado]' : ''}
                     </option>
                   ))}
                 </select>
@@ -1030,9 +1137,10 @@ export default function RhTimeclockPage() {
                   className="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-50 dark:bg-[#182229] border border-slate-200 dark:border-white/10"
                 >
                   <option value="all">Todos os Colaboradores</option>
-                  {activeCollaborators.map((c) => (
+                  {visibleCollaborators.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name}
+                      {isTerminatedCollaborator(c) ? ' [Desligado]' : ''}
                     </option>
                   ))}
                 </select>
@@ -1093,10 +1201,16 @@ export default function RhTimeclockPage() {
                         const spec =
                           EVENT_TYPE_OPTIONS.find((o) => o.value === ev.eventType) ||
                           EVENT_TYPE_OPTIONS[0];
+                        const evCollab = ev.profileId
+                          ? collaboratorsById.get(ev.profileId)
+                          : undefined;
                         const collabName =
                           ev.collaboratorName ||
-                          activeCollaborators.find((c) => c.id === ev.profileId)?.name ||
+                          evCollab?.name ||
                           'Colaborador';
+                        const isEvTerminated = Boolean(
+                          evCollab && isTerminatedCollaborator(evCollab)
+                        );
                         const timeLabel = formatClockTimeFromIso(ev.punchedAt);
 
                         return (
@@ -1113,7 +1227,16 @@ export default function RhTimeclockPage() {
                               )}
                             </td>
 
-                            <td className="py-3 px-3.5 font-bold">{collabName}</td>
+                            <td className="py-3 px-3.5">
+                              <div className="flex flex-wrap items-center gap-1.5 font-bold">
+                                <span>{collabName}</span>
+                                {isEvTerminated && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30">
+                                    Desligado
+                                  </span>
+                                )}
+                              </div>
+                            </td>
 
                             <td className="py-3 px-3.5">
                               <span
@@ -1432,7 +1555,9 @@ export default function RhTimeclockPage() {
                     Prontidão de Identificadores de Ponto por Colaborador (PIS / Matrícula / ID Ponto)
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {mappedIdentifiersCount} de {activeCollaborators.length} colaborador(es) já possuem PIS/PASEP ou ID de Ponto mapeado para conciliação automática AFD/API.
+                    {mappedIdentifiersCount} de{' '}
+                    {showTerminated ? visibleCollaborators.length : activeCollaborators.length}{' '}
+                    colaborador(es) já possuem PIS/PASEP ou ID de Ponto mapeado para conciliação automática AFD/API.
                   </p>
                 </div>
 
@@ -1482,7 +1607,14 @@ export default function RhTimeclockPage() {
                             className="hover:bg-slate-50/80 dark:hover:bg-white/[0.02]"
                           >
                             <td className="py-2.5 px-3.5">
-                              <div className="font-bold">{c.name}</div>
+                              <div className="flex flex-wrap items-center gap-1.5 font-bold">
+                                <span>{c.name}</span>
+                                {row.isTerminated && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30">
+                                    Desligado
+                                  </span>
+                                )}
+                              </div>
                               <div className="text-[11px] text-slate-500 dark:text-slate-400">
                                 {c.cargoName || c.role || 'Colaborador'}
                                 {c.slotCode ? ` • Posto #${c.slotCode}` : ''}

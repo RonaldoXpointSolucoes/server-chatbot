@@ -712,6 +712,138 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.1.3',
+    date: '30/12/2026',
+    summary:
+      'Edição Completa 360º do Colaborador (5 Abas, CEP Automático, Novo Cargo Rápido, Escala 5x2, PIN & Checklists), Fluxo Guiado de Desligamento com Arquivo Histórico 360º & Exclusão Segura com Trilha Imutável de Auditoria (v9.1.3)',
+    notes: [
+      {
+        id: 'v9-1-3-full-collaborator-360-editing-5-tabs-cep-cargo-slot-pin-checklists',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Edição Completa 360º do Colaborador (5 Abas + CEP Automático, Novo Cargo Rápido, Escala 5x2, PIN & Checklists)',
+        description:
+          'A Ficha 360º do Colaborador (/rh/colaboradores) agora permite editar 100% da vida funcional em 5 abas organizadas: (1) Dados Pessoais, Documentos, Endereço completo com busca automática de CEP (ViaCEP) e Contato de Emergência; (2) Contrato, Cargo (com criação inline "+ Novo Cargo Rápido"), Setores/Unidades e alocação direta em Posto da Escala 5x2 (manter, vincular vaga existente, criar novo posto ou liberar vaga); (3) Salário, Benefícios (VT/VR/VA/Saúde), PIX e Dados Bancários completos; (4) Ecossistema (gerar/alterar/limpar PIN do Totem PWA, vincular Checklists Operacionais e códigos eSocial/Contabilidade/Ponto); e (5) Histórico & Auditoria individual campo a campo.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Menu Lateral ➔ RH & Gestão de Pessoas ➔ Colaboradores (360º) (/rh/colaboradores)',
+          purpose:
+            'Permitir que o gestor ou RH atualize qualquer dado cadastral, contratual, salarial, posto de escala 5x2, PIN do Totem ou checklist operacional em um único painel unificado, com preenchimento inteligente de CEP e registro automático de antes/depois.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ RH & Gestão de Pessoas ➔ Colaboradores (360º) (/rh/colaboradores)',
+            '2. Clique em qualquer card/linha de colaborador (ou no botão "Editar Ficha 360º" / "Novo Colaborador 360º")',
+            '3. Navegue pelas 5 abas da Ficha 360º (Dados Pessoais, Contrato & Escala 5x2, Salário/PIX/Banco, Ecossistema/PIN/Checklists e Histórico) e clique em "Salvar Ficha 360º"'
+          ],
+          howToTest: [
+            '1. Acesse Colaboradores (360º) (/rh/colaboradores) e clique em um colaborador para abrir a Ficha 360º.',
+            '2. Na Aba 1, digite um CEP válido para preencher rua/bairro/cidade/UF automaticamente; na Aba 2, teste o botão "+ Novo Cargo Rápido" ou a vinculação a um Posto da Escala 5x2.',
+            '3. Na Aba 4, gere ou personalize o PIN do Totem e marque os Checklists Operacionais; salve e confira a alteração registrada na Aba 5 (Histórico & Auditoria).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Colaboradores (360º) (/rh/colaboradores) ➔ Card do Colaborador & Gaveta 5 Abas',
+            contextElements: ['📜 Logs de Alterações & Exclusões', '🗂️ Desligados / Histórico', 'Novo Colaborador 360º'],
+            targetButtonLabel: '✏️ Editar Ficha 360º (5 Abas) 👆 Clique Aqui',
+            targetButtonPosition:
+              'Botão de edição em qualquer card/linha de colaborador ou "+ Novo Colaborador 360º" no canto superior direito',
+            visualPreviewVariant: 'chat-header-modify'
+          },
+          quickAction: {
+            label: 'Abrir Colaboradores (360º)',
+            route: '/rh/colaboradores'
+          }
+        }
+      },
+      {
+        id: 'v9-1-3-guided-termination-auto-hide-and-historical-360-dossier',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Fluxo Guiado de Desligamento, Ocultação Automática nos Filtros & Dossiê Histórico 360º Futuro',
+        description:
+          'Novo assistente guiado de Desligamento / Inativação que registra data, modalidade trabalhista (Sem Justa Causa, Pedido de Demissão, Acordo Art. 484-A, Término de Experiência, Justa Causa, etc.), cumprimento de aviso prévio, elegibilidade para readmissão, liberação automática da vaga na Escala 5x2, revogação imediata do PIN do Totem e bloqueio de acesso ativo. Colaboradores desligados saem automaticamente das listagens operacionais ativas e passam a viver na visão dedicada "🗂️ Desligados / Histórico", com Dossiê Histórico 360º completo (holerites passados, férias, ponto, TRCT e auditoria preservados para consulta futura) e opção de Readmissão.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Colaboradores (360º) (/rh/colaboradores) ➔ Botão "🗂️ Desligados / Histórico"',
+          purpose:
+            'Manter o quadro ativo, escalas 5x2 e alertas operacionais 100% limpos de ex-colaboradores, sem perder um único centavo ou registro histórico de holerites, férias, batidas de ponto e rescisões para consultas trabalhistas ou contábeis futuras.',
+          whereToAccess: [
+            '1. Para desligar: Abra Colaboradores (360º) (/rh/colaboradores) ➔ clique em "Desligar" no card ou rodapé da Ficha 360º',
+            '2. Para consultar o arquivo: Na barra de filtros de Colaboradores (360º), clique no botão "🗂️ Desligados / Histórico"',
+            '3. No card do ex-colaborador, clique em "Abrir Dossiê Histórico 360º" para inspecionar contrato, holerites, férias, ponto, TRCT e logs'
+          ],
+          howToTest: [
+            '1. Em Colaboradores (360º) (/rh/colaboradores), observe que a listagem padrão exibe apenas colaboradores em operação ativa.',
+            '2. Clique no botão "🗂️ Desligados / Histórico" na barra de filtros para alternar para o Arquivo Histórico de Ex-Colaboradores.',
+            '3. Clique em "Dossiê Histórico 360º" em qualquer ex-colaborador (ou teste o fluxo guiado de Desligamento e posterior Readmissão em um cadastro de teste).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Colaboradores (360º) (/rh/colaboradores) ➔ Barra de Filtros & Arquivo Histórico',
+            contextElements: ['🔍 Buscar ativo', 'Todos os Setores', 'Ativos & Em Operação', 'Pendências de Cadastro'],
+            targetButtonLabel: '🗂️ Desligados / Histórico 👆 Clique Aqui',
+            targetButtonPosition:
+              'Barra de busca e filtros de Colaboradores (360º) (pílula dedicada à direita dos filtros ativos)',
+            visualPreviewVariant: 'chat-history-sync'
+          },
+          quickAction: {
+            label: 'Ver Quadro & Arquivo Histórico',
+            route: '/rh/colaboradores'
+          }
+        }
+      },
+      {
+        id: 'v9-1-3-safe-double-protected-delete-and-immutable-audit-trail',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Exclusão Segura com Dupla Proteção & Trilha Permanente de Auditoria (Quem Alterou ou Excluiu)',
+        description:
+          'Sistema de governança e proteção contra perda acidental de prontuários: quando o colaborador possui histórico trabalhista (holerites, férias, ponto ou TRCT), o modal bloqueia a exclusão destrutiva como opção primária e recomenda o Arquivamento/Desligamento Seguro; para cadastros duplicados ou de teste, exige justificativa obrigatória + digitação exata do nome para confirmar. Todas as criações, edições campo a campo (antes ➔ depois), alterações de PIN, desligamentos, readmissões e exclusões ficam gravados de forma imutável em hr_collaborator_audit_logs (com snapshot integral antes da exclusão) e acessíveis na gaveta "📜 Logs de Alterações & Exclusões".',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Colaboradores (360º) (/rh/colaboradores) ➔ "📜 Logs de Alterações & Exclusões"',
+          purpose:
+            'Garantir rastreabilidade total de governança sobre quem criou, alterou salários/dados/PIN, desligou ou excluiu qualquer colaborador, com horário exato, justificativa, valores anteriores/novos e snapshot completo mesmo após exclusão definitiva.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ RH & Gestão de Pessoas ➔ Colaboradores (360º) (/rh/colaboradores)',
+            '2. No cabeçalho superior direito da página, clique no botão roxo "📜 Logs de Alterações & Exclusões"',
+            '3. Filtre por tipo de evento (Criações, Edições, Desligamentos, Exclusões) ou busque pelo nome do colaborador ou do autor da ação'
+          ],
+          howToTest: [
+            '1. Acesse Colaboradores (360º) (/rh/colaboradores) e clique em "📜 Logs de Alterações & Exclusões" no topo direito.',
+            '2. Inspecione a linha do tempo detalhando autor (nome, e-mail e cargo), data/hora, resumo da ação e comparativo campo a campo (Antes ➔ Depois).',
+            '3. Clique no ícone de lixeira ("Excluir") em um cadastro para verificar o modal de Dupla Proteção (recomendação inteligente de Desligamento + exigência de motivo e confirmação por nome).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Colaboradores (360º) (/rh/colaboradores) ➔ Cabeçalho Superior Direito',
+            contextElements: ['🔄 Atualizar', '📊 Importar da Contabilidade', '➕ Novo Colaborador 360º'],
+            targetButtonLabel: '📜 Logs de Alterações & Exclusões 👆 Clique Aqui',
+            targetButtonPosition:
+              'Cabeçalho superior direito da tela Colaboradores (360º), ao lado de "Atualizar" e "Importar da Contabilidade"',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Colaboradores & Auditoria',
+            route: '/rh/colaboradores'
+          }
+        }
+      },
+      {
+        id: 'v9-1-3-improvements-operation-logs-ptbr-and-cross-module-terminated-toggle',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Espelhamento Legível em pt-BR nos Logs de Operação (/settings/logs) & Filtro "Mostrar Desligados / Histórico" em Folha, Férias/TRCT e Ponto',
+        description:
+          'Todos os eventos de auditoria do RH (criação, edição 360º, desligamento, readmissão e exclusão definitiva) agora são espelhados em linguagem natural em Português do Brasil na central geral de Logs de Operação (/settings/logs) com badges dedicadas por ação; além disso, as telas de Folha & Contabilidade (/rh/folha), Férias, 13º & Rescisão (/rh/provisoes) e Ponto & Frequência (/rh/ponto) agora ocultam desligados por padrão e contam com o botão rápido "Mostrar Desligados / Histórico" para auditoria retroativa sob demanda.'
+      }
+    ]
+  },
+  {
     version: '9.1.2',
     date: '30/12/2026',
     summary:

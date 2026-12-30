@@ -192,6 +192,10 @@ function asEngineRecord(value: unknown): Record<string, unknown> {
   return (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
 }
 
+function isTerminatedCollaborator(c: HrCollaborator360): boolean {
+  return c.lifecycleStatus === 'terminated' || c.isActive === false;
+}
+
 function getVacationAlertBadge(cycle: VacationEntitlementSummary): {
   label: string;
   classes: string;
@@ -297,6 +301,7 @@ export default function RhProvisionsTrctPage() {
   const [loading, setLoading] = useState<boolean>(true);
   const [savingVacation, setSavingVacation] = useState<boolean>(false);
   const [savingTrct, setSavingTrct] = useState<boolean>(false);
+  const [showTerminated, setShowTerminated] = useState<boolean>(false);
   const [toast, setToast] = useState<ToastBanner | null>(null);
 
   // =========================================================================
@@ -403,12 +408,69 @@ export default function RhProvisionsTrctPage() {
     );
   }, [overview?.readiness]);
 
-  const activeCollaborators = useMemo<HrCollaborator360[]>(() => {
-    if (!overview?.collaborators) return [];
-    return overview.collaborators.filter(
-      (c) => c.isActive !== false && c.lifecycleStatus !== 'terminated'
-    );
-  }, [overview?.collaborators]);
+  const allCollaborators = useMemo<HrCollaborator360[]>(
+    () => overview?.collaborators || [],
+    [overview?.collaborators]
+  );
+
+  const collaboratorsById = useMemo(() => {
+    const map = new Map<string, HrCollaborator360>();
+    for (const c of allCollaborators) map.set(c.id, c);
+    return map;
+  }, [allCollaborators]);
+
+  const activeCollaborators = useMemo<HrCollaborator360[]>(
+    () => allCollaborators.filter((c) => !isTerminatedCollaborator(c)),
+    [allCollaborators]
+  );
+
+  const terminatedCollaborators = useMemo<HrCollaborator360[]>(
+    () => allCollaborators.filter(isTerminatedCollaborator),
+    [allCollaborators]
+  );
+
+  const terminatedProfileIds = useMemo(
+    () => new Set(terminatedCollaborators.map((c) => c.id)),
+    [terminatedCollaborators]
+  );
+
+  const targetedTerminatedCollab = useMemo(
+    () =>
+      queryProfileId
+        ? terminatedCollaborators.find((c) => c.id === queryProfileId) || null
+        : null,
+    [queryProfileId, terminatedCollaborators]
+  );
+
+  const visibleCollaborators = useMemo<HrCollaborator360[]>(() => {
+    return allCollaborators.filter((c) => {
+      if (!isTerminatedCollaborator(c)) return true;
+      if (showTerminated) return true;
+      if (queryProfileId && c.id === queryProfileId) return true;
+      return false;
+    });
+  }, [allCollaborators, showTerminated, queryProfileId]);
+
+  const visibleProfileIds = useMemo(
+    () => new Set(visibleCollaborators.map((c) => c.id)),
+    [visibleCollaborators]
+  );
+
+  const visibleVacations = useMemo<HrVacationRecord[]>(() => {
+    return vacations.filter((v) => {
+      if (!v.profileId) return true;
+      if (!terminatedProfileIds.has(v.profileId)) return true;
+      return visibleProfileIds.has(v.profileId);
+    });
+  }, [vacations, terminatedProfileIds, visibleProfileIds]);
+
+  const visibleSimulations = useMemo<HrTerminationSimulationRecord[]>(() => {
+    return simulations.filter((sim) => {
+      if (!sim.profileId) return true;
+      if (!terminatedProfileIds.has(sim.profileId)) return true;
+      return visibleProfileIds.has(sim.profileId);
+    });
+  }, [simulations, terminatedProfileIds, visibleProfileIds]);
 
   const fgtsRate = useMemo(
     () => overview?.settings?.fgtsRate ?? 0.08,
@@ -477,7 +539,7 @@ export default function RhProvisionsTrctPage() {
       Partial<HrVacationRecord> & Record<string, unknown>
     >;
 
-    return activeCollaborators.map((collab) => {
+    return visibleCollaborators.map((collab) => {
       const effectiveBaseSalary = Number(collab.baseSalary) > 0 ? Number(collab.baseSalary) : 0;
       const hasHireDate = Boolean(
         collab.hireDate && /^\d{4}-\d{2}-\d{2}/.test(String(collab.hireDate).trim())
@@ -544,7 +606,7 @@ export default function RhProvisionsTrctPage() {
       };
     });
   }, [
-    activeCollaborators,
+    visibleCollaborators,
     vacations,
     unjustifiedAbsenceDatesByProfile,
     importedVariableAveragesByProfile,
@@ -559,7 +621,13 @@ export default function RhProvisionsTrctPage() {
     let missingHireDateCount = 0;
     let totalFinancialProvision = 0;
 
-    for (const row of collaboratorVacationRows) {
+    const kpiRows = showTerminated
+      ? collaboratorVacationRows
+      : collaboratorVacationRows.filter(
+          (r) => !isTerminatedCollaborator(r.collaborator)
+        );
+
+    for (const row of kpiRows) {
       if (!row.hasHireDate) {
         missingHireDateCount += 1;
         continue;
@@ -583,7 +651,13 @@ export default function RhProvisionsTrctPage() {
       }
     }
 
-    const scheduledOrEnjoyingRecords = vacations.filter(
+    const kpiVacationsSource = showTerminated
+      ? visibleVacations
+      : vacations.filter(
+          (v) => !v.profileId || !terminatedProfileIds.has(v.profileId)
+        );
+
+    const scheduledOrEnjoyingRecords = kpiVacationsSource.filter(
       (v) => v.status === 'scheduled' || v.status === 'enjoying'
     );
 
@@ -596,7 +670,13 @@ export default function RhProvisionsTrctPage() {
       scheduledCount: scheduledOrEnjoyingRecords.length,
       totalFinancialProvision: Math.round(totalFinancialProvision * 100) / 100
     };
-  }, [collaboratorVacationRows, vacations]);
+  }, [
+    collaboratorVacationRows,
+    vacations,
+    visibleVacations,
+    terminatedProfileIds,
+    showTerminated
+  ]);
 
   const filteredVacationRows = useMemo(() => {
     const q = vacationSearch.trim().toLowerCase();
@@ -728,7 +808,7 @@ export default function RhProvisionsTrctPage() {
         ? todayIso
         : `${thirteenthYear}-12-31`;
 
-    return activeCollaborators.map((collab) => {
+    return visibleCollaborators.map((collab) => {
       const baseSalary = Number(collab.baseSalary) > 0 ? Number(collab.baseSalary) : 0;
       const importedAvg = importedVariableAveragesByProfile.get(collab.id);
       const override = variable13thOverrides[collab.id];
@@ -776,7 +856,7 @@ export default function RhProvisionsTrctPage() {
       };
     });
   }, [
-    activeCollaborators,
+    visibleCollaborators,
     thirteenthYear,
     thirteenthProjectFullYear,
     importedVariableAveragesByProfile,
@@ -805,7 +885,13 @@ export default function RhProvisionsTrctPage() {
     let patronalInssTotal = 0;
     let employerCostTotal = 0;
 
-    for (const r of thirteenthRows) {
+    const kpiRows = showTerminated
+      ? thirteenthRows
+      : thirteenthRows.filter(
+          (r) => !isTerminatedCollaborator(r.collaborator)
+        );
+
+    for (const r of kpiRows) {
       firstInstallmentTotal += r.projection.firstInstallmentGross;
       secondInstallmentNetTotal += r.projection.secondInstallmentNet;
       grossTotal += r.projection.grossTotalAmount;
@@ -826,7 +912,7 @@ export default function RhProvisionsTrctPage() {
       patronalInssTotal: Math.round(patronalInssTotal * 100) / 100,
       employerCostTotal: Math.round(employerCostTotal * 100) / 100
     };
-  }, [thirteenthRows]);
+  }, [thirteenthRows, showTerminated]);
 
   // =========================================================================
   // Tab C Memos — Simulador de Rescisão TRCT
@@ -1068,11 +1154,11 @@ export default function RhProvisionsTrctPage() {
 
   // Pre-select collaborator when overview finishes loading (from ?profileId or first active collaborator)
   useEffect(() => {
-    if (!overview || activeCollaborators.length === 0) return;
+    if (!overview || visibleCollaborators.length === 0) return;
 
     const targetCollab =
-      (queryProfileId && activeCollaborators.find((c) => c.id === queryProfileId)) ||
-      (!vacProfileId ? activeCollaborators[0] : null);
+      (queryProfileId && visibleCollaborators.find((c) => c.id === queryProfileId)) ||
+      (!vacProfileId ? activeCollaborators[0] || visibleCollaborators[0] : null);
 
     if (targetCollab && (!vacProfileId || vacProfileId === queryProfileId)) {
       const row = collaboratorVacationRows.find(
@@ -1356,8 +1442,8 @@ export default function RhProvisionsTrctPage() {
   };
 
   const selectedVacCollaborator = useMemo(
-    () => activeCollaborators.find((c) => c.id === vacProfileId) || null,
-    [activeCollaborators, vacProfileId]
+    () => visibleCollaborators.find((c) => c.id === vacProfileId) || null,
+    [visibleCollaborators, vacProfileId]
   );
 
   return (
@@ -1435,6 +1521,36 @@ export default function RhProvisionsTrctPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowTerminated((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border transition ${
+                  showTerminated
+                    ? 'bg-amber-500/15 border-amber-500/50 text-amber-700 dark:text-amber-300 shadow-sm'
+                    : 'bg-slate-50 dark:bg-[#182229] border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-amber-500/40'
+                }`}
+                title="Exibir ou ocultar colaboradores desligados nas tabelas, seletores e histórico"
+              >
+                <Users
+                  size={14}
+                  className={showTerminated ? 'text-amber-500' : 'text-slate-400'}
+                />
+                <span>
+                  Mostrar Desligados / Histórico ({terminatedCollaborators.length})
+                </span>
+                {showTerminated && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-amber-500/20 text-[10px] font-extrabold">
+                    Ativo
+                  </span>
+                )}
+              </button>
+
+              {!showTerminated && targetedTerminatedCollab && (
+                <span className="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                  Dossiê Histórico: {targetedTerminatedCollab.name} (Desligado)
+                </span>
+              )}
+
               {overview?.units && overview.units.length > 1 && (
                 <select
                   value={selectedUnitId || ''}
@@ -1559,9 +1675,9 @@ export default function RhProvisionsTrctPage() {
                   <span className="text-xs sm:text-sm font-extrabold truncate">
                     Simulador de Rescisão (TRCT)
                   </span>
-                  {simulations.length > 0 && (
+                  {visibleSimulations.length > 0 && (
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                      {simulations.length} salva(s)
+                      {visibleSimulations.length} salva(s)
                     </span>
                   )}
                 </div>
@@ -1786,8 +1902,15 @@ export default function RhProvisionsTrctPage() {
                               }`}
                             >
                               <td className="py-3 px-3.5 align-top">
-                                <div className="font-bold text-slate-900 dark:text-white">
-                                  {collaborator.name}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-bold text-slate-900 dark:text-white">
+                                    {collaborator.name}
+                                  </span>
+                                  {isTerminatedCollaborator(collaborator) && (
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30">
+                                      Desligado
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
                                   {collaborator.cargoName || collaborator.role || 'Colaborador'}
@@ -1917,29 +2040,40 @@ export default function RhProvisionsTrctPage() {
                 <div className="pt-3 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      Registros de Férias Salvos ({vacations.length})
+                      Registros de Férias Salvos ({visibleVacations.length})
                     </h3>
                   </div>
 
-                  {vacations.length === 0 ? (
+                  {visibleVacations.length === 0 ? (
                     <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#182229] border border-dashed border-slate-200 dark:border-white/10 text-xs text-slate-500 dark:text-slate-400 text-center">
                       Nenhuma programação ou recibo de férias gravado ainda. Utilize a calculadora ao lado para agendar.
                     </div>
                   ) : (
                     <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                      {vacations.map((rec) => {
+                      {visibleVacations.map((rec) => {
+                        const recCollab = rec.profileId
+                          ? collaboratorsById.get(rec.profileId)
+                          : undefined;
                         const collabName =
                           rec.collaboratorName ||
-                          activeCollaborators.find((c) => c.id === rec.profileId)?.name ||
+                          recCollab?.name ||
                           'Colaborador';
+                        const isRecTerminated = Boolean(
+                          recCollab && isTerminatedCollaborator(recCollab)
+                        );
                         return (
                           <div
                             key={rec.id}
                             className="p-3 rounded-2xl bg-slate-50 dark:bg-[#182229] border border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs"
                           >
                             <div>
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
                                 <span className="font-extrabold">{collabName}</span>
+                                {isRecTerminated && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30">
+                                    Desligado
+                                  </span>
+                                )}
                                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
                                   {rec.splitInstallment}º Período • {rec.enjoyedDays}d gozo
                                   {rec.soldAbonoDays > 0 ? ` + ${rec.soldAbonoDays}d abono` : ''}
@@ -2020,7 +2154,7 @@ export default function RhProvisionsTrctPage() {
                       value={vacProfileId}
                       onChange={(e) => {
                         const pid = e.target.value;
-                        const found = activeCollaborators.find((c) => c.id === pid);
+                        const found = visibleCollaborators.find((c) => c.id === pid);
                         if (found) {
                           const row = collaboratorVacationRows.find(
                             (r) => r.collaborator.id === pid
@@ -2037,9 +2171,10 @@ export default function RhProvisionsTrctPage() {
                       className="w-full px-3 py-2 rounded-xl text-xs font-semibold bg-slate-50 dark:bg-[#182229] border border-slate-200 dark:border-white/10"
                     >
                       <option value="">Selecione um colaborador...</option>
-                      {activeCollaborators.map((c) => (
+                      {visibleCollaborators.map((c) => (
                         <option key={c.id} value={c.id}>
                           {c.name} {c.cargoName ? `(${c.cargoName})` : ''}{' '}
+                          {isTerminatedCollaborator(c) ? '— [Desligado]' : ''}{' '}
                           {!c.hireDate ? '— [Sem Admissão]' : ''}
                         </option>
                       ))}
@@ -2599,8 +2734,15 @@ export default function RhProvisionsTrctPage() {
                         <React.Fragment key={collaborator.id}>
                           <tr className="hover:bg-slate-50/80 dark:hover:bg-white/[0.02]">
                             <td className="py-3 px-3.5">
-                              <div className="font-bold text-slate-900 dark:text-white">
-                                {collaborator.name}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-bold text-slate-900 dark:text-white">
+                                  {collaborator.name}
+                                </span>
+                                {isTerminatedCollaborator(collaborator) && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30">
+                                    Desligado
+                                  </span>
+                                )}
                               </div>
                               <div className="text-[11px] text-slate-500 dark:text-slate-400">
                                 {collaborator.cargoName || collaborator.role || 'Colaborador'} •{' '}
@@ -2805,7 +2947,7 @@ export default function RhProvisionsTrctPage() {
                           setTrctEditingSimId(null);
                           setTrctCollaboratorName('Simulação Livre');
                         } else {
-                          const found = activeCollaborators.find((c) => c.id === val);
+                          const found = visibleCollaborators.find((c) => c.id === val);
                           if (found) {
                             populateTrctForCollaborator(found, vacations, attendanceEvents);
                           }
@@ -2814,10 +2956,11 @@ export default function RhProvisionsTrctPage() {
                       className="w-full px-3 py-2.5 rounded-xl text-xs font-bold bg-slate-50 dark:bg-[#182229] border border-slate-200 dark:border-white/10"
                     >
                       <option value="adhoc">✨ Simulação Livre (Valores Ad-hoc)</option>
-                      {activeCollaborators.map((c) => (
+                      {visibleCollaborators.map((c) => (
                         <option key={c.id} value={c.id}>
                           {c.name} — {c.cargoName || c.role || 'Colaborador'} (
                           {Number(c.baseSalary) > 0 ? formatBrl(c.baseSalary) : 'Sem Salário'})
+                          {isTerminatedCollaborator(c) ? ' [Desligado]' : ''}
                         </option>
                       ))}
                     </select>
@@ -3447,7 +3590,7 @@ export default function RhProvisionsTrctPage() {
               <div className="flex items-center justify-between">
                 <div>
                   <h3 className="text-base font-extrabold">
-                    Histórico de Simulações Rescisórias Salvas ({simulations.length})
+                    Histórico de Simulações Rescisórias Salvas ({visibleSimulations.length})
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     Compare cenários (ex.: Sem Justa Causa vs. Acordo Mútuo Art. 484-A) antes de enviar ao escritório contábil
@@ -3455,7 +3598,7 @@ export default function RhProvisionsTrctPage() {
                 </div>
               </div>
 
-              {simulations.length === 0 ? (
+              {visibleSimulations.length === 0 ? (
                 <div className="p-6 rounded-2xl bg-slate-50 dark:bg-[#182229] border border-dashed border-slate-200 dark:border-white/10 text-center text-xs text-slate-500 dark:text-slate-400">
                   Nenhuma simulação de rescisão salva ainda neste estabelecimento.
                 </div>
@@ -3474,13 +3617,25 @@ export default function RhProvisionsTrctPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200/70 dark:divide-white/5">
-                      {simulations.map((sim) => (
+                      {visibleSimulations.map((sim) => {
+                        const simCollab = sim.profileId
+                          ? collaboratorsById.get(sim.profileId)
+                          : undefined;
+                        const isSimTerminated = Boolean(
+                          simCollab && isTerminatedCollaborator(simCollab)
+                        );
+                        return (
                         <tr
                           key={sim.id}
                           className="hover:bg-slate-50/80 dark:hover:bg-white/[0.02]"
                         >
                           <td className="py-3 px-3.5 font-bold">
                             {sim.collaboratorName}
+                            {isSimTerminated && (
+                              <span className="ml-1.5 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30">
+                                Desligado
+                              </span>
+                            )}
                             <span className="ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200 dark:bg-white/10">
                               {sim.status === 'approved'
                                 ? 'Aprovado'
@@ -3530,7 +3685,8 @@ export default function RhProvisionsTrctPage() {
                             </div>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

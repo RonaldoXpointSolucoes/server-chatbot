@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   useNavigate,
-  useOutletContext
+  useOutletContext,
+  useSearchParams
 } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -46,6 +47,7 @@ import {
   parsePayrollBatch
 } from '../../utils/hrPayrollParser.mjs';
 import type {
+  HrCollaborator360,
   HrPayrollCompetency,
   HrPayrollEntry,
   HrPayrollType,
@@ -62,6 +64,7 @@ interface ToastState {
 interface ProjectedCollaboratorRow {
   profileId: string;
   name: string;
+  isTerminated: boolean;
   cargoName: string;
   slotCode: string | null;
   shiftLabel: string;
@@ -116,8 +119,14 @@ function formatCompetenceLabel(comp: string): string {
   return `${m[2]}/${m[1]}`;
 }
 
+function isTerminatedCollaborator(c: HrCollaborator360): boolean {
+  return c.lifecycleStatus === 'terminated' || c.isActive === false;
+}
+
 export default function RhPayrollAccountingPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const queryProfileId = searchParams.get('profileId') || '';
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const outletCtx = (useOutletContext() as
     | { showMainSidebar?: boolean; setShowMainSidebar?: (v: boolean) => void }
@@ -136,6 +145,7 @@ export default function RhPayrollAccountingPage() {
   const [overview, setOverview] = useState<HrModule360OverviewData | null>(null);
   const [workforceSlots, setWorkforceSlots] = useState<WorkforceSlot[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [showTerminated, setShowTerminated] = useState<boolean>(false);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   // Importer & Preview State
@@ -245,10 +255,45 @@ export default function RhPayrollAccountingPage() {
   }, [activeTenantId, overview, simulatorCompetence]);
 
   const collaborators = useMemo(() => overview?.collaborators || [], [overview]);
-  const activeCollaborators = useMemo(
-    () => collaborators.filter((c) => c.isActive && c.lifecycleStatus !== 'terminated'),
+  const collaboratorsById = useMemo(() => {
+    const map = new Map<string, HrCollaborator360>();
+    for (const c of collaborators) map.set(c.id, c);
+    return map;
+  }, [collaborators]);
+  const terminatedCollaborators = useMemo(
+    () => collaborators.filter(isTerminatedCollaborator),
     [collaborators]
   );
+  const terminatedProfileIds = useMemo(
+    () => new Set(terminatedCollaborators.map((c) => c.id)),
+    [terminatedCollaborators]
+  );
+  const targetedTerminatedCollab = useMemo(
+    () =>
+      queryProfileId
+        ? terminatedCollaborators.find((c) => c.id === queryProfileId) || null
+        : null,
+    [queryProfileId, terminatedCollaborators]
+  );
+  const visibleCollaborators = useMemo(
+    () =>
+      collaborators.filter((c) => {
+        if (!isTerminatedCollaborator(c)) return true;
+        if (showTerminated) return true;
+        if (queryProfileId && c.id === queryProfileId) return true;
+        return false;
+      }),
+    [collaborators, showTerminated, queryProfileId]
+  );
+  const visibleCompetencyEntries = useMemo(() => {
+    return selectedCompetencyEntries.filter((entry) => {
+      if (!entry.profileId) return true;
+      if (!terminatedProfileIds.has(entry.profileId)) return true;
+      if (showTerminated) return true;
+      if (queryProfileId && entry.profileId === queryProfileId) return true;
+      return false;
+    });
+  }, [selectedCompetencyEntries, terminatedProfileIds, showTerminated, queryProfileId]);
 
   // Process uploaded accounting files client-side
   const handleFilesSelected = async (fileList: FileList | File[]) => {
@@ -258,7 +303,7 @@ export default function RhPayrollAccountingPage() {
     setParsingFiles(true);
     try {
       const batch = await parsePayrollBatch(files, {
-        collaborators: activeCollaborators
+        collaborators: visibleCollaborators
       });
       setPreviewBatch(batch);
       if (batch.competence) setPreviewCompetence(batch.competence);
@@ -295,7 +340,7 @@ export default function RhPayrollAccountingPage() {
     try {
       const batch = await parsePayrollBatch(
         [{ fileName: 'Texto_Contabil_Colado.txt', text }],
-        { collaborators: activeCollaborators }
+        { collaborators: visibleCollaborators }
       );
       setPreviewBatch(batch);
       if (batch.competence) setPreviewCompetence(batch.competence);
@@ -351,7 +396,7 @@ export default function RhPayrollAccountingPage() {
     if (!previewBatch) return;
     const rematched = matchParsedEntriesToCollaborators(
       previewBatch.entries,
-      activeCollaborators
+      visibleCollaborators
     );
     const matchedCount = rematched.filter((e) => Boolean(e.profileId)).length;
     setPreviewBatch({
@@ -450,7 +495,7 @@ export default function RhPayrollAccountingPage() {
       if (imp.profileId) importedByProfileId.set(imp.profileId, imp);
     }
 
-    return activeCollaborators.map((collab) => {
+    return visibleCollaborators.map((collab) => {
       const slot = slotByProfileId.get(collab.id);
       const baseSalary =
         collab.baseSalary && collab.baseSalary > 0
@@ -529,6 +574,7 @@ export default function RhPayrollAccountingPage() {
       return {
         profileId: collab.id,
         name: collab.name,
+        isTerminated: isTerminatedCollaborator(collab),
         cargoName: collab.cargoName || slot?.roleTitle || 'Operador',
         slotCode: collab.slotCode || slot?.slotCode || null,
         shiftLabel,
@@ -550,10 +596,13 @@ export default function RhPayrollAccountingPage() {
         grossDelta
       };
     });
-  }, [activeCollaborators, workforceSlots, overview, comparisonEntries]);
+  }, [visibleCollaborators, workforceSlots, overview, comparisonEntries]);
 
   const simulatorTotals = useMemo(() => {
-    return projectedRows.reduce(
+    const kpiRows = showTerminated
+      ? projectedRows
+      : projectedRows.filter((r) => !r.isTerminated);
+    return kpiRows.reduce(
       (acc, r) => {
         acc.baseSalary += r.baseSalary;
         acc.overtime += r.projectedOvertimeMonthly + r.projectedDsrMonthly;
@@ -578,7 +627,7 @@ export default function RhPayrollAccountingPage() {
         employerCost: 0
       }
     );
-  }, [projectedRows]);
+  }, [projectedRows, showTerminated]);
 
   const companyDisplayName =
     overview?.companyName || tenantInfo?.name || 'Estabelecimento';
@@ -657,7 +706,35 @@ export default function RhPayrollAccountingPage() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowTerminated((prev) => !prev)}
+                className={`px-3.5 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${
+                  showTerminated
+                    ? 'bg-amber-500/15 border-amber-500/50 text-amber-700 dark:text-amber-300 shadow-sm'
+                    : 'border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#182229] text-slate-600 dark:text-slate-300 hover:border-amber-500/40'
+                }`}
+                title="Exibir ou ocultar colaboradores desligados nas tabelas, seletores e histórico"
+              >
+                <Users
+                  size={14}
+                  className={showTerminated ? 'text-amber-500' : 'text-slate-400'}
+                />
+                <span>
+                  Mostrar Desligados / Histórico ({terminatedCollaborators.length})
+                </span>
+                {showTerminated && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-amber-500/20 text-[10px] font-extrabold">
+                    Ativo
+                  </span>
+                )}
+              </button>
+              {!showTerminated && targetedTerminatedCollab && (
+                <span className="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                  Dossiê Histórico: {targetedTerminatedCollab.name} (Desligado)
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => void loadData()}
@@ -1054,11 +1131,18 @@ export default function RhPayrollAccountingPage() {
                                   }`}
                                 >
                                   <option value="">— Não vinculado (Selecionar) —</option>
-                                  {collaborators.map((c) => (
-                                    <option key={c.id} value={c.id}>
-                                      {c.name} {c.slotCode ? `(#${c.slotCode})` : ''}
-                                    </option>
-                                  ))}
+                                  {collaborators
+                                    .filter(
+                                      (c) =>
+                                        visibleCollaborators.some((vc) => vc.id === c.id) ||
+                                        entry.profileId === c.id
+                                    )
+                                    .map((c) => (
+                                      <option key={c.id} value={c.id}>
+                                        {c.name} {c.slotCode ? `(#${c.slotCode})` : ''}
+                                        {isTerminatedCollaborator(c) ? ' [Desligado]' : ''}
+                                      </option>
+                                    ))}
                                 </select>
                                 {entry.profileId && (
                                   <div className="text-[10px] text-emerald-600 dark:text-emerald-400 mt-0.5">
@@ -1261,8 +1345,13 @@ export default function RhPayrollAccountingPage() {
                         className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]"
                       >
                         <td className="py-3 px-4">
-                          <div className="font-black text-slate-900 dark:text-white">
-                            {row.name}{' '}
+                          <div className="flex flex-wrap items-center gap-1.5 font-black text-slate-900 dark:text-white">
+                            <span>{row.name}</span>
+                            {row.isTerminated && (
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30 font-extrabold">
+                                Desligado
+                              </span>
+                            )}
                             {row.slotCode && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300">
                                 #{row.slotCode}
@@ -1427,10 +1516,20 @@ export default function RhPayrollAccountingPage() {
                   </div>
                 ) : (
                   <div className="space-y-4">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <h3 className="text-sm font-black">
-                        Lançamentos Individuais ({selectedCompetencyEntries.length})
+                        Lançamentos Individuais ({visibleCompetencyEntries.length})
                       </h3>
+                      {selectedCompetencyEntries.length > visibleCompetencyEntries.length && (
+                        <button
+                          type="button"
+                          onClick={() => setShowTerminated(true)}
+                          className="text-[11px] font-bold text-amber-600 dark:text-amber-300 hover:underline"
+                        >
+                          +{selectedCompetencyEntries.length - visibleCompetencyEntries.length}{' '}
+                          lançamento(s) de desligados oculto(s) • Mostrar
+                        </button>
+                      )}
                     </div>
                     <div className="overflow-x-auto">
                       <table className="w-full text-left border-collapse text-xs">
@@ -1447,10 +1546,24 @@ export default function RhPayrollAccountingPage() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 dark:divide-white/5">
-                          {selectedCompetencyEntries.map((entry, idx) => (
+                          {visibleCompetencyEntries.map((entry, idx) => {
+                            const entryCollab = entry.profileId
+                              ? collaboratorsById.get(entry.profileId)
+                              : undefined;
+                            const isEntryTerminated = Boolean(
+                              entryCollab && isTerminatedCollaborator(entryCollab)
+                            );
+                            return (
                             <tr key={entry.id || idx}>
                               <td className="py-2.5 px-3">
-                                <div className="font-black">{entry.collaboratorName}</div>
+                                <div className="flex flex-wrap items-center gap-1.5 font-black">
+                                  <span>{entry.collaboratorName}</span>
+                                  {isEntryTerminated && (
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30">
+                                      Desligado
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="text-[10px] text-slate-400">
                                   {entry.roleTitle || 'Colaborador'}
                                   {entry.profileId ? ' • Vinculado 360º' : ''}
@@ -1484,7 +1597,8 @@ export default function RhPayrollAccountingPage() {
                                 </button>
                               </td>
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>

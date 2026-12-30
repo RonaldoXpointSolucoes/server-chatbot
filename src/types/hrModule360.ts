@@ -51,9 +51,68 @@ export type HrLifecycleStatus =
 
 export type HrPixKeyType = 'cpf' | 'cnpj' | 'email' | 'phone' | 'evp' | string;
 
+export type HrWorkforceSlotStatus = 'hired' | 'open_vacancy' | 'on_leave' | 'inactive';
+
+export type HrAuditAction =
+  | 'create'
+  | 'update'
+  | 'terminate'
+  | 'reactivate'
+  | 'delete'
+  | 'slot_change'
+  | 'access_change';
+
 // ============================================================================
-// 2. Collaborator 360º (`public.users_profiles` + Ecosystem Links)
+// 2. Collaborator 360º (`public.users_profiles` + Ecosystem Links & Audit)
 // ============================================================================
+
+export interface HrWorkScheduleOverride {
+  scaleRegime?: HrScaleRegime | null;
+  contractualStartTime?: string | null;
+  contractualEndTime?: string | null;
+  breakMinutes?: number | null;
+  breakStartTime?: string | null;
+  breakEndTime?: string | null;
+  workDays?: HrWeekdayKey[];
+  fixedDsrWeekday?: HrWeekdayKey | null;
+  notes?: string | null;
+  [key: string]: unknown;
+}
+
+export interface HrAuditActor {
+  userId?: string | null;
+  name: string;
+  email?: string | null;
+  role?: string | null;
+}
+
+export interface HrAuditFieldDiff {
+  field: string;
+  label: string;
+  before: unknown;
+  after: unknown;
+}
+
+export interface HrAuditLogRecord {
+  id: string;
+  tenantId: string;
+  entityType: string;
+  entityId: string | null;
+  targetCollaboratorId: string | null;
+  targetCollaboratorName: string;
+  action: HrAuditAction;
+  actorUserId: string | null;
+  actorName: string;
+  actorEmail: string | null;
+  actorRole: string | null;
+  summary: string;
+  reason: string | null;
+  changedFields: HrAuditFieldDiff[];
+  beforeSnapshot: Record<string, unknown> | null;
+  afterSnapshot: Record<string, unknown> | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
 
 export interface HrBankInfo {
   bankCode?: string;
@@ -137,6 +196,14 @@ export interface HrCollaborator360 {
   hrNotes: string | null;
   hrMetadata: Record<string, unknown>;
 
+  // Termination, Archive & Schedule Override Metadata
+  archivedAt: string | null;
+  terminatedByName: string | null;
+  terminationModality: TerminationModality | string | null;
+  terminationNotes: string | null;
+  rehireEligible: boolean;
+  workScheduleOverride: HrWorkScheduleOverride;
+
   // Ecosystem Links (Chat, Totem PWA, Workforce 5x2 Slot, Operational Checklists)
   hasChatLogin: boolean;
   chatRole: string | null;
@@ -150,6 +217,12 @@ export interface HrCollaborator360 {
   sectorIds?: string[];
   workforceSlotId: string | null;
   slotCode: string | null;
+  workforceSlotStatus: HrWorkforceSlotStatus | null;
+  slotStartTime: string | null;
+  slotEndTime: string | null;
+  slotBreakMinutes: number | null;
+  slotScaleRegime: HrScaleRegime | null;
+  assignedChecklistIds: string[];
   assignedChecklistsCount: number;
 
   createdAt?: string;
@@ -172,6 +245,11 @@ export interface UpsertHrCollaborator360Input {
   hireDate?: string | null;
   terminationDate?: string | null;
   terminationReason?: string | null;
+  terminationModality?: TerminationModality | string | null;
+  terminationNotes?: string | null;
+  terminatedByName?: string | null;
+  archivedAt?: string | null;
+  rehireEligible?: boolean;
   probationEndsAt?: string | null;
   contractType?: HrContractType;
   lifecycleStatus?: HrLifecycleStatus;
@@ -179,6 +257,8 @@ export interface UpsertHrCollaborator360Input {
   cargoId?: string | null;
   sectorId?: string | null;
   unitId?: string | null;
+  unitIds?: string[];
+  sectorIds?: string[];
   baseSalary?: number | null;
   vtDaily?: number;
   vtOptIn?: boolean;
@@ -196,6 +276,13 @@ export interface UpsertHrCollaborator360Input {
   timeclockEmployeeId?: string | null;
   hrNotes?: string | null;
   hrMetadata?: Record<string, unknown>;
+  workScheduleOverride?: HrWorkScheduleOverride;
+  assignedChecklistIds?: string[];
+  workforceSlotStatus?: HrWorkforceSlotStatus | null;
+  slotStartTime?: string | null;
+  slotEndTime?: string | null;
+  slotBreakMinutes?: number | null;
+  slotScaleRegime?: HrScaleRegime | null;
 }
 
 // ============================================================================
@@ -965,4 +1052,18 @@ export interface HrAttendanceEvent {
   metadata: Record<string, unknown>;
   createdAt?: string;
   updatedAt?: string;
+}
+
+// ============================================================================
+// 10. Historical Collaborator Dossier (Active, Terminated & Deleted Snapshots)
+// ============================================================================
+
+export interface HrCollaboratorHistoricalDossier {
+  collaborator: HrCollaborator360 | null;
+  deletedSnapshot?: Record<string, unknown> | null;
+  auditLogs: HrAuditLogRecord[];
+  payrollEntries: HrPayrollEntry[];
+  vacations: HrVacationRecord[];
+  terminationSimulations: HrTerminationSimulationRecord[];
+  attendanceEvents: HrAttendanceEvent[];
 }

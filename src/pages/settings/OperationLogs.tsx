@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useChatStore } from '../../store/chatStore';
 import { supabase } from '../../services/supabase';
 import { 
-  History, Search, Filter, ShieldAlert, X, ChevronDown, ChevronRight, 
+  History, Search, ShieldAlert, X, ChevronDown, ChevronRight, 
   RefreshCw, Undo2, Database, KeyRound, AlertTriangle
 } from 'lucide-react';
 import { cn } from '../ChatDashboard';
@@ -18,6 +18,584 @@ interface OperationLog {
   before_state: any;
   after_state: any;
   created_at: string;
+}
+
+const TABLE_LABELS_PT_BR: Record<string, string> = {
+  users_profiles: 'Colaboradores (RH)',
+  hr_workforce_slots: 'Quadro de Vagas (RH)',
+  hr_audit_logs: 'Auditoria de RH',
+  hr_tenant_settings: 'Configurações de RH',
+  hr_vacations: 'Férias (RH)',
+  hr_payroll_competencies: 'Competências de Folha (RH)',
+  hr_payroll_entries: 'Folha & Holerites (RH)',
+  hr_termination_simulations: 'Simulações TRCT (RH)',
+  hr_attendance_events: 'Ponto & Ocorrências (RH)',
+  hr_timeclock_configs: 'Integração de Ponto (RH)',
+  hr_monthly_schedules: 'Escalas Mensais (RH)',
+  cargos: 'Cargos (RH)',
+  tenant_users: 'Usuários & Acessos',
+  contacts: 'Contatos',
+  bots: 'Robôs',
+  automations: 'Automações',
+  tenant_automations: 'Automações',
+  checklists: 'Checklists',
+  units: 'Unidades',
+  sectors: 'Setores',
+  flows: 'Fluxos de Conversa',
+  flow_versions: 'Versões de Fluxo',
+  knowledge_documents: 'Base de Conhecimento',
+  knowledge_corrections: 'Correções de IA',
+  whatsapp_instances: 'Conexões WhatsApp',
+  macros: 'Macros',
+  chat_folders: 'Abas de Chat',
+  labels: 'Etiquetas',
+  tenant_labels: 'Etiquetas',
+  custom_attributes: 'Atributos Customizados',
+  companies: 'Empresa',
+  appointments: 'Compromissos',
+  operation_logs: 'Logs de Operação',
+};
+
+const COLLABORATOR_KEY_FIELD_LABELS: Record<string, string> = {
+  name: 'Nome',
+  full_name: 'Nome',
+  email: 'E-mail',
+  phone: 'Telefone',
+  pin: 'PIN Totem',
+  role: 'Perfil de acesso',
+  is_active: 'Status ativo',
+  isActive: 'Status ativo',
+  lifecycle_status: 'Situação cadastral',
+  lifecycleStatus: 'Situação cadastral',
+  contract_type: 'Tipo de contrato',
+  contractType: 'Tipo de contrato',
+  cargo_id: 'Cargo',
+  cargoId: 'Cargo',
+  cargo_name: 'Cargo',
+  cargoName: 'Cargo',
+  sector_id: 'Setor',
+  sectorId: 'Setor',
+  sector_name: 'Setor',
+  sectorName: 'Setor',
+  base_salary: 'Salário base',
+  baseSalary: 'Salário base',
+  hire_date: 'Data de admissão',
+  hireDate: 'Data de admissão',
+  probation_ends_at: 'Fim da experiência',
+  probationEndsAt: 'Fim da experiência',
+  termination_date: 'Data de desligamento',
+  terminationDate: 'Data de desligamento',
+  termination_reason: 'Motivo do desligamento',
+  terminationReason: 'Motivo do desligamento',
+  termination_modality: 'Modalidade de rescisão',
+  terminationModality: 'Modalidade de rescisão',
+  termination_notes: 'Observações de desligamento',
+  terminationNotes: 'Observações de desligamento',
+  rehire_eligible: 'Elegível para recontratação',
+  rehireEligible: 'Elegível para recontratação',
+  cpf: 'CPF',
+  pis_pasep: 'PIS/PASEP',
+  pisPasep: 'PIS/PASEP',
+  rg: 'RG',
+  birth_date: 'Data de nascimento',
+  birthDate: 'Data de nascimento',
+  cbo: 'CBO',
+  vt_daily: 'Vale-Transporte',
+  vtDaily: 'Vale-Transporte',
+  vt_opt_in: 'Vale-Transporte',
+  vtOptIn: 'Vale-Transporte',
+  vr_daily: 'Vale-Refeição',
+  vrDaily: 'Vale-Refeição',
+  va_monthly: 'Vale-Alimentação',
+  vaMonthly: 'Vale-Alimentação',
+  health_benefit_monthly: 'Plano de Saúde',
+  healthBenefitMonthly: 'Plano de Saúde',
+  dependents_count: 'Dependentes',
+  dependentsCount: 'Dependentes',
+  pix_key: 'Chave PIX',
+  pixKey: 'Chave PIX',
+  pix_key_type: 'Chave PIX',
+  pixKeyType: 'Chave PIX',
+  bank_info: 'Dados bancários',
+  bankInfo: 'Dados bancários',
+  address_info: 'Endereço',
+  addressInfo: 'Endereço',
+  emergency_contact: 'Contato de emergência',
+  emergencyContact: 'Contato de emergência',
+  accounting_code: 'Código contábil',
+  accountingCode: 'Código contábil',
+  esocial_matricula: 'Matrícula eSocial',
+  esocialMatricula: 'Matrícula eSocial',
+  timeclock_employee_id: 'ID Ponto',
+  timeclockEmployeeId: 'ID Ponto',
+  hr_notes: 'Observações de RH',
+  hrNotes: 'Observações de RH',
+  work_schedule_override: 'Jornada/Horário',
+  workScheduleOverride: 'Jornada/Horário',
+  avatar_url: 'Foto',
+  avatarUrl: 'Foto',
+  unit_ids: 'Unidades',
+  unitIds: 'Unidades',
+  sector_ids: 'Setores',
+  sectorIds: 'Setores',
+  assigned_checklist_ids: 'Checklists',
+  assignedChecklistIds: 'Checklists',
+  workforce_slot_id: 'Posição na escala',
+  workforceSlotId: 'Posição na escala',
+};
+
+const WORKFORCE_SLOT_KEY_FIELD_LABELS: Record<string, string> = {
+  title: 'Cargo/Posição',
+  role_title: 'Cargo/Posição',
+  roleTitle: 'Cargo/Posição',
+  slot_code: 'Código da vaga',
+  slotCode: 'Código da vaga',
+  status: 'Status da vaga',
+  vacancy_urgency: 'Urgência da vaga',
+  urgency: 'Urgência da vaga',
+  profile_id: 'Colaborador alocado',
+  profileId: 'Colaborador alocado',
+  collaborator_name: 'Colaborador alocado',
+  collaboratorName: 'Colaborador alocado',
+  sector_id: 'Setor',
+  sectorId: 'Setor',
+  cargo_id: 'Cargo',
+  cargoId: 'Cargo',
+  scale_regime: 'Regime de escala',
+  regime: 'Regime de escala',
+  legal_weekly_hours: 'Carga horária semanal',
+  weeklyLegalHours: 'Carga horária semanal',
+  contractual_start_time: 'Horário contratual',
+  contractualStartTime: 'Horário contratual',
+  contractual_end_time: 'Horário contratual',
+  contractualEndTime: 'Horário contratual',
+  break_minutes: 'Intervalo',
+  breakMinutes: 'Intervalo',
+  breaks: 'Intervalo',
+  work_days: 'Dias de trabalho',
+  workDays: 'Dias de trabalho',
+  base_salary: 'Salário base',
+  baseSalary: 'Salário base',
+  checklist_ids: 'Checklists',
+  checklistIds: 'Checklists',
+  is_leadership: 'Liderança',
+  isLeadership: 'Liderança',
+  notes: 'Observações',
+};
+
+const TERMINATION_MODALITY_LABELS: Record<string, string> = {
+  sem_justa_causa: 'Demissão sem justa causa',
+  dismissal_without_cause: 'Demissão sem justa causa',
+  com_justa_causa: 'Demissão por justa causa',
+  justa_causa: 'Demissão por justa causa',
+  dismissal_with_cause: 'Demissão por justa causa',
+  pedido_demissao: 'Pedido de demissão',
+  resignation: 'Pedido de demissão',
+  acordo_mutuo: 'Acordo mútuo (Art. 484-A)',
+  acordo_484a: 'Acordo mútuo (Art. 484-A)',
+  mutual_agreement: 'Acordo mútuo (Art. 484-A)',
+  termino_experiencia: 'Término de experiência',
+  probation_end: 'Término de experiência',
+  rescisao_antecipada_empresa: 'Rescisão antecipada de experiência (Empresa)',
+  early_probation_employer: 'Rescisão antecipada de experiência (Empresa)',
+  rescisao_antecipada_colaborador: 'Rescisão antecipada de experiência (Colaborador)',
+  early_probation_employee: 'Rescisão antecipada de experiência (Colaborador)',
+};
+
+function getTableLabel(tableName: string | null | undefined): string {
+  const raw = String(tableName ?? '').trim();
+  if (!raw) return 'Desconhecida';
+  return TABLE_LABELS_PT_BR[raw.toLowerCase()] || raw;
+}
+
+function toCleanText(val: unknown): string | null {
+  if (val === null || val === undefined) return null;
+  const str = String(val).trim();
+  return str.length > 0 ? str : null;
+}
+
+function formatAuditDatePtBr(raw: unknown): string | null {
+  const str = toCleanText(raw);
+  if (!str) return null;
+  const isoMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    return `${isoMatch[3]}/${isoMatch[2]}/${isoMatch[1]}`;
+  }
+  return str;
+}
+
+function formatTerminationReasonPtBr(reasonRaw: unknown, modalityRaw?: unknown): string | null {
+  const cleanReason = toCleanText(reasonRaw);
+  if (cleanReason) {
+    return TERMINATION_MODALITY_LABELS[cleanReason.toLowerCase()] || cleanReason;
+  }
+  const cleanModality = toCleanText(modalityRaw);
+  if (cleanModality) {
+    return TERMINATION_MODALITY_LABELS[cleanModality.toLowerCase()] || cleanModality;
+  }
+  return null;
+}
+
+function canonicalizeAuditValue(val: unknown): string {
+  if (val === null || val === undefined || val === '') return 'null';
+  if (typeof val === 'number') return Number.isFinite(val) ? `num:${val}` : 'null';
+  if (typeof val === 'boolean') return `bool:${val}`;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    return trimmed === '' ? 'null' : `str:${trimmed}`;
+  }
+  if (Array.isArray(val)) {
+    return `[${val.map(canonicalizeAuditValue).join(',')}]`;
+  }
+  if (typeof val === 'object') {
+    const obj = val as Record<string, unknown>;
+    const sortedKeys = Object.keys(obj).sort();
+    return `{${sortedKeys.map((k) => `${k}:${canonicalizeAuditValue(obj[k])}`).join(',')}}`;
+  }
+  return String(val);
+}
+
+function auditValuesDiffer(beforeVal: unknown, afterVal: unknown): boolean {
+  if (
+    (typeof beforeVal === 'number' || typeof afterVal === 'number') &&
+    beforeVal !== null &&
+    beforeVal !== undefined &&
+    beforeVal !== '' &&
+    afterVal !== null &&
+    afterVal !== undefined &&
+    afterVal !== ''
+  ) {
+    const numA = Number(beforeVal);
+    const numB = Number(afterVal);
+    if (Number.isFinite(numA) && Number.isFinite(numB)) {
+      return Math.abs(numA - numB) > 0.0001;
+    }
+  }
+  return canonicalizeAuditValue(beforeVal) !== canonicalizeAuditValue(afterVal);
+}
+
+function extractChangedFieldLabels(
+  beforeObj: Record<string, any>,
+  afterObj: Record<string, any>,
+  labelMap: Record<string, string>
+): string[] {
+  const seen = new Set<string>();
+  const labels: string[] = [];
+
+  const pushLabel = (rawLabel: string | null | undefined) => {
+    const clean = toCleanText(rawLabel);
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      labels.push(clean);
+    }
+  };
+
+  const explicitChanged = Array.isArray(afterObj._changed_fields)
+    ? afterObj._changed_fields
+    : Array.isArray(afterObj.changed_fields)
+      ? afterObj.changed_fields
+      : null;
+
+  if (explicitChanged && explicitChanged.length > 0) {
+    for (const item of explicitChanged) {
+      if (typeof item === 'string') {
+        pushLabel(labelMap[item] || item);
+      } else if (item && typeof item === 'object') {
+        const entry = item as Record<string, unknown>;
+        const fieldKey = toCleanText(entry.field);
+        const explicitLabel = toCleanText(entry.label);
+        pushLabel(explicitLabel || (fieldKey ? labelMap[fieldKey] || fieldKey : null));
+      }
+    }
+    if (labels.length > 0) return labels;
+  }
+
+  const hasBeforeKeys = Object.keys(beforeObj).some((k) => !k.startsWith('_'));
+  if (!hasBeforeKeys) return labels;
+
+  for (const key of Object.keys(afterObj)) {
+    const mappedLabel = labelMap[key];
+    if (!mappedLabel) continue;
+    if (auditValuesDiffer(beforeObj[key], afterObj[key])) {
+      pushLabel(mappedLabel);
+    }
+  }
+
+  return labels;
+}
+
+function formatChangedFieldsBadge(labels: string[]): string {
+  if (labels.length <= 4) return labels.join(', ');
+  return `${labels.slice(0, 4).join(', ')} +${labels.length - 4}`;
+}
+
+function describeCollaboratorLog(
+  action: OperationLog['action'],
+  rawBefore: Record<string, any>,
+  rawAfter: Record<string, any>,
+  isHrAuditTable: boolean
+): string {
+  const before: Record<string, any> =
+    rawBefore.before_snapshot && typeof rawBefore.before_snapshot === 'object'
+      ? { ...rawBefore.before_snapshot, ...rawBefore }
+      : Object.keys(rawBefore).length === 0 &&
+          rawAfter.before_snapshot &&
+          typeof rawAfter.before_snapshot === 'object'
+        ? { ...rawAfter.before_snapshot }
+        : rawBefore;
+
+  const after: Record<string, any> =
+    rawAfter.after_snapshot && typeof rawAfter.after_snapshot === 'object'
+      ? { ...rawAfter.after_snapshot, ...rawAfter }
+      : rawAfter;
+
+  const rawAuditAction =
+    toCleanText(after._audit_action) ||
+    toCleanText(before._audit_action) ||
+    (isHrAuditTable ? toCleanText(after.action) || toCleanText(before.action) : null);
+  const auditAction = rawAuditAction ? rawAuditAction.toLowerCase() : null;
+
+  const beforeLifecycle = toCleanText(
+    before.lifecycle_status ?? before.lifecycleStatus
+  )?.toLowerCase();
+  const afterLifecycle = toCleanText(
+    after.lifecycle_status ?? after.lifecycleStatus
+  )?.toLowerCase();
+
+  // 1. Excluído permanentemente
+  if (action === 'DELETE' || auditAction === 'delete') {
+    const deletedName =
+      toCleanText(before.name) ||
+      toCleanText(before.full_name) ||
+      toCleanText(before.target_collaborator_name) ||
+      toCleanText(after.target_collaborator_name) ||
+      toCleanText(after.name) ||
+      toCleanText(after.full_name) ||
+      'Desconhecido';
+
+    const deleteReason =
+      toCleanText(before._delete_reason) ||
+      toCleanText(after._delete_reason) ||
+      toCleanText(after.reason) ||
+      toCleanText(before.reason) ||
+      toCleanText(after.delete_reason) ||
+      toCleanText(before.delete_reason) ||
+      toCleanText(after._audit_reason);
+
+    return deleteReason
+      ? `Colaborador "${deletedName}" excluído permanentemente (Motivo: ${deleteReason})`
+      : `Colaborador "${deletedName}" excluído permanentemente`;
+  }
+
+  const name =
+    toCleanText(after.name) ||
+    toCleanText(after.full_name) ||
+    toCleanText(after.target_collaborator_name) ||
+    toCleanText(before.name) ||
+    toCleanText(before.full_name) ||
+    toCleanText(before.target_collaborator_name) ||
+    'Desconhecido';
+
+  // 2. Desligado
+  const isTermination =
+    auditAction === 'terminate' ||
+    (afterLifecycle === 'terminated' &&
+      (beforeLifecycle !== 'terminated' || auditAction !== 'update'));
+
+  if (isTermination) {
+    const termDate = formatAuditDatePtBr(
+      after.termination_date ??
+        after.terminationDate ??
+        after.metadata?.termination_date
+    );
+    const termReason = formatTerminationReasonPtBr(
+      after.termination_reason ??
+        after.terminationReason ??
+        after.reason ??
+        after._audit_reason,
+      after.termination_modality ?? after.terminationModality
+    );
+
+    if (termDate && termReason) {
+      return `Colaborador "${name}" desligado em ${termDate} (Motivo: ${termReason})`;
+    }
+    if (termDate) {
+      return `Colaborador "${name}" desligado em ${termDate}`;
+    }
+    if (termReason) {
+      return `Colaborador "${name}" desligado (Motivo: ${termReason})`;
+    }
+    return `Colaborador "${name}" desligado`;
+  }
+
+  // 3. Reativado
+  const wasInactiveOrTerminated =
+    beforeLifecycle === 'terminated' ||
+    before.is_active === false ||
+    before.isActive === false;
+  const isNowActive =
+    (Boolean(afterLifecycle) && afterLifecycle !== 'terminated' && beforeLifecycle === 'terminated') ||
+    ((after.is_active === true || after.isActive === true) && afterLifecycle !== 'terminated');
+
+  if (
+    auditAction === 'reactivate' ||
+    (action === 'UPDATE' && wasInactiveOrTerminated && isNowActive)
+  ) {
+    const reactivateReason = toCleanText(after.reason) || toCleanText(after._audit_reason);
+    return reactivateReason
+      ? `Colaborador "${name}" reativado (${reactivateReason})`
+      : `Colaborador "${name}" reativado`;
+  }
+
+  // 4. Cadastrado
+  if (auditAction === 'create' || (action === 'INSERT' && !auditAction)) {
+    const cargoLabel = toCleanText(after.cargo_name ?? after.cargoName);
+    return cargoLabel
+      ? `Colaborador "${name}" cadastrado (${cargoLabel})`
+      : `Colaborador "${name}" cadastrado`;
+  }
+
+  // 5. Editado
+  const auditSummary =
+    toCleanText(after._audit_summary) ||
+    (isHrAuditTable ? toCleanText(after.summary) : null);
+  const changedLabels = extractChangedFieldLabels(
+    before,
+    after,
+    COLLABORATOR_KEY_FIELD_LABELS
+  );
+
+  if (auditSummary) {
+    if (/editad/i.test(auditSummary) && auditSummary.includes(name)) {
+      return auditSummary;
+    }
+    return `Colaborador "${name}" editado (${auditSummary})`;
+  }
+
+  if (changedLabels.length > 0) {
+    return `Colaborador "${name}" editado (${formatChangedFieldsBadge(changedLabels)})`;
+  }
+
+  if (auditAction === 'slot_change') {
+    return `Colaborador "${name}" editado (Alocação no quadro de vagas)`;
+  }
+
+  if (auditAction === 'access_change') {
+    return `Colaborador "${name}" editado (Permissões e acessos)`;
+  }
+
+  return `Colaborador "${name}" editado`;
+}
+
+function describeWorkforceSlotLog(
+  action: OperationLog['action'],
+  before: Record<string, any>,
+  after: Record<string, any>
+): string {
+  const auditAction = toCleanText(after._audit_action ?? before._audit_action)?.toLowerCase();
+  const afterLifecycle = toCleanText(after.lifecycle_status ?? after.lifecycleStatus)?.toLowerCase();
+
+  const slotTitle =
+    toCleanText(
+      after.title ??
+        after.role_title ??
+        after.roleTitle ??
+        before.title ??
+        before.role_title ??
+        before.roleTitle
+    ) || null;
+  const slotCode = toCleanText(
+    after.slot_code ?? after.slotCode ?? before.slot_code ?? before.slotCode
+  );
+  const slotLabel = slotTitle
+    ? slotCode
+      ? `${slotTitle} (${slotCode})`
+      : slotTitle
+    : slotCode || 'Vaga';
+
+  const collabName =
+    toCleanText(after.collaborator_name ?? after.collaboratorName ?? after.target_collaborator_name) ||
+    toCleanText(before.collaborator_name ?? before.collaboratorName ?? before.target_collaborator_name) ||
+    (!slotTitle ? toCleanText(after.name ?? before.name) : null);
+
+  if (auditAction === 'terminate' || afterLifecycle === 'terminated') {
+    const baseDesc = describeCollaboratorLog(action, before, after, false);
+    return slotTitle ? `${baseDesc} — vaga "${slotLabel}" liberada` : baseDesc;
+  }
+
+  if (auditAction === 'reactivate') {
+    return collabName
+      ? `Colaborador "${collabName}" reativado na posição "${slotLabel}"`
+      : `Posição "${slotLabel}" reativada no quadro de vagas`;
+  }
+
+  if (action === 'DELETE' || auditAction === 'delete') {
+    const deleteReason =
+      toCleanText(before._delete_reason) ||
+      toCleanText(after._delete_reason) ||
+      toCleanText(after.reason) ||
+      toCleanText(before.reason);
+
+    if (!slotTitle && toCleanText(before.name)) {
+      return deleteReason
+        ? `Colaborador "${toCleanText(before.name)}" excluído permanentemente (Motivo: ${deleteReason})`
+        : `Colaborador "${toCleanText(before.name)}" excluído permanentemente`;
+    }
+
+    const whoSuffix = collabName ? ` (${collabName})` : '';
+    return deleteReason
+      ? `Posição "${slotLabel}"${whoSuffix} excluída permanentemente (Motivo: ${deleteReason})`
+      : `Posição "${slotLabel}"${whoSuffix} excluída permanentemente`;
+  }
+
+  if (action === 'INSERT' || auditAction === 'create') {
+    const status = toCleanText(after.status)?.toLowerCase();
+    const hasOccupant = Boolean(after.profile_id ?? after.profileId ?? collabName);
+    if (status === 'open_vacancy' || !hasOccupant) {
+      return `Vaga "${slotLabel}" cadastrada no quadro de RH`;
+    }
+    return collabName
+      ? `Posição "${slotLabel}" cadastrada para colaborador "${collabName}"`
+      : `Posição "${slotLabel}" cadastrada no quadro de RH`;
+  }
+
+  // UPDATE
+  const beforeStatus = toCleanText(before.status)?.toLowerCase();
+  const afterStatus = toCleanText(after.status)?.toLowerCase();
+  const beforeProfile = toCleanText(before.profile_id ?? before.profileId);
+  const afterProfile = toCleanText(after.profile_id ?? after.profileId);
+
+  if (beforeStatus === 'inactive' && afterStatus && afterStatus !== 'inactive') {
+    return `Posição "${slotLabel}" reativada no quadro de RH`;
+  }
+
+  if ((beforeProfile || beforeStatus === 'hired') && !afterProfile && afterStatus === 'open_vacancy') {
+    return collabName
+      ? `Posição "${slotLabel}" editada — liberada como vaga aberta (saída de "${collabName}")`
+      : `Posição "${slotLabel}" editada — liberada como vaga aberta`;
+  }
+
+  if (!beforeProfile && afterProfile) {
+    return collabName
+      ? `Posição "${slotLabel}" editada — colaborador "${collabName}" alocado`
+      : `Posição "${slotLabel}" editada — colaborador alocado`;
+  }
+
+  const auditSummary = toCleanText(after._audit_summary);
+  if (auditSummary) {
+    return `Posição "${slotLabel}" editada (${auditSummary})`;
+  }
+
+  const changedLabels = extractChangedFieldLabels(
+    before,
+    after,
+    WORKFORCE_SLOT_KEY_FIELD_LABELS
+  );
+  if (changedLabels.length > 0) {
+    return `Posição "${slotLabel}" editada (${formatChangedFieldsBadge(changedLabels)})`;
+  }
+
+  return `Posição "${slotLabel}" editada`;
 }
 
 export default function OperationLogs() {
@@ -77,27 +655,47 @@ export default function OperationLogs() {
     }
   };
 
-  const filteredLogs = logs.filter(log => 
-    log.user_name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    log.table_name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    log.action?.toLowerCase().includes(searchTerm.toLowerCase())
-  );
-
   const getActionColor = (action: string) => {
     switch(action) {
       case 'INSERT': return 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20';
       case 'UPDATE': return 'bg-blue-500/10 text-blue-500 border-blue-500/20';
       case 'DELETE': return 'bg-red-500/10 text-red-500 border-red-500/20';
+      default: return 'bg-gray-500/10 text-gray-500 border-gray-500/20';
     }
   };
 
   const generateDescription = (log: OperationLog) => {
     try {
-      const table = log.table_name.toLowerCase();
+      const table = (log.table_name || '').toLowerCase();
       const action = log.action;
       const after = log.after_state || {};
       const before = log.before_state || {};
 
+      if (table === 'users_profiles') {
+        return describeCollaboratorLog(action, before, after, false);
+      }
+      if (table === 'hr_audit_logs') {
+        const entityType = toCleanText(after.entity_type ?? before.entity_type)?.toLowerCase();
+        if (entityType === 'workforce_slot' || entityType === 'slot') {
+          return describeWorkforceSlotLog(action, before, after);
+        }
+        return describeCollaboratorLog(action, before, after, true);
+      }
+      if (table === 'hr_workforce_slots') {
+        return describeWorkforceSlotLog(action, before, after);
+      }
+      if (table === 'tenant_users') {
+        const name = after.full_name || before.full_name || after.name || before.name || after.email || before.email || 'Desconhecido';
+        if (action === 'INSERT') return `Cadastrou acesso de usuário "${name}"`;
+        if (action === 'UPDATE') return `Editou acesso de usuário "${name}"`;
+        if (action === 'DELETE') return `Removeu acesso de usuário "${name}"`;
+      }
+      if (table === 'cargos') {
+        const name = after.name || before.name || 'Desconhecido';
+        if (action === 'INSERT') return `Cadastrou o cargo "${name}"`;
+        if (action === 'UPDATE') return `Editou o cargo "${name}"`;
+        if (action === 'DELETE') return `Excluiu o cargo "${name}"`;
+      }
       if (table === 'contacts') {
         const name = after.name || before.name || 'Desconhecido';
         if (action === 'INSERT') return `Criou o contato "${name}"`;
@@ -115,12 +713,6 @@ export default function OperationLogs() {
         if (action === 'INSERT') return `Criou regra de automação "${name}"`;
         if (action === 'UPDATE') return `Atualizou regra de automação "${name}"`;
         if (action === 'DELETE') return `Excluiu regra de automação "${name}"`;
-      }
-      if (table === 'tenant_users' || table === 'users_profiles') {
-        const name = after.full_name || before.full_name || after.name || before.name || 'Desconhecido';
-        if (action === 'INSERT') return `Adicionou colaborador "${name}"`;
-        if (action === 'UPDATE') return `Atualizou colaborador "${name}"`;
-        if (action === 'DELETE') return `Removeu colaborador "${name}"`;
       }
       if (table === 'checklists') {
         const title = after.title || before.title || 'Desconhecido';
@@ -205,16 +797,29 @@ export default function OperationLogs() {
         if (action === 'DELETE') return `Excluiu o compromisso "${title}"`;
       }
 
+      const friendlyTable = getTableLabel(log.table_name);
       // Default fallback
-      if (action === 'INSERT') return `Adicionou registro em ${table}`;
-      if (action === 'UPDATE') return `Modificou registro em ${table}`;
-      if (action === 'DELETE') return `Removeu registro em ${table}`;
+      if (action === 'INSERT') return `Adicionou registro em ${friendlyTable}`;
+      if (action === 'UPDATE') return `Modificou registro em ${friendlyTable}`;
+      if (action === 'DELETE') return `Removeu registro em ${friendlyTable}`;
 
     } catch (e) {
       return 'Operação não identificada';
     }
     return 'Operação não identificada';
   };
+
+  const normalizedSearch = searchTerm.trim().toLowerCase();
+  const filteredLogs = logs.filter(log => {
+    if (!normalizedSearch) return true;
+    return (
+      log.user_name?.toLowerCase().includes(normalizedSearch) ||
+      log.table_name?.toLowerCase().includes(normalizedSearch) ||
+      getTableLabel(log.table_name).toLowerCase().includes(normalizedSearch) ||
+      log.action?.toLowerCase().includes(normalizedSearch) ||
+      generateDescription(log).toLowerCase().includes(normalizedSearch)
+    );
+  });
 
   return (
     <div className="flex-1 flex flex-col h-full bg-[#f0f2f5] dark:bg-[#111b21] overflow-hidden">
@@ -306,13 +911,13 @@ export default function OperationLogs() {
                               {log.action}
                             </span>
                           </td>
-                          <td className="px-4 py-3.5 text-sm font-medium text-gray-700 dark:text-[#d1d7db] max-w-[260px] truncate" title={generateDescription(log)}>
+                          <td className="px-4 py-3.5 text-sm font-medium text-gray-700 dark:text-[#d1d7db] max-w-[420px] truncate" title={generateDescription(log)}>
                             {generateDescription(log)}
                           </td>
                           <td className="px-4 py-3.5 text-sm font-medium text-gray-500 dark:text-[#8696a0] whitespace-nowrap">
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5" title={log.table_name}>
                               <Database size={14} className="opacity-50 shrink-0" />
-                              <span>{log.table_name}</span>
+                              <span>{getTableLabel(log.table_name)}</span>
                             </div>
                           </td>
                           <td className="px-4 py-3.5 text-sm text-gray-600 dark:text-[#aebac1] max-w-[160px] truncate">
@@ -415,9 +1020,9 @@ export default function OperationLogs() {
                               {log.user_name || 'Sistema'}
                             </span>
                             <span>•</span>
-                            <span className="flex items-center gap-1">
+                            <span className="flex items-center gap-1" title={log.table_name}>
                               <Database size={10} className="opacity-70" />
-                              {log.table_name}
+                              {getTableLabel(log.table_name)}
                             </span>
                             <span>•</span>
                             <span className="font-mono">
@@ -511,7 +1116,7 @@ export default function OperationLogs() {
               <div className="bg-orange-50 dark:bg-orange-500/10 border border-orange-200 dark:border-orange-500/20 rounded-xl p-4">
                 <div className="text-sm text-orange-800 dark:text-orange-300">
                   <span className="font-semibold block mb-1">Operação Alvo:</span>
-                  Ação <span className="font-bold">{undoLog.action}</span> na tabela <span className="font-bold">{undoLog.table_name}</span>.
+                  Ação <span className="font-bold">{undoLog.action}</span> em <span className="font-bold">{getTableLabel(undoLog.table_name)}</span> <span className="text-xs opacity-75">({undoLog.table_name})</span>.
                 </div>
               </div>
 

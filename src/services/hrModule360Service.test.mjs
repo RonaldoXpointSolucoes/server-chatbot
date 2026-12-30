@@ -5,6 +5,14 @@ import dotenv from 'dotenv';
 import {
   fetchHrModule360Overview,
   upsertCollaborator360,
+  createCargoQuick,
+  terminateCollaborator360,
+  reactivateCollaborator360,
+  deleteCollaborator360,
+  fetchHrAuditLogs,
+  fetchCollaboratorHistoricalDossier,
+  resolveCurrentHrActor,
+  computeCollaboratorFieldDiffs,
   upsertEstablishmentContextSettings,
   fetchVacations,
   upsertVacationRecord,
@@ -53,6 +61,9 @@ function createInMemorySupabaseMock(initialTables = {}) {
     hr_termination_simulations: [],
     hr_timeclock_configs: [],
     hr_attendance_events: [],
+    hr_audit_logs: [],
+    operation_logs: [],
+    alerts: [],
     ...Object.fromEntries(
       Object.entries(initialTables).map(([k, rows]) => [
         k,
@@ -277,6 +288,22 @@ test('Live Supabase PostgREST: fetchHrModule360Overview hydrates Burguer Plus 36
   assert.ok(israel);
   assert.equal(israel.isActive, false);
   assert.equal(israel.lifecycleStatus, 'terminated');
+  assert.ok(israel.archivedAt, 'Expected backfilled archivedAt on terminated Israel');
+  assert.equal(
+    overview.readiness.collaboratorGaps.some((g) => g.profileId === israel.id),
+    false,
+    'Terminated collaborator Israel must NEVER pollute active readiness gaps'
+  );
+
+  // Verify overview checklists & workforceSlots arrays + live hr_audit_logs PostgREST readability
+  assert.ok(Array.isArray(overview.checklists) && overview.checklists.length >= 1);
+  assert.ok(Array.isArray(overview.workforceSlots) && overview.workforceSlots.length >= 11);
+  assert.ok(Array.isArray(julinha.assignedChecklistIds) && julinha.assignedChecklistIds.length >= 1);
+  assert.equal(julinha.workforceSlotStatus, 'hired');
+  assert.equal(julinha.slotScaleRegime, '5x2');
+
+  const liveAuditLogs = await fetchHrAuditLogs(BURGUER_PLUS_TENANT_ID, { limit: 5 });
+  assert.ok(Array.isArray(liveAuditLogs));
 });
 
 // ============================================================================
@@ -733,4 +760,447 @@ test('Settings, Vacations, Payroll Import (+ 360º Enrichment), TRCT Simulations
   );
   await deleteAttendanceEvent('t-1', attEvt.id, { client: mock.client });
   assert.equal((await fetchAttendanceEvents('t-1', {}, { client: mock.client })).length, 0);
+});
+
+// ============================================================================
+// 4. Full 360º Editing, Field Diffs, Actor Resolution, Termination, Reactivation,
+//    Safe Permanent Deletion & Historical Dossier Preservation
+// ============================================================================
+
+test('Full 360º edit + pt-BR field diffs, terminateCollaborator360, reactivateCollaborator360 & deleteCollaborator360 permanent audit retention', async () => {
+  const mock = createInMemorySupabaseMock({
+    units: [
+      { id: 'u-matriz', tenant_id: 't-audit', name: 'Unidade Matriz', is_active: true },
+      { id: 'u-filial', tenant_id: 't-audit', name: 'Unidade Filial', is_active: true }
+    ],
+    sectors: [
+      { id: 'sec-salao', tenant_id: 't-audit', unit_id: 'u-matriz', name: 'SALÃO' },
+      { id: 'sec-bar', tenant_id: 't-audit', unit_id: 'u-matriz', name: 'BAR' }
+    ],
+    cargos: [
+      { id: 'cg-garcom', tenant_id: 't-audit', sector_id: 'sec-salao', name: 'Garçom', salary: 1900, is_active: true }
+    ],
+    checklists: [
+      {
+        id: 'chk-abertura',
+        tenant_id: 't-audit',
+        sector_id: 'sec-salao',
+        title: 'Abertura Salão',
+        is_active: true,
+        responsible_ids: ['p-lucas'],
+        cargo_ids: []
+      },
+      {
+        id: 'chk-fechamento',
+        tenant_id: 't-audit',
+        sector_id: 'sec-bar',
+        title: 'Fechamento Bar',
+        is_active: true,
+        responsible_ids: [],
+        cargo_ids: []
+      }
+    ],
+    users_profiles: [
+      {
+        id: 'p-lucas',
+        tenant_id: 't-audit',
+        name: 'Lucas Oliveira',
+        email: 'lucas@empresa.com',
+        phone: '11999990001',
+        pin: '54321',
+        role: 'operator',
+        is_active: true,
+        lifecycle_status: 'active',
+        contract_type: 'clt',
+        cargo_id: 'cg-garcom',
+        base_salary: 1900,
+        hire_date: '2025-02-01',
+        cpf: '11122233344',
+        rehire_eligible: true
+      },
+      {
+        id: 'p-duplicado',
+        tenant_id: 't-audit',
+        name: 'Cadastro Duplicado Teste',
+        email: 'dup@empresa.com',
+        pin: '65432',
+        role: 'operator',
+        is_active: true,
+        lifecycle_status: 'onboarding',
+        contract_type: 'experiencia',
+        cargo_id: 'cg-garcom',
+        base_salary: 1850
+      }
+    ],
+    tenant_users: [
+      {
+        id: 'tu-admin',
+        tenant_id: 't-audit',
+        user_id: 'p-duplicado',
+        email: 'dup@empresa.com',
+        full_name: 'Admin Login Intacto',
+        role: 'company_admin',
+        allowed_instances: ['inst-main']
+      }
+    ],
+    user_unit_permissions: [
+      { user_id: 'p-lucas', unit_id: 'u-matriz' },
+      { user_id: 'p-duplicado', unit_id: 'u-matriz' }
+    ],
+    user_sector_permissions: [
+      { user_id: 'p-lucas', sector_id: 'sec-salao' },
+      { user_id: 'p-duplicado', sector_id: 'sec-salao' }
+    ],
+    hr_workforce_slots: [
+      {
+        id: 'slot-lucas',
+        tenant_id: 't-audit',
+        unit_id: 'u-matriz',
+        sector_id: 'sec-salao',
+        cargo_id: 'cg-garcom',
+        profile_id: 'p-lucas',
+        slot_number: 1,
+        slot_code: '01',
+        title: 'Garçom',
+        status: 'hired',
+        scale_regime: '5x2',
+        contractual_start_time: '11:00',
+        contractual_end_time: '23:00',
+        break_minutes: 60,
+        base_salary: 1900,
+        checklist_ids: ['chk-abertura'],
+        sort_order: 1
+      },
+      {
+        id: 'slot-dup',
+        tenant_id: 't-audit',
+        unit_id: 'u-matriz',
+        sector_id: 'sec-salao',
+        cargo_id: 'cg-garcom',
+        profile_id: 'p-duplicado',
+        slot_number: 2,
+        slot_code: '02',
+        title: 'Garçom Apoio',
+        status: 'hired',
+        scale_regime: '5x2',
+        contractual_start_time: '12:00',
+        contractual_end_time: '22:00',
+        break_minutes: 60,
+        base_salary: 1850,
+        checklist_ids: [],
+        sort_order: 2
+      }
+    ],
+    hr_payroll_entries: [
+      {
+        id: 'pe-lucas-1',
+        tenant_id: 't-audit',
+        competency_id: 'comp-1',
+        profile_id: 'p-lucas',
+        competence: '2026-11',
+        collaborator_name: 'Lucas Oliveira',
+        base_salary_cents: 190000,
+        net_cents: 175000,
+        payment_status: 'paid'
+      },
+      {
+        id: 'pe-dup-1',
+        tenant_id: 't-audit',
+        competency_id: 'comp-1',
+        profile_id: 'p-duplicado',
+        competence: '2026-11',
+        collaborator_name: 'Cadastro Duplicado Teste',
+        base_salary_cents: 185000,
+        net_cents: 170000,
+        payment_status: 'paid'
+      }
+    ],
+    hr_vacations: [
+      {
+        id: 'vac-lucas-1',
+        tenant_id: 't-audit',
+        profile_id: 'p-lucas',
+        acquisitive_start: '2025-02-01',
+        acquisitive_end: '2026-01-31',
+        concessive_start: '2026-02-01',
+        concessive_end: '2027-01-31',
+        status: 'available',
+        entitled_days: 30,
+        enjoyed_days: 30
+      }
+    ],
+    hr_attendance_events: [
+      {
+        id: 'att-lucas-1',
+        tenant_id: 't-audit',
+        profile_id: 'p-lucas',
+        work_date: '2026-12-10',
+        event_type: 'clock_in',
+        source: 'totem_pin',
+        status: 'valid'
+      }
+    ]
+  });
+
+  // Verify resolveCurrentHrActor from simulated localStorage when explicit actor is omitted
+  const prevLocalStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem(k) {
+      if (k === 'client_user') {
+        return JSON.stringify({
+          id: 'actor-99',
+          full_name: 'Ronaldo Clemente',
+          email: 'ronaldo.xpointsolucoes@gmail.com',
+          role: 'company_admin'
+        });
+      }
+      return null;
+    }
+  };
+
+  try {
+    const resolvedActor = await resolveCurrentHrActor(null, { client: mock.client });
+    assert.equal(resolvedActor.name, 'Ronaldo Clemente');
+    assert.equal(resolvedActor.email, 'ronaldo.xpointsolucoes@gmail.com');
+    assert.equal(resolvedActor.userId, 'actor-99');
+
+    // 1. Inline Quick Cargo Creation + Full 360º Edit (role, salary, bank, address, checklists, create_slot, new PIN)
+    const sommelierCargo = await createCargoQuick(
+      't-audit',
+      { name: 'Sommelier & Maitre', sectorId: 'sec-bar', salary: 3200 },
+      { client: mock.client }
+    );
+    assert.equal(sommelierCargo.name, 'Sommelier & Maitre');
+    assert.equal(sommelierCargo.sectorId, 'sec-bar');
+
+    const editedLucas = await upsertCollaborator360(
+      't-audit',
+      {
+        id: 'p-lucas',
+        name: 'Lucas Oliveira Santos',
+        role: 'manager',
+        cargoId: sommelierCargo.id,
+        sectorId: 'sec-bar',
+        unitIds: ['u-matriz', 'u-filial'],
+        sectorIds: ['sec-salao', 'sec-bar'],
+        baseSalary: 3450,
+        vrDaily: 32,
+        vaMonthly: 420,
+        pixKeyType: 'email',
+        pixKey: 'lucas.pix@empresa.com',
+        bankInfo: { bankCode: '341', bankName: 'Itaú', branch: '0001', account: '99887', accountDigit: '5', accountType: 'corrente' },
+        addressInfo: { zipCode: '06754-000', street: 'Av. Brasil', number: '500', city: 'Taboão da Serra', state: 'SP' },
+        emergencyContact: { name: 'Ana Oliveira', relationship: 'Esposa', phone: '11988887777' }
+      },
+      {
+        client: mock.client,
+        generateNewPin: true,
+        syncAssignedChecklistIds: ['chk-fechamento'],
+        slotAction: {
+          mode: 'create_slot',
+          slotTitle: 'Sommelier Líder',
+          sectorId: 'sec-bar',
+          cargoId: sommelierCargo.id,
+          contractualStartTime: '14:00',
+          contractualEndTime: '22:24',
+          breakMinutes: 60,
+          scaleRegime: '5x2'
+        }
+      }
+    );
+
+    assert.equal(editedLucas.name, 'Lucas Oliveira Santos');
+    assert.equal(editedLucas.role, 'manager');
+    assert.equal(editedLucas.baseSalary, 3450);
+    assert.NotEqual?.(editedLucas.pin, '54321');
+    assert.notEqual(editedLucas.pin, '54321');
+    assert.match(String(editedLucas.pin), /^[0-9]{5}$/);
+    assert.deepEqual(editedLucas.assignedChecklistIds, ['chk-fechamento']);
+    assert.deepEqual(editedLucas.unitIds.sort(), ['u-filial', 'u-matriz']);
+    assert.deepEqual(editedLucas.sectorIds.sort(), ['sec-bar', 'sec-salao']);
+    assert.equal(editedLucas.slotCode, '03');
+    assert.equal(editedLucas.slotStartTime, '14:00');
+    assert.equal(editedLucas.slotEndTime, '22:24');
+
+    // Old slot-lucas must have been released to open_vacancy
+    const oldSlot = mock.store.hr_workforce_slots.find((s) => s.id === 'slot-lucas');
+    assert.equal(oldSlot.status, 'open_vacancy');
+    assert.equal(oldSlot.profile_id, null);
+
+    // Check field-by-field pt-BR diffs & actor recorded in hr_audit_logs + operation_logs
+    const editLogs = await fetchHrAuditLogs(
+      't-audit',
+      { targetCollaboratorId: 'p-lucas', action: 'update' },
+      { client: mock.client }
+    );
+    assert.equal(editLogs.length, 1);
+    assert.equal(editLogs[0].actorName, 'Ronaldo Clemente');
+    assert.equal(editLogs[0].actorEmail, 'ronaldo.xpointsolucoes@gmail.com');
+    const changedFieldNames = editLogs[0].changedFields.map((f) => f.field);
+    assert.ok(changedFieldNames.includes('name'));
+    assert.ok(changedFieldNames.includes('baseSalary'));
+    assert.ok(changedFieldNames.includes('role'));
+    assert.ok(changedFieldNames.includes('pin'));
+    assert.ok(changedFieldNames.includes('pixKey'));
+    assert.ok(changedFieldNames.includes('bankInfo.bankName'));
+    assert.ok(changedFieldNames.includes('addressInfo.city'));
+    assert.ok(changedFieldNames.includes('assignedChecklistIds'));
+    assert.ok(changedFieldNames.includes('workforceSlot'));
+
+    // Direct unit check on computeCollaboratorFieldDiffs
+    const sampleDiffs = computeCollaboratorFieldDiffs(
+      { baseSalary: 1900, pixKey: null },
+      { baseSalary: 2500, pixKey: '11999990001' }
+    );
+    assert.equal(sampleDiffs.length, 2);
+    assert.equal(sampleDiffs[0].label, 'Salário Base (R$)');
+
+    // 2. terminateCollaborator360: archives in Desligados, hides from readiness, releases 5x2 slot, removes from active checklists, keeps dossier intact
+    const terminatedLucas = await terminateCollaborator360(
+      't-audit',
+      {
+        profileId: 'p-lucas',
+        terminationDate: '2026-12-30',
+        terminationModality: 'sem_justa_causa',
+        terminationReason: 'Reestruturação operacional de fim de ano',
+        terminationNotes: 'Aviso indenizado pago no TRCT',
+        rehireEligible: true,
+        releaseWorkforceSlotAsVacancy: true,
+        removeFromActiveChecklists: true,
+        clearTotemPin: true
+      },
+      {
+        client: mock.client,
+        actor: { userId: 'u-gestora', name: 'Julinha Gestora', email: 'julinha@empresa.com', role: 'company_admin' }
+      }
+    );
+
+    assert.equal(terminatedLucas.isActive, false);
+    assert.equal(terminatedLucas.lifecycleStatus, 'terminated');
+    assert.equal(terminatedLucas.terminationDate, '2026-12-30');
+    assert.equal(terminatedLucas.terminationModality, 'sem_justa_causa');
+    assert.equal(terminatedLucas.terminatedByName, 'Julinha Gestora');
+    assert.equal(terminatedLucas.pin, null);
+    assert.ok(terminatedLucas.archivedAt);
+    assert.equal(terminatedLucas.workforceSlotId, null);
+    assert.deepEqual(terminatedLucas.assignedChecklistIds, []);
+
+    const slot03 = mock.store.hr_workforce_slots.find((s) => s.slot_code === '03');
+    assert.equal(slot03.status, 'open_vacancy');
+    assert.equal(slot03.profile_id, null);
+
+    // Confirm terminated Lucas (even if we strip his CPF) NEVER appears in active readiness gaps
+    mock.store.users_profiles.find((p) => p.id === 'p-lucas').cpf = null;
+    const overviewAfterTerm = await fetchHrModule360Overview('t-audit', 'u-matriz', { client: mock.client });
+    assert.equal(
+      overviewAfterTerm.readiness.collaboratorGaps.some((g) => g.profileId === 'p-lucas'),
+      false,
+      'Terminated collaborator must be completely ignored by evaluateEstablishmentReadiness'
+    );
+
+    // Confirm historical dossier remains 100% intact for terminated collaborator
+    const lucasDossier = await fetchCollaboratorHistoricalDossier('t-audit', 'p-lucas', {
+      client: mock.client
+    });
+    assert.ok(lucasDossier.collaborator);
+    assert.equal(lucasDossier.collaborator.lifecycleStatus, 'terminated');
+    assert.equal(lucasDossier.payrollEntries.length, 1);
+    assert.equal(lucasDossier.vacations.length, 1);
+    assert.equal(lucasDossier.attendanceEvents.length, 1);
+    assert.equal(lucasDossier.auditLogs[0].action, 'terminate');
+    assert.equal(lucasDossier.auditLogs[0].actorName, 'Julinha Gestora');
+
+    // 3. reactivateCollaborator360: restores to active, links back to slot03, auto-generates PIN & logs 'reactivate'
+    const reactivatedLucas = await reactivateCollaborator360(
+      't-audit',
+      {
+        profileId: 'p-lucas',
+        lifecycleStatus: 'active',
+        hireDate: '2027-01-05',
+        targetSlotId: slot03.id,
+        reason: 'Recontratação aprovada pela diretoria'
+      },
+      { client: mock.client }
+    );
+    assert.equal(reactivatedLucas.isActive, true);
+    assert.equal(reactivatedLucas.lifecycleStatus, 'active');
+    assert.equal(reactivatedLucas.archivedAt, null);
+    assert.equal(reactivatedLucas.terminationDate, null);
+    assert.equal(reactivatedLucas.slotCode, '03');
+    assert.match(String(reactivatedLucas.pin), /^[0-9]{5}$/);
+
+    const reactivateLogs = await fetchHrAuditLogs(
+      't-audit',
+      { targetCollaboratorId: 'p-lucas', action: 'reactivate' },
+      { client: mock.client }
+    );
+    assert.equal(reactivateLogs.length, 1);
+
+    // 4. deleteCollaborator360: enforces mandatory reason, cleans slot & permissions, preserves tenant_users, and retains permanent audit + operation_logs snapshot!
+    await assert.rejects(
+      () => deleteCollaborator360('t-audit', { profileId: 'p-duplicado', reason: '   ' }, { client: mock.client }),
+      /motivo/i
+    );
+
+    const delResult = await deleteCollaborator360(
+      't-audit',
+      {
+        profileId: 'p-duplicado',
+        reason: 'Cadastro criado em duplicidade durante implantação',
+        releaseWorkforceSlotAsVacancy: true
+      },
+      {
+        client: mock.client,
+        actor: { userId: 'actor-99', name: 'Ronaldo Clemente', email: 'ronaldo.xpointsolucoes@gmail.com', role: 'super_admin' }
+      }
+    );
+
+    assert.equal(delResult.ok, true);
+    assert.equal(delResult.deletedProfileId, 'p-duplicado');
+    assert.equal(mock.store.users_profiles.some((p) => p.id === 'p-duplicado'), false);
+    // tenant_users admin login MUST NEVER be deleted!
+    assert.equal(mock.store.tenant_users.some((tu) => tu.id === 'tu-admin'), true);
+    // Occupied slot-dup released to open_vacancy
+    const releasedDupSlot = mock.store.hr_workforce_slots.find((s) => s.id === 'slot-dup');
+    assert.equal(releasedDupSlot.profile_id, null);
+    assert.equal(releasedDupSlot.status, 'open_vacancy');
+
+    // Confirm hr_audit_logs retains actor, reason, target_collaborator_id, and before_snapshot AFTER deletion!
+    const deleteAuditLogs = await fetchHrAuditLogs(
+      't-audit',
+      { targetCollaboratorId: 'p-duplicado', action: 'delete' },
+      { client: mock.client }
+    );
+    assert.equal(deleteAuditLogs.length, 1);
+    assert.equal(deleteAuditLogs[0].targetCollaboratorId, 'p-duplicado');
+    assert.equal(deleteAuditLogs[0].targetCollaboratorName, 'Cadastro Duplicado Teste');
+    assert.equal(deleteAuditLogs[0].actorName, 'Ronaldo Clemente');
+    assert.equal(deleteAuditLogs[0].reason, 'Cadastro criado em duplicidade durante implantação');
+    assert.ok(deleteAuditLogs[0].beforeSnapshot);
+    assert.equal(deleteAuditLogs[0].beforeSnapshot.name, 'Cadastro Duplicado Teste');
+    assert.equal(deleteAuditLogs[0].beforeSnapshot.historicalCounts.payrollEntries, 1);
+
+    // Confirm operation_logs mirror ALSO retains actor, reason, and before_snapshot AFTER deletion!
+    const opDeleteLog = mock.store.operation_logs.find(
+      (l) => l.action === 'DELETE' && l.record_id === 'p-duplicado'
+    );
+    assert.ok(opDeleteLog, 'Expected DELETE mirror row in operation_logs');
+    assert.equal(opDeleteLog.table_name, 'users_profiles');
+    assert.equal(opDeleteLog.user_name, 'Ronaldo Clemente');
+    assert.equal(opDeleteLog.before_state.name, 'Cadastro Duplicado Teste');
+    assert.equal(opDeleteLog.after_state.reason, 'Cadastro criado em duplicidade durante implantação');
+    assert.ok(opDeleteLog.after_state.before_snapshot);
+
+    // Confirm fetchCollaboratorHistoricalDossier reconstructs deleted collaborator dossier from hr_audit_logs!
+    const deletedDossier = await fetchCollaboratorHistoricalDossier('t-audit', 'p-duplicado', {
+      client: mock.client
+    });
+    assert.equal(deletedDossier.collaborator, null);
+    assert.ok(deletedDossier.deletedSnapshot);
+    assert.equal(deletedDossier.deletedSnapshot.name, 'Cadastro Duplicado Teste');
+    assert.equal(deletedDossier.payrollEntries.length, 1);
+    assert.equal(deletedDossier.auditLogs.length, 1);
+  } finally {
+    globalThis.localStorage = prevLocalStorage;
+  }
 });
