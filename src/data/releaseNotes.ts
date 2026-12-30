@@ -712,6 +712,62 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.1.0',
+    date: '29/12/2026',
+    summary:
+      'Normalização Automática de Horários 12h → 24h da Maquininha Rede (02:45 → 14:45 em Todos os Cards e Relatórios) & Soma Explícita no Topo dos Cards de Pagamento Dividido / Agrupado (v9.1.0)',
+    notes: [
+      {
+        id: 'v9-1-0-rede-12h-to-24h-normalization-and-split-sum-header',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Normalização Automática de Horários 12h → 24h da Rede & Soma Explícita no Topo de Pagamentos Divididos',
+        description:
+          'Converte automaticamente os horários exportados pelo portal da Rede em relógio de 12 horas (ex: 02:45:00 da tarde exportado sem PM) para o padrão 24h (14:45:00) alinhado ao PDV, e exibe no topo de toda sugestão de pagamento dividido (1:N) ou agrupado (N:1) a fórmula completa e a soma exata dos valores (ex: Soma (2 valores): R$ 158,00 + R$ 97,75 = R$ 255,75 ✓ Bate 100%).',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Conferência de Caixa (/conferencia-caixa) • Aba Sugestões & Relatórios Rede',
+          purpose:
+            'Eliminar a impressão falsa de vendas de madrugada em relatórios CSV da Rede exportados no formato 12h e permitir validar instantaneamente no topo do card a soma de 2 ou mais entradas sem precisar somar de cabeça.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conferência Caixa (/conferencia-caixa)',
+            '2. Abra uma conferência com relatórios da Rede e acesse a aba "Sugestões" (ou clique em uma linha do Espelho)',
+            '3. Veja no topo dos cards "Pagamento Dividido (1:N)" / "Agrupado (N:1)" o selo "Soma (N valores): ... = R$ Total" e os horários normalizados em 24h'
+          ],
+          howToTest: [
+            '1. Acesse Conferência Caixa (/conferencia-caixa) na conferência de 27/12/2026.',
+            '2. Abra a aba "Sugestões" e localize o card "Pagamento Dividido (1:N)" (ex: Mesa 226 — R$ 255,75).',
+            '3. Confira no topo do card a pílula "Soma (2 valores): R$ 158,00 + R$ 97,75 = R$ 255,75 ✓ Bate 100%" e veja os horários da Rede exibidos em 24h (14:45:00 e 14:45:30 ao lado do PDV 14:42:40).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Conferência de Caixa (/conferencia-caixa) ➔ Aba Sugestões (Card 1:N / N:1)',
+            contextElements: ['✨ PAGAMENTO DIVIDIDO (1:N)', 'PDV: R$ 255,75 (14:42:40)', 'Rede 14:45:00 + 14:45:30'],
+            targetButtonLabel: 'Soma (2 valores): R$ 158,00 + R$ 97,75 = R$ 255,75 👆 Clique Aqui',
+            targetButtonPosition:
+              'Topo do card de sugestão dividida/agrupada (ao lado do selo Pagamento Dividido 1:N) e cabeçalho do bloco Banco/Maquininha',
+            visualPreviewVariant: 'hub-account-limits'
+          },
+          quickAction: {
+            label: 'Abrir Conferência de Caixa',
+            route: '/conferencia-caixa'
+          }
+        }
+      },
+      {
+        id: 'v9-1-0-improvement-raw-report-viewer-rede-24h-and-voucher-heal',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Visualizador de Relatório Real Rede em 24h (com Referência Original 12h) e Auto-Cura de Bandeiras Voucher',
+        description:
+          'Exibe o horário 24h normalizado também ao clicar em "Relatório" para inspecionar o CSV da Rede (mantendo a anotação discreta "CSV 12h: 02:45:00" para auditoria fiel ao arquivo) e corrige automaticamente bandeiras Ticket/Alelo/Pluxee/VR salvas em sessões anteriores para VOUCHER.'
+      }
+    ]
+  },
+  {
     version: '9.0.9',
     date: '29/12/2026',
     summary:

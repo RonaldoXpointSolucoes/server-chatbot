@@ -4,6 +4,7 @@ import {
   isAcquirerSingleDayVirada,
   normalizeAsciiUpper,
   normalizePdvPayment,
+  normalizeRede12hRows,
   classifyOfxCredit
 } from './cashFormulaRules.mjs';
 import {
@@ -560,19 +561,23 @@ function parseRedeMatrix(rawMatrix, fmtMatrix) {
     });
   }
 
+  const normalizedRows = normalizeRede12hRows(rows);
+  const rede12hShiftedCount = normalizedRows.filter((r) => Boolean(r.rede12hNormalized)).length;
+
   return {
     fileType: 'adquirente_rede',
     status: 'ok',
     periodStart: minDate,
     periodEnd: maxDate,
     warnings: [],
-    rows,
+    rows: normalizedRows,
     summary: {
-      totalRows: rows.length,
-      approvedRows: rows.filter(r => r.isApproved).length,
+      totalRows: normalizedRows.length,
+      approvedRows: normalizedRows.filter(r => r.isApproved).length,
       distinctDatesCount: distinctDates.size,
       terminalCodes: Array.from(terminalCodesSet).sort(),
-      cnpjs: Array.from(cnpjsSet).sort()
+      cnpjs: Array.from(cnpjsSet).sort(),
+      ...(rede12hShiftedCount > 0 ? { rede12hNormalizedCount: rede12hShiftedCount } : {})
     }
   };
 }

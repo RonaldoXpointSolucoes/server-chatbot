@@ -447,3 +447,254 @@ export function evaluateNonPdvTransferCandidate(
     suggestedPattern: originPattern
   };
 }
+
+/**
+ * Formata segundos do dia (0..86399) para HH:MM:SS em formato 24h.
+ */
+export function formatSecondsToTimeStr(seconds) {
+  const total = ((Math.round(Number(seconds || 0)) % 86400) + 86400) % 86400;
+  const hh = String(Math.floor(total / 3600)).padStart(2, '0');
+  const mm = String(Math.floor((total % 3600) / 60)).padStart(2, '0');
+  const ss = String(total % 60).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function parseRawHourMinuteSec(timeStr, fallbackSec = 0) {
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(String(timeStr || '').trim());
+  if (m) {
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    const ss = Number(m[3] || 0);
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59) {
+      return { hour: hh, sec: hh * 3600 + mm * 60 + ss, valid: true };
+    }
+  }
+  const cleanSec = Number(fallbackSec);
+  if (Number.isFinite(cleanSec) && cleanSec >= 0 && cleanSec < 86400) {
+    return { hour: Math.floor(cleanSec / 3600), sec: Math.round(cleanSec), valid: Boolean(timeStr) };
+  }
+  return { hour: -1, sec: 0, valid: false };
+}
+
+/**
+ * Normaliza horários exportados pelo portal da Rede em relógio de 12h (01:00:00..12:59:59 sem AM/PM)
+ * para o formato padrão 24h (13:00:00..23:59:59), preservando `rawTimeStr` e `rawSecondsOfDay`.
+ *
+ * Regras de segurança:
+ * 1. Se qualquer linha do arquivo já possuir hora 00 ou 13..23, o arquivo já está em 24h (nada é alterado).
+ * 2. Dentro de cada data, reconstrói a ordem cronológica real (via progressão de NSU de mesmo comprimento
+ *    e posição do meio-dia 12:xx no CSV decrescente padrão da Rede): tudo que ocorre cronologicamente após
+ *    12:xx PM (ou após virada 08..11 AM -> 01..11 PM) com hora 01..11 recebe +12h (13:00..23:59).
+ * 3. Para terminais ligados apenas à tarde (ex.: 02:13..04:56 sem linha 12:xx no próprio CSV) ou à noite,
+ *    usa o contexto de vendas 24h do PDV (`pdvRows`) e a janela vespertina (01:00..05:59) para converter com precisão.
+ */
+export function normalizeRede12hRows(rows = [], { pdvRows = null, targetEndDate = '' } = {}) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+
+  const meta = rows.map((row, idx) => {
+    const rawTimeStr = String(row?.rawTimeStr || row?.metadata?.rawTimeStr || row?.timeStr || '').trim();
+    const rawSecCandidate =
+      row?.rawSecondsOfDay !== undefined
+        ? Number(row.rawSecondsOfDay)
+        : row?.metadata?.rawSecondsOfDay !== undefined
+          ? Number(row.metadata.rawSecondsOfDay)
+          : Number(row?.secondsOfDay || 0);
+    const parsed = row?.hasTime === false ? { hour: -1, sec: 0, valid: false } : parseRawHourMinuteSec(rawTimeStr, rawSecCandidate);
+    const nsuDigits = String(row?.nsu || row?.metadata?.nsu || '').trim().replace(/\D/g, '');
+    return {
+      idx,
+      row,
+      rawTimeStr,
+      rawSec: parsed.sec,
+      hour: parsed.hour,
+      valid: parsed.valid,
+      dateStr: String(row?.dateStr || '').trim(),
+      nsuDigits: nsuDigits.length >= 5 ? nsuDigits : ''
+    };
+  });
+
+  // Se o arquivo já contém qualquer hora explícita de 24h (00:xx ou 13:xx..23:xx), preserva formato 24h nativo
+  const hasExplicit24h = meta.some((m) => m.valid && (m.hour === 0 || m.hour >= 13));
+  if (hasExplicit24h) {
+    return rows.map((r) => ({ ...r }));
+  }
+
+  const hasPdvContext = Array.isArray(pdvRows) && pdvRows.length > 0;
+  const pdvItems = hasPdvContext
+    ? pdvRows
+        .filter((p) => p && Number(p.amountCents || 0) >= 0 && (p.timeStr || Number.isFinite(Number(p.secondsOfDay))))
+        .map((p) => ({
+          dateStr: String(p.dateStr || '').trim(),
+          sec: Number(p.secondsOfDay || 0),
+          hour: Math.floor(Number(p.secondsOfDay || 0) / 3600),
+          amountCents: Number(p.amountCents || 0)
+        }))
+    : [];
+
+  const shiftFlags = new Array(rows.length).fill(0); // 0 = manter, +1 = somar 12h (PM), -1 = subtrair 12h (12:xx AM -> 00:xx)
+
+  const indicesByDate = new Map();
+  for (const m of meta) {
+    if (!m.valid || m.hour < 1 || m.hour > 12) continue;
+    const key = m.dateStr || '_nodate_';
+    if (!indicesByDate.has(key)) indicesByDate.set(key, []);
+    indicesByDate.get(key).push(m.idx);
+  }
+
+  for (const [dateKey, groupIndices] of indicesByDate.entries()) {
+    // Determina se o CSV está em ordem decrescente (mais recente no topo, padrão Rede) ou crescente
+    let descNsuVotes = 0;
+    let ascNsuVotes = 0;
+    const nsuByLen = new Map();
+    for (const idx of groupIndices) {
+      const d = meta[idx].nsuDigits;
+      if (!d) continue;
+      const len = d.length;
+      if (!nsuByLen.has(len)) nsuByLen.set(len, []);
+      nsuByLen.get(len).push({ pos: idx, val: Number(d) });
+    }
+    for (const list of nsuByLen.values()) {
+      for (let i = 0; i + 1 < list.length; i++) {
+        if (list[i].val > list[i + 1].val) descNsuVotes += 1;
+        else if (list[i].val < list[i + 1].val) ascNsuVotes += 1;
+      }
+    }
+
+    let isNewestFirst = true;
+    if (descNsuVotes !== ascNsuVotes) {
+      isNewestFirst = descNsuVotes > ascNsuVotes;
+    } else {
+      const firstNoonPos = groupIndices.findIndex((idx) => meta[idx].hour === 12);
+      const firstEarlyAfternoonPos = groupIndices.findIndex((idx) => meta[idx].hour >= 1 && meta[idx].hour <= 5);
+      if (firstNoonPos !== -1 && firstEarlyAfternoonPos !== -1) {
+        isNewestFirst = firstEarlyAfternoonPos < firstNoonPos;
+      } else if (groupIndices.length >= 2) {
+        const firstSec = meta[groupIndices[0]].rawSec;
+        const lastSec = meta[groupIndices[groupIndices.length - 1]].rawSec;
+        if (firstSec !== lastSec) {
+          isNewestFirst = firstSec > lastSec;
+        }
+      }
+    }
+
+    const chronoIndices = isNewestFirst ? [...groupIndices].reverse() : [...groupIndices];
+
+    // Passo A: Caminhada cronológica (antigo -> recente) detectando passagem pelo meio-dia (12:xx PM) ou virada 08..11 AM -> 01..11 PM
+    let seenMorning8to11 = false;
+    let enteredAfternoonPm = false;
+    let lastChronoHour = -1;
+
+    for (let c = 0; c < chronoIndices.length; c++) {
+      const idx = chronoIndices[c];
+      const h = meta[idx].hour;
+
+      if (h === 12) {
+        // Verifica se este 12:xx é meia-noite (12:xx AM) seguido mais tarde por manhã 08..11 antes de 01..05
+        let followedByMorningBeforeAfternoon = false;
+        if (!seenMorning8to11 && !enteredAfternoonPm) {
+          for (let k = c + 1; k < chronoIndices.length; k++) {
+            const hk = meta[chronoIndices[k]].hour;
+            if (hk >= 8 && hk <= 11) {
+              followedByMorningBeforeAfternoon = true;
+              break;
+            }
+            if (hk >= 1 && hk <= 5) break;
+          }
+        }
+        if (followedByMorningBeforeAfternoon) {
+          shiftFlags[idx] = -1; // 12:xx AM -> 00:xx
+        } else {
+          enteredAfternoonPm = true; // 12:xx PM (meio-dia) -> próximos 01..11 são PM (+12h)
+        }
+      } else if (enteredAfternoonPm) {
+        if (h >= 1 && h <= 11) {
+          shiftFlags[idx] = 1;
+        }
+      } else {
+        if (seenMorning8to11 && h >= 1 && h <= 11 && lastChronoHour >= 8 && h < lastChronoHour) {
+          // Virada direta de manhã (ex: 11:45 AM) para tarde (ex: 01:10 PM) sem venda às 12:xx
+          enteredAfternoonPm = true;
+          shiftFlags[idx] = 1;
+        } else if (h >= 8 && h <= 11) {
+          seenMorning8to11 = true;
+        }
+      }
+
+      lastChronoHour = h;
+    }
+
+    // Passo B: Desambiguação para terminais ligados apenas à tarde (01:00..05:59 sem 12:xx) ou noite (06:00..11:59 c/ contexto PDV)
+    const isAfterTargetEnd = Boolean(targetEndDate && mDateFilterRequired(dateKey) && dateKey > targetEndDate);
+    const lateEveningPdvOnTargetEnd = isAfterTargetEnd
+      ? pdvItems.filter((p) => p.dateStr === targetEndDate && p.sec >= 21 * 3600)
+      : [];
+    const pdvForDate = pdvItems.filter((p) => !mDateFilterRequired(dateKey) || !p.dateStr || p.dateStr === dateKey);
+    const effectivePdvPool = pdvForDate.length > 0 ? pdvForDate : isAfterTargetEnd ? [] : pdvItems;
+    const hasPdvMadrugada1to5 = effectivePdvPool.some((p) => p.hour >= 1 && p.hour <= 5);
+    const allGroupIn1to5 = groupIndices.every((idx) => meta[idx].hour >= 1 && meta[idx].hour <= 5);
+
+    for (const idx of groupIndices) {
+      if (shiftFlags[idx] !== 0) continue;
+      const m = meta[idx];
+
+      if (m.hour >= 1 && m.hour <= 5) {
+        const amt = Number(m.row?.amountCents || 0);
+        const matchesLateEveningRollover =
+          isAfterTargetEnd &&
+          m.hour <= 3 &&
+          amt > 0 &&
+          lateEveningPdvOnTargetEnd.some((p) => Math.abs(p.amountCents - amt) <= 15);
+        if (matchesLateEveningRollover) {
+          continue;
+        }
+        if (effectivePdvPool.length > 0) {
+          const hasAfternoonPdv = effectivePdvPool.some((p) => Math.abs(p.sec - (m.rawSec + 43200)) <= 3 * 3600);
+          if (!hasPdvMadrugada1to5 && (hasAfternoonPdv || effectivePdvPool.every((p) => p.hour >= 6))) {
+            shiftFlags[idx] = 1;
+          }
+        } else if (allGroupIn1to5 || enteredAfternoonPm) {
+          // Arquivo standalone da Rede contendo apenas 01:00..05:59 (tarde 13:00..17:59 em 12h)
+          shiftFlags[idx] = 1;
+        }
+      } else if (m.hour >= 6 && m.hour <= 11 && effectivePdvPool.length > 0) {
+        const amt = Number(m.row?.amountCents || 0);
+        const exactAm = amt > 0 && effectivePdvPool.some((p) => Math.abs(p.amountCents - amt) <= 15 && Math.abs(p.sec - m.rawSec) <= 3600);
+        const exactPm = amt > 0 && effectivePdvPool.some((p) => Math.abs(p.amountCents - amt) <= 15 && Math.abs(p.sec - (m.rawSec + 43200)) <= 3600);
+        if (exactPm && !exactAm) {
+          shiftFlags[idx] = 1;
+        } else if (!exactAm) {
+          const nearAm = effectivePdvPool.some((p) => Math.abs(p.sec - m.rawSec) <= 5400);
+          const nearPm = effectivePdvPool.some((p) => Math.abs(p.sec - (m.rawSec + 43200)) <= 5400);
+          if (nearPm && !nearAm) {
+            shiftFlags[idx] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  return meta.map((m, idx) => {
+    const flag = shiftFlags[idx];
+    if (!m.valid || flag === 0) {
+      return {
+        ...m.row,
+        ...(m.row?.rawTimeStr ? { rawTimeStr: m.row.rawTimeStr } : {}),
+        ...(m.row?.rawSecondsOfDay !== undefined ? { rawSecondsOfDay: m.row.rawSecondsOfDay } : {})
+      };
+    }
+    const newSec = flag === 1 ? m.rawSec + 43200 : Math.max(0, m.rawSec - 43200);
+    const newTimeStr = formatSecondsToTimeStr(newSec);
+    return {
+      ...m.row,
+      rawTimeStr: m.rawTimeStr,
+      rawSecondsOfDay: m.rawSec,
+      timeStr: newTimeStr,
+      secondsOfDay: newSec,
+      rede12hNormalized: true
+    };
+  });
+}
+
+function mDateFilterRequired(dateKey) {
+  return Boolean(dateKey && dateKey !== '_nodate_');
+}

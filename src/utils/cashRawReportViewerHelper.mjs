@@ -8,6 +8,7 @@ import {
   normalizePosTerminalCode,
   resolvePosNicknameFromMap
 } from './cashPosTerminalHelper.mjs';
+import { normalizeRede12hRows } from './cashFormulaRules.mjs';
 
 export const RAW_REPORT_TYPE_TITLES = {
   pdv_vendas: 'PDV Vendas (Recebimentos)',
@@ -559,7 +560,8 @@ function buildTabularPdvDescontos(baseMeta, rows, opts) {
   };
 }
 
-function buildTabularAcquirer(baseMeta, rows, opts) {
+function buildTabularAcquirer(baseMeta, rawRows, opts) {
+  const rows = baseMeta.fileType === 'adquirente_rede' ? normalizeRede12hRows(rawRows) : rawRows;
   const statusOptions = [
     { value: 'approved', label: 'Aprovadas', count: rows.filter((r) => Boolean(r.isApproved)).length },
     { value: 'denied', label: 'Negadas / Canceladas', count: rows.filter((r) => !r.isApproved).length }
@@ -656,12 +658,20 @@ function buildTabularAcquirer(baseMeta, rows, opts) {
       rawRef: String(r.nsu || r.transactionId || ''),
       rawAmountCents: Number(r.amountCents || 0),
       rawTimeStr: String(r.timeStr || ''),
+      rawOrigTimeStr: String(r.rawTimeStr || r.timeStr || ''),
       rawTerminalCode: cleanPdc || cleanSerial,
       rawAcquirer: acquirer,
       tone: r.isApproved ? 'default' : 'danger',
       cells: [
         { key: 'rowIndex', text: String(r.rowIndex ?? idx + 1) },
-        { key: 'dateTime', text: r.timeStr || '-', subText: formatIsoDateBr(r.dateStr) },
+        {
+          key: 'dateTime',
+          text: r.timeStr || '-',
+          subText:
+            r.rede12hNormalized && r.rawTimeStr && r.rawTimeStr !== r.timeStr
+              ? `${formatIsoDateBr(r.dateStr)} • CSV 12h: ${r.rawTimeStr}`
+              : formatIsoDateBr(r.dateStr)
+        },
         {
           key: 'status',
           text: r.statusRaw || (r.isApproved ? 'APROVADA' : 'NÃO APROVADA'),
@@ -1444,7 +1454,8 @@ export function isRawReportRowHighlighted(tableRow, highlightTarget) {
 
   const targetTime = String(highlightTarget.timeStr || '').trim();
   const rowTime = String(tableRow.rawTimeStr || '').trim();
-  if (sameAmount && targetTime && rowTime && targetTime === rowTime) {
+  const rowOrigTime = String(tableRow.rawOrigTimeStr || '').trim();
+  if (sameAmount && targetTime && ((rowTime && targetTime === rowTime) || (rowOrigTime && targetTime === rowOrigTime))) {
     return true;
   }
 

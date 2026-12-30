@@ -4,6 +4,7 @@ import {
   DEFAULT_FORMULA_CONFIG,
   mergeCompanyFormulaRules,
   normalizePdvPayment,
+  normalizeRede12hRows,
   classifyOfxCredit,
   extractOfxOriginPattern,
   extractOfxRulePattern,
@@ -150,4 +151,40 @@ test('normalizePdvPayment reconhece TICKET, VOUCHER, VR exato, BEN, VEROCARD, AL
       `Esperava cartao/credito para ${forma} | ${admin}`
     );
   }
+});
+
+test('normalizeRede12hRows converte relógio 12h da Rede (01:xx..04:xx PM -> 13:xx..16:xx) preservando manhã 11:xx, meio-dia 12:xx e arquivos 24h nativos', () => {
+  // 1) CSV decrescente da Rede (mais recente no topo: 03:50 PM -> 01:02 PM -> 12:54 PM -> 11:31 AM)
+  const sv363956Sample = [
+    { rowIndex: 2, dateStr: '2026-12-27', timeStr: '03:50:38', secondsOfDay: 3 * 3600 + 50 * 60 + 38, nsu: '181408410', amountCents: 11000 },
+    { rowIndex: 22, dateStr: '2026-12-27', timeStr: '01:02:11', secondsOfDay: 1 * 3600 + 2 * 60 + 11, nsu: '178100000', amountCents: 9108 },
+    { rowIndex: 23, dateStr: '2026-12-27', timeStr: '12:54:14', secondsOfDay: 12 * 3600 + 54 * 60 + 14, nsu: '178036140', amountCents: 3533 },
+    { rowIndex: 29, dateStr: '2026-12-27', timeStr: '11:31:30', secondsOfDay: 11 * 3600 + 31 * 60 + 30, nsu: '174351770', amountCents: 3999 }
+  ];
+  const normSv = normalizeRede12hRows(sv363956Sample);
+  assert.equal(normSv[0].timeStr, '15:50:38');
+  assert.equal(normSv[0].rawTimeStr, '03:50:38');
+  assert.equal(normSv[0].rede12hNormalized, true);
+  assert.equal(normSv[1].timeStr, '13:02:11');
+  assert.equal(normSv[2].timeStr, '12:54:14');
+  assert.equal(normSv[3].timeStr, '11:31:30');
+
+  // 2) Maquininha ligada apenas à tarde (ex.: SN713890 02:45:00 e 02:45:30 da Mesa 226) -> 14:45:00 e 14:45:30
+  const sn713890Sample = [
+    { rowIndex: 19, dateStr: '2026-12-27', timeStr: '02:45:30', secondsOfDay: 2 * 3600 + 45 * 60 + 30, amountCents: 9775 },
+    { rowIndex: 20, dateStr: '2026-12-27', timeStr: '02:45:00', secondsOfDay: 2 * 3600 + 45 * 60, amountCents: 15800 }
+  ];
+  const normSn = normalizeRede12hRows(sn713890Sample);
+  assert.equal(normSn[0].timeStr, '14:45:30');
+  assert.equal(normSn[1].timeStr, '14:45:00');
+  assert.equal(normSn[1].rawTimeStr, '02:45:00');
+
+  // 3) Arquivo já em formato 24h (contém hora >= 13 ou 00) nunca é deslocado
+  const native24h = [
+    { rowIndex: 1, dateStr: '2026-12-27', timeStr: '02:15:00', secondsOfDay: 2 * 3600 + 15 * 60, amountCents: 4000 },
+    { rowIndex: 2, dateStr: '2026-12-27', timeStr: '14:30:00', secondsOfDay: 14 * 3600 + 30 * 60, amountCents: 8000 }
+  ];
+  const norm24 = normalizeRede12hRows(native24h);
+  assert.equal(norm24[0].timeStr, '02:15:00');
+  assert.equal(norm24[1].timeStr, '14:30:00');
 });

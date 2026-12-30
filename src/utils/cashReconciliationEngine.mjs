@@ -3,9 +3,11 @@ import {
   UTC_NIGHT_CUTOFF_SEC,
   classifyOfxCredit,
   DEFAULT_FORMULA_CONFIG,
+  formatSecondsToTimeStr,
   isC6PayUtcNightShiftRow,
   normalizeAsciiUpper,
   normalizePdvPayment,
+  normalizeRede12hRows,
   resolveOperationalRolloverCutoffSec
 } from './cashFormulaRules.mjs';
 import { addDaysIso } from './cashFileParsers.mjs';
@@ -393,10 +395,29 @@ function getTimeDiffSec(a, b) {
 export function isRedeAfternoon12hCandidate(redeItem, otherItem) {
   if (!redeItem || !otherItem) return false;
   if (redeItem.source !== 'rede' || otherItem.source === 'rede') return false;
+  if (redeItem.rede12hNormalized || redeItem.metadata?.rede12hNormalized) return false;
   const redeSec = Number(redeItem.secondsOfDay || 0);
   const otherSec = Number(otherItem.secondsOfDay || 0);
   // Relatórios da Rede exportam 13:00..23:59 (01:00 PM..11:59 PM) como 01:00..11:59 sem AM/PM
   return redeSec >= 3600 && redeSec < 12 * 3600 && otherSec >= 12 * 3600;
+}
+
+function promoteRedeItemTo24h(redeItem) {
+  if (!redeItem || redeItem.source !== 'rede') return;
+  if (redeItem.rede12hNormalized || redeItem.metadata?.rede12hNormalized) return;
+  const sec = Number(redeItem.secondsOfDay || 0);
+  if (sec < 3600 || sec >= 12 * 3600) return;
+  const rawTimeStr = redeItem.metadata?.rawTimeStr || redeItem.timeStr || '';
+  const newSec = sec + 12 * 3600;
+  redeItem.secondsOfDay = newSec;
+  redeItem.timeStr = formatSecondsToTimeStr(newSec);
+  redeItem.rede12hNormalized = true;
+  redeItem.metadata = {
+    ...(redeItem.metadata || {}),
+    rawTimeStr,
+    rawSecondsOfDay: sec,
+    rede12hNormalized: true
+  };
 }
 
 export function getEffectiveTimeDiffResult(itemA, itemB) {
@@ -3173,24 +3194,42 @@ export function runCashReconciliation({
     const fileKeyCounts = new Map();
     const fileStat = createSourcePeriodStat(f, 'adquirente_rede');
     sourcePeriodStats.push(fileStat);
-    for (const row of (f.rows || [])) {
+    const normalizedRedeRows = normalizeRede12hRows(f.rows || [], {
+      pdvRows: systemItems,
+      targetEndDate: periodSpec.targetEndDate || ''
+    });
+    for (const row of normalizedRedeRows) {
       fileStat.totalRows += 1;
       const cleanRedeCode = normalizePosTerminalCode(row.terminalCode || row.idPdc || '');
       const redeNickname = resolvePosNicknameFromMap(terminalNicknames, cleanRedeCode);
+      const rawRedeTimeStr = String(row.rawTimeStr || row.timeStr || '');
+      const rawRedeSec = row.rawSecondsOfDay !== undefined ? Number(row.rawSecondsOfDay) : Number(row.secondsOfDay || 0);
+      const bandUpper = normalizeAsciiUpper(row.bandeira || '');
+      const effectiveSubType =
+        row.subType === 'credito' &&
+        (bandUpper.includes('ALELO') ||
+          bandUpper.includes('TICKET') ||
+          bandUpper.includes('SODEXO') ||
+          bandUpper.includes('PLUXEE') ||
+          bandUpper.includes('VOUCHER') ||
+          /\bVR\b/.test(bandUpper))
+          ? 'voucher'
+          : row.subType;
       const item = {
-        id: nextId('real_rede', ['rede', row.nsu || row.transactionId, row.dateStr, row.timeStr, row.amountCents, row.subType]),
+        id: nextId('real_rede', ['rede', row.nsu || row.transactionId, row.dateStr, rawRedeTimeStr, row.amountCents, row.subType]),
         side: 'real',
         source: 'rede',
         category: row.category,
-        subCategory: row.subType,
+        subCategory: effectiveSubType,
         amountCents: row.amountCents,
         netAmountCents: row.netCents,
         feeCents: row.feeCents || 0,
         dateStr: row.dateStr,
         timeStr: row.timeStr,
         secondsOfDay: row.secondsOfDay,
+        rede12hNormalized: Boolean(row.rede12hNormalized),
         referenceCode: row.nsu || row.transactionId || '',
-        description: `Rede ${row.subType?.toUpperCase() || ''} ${row.bandeira || ''}`.trim(),
+        description: `Rede ${effectiveSubType?.toUpperCase() || ''} ${row.bandeira || ''}`.trim(),
         terminalName: formatPosTerminalDisplay({
           code: cleanRedeCode,
           nickname: redeNickname,
@@ -3210,7 +3249,9 @@ export function runCashReconciliation({
           sourceFileType: 'adquirente_rede',
           sourceRowIndex: Number(row.rowIndex ?? fileStat.totalRows),
           rawDateStr: row.dateStr || '',
-          rawTimeStr: row.timeStr || '',
+          rawTimeStr: rawRedeTimeStr,
+          rawSecondsOfDay: rawRedeSec,
+          rede12hNormalized: Boolean(row.rede12hNormalized),
           sourceOriginalPeriodStart: fileStat.originalPeriodStart || '',
           sourceOriginalPeriodEnd: fileStat.originalPeriodEnd || ''
         }
@@ -3238,8 +3279,8 @@ export function runCashReconciliation({
       }
       const refToken = String(row.nsu || row.transactionId || '').trim();
       const redeBaseKey = refToken
-        ? `rede_id|${cleanRedeCode}|${row.dateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${row.subType || ''}|${refToken}`
-        : `rede_row|${cleanRedeCode}|${row.dateStr || ''}|${row.timeStr || ''}|${row.amountCents}|${row.subType || ''}|${String(row.bandeira || '').toUpperCase()}|${row.terminalCode || ''}`;
+        ? `rede_id|${cleanRedeCode}|${row.dateStr || ''}|${rawRedeTimeStr}|${row.amountCents}|${row.subType || ''}|${refToken}`
+        : `rede_row|${cleanRedeCode}|${row.dateStr || ''}|${rawRedeTimeStr}|${row.amountCents}|${row.subType || ''}|${String(row.bandeira || '').toUpperCase()}|${row.terminalCode || ''}`;
       if (checkCrossFileDuplicate(currentFileIdx, fileKeyCounts, redeBaseKey, fileStat, row.amountCents, row.isApproved && row.amountCents > 0)) {
         continue;
       }
@@ -3586,16 +3627,18 @@ export function runCashReconciliation({
   exactCandidates.sort((a, b) => a.score - b.score);
   for (const cand of exactCandidates) {
     if (usedSys.has(cand.sys.id) || usedReal.has(cand.real.id)) continue;
+    if (cand.usedRede12hShift) promoteRedeItemTo24h(cand.real);
+    const isRede12h = Boolean(cand.usedRede12hShift || cand.real.rede12hNormalized || cand.real.metadata?.rede12hNormalized);
     usedSys.add(cand.sys.id);
     usedReal.add(cand.real.id);
     matchedPairs.push({
-      id: cand.usedRede12hShift
+      id: isRede12h
         ? `match_exact_pm_${cand.sys.id}_${cand.real.id}`
         : `match_exact_${cand.sys.id}_${cand.real.id}`,
       matchType: 'matched_exact',
       reasonType: 'exact_1_to_1',
-      reasonText: cand.usedRede12hShift
-        ? `Bateu 1:1 (Rede formato 12h +12h • ${cand.dt}s)`
+      reasonText: isRede12h
+        ? `Bateu 1:1 (Rede 12h→24h • ${cand.dt}s)`
         : `Bateu 1:1 (${cand.dt}s de diferença)`,
       systemItems: [cand.sys],
       realItems: [cand.real],
@@ -3626,6 +3669,8 @@ export function runCashReconciliation({
   posPixAsCardCandidates.sort((a, b) => a.score - b.score);
   for (const cand of posPixAsCardCandidates) {
     if (usedSys.has(cand.sys.id) || usedReal.has(cand.real.id)) continue;
+    if (cand.usedRede12hShift) promoteRedeItemTo24h(cand.real);
+    const isRede12h = Boolean(cand.usedRede12hShift || cand.real.rede12hNormalized || cand.real.metadata?.rede12hNormalized);
     usedSys.add(cand.sys.id);
     usedReal.add(cand.real.id);
     const diffCents = cand.real.amountCents - cand.sys.amountCents;
@@ -3633,8 +3678,8 @@ export function runCashReconciliation({
       id: `match_pospix_${cand.sys.id}_${cand.real.id}`,
       matchType: 'matched_exact',
       reasonType: 'pos_pix_as_card',
-      reasonText: cand.usedRede12hShift
-        ? 'Pago via PIX na maquininha (lançado como Cartão no PDV • Rede 12h)'
+      reasonText: isRede12h
+        ? 'Pago via PIX na maquininha (lançado como Cartão no PDV • Rede 12h→24h)'
         : 'Pago via PIX na maquininha (lançado como Cartão no PDV)',
       systemItems: [cand.sys],
       realItems: [cand.real],
@@ -4087,11 +4132,12 @@ export function runCashReconciliation({
 
     const realSumCents = subset.reduce((acc, r) => acc + Number(r.amountCents || 0), 0);
     const splitDiffCents = realSumCents - sys.amountCents;
+    const realPartsLabel = subset.map((r) => formatBrlDiagnostic(r.amountCents)).join(' + ');
 
     const suggestionObj = {
       id: sugId,
       reasonType: 'split_1_to_n',
-      reasonText: `1 venda no PDV (${sys.timeStr}) equivale à soma de ${subset.length} entradas reais`,
+      reasonText: `1 venda no PDV (${sys.timeStr} • ${formatBrlDiagnostic(sys.amountCents)}) equivale à soma de ${subset.length} entradas reais (${realPartsLabel} = ${formatBrlDiagnostic(realSumCents)})`,
       amountCents: sys.amountCents,
       ...(splitDiffCents !== 0 ? { diffCents: splitDiffCents } : {}),
       systemIds: [sys.id],
@@ -4173,10 +4219,11 @@ export function runCashReconciliation({
         ? ' (Atenção: combina Delivery + Mesa/Balcão — confira se o Delivery não teve taxa de entrega adicionada no pagamento)'
         : '';
 
+    const sysPartsLabel = subset.map((s) => formatBrlDiagnostic(s.amountCents)).join(' + ');
     const suggestionObj = {
       id: sugId,
       reasonType: 'grouped_n_to_1',
-      reasonText: `Soma de ${subset.length} vendas do PDV equivale a 1 entrada em ${real.source.toUpperCase()} (${real.timeStr})${mixedDeliveryHint}`,
+      reasonText: `Soma de ${subset.length} vendas do PDV (${sysPartsLabel} = ${formatBrlDiagnostic(sysSumCents)}) equivale a 1 entrada em ${real.source.toUpperCase()} (${real.timeStr} • ${formatBrlDiagnostic(real.amountCents)})${mixedDeliveryHint}`,
       ...(hasDeliveryInSubset ? { isDelivery: true } : {}),
       amountCents: real.amountCents,
       ...(groupDiffCents !== 0 ? { diffCents: groupDiffCents } : {}),

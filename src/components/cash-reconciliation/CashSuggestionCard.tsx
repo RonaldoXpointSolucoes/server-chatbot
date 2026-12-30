@@ -126,6 +126,21 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
                 ? 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-300'
                 : 'bg-amber-500/20 text-amber-700 dark:text-amber-300';
 
+  const sysItemsList = suggestion.systemItems || [];
+  const realItemsList = suggestion.realItems || [];
+  const sysSumCents = sysItemsList.reduce((acc, s) => acc + Number(s.amountCents || 0), 0);
+  const realSumCents = realItemsList.reduce((acc, r) => acc + Number(r.amountCents || 0), 0);
+  const isMultiRealSplit = !isDrawerAnomaly && realItemsList.length > 1;
+  const isMultiSysGroup = !isDrawerAnomaly && sysItemsList.length > 1;
+  const multiSplitDiffCents =
+    (isMultiRealSplit || isMultiSysGroup) && sysItemsList.length > 0 && realItemsList.length > 0
+      ? realSumCents - sysSumCents
+      : 0;
+  const formatPartsFormula = (items: CashReconciliationItem[]) => {
+    const shown = items.slice(0, 4).map((it) => formatCents(it.amountCents));
+    return items.length > 4 ? `${shown.join(' + ')} + …` : shown.join(' + ');
+  };
+
   const canQuickReclassify = Boolean(
     onReclassifySystemItems && sysIds.length > 0 && suggestion.suggestedTargetCategory
   );
@@ -159,9 +174,53 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
               {suggestion.overnightMeta.bankTimeStr} • Abre {suggestion.overnightMeta.businessOpenTimeStr}
             </span>
           )}
-          <span className="text-sm font-black text-slate-900 dark:text-white tabular-nums">
-            {formatCents(suggestion.amountCents)}
-          </span>
+          {isMultiRealSplit ? (
+            <>
+              <span className="text-xs font-bold text-slate-600 dark:text-[#aebac1] tabular-nums">
+                PDV: <strong className="text-slate-900 dark:text-white font-black">{formatCents(sysSumCents || suggestion.amountCents)}</strong>
+              </span>
+              <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/35 text-indigo-800 dark:text-indigo-200 text-xs font-black inline-flex items-center gap-1.5 tabular-nums">
+                <span>
+                  Soma ({realItemsList.length} valores): {formatPartsFormula(realItemsList)} ={' '}
+                  <strong className="underline decoration-indigo-400/60 underline-offset-2">{formatCents(realSumCents)}</strong>
+                </span>
+              </span>
+              {multiSplitDiffCents === 0 ? (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-black uppercase">
+                  ✓ Bate 100%
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-800 dark:text-amber-200 text-[10px] font-black tabular-nums">
+                  Dif. {multiSplitDiffCents > 0 ? `+${formatCents(multiSplitDiffCents)}` : formatCents(multiSplitDiffCents)}
+                </span>
+              )}
+            </>
+          ) : isMultiSysGroup ? (
+            <>
+              <span className="px-2.5 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/35 text-rose-800 dark:text-rose-200 text-xs font-black inline-flex items-center gap-1.5 tabular-nums">
+                <span>
+                  Soma PDV ({sysItemsList.length} valores): {formatPartsFormula(sysItemsList)} ={' '}
+                  <strong className="underline decoration-rose-400/60 underline-offset-2">{formatCents(sysSumCents)}</strong>
+                </span>
+              </span>
+              <span className="text-xs font-bold text-slate-600 dark:text-[#aebac1] tabular-nums">
+                Banco/Maq.: <strong className="text-slate-900 dark:text-white font-black">{formatCents(realSumCents || suggestion.amountCents)}</strong>
+              </span>
+              {multiSplitDiffCents === 0 ? (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-black uppercase">
+                  ✓ Bate 100%
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-800 dark:text-amber-200 text-[10px] font-black tabular-nums">
+                  Dif. {multiSplitDiffCents > 0 ? `+${formatCents(multiSplitDiffCents)}` : formatCents(multiSplitDiffCents)}
+                </span>
+              )}
+            </>
+          ) : (
+            <span className="text-sm font-black text-slate-900 dark:text-white tabular-nums">
+              {formatCents(suggestion.amountCents)}
+            </span>
+          )}
         </div>
 
         <p className="text-xs font-semibold text-slate-700 dark:text-[#d1d7db] leading-relaxed">
@@ -172,10 +231,17 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
           {/* Bloco Esquerdo: Valor lançado no PDV */}
           <div className="rounded-xl bg-white/95 dark:bg-[#0b141a]/90 px-3 py-2.5 border border-slate-200/80 dark:border-[#2a3942] border-l-4 border-l-rose-500/75 space-y-1.5">
             <div className="flex items-center justify-between gap-1.5 flex-wrap">
-              <PdvSourceBadge compact tone="rose" />
-              <span className="text-[10px] font-black uppercase tracking-wide text-rose-700 dark:text-rose-300">
-                Registrado no PDV
-              </span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <PdvSourceBadge compact tone="rose" />
+                <span className="text-[10px] font-black uppercase tracking-wide text-rose-700 dark:text-rose-300">
+                  Registrado no PDV
+                </span>
+              </div>
+              {isMultiSysGroup && (
+                <span className="px-2 py-0.5 rounded-md bg-rose-500/15 border border-rose-500/30 text-rose-700 dark:text-rose-200 text-[10px] font-black tabular-nums">
+                  Soma ({sysItemsList.length}): {formatCents(sysSumCents)}
+                </span>
+              )}
             </div>
             <p className="text-[10px] text-slate-500 dark:text-[#8696a0]">
               Lançado no caixa • clique no valor para ver os itens
@@ -275,7 +341,14 @@ export const CashSuggestionCard: React.FC<CashSuggestionCardProps> = ({
                   <span className="text-[10px] font-black uppercase tracking-wide text-indigo-700 dark:text-indigo-300">
                     Entrou no Banco / Maquininha
                   </span>
-                  <CashOriginStatusPill origin="bank_unmatched" compact />
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {isMultiRealSplit && (
+                      <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/35 text-indigo-700 dark:text-indigo-200 text-[10px] font-black tabular-nums">
+                        Soma ({realItemsList.length}): {formatCents(realSumCents)}
+                      </span>
+                    )}
+                    <CashOriginStatusPill origin="bank_unmatched" compact />
+                  </div>
                 </div>
                 <p className="text-[10px] text-slate-500 dark:text-[#8696a0]">
                   Recebimento real apurado (ainda sem venda vinculada no PDV)

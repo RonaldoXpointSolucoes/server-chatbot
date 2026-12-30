@@ -691,7 +691,11 @@ export function findBestCandidateForSobra(sobraItem, systemPool = [], maxToleran
   let best = null;
   let bestScore = Number.POSITIVE_INFINITY;
   const sobraSec = Number(sobraItem.secondsOfDay || 0);
-  const isRedeAm = sobraItem.source === 'rede' && sobraSec < 12 * 3600;
+  const isRedeAm =
+    sobraItem.source === 'rede' &&
+    !sobraItem.rede12hNormalized &&
+    !sobraItem.metadata?.rede12hNormalized &&
+    sobraSec < 12 * 3600;
 
   for (const sys of systemPool) {
     if (!sys) continue;
