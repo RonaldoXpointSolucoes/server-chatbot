@@ -573,6 +573,12 @@ import {
   auditRagGroundingAndHallucination
 } from '../api-gateway/rag-provenance.js';
 import { generateSafeMessageId } from '../session-manager/outbound-dispatch-registry.js';
+import {
+  selectEligibleReusableRagAudioCandidates,
+  buildReusableRagAudioPromptDirective,
+  resolveReusableRagAudioDirective,
+  dispatchReusableRagAudioToCustomer
+} from './reusable-rag-media.js';
 
 const tenantStorage = new AsyncLocalStorage();
 
@@ -4413,7 +4419,7 @@ class AutomationWorker {
         });
     }
 
-    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, transcription = null, rawPayload = null, messageType = 'text', botId, botSettings, sock, botDelay, botInstructions, history: passedHistory, mediaItems = [], supabaseClient = null, realtimeClient = null, onAttribution = null, onIrreversibleSideEffect = null, onSessionContext = null }) {
+    async generateResponse({ tenantId, instanceId, conversationId, contactId, jid, textMessage, transcription = null, rawPayload = null, messageType = 'text', botId, botSettings, sock, botDelay, botInstructions, history: passedHistory, mediaItems = [], supabaseClient = null, realtimeClient = null, injectedSemanticMatches = null, ragRetrieverFn = null, onAttribution = null, onIrreversibleSideEffect = null, onSessionContext = null, onReusableRagAudio = null }) {
         return tenantStorage.run(tenantId, async () => {
         const dbClient = supabaseClient || supabase;
         let companyName = '';
@@ -4888,36 +4894,51 @@ class AutomationWorker {
             let contextText = '';
             let correctionsText = '';
 
-            if (!isCourierOperationalMode && !isInjectedTestDb) {
-                // 1. Busca contexto Híbrido no RAG 3.0 (Vetorial pgvector + FTS PT-BR + RRF + Autoridade Humana + Anti-Redundância)
-                const transformer = await LocalEmbeddingsPipeline.getInstance();
-                const output = await transformer(expandedQueryText, { pooling: 'mean', normalize: true, priority: 1 });
-                const queryEmbedding = Array.from(output.data);
+            const hasCustomRagInput =
+                Array.isArray(injectedSemanticMatches) || typeof ragRetrieverFn === 'function';
 
-                const effectiveTopK = safeInboxInstanceId ? 7 : 5;
-                const preRagHistoryBlob = Array.isArray(passedHistory)
-                    ? passedHistory.map((h) => h?.parts?.[0]?.text || '').join(' ')
-                    : '';
-                const techCommercialIntent = domainCaps.allowTotemProTools
-                    ? classifyTechCommercialIntent(trimmedMsg, preRagHistoryBlob)
-                    : null;
-                const broadTechRagExpansion =
-                    techCommercialIntent === 'broad_solutions_discovery'
-                        ? ' ecossistema completo solucoes software ERP DataDivas GastroFood App Garcom Cardapio Digital KDS Gestor Delivery Totem PontoGestor 25 anos food service'
-                        : techCommercialIntent === 'software_erp_specific'
-                          ? ' software ERP DataDivas GastroFood App Garcom Cardapio Digital KDS Gestor Delivery planos integracoes iFood Stone Rede'
-                          : '';
-                const rawSemanticMatches = await hybridRetrieveKnowledge({
-                    supabase,
-                    queryEmbedding,
-                    queryText: `${trimmedMsg} ${expandedQueryText !== textMessage ? expandedQueryText : ''}${broadTechRagExpansion}`.trim().slice(0, 420),
-                    tenantId,
-                    agentId: botId || botSettings?.id || null,
-                    instanceId: safeInboxInstanceId,
-                    topK: effectiveTopK,
-                    vectorThreshold: 0.23,
-                    excludeSources: resolveRagExcludedSources(domainCaps)
-                });
+            if (!isCourierOperationalMode && (!isInjectedTestDb || hasCustomRagInput)) {
+                let rawSemanticMatches = [];
+                let queryEmbedding = null;
+                if (Array.isArray(injectedSemanticMatches)) {
+                    rawSemanticMatches = injectedSemanticMatches;
+                } else if (typeof ragRetrieverFn === 'function') {
+                    rawSemanticMatches = await ragRetrieverFn({
+                        queryText: expandedQueryText,
+                        tenantId,
+                        instanceId: safeInboxInstanceId
+                    });
+                } else {
+                    // 1. Busca contexto Híbrido no RAG 3.0 (Vetorial pgvector + FTS PT-BR + RRF + Autoridade Humana + Anti-Redundância)
+                    const transformer = await LocalEmbeddingsPipeline.getInstance();
+                    const output = await transformer(expandedQueryText, { pooling: 'mean', normalize: true, priority: 1 });
+                    queryEmbedding = Array.from(output.data);
+
+                    const effectiveTopK = safeInboxInstanceId ? 7 : 5;
+                    const preRagHistoryBlob = Array.isArray(passedHistory)
+                        ? passedHistory.map((h) => h?.parts?.[0]?.text || '').join(' ')
+                        : '';
+                    const techCommercialIntent = domainCaps.allowTotemProTools
+                        ? classifyTechCommercialIntent(trimmedMsg, preRagHistoryBlob)
+                        : null;
+                    const broadTechRagExpansion =
+                        techCommercialIntent === 'broad_solutions_discovery'
+                            ? ' ecossistema completo solucoes software ERP DataDivas GastroFood App Garcom Cardapio Digital KDS Gestor Delivery Totem PontoGestor 25 anos food service'
+                            : techCommercialIntent === 'software_erp_specific'
+                              ? ' software ERP DataDivas GastroFood App Garcom Cardapio Digital KDS Gestor Delivery planos integracoes iFood Stone Rede'
+                              : '';
+                    rawSemanticMatches = await hybridRetrieveKnowledge({
+                        supabase: dbClient,
+                        queryEmbedding,
+                        queryText: `${trimmedMsg} ${expandedQueryText !== textMessage ? expandedQueryText : ''}${broadTechRagExpansion}`.trim().slice(0, 420),
+                        tenantId,
+                        agentId: botId || botSettings?.id || null,
+                        instanceId: safeInboxInstanceId,
+                        topK: effectiveTopK,
+                        vectorThreshold: 0.23,
+                        excludeSources: resolveRagExcludedSources(domainCaps)
+                    });
+                }
                 semanticMatches = domainCaps.allowTotemProTools
                     ? sanitizeTotemRagChunksForPrompt(rawSemanticMatches)
                     : rawSemanticMatches;
@@ -4934,37 +4955,39 @@ class AutomationWorker {
                                   ragPriceGuard +
                                   antiHallucinationGuard +
                                   semanticMatches.map((m, i) => `[Fonte ${i + 1}: ${m.document_name}${m.section ? ` > ${m.section}` : ''}]\n${m.content}`).join("\n---\n");
-                } else {
+                } else if (!hasCustomRagInput) {
                     contextText =
                         "\n\n### AVISO DE ASSERTIVIDADE (SEM TRECHO ESPECÍFICO NA BASE RAG PARA ESTA PERGUNTA) ###\n" +
                         "Nenhum fragmento específico da Base RAG correspondeu diretamente a esta pergunta. Use apenas os dados confirmados nas configurações oficiais da empresa e nas ferramentas ao vivo disponíveis; JAMAIS invente números de parcelamento, prazos de garantia, frete grátis, medidas técnicas ou políticas internas por suposição.\n";
                 }
 
                 // 1b. Busca correções de raciocínio / comportamento da IA
-                try {
-                    const { data: reasoningAdjustments } = await supabase.rpc('match_ai_reasoning_adjustments', {
-                         query_embedding: queryEmbedding,
-                         match_threshold: 0.55, // Similaridade para correções
-                         match_count: 3,
-                         p_tenant_id: tenantId
-                    });
+                if (!isInjectedTestDb && Array.isArray(queryEmbedding)) {
+                    try {
+                        const { data: reasoningAdjustments } = await supabase.rpc('match_ai_reasoning_adjustments', {
+                             query_embedding: queryEmbedding,
+                             match_threshold: 0.55, // Similaridade para correções
+                             match_count: 3,
+                             p_tenant_id: tenantId
+                        });
 
-                    if (reasoningAdjustments && reasoningAdjustments.length > 0) {
-                        correctionsText = "\n\n### EXEMPLOS DE CORREÇÕES DE COMPORTAMENTO ANTERIORES (OBRIGATÓRIO SEGUIR) ###\n" +
-                                          "O atendente corrigiu anteriormente respostas para perguntas similares de clientes. " +
-                                          "Você deve seguir estritamente as diretrizes de tom, comportamento e resposta esperada abaixo:\n" +
-                                          reasoningAdjustments.map((r, idx) => {
-                                            let text = `Correção ${idx + 1}:\n`;
-                                            if (r.context_summary) {
-                                                text += `- Contexto/Memória da Conversa: "${r.context_summary}"\n`;
-                                            }
-                                            text += `- Pergunta Similar do Cliente: "${r.user_query}"\n` +
-                                                    `- Resposta Esperada Corrigida: "${r.corrected_response}"`;
-                                            return text;
-                                          }).join("\n---\n");
+                        if (reasoningAdjustments && reasoningAdjustments.length > 0) {
+                            correctionsText = "\n\n### EXEMPLOS DE CORREÇÕES DE COMPORTAMENTO ANTERIORES (OBRIGATÓRIO SEGUIR) ###\n" +
+                                              "O atendente corrigiu anteriormente respostas para perguntas similares de clientes. " +
+                                              "Você deve seguir estritamente as diretrizes de tom, comportamento e resposta esperada abaixo:\n" +
+                                              reasoningAdjustments.map((r, idx) => {
+                                                let text = `Correção ${idx + 1}:\n`;
+                                                if (r.context_summary) {
+                                                    text += `- Contexto/Memória da Conversa: "${r.context_summary}"\n`;
+                                                }
+                                                text += `- Pergunta Similar do Cliente: "${r.user_query}"\n` +
+                                                        `- Resposta Esperada Corrigida: "${r.corrected_response}"`;
+                                                return text;
+                                              }).join("\n---\n");
+                        }
+                    } catch (errCorr) {
+                        console.error('[AutomationWorker] Erro ao buscar correções de IA:', errCorr);
                     }
-                } catch (errCorr) {
-                    console.error('[AutomationWorker] Erro ao buscar correções de IA:', errCorr);
                 }
             }
 
@@ -6118,6 +6141,18 @@ class AutomationWorker {
                       `- PROIBIDO emitir \`[[TICKET_CONCLUIDO]]\` se: (1) sua resposta contiver QUALQUER pergunta (\`?\`) ou solicitar dados/escolhas ao cliente; (2) houver pedido em montagem, endereço/pagamento pendente ou PIX aguardando pagamento/comprovante; (3) houver transferência para atendente humano, ocorrência pós-entrega ou ponte com entregador.\n`
                     : '';
 
+            const eligibleReusableRagAudios = !isCourierOperationalMode
+                ? selectEligibleReusableRagAudioCandidates({
+                    semanticMatches,
+                    queryText: expandedQueryText || textMessage,
+                    recentMessages: [...(rawRecentConversationMsgs || []), ...(activeSessionMsgs || [])]
+                })
+                : [];
+            const reusableRagAudioPromptDirective =
+                eligibleReusableRagAudios.length > 0
+                    ? buildReusableRagAudioPromptDirective(eligibleReusableRagAudios)
+                    : '';
+
             const systemPrompt = isCourierOperationalMode
                 ? replaceTokens(
                     buildCourierOperationalSystemPrompt({
@@ -6131,6 +6166,7 @@ class AutomationWorker {
                 : replaceTokens(
                     basePrompt +
                     contextText +
+                    reusableRagAudioPromptDirective +
                     correctionsText +
                     sovereignLiveCatalogRagOverridePrompt +
                     sovereignPeriodNoticeRagOverridePrompt +
@@ -11322,6 +11358,15 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 }
             }
 
+            const ragAudioOutcome = resolveReusableRagAudioDirective(
+                finalResponseText,
+                eligibleReusableRagAudios
+            );
+            finalResponseText = ragAudioOutcome.cleanText;
+            const resolvedReusableRagAudio = !usedContingencyFallback
+                ? ragAudioOutcome.reusableRagAudio
+                : null;
+
             finalResponseText = stripAiTopicCompletedTag(finalResponseText).cleanText;
             finalResponseText = stripRedundantSessionGreeting(finalResponseText, {
                 hasGreetingInCurrentSession
@@ -11353,8 +11398,12 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
             if (hasAiTopicCompletedTag) {
                 attribution.topic_completed_tag = true;
             }
+            if (resolvedReusableRagAudio) {
+                attribution.reusable_rag_audio = resolvedReusableRagAudio;
+            }
 
             if (!this.lastAttributionByConv) this.lastAttributionByConv = new Map();
+            if (!this.lastReusableRagAudioByConv) this.lastReusableRagAudioByConv = new Map();
             const attrKey = conversationId || jid;
             if (attrKey) {
                 if (this.lastAttributionByConv.size > 500) {
@@ -11362,6 +11411,18 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     if (firstAttrKey) this.lastAttributionByConv.delete(firstAttrKey);
                 }
                 this.lastAttributionByConv.set(attrKey, attribution);
+                if (resolvedReusableRagAudio) {
+                    if (this.lastReusableRagAudioByConv.size > 500) {
+                        const firstAudioKey = this.lastReusableRagAudioByConv.keys().next().value;
+                        if (firstAudioKey) this.lastReusableRagAudioByConv.delete(firstAudioKey);
+                    }
+                    this.lastReusableRagAudioByConv.set(attrKey, resolvedReusableRagAudio);
+                } else {
+                    this.lastReusableRagAudioByConv.delete(attrKey);
+                }
+            }
+            if (typeof onReusableRagAudio === 'function' && resolvedReusableRagAudio) {
+                try { onReusableRagAudio(resolvedReusableRagAudio); } catch (_) {}
             }
             if (typeof onAttribution === 'function') {
                 try { onAttribution(attribution); } catch (_) {}
@@ -11372,6 +11433,7 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                         ...sessionOrderContext,
                         toolExecutionHistory,
                         topicCompletedByAi: hasAiTopicCompletedTag,
+                        reusableRagAudio: resolvedReusableRagAudio,
                         isStoreClosed: Boolean(isClosed),
                         companyName,
                         companySettings,
@@ -11603,8 +11665,27 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 return { sent: false, reason: 'superseded_by_new_inbound' };
             }
 
-            const sendTimeTagStrip = stripAiTopicCompletedTag(finalResponseText);
+            const sendTimeAudioDirective = resolveReusableRagAudioDirective(
+                finalResponseText,
+                coordOpts?.eligibleReusableRagAudios || []
+            );
+            const sendTimeTagStrip = stripAiTopicCompletedTag(sendTimeAudioDirective.cleanText);
             finalResponseText = formatAiMessageForWhatsApp(sendTimeTagStrip.cleanText);
+
+            const convLookupKey = conversationId || convKey;
+            const cachedConvReusableAudio = convLookupKey
+                ? this.lastReusableRagAudioByConv?.get(convLookupKey) || null
+                : null;
+            if (convLookupKey && this.lastReusableRagAudioByConv?.has(convLookupKey)) {
+                this.lastReusableRagAudioByConv.delete(convLookupKey);
+            }
+            const pendingReusableRagAudio =
+                coordOpts?.reusableRagAudio ||
+                coordOpts?.sessionContext?.reusableRagAudio ||
+                params?.reusableRagAudio ||
+                sendTimeAudioDirective.reusableRagAudio ||
+                cachedConvReusableAudio ||
+                null;
             if (finalResponseText && sock) {
                 if (!this.turnCoordinator) {
                     this.turnCoordinator = new ConversationTurnCoordinator();
@@ -11952,6 +12033,28 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     }
                 }
 
+                let dispatchedReusableAudioOutcome = null;
+                if (
+                    pendingReusableRagAudio?.audioUrl &&
+                    pendingReusableRagAudio?.chunkId &&
+                    !botSettings?.is_simulation &&
+                    instanceId !== 'simulador'
+                ) {
+                    dispatchedReusableAudioOutcome = await dispatchReusableRagAudioToCustomer({
+                        supabase: db,
+                        isCustomDb,
+                        skipLiveRealtime: Boolean(coordOpts?.skipLiveRealtime),
+                        tenantId,
+                        instanceId,
+                        conversationId,
+                        jid,
+                        botSettings,
+                        sock: activeSock,
+                        isSocketReady: Boolean(isReady),
+                        reusableRagAudio: pendingReusableRagAudio
+                    });
+                }
+
                 let didTriggerHumanHandoff = false;
                 if (conversationId && this.pendingHandoffConvs?.has(conversationId)) {
                     didTriggerHumanHandoff = true;
@@ -12069,6 +12172,15 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     sent: true,
                     reason: null,
                     cleanText: finalResponseText,
+                    reusableRagAudio: pendingReusableRagAudio
+                        ? {
+                            chunkId: pendingReusableRagAudio.chunkId,
+                            audioUrl: pendingReusableRagAudio.audioUrl,
+                            mimeType: pendingReusableRagAudio.mimeType || 'audio/ogg; codecs=opus',
+                            transcript: pendingReusableRagAudio.transcript || ''
+                        }
+                        : null,
+                    reusableAudioSent: Boolean(dispatchedReusableAudioOutcome?.sent),
                     hadTopicCompletedTag: Boolean(
                         attribution?.topic_completed_tag || sendTimeTagStrip.hasTopicCompletedTag
                     ),

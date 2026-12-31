@@ -49,6 +49,9 @@ import {
 import {
   invalidateGastrofoodDisponibilityCache
 } from '../automation-worker/gastrofood-order-firewall.js';
+import {
+  processTechnicianKnowledgeAndAudioForRag
+} from '../automation-worker/reusable-rag-media.js';
 
 export { extractOperatorProhibitedItems };
 
@@ -437,6 +440,18 @@ export function sanitizeLearnedRagRuleForPrivacy(
     'será aberto um chamado técnico junto à $1 para a loja'
   );
 
+  // 4b. Remove datas efêmeras explícitas ("hoje dia 31", "no dia 31/12/2026", "31/12/2026") preservando versões e métricas técnicas (Windows 10/11, 100%, 80mm)
+  text = text
+    .replace(
+      /\b(?:hoje|ontem|amanh[aã])\s*,?\s*dia\s+\d{1,2}(?:\s*\/\s*\d{1,2}(?:\s*\/\s*\d{2,4})?|\s+de\s+[a-zç]+)?\b/gi,
+      ''
+    )
+    .replace(
+      /\b(?:no\s+|neste\s+|nesse\s+)?dia\s+\d{1,2}(?:\s*\/\s*\d{1,2}(?:\s*\/\s*\d{2,4})?|\s+de\s+(?:janeiro|fevereiro|mar[cç]o|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro))\b/gi,
+      ''
+    )
+    .replace(/\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/g, '');
+
   // 5. Higieniza parênteses residuais de contato/telefone e contrações duplicadas
   text = text
     .replace(/\(\s*(?:a\s+loja|o\s+cliente)?[\s,;/:-]*(?:tel(?:efone)?|cel(?:ular)?|fone|whats(?:app)?)?[\s,;/:-]*\)/gi, '')
@@ -806,10 +821,318 @@ function sanitizeHttpMediaUrl(rawUrl) {
   return /^https?:\/\//i.test(trimmed) ? trimmed : null;
 }
 
+function normalizeCopilotAttachmentsInput({
+  attachments = null,
+  mediaUrl = null,
+  mediaBase64 = null,
+  mediaMimeType = null,
+  mediaType = null,
+  fileName = null,
+  durationSeconds = null
+} = {}) {
+  const list = [];
+  const seenB64 = new Set();
+  const seenUrls = new Set();
+
+  const pushItem = (raw = {}) => {
+    if (!raw || typeof raw !== 'object') return;
+    const itemUrl = raw.mediaUrl ?? raw.media_url ?? null;
+    const itemBase64 = raw.mediaBase64 ?? raw.media_base64 ?? null;
+    if (!itemUrl && !itemBase64) return;
+
+    const cleanUrl = typeof itemUrl === 'string' ? itemUrl.trim() : null;
+    const cleanBase64 = typeof itemBase64 === 'string' ? itemBase64.trim() : null;
+    if (!cleanUrl && !cleanBase64) return;
+
+    const b64Key = cleanBase64 ? `${cleanBase64.slice(0, 64)}:${cleanBase64.length}` : null;
+    const urlKey = cleanUrl && !cleanUrl.startsWith('data:') ? cleanUrl : null;
+
+    if ((b64Key && seenB64.has(b64Key)) || (urlKey && seenUrls.has(urlKey))) {
+      return;
+    }
+    if (b64Key) seenB64.add(b64Key);
+    if (urlKey) seenUrls.add(urlKey);
+
+    const rawDur = raw.durationSeconds ?? raw.duration_seconds ?? null;
+    const parsedDur = rawDur !== null && rawDur !== undefined && rawDur !== '' ? Number(rawDur) : null;
+
+    list.push({
+      mediaUrl: cleanUrl,
+      mediaBase64: cleanBase64,
+      mediaMimeType: String(raw.mediaMimeType ?? raw.media_mime_type ?? '').trim() || null,
+      mediaType: String(raw.mediaType ?? raw.media_type ?? '').trim() || null,
+      fileName: String(raw.fileName ?? raw.file_name ?? '').trim() || null,
+      durationSeconds: Number.isFinite(parsedDur) && parsedDur > 0 ? parsedDur : null
+    });
+  };
+
+  if (Array.isArray(attachments)) {
+    for (const att of attachments) {
+      pushItem(att);
+    }
+  }
+
+  if (mediaUrl || mediaBase64) {
+    pushItem({
+      mediaUrl,
+      mediaBase64,
+      mediaMimeType,
+      mediaType,
+      fileName,
+      durationSeconds
+    });
+  }
+
+  return list;
+}
+
+async function extractSingleMediaAttachment({
+  genAI,
+  item,
+  models = COPILOT_GEMINI_FALLBACK_MODELS
+}) {
+  const {
+    mediaUrl = null,
+    mediaBase64 = null,
+    mediaMimeType = null,
+    mediaType = null,
+    fileName = null,
+    durationSeconds = null
+  } = item || {};
+
+  if (!genAI || (!mediaUrl && !mediaBase64)) {
+    return null;
+  }
+
+  let base64Data = '';
+  let rawBuffer = null;
+  let contentType = String(mediaMimeType || '').split(';')[0].trim().toLowerCase();
+
+  if (mediaBase64) {
+    const parsed = parseInlineBase64OrDataUrl(mediaBase64, contentType);
+    if (parsed?.base64Data) {
+      base64Data = parsed.base64Data;
+      contentType = parsed.mimeType || contentType;
+      rawBuffer = Buffer.from(base64Data, 'base64');
+    }
+  } else if (typeof mediaUrl === 'string' && mediaUrl.trim().startsWith('data:')) {
+    const parsed = parseInlineBase64OrDataUrl(mediaUrl, contentType);
+    if (parsed?.base64Data) {
+      base64Data = parsed.base64Data;
+      contentType = parsed.mimeType || contentType;
+      rawBuffer = Buffer.from(base64Data, 'base64');
+    }
+  } else if (mediaUrl && /^https?:\/\//i.test(String(mediaUrl).trim())) {
+    const res = await fetch(String(mediaUrl).trim(), { signal: AbortSignal.timeout(15000) });
+    if (!res.ok) return null;
+
+    const headerContentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length === 0 || buf.length > 20 * 1024 * 1024) {
+      return null;
+    }
+    rawBuffer = buf;
+    base64Data = buf.toString('base64');
+    contentType = headerContentType || contentType;
+  }
+
+  if (!base64Data || base64Data.length > 28 * 1024 * 1024) {
+    return null;
+  }
+
+  const normalizedType = String(mediaType || '').toLowerCase();
+  const safeUrlLower =
+    typeof mediaUrl === 'string' && !mediaUrl.startsWith('data:') ? mediaUrl.toLowerCase() : '';
+  const safeNameLower = String(fileName || '').toLowerCase();
+  const hintPath = `${safeNameLower} ${safeUrlLower}`;
+
+  const isExplicitVideo =
+    normalizedType === 'video' ||
+    contentType === 'video/mp4' ||
+    contentType === 'video/quicktime' ||
+    (contentType === 'video/webm' && normalizedType !== 'audio') ||
+    (!normalizedType && /\.(mp4|mov)(?:\?|\b|$)/.test(hintPath));
+
+  const isAudio =
+    !isExplicitVideo &&
+    (normalizedType === 'audio' ||
+      contentType.startsWith('audio/') ||
+      (contentType === 'video/webm' && normalizedType === 'audio') ||
+      /\.(ogg|opus|mp3|m4a|aac|wav)(?:\?|\b|$)/.test(hintPath) ||
+      (/\.webm(?:\?|\b|$)/.test(hintPath) && normalizedType !== 'video'));
+
+  const isImage =
+    !isAudio &&
+    !isExplicitVideo &&
+    (normalizedType === 'image' ||
+      contentType.startsWith('image/') ||
+      /\.(png|jpe?g|webp|gif)(?:\?|\b|$)/.test(hintPath));
+
+  const isTextDoc =
+    !isAudio &&
+    !isExplicitVideo &&
+    !isImage &&
+    (contentType.startsWith('text/') || /\.(txt|md|csv)(?:\?|\b|$)/.test(hintPath));
+
+  const isPdfOrDocument =
+    !isAudio &&
+    !isExplicitVideo &&
+    !isImage &&
+    (normalizedType === 'document' ||
+      contentType.includes('pdf') ||
+      /\.pdf(?:\?|\b|$)/.test(hintPath) ||
+      isTextDoc);
+
+  if (!isAudio && !isImage && !isExplicitVideo && !isPdfOrDocument) {
+    return null;
+  }
+
+  if (isAudio) {
+    const cleanAudioMime =
+      contentType && contentType !== 'application/octet-stream'
+        ? (contentType === 'video/webm' ? 'audio/webm' : contentType === 'audio/opus' ? 'audio/ogg' : contentType)
+        : 'audio/webm';
+
+    const audioRes = await generateContentWithModelFallback(
+      genAI,
+      [
+        {
+          inlineData: {
+            mimeType: cleanAudioMime,
+            data: base64Data
+          }
+        },
+        {
+          text: 'Transcreva fielmente em Português do Brasil tudo o que o técnico/operador falou neste áudio enviado no CRM interno. Retorne APENAS o texto transcrito na íntegra, sem comentários extras.'
+        }
+      ],
+      { models }
+    );
+    const transcript = String(audioRes?.response?.text?.() || '').trim();
+    return {
+      kind: 'audio',
+      fileName,
+      mimeType: cleanAudioMime,
+      durationSeconds,
+      transcript,
+      summary: transcript,
+      audioBuffer: rawBuffer,
+      mediaBase64: base64Data,
+      mediaUrl: sanitizeHttpMediaUrl(mediaUrl)
+    };
+  }
+
+  if (isImage) {
+    const cleanImageMime =
+      contentType && contentType.startsWith('image/') ? contentType : 'image/jpeg';
+    const imgRes = await generateContentWithModelFallback(
+      genAI,
+      [
+        {
+          inlineData: {
+            mimeType: cleanImageMime,
+            data: base64Data
+          }
+        },
+        {
+          text: 'Extraia via OCR técnico e análise visual todos os textos de erro, telas, configurações, regras comerciais, horários, tabelas ou dados presentes nesta imagem/print enviado pelo operador no CRM interno, em Português do Brasil.'
+        }
+      ],
+      { models }
+    );
+    const visionSummary = String(imgRes?.response?.text?.() || '').trim();
+    return {
+      kind: 'image',
+      fileName,
+      mimeType: cleanImageMime,
+      summary: visionSummary
+    };
+  }
+
+  if (isExplicitVideo) {
+    const cleanVideoMime =
+      contentType === 'video/webm'
+        ? 'video/webm'
+        : contentType === 'video/quicktime'
+        ? 'video/quicktime'
+        : 'video/mp4';
+    const vidRes = await generateContentWithModelFallback(
+      genAI,
+      [
+        {
+          inlineData: {
+            mimeType: cleanVideoMime,
+            data: base64Data
+          }
+        },
+        {
+          text: 'Analise este vídeo técnico/operacional (visual das telas + fala narrada) em Português do Brasil. Extraia o problema demonstrado e descreva o passo a passo técnico exato executado na tela e explicado na narração.'
+        }
+      ],
+      { models }
+    );
+    const videoSummary = String(vidRes?.response?.text?.() || '').trim();
+    return {
+      kind: 'video',
+      fileName,
+      mimeType: cleanVideoMime,
+      summary: videoSummary
+    };
+  }
+
+  // PDF ou Documento Técnico
+  if (isTextDoc && rawBuffer) {
+    const utf8Text = rawBuffer.toString('utf-8').trim().slice(0, 12000);
+    return {
+      kind: 'document',
+      fileName,
+      mimeType: contentType || 'text/plain',
+      summary: utf8Text
+    };
+  }
+
+  const isActualPdf =
+    contentType.includes('pdf') || /\.pdf(?:\?|\b|$)/.test(hintPath) || !contentType;
+  const docInlineMime = isActualPdf ? 'application/pdf' : contentType;
+
+  try {
+    const docRes = await generateContentWithModelFallback(
+      genAI,
+      [
+        {
+          inlineData: {
+            mimeType: docInlineMime,
+            data: base64Data
+          }
+        },
+        {
+          text: 'Resuma com precisão técnica em Português do Brasil todos os procedimentos, parâmetros, códigos de erro, regras operacionais ou instruções presentes neste documento anexado pelo operador.'
+        }
+      ],
+      { models }
+    );
+    const documentSummary = String(docRes?.response?.text?.() || '').trim();
+    return {
+      kind: 'document',
+      fileName,
+      mimeType: docInlineMime,
+      summary: documentSummary
+    };
+  } catch (docErr) {
+    console.warn('[CrmCopilot] Fallback textual para documento binário não-PDF:', docErr?.message || docErr);
+    return {
+      kind: 'document',
+      fileName,
+      mimeType: docInlineMime,
+      summary: fileName ? `Documento técnico anexado pelo operador: ${fileName}` : ''
+    };
+  }
+}
+
 /**
- * Extrai transcrição/visão via Gemini a partir de mídia anexada em "Conversar com IA" ou "Anotação CRM"
- * (suporta `mediaBase64` + `mediaMimeType`, URLs `data:...;base64,...` e URLs HTTP/HTTPS do Supabase Storage,
- * com fallback resiliente de modelo Gemini em caso de 429/503).
+ * Extrai inteligência multimodal via Gemini a partir de múltiplos anexos simultâneos (`attachments`:
+ * Áudio + Imagens/Prints + Vídeos + PDFs/Documentos) E/OU campos singulares legados (`mediaUrl` / `mediaBase64`),
+ * mantendo 100% de retrocompatibilidade e fallback resiliente de modelos Gemini em caso de 429/503.
  */
 export async function extractMultimodalMediaContext({
   genAI,
@@ -817,116 +1140,97 @@ export async function extractMultimodalMediaContext({
   mediaBase64 = null,
   mediaMimeType = null,
   mediaType = null,
+  fileName = null,
+  durationSeconds = null,
+  attachments = null,
   models = COPILOT_GEMINI_FALLBACK_MODELS
 } = {}) {
-  if (!genAI || (!mediaUrl && !mediaBase64)) {
-    return { transcript: '', visionSummary: '' };
+  const normalizedItems = normalizeCopilotAttachmentsInput({
+    attachments,
+    mediaUrl,
+    mediaBase64,
+    mediaMimeType,
+    mediaType,
+    fileName,
+    durationSeconds
+  });
+
+  if (!genAI || normalizedItems.length === 0) {
+    return {
+      transcript: '',
+      visionSummary: '',
+      videoSummary: '',
+      documentSummary: '',
+      items: [],
+      primaryAudioItem: null
+    };
   }
 
   try {
-    let base64Data = '';
-    let contentType = String(mediaMimeType || '').split(';')[0].trim().toLowerCase();
+    const transcripts = [];
+    const visionSummaries = [];
+    const videoSummaries = [];
+    const documentSummaries = [];
+    const processedItems = [];
+    let primaryAudioItem = null;
 
-    if (mediaBase64) {
-      const parsed = parseInlineBase64OrDataUrl(mediaBase64, contentType);
-      if (parsed?.base64Data) {
-        base64Data = parsed.base64Data;
-        contentType = parsed.mimeType || contentType;
-      }
-    } else if (typeof mediaUrl === 'string' && mediaUrl.trim().startsWith('data:')) {
-      const parsed = parseInlineBase64OrDataUrl(mediaUrl, contentType);
-      if (parsed?.base64Data) {
-        base64Data = parsed.base64Data;
-        contentType = parsed.mimeType || contentType;
-      }
-    } else if (mediaUrl && /^https?:\/\//i.test(String(mediaUrl).trim())) {
-      const res = await fetch(String(mediaUrl).trim(), { signal: AbortSignal.timeout(15000) });
-      if (!res.ok) return { transcript: '', visionSummary: '' };
+    for (const item of normalizedItems) {
+      try {
+        const extracted = await extractSingleMediaAttachment({ genAI, item, models });
+        if (!extracted) continue;
+        processedItems.push(extracted);
 
-      const headerContentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length === 0 || buf.length > 20 * 1024 * 1024) {
-        return { transcript: '', visionSummary: '' };
-      }
-      base64Data = buf.toString('base64');
-      contentType = headerContentType || contentType;
-    }
-
-    if (!base64Data) {
-      return { transcript: '', visionSummary: '' };
-    }
-    // Proteção de limite de 20MB em base64 (~27MB em caracteres base64)
-    if (base64Data.length > 28 * 1024 * 1024) {
-      return { transcript: '', visionSummary: '' };
-    }
-
-    const normalizedType = String(mediaType || '').toLowerCase();
-    const safeUrlLower = typeof mediaUrl === 'string' && !mediaUrl.startsWith('data:')
-      ? mediaUrl.toLowerCase()
-      : '';
-    const isAudio =
-      normalizedType === 'audio' ||
-      contentType.startsWith('audio/') ||
-      /\.(webm|ogg|opus|mp3|m4a|aac|wav)(?:\?|$)/.test(safeUrlLower);
-    const isImage =
-      !isAudio &&
-      (normalizedType === 'image' ||
-        contentType.startsWith('image/') ||
-        /\.(png|jpe?g|webp|gif)(?:\?|$)/.test(safeUrlLower));
-    const isPdf =
-      !isAudio &&
-      !isImage &&
-      (contentType.includes('pdf') || safeUrlLower.endsWith('.pdf'));
-
-    if (!isAudio && !isImage && !isPdf) {
-      return { transcript: '', visionSummary: '' };
-    }
-
-    const normalizedCleanMime =
-      contentType && contentType !== 'application/octet-stream'
-        ? (isAudio && contentType === 'video/webm' ? 'audio/webm' : contentType)
-        : (isAudio ? 'audio/webm' : isImage ? 'image/jpeg' : 'application/pdf');
-
-    if (isAudio) {
-      const audioRes = await generateContentWithModelFallback(
-        genAI,
-        [
-          {
-            inlineData: {
-              mimeType: normalizedCleanMime,
-              data: base64Data
-            }
-          },
-          {
-            text: 'Transcreva fielmente em Português do Brasil tudo o que o operador/atendente falou neste áudio interno do restaurante. Retorne APENAS o texto transcrito, sem comentários extras.'
+        if (extracted.kind === 'audio' && extracted.transcript) {
+          transcripts.push(extracted.transcript);
+          if (!primaryAudioItem) {
+            primaryAudioItem = {
+              ...item,
+              mediaMimeType: extracted.mimeType,
+              transcript: extracted.transcript,
+              audioBuffer: extracted.audioBuffer || null,
+              mediaBase64: extracted.mediaBase64 || item.mediaBase64 || null,
+              mediaUrl: extracted.mediaUrl || item.mediaUrl || null
+            };
           }
-        ],
-        { models }
-      );
-      const transcript = String(audioRes?.response?.text?.() || '').trim();
-      return { transcript, visionSummary: '' };
-    }
-
-    const visionRes = await generateContentWithModelFallback(
-      genAI,
-      [
-        {
-          inlineData: {
-            mimeType: normalizedCleanMime,
-            data: base64Data
-          }
-        },
-        {
-          text: 'Extraia todos os dados, regras comerciais, horários, tabelas de preços, taxas, itens de cardápio ou informações de pedido presentes nesta imagem/documento enviado pelo operador do restaurante no CRM interno, em Português do Brasil.'
+        } else if (extracted.kind === 'image' && extracted.summary) {
+          visionSummaries.push(extracted.summary);
+        } else if (extracted.kind === 'video' && extracted.summary) {
+          videoSummaries.push(extracted.summary);
+        } else if (extracted.kind === 'document' && extracted.summary) {
+          documentSummaries.push(extracted.summary);
         }
-      ],
-      { models }
-    );
-    const visionSummary = String(visionRes?.response?.text?.() || '').trim();
-    return { transcript: '', visionSummary };
+      } catch (itemErr) {
+        console.warn('[CrmCopilot] Aviso ao extrair item individual multimodal:', itemErr?.message || itemErr);
+      }
+    }
+
+    // Para retrocompatibilidade com chamadas legadas que liam `visionSummary` em PDF único sem `attachments`
+    const legacySinglePdfOnly =
+      !Array.isArray(attachments) &&
+      visionSummaries.length === 0 &&
+      videoSummaries.length === 0 &&
+      documentSummaries.length > 0;
+
+    return {
+      transcript: transcripts.join('\n\n').trim(),
+      visionSummary: legacySinglePdfOnly
+        ? documentSummaries.join('\n\n').trim()
+        : visionSummaries.join('\n\n').trim(),
+      videoSummary: videoSummaries.join('\n\n').trim(),
+      documentSummary: documentSummaries.join('\n\n').trim(),
+      items: processedItems,
+      primaryAudioItem
+    };
   } catch (err) {
     console.warn('[CrmCopilot] Aviso ao extrair mídia multimodal da anotação:', err?.message || err);
-    return { transcript: '', visionSummary: '' };
+    return {
+      transcript: '',
+      visionSummary: '',
+      videoSummary: '',
+      documentSummary: '',
+      items: [],
+      primaryAudioItem: null
+    };
   }
 }
 
@@ -2172,6 +2476,11 @@ export async function executeCrmCopilotInteraction({
   mediaBase64 = null,
   mediaMimeType = null,
   mediaType = null,
+  fileName = null,
+  durationSeconds = null,
+  attachments = null,
+  autoLearnRag = true,
+  audioReusePolicy = 'auto',
   sourceNoteId = null,
   mode = '',
   plannerFn = null,
@@ -2273,22 +2582,35 @@ export async function executeCrmCopilotInteraction({
     ? null
     : await resolveTenantGeminiClient(supabase, tenantId, ctx.company?.settings || {});
 
-  // 1. Extração multimodal (Áudio ou Imagem anexada em Conversar com IA ou Anotação CRM: URL HTTP, data: URL ou mediaBase64 inline)
+  // 1. Extração multimodal desacoplada (Texto + Áudio + Imagens + Vídeos + Documentos simultaneamente ou campos singulares legados)
   const cleanHttpMediaUrl = sanitizeHttpMediaUrl(mediaUrl);
   const inlineMediaFromUrl =
     !mediaBase64 && typeof mediaUrl === 'string' && mediaUrl.trim().startsWith('data:')
       ? mediaUrl.trim()
       : null;
+  const hasAnyAttachment =
+    Boolean(cleanHttpMediaUrl || mediaBase64 || inlineMediaFromUrl) ||
+    (Array.isArray(attachments) && attachments.length > 0);
 
-  const mediaExtracted = ((cleanHttpMediaUrl || mediaBase64 || inlineMediaFromUrl) && genAI)
+  const mediaExtracted = (hasAnyAttachment && genAI)
     ? await extractMultimodalMediaContext({
         genAI,
         mediaUrl: cleanHttpMediaUrl || inlineMediaFromUrl,
         mediaBase64,
         mediaMimeType,
-        mediaType
+        mediaType,
+        fileName,
+        durationSeconds,
+        attachments
       })
-    : { transcript: '', visionSummary: '' };
+    : {
+        transcript: '',
+        visionSummary: '',
+        videoSummary: '',
+        documentSummary: '',
+        items: [],
+        primaryAudioItem: null
+      };
 
   // Se o operador enviou áudio, atualiza a nota original com a transcrição (e higieniza media_url caso não seja https://)
   if (sourceNoteId && mediaExtracted.transcript) {
@@ -2312,12 +2634,16 @@ export async function executeCrmCopilotInteraction({
   const combinedParts = [
     String(instructionText || '').trim(),
     mediaExtracted.transcript ? `[Transcrição do Áudio do Operador]: ${mediaExtracted.transcript}` : '',
-    mediaExtracted.visionSummary ? `[Conteúdo Extraído da Imagem/Arquivo Anexado]: ${mediaExtracted.visionSummary}` : ''
+    mediaExtracted.visionSummary ? `[Conteúdo Extraído da Imagem/Arquivo Anexado]: ${mediaExtracted.visionSummary}` : '',
+    mediaExtracted.videoSummary ? `[Análise Multimodal do Vídeo Técnico Anexado]: ${mediaExtracted.videoSummary}` : '',
+    mediaExtracted.documentSummary && mediaExtracted.documentSummary !== mediaExtracted.visionSummary
+      ? `[Resumo Técnico do Documento Anexado]: ${mediaExtracted.documentSummary}`
+      : ''
   ].filter(Boolean);
 
   const combinedOperatorInput = combinedParts.join('\n\n').trim();
   if (!combinedOperatorInput) {
-    throw new Error('Envie um texto, áudio ou imagem com a instrução para o Copiloto IA.');
+    throw new Error('Envie um texto, áudio, imagem, vídeo ou documento com a instrução para o Copiloto IA.');
   }
 
   // Consulta rápida de horários de categorias GastroFood se o tenant tiver integração
@@ -2343,7 +2669,11 @@ export async function executeCrmCopilotInteraction({
   const cleanOperatorInstruction = [
     String(instructionText || '').trim(),
     mediaExtracted.transcript ? mediaExtracted.transcript.trim() : '',
-    mediaExtracted.visionSummary ? mediaExtracted.visionSummary.trim() : ''
+    mediaExtracted.visionSummary ? mediaExtracted.visionSummary.trim() : '',
+    mediaExtracted.videoSummary ? mediaExtracted.videoSummary.trim() : '',
+    mediaExtracted.documentSummary && mediaExtracted.documentSummary !== mediaExtracted.visionSummary
+      ? mediaExtracted.documentSummary.trim()
+      : ''
   ]
     .filter(Boolean)
     .join('\n')
@@ -2443,15 +2773,95 @@ export async function executeCrmCopilotInteraction({
   if (mediaExtracted.transcript) {
     executionReportLines.push(`🎤 **Áudio compreendido:** _"${mediaExtracted.transcript}"_`);
   }
+  if (mediaExtracted.videoSummary) {
+    executionReportLines.push(`🎬 **Vídeo técnico analisado:** _"${truncateSentPreviewSafely(mediaExtracted.videoSummary, 380)}"_`);
+  }
+  if (mediaExtracted.documentSummary && mediaExtracted.documentSummary !== mediaExtracted.visionSummary) {
+    executionReportLines.push(`📄 **Documento técnico analisado:** _"${truncateSentPreviewSafely(mediaExtracted.documentSummary, 380)}"_`);
+  }
+
+  const ragScope = resolveCopilotRagTargetInstanceId({
+    conversation: ctx.conversation,
+    contact: ctx.contact,
+    instanceConfig: ctx.instanceConfig || null,
+    botsData: ctx.botsData || []
+  });
+
+  let knowledgeLearningReport = {
+    learned: false,
+    problemTitle: null,
+    stepByStepPreview: null,
+    problemSolutionScore: 0,
+    audioQualityScore: null,
+    audioReusableApproved: false,
+    audioStatusReason: null,
+    chunkId: null
+  };
+
+  const shouldRunContinuousRagLearning = Boolean(
+    isSteeringMode ||
+      mediaExtracted.primaryAudioItem ||
+      audioReusePolicy === 'force_approve'
+  );
+
+  const handledRagViaStructuredEngine = Boolean(
+    shouldRunContinuousRagLearning && !deps.commitTenantRagRule
+  );
+
+  if (shouldRunContinuousRagLearning) {
+    const learnOutcome = await processTechnicianKnowledgeAndAudioForRag({
+      supabase,
+      genAI,
+      tenantId,
+      instanceId: ragScope.targetInstanceId,
+      isTechnicalSupport: ragScope.isTechnicalSupport,
+      conversationId: resolvedConversationId,
+      contact: ctx.contact,
+      operatorName,
+      instructionText,
+      multimodalExtracted: mediaExtracted,
+      primaryAudioAttachment: mediaExtracted.primaryAudioItem,
+      recentMessages: ctx.recentMessages,
+      autoLearnRag: autoLearnRag !== false,
+      audioReusePolicy,
+      hasExplicitRagIntent: actions.includes('LEARN_RAG_RULE'),
+      sanitizeFn: sanitizeLearnedRagRuleForPrivacy,
+      embedder: deps.embedder || null,
+      fetchFn: deps.fetchFn || globalThis.fetch
+    });
+
+    knowledgeLearningReport = {
+      learned: Boolean(learnOutcome.learned),
+      problemTitle: learnOutcome.problemTitle || null,
+      stepByStepPreview: learnOutcome.stepByStepPreview || null,
+      problemSolutionScore: Number(learnOutcome.problemSolutionScore || 0),
+      audioQualityScore:
+        typeof learnOutcome.audioQualityScore === 'number' ? learnOutcome.audioQualityScore : null,
+      audioReusableApproved: Boolean(learnOutcome.audioReusableApproved),
+      audioStatusReason: learnOutcome.audioStatusReason || null,
+      chunkId: learnOutcome.chunkId || null
+    };
+
+    if (learnOutcome.learned) {
+      metadataSummary.rag_document_id = learnOutcome.documentId || null;
+      metadataSummary.rag_instance_id = ragScope.targetInstanceId;
+      metadataSummary.rag_chunks_inserted = 1;
+      executionReportLines.push(
+        `🧠 **Conhecimento Estruturado Indexado no RAG (Score ${knowledgeLearningReport.problemSolutionScore}/100):** **${knowledgeLearningReport.problemTitle}**\n` +
+          `  • ${knowledgeLearningReport.stepByStepPreview}` +
+          (knowledgeLearningReport.audioQualityScore !== null
+            ? `\n  • 🎧 **Áudio para Clientes:** ${
+                knowledgeLearningReport.audioReusableApproved
+                  ? `✅ Aprovado e salvo permanentemente (Qualidade ${knowledgeLearningReport.audioQualityScore}/100)`
+                  : `🔒 Mantido apenas uso interno (${knowledgeLearningReport.audioStatusReason})`
+              }`
+            : '')
+      );
+    }
+  }
 
   // Ação 1: Alimentar Base RAG Exclusiva (com contexto [Visão IA], anonimização estrita entre clientes e escopo por caixa no Suporte Técnico)
-  if (actions.includes('LEARN_RAG_RULE')) {
-    const ragScope = resolveCopilotRagTargetInstanceId({
-      conversation: ctx.conversation,
-      contact: ctx.contact,
-      instanceConfig: ctx.instanceConfig || null,
-      botsData: ctx.botsData || []
-    });
+  if (actions.includes('LEARN_RAG_RULE') && !handledRagViaStructuredEngine) {
 
     const latestVisionSummaryInChat = [...(Array.isArray(ctx.recentMessages) ? ctx.recentMessages : [])]
       .reverse()
@@ -2724,6 +3134,27 @@ export async function executeCrmCopilotInteraction({
     );
   }
 
+  if (actions.includes('LEARN_RAG_RULE') && !handledRagViaStructuredEngine && !knowledgeLearningReport.learned) {
+    const firstSavedTitle = Array.isArray(plan?.ragRules) && plan.ragRules[0]?.title
+      ? sanitizeLearnedRagRuleForPrivacy(String(plan.ragRules[0].title), {
+          contact: ctx.contact,
+          isTechnicalSupport: ragScope.isTechnicalSupport,
+          appendCrossClientGuardrail: false
+        })
+      : 'Regra Operacional da Casa';
+    knowledgeLearningReport = {
+      learned: Boolean(metadataSummary.rag_chunks_inserted > 0 || metadataSummary.rag_document_id),
+      problemTitle: firstSavedTitle,
+      stepByStepPreview: truncateSentPreviewSafely(cleanOperatorInstruction, 240),
+      problemSolutionScore: 90,
+      audioQualityScore: null,
+      audioReusableApproved: false,
+      audioStatusReason: 'Regra registrada diretamente em texto na Base RAG.',
+      chunkId: null
+    };
+  }
+
+  metadataSummary.knowledge_learning = knowledgeLearningReport;
   metadataSummary.actions_executed = [...actions];
 
   const headerLine = isSteeringMode
@@ -2789,6 +3220,9 @@ export async function executeCrmCopilotInteraction({
     replyNote: savedReplyNote,
     transcript: mediaExtracted.transcript || null,
     visionSummary: mediaExtracted.visionSummary || null,
+    videoSummary: mediaExtracted.videoSummary || null,
+    documentSummary: mediaExtracted.documentSummary || null,
+    knowledgeLearningReport,
     metadata: metadataSummary
   };
 }
@@ -2818,6 +3252,24 @@ export function createCrmCopilotRouter({ supabase = defaultSupabase, deps = {} }
       const mediaMimeType = rawMediaMimeType ? String(rawMediaMimeType).trim() : null;
       const rawMediaType = req.body?.mediaType ?? req.body?.media_type ?? null;
       const mediaType = rawMediaType ? String(rawMediaType).trim() : null;
+      const rawFileName = req.body?.fileName ?? req.body?.file_name ?? null;
+      const fileName = rawFileName ? String(rawFileName).trim() : null;
+      const rawDuration = req.body?.durationSeconds ?? req.body?.duration_seconds ?? null;
+      const durationSeconds =
+        rawDuration !== null && rawDuration !== undefined && rawDuration !== ''
+          ? Number(rawDuration)
+          : null;
+      const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : null;
+      const autoLearnRag =
+        req.body?.autoLearnRag !== undefined
+          ? Boolean(req.body.autoLearnRag)
+          : req.body?.auto_learn_rag !== undefined
+          ? Boolean(req.body.auto_learn_rag)
+          : true;
+      const rawPolicy = req.body?.audioReusePolicy ?? req.body?.audio_reuse_policy ?? 'auto';
+      const audioReusePolicy = ['auto', 'text_only', 'force_approve'].includes(String(rawPolicy).trim())
+        ? String(rawPolicy).trim()
+        : 'auto';
       const rawSourceNoteId = req.body?.sourceNoteId ?? req.body?.source_note_id ?? null;
       const sourceNoteId = rawSourceNoteId ? String(rawSourceNoteId).trim() : null;
       const mode = req.body?.mode ? String(req.body.mode).trim() : '';
@@ -2843,6 +3295,11 @@ export function createCrmCopilotRouter({ supabase = defaultSupabase, deps = {} }
         mediaBase64,
         mediaMimeType,
         mediaType,
+        fileName,
+        durationSeconds,
+        attachments,
+        autoLearnRag,
+        audioReusePolicy,
         sourceNoteId,
         mode,
         deps

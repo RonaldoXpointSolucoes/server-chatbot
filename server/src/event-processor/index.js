@@ -38,6 +38,9 @@ import {
 } from '../automation-worker/domain-capabilities.js';
 import autoRagTrainer from '../automation-worker/auto-rag-trainer.js';
 import {
+    learnFromHumanTechnicianChatAudio
+} from '../automation-worker/reusable-rag-media.js';
+import {
     pauseAiImmediatelyForHumanOperator,
     evaluateRecentHumanConversationGuard,
     DEFAULT_HUMAN_CONVERSATION_WINDOW_MS
@@ -3609,8 +3612,9 @@ class EventProcessor {
                 }
 
                 if (itemB.msgType === 'audio') {
+                    const activeDb = this.db || supabase;
                     const tr = await transcribeAndPersistAudioMessage({
-                        supabase,
+                        supabase: activeDb,
                         realtime,
                         tenantId: itemB.tenantId,
                         instanceId: itemB.instanceId,
@@ -3631,6 +3635,31 @@ class EventProcessor {
                         itemMsg.transcription = tr.transcription;
                         if (speakerRole === 'human' && itemB.tenantId && itemB.conversationId) {
                             autoRagTrainer.scheduleHumanLearningPass?.(itemB.tenantId, itemB.conversationId);
+                            const learnFn =
+                                EventProcessor._humanAudioRagLearnOverride ||
+                                this._humanAudioRagLearnOverride ||
+                                learnFromHumanTechnicianChatAudio;
+                            Promise.resolve()
+                                .then(() =>
+                                    learnFn({
+                                        supabase: activeDb,
+                                        tenantId: itemB.tenantId,
+                                        instanceId: itemB.instanceId || null,
+                                        conversationId: itemB.conversationId,
+                                        messageId: itemMsg.id || null,
+                                        transcription: tr.transcription,
+                                        audioBuffer: audioBuf,
+                                        mediaUrl: effectiveMediaUrl,
+                                        mimeType: effectiveMime,
+                                        durationSeconds: mediaMetaObj?.duration ?? null
+                                    })
+                                )
+                                .catch((learnErr) => {
+                                    console.warn(
+                                        `[EventProcessor] Aviso não-bloqueante ao aprender áudio técnico humano (${itemB.conversationId}):`,
+                                        learnErr?.message || learnErr
+                                    );
+                                });
                         }
                     }
                     return { kind: 'audio', ...tr };
