@@ -811,10 +811,16 @@ export function normalizeKnowledgeLearningForDisplay(rawKl) {
     return null;
   }
 
+  const isNoAudioAttachedReason =
+    !audioReason ||
+    /^(?:nenhum\s+[áa]udio\s+anexado|sem\s+[áa]udio|regra\s+registrada\s+diretamente\s+em\s+texto)/i.test(
+      audioReason
+    );
+
   const hasEvaluatedAudio =
     audioApproved ||
     (audioScore !== null && audioScore > 0) ||
-    Boolean(audioReason);
+    (audioScore !== null && !isNoAudioAttachedReason);
 
   const badgeKind = audioApproved
     ? 'reusable_audio_approved'
@@ -830,6 +836,7 @@ export function normalizeKnowledgeLearningForDisplay(rawKl) {
     audioApproved,
     audioReason,
     stepsText,
-    badgeKind
+    badgeKind,
+    badgeVariant: badgeKind
   };
 }

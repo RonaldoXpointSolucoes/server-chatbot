@@ -712,6 +712,34 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.1.6',
+    date: '31/12/2026',
+    summary:
+      'Protocolo de Encerramento Humanizado em 2 Estágios no Suporte Técnico & Precisão do Selo de Curadoria RAG em Orientações por Texto (v9.1.6)',
+    notes: [
+      {
+        id: 'v9-1-6-two-stage-humanized-support-closing-protocol',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Protocolo de Encerramento Humanizado em 2 Estágios no Suporte Técnico',
+        description:
+          'O atendimento de Suporte Técnico agora retribui confirmações de problema resolvido e votos cordiais ("Feliz 2027", "Boas festas", "Deu tudo certo, obrigado") em uma única mensagem curta, calorosa e sem perguntas abertas, silenciando automaticamente apenas réplicas posteriores de "Ok" / "Obrigado" pós-encerramento para evitar loops de despedida.'
+      },
+      {
+        id: 'v9-1-6-fix-rag-curation-badge-text-only-steering-precision',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Precisão do Selo de Curadoria RAG em Orientações por Texto',
+        description:
+          'Corrigido o rótulo do Selo de Curadoria RAG nos cards do Copiloto (MessageBubble) para exibir "📚 Indexado em Passo a Passo na Base RAG" quando a orientação enviada em "Conversar com IA" não possui áudio anexado, reservando menções de áudio anonimizado estritamente para envios com faixa de voz real.'
+      }
+    ]
+  },
+  {
     version: '9.1.5',
     date: '31/12/2026',
     summary:

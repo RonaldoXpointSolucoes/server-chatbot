@@ -620,4 +620,35 @@ test('normalizeKnowledgeLearningForDisplay suppresses badge when learned===false
   });
   assert.ok(textOnlyKl);
   assert.equal(textOnlyKl.badgeKind, 'text_steps_only');
+  assert.equal(textOnlyKl.badgeVariant, 'text_steps_only');
+
+  // 5. Caso real L&M (17:03h): nenhum áudio anexado pelo operador, mas backend preenche audioStatusReason informativo "Nenhum áudio anexado..."
+  const lmNoAudioWithReasonKl = normalizeKnowledgeLearningForDisplay({
+    learned: true,
+    problemTitle: 'Erro HTTP 403 na emissão de NFC-e com ServidorDelivery',
+    stepByStepPreview:
+      'Passo 1: Identificar o número do pedido afetado e a falha de comunicação com a Sefaz (Erro HTTP 403). | Passo 2: Realizar a atualização do sistema PDV/ServidorDelivery. | Passo 3: Solicitar ao operador que realize um novo teste de emissão da NFC-e.',
+    problemSolutionScore: 89,
+    audioQualityScore: null,
+    audioReusableApproved: false,
+    audioStatusReason: 'Nenhum áudio anexado pelo operador (conhecimento salvo em texto estruturado).'
+  });
+  assert.ok(lmNoAudioWithReasonKl);
+  assert.equal(lmNoAudioWithReasonKl.audioScore, null);
+  assert.equal(lmNoAudioWithReasonKl.badgeKind, 'text_steps_only');
+  assert.equal(lmNoAudioWithReasonKl.badgeVariant, 'text_steps_only');
+
+  // 6. Regra registrada diretamente em texto na Base RAG (sem áudio) -> também text_steps_only
+  const directTextRuleKl = normalizeKnowledgeLearningForDisplay({
+    learned: true,
+    problemTitle: 'Regra Operacional da Casa',
+    stepByStepPreview: 'Passo 1: Aplicar procedimento padrão.',
+    problemSolutionScore: 90,
+    audioQualityScore: null,
+    audioReusableApproved: false,
+    audioStatusReason: 'Regra registrada diretamente em texto na Base RAG.'
+  });
+  assert.ok(directTextRuleKl);
+  assert.equal(directTextRuleKl.badgeKind, 'text_steps_only');
+  assert.equal(directTextRuleKl.badgeVariant, 'text_steps_only');
 });
