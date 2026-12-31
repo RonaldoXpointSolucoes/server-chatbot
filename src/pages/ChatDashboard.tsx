@@ -56,9 +56,20 @@ import { twMerge } from 'tailwind-merge';
 import { supabase, masterSupabase } from '../services/supabase';
 import {
   uploadAiSteeringOrNoteMedia,
+  uploadMultipleSteeringMediaFiles,
   createObjectPreviewUrl,
   revokeObjectPreviewUrl,
-  formatAttachmentSizeLabel
+  formatAttachmentSizeLabel,
+  MAX_AI_STEERING_ATTACHMENTS,
+  createDecoupledSteeringShelfState,
+  setSteeringShelfVoiceTrack,
+  appendSteeringShelfVisualFiles,
+  removeSteeringShelfVisualItem,
+  clearSteeringShelfVoiceTrack,
+  clearAllSteeringShelfItems,
+  listAllSteeringShelfItems,
+  type DecoupledSteeringShelfState,
+  type SteeringAudioReusePolicy
 } from '../utils/aiSteeringMediaUpload.mjs';
 import { geminiService } from '../services/geminiService';
 import { useScheduleMonitor } from '../hooks/useScheduleMonitor';
@@ -1407,6 +1418,8 @@ export default function ChatDashboard() {
   }, [tenantInfo?.id, tenantInstances, availableInstancesList]);
   
   const [chatMode, setChatMode] = useState<'chat' | 'internal_note' | 'ai_steering'>('chat');
+  const chatModeRef = useRef<'chat' | 'internal_note' | 'ai_steering'>(chatMode);
+  chatModeRef.current = chatMode;
   
   // Typing indicator refs and handlers
   const typingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -1475,6 +1488,22 @@ export default function ChatDashboard() {
   const [noteAttachedType, setNoteAttachedType] = useState<'image' | 'video' | 'audio' | 'document' | null>(null);
   const [showTemplatesDropdown, setShowTemplatesDropdown] = useState(false);
 
+  // Bandeja Multimodal 100% Desacoplada exclusiva para Conversar com IA (Slot de Voz + Grade de Prints/Fotos/Vídeos/Docs + Curadoria RAG Contínua)
+  const [steeringShelf, setSteeringShelf] = useState<DecoupledSteeringShelfState>(() =>
+    createDecoupledSteeringShelfState()
+  );
+  const steeringShelfRef = useRef<DecoupledSteeringShelfState>(steeringShelf);
+  steeringShelfRef.current = steeringShelf;
+  const [autoLearnRag, setAutoLearnRag] = useState<boolean>(true);
+  const [audioReusePolicy, setAudioReusePolicy] = useState<SteeringAudioReusePolicy>('auto');
+  const steeringFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return () => {
+      clearAllSteeringShelfItems(steeringShelfRef.current);
+    };
+  }, []);
+
   // Estado Multimodal de Conversar com IA (Orientar Atendimento: Texto + Imagem + Áudio -> Correção de Rota, RAG, Lançar Pedido, Retomar Atendimento)
   const [isCrmCopilotThinking, setIsCrmCopilotThinking] = useState(false);
   const [isRecordingCrmNoteAudio, setIsRecordingCrmNoteAudio] = useState(false);
@@ -1531,6 +1560,55 @@ export default function ChatDashboard() {
     setNoteAttachedPreview((prev) => createObjectPreviewUrl(file, prev) || 'attached');
   }, []);
 
+  const clearSteeringShelf = useCallback(() => {
+    setSteeringShelf((prev) => clearAllSteeringShelfItems(prev));
+  }, []);
+
+  const handleClearSteeringVoiceTrack = useCallback(() => {
+    setSteeringShelf((prev) => clearSteeringShelfVoiceTrack(prev));
+  }, []);
+
+  const handleRemoveSteeringVisualItem = useCallback((itemId: string) => {
+    setSteeringShelf((prev) => removeSteeringShelfVisualItem(prev, itemId));
+  }, []);
+
+  const handleAddSteeringFiles = useCallback(
+    (files: File[] | FileList, explicitMediaType?: 'image' | 'video' | 'audio' | 'document') => {
+      const list = Array.from(files || []).filter(Boolean);
+      if (list.length === 0) return;
+      let overflowed = 0;
+      setSteeringShelf((prev) => {
+        const outcome = appendSteeringShelfVisualFiles(prev, list, {
+          maxAttachments: MAX_AI_STEERING_ATTACHMENTS,
+          explicitMediaType: explicitMediaType || ''
+        });
+        overflowed = outcome.skippedOverflowCount;
+        return outcome.nextState;
+      });
+      if (overflowed > 0) {
+        window.dispatchEvent(
+          new CustomEvent('toast', {
+            detail: {
+              message: `Limite de ${MAX_AI_STEERING_ATTACHMENTS} anexos por orientação atingido (${overflowed} arquivo(s) extra(s) ignorado(s)).`,
+              type: 'warning'
+            }
+          })
+        );
+      }
+    },
+    []
+  );
+
+  const handleSteeringFileInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = event.currentTarget;
+    const pickedFiles = inputEl.files ? Array.from(inputEl.files) : [];
+    if (pickedFiles.length > 0) {
+      handleAddSteeringFiles(pickedFiles);
+    }
+    if (inputEl) inputEl.value = '';
+    if (steeringFileInputRef.current) steeringFileInputRef.current.value = '';
+  };
+
   const startCrmNoteVoiceRecording = async () => {
     if (isRecordingCrmNoteAudio) return;
     try {
@@ -1562,9 +1640,13 @@ export default function ChatDashboard() {
         const blob = new Blob(chunks, { type: cleanAudioMime });
         const ext = cleanAudioMime.includes('mp4') ? 'm4a' : 'webm';
         const audioFile = new File([blob], `audio_crm_${Date.now()}.${ext}`, { type: cleanAudioMime });
-        setNoteAttachedFile(audioFile);
-        setNoteAttachedType('audio');
-        setNoteAttachedPreview((prev) => createObjectPreviewUrl(audioFile, prev) || 'attached');
+        if (chatModeRef.current === 'ai_steering') {
+          setSteeringShelf((prev) => setSteeringShelfVoiceTrack(prev, audioFile));
+        } else {
+          setNoteAttachedFile(audioFile);
+          setNoteAttachedType('audio');
+          setNoteAttachedPreview((prev) => createObjectPreviewUrl(audioFile, prev) || 'attached');
+        }
       };
 
       crmNoteMediaRecorderRef.current = recorder;
@@ -5790,7 +5872,10 @@ export default function ChatDashboard() {
       ? formatStructuredPlainText(rawTextToSend)
       : rawTextToSend;
 
-    const hasInternalNoteAttachment = chatMode !== 'chat' && Boolean(noteAttachedFile);
+    const steeringAttachmentItems = chatMode === 'ai_steering' ? listAllSteeringShelfItems(steeringShelf) : [];
+    const hasInternalNoteAttachment =
+      (chatMode === 'internal_note' && Boolean(noteAttachedFile)) ||
+      (chatMode === 'ai_steering' && steeringAttachmentItems.length > 0);
     if ((!textToSend && !isChecklistFilled && !hasInternalNoteAttachment) || !activeChatId || (chatMode === 'chat' && !properTargetInstance)) {
        console.warn("[handleSendHuman] Bloqueado! Valores obrigatórios ausentes.");
        return;
@@ -5941,65 +6026,111 @@ export default function ChatDashboard() {
           ? targetChatSnapshot!.conv_id!.trim()
           : null;
 
+        const steeringItemsSnapshot = listAllSteeringShelfItems(steeringShelf);
+        const autoLearnRagSnapshot = Boolean(autoLearnRag);
+        const audioReusePolicySnapshot: SteeringAudioReusePolicy = audioReusePolicy || 'auto';
+        const hasVoiceTrack = steeringItemsSnapshot.some((it) => it.mediaType === 'audio');
+        const visualItemsCount = steeringItemsSnapshot.filter((it) => it.mediaType !== 'audio').length;
+
         const defaultSteeringMediaCaption =
-          noteAttachedType === 'audio'
-            ? '🎤 Áudio de orientação enviado para a IA neste atendimento...'
-            : noteAttachedType === 'image'
-              ? '🖼️ Imagem enviada para orientar a IA neste atendimento.'
-              : '📎 Anexo enviado para orientar a IA neste atendimento.';
+          steeringItemsSnapshot.length > 1
+            ? `🎤📎 Orientação multimodal enviada para a IA (${hasVoiceTrack ? '1 áudio + ' : ''}${visualItemsCount} mídia${visualItemsCount === 1 ? '' : 's'})...`
+            : steeringItemsSnapshot[0]?.mediaType === 'audio'
+              ? '🎤 Áudio de orientação enviado para a IA neste atendimento...'
+              : steeringItemsSnapshot[0]?.mediaType === 'image'
+                ? '🖼️ Imagem enviada para orientar a IA neste atendimento.'
+                : steeringItemsSnapshot[0]?.mediaType === 'video'
+                  ? '🎬 Vídeo enviado para orientar a IA neste atendimento.'
+                  : '📎 Anexo enviado para orientar a IA neste atendimento.';
 
-        const steeringNoteText = !textToSend && noteAttachedFile ? defaultSteeringMediaCaption : textToSend;
-        const attachedMediaTypeSnapshot = noteAttachedType;
-        const tid = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id') || '';
+        const steeringNoteText =
+          !textToSend && steeringItemsSnapshot.length > 0 ? defaultSteeringMediaCaption : textToSend;
+        const tid =
+          tenantInfo?.id ||
+          localStorage.getItem('current_tenant_id') ||
+          sessionStorage.getItem('current_tenant_id') ||
+          '';
 
-        let uploadedMediaUrl: string | null = null;
-        let inlineMediaBase64: string | null = null;
-        let resolvedMediaMimeType: string | null = null;
-
-        if (noteAttachedFile) {
-          const uploadOutcome = await uploadAiSteeringOrNoteMedia({
-            file: noteAttachedFile,
-            chatId: targetChatIdSnapshot,
-            tenantId: tid,
-            mode: 'ai_steering',
-            mediaTypeHint: attachedMediaTypeSnapshot || '',
-            primaryClient: supabase,
-            fallbackClient: masterSupabase
-          });
-
-          uploadedMediaUrl = uploadOutcome.publicUrl;
-          inlineMediaBase64 = uploadOutcome.mediaBase64;
-          resolvedMediaMimeType = uploadOutcome.mediaMimeType;
-
-          if (!uploadOutcome.ok) {
-            console.error('[handleSendHuman] Falha crítica ao preparar mídia para Conversar com IA:', uploadOutcome.errors);
-            window.dispatchEvent(
-              new CustomEvent('toast', {
-                detail: {
-                  message: 'Não foi possível ler o arquivo de mídia selecionado. Grave ou anexe novamente.',
-                  type: 'error'
-                }
+        const batchUpload =
+          steeringItemsSnapshot.length > 0
+            ? await uploadMultipleSteeringMediaFiles({
+                items: steeringItemsSnapshot,
+                chatId: targetChatIdSnapshot,
+                tenantId: tid,
+                mode: 'ai_steering',
+                primaryClient: supabase,
+                fallbackClient: masterSupabase
               })
-            );
-            return;
-          }
+            : null;
 
-          if (uploadOutcome.tier === 'inline_base64') {
-            console.warn(
-              '[ConversarComIA] Storage indisponível; acionando fallback inline Base64 direto para transcrição da IA.',
-              uploadOutcome.errors
-            );
-          }
+        if (steeringItemsSnapshot.length > 0 && (!batchUpload || batchUpload.attachments.length === 0)) {
+          console.error(
+            '[handleSendHuman] Falha crítica ao preparar mídias para Conversar com IA:',
+            batchUpload?.failedItems
+          );
+          window.dispatchEvent(
+            new CustomEvent('toast', {
+              detail: {
+                message: 'Não foi possível ler os arquivos selecionados (verifique o limite de 15MB offline). Grave ou anexe novamente.',
+                type: 'error'
+              }
+            })
+          );
+          return;
         }
 
-        // 1. Registra a diretriz do operador em contact_notes com metadados de Conversar com IA (media_url recebe apenas URLs https:// limpas)
+        if (batchUpload && batchUpload.failedItems.length > 0) {
+          console.warn('[ConversarComIA] Alguns anexos falharam no upload em lote:', batchUpload.failedItems);
+          window.dispatchEvent(
+            new CustomEvent('toast', {
+              detail: {
+                message: `${batchUpload.failedItems.length} anexo(s) excedeu o limite offline e foi ignorado; enviando os demais.`,
+                type: 'warning'
+              }
+            })
+          );
+        }
+
+        const primaryPayload = batchUpload?.primary || {
+          mediaUrl: null,
+          mediaBase64: null,
+          mediaMimeType: null,
+          mediaType: null,
+          fileName: null,
+          size: null
+        };
+        const noteCoverAttachment = batchUpload?.primaryPublicAttachment || null;
+        const uploadedMediaUrl = noteCoverAttachment?.mediaUrl || primaryPayload.mediaUrl || null;
+        const attachedMediaTypeSnapshot = noteCoverAttachment?.mediaType || primaryPayload.mediaType || null;
+        const inlineMediaBase64 = primaryPayload.mediaBase64 || null;
+        const resolvedMediaMimeType = primaryPayload.mediaMimeType || null;
+        const uploadedAttachmentsPayload = (batchUpload?.attachments || []).map((att) => ({
+          mediaUrl: att.mediaUrl || null,
+          mediaBase64: att.mediaBase64 || null,
+          mediaMimeType: att.mediaMimeType || null,
+          mediaType: att.mediaType,
+          fileName: att.fileName
+        }));
+
+        // 1. Registra a diretriz do operador em contact_notes com metadados de Conversar com IA (media_url e media_metadata.attachments recebem apenas URLs https:// limpas)
         const createdNote = await useChatStore.getState().createInternalNote(
           targetChatIdSnapshot,
           steeringNoteText,
           uploadedMediaUrl || undefined,
           attachedMediaTypeSnapshot || undefined,
           {
-            ...(noteAttachedFile ? { name: noteAttachedFile.name, size: noteAttachedFile.size, mimeType: resolvedMediaMimeType } : {}),
+            ...(primaryPayload.fileName
+              ? {
+                  name: primaryPayload.fileName,
+                  size: primaryPayload.size,
+                  mimeType: resolvedMediaMimeType
+                }
+              : {}),
+            ...(batchUpload && batchUpload.noteAttachmentsMetadata.length > 0
+              ? { attachments: batchUpload.noteAttachmentsMetadata }
+              : {}),
+            auto_learn_rag: autoLearnRagSnapshot,
+            audio_reuse_policy: hasVoiceTrack ? audioReusePolicySnapshot : 'auto',
             conversation_id: resolvedConversationUuid || null,
             active_chat_id: targetChatIdSnapshot,
             target: 'ai_crm_copilot',
@@ -6013,18 +6144,18 @@ export default function ChatDashboard() {
           []
         );
 
-        // Limpa o composer imediatamente para fluidez de chat em tempo real
+        // Limpa o composer e a bandeja multimodal imediatamente para fluidez em tempo real
         setInputText('');
         if (textareaRef.current) {
           textareaRef.current.value = '';
           textareaRef.current.style.height = 'auto';
         }
         if (targetChatIdSnapshot) draftsRef.current[targetChatIdSnapshot] = '';
-        clearNoteAttachment();
+        clearSteeringShelf();
         setSendErrorBanner(null);
         scrollToBottom('smooth');
 
-        // 2. Aciona POST /api/v1/crm-copilot/interact em modo conversation_steering
+        // 2. Aciona POST /api/v1/crm-copilot/interact em modo conversation_steering com payload multimodal desacoplado + retrocompatibilidade integral
         const currentUserEmail = sessionStorage.getItem('current_user_email') || localStorage.getItem('current_user_email') || '';
         const loggedAgent = agents.find((a) => a.email === currentUserEmail);
         const operatorName = loggedAgent?.full_name || localStorage.getItem('current_user_full_name') || 'Operador';
@@ -6049,14 +6180,19 @@ export default function ChatDashboard() {
                 text: textToSend,
                 instructionText: textToSend,
                 instruction: textToSend,
-                mediaUrl: uploadedMediaUrl || null,
-                media_url: uploadedMediaUrl || null,
+                autoLearnRag: autoLearnRagSnapshot,
+                auto_learn_rag: autoLearnRagSnapshot,
+                audioReusePolicy: audioReusePolicySnapshot,
+                audio_reuse_policy: audioReusePolicySnapshot,
+                attachments: uploadedAttachmentsPayload,
+                mediaUrl: primaryPayload.mediaUrl || null,
+                media_url: primaryPayload.mediaUrl || null,
                 mediaBase64: inlineMediaBase64 || null,
                 media_base64: inlineMediaBase64 || null,
                 mediaMimeType: resolvedMediaMimeType || null,
                 media_mime_type: resolvedMediaMimeType || null,
-                mediaType: attachedMediaTypeSnapshot || null,
-                media_type: attachedMediaTypeSnapshot || null,
+                mediaType: primaryPayload.mediaType || null,
+                media_type: primaryPayload.mediaType || null,
                 sourceNoteId: createdNote?.id || null,
                 source_note_id: createdNote?.id || null
               })
@@ -6068,7 +6204,7 @@ export default function ChatDashboard() {
               throw new Error(payload?.error || 'Falha ao orientar a IA neste atendimento.');
             }
 
-            // Atualiza otimisticamente o texto da nota original com a transcrição do áudio caso tenha sido apenas voz
+            // Atualiza otimisticamente o texto da nota original com a transcrição do áudio caso tenha sido voz
             if (createdNote?.id && typeof payload?.transcript === 'string' && payload.transcript.trim()) {
               const transcriptText = textToSend
                 ? `${textToSend}\n\n🎤 *Áudio transcrito para Luna Copiloto:* "${payload.transcript.trim()}"`
@@ -6087,18 +6223,24 @@ export default function ChatDashboard() {
               }));
             }
 
-            // Injeta otimisticamente o card de resposta da IA na timeline antes mesmo da reconciliação completa
+            // Injeta otimisticamente o card de resposta da IA na timeline com knowledge_learning preservado antes mesmo da reconciliação completa
             if (payload?.replyNote?.id) {
+              const replyMediaMetadata = {
+                ...(payload.replyNote.media_metadata || {
+                  source: 'ai_conversation_steering',
+                  target: 'ai_crm_copilot'
+                }),
+                ...(payload?.knowledgeLearningReport && !payload.replyNote.media_metadata?.knowledge_learning
+                  ? { knowledge_learning: payload.knowledgeLearningReport }
+                  : {})
+              };
               useChatStore.getState().addMessageLocally(targetChatIdSnapshot, {
                 id: payload.replyNote.id,
                 text: payload.replyNote.content || '',
                 sender: 'internal_note',
                 mediaUrl: payload.replyNote.media_url || undefined,
                 mediaType: payload.replyNote.media_type || undefined,
-                mediaMetadata: payload.replyNote.media_metadata || {
-                  source: 'ai_conversation_steering',
-                  target: 'ai_crm_copilot'
-                },
+                mediaMetadata: replyMediaMetadata,
                 isTask: false,
                 checklistItems: [],
                 taskCompleted: false,
@@ -6405,7 +6547,9 @@ export default function ChatDashboard() {
     const properTargetInstance = getStrictInstance(activeChat) || activeChannelFilter || connectedInstanceName;
     if (!files || files.length === 0 || !activeChatId || (chatMode === 'chat' && !properTargetInstance)) return;
     
-    if (chatMode !== 'chat') {
+    if (chatMode === 'ai_steering') {
+      handleAddSteeringFiles(files);
+    } else if (chatMode !== 'chat') {
       const file = files[0];
       attachFileToNoteOrSteering(file);
     } else {
@@ -14327,7 +14471,7 @@ export default function ChatDashboard() {
                   ) : chatMode === 'ai_steering' ? (
                     /* Workspace Dedicado: Conversar com IA neste Atendimento (Orientar Rota / Pedidos / RAG — Alto Contraste WCAG-AAA Light & Dark) */
                     <div className="flex flex-1 flex-col items-stretch border transition-all duration-300 relative rounded-[26px] p-3.5 sm:p-4 gap-3 bg-gradient-to-b from-white via-violet-50/95 to-indigo-50/90 dark:bg-[#192231] dark:from-[#192231] dark:via-[#161f2e] dark:to-[#1d273a] border-violet-300 dark:border-violet-400/45 focus-within:border-violet-500 dark:focus-within:border-violet-400 focus-within:ring-4 focus-within:ring-violet-500/15 shadow-[0_10px_34px_rgba(124,58,237,0.12)] dark:shadow-[0_12px_38px_rgba(2,6,23,0.65)]">
-                      {/* Cabeçalho Explicativo + Cliente Alvo */}
+                      {/* Cabeçalho Explicativo + Cliente Alvo + Pílula Contínua de Aprendizado RAG */}
                       <div className="w-full flex flex-col gap-1.5 border-b border-violet-200 dark:border-slate-700/80 pb-2.5 select-none">
                         <div className="flex items-center justify-between flex-wrap gap-2">
                           <div className="flex items-center gap-2 flex-wrap min-w-0">
@@ -14345,14 +14489,46 @@ export default function ChatDashboard() {
                             )}
                           </div>
 
-                          <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-bold text-violet-900 dark:text-slate-100 bg-white dark:bg-[#243046] px-2.5 py-0.5 rounded-full border border-violet-300/80 dark:border-violet-400/35">
-                            <Sparkles size={10} className="text-violet-600 dark:text-violet-300" />
-                            <span>Invisível ao cliente</span>
-                          </span>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {/* Pílula Tátil de Alimentação Contínua da Base RAG (ON por padrão) */}
+                            <button
+                              type="button"
+                              onClick={() => setAutoLearnRag((prev) => !prev)}
+                              aria-pressed={autoLearnRag}
+                              title={
+                                autoLearnRag
+                                  ? 'Ativo: sua orientação resolve este chat E alimenta automaticamente a Base RAG estruturada em Passo 1, Passo 2, Passo 3 (100% anonimizada). Clique para desativar em recados avulsos.'
+                                  : 'Desativado para este envio: a orientação atuará apenas nesta conversa, sem gravar na Base RAG. Clique para reativar.'
+                              }
+                              className={cn(
+                                "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10.5px] font-extrabold border transition-all duration-200 active:scale-95 cursor-pointer shadow-xs",
+                                autoLearnRag
+                                  ? "bg-emerald-50 dark:bg-emerald-500/20 text-emerald-950 dark:text-emerald-100 border-emerald-400/80 dark:border-emerald-400/50 hover:bg-emerald-100 dark:hover:bg-emerald-500/30"
+                                  : "bg-slate-100 dark:bg-[#243046] text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600 hover:bg-slate-200 dark:hover:bg-[#2c3a54]"
+                              )}
+                            >
+                              <span>🧠 Alimentar Base RAG (Passo a Passo)</span>
+                              <span
+                                className={cn(
+                                  "px-1.5 py-0.2 rounded-full text-[9px] font-black uppercase tracking-wider",
+                                  autoLearnRag
+                                    ? "bg-emerald-600 text-white"
+                                    : "bg-slate-500 dark:bg-slate-600 text-white"
+                                )}
+                              >
+                                {autoLearnRag ? 'ON' : 'OFF'}
+                              </span>
+                            </button>
+
+                            <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-bold text-violet-900 dark:text-slate-100 bg-white dark:bg-[#243046] px-2.5 py-0.5 rounded-full border border-violet-300/80 dark:border-violet-400/35">
+                              <Sparkles size={10} className="text-violet-600 dark:text-violet-300" />
+                              <span>Invisível ao cliente</span>
+                            </span>
+                          </div>
                         </div>
 
                         <p className="text-[11.5px] leading-snug text-slate-700 dark:text-slate-100 font-medium">
-                          Dê uma instrução por texto, áudio ou print — a IA acata na hora e continua o atendimento com o cliente.
+                          Combine texto, áudio, múltiplos prints (Ctrl+V), vídeos curtos e PDFs na mesma orientação — a IA resolve o chat e documenta o procedimento no RAG.
                         </p>
                       </div>
 
@@ -14437,80 +14613,222 @@ export default function ChatDashboard() {
                         </button>
                       </div>
 
-                      {/* Barra Integrada de Anexo & Mini-Player de Áudio Reproduzível (100% Inline, sem cobrir abas!) */}
-                      {noteAttachedFile && (
-                        <div className="w-full rounded-2xl border border-violet-300 dark:border-violet-400/45 bg-violet-100/85 dark:bg-[#243046] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm animate-in fade-in duration-200">
-                          <div className="flex items-center gap-3 min-w-0 flex-1">
-                            {noteAttachedType === 'image' && noteAttachedPreview && noteAttachedPreview.startsWith('blob:') ? (
-                              <img
-                                src={noteAttachedPreview}
-                                alt="Print anexado para a IA"
-                                onClick={() => setFullscreenImage(noteAttachedPreview)}
-                                className="w-14 h-14 rounded-xl object-cover border border-violet-400/45 cursor-pointer shrink-0 hover:scale-105 transition-transform shadow-sm"
-                              />
-                            ) : (
-                              <div className="w-11 h-11 rounded-xl bg-violet-600 text-white flex items-center justify-center shrink-0 shadow-sm">
-                                {noteAttachedType === 'audio' ? <Mic size={18} /> : noteAttachedType === 'video' ? <Video size={18} /> : <FileText size={18} />}
-                              </div>
-                            )}
-
-                            <div className="flex flex-col min-w-0 flex-1">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate max-w-[240px]">
-                                  {noteAttachedFile.name}
-                                </span>
-                                <span className="px-2 py-0.5 rounded-full text-[9.5px] font-black uppercase tracking-wider bg-white/90 dark:bg-[#192231] text-violet-900 dark:text-violet-200 border border-violet-300 dark:border-violet-400/35">
-                                  {formatAttachmentSizeLabel(noteAttachedFile.size)}
-                                </span>
-                                <span className="px-2 py-0.5 rounded-full text-[9.5px] font-black uppercase tracking-wider bg-emerald-500/15 dark:bg-emerald-500/25 text-emerald-800 dark:text-emerald-200 border border-emerald-500/30">
-                                  {noteAttachedType === 'audio'
-                                    ? '🎤 Áudio pronto p/ IA ouvir'
-                                    : noteAttachedType === 'image'
-                                      ? '🖼️ Visão IA pronta'
-                                      : '📎 Anexo p/ IA'}
-                                </span>
-                              </div>
-
-                              {noteAttachedType === 'audio' && noteAttachedPreview && noteAttachedPreview.startsWith('blob:') ? (
-                                <audio
-                                  controls
-                                  preload="metadata"
-                                  src={noteAttachedPreview}
-                                  className="mt-2 h-8 w-full max-w-[360px] rounded-lg"
-                                />
-                              ) : (
-                                <span className="text-[11px] text-slate-700 dark:text-slate-200 font-medium mt-0.5">
-                                  Clique em &quot;Orientar IA&quot; para enviar {noteAttachedType === 'image' ? 'a imagem' : 'o anexo'} junto com sua instrução.
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
-                            {noteAttachedType === 'audio' && (
+                      {/* Bandeja Multimodal 100% Desacoplada: Slot de Voz (Áudio do Técnico + Política RAG) + Grade de Prints, Fotos, Vídeos e Docs */}
+                      {(steeringShelf.voice || steeringShelf.visuals.length > 0) && (
+                        <div className="w-full flex flex-col gap-2.5 animate-in fade-in duration-200">
+                          <div className="flex items-center justify-between px-1 select-none">
+                            <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-violet-900 dark:text-violet-200 flex items-center gap-1.5">
+                              <Layers size={12} className="text-violet-600 dark:text-violet-300" />
+                              <span>
+                                Bandeja Multimodal Combinada ({listAllSteeringShelfItems(steeringShelf).length}/{MAX_AI_STEERING_ATTACHMENTS})
+                              </span>
+                            </span>
+                            {listAllSteeringShelfItems(steeringShelf).length > 1 && (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  clearNoteAttachment();
-                                  setTimeout(() => startCrmNoteVoiceRecording(), 40);
-                                }}
-                                className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-white dark:bg-[#192231] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 border border-violet-300 dark:border-violet-400/40 transition-all active:scale-95 cursor-pointer flex items-center gap-1"
-                                title="Descartar e regravar instrução de voz"
+                                onClick={clearSteeringShelf}
+                                className="text-[10.5px] font-bold text-rose-700 dark:text-rose-300 hover:underline cursor-pointer"
                               >
-                                <RotateCcw size={12} />
-                                <span>Regravar</span>
+                                Limpar todos os anexos
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={clearNoteAttachment}
-                              className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-rose-500/15 hover:bg-rose-600 text-rose-700 dark:text-rose-200 hover:text-white border border-rose-500/35 transition-all active:scale-95 cursor-pointer flex items-center gap-1"
-                              title="Remover mídia anexada"
-                            >
-                              <Trash2 size={12} />
-                              <span>Remover</span>
-                            </button>
                           </div>
+
+                          {/* 1. Slot de Voz Dedicado (Áudio do Técnico — Jamais sobrescreve prints/vídeos/docs!) */}
+                          {steeringShelf.voice && (
+                            <div className="w-full rounded-2xl border border-violet-300 dark:border-violet-400/45 bg-violet-100/85 dark:bg-[#243046] p-3 flex flex-col gap-2.5 shadow-sm">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="flex items-center gap-3 min-w-0 flex-1">
+                                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-600 to-indigo-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+                                    <Mic size={18} />
+                                  </div>
+                                  <div className="flex flex-col min-w-0 flex-1">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-violet-600 text-white">
+                                        🎙️ Áudio do Técnico
+                                      </span>
+                                      <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate max-w-[220px]">
+                                        {steeringShelf.voice.fileName}
+                                      </span>
+                                      <span className="px-2 py-0.5 rounded-full text-[9.5px] font-black uppercase tracking-wider bg-white/95 dark:bg-[#192231] text-violet-900 dark:text-violet-200 border border-violet-300 dark:border-violet-400/35">
+                                        {formatAttachmentSizeLabel(steeringShelf.voice.size)}
+                                      </span>
+                                    </div>
+                                    {steeringShelf.voice.previewUrl && steeringShelf.voice.previewUrl.startsWith('blob:') && (
+                                      <audio
+                                        controls
+                                        preload="metadata"
+                                        src={steeringShelf.voice.previewUrl}
+                                        className="mt-2 h-8 w-full max-w-[380px] rounded-lg"
+                                      />
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      handleClearSteeringVoiceTrack();
+                                      setTimeout(() => startCrmNoteVoiceRecording(), 40);
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-white dark:bg-[#192231] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 border border-violet-300 dark:border-violet-400/40 transition-all active:scale-95 cursor-pointer flex items-center gap-1"
+                                    title="Regravar apenas o áudio mantendo todos os prints, vídeos e arquivos intactos"
+                                  >
+                                    <RotateCcw size={12} />
+                                    <span>Regravar</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={handleClearSteeringVoiceTrack}
+                                    className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-rose-500/15 hover:bg-rose-600 text-rose-700 dark:text-rose-200 hover:text-white border border-rose-500/35 transition-all active:scale-95 cursor-pointer flex items-center gap-1"
+                                    title="Remover apenas o áudio (mantém prints/vídeos/documentos)"
+                                  >
+                                    <Trash2 size={12} />
+                                    <span>Remover</span>
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Seletor Desacoplado: Política de Reuso do Áudio no RAG */}
+                              <div className="pt-2 border-t border-violet-300/60 dark:border-slate-600/80 flex flex-col gap-1.5 select-none">
+                                <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                                  Política de Reuso do Áudio no RAG:
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setAudioReusePolicy('auto')}
+                                    className={cn(
+                                      "px-2.5 py-1 rounded-xl text-[10.5px] font-bold border transition-all active:scale-95 cursor-pointer",
+                                      audioReusePolicy === 'auto'
+                                        ? "bg-violet-600 text-white border-violet-500 shadow-sm"
+                                        : "bg-white dark:bg-[#192231] text-slate-800 dark:text-slate-100 border-violet-300/80 dark:border-slate-600 hover:border-violet-400"
+                                    )}
+                                  >
+                                    🤖 Auto IA (Reusar Áudio se Score ≥ 85)
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setAudioReusePolicy('force_approve')}
+                                    className={cn(
+                                      "px-2.5 py-1 rounded-xl text-[10.5px] font-bold border transition-all active:scale-95 cursor-pointer",
+                                      audioReusePolicy === 'force_approve'
+                                        ? "bg-emerald-600 text-white border-emerald-500 shadow-sm"
+                                        : "bg-white dark:bg-[#192231] text-slate-800 dark:text-slate-100 border-violet-300/80 dark:border-slate-600 hover:border-emerald-400"
+                                    )}
+                                  >
+                                    🎙️ Aprovar Áudio p/ Reuso em Clientes
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setAudioReusePolicy('text_only')}
+                                    className={cn(
+                                      "px-2.5 py-1 rounded-xl text-[10.5px] font-bold border transition-all active:scale-95 cursor-pointer",
+                                      audioReusePolicy === 'text_only'
+                                        ? "bg-indigo-600 text-white border-indigo-500 shadow-sm"
+                                        : "bg-white dark:bg-[#192231] text-slate-800 dark:text-slate-100 border-violet-300/80 dark:border-slate-600 hover:border-indigo-400"
+                                    )}
+                                  >
+                                    📝 Só Texto Passo a Passo (Áudio Interno)
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* 2. Grade de Mídias Visuais e Documentos (Prints, Fotos, Vídeos .mp4/.webm/.mov e PDFs/Docs) */}
+                          {steeringShelf.visuals.length > 0 && (
+                            <div className="w-full rounded-2xl border border-violet-200 dark:border-slate-600/80 bg-white/90 dark:bg-[#1e293b] p-2.5 flex flex-col gap-2 shadow-xs">
+                              <div className="flex items-center justify-between px-1 select-none">
+                                <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                                  🖼️ Prints, Fotos, Vídeos e Docs ({steeringShelf.visuals.length})
+                                </span>
+                                {listAllSteeringShelfItems(steeringShelf).length < MAX_AI_STEERING_ATTACHMENTS && (
+                                  <button
+                                    type="button"
+                                    onClick={() => steeringFileInputRef.current?.click()}
+                                    className="text-[10.5px] font-extrabold text-violet-700 dark:text-violet-300 hover:underline cursor-pointer flex items-center gap-1"
+                                  >
+                                    <Plus size={12} />
+                                    <span>Adicionar mais</span>
+                                  </button>
+                                )}
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                                {steeringShelf.visuals.map((item) => {
+                                  const extBadge =
+                                    item.fileName.split('.').pop()?.toUpperCase().slice(0, 5) ||
+                                    item.mediaType.toUpperCase();
+                                  return (
+                                    <div
+                                      key={item.id}
+                                      className="relative flex items-center gap-2.5 p-2 rounded-xl border border-slate-200 dark:border-slate-600/80 bg-slate-50/95 dark:bg-[#0f1724] text-slate-900 dark:text-slate-100 shadow-2xs group/att"
+                                    >
+                                      {item.mediaType === 'image' && item.previewUrl ? (
+                                        <img
+                                          src={item.previewUrl}
+                                          alt={item.fileName}
+                                          onClick={() => setFullscreenImage(item.previewUrl)}
+                                          className="w-12 h-12 rounded-lg object-cover border border-violet-400/40 cursor-pointer shrink-0 hover:scale-105 transition-transform"
+                                        />
+                                      ) : item.mediaType === 'video' && item.previewUrl ? (
+                                        <div className="relative w-14 h-12 rounded-lg overflow-hidden border border-violet-400/45 bg-slate-900 shrink-0">
+                                          <video
+                                            src={item.previewUrl}
+                                            muted
+                                            playsInline
+                                            preload="metadata"
+                                            className="w-full h-full object-cover"
+                                          />
+                                          <span className="absolute bottom-0.5 right-0.5 px-1 py-0.2 rounded bg-black/80 text-white text-[8px] font-black uppercase">
+                                            🎬 VÍDEO
+                                          </span>
+                                        </div>
+                                      ) : (
+                                        <div className="w-11 h-11 rounded-lg bg-indigo-500/15 dark:bg-indigo-500/25 border border-indigo-400/40 text-indigo-700 dark:text-indigo-200 flex flex-col items-center justify-center shrink-0">
+                                          <FileText size={15} />
+                                          <span className="text-[8px] font-black uppercase mt-0.5">{extBadge}</span>
+                                        </div>
+                                      )}
+
+                                      <div className="flex flex-col min-w-0 flex-1 pr-5">
+                                        <span
+                                          className="text-[11.5px] font-bold text-slate-900 dark:text-white truncate"
+                                          title={item.fileName}
+                                        >
+                                          {item.fileName}
+                                        </span>
+                                        <div className="flex items-center gap-1.5 mt-0.5">
+                                          <span className="text-[9.5px] font-extrabold text-slate-600 dark:text-slate-300">
+                                            {formatAttachmentSizeLabel(item.size)}
+                                          </span>
+                                          <span className="text-[9px] font-black uppercase px-1.5 py-0.2 rounded-full bg-violet-500/15 dark:bg-violet-500/25 text-violet-800 dark:text-violet-200">
+                                            {item.mediaType === 'image'
+                                              ? 'Visão IA'
+                                              : item.mediaType === 'video'
+                                                ? 'Vídeo IA'
+                                                : 'Doc IA'}
+                                          </span>
+                                        </div>
+                                      </div>
+
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemoveSteeringVisualItem(item.id)}
+                                        className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-rose-500/15 hover:bg-rose-600 text-rose-700 dark:text-rose-200 hover:text-white border border-rose-500/30 flex items-center justify-center transition-all active:scale-90 cursor-pointer"
+                                        title={`Remover ${item.fileName}`}
+                                        aria-label={`Remover ${item.fileName}`}
+                                      >
+                                        <X size={12} />
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -14546,7 +14864,9 @@ export default function ChatDashboard() {
                               }
                               e.preventDefault();
                               e.stopPropagation();
-                              if ((inputText.trim() || noteAttachedFile) && !isSendingRef.current && !isCrmCopilotThinking) {
+                              const hasAnySteeringAttachment =
+                                Boolean(steeringShelf.voice) || steeringShelf.visuals.length > 0;
+                              if ((inputText.trim() || hasAnySteeringAttachment) && !isSendingRef.current && !isCrmCopilotThinking) {
                                 handleSendHuman(e as any);
                               }
                             }
@@ -14554,43 +14874,63 @@ export default function ChatDashboard() {
                           onPaste={(e) => {
                             const items = e.clipboardData?.items;
                             if (items) {
+                              const pastedFiles: File[] = [];
                               for (let i = 0; i < items.length; i++) {
-                                if (items[i].type.indexOf('image') !== -1) {
-                                  e.preventDefault();
-                                  const file = items[i].getAsFile();
-                                  if (file) {
-                                    attachFileToNoteOrSteering(file, 'image');
+                                if (items[i].kind === 'file') {
+                                  const rawFile = items[i].getAsFile();
+                                  if (rawFile) {
+                                    const isUnnamedImage =
+                                      rawFile.type.startsWith('image/') &&
+                                      (!rawFile.name || rawFile.name === 'image.png' || rawFile.name === 'blob');
+                                    const namedFile = isUnnamedImage
+                                      ? new File(
+                                          [rawFile],
+                                          `print_colado_${Date.now()}_${i + 1}.${rawFile.type.split('/')[1] || 'png'}`,
+                                          { type: rawFile.type || 'image/png' }
+                                        )
+                                      : rawFile;
+                                    pastedFiles.push(namedFile);
                                   }
-                                  return;
                                 }
+                              }
+                              if (pastedFiles.length > 0) {
+                                e.preventDefault();
+                                handleAddSteeringFiles(pastedFiles);
                               }
                             }
                           }}
                           rows={2}
-                          placeholder="Ex: 'Não temos arroz com brócolis nem purê hoje, explique ao cliente que acabou há pouco e ofereça outra opção' (Enter para orientar, Ctrl+V para print/imagem)..."
+                          placeholder="Ex: 'Quando a impressão sai pequena, oriente ajustar a escala do Windows para 100% e reabrir o DataDivas' (Enter p/ orientar, Ctrl+V acumula múltiplos prints, Áudio IA não apaga imagens)..."
                           className="bg-transparent border-none outline-none w-full text-sm font-sans leading-relaxed resize-none p-0 overflow-y-auto max-h-[220px] scrollbar-thin text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-300/80"
                         />
                       </div>
 
-                      {/* Barra Inferior de Anexos, Áudio IA e Envio */}
+                      {/* Barra Inferior de Anexos Visuais/Vídeos/Docs, Áudio IA Desacoplado e Envio */}
                       <div className="w-full flex items-center justify-between border-t border-violet-200 dark:border-slate-700/80 pt-2.5 gap-2 flex-wrap sm:flex-nowrap select-none">
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                           <button
                             type="button"
-                            onClick={() => fileInputRef.current?.click()}
-                            className="px-3 py-1.5 rounded-xl border border-violet-300 dark:border-violet-400/40 bg-white dark:bg-[#243046] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 text-[11px] font-bold cursor-pointer shadow-xs"
-                            title="Anexar print, imagem ou documento para a IA analisar"
+                            onClick={() => steeringFileInputRef.current?.click()}
+                            disabled={listAllSteeringShelfItems(steeringShelf).length >= MAX_AI_STEERING_ATTACHMENTS}
+                            className={cn(
+                              "px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 text-[11px] font-bold shadow-xs",
+                              listAllSteeringShelfItems(steeringShelf).length >= MAX_AI_STEERING_ATTACHMENTS
+                                ? "border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 cursor-not-allowed"
+                                : "border-violet-300 dark:border-violet-400/40 bg-white dark:bg-[#243046] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 hover:scale-105 active:scale-95 cursor-pointer"
+                            )}
+                            title="Anexar múltiplos prints, fotos, vídeos (.mp4/.webm/.mov) ou documentos (.pdf/.docx/.xlsx) sem apagar seu áudio"
                           >
                             <Paperclip size={15} />
-                            <span className="hidden sm:inline">Anexar Print/Arquivo</span>
+                            <span>+ Print / Foto / Vídeo</span>
                           </button>
 
-                          <input 
-                            type="file" 
-                            ref={fileInputRef} 
-                            style={{ display: 'none' }} 
-                            onChange={handleFileUpload} 
-                            accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.xls,.xlsx"
+                          <input
+                            type="file"
+                            ref={steeringFileInputRef}
+                            style={{ display: 'none' }}
+                            onChange={handleSteeringFileInputChange}
+                            multiple
+                            accept="image/*,video/*,audio/*,.mov,.mp4,.webm,.pdf,.doc,.docx,.xls,.xlsx"
                           />
                         </div>
 
@@ -14611,7 +14951,7 @@ export default function ChatDashboard() {
                                 type="button"
                                 onClick={() => stopCrmNoteVoiceRecording(false)}
                                 className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[10.5px] font-extrabold hover:bg-rose-700 cursor-pointer shadow-xs"
-                                title="Concluir gravação de áudio para ouvir ou orientar a IA"
+                                title="Concluir gravação de áudio (mantém todos os prints e vídeos anexados)"
                               >
                                 Concluir Áudio
                               </button>
@@ -14621,10 +14961,10 @@ export default function ChatDashboard() {
                               type="button"
                               onClick={startCrmNoteVoiceRecording}
                               className="px-3 py-1.5 rounded-xl border border-violet-300 dark:border-violet-400/40 bg-white dark:bg-[#243046] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 text-[11px] font-bold cursor-pointer shadow-xs"
-                              title="Gravar instrução por voz para orientar a IA neste atendimento"
+                              title="Gravar instrução por voz no Slot de Voz dedicado (não sobrescreve prints nem vídeos)"
                             >
                               <Mic size={15} className="text-violet-600 dark:text-violet-300" />
-                              <span>Áudio IA</span>
+                              <span>{steeringShelf.voice ? 'Regravar Áudio IA' : 'Áudio IA'}</span>
                             </button>
                           )}
 
@@ -14634,10 +14974,16 @@ export default function ChatDashboard() {
 
                           <button
                             type="submit"
-                            disabled={isSendingMessage || isCrmCopilotThinking || (!inputText.trim() && !noteAttachedFile)}
+                            disabled={
+                              isSendingMessage ||
+                              isCrmCopilotThinking ||
+                              (!inputText.trim() && !steeringShelf.voice && steeringShelf.visuals.length === 0)
+                            }
                             className={cn(
                               "px-4 py-2 rounded-xl text-xs font-bold transition-all duration-300 flex items-center gap-2 shadow-md",
-                              (inputText.trim() || noteAttachedFile) && !isSendingMessage && !isCrmCopilotThinking
+                              (inputText.trim() || steeringShelf.voice || steeringShelf.visuals.length > 0) &&
+                                !isSendingMessage &&
+                                !isCrmCopilotThinking
                                 ? "bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white shadow-violet-500/30 hover:shadow-violet-500/45 hover:scale-105 active:scale-95 border border-violet-400/45 cursor-pointer"
                                 : "bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-300 cursor-not-allowed border border-slate-300/80 dark:border-slate-700 shadow-none"
                             )}

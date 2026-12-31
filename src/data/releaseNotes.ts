@@ -712,6 +712,115 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.1.5',
+    date: '31/12/2026',
+    summary:
+      'Estúdio Multimodal Desacoplado no Conversar com a IA (Texto + Áudio + Prints + Vídeos), Aprendizado Contínuo Passo a Passo no RAG & Reuso Inteligente de Áudios Técnicos (Score >= 85) e Selo de Curadoria WCAG AAA (v9.1.5)',
+    notes: [
+      {
+        id: 'v9-1-5-decoupled-multimodal-studio-ai-steering-voice-prints-videos',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Estúdio Multimodal Desacoplado no Conversar com a IA (Texto + Áudio + Prints + Vídeos)',
+        description:
+          'Nova bandeja multimodal 100% desacoplada na aba "🤖 Conversar com IA" que separa a faixa dedicada de voz gravada da grade cumulativa de mídias visuais e documentos (até 5 anexos simultâneos). Agora o técnico pode gravar um áudio explicativo, colar múltiplos prints seguidos com Ctrl+V, anexar vídeos demonstrativos (.mp4/.webm/.mov) e PDFs/planilhas na mesma instrução sem sobrescrever anexos anteriores — contando ainda com seletor de política de reuso do áudio (Curadoria IA Automática, Aprovar Áudio p/ Clientes ou Apenas Texto no RAG).',
+        guide: {
+          moduleGroup: 'chat-composer',
+          moduleLabel: 'Chat ao Vivo (/chat) ➔ Aba "🤖 Conversar com IA" ➔ Bandeja Multimodal Desacoplada',
+          purpose:
+            'Permitir que técnicos e operadores combinem explicação em áudio, múltiplos prints de tela (Ctrl+V acumulativo), vídeos curtos de demonstração e documentos em um único envio ao Copiloto de IA, sem um anexo apagar o outro e mantendo controle total sobre como o áudio pode ser reaproveitado.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) ➔ Abra qualquer conversa ativa',
+            '2. Acima do campo de digitação, selecione a aba roxa "🤖 Conversar com IA"',
+            '3. Grave uma instrução em "🎤 Áudio IA" e, simultaneamente, cole prints com Ctrl+V ou clique em "+ Print / Foto / Vídeo" para empilhar múltiplos arquivos na bandeja',
+            '4. No card da faixa de voz, ajuste se desejar a política de reuso do áudio ("Curadoria IA Automática", "Aprovar Áudio p/ Clientes" ou "Apenas Texto no RAG") antes de enviar'
+          ],
+          howToTest: [
+            '1. Abra uma conversa no Chat ao Vivo (/chat) e ative a aba "🤖 Conversar com IA".',
+            '2. Clique em "🎤 Áudio IA", grave um áudio curto e conclua — observe o player inline fixado na faixa de voz.',
+            '3. Pressione Ctrl+V duas vezes com prints na área de transferência (ou clique em "+ Print / Foto / Vídeo" selecionando imagem e vídeo .mp4) e confirme que o áudio permanece intacto ao lado da grade de anexos.',
+            '4. Envie a orientação combinada e confira todos os anexos renderizados no balão interno junto da resposta do Copiloto.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Estúdio Multimodal "🤖 Conversar com IA"',
+            contextElements: ['🎤 Áudio IA (Faixa Dedicada)', '📋 Ctrl+V Acumulativo', '🎞️ Vídeo .MP4/.MOV', '🛡️ Política de Áudio'],
+            targetButtonLabel: '+ Print / Foto / Vídeo + 🎤 Áudio IA 👆 Clique Aqui',
+            targetButtonPosition:
+              'Rodapé do compositor roxo "Conversar com IA" (botões "+ Print / Foto / Vídeo" e "🎤 Áudio IA" operando juntos sem sobrescrita)',
+            visualPreviewVariant: 'chat-album'
+          },
+          quickAction: {
+            label: 'Abrir Estúdio Conversar com IA no Chat',
+            route: '/chat',
+            chatAction: 'highlight-composer'
+          }
+        }
+      },
+      {
+        id: 'v9-1-5-continuous-step-by-step-rag-learning-and-smart-tech-audio-reuse',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Aprendizado Contínuo Passo a Passo no RAG & Reuso Inteligente de Áudios Técnicos (Score ≥ 85)',
+        description:
+          'Motor de curadoria contínua que transforma automaticamente orientações técnicas, diagnósticos visuais e áudios explicativos dos técnicos em procedimentos estruturados e 100% anonimizados ("Passo 1, Passo 2, Passo 3") na base RAG da instância. Inclui avaliação automática Problema × Solução (0–100), blindagem LGPD anti-PII/vocativos internos, armazenamento permanente de áudios didáticos aprovados (Score ≥ 85) e disparo automático do áudio técnico original como PTT para futuros clientes com exatamente o mesmo problema (similaridade vetorial ≥ 0.82 + confirmação semântica LLM).',
+        guide: {
+          moduleGroup: 'chat-bubble',
+          moduleLabel: 'Chat ao Vivo (/chat) ➔ Chave "🧠 Alimentar Base RAG" & Selo no Card do Copiloto',
+          purpose:
+            'Transformar cada atendimento técnico resolvido em conhecimento passo a passo permanente e permitir que a IA responda futuros chamados idênticos enviando também o áudio didático real do técnico com precisão cirúrgica e zero vazamento de dados de outros clientes.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) ➔ Selecione a aba "🤖 Conversar com IA"',
+            '2. No cabeçalho do painel violeta, verifique a chave verde ativa "🧠 Alimentar Base RAG (Passo a Passo) [ON]"',
+            '3. Envie uma explicação técnica (texto, print, vídeo ou áudio didático sem nomes de clientes) para o Copiloto',
+            '4. No balão de resposta do Copiloto no chat, confira o Selo de Curadoria RAG com o Score (0–100) e clique em "Ver passos / Ocultar passos" para ler o Passo 1, Passo 2, Passo 3 indexado'
+          ],
+          howToTest: [
+            '1. No modo "🤖 Conversar com IA" com "🧠 Alimentar Base RAG (Passo a Passo)" em ON, envie uma orientação técnica clara explicando como resolver uma falha.',
+            '2. Confira no card de retorno do Copiloto o selo de aprendizado RAG exibindo o Score Problema × Solução, o status de aprovação/anonimização do áudio e a lista estruturada em Passo 1, Passo 2, Passo 3.',
+            '3. Em um novo atendimento com o mesmo sintoma técnico (similaridade ≥ 0.82), observe a IA enviar uma ponte textual natural seguida automaticamente pelo áudio técnico aprovado.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Cabeçalho Conversar com IA & Card de Resposta do Copiloto',
+            contextElements: ['🤖 Conversar com IA', '✨ Invisível ao cliente', '🎯 Score Problema × Solução', 'Passo 1 • Passo 2 • Passo 3'],
+            targetButtonLabel: '🧠 Alimentar Base RAG (Passo a Passo: ON) 👆 Clique Aqui',
+            targetButtonPosition:
+              'Topo direito do compositor "Conversar com IA" + Selo expansível de Curadoria RAG dentro do balão de resposta do Copiloto',
+            visualPreviewVariant: 'chat-bubble-star'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (Testar Curadoria RAG)',
+            route: '/chat',
+            chatAction: 'highlight-composer'
+          }
+        }
+      },
+      {
+        id: 'v9-1-5-non-blocking-human-whatsapp-tech-audio-rag-capture',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Captura Não-Bloqueante de Áudios Explicativos de Técnicos Humanos Direto no WhatsApp para o RAG',
+        description:
+          'Áudios explicativos enviados diretamente pelos técnicos humanos aos clientes no WhatsApp agora são avaliados em background de forma 100% assíncrona e não-bloqueante após a transcrição: explicações técnicas de alto valor (Score Problema × Solução ≥ 82) são anonimizadas e convertidas em procedimentos Passo a Passo no RAG, e áudios puramente didáticos sem saudação nominal (Score de Áudio ≥ 88) também ficam elegíveis para reuso inteligente, com trava anti-loop para mensagens de bot.'
+      },
+      {
+        id: 'v9-1-5-copilot-rag-curation-score-badge-wcag-aaa-light-dark',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Selo de Curadoria RAG & Score no MessageBubble com Contraste WCAG AAA em Modo Claro e Modo Escuro',
+        description:
+          'Novo componente visual de auditoria de aprendizado no balão do Copiloto (MessageBubble.tsx) que diferencia claramente áudio aprovado para reuso em clientes, áudio interno convertido apenas em regra textual anonimizada e procedimento em texto puro, exibindo o Score Problema × Solução, prévia colapsável em linhas limpas (Passo 1 / Passo 2 / Passo 3), supressão automática de falsos-positivos em interações triviais e paleta de alto contraste WCAG AAA tanto no Tema Claro quanto no Tema Escuro.'
+      }
+    ]
+  },
+  {
     version: '9.1.4',
     date: '31/12/2026',
     summary:

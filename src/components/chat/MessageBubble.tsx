@@ -19,6 +19,7 @@ import { useChatStore } from '../../store/chatStore';
 import { invokeBaileysAction } from '../../services/whatsappEngine';
 import { classifyAiMessageOrigin } from '../../utils/ragProvenanceUtils.mjs';
 import { extractWhatsAppLocationData } from '../../utils/orderLifecycleBadge';
+import { normalizeKnowledgeLearningForDisplay } from '../../utils/aiSteeringMediaUpload.mjs';
 
 // Necessitamos tipagens básicas
 interface MessageBubbleProps {
@@ -101,6 +102,7 @@ export const MessageBubble = memo(({
   const [showSourceDetails, setShowSourceDetails] = useState(false);
   const [showImageAnalysis, setShowImageAnalysis] = useState(false);
   const [copiedLocation, setCopiedLocation] = useState(false);
+  const [showRagLearningSteps, setShowRagLearningSteps] = useState(true);
 
   const resolvedLocation =
     msg.mediaType === 'location' || msg.raw_payload || msg.payload
@@ -400,53 +402,204 @@ export const MessageBubble = memo(({
               </div>
             </div>
 
-            {/* Mídias Anexadas na Nota */}
-            {msg.mediaUrl && (
-              <div className="mb-3 w-full">
-                {msg.mediaType === 'image' && (
-                  <div 
-                    className={cn(
-                      "relative group overflow-hidden rounded-xl border mb-2 bg-black/5 dark:bg-black/20 cursor-pointer max-w-md animate-in fade-in zoom-in-95 duration-200",
-                      isAiCopilotSteering ? "border-violet-500/25" : "border-amber-500/20"
+            {/* Mídias Anexadas na Nota (Suporte a Múltiplos Anexos Combinados em mediaMetadata.attachments + Fallback Singular msg.mediaUrl) */}
+            {(() => {
+              const rawAttachmentsList = Array.isArray(msg.mediaMetadata?.attachments)
+                ? msg.mediaMetadata.attachments.filter((a: any) => a && typeof a === 'object')
+                : [];
+              const steeringAttachments = rawAttachmentsList.map((att: any, attIdx: number) => ({
+                mediaUrl: att.mediaUrl ?? att.media_url ?? (rawAttachmentsList.length === 1 ? msg.mediaUrl : null),
+                mediaType: att.mediaType ?? att.media_type ?? 'document',
+                fileName: att.fileName ?? att.file_name ?? `Anexo ${attIdx + 1}`,
+                size: att.size ?? null
+              }));
+
+              if (steeringAttachments.length > 0) {
+                const audioItems = steeringAttachments.filter((a: any) => a.mediaType === 'audio');
+                const visualAndDocItems = steeringAttachments.filter((a: any) => a.mediaType !== 'audio');
+
+                return (
+                  <div className="mb-3 w-full flex flex-col gap-2.5">
+                    {audioItems.map((aud: any, audIdx: number) =>
+                      aud.mediaUrl ? (
+                        <div key={`aud-${audIdx}`} className="w-full">
+                          <AudioPlayerBubble mediaUrl={aud.mediaUrl} isMe={false} />
+                        </div>
+                      ) : (
+                        <div
+                          key={`aud-inline-${audIdx}`}
+                          className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-violet-100/90 dark:bg-[#0f1724] border border-violet-300 dark:border-violet-400/40 text-[11.5px] font-bold text-slate-900 dark:text-slate-100 w-fit"
+                        >
+                          <Mic size={14} className="text-violet-700 dark:text-violet-300 shrink-0" />
+                          <span>{aud.fileName} (áudio transcrito inline pela IA)</span>
+                        </div>
+                      )
                     )}
-                    onClick={(e) => { e.stopPropagation(); setFullscreenImage(msg.mediaUrl || null); }}
-                  >
-                    <img src={msg.mediaUrl} alt="Imagem da Nota" className="max-w-full h-auto max-h-[250px] object-cover hover:scale-[1.02] transition-transform duration-300 pointer-events-none" />
+
+                    {visualAndDocItems.length > 0 && (
+                      <div
+                        className={cn(
+                          "grid gap-2.5 w-full",
+                          visualAndDocItems.length > 1 ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1 max-w-md"
+                        )}
+                      >
+                        {visualAndDocItems.map((att: any, vIdx: number) => {
+                          if (att.mediaType === 'image' && att.mediaUrl) {
+                            return (
+                              <div
+                                key={`img-${vIdx}`}
+                                className={cn(
+                                  "relative group overflow-hidden rounded-xl border bg-black/5 dark:bg-black/25 cursor-pointer animate-in fade-in zoom-in-95 duration-200",
+                                  isAiCopilotSteering ? "border-violet-500/30" : "border-amber-500/20"
+                                )}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setFullscreenImage(att.mediaUrl || null);
+                                }}
+                              >
+                                <img
+                                  src={att.mediaUrl}
+                                  alt={att.fileName || 'Print da Orientação'}
+                                  className="w-full h-auto max-h-[240px] object-cover hover:scale-[1.02] transition-transform duration-300 pointer-events-none"
+                                />
+                              </div>
+                            );
+                          }
+
+                          if (att.mediaType === 'video' && att.mediaUrl) {
+                            return (
+                              <div
+                                key={`vid-${vIdx}`}
+                                className={cn(
+                                  "rounded-xl overflow-hidden border animate-in fade-in zoom-in-95 duration-200",
+                                  isAiCopilotSteering ? "border-violet-500/30" : "border-amber-500/20"
+                                )}
+                              >
+                                <VideoPlayerPremium src={att.mediaUrl} />
+                              </div>
+                            );
+                          }
+
+                          if (att.mediaUrl) {
+                            return (
+                              <div
+                                key={`doc-${vIdx}`}
+                                className={cn(
+                                  "flex items-center gap-3 p-3 rounded-xl border group animate-in fade-in zoom-in-95 duration-200",
+                                  isAiCopilotSteering
+                                    ? "bg-white/90 dark:bg-[#0f1724] border-violet-400/35"
+                                    : "bg-amber-500/5 dark:bg-amber-500/10 border-amber-500/20"
+                                )}
+                              >
+                                <FileText
+                                  size={20}
+                                  className={cn(
+                                    "shrink-0",
+                                    isAiCopilotSteering
+                                      ? "text-violet-700 dark:text-violet-300"
+                                      : "text-amber-700 dark:text-amber-400"
+                                  )}
+                                />
+                                <div className="flex flex-col flex-1 overflow-hidden">
+                                  <span
+                                    className={cn(
+                                      "text-[12.5px] font-bold truncate",
+                                      isAiCopilotSteering
+                                        ? "text-slate-900 dark:text-slate-100"
+                                        : "text-amber-900 dark:text-amber-200"
+                                    )}
+                                  >
+                                    {att.fileName || getFriendlyDocumentName(att.mediaUrl)}
+                                  </span>
+                                  <a
+                                    href={att.mediaUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className={cn(
+                                      "text-[10.5px] hover:underline font-extrabold mt-0.5",
+                                      isAiCopilotSteering
+                                        ? "text-violet-700 dark:text-violet-300"
+                                        : "text-amber-700 dark:text-amber-400"
+                                    )}
+                                  >
+                                    Abrir / Baixar Arquivo
+                                  </a>
+                                </div>
+                              </div>
+                            );
+                          }
+
+                          return (
+                            <div
+                              key={`inline-${vIdx}`}
+                              className="flex items-center gap-2 px-3 py-2 rounded-xl bg-white/90 dark:bg-[#0f1724] border border-violet-300 dark:border-violet-400/35 text-[11.5px] font-bold text-slate-900 dark:text-slate-100"
+                            >
+                              {att.mediaType === 'video' ? (
+                                <Video size={14} className="text-violet-700 dark:text-violet-300 shrink-0" />
+                              ) : att.mediaType === 'image' ? (
+                                <Camera size={14} className="text-violet-700 dark:text-violet-300 shrink-0" />
+                              ) : (
+                                <FileText size={14} className="text-violet-700 dark:text-violet-300 shrink-0" />
+                              )}
+                              <span className="truncate">{att.fileName} (analisado inline pela IA)</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
-                )}
-                
-                {msg.mediaType === 'video' && (
-                  <div className={cn(
-                    "max-w-md mb-2 rounded-xl overflow-hidden border animate-in fade-in zoom-in-95 duration-200",
-                    isAiCopilotSteering ? "border-violet-500/25" : "border-amber-500/20"
-                  )}>
-                    <VideoPlayerPremium src={msg.mediaUrl} />
-                  </div>
-                )}
-                
-                {msg.mediaType === 'audio' && (
-                  <AudioPlayerBubble
-                    mediaUrl={msg.mediaUrl}
-                    isMe={false}
-                  />
-                )}
-                
-                {msg.mediaType === 'document' && (
-                  <div className={cn(
-                    "flex items-center gap-3 p-3 rounded-xl mb-2 border max-w-md group animate-in fade-in zoom-in-95 duration-200",
-                    isAiCopilotSteering
-                      ? "bg-violet-500/5 dark:bg-violet-500/10 border-violet-500/25"
-                      : "bg-amber-500/5 dark:bg-amber-500/10 border-amber-500/20"
-                  )}>
-                    <FileText size={20} className={cn("shrink-0", isAiCopilotSteering ? "text-violet-700 dark:text-violet-300" : "text-amber-700 dark:text-amber-400")} />
-                    <div className="flex flex-col flex-1 overflow-hidden">
-                      <span className={cn("text-[13px] font-medium truncate", isAiCopilotSteering ? "text-slate-900 dark:text-violet-100" : "text-amber-900 dark:text-amber-200")}>Documento Anexado</span>
-                      <a href={msg.mediaUrl} target="_blank" rel="noopener noreferrer" className={cn("text-[10px] hover:underline font-semibold mt-0.5", isAiCopilotSteering ? "text-violet-700 dark:text-violet-300" : "text-amber-700 dark:text-amber-400")}>Baixar Documento</a>
+                );
+              }
+
+              if (!msg.mediaUrl) return null;
+
+              return (
+                <div className="mb-3 w-full">
+                  {msg.mediaType === 'image' && (
+                    <div 
+                      className={cn(
+                        "relative group overflow-hidden rounded-xl border mb-2 bg-black/5 dark:bg-black/20 cursor-pointer max-w-md animate-in fade-in zoom-in-95 duration-200",
+                        isAiCopilotSteering ? "border-violet-500/25" : "border-amber-500/20"
+                      )}
+                      onClick={(e) => { e.stopPropagation(); setFullscreenImage(msg.mediaUrl || null); }}
+                    >
+                      <img src={msg.mediaUrl} alt="Imagem da Nota" className="max-w-full h-auto max-h-[250px] object-cover hover:scale-[1.02] transition-transform duration-300 pointer-events-none" />
                     </div>
-                  </div>
-                )}
-              </div>
-            )}
+                  )}
+                  
+                  {msg.mediaType === 'video' && (
+                    <div className={cn(
+                      "max-w-md mb-2 rounded-xl overflow-hidden border animate-in fade-in zoom-in-95 duration-200",
+                      isAiCopilotSteering ? "border-violet-500/25" : "border-amber-500/20"
+                    )}>
+                      <VideoPlayerPremium src={msg.mediaUrl} />
+                    </div>
+                  )}
+                  
+                  {msg.mediaType === 'audio' && (
+                    <AudioPlayerBubble
+                      mediaUrl={msg.mediaUrl}
+                      isMe={false}
+                    />
+                  )}
+                  
+                  {msg.mediaType === 'document' && (
+                    <div className={cn(
+                      "flex items-center gap-3 p-3 rounded-xl mb-2 border max-w-md group animate-in fade-in zoom-in-95 duration-200",
+                      isAiCopilotSteering
+                        ? "bg-violet-500/5 dark:bg-violet-500/10 border-violet-500/25"
+                        : "bg-amber-500/5 dark:bg-amber-500/10 border-amber-500/20"
+                    )}>
+                      <FileText size={20} className={cn("shrink-0", isAiCopilotSteering ? "text-violet-700 dark:text-violet-300" : "text-amber-700 dark:text-amber-400")} />
+                      <div className="flex flex-col flex-1 overflow-hidden">
+                        <span className={cn("text-[13px] font-medium truncate", isAiCopilotSteering ? "text-slate-900 dark:text-violet-100" : "text-amber-900 dark:text-amber-200")}>Documento Anexado</span>
+                        <a href={msg.mediaUrl} target="_blank" rel="noopener noreferrer" className={cn("text-[10px] hover:underline font-semibold mt-0.5", isAiCopilotSteering ? "text-violet-700 dark:text-violet-300" : "text-amber-700 dark:text-amber-400")}>Baixar Documento</a>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
             
             {/* Texto da Nota */}
             {msg.text && (
@@ -454,6 +607,104 @@ export const MessageBubble = memo(({
                 {renderMessageText(msg.text)}
               </div>
             )}
+
+            {/* Selo de Curadoria RAG & Qualidade (Problema × Solução + Aprovação de Reuso de Áudio Técnico — Alto Contraste WCAG AAA Light & Dark) */}
+            {(() => {
+              const rawKl =
+                msg.mediaMetadata?.knowledge_learning ||
+                msg.mediaMetadata?.knowledgeLearning ||
+                msg.payload?.media_metadata?.knowledge_learning ||
+                null;
+              // Normaliza chaves camelCase/snake_case (problemSolutionScore / problem_solution_score), suprime learned===false e quebra ' | ' em linhas
+              const kl = normalizeKnowledgeLearningForDisplay(rawKl);
+              if (!kl) return null;
+
+              const scorePillClasses =
+                (kl.problemScore ?? 0) >= 85
+                  ? "bg-emerald-100 dark:bg-emerald-500/25 text-emerald-900 dark:text-emerald-100 border-emerald-500/45"
+                  : (kl.problemScore ?? 0) >= 70
+                    ? "bg-violet-100 dark:bg-violet-500/25 text-violet-950 dark:text-violet-100 border-violet-400/50"
+                    : "bg-amber-100 dark:bg-amber-500/25 text-amber-950 dark:text-amber-100 border-amber-500/45";
+
+              return (
+                <div className="mt-3 rounded-2xl border border-violet-300/90 dark:border-violet-400/40 bg-white/95 dark:bg-[#0f1724] p-3.5 shadow-sm text-slate-900 dark:text-slate-100">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[10.5px] font-extrabold uppercase tracking-wider text-violet-900 dark:text-violet-200 select-none">
+                      <BrainCircuit size={13} className="text-violet-600 dark:text-violet-300 shrink-0" />
+                      <span>Selo de Curadoria RAG &amp; Qualidade</span>
+                    </span>
+
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {kl.problemScore !== null && (
+                        <span
+                          className={cn(
+                            "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-extrabold border shadow-2xs",
+                            scorePillClasses
+                          )}
+                        >
+                          🏆 Ranking Problema × Solução: {kl.problemScore}/100
+                        </span>
+                      )}
+
+                      {kl.audioScore !== null && kl.audioScore > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-extrabold border bg-sky-100 dark:bg-sky-500/20 text-sky-950 dark:text-sky-100 border-sky-400/45">
+                          🎚️ Qualidade Voz: {kl.audioScore}/100
+                        </span>
+                      )}
+
+                      {kl.badgeKind === 'reusable_audio_approved' ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-extrabold border bg-emerald-100 dark:bg-emerald-500/25 text-emerald-900 dark:text-emerald-100 border-emerald-500/45 shadow-2xs">
+                          🎙️ Áudio Aprovado p/ Reuso em Casos Idênticos
+                        </span>
+                      ) : kl.badgeKind === 'internal_audio_to_steps' ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-extrabold border bg-indigo-100 dark:bg-[#192231] text-indigo-950 dark:text-indigo-100 border-indigo-400/45 shadow-2xs">
+                          📝 Convertido em Passo a Passo no RAG (Áudio Interno)
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-extrabold border bg-indigo-100 dark:bg-[#192231] text-indigo-950 dark:text-indigo-100 border-indigo-400/45 shadow-2xs">
+                          📚 Indexado em Passo a Passo na Base RAG
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {kl.audioReason && (
+                    <p className="mt-2 text-[11px] leading-snug text-slate-700 dark:text-slate-200 font-medium">
+                      {kl.audioReason}
+                    </p>
+                  )}
+
+                  {(kl.problemTitle || kl.stepsText) && (
+                    <div className="mt-2.5 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-slate-50/95 dark:bg-[#192231] px-3 py-2">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShowRagLearningSteps((prev) => !prev);
+                        }}
+                        className="w-full flex items-center justify-between gap-2 text-left cursor-pointer select-none"
+                      >
+                        <span className="text-[11.5px] font-extrabold text-slate-900 dark:text-white leading-snug">
+                          🎯 {kl.problemTitle || 'Procedimento Estruturado Indexado na Base RAG'}
+                        </span>
+                        {kl.stepsText && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-violet-700 dark:text-violet-300 shrink-0">
+                            <span>{showRagLearningSteps ? 'Ocultar passos' : 'Ver passos'}</span>
+                            {showRagLearningSteps ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                          </span>
+                        )}
+                      </button>
+
+                      {showRagLearningSteps && kl.stepsText && (
+                        <div className="mt-2 pt-2 border-t border-slate-200/80 dark:border-slate-700/80 text-[12px] leading-relaxed text-slate-800 dark:text-slate-100 whitespace-pre-wrap select-text font-medium">
+                          {kl.stepsText}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Checklist de Tarefas Interativo */}
             {msg.isTask && msg.checklistItems && msg.checklistItems.length > 0 && (
