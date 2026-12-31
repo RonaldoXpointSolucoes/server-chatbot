@@ -523,6 +523,14 @@ import {
   interceptSilentClosureToken
 } from './domain-capabilities.js';
 import {
+  SUPORTE_XPOINT_INSTANCE_ID,
+  SUPORTE_XPOINT_OFFICIAL_SCHEDULE_SUMMARY,
+  evaluateSuporteXPointSchedulePolicy,
+  buildSuporteXPointSchedulePromptBlock,
+  buildSuporteXPointPostRagOverrideBlock,
+  enforceSuporteXPointTransferGuardrail
+} from './support-schedule-policy.js';
+import {
   resolveTotemSiteBaseUrl,
   resolveTotemApiKey,
   getCatalogSummary,
@@ -2814,12 +2822,26 @@ class AutomationWorker {
                 botSettings: resolvedBotSettings,
                 companySettings,
                 instanceConfig: resolvedInstanceConfig,
-                instanceName: resolvedInstanceName
+                instanceName: resolvedInstanceName,
+                instanceId
             });
             const rawMsg = (textMessage || '').trim();
             if (isInternalSystemNotificationMessage(rawMsg)) {
                 return '';
             }
+            const contingencyTurnNow =
+                resolvedBotSettings?._testNow ||
+                companySettings?._testNow ||
+                AutomationWorker._testNowOverride ||
+                new Date();
+            const contingencySuportePolicy = evaluateSuporteXPointSchedulePolicy({
+                instanceId,
+                now: contingencyTurnNow,
+                inboundText: rawMsg,
+                recentMessages: contingencySessionMsgs,
+                botSettings: resolvedBotSettings,
+                companySettings
+            });
             const normalized = rawMsg
                 .toLowerCase()
                 .normalize('NFD')
@@ -2844,6 +2866,26 @@ class AutomationWorker {
             // Se o cliente já recebeu 3 respostas de contingência consecutivas sem IA,
             // transfere suavemente para atendente humano e pausa a IA para evitar atrito
             if (tracker && tracker.count >= 3 && conversationId) {
+                if (contingencySuportePolicy.enabled && !contingencySuportePolicy.allowHumanTransfer) {
+                    const guardedContingency = enforceSuporteXPointTransferGuardrail({
+                        responseText: '[TRANSFERIR_HUMANO]',
+                        policyEvaluation: contingencySuportePolicy,
+                        requestedHumanTransfer: true,
+                        inboundText: rawMsg,
+                        escalationMotivo: 'Limite de contingência fora da janela de transferência humana'
+                    });
+                    if (guardedContingency.shouldRecordScheduledCallbackNote && tenantId && contactInfo?.id) {
+                        recordAiCrmInternalNote({
+                            supabase: db,
+                            tenantId,
+                            contactId: contactInfo.id,
+                            conversationId,
+                            ...guardedContingency.scheduledCallbackNote,
+                            clientLastMessage: rawMsg
+                        }).catch(() => {});
+                    }
+                    return finalizeContingencyReply(guardedContingency.responseText);
+                }
                 console.log(`[AutomationWorker - Contingência] Limite de contingência atingido para conversa ${conversationId}. Pausando IA e transferindo para humano.`);
                 db.from('conversations')
                     .update({ status: 'open', ai_paused: true })
@@ -2876,6 +2918,26 @@ class AutomationWorker {
                 ? /\b(atendente|humano|falar com (?:alguem|atendente|pessoa|humano|t[eé]cnico|analista|operador)|chamar (?:atendente|humano|t[eé]cnico)|suporte humano)\b/i.test(normalized)
                 : /\b(atendimento|atendente|humano|falar com (alguem|atendente|pessoa|humano|suporte|operador)|chamar atendente|preciso de ajuda|suporte)\b/i.test(normalized);
             if (isHumanIntent) {
+                if (contingencySuportePolicy.enabled && !contingencySuportePolicy.allowHumanTransfer) {
+                    const guardedHumanIntent = enforceSuporteXPointTransferGuardrail({
+                        responseText: '[TRANSFERIR_HUMANO]',
+                        policyEvaluation: contingencySuportePolicy,
+                        requestedHumanTransfer: true,
+                        inboundText: rawMsg,
+                        escalationMotivo: 'Solicitação de técnico humano fora da janela de transferência'
+                    });
+                    if (guardedHumanIntent.shouldRecordScheduledCallbackNote && tenantId && contactInfo?.id) {
+                        await recordAiCrmInternalNote({
+                            supabase: db,
+                            tenantId,
+                            contactId: contactInfo.id,
+                            conversationId,
+                            ...guardedHumanIntent.scheduledCallbackNote,
+                            clientLastMessage: rawMsg
+                        }).catch(() => {});
+                    }
+                    return finalizeContingencyReply(guardedHumanIntent.responseText);
+                }
                 if (conversationId) {
                     db.from('conversations')
                         .update({ status: 'open', ai_paused: true })
@@ -2967,7 +3029,9 @@ class AutomationWorker {
             if (contingencyCaps.isTechnicalSupportBot) {
                 const isSupportHorarioIntent = /\b(horario|horarios|que horas|abre|aberto|abrem|fechado|fecham|funcionamento|estao abertos|expediente)\b/i.test(normalized);
                 if (isSupportHorarioIntent) {
-                    const horarioStr = companySettings?.horario_funcionamento || vars?.horarioFuncionamento;
+                    const horarioStr = contingencySuportePolicy.enabled
+                        ? SUPORTE_XPOINT_OFFICIAL_SCHEDULE_SUMMARY
+                        : (companySettings?.horario_funcionamento || vars?.horarioFuncionamento);
                     return finalizeContingencyReply(
                         `Nosso autoatendimento técnico inteligente funciona 24h por aqui! 🛠️${horarioStr ? `\n\n👨‍💻 Equipe técnica humana (acessos remotos via RustDesk): ${horarioStr}` : ''}\n\nDe qual loja você fala e qual problema técnico precisa resolver agora?`
                     );
@@ -4674,7 +4738,10 @@ class AutomationWorker {
             vars = {
                 nomeIa: companySettings.nome_ia || companyName || 'Luna',
                 endereco: companySettings.endereco || '',
-                horarioFuncionamento: companySettings.horario_funcionamento || '',
+                horarioFuncionamento:
+                    String(instanceId || '').trim() === SUPORTE_XPOINT_INSTANCE_ID
+                        ? SUPORTE_XPOINT_OFFICIAL_SCHEDULE_SUMMARY
+                        : (companySettings.horario_funcionamento || ''),
                 linkCardapio: domainCaps.effectiveLinkCardapio,
                 instagram: companySettings.instagram || '',
                 googleMaps: companySettings.google_maps || '',
@@ -5634,6 +5701,20 @@ class AutomationWorker {
                 })
                 : '';
 
+            const currentTurnNow =
+                botSettings?._testNow ||
+                companySettings?._testNow ||
+                AutomationWorker._testNowOverride ||
+                new Date();
+            const suporteSchedulePolicy = evaluateSuporteXPointSchedulePolicy({
+                instanceId,
+                now: currentTurnNow,
+                inboundText: textMessage,
+                recentMessages: activeSessionMsgs,
+                botSettings,
+                companySettings
+            });
+
             // Diretrizes de Horário de Funcionamento / Autoatendimento 24/7 / Recado Programado por Período
             let storeStatusText = '';
             if (periodNotice.isActive) {
@@ -5646,6 +5727,8 @@ class AutomationWorker {
                 if (conversationId) {
                     closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
                 }
+            } else if (suporteSchedulePolicy.enabled) {
+                storeStatusText = buildSuporteXPointSchedulePromptBlock(suporteSchedulePolicy);
             } else if (domainCaps.is24x7SelfServiceAi && companySettings?.closing_soon_alert_enabled !== true) {
                 storeStatusText = build24x7SelfServiceStatusPrompt({
                     domainCaps,
@@ -6177,6 +6260,10 @@ class AutomationWorker {
                     ? buildReusableRagAudioPromptDirective(eligibleReusableRagAudios)
                     : '';
 
+            const sovereignSuporteScheduleOverridePrompt = suporteSchedulePolicy.enabled
+                ? buildSuporteXPointPostRagOverrideBlock(suporteSchedulePolicy)
+                : '';
+
             const systemPrompt = isCourierOperationalMode
                 ? replaceTokens(
                     buildCourierOperationalSystemPrompt({
@@ -6194,6 +6281,7 @@ class AutomationWorker {
                     correctionsText +
                     sovereignLiveCatalogRagOverridePrompt +
                     sovereignPeriodNoticeRagOverridePrompt +
+                    sovereignSuporteScheduleOverridePrompt +
                     sovereignLiveOrderGuardPrompt +
                     autoResolveTopicDirective +
                     `\n\n### REGRA SOBERANA DE PRIVACIDADE (PRECEDÊNCIA SOBRE QUALQUER TRECHO RAG ANTIGO) ###\n${GLOBAL_ZERO_CPF_GUARDRAIL}\n`
@@ -6838,6 +6926,7 @@ class AutomationWorker {
             const totemLedger = createTotemVerificationLedger();
 
             let toolTriggeredHumanHandoff = false;
+            let suporteBlockedEscalationAttempt = null;
             let currentBatchToolNames = [];
             const toolExecutionHistory = [];
             const executedToolSignatures = new Set();
@@ -6997,7 +7086,17 @@ class AutomationWorker {
                                 sawTopicCompletedTagInSeparateTool = true;
                             }
                             if (sock && sepTagStrip.cleanText) {
-                                await sock.sendMessage(jid, { text: sepTagStrip.cleanText }, { isBot: true, botName: botSettings?.name || 'Luna IA', botId: botSettings?.id });
+                                let safeSepText = sepTagStrip.cleanText;
+                                if (suporteSchedulePolicy.enabled && !suporteSchedulePolicy.allowHumanTransfer) {
+                                    const sepGuard = enforceSuporteXPointTransferGuardrail({
+                                        responseText: safeSepText,
+                                        policyEvaluation: suporteSchedulePolicy,
+                                        requestedHumanTransfer: false,
+                                        inboundText: textMessage
+                                    });
+                                    safeSepText = sepGuard.responseText;
+                                }
+                                await sock.sendMessage(jid, { text: safeSepText }, { isBot: true, botName: botSettings?.name || 'Luna IA', botId: botSettings?.id });
                             }
                             functionResult = {
                                 status: sepTagStrip.cleanText
@@ -7068,10 +7167,18 @@ class AutomationWorker {
                             }
                         }
                         else if (call.name === "Registrar_anotacao_crm_interna") {
+                            const isSuporteTransferBlockedNow =
+                                Boolean(suporteSchedulePolicy?.enabled && !suporteSchedulePolicy.allowHumanTransfer);
                             const hasEscalationInSameTurn =
-                                currentBatchToolNames.includes('Escalar_humano') ||
-                                toolExecutionHistory.some((t) => t.toolName === 'Escalar_humano') ||
-                                toolTriggeredHumanHandoff;
+                                !isSuporteTransferBlockedNow && (
+                                    currentBatchToolNames.includes('Escalar_humano') ||
+                                    toolExecutionHistory.some(
+                                        (t) =>
+                                            t.toolName === 'Escalar_humano' &&
+                                            t.result?.transferencia_humana_bloqueada_por_horario !== true
+                                    ) ||
+                                    toolTriggeredHumanHandoff
+                                );
                             const combinedNoteProbe = `${call.args?.titulo || ''} ${call.args?.dificuldade_encontrada || ''} ${call.args?.motivo_acionamento_ou_alerta || ''}`;
                             const activeUnpaidPixNow = Boolean(
                                 getPendingGastrofoodPixOrder({
@@ -7147,7 +7254,20 @@ class AutomationWorker {
                         else if (call.name === "Escalar_humano") {
                             const motivoPreview = String(call.args?.motivo || '');
                             const dificuldadePreview = String(call.args?.dificuldade_detalhada || '');
-                            if (
+                            if (suporteSchedulePolicy.enabled && !suporteSchedulePolicy.allowHumanTransfer) {
+                                suporteBlockedEscalationAttempt = {
+                                    motivo: motivoPreview,
+                                    dificuldade: dificuldadePreview
+                                };
+                                functionResult = {
+                                    sucesso: false,
+                                    transferencia_humana_bloqueada_por_horario: true,
+                                    atendimento_ia_mantido_ativo: true,
+                                    modo_plantao_atual: suporteSchedulePolicy.shiftMode,
+                                    proximo_retorno_humano: suporteSchedulePolicy.callbackOpeningLabel,
+                                    orientacao: `BLOQUEIO SOBERANO DE HORÁRIO (Suporte X-Point): A transferência humana NÃO é permitida neste momento (${suporteSchedulePolicy.shiftSummaryPt}). É TERMINANTEMENTE PROIBIDO dizer que vai transferir ou chamar um técnico/atendente agora! Ajude o cliente ao máximo com o passo a passo técnico da Base RAG e, em último caso, informe com transparência que registrou um chamado técnico para retorno da nossa equipe ${suporteSchedulePolicy.callbackOpeningLabel} (solicitando Nome Fantasia ou CNPJ da loja e resumo/print caso ainda não informados).`
+                                };
+                            } else if (
                                 periodNotice.isActive &&
                                 isClosedCheckoutOrSiteErrorDuringPeriodNotice({
                                     textMessage,
@@ -11267,9 +11387,54 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 finalResponseText = postLlmSilentCheck.text;
             }
 
+            // 3B. Gate Determinístico de Horário, Plantão, Domingo, Feriado & Triagem de Emergência exclusivo do Suporte X-Point
+            if (suporteSchedulePolicy.enabled && typeof finalResponseText === 'string') {
+                const suporteGuard = enforceSuporteXPointTransferGuardrail({
+                    responseText: finalResponseText,
+                    policyEvaluation: suporteSchedulePolicy,
+                    requestedHumanTransfer: Boolean(toolTriggeredHumanHandoff || suporteBlockedEscalationAttempt),
+                    inboundText: textMessage,
+                    escalationMotivo: suporteBlockedEscalationAttempt?.motivo || '',
+                    escalationDifficulty: suporteBlockedEscalationAttempt?.dificuldade || ''
+                });
+                finalResponseText = suporteGuard.responseText;
+
+                if (!suporteSchedulePolicy.allowHumanTransfer) {
+                    toolTriggeredHumanHandoff = false;
+                    if (conversationId) {
+                        this.pendingHandoffConvs?.delete(conversationId);
+                    }
+                    if (
+                        suporteGuard.shouldRecordScheduledCallbackNote &&
+                        suporteGuard.scheduledCallbackNote &&
+                        tenantId &&
+                        (contactId || contactInfo?.id)
+                    ) {
+                        await recordAiCrmInternalNote({
+                            supabase: dbClient,
+                            tenantId,
+                            contactId: contactId || contactInfo?.id,
+                            conversationId,
+                            ...suporteGuard.scheduledCallbackNote,
+                            clientLastMessage: textMessage
+                        });
+                    }
+                }
+            }
+
             // 4. Detecção e Acionamento de Aviso de Impressão quando a IA transferir/chamar humano no texto
-            if (finalResponseText && typeof finalResponseText === 'string') {
-                const isHandoffResponse = /\b(?:vou|estou)\s+(?:chamar|transferir|encaminhar|passar|acionar)\b[\s\w,]*?\b(?:um|uma|o|a|para\s+(?:um|uma|o|a))?\s*(?:atendente|humano|pessoa|equipe|respons[áa]vel|operador)\b/i.test(finalResponseText) ||
+            if (
+                finalResponseText &&
+                typeof finalResponseText === 'string' &&
+                (!suporteSchedulePolicy.enabled || suporteSchedulePolicy.allowHumanTransfer)
+            ) {
+                const isSuporteTechHandoff =
+                    suporteSchedulePolicy.enabled &&
+                    /\b(?:vou|estou)\s+(?:chamar|transferir|encaminhar|passar|acionar)\b[\s\w,]*?\b(?:um|uma|o|a|nosso|nossa|para\s+(?:um|uma|o|a|nosso|nossa))?\s*(?:t[eé]cnic[oa]|analista|plantonista|suporte\s+n2)\b/i.test(
+                        finalResponseText
+                    );
+                const isHandoffResponse = isSuporteTechHandoff ||
+                                          /\b(?:vou|estou)\s+(?:chamar|transferir|encaminhar|passar|acionar)\b[\s\w,]*?\b(?:um|uma|o|a|para\s+(?:um|uma|o|a))?\s*(?:atendente|humano|pessoa|equipe|respons[áa]vel|operador)\b/i.test(finalResponseText) ||
                                           /\bvou\s+chamar\s+(?:uma\s+pessoa|algu[ée]m|um\s+atendente)\b/i.test(finalResponseText) ||
                                           /\b(?:transferindo|encaminhando)\s+(?:voc[êe]|seu\s+atendimento|o\s+atendimento)\b/i.test(finalResponseText);
 
