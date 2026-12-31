@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { LayoutDashboard, Building, CreditCard, ScrollText, LogOut, Search, Plus, Activity, Lock, CheckCircle2, Shield, X, Loader2, Smartphone, Trash2, FolderTree, AlertTriangle, Pencil, Mail, Filter, SlidersHorizontal, Monitor } from 'lucide-react';
+import { LayoutDashboard, Building, CreditCard, ScrollText, LogOut, Search, Plus, Activity, Lock, CheckCircle2, Shield, X, Loader2, Smartphone, Trash2, FolderTree, AlertTriangle, Pencil, Mail, Filter, SlidersHorizontal, Monitor, Zap } from 'lucide-react';
 import { cn } from './ChatDashboard';
 import { Navigate } from 'react-router-dom';
 import { supabase, masterSupabase } from '../services/supabase';
@@ -10,6 +10,12 @@ import { BrlCurrencyInput } from '../components/ui/BrlCurrencyInput';
 import {
   isRemoteAccessEnabledForCompany,
   parseAllowedEmailsInput,
+  parseBulkRemoteMachinesInput,
+  mergeCompanyRemoteMachines,
+  getScopedCompanyRemoteConfig,
+  serializeCompanyMachinesToBulkText,
+  normalizeCompanyRelayConfig,
+  formatRustDeskId,
 } from '../utils/remoteAccess.mjs';
 
 type TabType = 'overview' | 'companies' | 'economic_groups' | 'plans' | 'billing' | 'instances';
@@ -17,16 +23,31 @@ type TabType = 'overview' | 'companies' | 'economic_groups' | 'plans' | 'billing
 function RemoteAccessToggleSection({
   enabled,
   onToggle,
-  allowedEmailsText,
-  onAllowedEmailsChange,
+  companyName,
+  groupLabel,
+  onGroupLabelChange,
+  machinesBulkText,
+  onMachinesBulkTextChange,
+  allowCompanyAdminManage,
+  onAllowCompanyAdminManageChange,
 }: {
   enabled: boolean;
   onToggle: (next: boolean) => void;
-  allowedEmailsText: string;
-  onAllowedEmailsChange: (next: string) => void;
+  companyName?: string;
+  groupLabel: string;
+  onGroupLabelChange: (next: string) => void;
+  machinesBulkText: string;
+  onMachinesBulkTextChange: (next: string) => void;
+  allowCompanyAdminManage: boolean;
+  onAllowCompanyAdminManageChange: (next: boolean) => void;
 }) {
+  const preview = useMemo(() => {
+    if (!machinesBulkText?.trim()) return { machines: [], skippedCount: 0 };
+    return parseBulkRemoteMachinesInput(machinesBulkText, { tenantId: 'preview-tenant' });
+  }, [machinesBulkText]);
+
   return (
-    <div className="rounded-2xl border border-indigo-500/20 bg-indigo-500/5 p-4 space-y-3">
+    <div className="rounded-2xl border border-indigo-500/25 bg-indigo-500/5 p-4 space-y-3.5">
       <label className="flex items-start justify-between gap-3 cursor-pointer">
         <div className="flex items-start gap-2.5 min-w-0">
           <div className="p-2 rounded-xl bg-indigo-500/15 text-indigo-500 shrink-0 mt-0.5">
@@ -34,10 +55,10 @@ function RemoteAccessToggleSection({
           </div>
           <div>
             <div className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-white">
-              Ativar Acesso Remoto (XPoint Remote)
+              Ativar Acesso Remoto (Grupo RustDesk da Empresa)
             </div>
             <p className="text-[11px] text-[#54656f] dark:text-[#aebac1] mt-0.5 leading-snug">
-              Libera o menu e painel de acesso remoto exclusivamente para esta empresa. Desativado por padrão.
+              Habilita o menu Acesso Remoto com isolamento estrito: usuários logados nesta empresa verão apenas as máquinas do grupo abaixo.
             </p>
           </div>
         </div>
@@ -50,20 +71,72 @@ function RemoteAccessToggleSection({
       </label>
 
       {enabled && (
-        <div>
-          <label className="text-[11px] font-semibold text-[#54656f] dark:text-[#aebac1] uppercase tracking-wider block">
-            E-mails Google Liberados desta Empresa
+        <div className="space-y-3 pt-1 border-t border-indigo-500/15">
+          <div>
+            <label className="text-[11px] font-semibold text-[#54656f] dark:text-[#aebac1] uppercase tracking-wider block">
+              Nome do Grupo de Máquinas da Empresa
+            </label>
+            <input
+              type="text"
+              value={groupLabel}
+              onChange={(e) => onGroupLabelChange(e.target.value)}
+              placeholder={companyName ? `Grupo ${companyName}` : 'Ex: Grupo X-Point Soluções'}
+              className="w-full mt-1 bg-white dark:bg-[#111b21] dark:text-white border border-black/10 dark:border-white/10 rounded-xl px-3 py-2 text-xs outline-none focus:border-indigo-500"
+            />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-[11px] font-semibold text-[#54656f] dark:text-[#aebac1] uppercase tracking-wider flex items-center gap-1">
+                <Zap size={12} className="text-indigo-500" />
+                Automação: Máquinas Exclusivas RustDesk (1 por linha ou JSON)
+              </label>
+              {preview.machines.length > 0 && (
+                <span className="text-[10.5px] font-bold text-emerald-600 dark:text-emerald-400">
+                  ✓ {preview.machines.length} {preview.machines.length === 1 ? 'PC reconhecido' : 'PCs reconhecidos'}
+                </span>
+              )}
+            </div>
+            <textarea
+              rows={4}
+              value={machinesBulkText}
+              onChange={(e) => onMachinesBulkTextChange(e.target.value)}
+              placeholder={
+                'Caixa 01 Frente | 123 456 789 | Frente de Caixa / PDV | SenhaOpcional\n' +
+                'Servidor Principal - 987 654 321 - Servidores'
+              }
+              className="w-full mt-1.5 bg-white dark:bg-[#111b21] dark:text-white border border-black/10 dark:border-white/10 rounded-xl px-3 py-2 text-xs font-mono outline-none focus:border-indigo-500"
+            />
+            {preview.machines.length > 0 && (
+              <div className="mt-1.5 max-h-28 overflow-y-auto rounded-xl bg-white/80 dark:bg-[#111b21]/80 border border-black/5 dark:border-white/5 px-2.5 py-1.5 divide-y divide-black/5 dark:divide-white/5">
+                {preview.machines.map((m) => (
+                  <div key={m.rustdeskId} className="py-1 flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200 truncate">
+                      {m.name} <span className="text-indigo-500 font-normal">({m.groupName})</span>
+                    </span>
+                    <span className="font-mono text-slate-600 dark:text-cyan-300 shrink-0">
+                      {formatRustDeskId(m.rustdeskId)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <p className="text-[10.5px] text-[#54656f] dark:text-[#8696a0] mt-1">
+              Aceita texto livre (&quot;Nome - ID - Setor&quot;), planilha Excel/CSV ou JSON. Isolado 100% nesta empresa.
+            </p>
+          </div>
+
+          <label className="flex items-center gap-2.5 cursor-pointer pt-0.5">
+            <input
+              type="checkbox"
+              checked={allowCompanyAdminManage}
+              onChange={(e) => onAllowCompanyAdminManageChange(e.target.checked)}
+              className="h-3.5 w-3.5 accent-indigo-600 rounded"
+            />
+            <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              Permitir que o administrador desta empresa adicione/edite máquinas do próprio grupo no CRM
+            </span>
           </label>
-          <textarea
-            rows={2}
-            value={allowedEmailsText}
-            onChange={(e) => onAllowedEmailsChange(e.target.value)}
-            placeholder="ex: operador@gmail.com, suporte@empresa.com"
-            className="w-full mt-1.5 bg-white dark:bg-[#111b21] dark:text-white border border-black/10 dark:border-white/10 rounded-xl px-3 py-2 text-xs outline-none focus:border-indigo-500"
-          />
-          <p className="text-[10.5px] text-[#54656f] dark:text-[#8696a0] mt-1">
-            Separe múltiplos e-mails por vírgula ou quebra de linha. Lista isolada por empresa.
-          </p>
         </div>
       )}
     </div>
@@ -91,6 +164,9 @@ export default function AdminDashboard() {
     google_email: '',
     remote_access_enabled: false,
     allowed_google_emails_text: '',
+    remote_group_label: '',
+    remote_machines_bulk_text: '',
+    remote_allow_company_admin: true,
   });
   
   const [showNewGroup, setShowNewGroup] = useState(false);
@@ -367,6 +443,40 @@ export default function AdminDashboard() {
     }
 
     if (createdCompanyId) {
+      // 0. Se Acesso Remoto e máquinas em lote foram informados, salva o grupo estritamente vinculado ao novo tenantId
+      if (newCompany.remote_access_enabled) {
+        try {
+          const parsedBulk = parseBulkRemoteMachinesInput(newCompany.remote_machines_bulk_text, {
+            tenantId: createdCompanyId,
+          });
+          const remoteMachinesConfig = {
+            tenantId: createdCompanyId,
+            groupLabel:
+              newCompany.remote_group_label?.trim() ||
+              (newCompany.name ? `Grupo ${newCompany.name}` : 'Grupo da Empresa'),
+            relay: normalizeCompanyRelayConfig({
+              mode: 'xpoint_relay',
+              allowCompanyAdminManage: newCompany.remote_allow_company_admin !== false,
+            }),
+            machines: parsedBulk.machines,
+            updatedAt: new Date().toISOString(),
+            updatedBy: 'SaaS Master',
+          };
+          await masterSupabase
+            .from('companies')
+            .update({
+              settings: {
+                ...(payload.settings || {}),
+                remote_access_enabled: true,
+                remote_machines_config: remoteMachinesConfig,
+              },
+            })
+            .eq('id', createdCompanyId);
+        } catch (remErr) {
+          console.warn('Erro ao provisionar grupo de máquinas RustDesk na nova empresa:', remErr);
+        }
+      }
+
       // 1. Sincronizar / Criar usuário administrador em tenant_users
       if (newCompany.email) {
         try {
@@ -429,6 +539,9 @@ export default function AdminDashboard() {
       google_email: '',
       remote_access_enabled: false,
       allowed_google_emails_text: '',
+      remote_group_label: '',
+      remote_machines_bulk_text: '',
+      remote_allow_company_admin: true,
     });
     fetchData();
   };
@@ -463,12 +576,42 @@ export default function AdminDashboard() {
       }).catch(() => null);
 
       const parsedAllowedEmails = parseAllowedEmailsInput(showEditCompany.allowed_google_emails_text);
+      const existingScopedRemote = getScopedCompanyRemoteConfig(showEditCompany, companyId);
+      const parsedBulkMachines =
+        typeof showEditCompany.remote_machines_bulk_text === 'string'
+          ? parseBulkRemoteMachinesInput(showEditCompany.remote_machines_bulk_text, {
+              tenantId: companyId,
+            }).machines
+          : existingScopedRemote.machines;
+      const mergedRemoteMachines = mergeCompanyRemoteMachines(
+        existingScopedRemote.machines,
+        parsedBulkMachines,
+        { tenantId: companyId, mode: 'replace' }
+      );
+      const nextRemoteMachinesConfig = {
+        tenantId: companyId,
+        groupLabel:
+          String(
+            showEditCompany.remote_group_label ||
+              existingScopedRemote.groupLabel ||
+              `Grupo ${showEditCompany.name}`
+          ).trim() || `Grupo ${showEditCompany.name}`,
+        relay: normalizeCompanyRelayConfig({
+          ...existingScopedRemote.relay,
+          allowCompanyAdminManage: showEditCompany.remote_allow_company_admin !== false,
+        }),
+        machines: mergedRemoteMachines,
+        updatedAt: new Date().toISOString(),
+        updatedBy: 'SaaS Master',
+      };
+
       const updatedSettings = {
         ...(showEditCompany.settings || {}),
         google_email: showEditCompany.google_email?.trim()
           ? showEditCompany.google_email.trim().toLowerCase()
           : (showEditCompany.settings?.google_email || null),
         remote_access_enabled: Boolean(showEditCompany.settings?.remote_access_enabled),
+        remote_machines_config: nextRemoteMachinesConfig,
         ...(typeof showEditCompany.allowed_google_emails_text === 'string'
           ? { allowed_google_emails: parsedAllowedEmails }
           : {}),
@@ -693,11 +836,14 @@ export default function AdminDashboard() {
                        <td className="p-3 font-semibold">
                          <div className="flex items-center gap-2 flex-wrap">
                            <span>{comp.name}</span>
-                           {isRemoteAccessEnabledForCompany(comp) && (
-                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/25 text-[10px] font-bold">
-                               <Monitor size={10} /> Acesso Remoto
-                             </span>
-                           )}
+                           {isRemoteAccessEnabledForCompany(comp) && (() => {
+                             const scopedCnt = getScopedCompanyRemoteConfig(comp, comp.id).machines.length;
+                             return (
+                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/25 text-[10px] font-bold">
+                                 <Monitor size={10} /> Acesso Remoto{scopedCnt > 0 ? ` • ${scopedCnt} ${scopedCnt === 1 ? 'PC' : 'PCs'}` : ''}
+                               </span>
+                             );
+                           })()}
                          </div>
                        </td>
                        <td className="p-3 font-medium text-[#54656f] dark:text-[#aebac1]">{comp.plans?.name || '---'}</td>
@@ -721,14 +867,21 @@ export default function AdminDashboard() {
                         </td>
                         <td className="p-3 text-right flex justify-end gap-2">
                           <button
-                            onClick={() =>
+                            onClick={() => {
+                              const scopedRemote = getScopedCompanyRemoteConfig(comp, comp.id);
                               setShowEditCompany({
                                 ...comp,
                                 allowed_google_emails_text: Array.isArray(comp?.settings?.allowed_google_emails)
                                   ? comp.settings.allowed_google_emails.join(', ')
                                   : '',
-                              })
-                            }
+                                remote_group_label: scopedRemote.groupLabel || `Grupo ${comp.name}`,
+                                remote_machines_bulk_text: serializeCompanyMachinesToBulkText(
+                                  scopedRemote.machines
+                                ),
+                                remote_allow_company_admin:
+                                  scopedRemote.relay.allowCompanyAdminManage !== false,
+                              });
+                            }}
                             className="text-blue-500 hover:text-blue-600 font-semibold text-xs px-3 py-1.5 rounded-lg bg-blue-500/10 hover:bg-blue-500/20 transition-colors"
                           >
                             Editar
@@ -907,9 +1060,18 @@ export default function AdminDashboard() {
                   <RemoteAccessToggleSection
                     enabled={Boolean(newCompany.remote_access_enabled)}
                     onToggle={(next) => setNewCompany({ ...newCompany, remote_access_enabled: next })}
-                    allowedEmailsText={newCompany.allowed_google_emails_text}
-                    onAllowedEmailsChange={(next) =>
-                      setNewCompany({ ...newCompany, allowed_google_emails_text: next })
+                    companyName={newCompany.name}
+                    groupLabel={newCompany.remote_group_label}
+                    onGroupLabelChange={(next) =>
+                      setNewCompany({ ...newCompany, remote_group_label: next })
+                    }
+                    machinesBulkText={newCompany.remote_machines_bulk_text}
+                    onMachinesBulkTextChange={(next) =>
+                      setNewCompany({ ...newCompany, remote_machines_bulk_text: next })
+                    }
+                    allowCompanyAdminManage={newCompany.remote_allow_company_admin}
+                    onAllowCompanyAdminManageChange={(next) =>
+                      setNewCompany({ ...newCompany, remote_allow_company_admin: next })
                     }
                   />
                </form>
@@ -989,11 +1151,26 @@ export default function AdminDashboard() {
                         },
                       })
                     }
-                    allowedEmailsText={showEditCompany?.allowed_google_emails_text ?? ''}
-                    onAllowedEmailsChange={(next) =>
+                    companyName={showEditCompany?.name}
+                    groupLabel={showEditCompany?.remote_group_label ?? ''}
+                    onGroupLabelChange={(next) =>
                       setShowEditCompany({
                         ...showEditCompany,
-                        allowed_google_emails_text: next,
+                        remote_group_label: next,
+                      })
+                    }
+                    machinesBulkText={showEditCompany?.remote_machines_bulk_text ?? ''}
+                    onMachinesBulkTextChange={(next) =>
+                      setShowEditCompany({
+                        ...showEditCompany,
+                        remote_machines_bulk_text: next,
+                      })
+                    }
+                    allowCompanyAdminManage={showEditCompany?.remote_allow_company_admin !== false}
+                    onAllowCompanyAdminManageChange={(next) =>
+                      setShowEditCompany({
+                        ...showEditCompany,
+                        remote_allow_company_admin: next,
                       })
                     }
                   />

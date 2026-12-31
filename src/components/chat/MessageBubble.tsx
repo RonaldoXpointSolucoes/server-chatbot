@@ -253,31 +253,31 @@ export const MessageBubble = memo(({
           <div className={cn(
             "rounded-2xl p-4 max-w-[92%] sm:max-w-[85%] md:max-w-[72%] w-full backdrop-blur-md relative group/note border transition-all duration-300 overflow-visible",
             isAiAnalysis
-              ? "bg-gradient-to-br from-purple-500/10 via-fuchsia-500/5 to-indigo-500/10 dark:from-purple-950/30 dark:via-fuchsia-950/20 dark:to-indigo-950/30 text-purple-950 dark:text-purple-100 border-purple-500/30 ring-1 ring-purple-500/20 shadow-[0_8px_30px_rgba(168,85,247,0.12)]"
+              ? "bg-gradient-to-br from-white via-purple-50/95 to-indigo-50/90 dark:from-[#211936]/98 dark:via-[#1b162d]/98 dark:to-[#1e1b38]/98 text-slate-900 dark:text-purple-50 border-purple-400/45 dark:border-purple-400/40 ring-1 ring-purple-500/20 shadow-[0_8px_30px_rgba(168,85,247,0.14)]"
               : isAiCopilotSteering
-                ? "ai-steering-card bg-gradient-to-br from-violet-500/[0.11] via-indigo-500/[0.08] to-violet-600/[0.12] dark:from-violet-950/45 dark:via-indigo-950/35 dark:to-violet-900/35 text-slate-900 dark:text-violet-50 border-violet-500/35 dark:border-violet-400/30 ring-1 ring-violet-500/20 shadow-[0_8px_30px_rgba(124,58,237,0.14)]"
+                ? "ai-steering-card bg-gradient-to-br from-white via-violet-50/95 to-indigo-50/92 dark:from-[#1b2436]/98 dark:via-[#172030]/98 dark:to-[#1f283d]/98 text-slate-900 dark:text-slate-50 border-violet-400/50 dark:border-violet-400/45 ring-1 ring-violet-500/25 shadow-[0_10px_32px_rgba(124,58,237,0.16)]"
                 : msg.isTask
-                  ? "bg-amber-500/10 dark:bg-amber-500/15 text-amber-950 dark:text-amber-200 border-amber-500/40 ring-1 ring-amber-500/20 shadow-[0_8px_30px_rgba(245,158,11,0.15)]"
-                  : "bg-amber-500/10 dark:bg-amber-500/15 text-amber-950 dark:text-amber-200 border-amber-500/30 shadow-[inset_0_2px_4px_rgba(0,0,0,0.02)]"
+                  ? "bg-amber-50/95 dark:bg-[#241d13]/96 text-slate-900 dark:text-amber-50 border-amber-400/50 dark:border-amber-400/40 ring-1 ring-amber-500/20 shadow-[0_8px_30px_rgba(245,158,11,0.15)]"
+                  : "bg-amber-50/95 dark:bg-[#241d13]/96 text-slate-900 dark:text-amber-50 border-amber-400/40 dark:border-amber-400/35 shadow-[inset_0_2px_4px_rgba(0,0,0,0.02)]"
           )}>
             
             {/* Cabeçalho da Nota */}
             <div className={cn(
-              "flex items-center justify-between mb-2.5 text-[10px] opacity-95 font-bold uppercase tracking-wider select-none border-b pb-2 flex-wrap gap-2",
+              "flex items-center justify-between mb-2.5 text-[10px] font-bold uppercase tracking-wider select-none border-b pb-2 flex-wrap gap-2",
               isAiAnalysis
-                ? "text-purple-700 dark:text-purple-300 border-purple-500/20"
+                ? "text-purple-800 dark:text-purple-200 border-purple-400/25 dark:border-purple-400/25"
                 : isAiCopilotSteering
-                  ? "text-violet-700 dark:text-violet-200 border-violet-500/20 dark:border-violet-400/20"
-                  : "text-amber-700 dark:text-amber-400 border-amber-500/20"
+                  ? "text-violet-800 dark:text-violet-200 border-violet-300/60 dark:border-slate-600/70"
+                  : "text-amber-800 dark:text-amber-200 border-amber-400/30 dark:border-amber-400/25"
             )}>
               <div className="flex items-center gap-1.5 flex-wrap">
                 {isAiAnalysis ? (
-                  <span className="flex items-center gap-1 text-purple-700 dark:text-purple-300 font-extrabold">
-                    <BrainCircuit size={13} className="text-purple-600 dark:text-purple-400" />
+                  <span className="flex items-center gap-1 text-purple-800 dark:text-purple-200 font-extrabold">
+                    <BrainCircuit size={13} className="text-purple-600 dark:text-purple-300" />
                     Auditoria & Análise de IA
                   </span>
                 ) : isAiCopilotSteering ? (
-                  <span className="inline-flex items-center gap-1.5 text-violet-700 dark:text-violet-200 font-extrabold">
+                  <span className="inline-flex items-center gap-1.5 text-violet-900 dark:text-white font-extrabold">
                     <span className="inline-flex items-center justify-center w-4 h-4 rounded-md bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow-sm shrink-0">
                       <Bot size={10} />
                     </span>
@@ -288,8 +288,8 @@ export const MessageBubble = memo(({
                 )}
                 {(msg.created_by_name || msg.payload?.created_by_name) && (
                   <>
-                    <span className="opacity-40">•</span>
-                    <span>Criado por: {msg.created_by_name || msg.payload.created_by_name}</span>
+                    <span className="opacity-50">•</span>
+                    <span className="text-slate-700 dark:text-slate-200">Criado por: {msg.created_by_name || msg.payload.created_by_name}</span>
                   </>
                 )}
               </div>
@@ -299,15 +299,15 @@ export const MessageBubble = memo(({
                 {isAiCopilotSteering && (
                   <>
                     {msg.mediaMetadata?.customer_message_sent ? (
-                      <span className="flex items-center gap-1 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-full text-[9px] font-extrabold border border-emerald-500/25 shrink-0 shadow-sm">
+                      <span className="flex items-center gap-1 bg-emerald-100 dark:bg-emerald-500/25 text-emerald-800 dark:text-emerald-200 px-2 py-0.5 rounded-full text-[9px] font-extrabold border border-emerald-500/35 shrink-0 shadow-sm">
                         <CheckCheck size={10} /> Enviado ao Cliente
                       </span>
                     ) : isCopilotReplyCard ? (
-                      <span className="flex items-center gap-1 bg-violet-500/15 text-violet-800 dark:text-violet-200 px-2 py-0.5 rounded-full text-[9px] font-extrabold border border-violet-500/25 shrink-0">
+                      <span className="flex items-center gap-1 bg-violet-100 dark:bg-[#26344d] text-violet-900 dark:text-white px-2 py-0.5 rounded-full text-[9px] font-extrabold border border-violet-300 dark:border-violet-400/40 shrink-0">
                         <Sparkles size={10} /> Resposta da IA
                       </span>
                     ) : (
-                      <span className="flex items-center gap-1 bg-violet-500/15 text-violet-800 dark:text-violet-200 px-2 py-0.5 rounded-full text-[9px] font-extrabold border border-violet-500/25 shrink-0">
+                      <span className="flex items-center gap-1 bg-violet-100 dark:bg-[#26344d] text-violet-900 dark:text-white px-2 py-0.5 rounded-full text-[9px] font-extrabold border border-violet-300 dark:border-violet-400/40 shrink-0">
                         <Zap size={10} /> Diretriz do Operador
                       </span>
                     )}
@@ -517,10 +517,10 @@ export const MessageBubble = memo(({
             <div className={cn(
               "flex justify-end items-center mt-3 text-[9px] font-bold select-none border-t pt-1.5",
               isAiAnalysis
-                ? "text-purple-700/60 dark:text-purple-300/50 border-purple-500/10"
+                ? "text-purple-800/75 dark:text-purple-200/80 border-purple-500/15"
                 : isAiCopilotSteering
-                  ? "text-violet-700/70 dark:text-violet-300/60 border-violet-500/15"
-                  : "text-amber-700/60 dark:text-amber-400/50 border-amber-500/10"
+                  ? "text-slate-600 dark:text-slate-300 border-violet-300/50 dark:border-slate-600/70"
+                  : "text-amber-800/75 dark:text-amber-200/80 border-amber-500/15"
             )}>
               {isToday(new Date(msg.timestamp)) 
                 ? format(new Date(msg.timestamp), "HH:mm'h'") 
@@ -864,16 +864,16 @@ export const MessageBubble = memo(({
 
           const sourceBadgeStyle =
             originInfo.mode === 'rag'
-              ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+              ? 'border-emerald-500/45 bg-white/85 dark:bg-[#131d29]/90 text-emerald-800 dark:text-emerald-200'
               : originInfo.mode === 'ia_rag'
-              ? 'border-cyan-500/35 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+              ? 'border-cyan-500/45 bg-white/85 dark:bg-[#131d29]/90 text-cyan-800 dark:text-cyan-200'
               : originInfo.mode === 'ia_sistema'
-              ? 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              ? 'border-amber-500/45 bg-white/85 dark:bg-[#131d29]/90 text-amber-800 dark:text-amber-200'
               : originInfo.mode === 'contingencia'
-              ? 'border-slate-500/35 bg-slate-500/15 text-slate-700 dark:text-slate-300'
+              ? 'border-slate-500/45 bg-white/85 dark:bg-[#131d29]/90 text-slate-800 dark:text-slate-200'
               : originInfo.mode === 'automacao'
-              ? 'border-sky-500/35 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-              : 'border-purple-500/30 bg-purple-500/15 text-purple-700 dark:text-purple-300';
+              ? 'border-sky-500/45 bg-white/85 dark:bg-[#131d29]/90 text-sky-800 dark:text-sky-200'
+              : 'border-purple-500/45 bg-white/85 dark:bg-[#131d29]/90 text-purple-800 dark:text-purple-200';
 
           return (
             <div className="mb-1">
@@ -882,8 +882,8 @@ export const MessageBubble = memo(({
                   className={cn(
                     "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider select-none border",
                     msg.sender === 'automation'
-                      ? "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300"
-                      : "border-indigo-500/30 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+                      ? "border-sky-500/40 bg-white/85 dark:bg-[#131d29]/90 text-sky-800 dark:text-sky-200"
+                      : "border-indigo-500/40 bg-white/85 dark:bg-[#131d29]/90 text-indigo-800 dark:text-indigo-200"
                   )}
                 >
                   <Bot size={10} strokeWidth={2.5} /> {msgPayload.bot_name || (msg.sender === 'automation' ? 'Automação / Pedido' : 'Luna IA')}
@@ -918,30 +918,30 @@ export const MessageBubble = memo(({
               {showSourceDetails && (
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="mt-1.5 rounded-xl border border-black/15 dark:border-white/15 bg-black/5 dark:bg-black/30 px-2.5 py-2 text-[11px] space-y-2"
+                  className="mt-1.5 rounded-xl border border-slate-300/80 dark:border-slate-600/70 bg-white/95 dark:bg-[#131d29]/95 text-slate-900 dark:text-slate-100 px-2.5 py-2 text-[11px] space-y-2 shadow-md"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <div className="flex flex-wrap items-center gap-1.5 font-semibold text-gray-800 dark:text-gray-200">
+                    <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
                       <span>Origem: {originInfo.badgeLabel}</span>
                       {hasImageCtx && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px]">
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/15 dark:bg-indigo-500/25 text-indigo-800 dark:text-indigo-200 text-[10px]">
                           <ImageIcon size={10} /> Visão IA
                         </span>
                       )}
                       {hasAudioCtx && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px]">
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 dark:bg-emerald-500/25 text-emerald-800 dark:text-emerald-200 text-[10px]">
                           <Mic size={10} /> Áudio
                         </span>
                       )}
                       {hasMemoryCtx && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300 text-[10px]">
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-500/15 dark:bg-purple-500/25 text-purple-800 dark:text-purple-200 text-[10px]">
                           <BrainCircuit size={10} /> Memória
                         </span>
                       )}
                     </div>
                   </div>
 
-                  <p className="text-[10.5px] text-gray-700 dark:text-gray-300 leading-snug">
+                  <p className="text-[10.5px] text-slate-700 dark:text-slate-200 leading-snug">
                     {originInfo.shortExplanation}
                   </p>
 
@@ -964,18 +964,18 @@ export const MessageBubble = memo(({
                           return (
                             <div
                               key={idx}
-                              className="rounded-lg border border-black/10 dark:border-white/10 bg-white/40 dark:bg-black/25 p-2 space-y-1"
+                              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#1b2736] p-2 space-y-1"
                             >
-                              <div className="text-[10.5px] font-semibold text-gray-900 dark:text-gray-100">
+                              <div className="text-[10.5px] font-semibold text-slate-900 dark:text-white">
                                 1️⃣ {docTitle}{section}{simPct}
                               </div>
                               {src?.chunk_excerpt && (
-                                <div className="text-[10.5px] text-gray-700 dark:text-gray-300 line-clamp-2 italic">
+                                <div className="text-[10.5px] text-slate-700 dark:text-slate-200 line-clamp-2 italic">
                                   “{src.chunk_excerpt}”
                                 </div>
                               )}
                               {firstOrigin && (
-                                <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5 text-[10px] text-cyan-800 dark:text-cyan-300">
+                                <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5 text-[10px] text-cyan-800 dark:text-cyan-200">
                                   <span>
                                     2️⃣ Conversa real: <strong>{firstOrigin.operator_name || 'Atendente'}</strong> c/ <strong>{firstOrigin.contact_name || 'Cliente'}</strong>
                                   </span>
@@ -998,7 +998,7 @@ export const MessageBubble = memo(({
                   )}
 
                   {toolsUsed.length > 0 && (
-                    <div className="text-[10.5px] opacity-90">
+                    <div className="text-[10.5px] text-slate-800 dark:text-slate-200">
                       <span className="font-semibold">APIs/Sistema consultados:</span> {toolsUsed.join(', ')}
                     </div>
                   )}
@@ -1285,7 +1285,7 @@ export const MessageBubble = memo(({
                       {imageAnalysis ? (
                         <div
                           onClick={(e) => e.stopPropagation()}
-                          className="rounded-lg border border-indigo-500/20 bg-indigo-500/10 dark:bg-indigo-950/35 px-2.5 py-1.5 text-[11px]"
+                          className="rounded-lg border border-indigo-400/40 dark:border-indigo-400/45 bg-white/95 dark:bg-[#152030]/95 text-slate-800 dark:text-slate-100 px-2.5 py-1.5 text-[11px] shadow-xs"
                         >
                           <button
                             type="button"
@@ -1293,19 +1293,19 @@ export const MessageBubble = memo(({
                               e.stopPropagation();
                               setShowImageAnalysis((prev) => !prev);
                             }}
-                            className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                            className="w-full flex items-center justify-between gap-2 text-left cursor-pointer text-slate-800 dark:text-slate-100"
                           >
-                            <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300 truncate">
+                            <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-800 dark:text-indigo-200 truncate">
                               <Sparkles size={12} className="shrink-0" />
                               <span className="truncate">
                                 Visão IA{!showImageAnalysis ? `: ${imageAnalysis.replace(/\s+/g, ' ').slice(0, 68)}${imageAnalysis.length > 68 ? '...' : ''}` : ''}
                               </span>
                             </span>
-                            {showImageAnalysis ? <ChevronUp size={13} className="shrink-0 opacity-75" /> : <ChevronDown size={13} className="shrink-0 opacity-75" />}
+                            {showImageAnalysis ? <ChevronUp size={13} className="shrink-0 opacity-85" /> : <ChevronDown size={13} className="shrink-0 opacity-85" />}
                           </button>
 
                           {showImageAnalysis && (
-                            <div className="mt-1.5 pt-1.5 border-t border-indigo-500/15 whitespace-pre-wrap leading-relaxed text-[11.5px] opacity-95 select-text">
+                            <div className="mt-1.5 pt-1.5 border-t border-indigo-400/25 text-slate-800 dark:text-slate-100 whitespace-pre-wrap leading-relaxed text-[11.5px] select-text">
                               {imageAnalysis}
                             </div>
                           )}
@@ -1318,7 +1318,7 @@ export const MessageBubble = memo(({
                             e.stopPropagation();
                             handleAnalyzeImage(msg.id, msg.mediaUrl, msg.text);
                           }}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-indigo-500/25 bg-indigo-500/10 hover:bg-indigo-500/20 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 transition-colors disabled:opacity-60 cursor-pointer"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-indigo-400/40 bg-white/90 dark:bg-[#152030]/95 hover:bg-indigo-500/20 text-[11px] font-semibold text-indigo-800 dark:text-indigo-200 transition-colors disabled:opacity-60 cursor-pointer"
                         >
                           {isAnalyzingImg ? (
                             <>

@@ -77,6 +77,19 @@ import { supabase, masterSupabase, formatDetailedSupabaseError } from '../servic
 import { createPortal } from 'react-dom';
 import { WorkspaceSwitcherPopover } from './WorkspaceSwitcherPopover';
 import { getLocalNotificationPrefs, fetchUserInboxNotificationPreferences, toggleInboxNotification } from '../services/notificationPreferences';
+import {
+  RBAC_UPDATED_EVENT,
+  clearActiveRbacSession,
+  readActiveRbacSession,
+  refreshCurrentUserRbacContext,
+  type ActiveRbacSession
+} from '../services/rbacService';
+import {
+  hasModulePermission,
+  isMasterPlatformAdmin,
+  resolveEffectivePermissions
+} from '../utils/rbacEngine.mjs';
+import type { RbacBadgeColor } from '../types/rbac';
 
 import { formatPhoneNumber } from '../utils/format';
 import KanbanBoardCreator from './KanbanBoardCreator';
@@ -102,8 +115,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
     isRemoteAccessEnabled: isRemoteAccessEnabledBridge,
     isOpen: isRemoteDrawerOpen,
     toggleDrawer: toggleRemoteDrawer,
-    currentActiveSession: remoteActiveSession,
-    activeResolvedInfo: remoteResolvedInfo,
+    companyMachines: remoteCompanyMachines,
   } = useXPointRemoteBridge();
   const tenantInfo = useChatStore(state => state.tenantInfo);
   const tenantIdFromStore = tenantInfo?.id;
@@ -111,6 +123,68 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
   const currentUserEmail = typeof window !== 'undefined' ? (localStorage.getItem('current_user_email') || sessionStorage.getItem('current_user_email')) : null;
   const currentUserRole = typeof window !== 'undefined' ? (localStorage.getItem('current_user_role') || sessionStorage.getItem('current_user_role') || 'agent') : 'agent';
   const currentUserId = (typeof window !== 'undefined' ? (localStorage.getItem('current_user_id') || sessionStorage.getItem('current_user_id') || currentUserEmail || '') : '') as string;
+  const [rbacSession, setRbacSession] = useState<ActiveRbacSession | null>(() => readActiveRbacSession());
+
+  useEffect(() => {
+    const syncRbacSession = () => {
+      setRbacSession(readActiveRbacSession());
+    };
+    syncRbacSession();
+    window.addEventListener(RBAC_UPDATED_EVENT, syncRbacSession as EventListener);
+    window.addEventListener('storage', syncRbacSession);
+    return () => {
+      window.removeEventListener(RBAC_UPDATED_EVENT, syncRbacSession as EventListener);
+      window.removeEventListener('storage', syncRbacSession);
+    };
+  }, [tenantId, currentUserEmail, currentUserRole]);
+
+  const isMasterAdmin = useMemo(
+    () => Boolean(rbacSession?.isMasterAdmin) || isMasterPlatformAdmin(currentUserEmail, currentUserRole),
+    [rbacSession?.isMasterAdmin, currentUserEmail, currentUserRole]
+  );
+
+  const effectivePermissions = useMemo(() => {
+    if (
+      rbacSession?.permissions &&
+      (!rbacSession.tenantId || !tenantId || rbacSession.tenantId === tenantId)
+    ) {
+      return rbacSession.permissions;
+    }
+    return resolveEffectivePermissions({
+      legacyRole: currentUserRole,
+      isMasterAdmin,
+      isCompanyOwner: Boolean(rbacSession?.isCompanyOwner)
+    });
+  }, [rbacSession, tenantId, currentUserRole, isMasterAdmin]);
+
+  const canControlAi = useMemo(
+    () =>
+      hasModulePermission(effectivePermissions, 'chat', 'control_ai') ||
+      hasModulePermission(effectivePermissions, 'automation_ai', 'create_edit'),
+    [effectivePermissions]
+  );
+  const canViewChat = useMemo(() => hasModulePermission(effectivePermissions, 'chat', 'view'), [effectivePermissions]);
+  const canEditChatLabels = useMemo(() => hasModulePermission(effectivePermissions, 'chat', 'create_edit'), [effectivePermissions]);
+  const canViewContacts = useMemo(() => hasModulePermission(effectivePermissions, 'contacts', 'view'), [effectivePermissions]);
+  const canViewCrm = useMemo(() => hasModulePermission(effectivePermissions, 'crm', 'view'), [effectivePermissions]);
+  const canCreateEditCrm = useMemo(() => hasModulePermission(effectivePermissions, 'crm', 'create_edit'), [effectivePermissions]);
+  const canViewChecklists = useMemo(() => hasModulePermission(effectivePermissions, 'checklists', 'view'), [effectivePermissions]);
+  const canEditChecklists = useMemo(() => hasModulePermission(effectivePermissions, 'checklists', 'create_edit'), [effectivePermissions]);
+  const canViewHr = useMemo(() => hasModulePermission(effectivePermissions, 'hr', 'view'), [effectivePermissions]);
+  const canViewSensitiveHr = useMemo(() => hasModulePermission(effectivePermissions, 'hr', 'export_sensitive'), [effectivePermissions]);
+  const canViewVouchers = useMemo(() => hasModulePermission(effectivePermissions, 'vouchers', 'view'), [effectivePermissions]);
+  const canViewCashBi = useMemo(() => hasModulePermission(effectivePermissions, 'cash_bi', 'view'), [effectivePermissions]);
+  const canViewAutomationAi = useMemo(() => hasModulePermission(effectivePermissions, 'automation_ai', 'view'), [effectivePermissions]);
+  const canViewInstances = useMemo(() => hasModulePermission(effectivePermissions, 'instances', 'view'), [effectivePermissions]);
+  const canManageInstances = useMemo(
+    () =>
+      hasModulePermission(effectivePermissions, 'instances', 'create_edit') ||
+      hasModulePermission(effectivePermissions, 'instances', 'delete_manage'),
+    [effectivePermissions]
+  );
+  const canViewUsersRbac = useMemo(() => hasModulePermission(effectivePermissions, 'users_rbac', 'view'), [effectivePermissions]);
+  const canViewAuditLogs = useMemo(() => hasModulePermission(effectivePermissions, 'audit_logs', 'view'), [effectivePermissions]);
+  const canViewLabelsOrCanned = canViewChat || canViewAutomationAi;
   const reopenedTicketToast = useChatStore(state => state.reopenedTicketToast);
   const setReopenedTicketToast = useChatStore(state => state.setReopenedTicketToast);
   const [isCreateInboxModalOpen, setIsCreateInboxModalOpen] = useState(false);
@@ -234,6 +308,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
 
     // 4. Limpeza de storage e redirecionamento instantâneo
     try {
+      clearActiveRbacSession();
       localStorage.clear();
       sessionStorage.clear();
       navigate('/');
@@ -554,12 +629,30 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
 
        let resolvedAllowedCompanies: string[] = [];
        const resolvedEmail = normalizeEmailValue(userEmail || session?.user?.email);
+       const sidebarDbClient = session ? supabase : masterSupabase;
        if (resolvedEmail && storage) {
-           const { data: userData } = await supabase
+           let { data: userData } = await sidebarDbClient
              .from('tenant_users')
              .select('tenant_id, full_name, allowed_companies, allowed_instances')
+             .eq('tenant_id', tenantId)
              .ilike('email', resolvedEmail)
              .maybeSingle();
+
+           if (!userData) {
+             const { data: multiTenantUser } = await sidebarDbClient
+               .from('tenant_users')
+               .select('tenant_id, full_name, allowed_companies, allowed_instances')
+               .ilike('email', resolvedEmail)
+               .limit(1)
+               .maybeSingle();
+             if (
+               multiTenantUser &&
+               Array.isArray(multiTenantUser.allowed_companies) &&
+               multiTenantUser.allowed_companies.includes(tenantId)
+             ) {
+               userData = multiTenantUser;
+             }
+           }
              
            if (userData) {
               resolvedAllowedCompanies = resolveStrictlyAuthorizedCompanyIds({
@@ -583,16 +676,22 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
            }
        }
        
-       const comp = await fetchCompanies(resolvedAllowedCompanies);
-       await fetchInstances(comp);
+       const comp = await fetchCompanies(resolvedAllowedCompanies, session);
+       await fetchInstances(comp, session);
     };
 
-    const fetchInstances = async (compOverride?: any) => {
+    const fetchInstances = async (compOverride?: any, sessionOverride?: any) => {
         try {
           const comp = compOverride || currentCompanyContext;
           const companyInstId = comp?.evolution_api_instance || null;
+          const resolvedSession =
+            sessionOverride !== undefined
+              ? sessionOverride
+              : (await supabase.auth.getSession().catch(() => ({ data: { session: null } })))?.data
+                  ?.session || null;
+          const instDbClient = resolvedSession ? supabase : masterSupabase;
 
-          let query = supabase.from('whatsapp_instances')
+          let query = instDbClient.from('whatsapp_instances')
             .select('id, display_name, status, color, phone_number, settings, tenant_id, ticket_mode, hide_ticket_modal, profile_picture_url, whatsapp_name, notification_sound');
 
           if (companyInstId) {
@@ -659,7 +758,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
       }
     };
 
-    const fetchCompanies = async (allowedOverride?: string[]) => {
+    const fetchCompanies = async (allowedOverride?: string[], sessionOverride?: any) => {
       if (userCompaniesRef.current.length === 0) {
         setIsLoadingCompanies(true);
       }
@@ -678,8 +777,15 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
           return null;
         }
 
+        const liveSession =
+          sessionOverride !== undefined
+            ? sessionOverride
+            : (await supabase.auth.getSession().catch(() => ({ data: { session: null } })))?.data
+                ?.session || null;
+        const compDbClient = liveSession ? supabase : masterSupabase;
+
         let currentCompany: any = null;
-        const { data: currData, error: currentError } = await supabase
+        const { data: currData, error: currentError } = await compDbClient
           .from('companies')
           .select('*')
           .eq('id', tenantId)
@@ -721,26 +827,26 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
         }
 
         // Busca estritamente restrita às empresas associadas ao usuário autenticado (nunca lista todas as empresas do SaaS)
-        const { data: { session: liveSession } } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
         const verifiedEmail = normalizeEmailValue(liveSession?.user?.email || currentUserEmail);
 
         let userRecord: { tenant_id?: string | null; allowed_companies?: unknown; role?: string | null } | null = null;
         if (verifiedEmail) {
-          const { data: tuRow } = await supabase
+          const { data: tuRow } = await compDbClient
             .from('tenant_users')
             .select('tenant_id, allowed_companies, role')
+            .eq('tenant_id', tenantId)
             .ilike('email', verifiedEmail)
             .maybeSingle();
           if (tuRow) {
             userRecord = tuRow;
-          } else if (!liveSession) {
-            // Se o JWT ainda não hidratou após reload, consulta apenas a linha do e-mail salvo
-            const { data: tuFallback } = await masterSupabase
+          } else {
+            const { data: tuMulti } = await compDbClient
               .from('tenant_users')
               .select('tenant_id, allowed_companies, role')
               .ilike('email', verifiedEmail)
+              .limit(1)
               .maybeSingle();
-            if (tuFallback) userRecord = tuFallback;
+            if (tuMulti) userRecord = tuMulti;
           }
         }
 
@@ -753,7 +859,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
 
         let ownerCompanyIds: string[] = [];
         if (!isRestrictedRole && verifiedEmail) {
-          const { data: ownedByEmail } = await supabase
+          const { data: ownedByEmail } = await compDbClient
             .from('companies')
             .select('id')
             .eq('email', verifiedEmail);
@@ -897,7 +1003,13 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
          const storage = getActiveStorage();
          const userEmail = storage ? storage.getItem('current_user_email') : null;
          
-         if (userEmail && payload.new && payload.new.email && payload.new.email.toLowerCase() === userEmail.toLowerCase()) {
+         if (
+           userEmail &&
+           payload.new &&
+           ((payload.new.email && payload.new.email.toLowerCase() === userEmail.toLowerCase()) ||
+             (payload.new.google_email && payload.new.google_email.toLowerCase() === userEmail.toLowerCase()))
+         ) {
+             refreshCurrentUserRbacContext(tenantId).catch(() => {});
              const isRonaldo = userEmail.toLowerCase() === 'ronaldo.xpointsolucoes@gmail.com';
              if (isRonaldo) return;
              const newAllowedInstances = payload.new.allowed_instances || [];
@@ -986,6 +1098,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
     localStorage.setItem('chat_filter_preference', 'all');
 
     try {
+      clearActiveRbacSession();
       instanceCache.clear();
       useChatStore.getState().clearChannelFilters();
       useChatStore.setState({ contacts: [], rawInstances: [], activeChatId: null });
@@ -1011,8 +1124,11 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
   };
 
   const handleToggleGlobalAi = () => {
+    if (!canControlAi) return;
     toggleGlobalAi();
   };
+
+  const canOpenWorkspaceSwitcher = userCompanies.length > 1 || isMasterAdmin;
 
   return (
     <SidebarContext.Provider value={{ onClose }}>
@@ -1032,10 +1148,10 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
         aria-expanded={showWorkspaceMenu}
         className={cn(
           "h-16 flex items-center px-3.5 border-b border-gray-250/60 dark:border-[#2a3942]/60 transition-colors group relative z-30 select-none",
-          (userCompanies.length > 1 || currentUserRole === 'admin') ? "hover:bg-gray-200/60 dark:hover:bg-[#202c33] cursor-pointer active:scale-[0.99]" : ""
+          canOpenWorkspaceSwitcher ? "hover:bg-gray-200/60 dark:hover:bg-[#202c33] cursor-pointer active:scale-[0.99]" : ""
         )}
         onClick={() => {
-          if (userCompanies.length > 1 || currentUserRole === 'admin') {
+          if (canOpenWorkspaceSwitcher) {
             const nextOpen = !showWorkspaceMenu;
             setShowWorkspaceMenu(nextOpen);
             if (nextOpen && userCompanies.length <= 1) {
@@ -1044,7 +1160,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
           }
         }}
         onKeyDown={(e) => {
-          if ((e.key === 'Enter' || e.key === ' ') && (userCompanies.length > 1 || currentUserRole === 'admin')) {
+          if ((e.key === 'Enter' || e.key === ' ') && canOpenWorkspaceSwitcher) {
             e.preventDefault();
             setShowWorkspaceMenu(prev => !prev);
           }
@@ -1062,7 +1178,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                 ? currentCompanyContext.name 
                 : (typeof window !== 'undefined' && localStorage.getItem('current_tenant_name') && localStorage.getItem('current_tenant_name') !== 'Carregando...' ? localStorage.getItem('current_tenant_name') : null) || 'X-Point Soluções'}
           </h2>
-          {(userCompanies.length > 1 || currentUserRole === 'admin') && (
+          {canOpenWorkspaceSwitcher && (
             <p className="text-[10px] font-medium text-[#667781] dark:text-[#8696a0] truncate mt-0.5">
               {userCompanies.length > 1
                 ? `${userCompanies.length} empresas • Clique p/ trocar`
@@ -1070,7 +1186,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
             </p>
           )}
         </div>
-        {(userCompanies.length > 1 || currentUserRole === 'admin') && (
+        {canOpenWorkspaceSwitcher && (
           <div className={cn(
             "p-1.5 rounded-lg transition-all shrink-0 border",
             showWorkspaceMenu
@@ -1105,12 +1221,12 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
 
       {/* Seletor / Trocador de Empresa via Portal (restrito às empresas vinculadas ao usuário) */}
       <WorkspaceSwitcherPopover
-        isOpen={showWorkspaceMenu && (userCompanies.length > 1 || currentUserRole === 'admin')}
+        isOpen={showWorkspaceMenu && canOpenWorkspaceSwitcher}
         anchorEl={workspaceTriggerRef.current}
         companies={userCompanies}
         activeTenantId={tenantId || null}
         isLoading={isLoadingCompanies}
-        canAccessMasterPanel={currentUserRole === 'admin'}
+        canAccessMasterPanel={isMasterPlatformAdmin(currentUserEmail, currentUserRole)}
         onSelectCompany={handleSwitchWorkspace}
         onRefresh={() => refreshCompaniesRef.current?.()}
         onOpenMasterPanel={() => {
@@ -1120,11 +1236,12 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
         onClose={() => setShowWorkspaceMenu(false)}
       />
 
-      <div className={cn("flex-1 overflow-y-auto w-full styled-scrollbar", reopenedTicketToast ? "pb-32" : "pb-20")}>
+      <div className={cn("flex-1 overflow-y-auto w-full styled-scrollbar", reopenedTicketToast ? "pb-36" : "pb-24")}>
         
 
 
         {/* Switch Robo I.A Global + Recado por Período / Recesso */}
+        {canControlAi && (
         <div className="px-3 pb-3">
            <div className={cn(
              "flex flex-col bg-gray-200/50 dark:bg-[#202c33] rounded-lg border transition-all overflow-hidden",
@@ -1219,7 +1336,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                    type="checkbox" 
                    className="sr-only peer" 
                    checked={globalAiEnabled} 
-                   disabled={isAiValidating}
+                   disabled={isAiValidating || !canControlAi}
                    onChange={handleToggleGlobalAi}
                  />
                  <div className="w-8 h-4 bg-[#3b4a54] peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-[16px] peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-[#8696a0] peer-checked:after:bg-white after:border-transparent after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-[#00a884]"></div>
@@ -1285,10 +1402,12 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
              </div>
            </div>
         </div>
+        )}
 
         {/* Global Nav */}
         <div className="px-2 space-y-0.5">
 
+          {canViewChat ? (
           <CollapsibleSection title="Conversas" icon={<MessageCircle size={16} />} isOpen={expandedSections.conversations} onToggle={() => toggleSection('conversations')}>
             <div
               onContextMenu={(e) => {
@@ -1463,7 +1582,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                                          {formatPhoneNumber(phoneToDisplay)}
                                        </span>
                                      )}
-                                     {hasOverrideBadge && (
+                                     {hasOverrideBadge && canControlAi && (
                                        <button
                                          type="button"
                                          onClick={(e) => {
@@ -1482,7 +1601,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                                          <span>{inboxAiOverrides[inst.id] ? 'IA ON' : 'IA OFF'}</span>
                                        </button>
                                      )}
-                                     {showSandboxWarn && (
+                                     {showSandboxWarn && canControlAi && (
                                        <button
                                          type="button"
                                          onClick={(e) => {
@@ -1569,7 +1688,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                </div>
             )}
 
-            {instances.length === 0 && (
+            {instances.length === 0 && canManageInstances && (
                <div 
                  onClick={() => setIsCreateInboxModalOpen(true)}
                  className="mx-3 my-2 p-2.5 bg-[#00a884]/10 hover:bg-[#00a884]/20 border border-[#00a884]/30 rounded-xl flex items-center gap-2.5 cursor-pointer transition-all text-[#00a884] group shadow-sm"
@@ -1604,7 +1723,9 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                 navigate('/chat');
               }} 
             />
-            <NavItem icon={<Contact size={16} />} title="Contatos" onClick={() => navigate('/contacts')} />
+            {canViewContacts && (
+              <NavItem icon={<Contact size={16} />} title="Contatos" onClick={() => navigate('/contacts')} isActive={location.pathname.startsWith('/contacts')} />
+            )}
 
             <NavItem 
               title="Agenda Interna" 
@@ -1618,15 +1739,11 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                 title={
                   <div className="flex items-center justify-between gap-2 w-full">
                     <span>Acesso Remoto</span>
-                    {remoteActiveSession ? (
-                      <span className="px-1.5 py-0.5 rounded-full bg-emerald-500 text-white text-[9px] font-bold animate-pulse">
-                        #{remoteActiveSession.protocolNumber}
+                    {remoteCompanyMachines.length > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/25 text-[9.5px] font-bold">
+                        {remoteCompanyMachines.length} {remoteCompanyMachines.length === 1 ? 'PC' : 'PCs'}
                       </span>
-                    ) : remoteResolvedInfo && remoteResolvedInfo.onlineDevices > 0 ? (
-                      <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-500 border border-emerald-500/30 text-[9.5px] font-bold">
-                        {remoteResolvedInfo.onlineDevices} ON
-                      </span>
-                    ) : null}
+                    )}
                   </div>
                 }
                 icon={<Monitor size={16} className={isRemoteDrawerOpen ? "text-indigo-500" : "text-indigo-400"} />} 
@@ -1638,7 +1755,26 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               />
             )}
           </CollapsibleSection>
+          ) : (
+            <>
+              {canViewContacts && (
+                <NavItem
+                  icon={<Contact size={16} />}
+                  title="Contatos"
+                  onClick={() => navigate('/contacts')}
+                  isActive={location.pathname.startsWith('/contacts')}
+                />
+              )}
+              <NavItem
+                title="Agenda Interna"
+                icon={<CalendarDays size={16} />}
+                onClick={() => navigate('/apps/agenda')}
+                isActive={location.pathname === '/apps/agenda'}
+              />
+            </>
+          )}
 
+          {canViewCrm && (
           <CollapsibleSection 
             title="CRM" 
             icon={<ClipboardList size={16} className="text-amber-500" />} 
@@ -1662,14 +1798,18 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                   isActive={window.location.pathname === `/crm/kanban/${board.id}`} 
                 />
               ))}
-              <NavItem 
-                icon={<Plus size={16} className="text-amber-500" />} 
-                title="Criar Novo Quadro" 
-                isSub
-                onClick={() => setIsBoardCreatorOpen(true)}
-              />
+              {canCreateEditCrm && (
+                <NavItem 
+                  icon={<Plus size={16} className="text-amber-500" />} 
+                  title="Criar Novo Quadro" 
+                  isSub
+                  onClick={() => setIsBoardCreatorOpen(true)}
+                />
+              )}
             </CollapsibleSection>
+          )}
 
+          {canViewChecklists && (
           <CollapsibleSection 
             title="Checklists Operacionais" 
             icon={<ClipboardList size={16} className="text-indigo-400" />} 
@@ -1684,13 +1824,15 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               onClick={() => navigate('/checklist/dashboard')}
               isActive={location.pathname === '/checklist/dashboard'}
             />
-            <NavItem 
-              icon={<ScrollText size={16} className="text-indigo-400" />} 
-              title="Modelos & Rotinas" 
-              isSub
-              onClick={() => navigate('/checklist/builder')}
-              isActive={location.pathname === '/checklist/builder'}
-            />
+            {canEditChecklists && (
+              <NavItem 
+                icon={<ScrollText size={16} className="text-indigo-400" />} 
+                title="Modelos & Rotinas" 
+                isSub
+                onClick={() => navigate('/checklist/builder')}
+                isActive={location.pathname === '/checklist/builder'}
+              />
+            )}
             <NavItem 
                icon={<Smartphone size={16} className="text-indigo-400" />} 
                title="Totem Cozinha (PWA)" 
@@ -1698,15 +1840,19 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                onClick={() => window.open(`/totem-cozinha${tenantId ? `?tenant=${encodeURIComponent(tenantId)}&sector=Cozinha` : ""}`, '_blank')}
                isActive={false}
              />
-            <NavItem 
-              icon={<Settings size={16} className="text-indigo-400" />} 
-              title="Configurações" 
-              isSub
-              onClick={() => navigate('/checklist/settings')}
-              isActive={location.pathname === '/checklist/settings'}
-            />
+            {canEditChecklists && (
+              <NavItem 
+                icon={<Settings size={16} className="text-indigo-400" />} 
+                title="Configurações" 
+                isSub
+                onClick={() => navigate('/checklist/settings')}
+                isActive={location.pathname === '/checklist/settings'}
+              />
+            )}
           </CollapsibleSection>
+          )}
 
+          {canViewHr && (
           <CollapsibleSection 
             title="RH & Gestão de Pessoas" 
             icon={<Users size={16} className="text-cyan-500 dark:text-cyan-400" />} 
@@ -1728,20 +1874,24 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               onClick={() => navigate('/rh/escala')}
               isActive={location.pathname === '/rh/escala' || location.pathname.startsWith('/rh/escala/')}
             />
-            <NavItem 
-              icon={<Receipt size={16} className="text-cyan-500 dark:text-cyan-400" />} 
-              title="Folha & Contabilidade" 
-              isSub
-              onClick={() => navigate('/rh/folha')}
-              isActive={location.pathname === '/rh/folha' || location.pathname.startsWith('/rh/folha/')}
-            />
-            <NavItem 
-              icon={<Umbrella size={16} className="text-cyan-500 dark:text-cyan-400" />} 
-              title="Férias, 13º & Rescisão" 
-              isSub
-              onClick={() => navigate('/rh/provisoes')}
-              isActive={location.pathname === '/rh/provisoes' || location.pathname.startsWith('/rh/provisoes/')}
-            />
+            {canViewSensitiveHr && (
+              <NavItem 
+                icon={<Receipt size={16} className="text-cyan-500 dark:text-cyan-400" />} 
+                title="Folha & Contabilidade" 
+                isSub
+                onClick={() => navigate('/rh/folha')}
+                isActive={location.pathname === '/rh/folha' || location.pathname.startsWith('/rh/folha/')}
+              />
+            )}
+            {canViewSensitiveHr && (
+              <NavItem 
+                icon={<Umbrella size={16} className="text-cyan-500 dark:text-cyan-400" />} 
+                title="Férias, 13º & Rescisão" 
+                isSub
+                onClick={() => navigate('/rh/provisoes')}
+                isActive={location.pathname === '/rh/provisoes' || location.pathname.startsWith('/rh/provisoes/')}
+              />
+            )}
             <NavItem 
               icon={<Clock size={16} className="text-cyan-500 dark:text-cyan-400" />} 
               title="Ponto & Frequência" 
@@ -1757,7 +1907,9 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               isActive={location.pathname === '/rh/configuracoes' || location.pathname.startsWith('/rh/configuracoes/')}
             />
           </CollapsibleSection>
+          )}
 
+          {canViewVouchers && (
           <CollapsibleSection 
             title="Vouchers Corporativos" 
             icon={<Ticket size={16} className="text-emerald-400" />} 
@@ -1779,7 +1931,9 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               isActive={false}
             />
           </CollapsibleSection>
+          )}
 
+          {canViewLabelsOrCanned && (
           <CollapsibleSection title="Etiquetas" icon={<Tag size={16} />} isOpen={expandedSections.labels} onToggle={() => toggleSection('labels')}>
             {tenantLabels && tenantLabels.length > 0 ? tenantLabels.map((label: any) => (
                 <NavItem 
@@ -1788,6 +1942,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                   title={label.name} 
                   isSub 
                   actionNode={
+                    canEditChatLabels ? (
                      <button 
                        onClick={(e) => { e.stopPropagation(); navigate('/settings/labels'); }}
                        className="p-1.5 hover:bg-white/10 dark:hover:bg-white/10 rounded-md text-[#8696a0] hover:text-[#00a884] transition-colors"
@@ -1795,12 +1950,14 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                      >
                        <Edit2 size={13} />
                      </button>
+                    ) : undefined
                   }
                 />
             )) : (
                <div className="px-5 py-2 text-[11px] text-[#8696a0]/60 italic">Nenhuma etiqueta</div>
             )}
             
+            {canEditChatLabels && (
             <div className="mt-1 pt-1.5 mx-3 border-t border-gray-250/60 dark:border-[#2a3942]/60 flex gap-1">
                <button 
                   onClick={() => navigate('/settings/labels')}
@@ -1818,39 +1975,51 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                  <Plus size={12} />
                </button>
              </div>
+            )}
           </CollapsibleSection>
+          )}
 
+          {(canViewLabelsOrCanned || canViewCashBi) && (
           <div className="mt-2 space-y-0.5">
-            <NavItem 
-              icon={<MessageSquareReply size={16} />} 
-              title="Respostas Prontas" 
-              onClick={() => navigate('/settings/canned-responses')} 
-              isActive={window.location.pathname === '/settings/canned-responses'}
-            />
-            <NavItem 
-              icon={<Scale size={16} />} 
-              title="Conferência Caixa" 
-              onClick={() => navigate('/conferencia-caixa')} 
-              isActive={window.location.pathname === '/conferencia-caixa'}
-            />
+            {canViewLabelsOrCanned && (
+              <NavItem 
+                icon={<MessageSquareReply size={16} />} 
+                title="Respostas Prontas" 
+                onClick={() => navigate('/settings/canned-responses')} 
+                isActive={window.location.pathname === '/settings/canned-responses'}
+              />
+            )}
+            {canViewCashBi && (
+              <NavItem 
+                icon={<Scale size={16} />} 
+                title="Conferência Caixa" 
+                onClick={() => navigate('/conferencia-caixa')} 
+                isActive={window.location.pathname === '/conferencia-caixa'}
+              />
+            )}
           </div>
+          )}
         </div>
 
         <div className="h-px bg-gray-250/60 dark:bg-[#2a3942]/60 mx-4 my-3" />
 
         <div className="px-2 space-y-0.5 pb-4">
-          <NavItem
-            icon={<BarChart3 size={16} />}
-            title="BI & Conferência Caixa"
-            onClick={() => navigate('/conferencia-caixa')}
-            isActive={window.location.pathname === '/conferencia-caixa'}
-          />
-          <NavItem
-            icon={<Megaphone size={16} />}
-            title="Vouchers & Campanhas"
-            onClick={() => navigate('/vouchers')}
-            isActive={window.location.pathname === '/vouchers' || window.location.pathname === '/voucher-gestao'}
-          />
+          {canViewCashBi && (
+            <NavItem
+              icon={<BarChart3 size={16} />}
+              title="BI & Conferência Caixa"
+              onClick={() => navigate('/conferencia-caixa')}
+              isActive={window.location.pathname === '/conferencia-caixa'}
+            />
+          )}
+          {canViewVouchers && (
+            <NavItem
+              icon={<Megaphone size={16} />}
+              title="Vouchers & Campanhas"
+              onClick={() => navigate('/vouchers')}
+              isActive={window.location.pathname === '/vouchers' || window.location.pathname === '/voucher-gestao'}
+            />
+          )}
           <NavItem
             icon={<MessageCircle size={16} />}
             title="Chat Interno"
@@ -1871,30 +2040,95 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
             isActive={window.location.pathname === '/help'}
           />
           
-          {currentUserRole === 'admin' && (
-            <div className="pt-2 mt-2 border-t border-gray-250/60 dark:border-[#2a3942]/60">
-              <CollapsibleSection 
-                title="Configurações" 
-                icon={<Settings size={16} />}
-                isOpen={expandedSections.settings} 
-                onToggle={() => toggleSection('settings')}
-              >
-                <NavItem icon={<Bell size={16} />} title="Notificações Pessoais" isSub onClick={() => { setAgentSettingsTab('notifications'); setIsAgentSettingsOpen(true); }} />
-                <NavItem icon={<User size={16} />} title="Meu Perfil" isSub onClick={() => { setAgentSettingsTab('profile'); setIsAgentSettingsOpen(true); }} />
-                <NavItem icon={<Briefcase size={16} />} title="Conta" isSub onClick={() => navigate('/settings/account')} />
+          <div className="pt-2 mt-2 border-t border-gray-250/60 dark:border-[#2a3942]/60">
+            <CollapsibleSection 
+              title="Configurações" 
+              icon={<Settings size={16} />}
+              isOpen={expandedSections.settings} 
+              onToggle={() => toggleSection('settings')}
+            >
+              <NavItem icon={<Bell size={16} />} title="Notificações Pessoais" isSub onClick={() => { setAgentSettingsTab('notifications'); setIsAgentSettingsOpen(true); }} />
+              <NavItem icon={<User size={16} />} title="Meu Perfil" isSub onClick={() => { setAgentSettingsTab('profile'); setIsAgentSettingsOpen(true); }} />
+              {!canViewUsersRbac && (
+                <NavItem
+                  icon={<ShieldCheck size={16} />}
+                  title="Meu Acesso & Google"
+                  isSub
+                  onClick={() => navigate('/settings/account')}
+                  isActive={location.pathname === '/settings/account'}
+                />
+              )}
+              {canViewUsersRbac && (
+                <NavItem
+                  icon={<Briefcase size={16} />}
+                  title="Conta"
+                  isSub
+                  onClick={() => navigate('/settings/account')}
+                  isActive={location.pathname === '/settings/account'}
+                />
+              )}
+              {isMasterPlatformAdmin(currentUserEmail, currentUserRole) && (
                 <NavItem icon={<Building2 size={16} />} title="Empresas (Painel Master)" isSub onClick={() => navigate('/admin')} />
-                <NavItem icon={<UserSquare2 size={16} />} title="Usuários" isSub onClick={() => navigate('/settings/agents')} />
-                <NavItem icon={<Inbox size={16} />} title="Caixas de Entrada" isSub onClick={() => navigate('/settings/inboxes')} />
-                <NavItem icon={<Tag size={16} />} title="Etiquetas" isSub onClick={() => navigate('/settings/labels')} />
-                <NavItem icon={<History size={16} />} title="Log de Operações" isSub onClick={() => navigate('/settings/logs')} />
-                <NavItem icon={<Repeat size={16} />} title="Automação" isSub onClick={() => navigate('/settings/automation')} isActive={window.location.pathname === '/settings/automation'} />
-                <NavItem icon={<Ticket size={16} />} title="Auto-Resolução (Tickets)" isSub onClick={() => navigate('/settings/ticket-auto-resolve')} isActive={window.location.pathname === '/settings/ticket-auto-resolve'} />
-                <NavItem icon={<Bot size={16} />} title="Robôs" isSub onClick={() => navigate('/settings/bots')} isActive={window.location.pathname === '/settings/bots'} />
-                <NavItem icon={<ScrollText size={16} />} title="Base de Conhecimento" isSub onClick={() => navigate('/knowledge')} isActive={window.location.pathname === '/knowledge'} />
-                <NavItem icon={<Puzzle size={16} />} title="Integrações" isSub onClick={() => navigate('/settings/integrations')} />
-              </CollapsibleSection>
-            </div>
-          )}
+              )}
+              {canViewUsersRbac && (
+                <NavItem
+                  icon={<UserSquare2 size={16} />}
+                  title="Usuários"
+                  isSub
+                  onClick={() => navigate('/settings/agents')}
+                  isActive={location.pathname === '/settings/agents'}
+                />
+              )}
+              {canViewInstances && (
+                <NavItem
+                  icon={<Inbox size={16} />}
+                  title="Caixas de Entrada"
+                  isSub
+                  onClick={() => navigate('/settings/inboxes')}
+                  isActive={location.pathname.startsWith('/settings/inboxes')}
+                />
+              )}
+              {canEditChatLabels && (
+                <NavItem
+                  icon={<Tag size={16} />}
+                  title="Etiquetas"
+                  isSub
+                  onClick={() => navigate('/settings/labels')}
+                  isActive={location.pathname === '/settings/labels'}
+                />
+              )}
+              {canViewAuditLogs && (
+                <NavItem
+                  icon={<History size={16} />}
+                  title="Log de Operações"
+                  isSub
+                  onClick={() => navigate('/settings/logs')}
+                  isActive={location.pathname === '/settings/logs'}
+                />
+              )}
+              {canViewAutomationAi && (
+                <NavItem icon={<Repeat size={16} />} title="Automação" isSub onClick={() => navigate('/settings/automation')} isActive={location.pathname === '/settings/automation'} />
+              )}
+              {canViewAutomationAi && (
+                <NavItem icon={<Ticket size={16} />} title="Auto-Resolução (Tickets)" isSub onClick={() => navigate('/settings/ticket-auto-resolve')} isActive={location.pathname === '/settings/ticket-auto-resolve'} />
+              )}
+              {canViewAutomationAi && (
+                <NavItem icon={<Bot size={16} />} title="Robôs" isSub onClick={() => navigate('/settings/bots')} isActive={location.pathname === '/settings/bots'} />
+              )}
+              {canViewAutomationAi && (
+                <NavItem icon={<ScrollText size={16} />} title="Base de Conhecimento" isSub onClick={() => navigate('/knowledge')} isActive={location.pathname === '/knowledge'} />
+              )}
+              {canViewUsersRbac && (
+                <NavItem
+                  icon={<Puzzle size={16} />}
+                  title="Integrações"
+                  isSub
+                  onClick={() => navigate('/settings/integrations')}
+                  isActive={location.pathname === '/settings/integrations'}
+                />
+              )}
+            </CollapsibleSection>
+          </div>
         </div>
       </div>
 
@@ -1902,7 +2136,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
       {reopenedTicketToast && (
         <div 
           className={cn(
-            "absolute bottom-[66px] left-3 right-3 bg-[#202c33] dark:bg-[#111b21] border border-emerald-500/20 dark:border-emerald-500/30 rounded-2xl p-3 shadow-lg z-40 transition-all duration-300 animate-in slide-in-from-bottom-2 duration-300",
+            "absolute bottom-[78px] left-3 right-3 bg-[#202c33] dark:bg-[#111b21] border border-emerald-500/20 dark:border-emerald-500/30 rounded-2xl p-3 shadow-lg z-40 transition-all duration-300 animate-in slide-in-from-bottom-2 duration-300",
             "group-[.is-minimized]/sidebar:opacity-0 group-[.is-minimized]/sidebar:pointer-events-none group-hover/sidebar:!opacity-100 group-hover/sidebar:!pointer-events-auto"
           )}
         >
@@ -1944,9 +2178,9 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
           setAgentSettingsTab('profile');
           setIsAgentSettingsOpen(true);
         }}
-        className="absolute bottom-0 w-full h-[60px] bg-[#e9edef] dark:bg-[#202c33] border-t border-gray-250/80 dark:border-[#2a3942] flex items-center px-4 cursor-pointer hover:bg-gray-200 dark:hover:bg-[#2a3942] transition-colors group"
+        className="absolute bottom-0 w-full h-[72px] bg-[#e9edef] dark:bg-[#202c33] border-t border-gray-250/80 dark:border-[#2a3942] flex items-center px-4 cursor-pointer hover:bg-gray-200 dark:hover:bg-[#2a3942] transition-colors group"
       >
-        <div className="relative">
+        <div className="relative shrink-0">
           <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-[#00a884] to-teal-500 p-[1px] shadow-sm">
             <div className="w-full h-full bg-white dark:bg-[#111b21] rounded-full flex items-center justify-center overflow-hidden">
               <span className="text-gray-700 dark:text-[#e9edef] font-semibold text-xs tracking-tight">{agentInitial}</span>
@@ -1961,7 +2195,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               e.stopPropagation();
               window.dispatchEvent(new CustomEvent('open-release-notes-hub', { detail: { tab: 'mindmap', expand: true } }));
             }}
-            className="text-[10px] font-mono text-[#00a884] hover:text-emerald-400 hover:underline opacity-95 flex items-center gap-1 truncate leading-tight mb-0.5 select-none cursor-pointer" 
+            className="text-[9.5px] font-mono text-[#00a884] hover:text-emerald-400 hover:underline opacity-95 flex items-center gap-1 truncate leading-none mb-0.5 select-none cursor-pointer" 
             title="Clique para abrir o Mapa Mental & Guia com Prints das 18 Novidades"
           >
             <span>
@@ -1982,8 +2216,22 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               🗺️ 18 Novidades
             </span>
           </button>
-          <p className="text-[14px] font-medium text-[#111b21] dark:text-[#e9edef] truncate">{agentName}</p>
-          <p className="text-[11px] text-[#54656f] dark:text-[#8696a0] truncate opacity-80">{currentUserEmail || ''}</p>
+          <p className="text-[13px] font-semibold text-[#111b21] dark:text-[#e9edef] truncate leading-tight">{agentName}</p>
+          {rbacSession?.rbacProfileName && (
+            <div className="flex items-center gap-1 mt-0.5 min-w-0">
+              <span
+                title={`Perfil de Acesso: ${rbacSession.rbacProfileName}`}
+                className={cn(
+                  "inline-flex items-center gap-1 px-1.5 py-[1px] rounded text-[9.5px] font-bold border truncate max-w-full leading-tight",
+                  getSidebarRbacBadgeClasses(rbacSession.rbacBadgeColor)
+                )}
+              >
+                <ShieldCheck size={9} className="shrink-0" />
+                <span className="truncate">{rbacSession.rbacProfileName}</span>
+              </span>
+            </div>
+          )}
+          <p className="text-[10px] text-[#54656f] dark:text-[#8696a0] truncate opacity-80 leading-tight">{currentUserEmail || ''}</p>
         </div>
         <button 
           onClick={(e) => {
@@ -2027,7 +2275,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
             </div>
 
             {/* Opção para Ativar / Pausar o Robô I.A individualmente nesta Caixa */}
-            {(() => {
+            {canControlAi && (() => {
               const inboxAiActive = isInboxAiActive(instanceContextMenu.id);
               const ctxInst = instances.find(i => i.id === instanceContextMenu.id);
               const sandboxNums = String(ctxInst?.settings?.bot_test_numbers || '').trim();
@@ -2097,6 +2345,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               );
             })()}
 
+            {canControlAi && (
             <button 
               className="w-full text-left px-4 py-2.5 text-sm font-semibold text-teal-300 bg-teal-500/10 hover:bg-teal-500/20 transition-colors flex items-start gap-2.5 border-b border-[#2a3942] cursor-pointer"
               onClick={(e) => {
@@ -2115,6 +2364,8 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                 <span className="text-[10px] font-normal text-teal-300/75 leading-tight mt-0.5">Retomar I.A em lote nesta caixa</span>
               </div>
             </button>
+            )}
+            {canControlAi && (
             <button 
               className="w-full text-left px-4 py-2.5 text-sm font-semibold text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 transition-colors flex items-start gap-2.5 border-b border-[#2a3942] mb-1 cursor-pointer"
               onClick={(e) => {
@@ -2129,6 +2380,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                 <span className="text-[10px] font-normal text-emerald-300/75 leading-tight mt-0.5">Análise Profunda • Base IA</span>
               </div>
             </button>
+            )}
             <button 
               className="w-full text-left px-4 py-2 text-sm text-[#d1d7db] hover:bg-[#2a3942] transition-colors flex items-center gap-2"
               onClick={async (e) => {
@@ -2152,6 +2404,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
                 </>
               )}
             </button>
+            {canViewInstances && (
             <button 
               className="w-full text-left px-4 py-2 text-sm text-[#d1d7db] hover:bg-[#2a3942] transition-colors flex items-center gap-2"
               onClick={(e) => {
@@ -2163,6 +2416,7 @@ export function MainSidebar({ onClose }: { onClose?: () => void }) {
               <Settings size={14} />
               Configurar Notificações
             </button>
+            )}
             <button 
               className="w-full text-left px-4 py-2 text-sm text-[#d1d7db] hover:bg-[#2a3942] transition-colors flex items-center gap-2"
               onClick={async (e) => {
@@ -2585,4 +2839,25 @@ const Brands = {
 function LabelDot({ color }: { color: string }) {
   const isHex = color?.startsWith('#');
   return <div className={cn("w-2 h-2 rounded-full shadow-sm", !isHex && color)} style={isHex ? { backgroundColor: color } : undefined} />;
+}
+
+function getSidebarRbacBadgeClasses(color?: RbacBadgeColor | null): string {
+  switch (color) {
+    case 'emerald':
+      return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30';
+    case 'blue':
+      return 'bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30';
+    case 'amber':
+      return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30';
+    case 'indigo':
+      return 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30';
+    case 'purple':
+      return 'bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30';
+    case 'rose':
+      return 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30';
+    case 'cyan':
+      return 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30';
+    default:
+      return 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30';
+  }
 }

@@ -36,6 +36,8 @@ test('ClientLogin e AdminLogin usam o shell rolável compatível com #root fixed
   }
 
   const clientLoginSource = fs.readFileSync(path.join(rootDir, 'src/pages/ClientLogin.tsx'), 'utf8');
-  assert.equal((clientLoginSource.match(/<div className=\{MODAL_SCROLL_BACKDROP_CLASS\}>/g) || []).length, 2, 'Os modais de Face ID devem permitir scroll em telas baixas');
-  assert.equal((clientLoginSource.match(/<div className=\{MODAL_SCROLL_INNER_CLASS\}>/g) || []).length, 2);
+  const backdropCount = (clientLoginSource.match(/<div className=\{MODAL_SCROLL_BACKDROP_CLASS\}>/g) || []).length;
+  const innerCount = (clientLoginSource.match(/<div className=\{MODAL_SCROLL_INNER_CLASS\}>/g) || []).length;
+  assert.ok(backdropCount >= 2, 'Os modais de Face ID e Google OAuth devem permitir scroll em telas baixas');
+  assert.equal(innerCount, backdropCount);
 });

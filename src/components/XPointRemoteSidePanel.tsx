@@ -1,859 +1,1830 @@
-import React, { useRef, useState, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import {
   Monitor,
-  RefreshCw,
-  ExternalLink,
   X,
-  Building2,
+  RefreshCw,
   Maximize2,
   Minimize2,
-  Columns,
-  ArrowLeft,
-  MessageSquare,
   CheckCircle2,
   AlertTriangle,
-  Wifi,
-  Copy,
-  Check,
-  Radio,
-  FolderTree,
-  MoreVertical,
-  ShieldCheck,
-  ShieldAlert,
-  Lock,
+  Info,
+  GripVertical,
+  Columns2,
+  ArrowLeft,
+  Shield,
   Plus,
   Trash2,
-  MailCheck,
-  LogOut,
-  Loader2,
+  Search,
+  Star,
+  Copy,
+  Check,
+  KeyRound,
+  Server,
+  Laptop,
+  Store,
+  FolderUp,
+  Zap,
+  Upload,
+  Download,
+  Pencil,
+  SlidersHorizontal,
+  Eye,
+  EyeOff,
+  LayoutGrid,
+  List,
+  ExternalLink,
+  Building2,
+  Clock,
+  Sparkles,
+  FileText,
+  Lock,
 } from 'lucide-react';
 import {
   useXPointRemoteBridge,
-  setXPointRemoteIframeElement,
-  getXPointRemoteBaseUrl,
-  DEFAULT_ALLOWED_GOOGLE_EMAILS,
-  normalizeEmail,
+  triggerRustDeskProtocolUri,
+  type XPointDrawerWidthMode,
+  type CompanyRemoteMachine,
+  type CompanyRemoteMachineRole,
+  type UpsertCompanyMachineInput,
 } from '../hooks/useXPointRemoteBridge';
-import { useChatStore } from '../store/chatStore';
-import { cn } from '../lib/utils';
+import {
+  formatRustDeskId,
+  normalizeRustDeskId,
+  parseBulkRemoteMachinesInput,
+  serializeCompanyMachinesToBulkText,
+  DEFAULT_XPOINT_RUSTDESK_HOST,
+} from '../utils/remoteAccess.mjs';
 
-export const XPointRemoteSidePanel: React.FC = () => {
+const QUICK_GROUP_SUGGESTIONS = [
+  'Frente de Caixa / PDV',
+  'Servidores',
+  'Escritório / Gestão',
+  'Financeiro',
+  'Suporte / TI',
+  'Recepção',
+  'Filial',
+];
+
+const ROLE_META: Record<
+  CompanyRemoteMachineRole,
+  {
+    label: string;
+    shortLabel: string;
+    icon: React.ComponentType<{ size?: number; className?: string }>;
+    badgeClass: string;
+    iconBoxClass: string;
+  }
+> = {
+  pdv: {
+    label: 'Frente de Caixa / PDV',
+    shortLabel: 'PDV / Caixa',
+    icon: Store,
+    badgeClass:
+      'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25',
+    iconBoxClass:
+      'bg-gradient-to-br from-emerald-500/20 to-teal-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25',
+  },
+  server: {
+    label: 'Servidor / Concentrador',
+    shortLabel: 'Servidor',
+    icon: Server,
+    badgeClass:
+      'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border-indigo-500/25',
+    iconBoxClass:
+      'bg-gradient-to-br from-indigo-500/20 to-violet-500/10 text-indigo-600 dark:text-indigo-400 border-indigo-500/25',
+  },
+  notebook: {
+    label: 'Notebook / Móvel',
+    shortLabel: 'Notebook',
+    icon: Laptop,
+    badgeClass:
+      'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25',
+    iconBoxClass:
+      'bg-gradient-to-br from-amber-500/20 to-orange-500/10 text-amber-600 dark:text-amber-400 border-amber-500/25',
+  },
+  desktop: {
+    label: 'Estação / Desktop',
+    shortLabel: 'Desktop',
+    icon: Monitor,
+    badgeClass: 'bg-sky-500/10 text-sky-700 dark:text-sky-300 border-sky-500/25',
+    iconBoxClass:
+      'bg-gradient-to-br from-sky-500/20 to-cyan-500/10 text-sky-600 dark:text-sky-400 border-sky-500/25',
+  },
+};
+
+function formatLastAccessLabel(isoDate?: string, operatorName?: string): string | null {
+  if (!isoDate) return null;
+  const dt = new Date(isoDate);
+  if (Number.isNaN(dt.getTime())) return null;
+  const datePart = dt.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+  const timePart = dt.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  return `${datePart} às ${timePart}${operatorName ? ` • ${operatorName}` : ''}`;
+}
+
+type ManageModalTab = 'automation' | 'single' | 'governance';
+
+export function XPointRemoteSidePanel() {
   const {
     isRemoteAccessEnabled,
     isOpen,
     hasMountedOnce,
     widthMode,
     customWidthPx,
-    bridgeReady,
-    bridgeVersion,
-    activeContext,
-    activeResolvedInfo,
-    activeContactSession,
     toast,
-    initialIframeSrc,
-    allowedGoogleEmails,
-    googleAuthEmail,
-    googleAuthName,
-    isGoogleAuthenticated,
-    isGoogleEmailAllowed,
-    isCheckingGoogleAuth,
-    googleAuthError,
+    activeTenantId,
+    activeCompanyName,
+    companyRemoteConfig,
+    companyMachines,
+    canManageMachines,
+    isLoadingMachines,
+    isSavingMachines,
+    launchMachineViaRustDesk,
     closeDrawer,
     setWidthMode,
     setCustomWidthPx,
-    reloadSync,
-    openCnpjModalInIframe,
     clearToast,
-    addAllowedGoogleEmail,
-    removeAllowedGoogleEmail,
-    loginWithGoogleForRemote,
-    logoutGoogleForRemote,
+    showToast,
+    syncCompanyMachinesFromSupabase,
+    upsertCompanyMachine,
+    deleteCompanyMachine,
+    importBulkCompanyMachines,
+    toggleFavoriteCompanyMachine,
+    updateCompanyGroupGovernance,
   } = useXPointRemoteBridge();
 
-  const activeChatId = useChatStore((s) => s.activeChatId);
-  const draftNewChat = useChatStore((s) => s.draftNewChat);
-  const tenantInfo = useChatStore((s) => s.tenantInfo);
-  const hasActiveConversation = Boolean(activeChatId || draftNewChat);
-
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const [copiedCnpj, setCopiedCnpj] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
-  const [isSyncingPulse, setIsSyncingPulse] = useState(false);
+  const panelRef = useRef<HTMLElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Estado do Modal de Gestão da Lista de E-mails Liberados (Google)
-  const [isAllowlistModalOpen, setIsAllowlistModalOpen] = useState(false);
-  const [newAllowedEmail, setNewAllowedEmail] = useState('');
-  const [allowlistFormError, setAllowlistFormError] = useState<string | null>(null);
-  const [isSavingEmail, setIsSavingEmail] = useState(false);
+  // Filtros e visualização do Hub da Empresa
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedGroupFilter, setSelectedGroupFilter] = useState<string>('__ALL__');
+  const [viewLayout, setViewLayout] = useState<'grid' | 'list'>('grid');
+  const [copiedIdMap, setCopiedIdMap] = useState<Record<string, boolean>>({});
+  const [copiedPwdMap, setCopiedPwdMap] = useState<Record<string, boolean>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  // Registra a referência global do iframe assim que montado
-  const setRefs = useCallback((node: HTMLIFrameElement | null) => {
-    iframeRef.current = node;
-    setXPointRemoteIframeElement(node);
+  // Modal de Gerenciamento & Automação de Grupo de Máquinas
+  const [isManageModalOpen, setIsManageModalOpen] = useState(false);
+  const [manageTab, setManageTab] = useState<ManageModalTab>('automation');
+
+  // Estado da Aba 1: Automação em Lote
+  const [bulkInputText, setBulkInputText] = useState('');
+  const [bulkDefaultGroup, setBulkDefaultGroup] = useState('');
+  const [bulkImportMode, setBulkImportMode] = useState<'merge' | 'replace'>('merge');
+  const [bulkFeedbackError, setBulkFeedbackError] = useState<string | null>(null);
+
+  // Estado da Aba 2: Cadastro / Edição Individual
+  const [editingMachineId, setEditingMachineId] = useState<string | null>(null);
+  const [singleForm, setSingleForm] = useState<UpsertCompanyMachineInput>({
+    name: '',
+    rustdeskId: '',
+    groupName: 'Geral',
+    machineRole: 'desktop',
+    hostname: '',
+    localIp: '',
+    unattendedPassword: '',
+    notes: '',
+  });
+  const [showSinglePassword, setShowSinglePassword] = useState(false);
+  const [singleFormError, setSingleFormError] = useState<string | null>(null);
+
+  // Estado da Aba 3: Servidor RustDesk & Governança da Empresa
+  const [govGroupLabel, setGovGroupLabel] = useState('');
+  const [govRelayMode, setGovRelayMode] = useState<'xpoint_relay' | 'public' | 'custom'>('xpoint_relay');
+  const [govRelayHost, setGovRelayHost] = useState('');
+  const [govRelayKey, setGovRelayKey] = useState('');
+  const [govAllowCompanyAdmin, setGovAllowCompanyAdmin] = useState(true);
+
+  // Ao trocar de empresa ativa, limpa filtros locais e fecha modais de edição da empresa anterior
+  useEffect(() => {
+    setSearchQuery('');
+    setSelectedGroupFilter('__ALL__');
+    setIsManageModalOpen(false);
+    setConfirmDeleteId(null);
+    setEditingMachineId(null);
+    setBulkInputText('');
+    setBulkFeedbackError(null);
+    setSingleFormError(null);
+  }, [activeTenantId]);
+
+  // Sincroniza campos de governança com o companyRemoteConfig atual
+  useEffect(() => {
+    setGovGroupLabel(companyRemoteConfig.groupLabel || `Grupo ${activeCompanyName}`);
+    setGovRelayMode(companyRemoteConfig.relay.mode);
+    setGovRelayHost(companyRemoteConfig.relay.host);
+    setGovRelayKey(companyRemoteConfig.relay.publicKey);
+    setGovAllowCompanyAdmin(companyRemoteConfig.relay.allowCompanyAdminManage);
+  }, [companyRemoteConfig, activeCompanyName]);
+
+  const startResizing = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsResizing(true);
   }, []);
 
-  // Atalho ESC para fechar o modal de e-mails ou voltar para o chat
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (isAllowlistModalOpen) {
-          setIsAllowlistModalOpen(false);
-          return;
-        }
-        closeDrawer();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isAllowlistModalOpen, closeDrawer]);
-
-  // Suporte a redimensionamento manual por arraste na borda esquerda da gaveta (quando em modo dividir/compacto)
   useEffect(() => {
     if (!isResizing) return;
 
     const handleMouseMove = (e: MouseEvent) => {
-      const newWidth = Math.max(390, Math.min(window.innerWidth * 0.82, window.innerWidth - e.clientX));
-      setCustomWidthPx(Math.round(newWidth));
+      const newWidth = Math.max(
+        380,
+        Math.min(window.innerWidth - 280, window.innerWidth - e.clientX)
+      );
+      setCustomWidthPx(newWidth);
     };
 
     const handleMouseUp = () => {
       setIsResizing(false);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
     };
 
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
-
     return () => {
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
     };
   }, [isResizing, setCustomWidthPx]);
 
-  const handleCopyCnpj = () => {
-    const textToCopy = activeContext.formattedCnpj || activeContext.rawCnpj;
-    if (!textToCopy) return;
-    navigator.clipboard.writeText(textToCopy);
-    setCopiedCnpj(true);
-    setTimeout(() => setCopiedCnpj(false), 2000);
+  // Subgrupos disponíveis na empresa ativa
+  const companySubgroups = useMemo(() => {
+    const counts = new Map<string, number>();
+    companyMachines.forEach((m) => {
+      const g = m.groupName || 'Geral';
+      counts.set(g, (counts.get(g) || 0) + 1);
+    });
+    return Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0], 'pt-BR'));
+  }, [companyMachines]);
+
+  const favoriteCount = useMemo(
+    () => companyMachines.filter((m) => m.isFavorite).length,
+    [companyMachines]
+  );
+
+  // Lista filtrada e ordenada (Favoritos no topo -> Setor -> Nome)
+  const filteredMachines = useMemo(() => {
+    const term = searchQuery.trim().toLowerCase();
+    const cleanTermDigits = term.replace(/\s+/g, '');
+
+    return companyMachines
+      .filter((m) => {
+        if (selectedGroupFilter === '__FAVORITES__' && !m.isFavorite) return false;
+        if (
+          selectedGroupFilter !== '__ALL__' &&
+          selectedGroupFilter !== '__FAVORITES__' &&
+          (m.groupName || 'Geral') !== selectedGroupFilter
+        ) {
+          return false;
+        }
+
+        if (!term) return true;
+        const formattedId = formatRustDeskId(m.rustdeskId).toLowerCase();
+        return (
+          m.name.toLowerCase().includes(term) ||
+          m.rustdeskId.toLowerCase().includes(cleanTermDigits) ||
+          formattedId.includes(term) ||
+          (m.groupName || '').toLowerCase().includes(term) ||
+          (m.hostname || '').toLowerCase().includes(term) ||
+          (m.localIp || '').toLowerCase().includes(term) ||
+          (m.notes || '').toLowerCase().includes(term)
+        );
+      })
+      .sort((a, b) => {
+        if (Boolean(a.isFavorite) !== Boolean(b.isFavorite)) {
+          return a.isFavorite ? -1 : 1;
+        }
+        const grpCmp = (a.groupName || 'Geral').localeCompare(b.groupName || 'Geral', 'pt-BR');
+        if (grpCmp !== 0) return grpCmp;
+        return a.name.localeCompare(b.name, 'pt-BR');
+      });
+  }, [companyMachines, searchQuery, selectedGroupFilter]);
+
+  // Pré-visualização em tempo real da Automação em Lote
+  const bulkPreview = useMemo(() => {
+    if (!bulkInputText.trim() || !activeTenantId) {
+      return { machines: [], skippedCount: 0, errors: [] };
+    }
+    return parseBulkRemoteMachinesInput(bulkInputText, {
+      tenantId: activeTenantId,
+      defaultGroupName: bulkDefaultGroup,
+    });
+  }, [bulkInputText, bulkDefaultGroup, activeTenantId]);
+
+  if (!isRemoteAccessEnabled || !hasMountedOnce) {
+    return null;
+  }
+
+  const cycleWidthMode = (target: XPointDrawerWidthMode) => {
+    setWidthMode(target);
   };
 
-  const handleReloadSync = () => {
-    setIsSyncingPulse(true);
-    reloadSync();
-    setTimeout(() => setIsSyncingPulse(false), 700);
+  const getWidthClasses = () => {
+    if (customWidthPx) return '';
+    if (widthMode === 'fullscreen') return 'flex-1 w-full';
+    if (widthMode === 'expanded') {
+      return 'w-full md:w-[54vw] lg:w-[56vw] xl:w-[58vw] max-w-[1280px]';
+    }
+    return 'w-full sm:w-[440px] md:w-[460px] lg:w-[490px]';
   };
 
-  const handleOpenExternal = () => {
-    const baseUrl = getXPointRemoteBaseUrl();
-    const cnpjParam = activeContext.rawCnpj ? `?cnpj=${encodeURIComponent(activeContext.rawCnpj)}` : '';
-    window.open(`${baseUrl}${cnpjParam}`, '_blank', 'noopener,noreferrer');
+  const handleCopyRustDeskId = async (machine: CompanyRemoteMachine) => {
+    try {
+      await navigator.clipboard.writeText(machine.rustdeskId);
+      setCopiedIdMap((prev) => ({ ...prev, [machine.id]: true }));
+      showToast(`ID RustDesk ${formatRustDeskId(machine.rustdeskId)} copiado!`, 'success');
+      setTimeout(() => {
+        setCopiedIdMap((prev) => ({ ...prev, [machine.id]: false }));
+      }, 2000);
+    } catch (_) {
+      showToast('Não foi possível copiar automaticamente para a área de transferência.', 'warning');
+    }
   };
 
-  const handleAddEmailSubmit = async (e: React.FormEvent) => {
+  const handleCopyPassword = async (machine: CompanyRemoteMachine) => {
+    if (!machine.unattendedPassword) return;
+    try {
+      await navigator.clipboard.writeText(machine.unattendedPassword);
+      setCopiedPwdMap((prev) => ({ ...prev, [machine.id]: true }));
+      showToast(`Senha autônoma de "${machine.name}" copiada!`, 'success');
+      setTimeout(() => {
+        setCopiedPwdMap((prev) => ({ ...prev, [machine.id]: false }));
+      }, 2000);
+    } catch (_) {
+      showToast('Não foi possível copiar a senha.', 'warning');
+    }
+  };
+
+  const openAddSingleMachineModal = () => {
+    setEditingMachineId(null);
+    setSingleForm({
+      name: '',
+      rustdeskId: '',
+      groupName:
+        selectedGroupFilter !== '__ALL__' && selectedGroupFilter !== '__FAVORITES__'
+          ? selectedGroupFilter
+          : 'Frente de Caixa / PDV',
+      machineRole: 'pdv',
+      hostname: '',
+      localIp: '',
+      unattendedPassword: '',
+      notes: '',
+    });
+    setShowSinglePassword(false);
+    setSingleFormError(null);
+    setManageTab('single');
+    setIsManageModalOpen(true);
+  };
+
+  const openEditMachineModal = (machine: CompanyRemoteMachine) => {
+    setEditingMachineId(machine.id);
+    setSingleForm({
+      id: machine.id,
+      name: machine.name,
+      rustdeskId: formatRustDeskId(machine.rustdeskId),
+      groupName: machine.groupName || 'Geral',
+      machineRole: machine.machineRole || 'desktop',
+      hostname: machine.hostname || '',
+      localIp: machine.localIp || '',
+      unattendedPassword: machine.unattendedPassword || '',
+      notes: machine.notes || '',
+      isFavorite: machine.isFavorite,
+    });
+    setShowSinglePassword(false);
+    setSingleFormError(null);
+    setManageTab('single');
+    setIsManageModalOpen(true);
+  };
+
+  const openBulkAutomationModal = () => {
+    setBulkFeedbackError(null);
+    setManageTab('automation');
+    setIsManageModalOpen(true);
+  };
+
+  const handleSaveSingleMachine = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAllowlistFormError(null);
-    if (!newAllowedEmail.trim()) return;
-    setIsSavingEmail(true);
-    const res = await addAllowedGoogleEmail(newAllowedEmail);
-    setIsSavingEmail(false);
+    setSingleFormError(null);
+    const res = await upsertCompanyMachine({
+      ...singleForm,
+      id: editingMachineId || undefined,
+    });
     if (!res.ok) {
-      setAllowlistFormError(res.error || 'Erro ao adicionar e-mail.');
+      setSingleFormError(res.error || 'Erro ao salvar computador.');
       return;
     }
-    setNewAllowedEmail('');
+    setIsManageModalOpen(false);
+    setEditingMachineId(null);
   };
 
-  const handleRemoveEmail = async (emailToRemove: string) => {
-    setAllowlistFormError(null);
-    const res = await removeAllowedGoogleEmail(emailToRemove);
-    if (!res.ok && res.error) {
-      setAllowlistFormError(res.error);
+  const handleRunBulkAutomation = async () => {
+    setBulkFeedbackError(null);
+    const res = await importBulkCompanyMachines(bulkInputText, {
+      mode: bulkImportMode,
+      defaultGroupName: bulkDefaultGroup,
+    });
+    if (!res.ok) {
+      setBulkFeedbackError(res.error || 'Falha na importação em lote.');
+      return;
+    }
+    setBulkInputText('');
+    setIsManageModalOpen(false);
+  };
+
+  const handleFileUploadForBulk = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const content = await file.text();
+      setBulkInputText((prev) => (prev.trim() ? `${prev.trim()}\n${content.trim()}` : content.trim()));
+      setBulkFeedbackError(null);
+    } catch (_) {
+      setBulkFeedbackError('Não foi possível ler o arquivo selecionado.');
+    } finally {
+      e.target.value = '';
     }
   };
 
-  // Só monta e exibe o painel quando a empresa tem Acesso Remoto ativo e já houve abertura autorizada
-  if (!isRemoteAccessEnabled || !hasMountedOnce) return null;
+  const handleExportMachines = (format: 'json' | 'csv') => {
+    if (companyMachines.length === 0) {
+      showToast('Não há computadores cadastrados nesta empresa para exportar.', 'warning');
+      return;
+    }
+    const safeSlug = activeCompanyName
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
 
-  const isFullscreenMode = widthMode === 'fullscreen' && !customWidthPx;
-  const isCompactMode = widthMode === 'compact' && !customWidthPx;
-  const isExpandedSplitMode = widthMode === 'expanded' && !customWidthPx;
+    let content = '';
+    let mime = 'application/json;charset=utf-8';
+    let ext = 'json';
 
-  // Cálculo responsivo inteligente das larguras para evitar esmagamento de colunas em Dividir Tela e Compacto
-  const computedDesktopStyle: React.CSSProperties = isOpen
-    ? isFullscreenMode
-      ? { width: '100vw', maxWidth: '100vw', height: '100vh' }
-      : customWidthPx
-      ? { width: `${customWidthPx}px`, minWidth: '390px', maxWidth: '82vw' }
-      : isExpandedSplitMode
-      ? !hasActiveConversation
-        ? { flex: '1 1 0%', minWidth: '480px' }
-        : { width: 'clamp(460px, 50vw, 860px)', minWidth: '440px' }
-      : { width: 'clamp(400px, 34vw, 480px)', minWidth: '390px' }
-    : { width: '0px', minWidth: '0px', maxWidth: '0px', height: '0px' };
+    if (format === 'json') {
+      content = JSON.stringify(
+        {
+          company: activeCompanyName,
+          tenantId: activeTenantId,
+          groupLabel: companyRemoteConfig.groupLabel,
+          exportedAt: new Date().toISOString(),
+          machines: companyMachines.map((m) => ({
+            name: m.name,
+            rustdeskId: m.rustdeskId,
+            groupName: m.groupName,
+            machineRole: m.machineRole,
+            hostname: m.hostname || '',
+            localIp: m.localIp || '',
+            notes: m.notes || '',
+          })),
+        },
+        null,
+        2
+      );
+    } else {
+      mime = 'text/csv;charset=utf-8';
+      ext = 'csv';
+      const header = 'Nome;ID RustDesk;Setor;Tipo;Hostname;IP Local;Observacoes';
+      const rows = companyMachines.map((m) =>
+        [
+          m.name,
+          formatRustDeskId(m.rustdeskId),
+          m.groupName || 'Geral',
+          m.machineRole,
+          m.hostname || '',
+          m.localIp || '',
+          (m.notes || '').replace(/;/g, ','),
+        ].join(';')
+      );
+      content = [header, ...rows].join('\n');
+    }
 
-  const hasCnpj = Boolean(activeContext.rawCnpj);
-  const onlineCount = activeResolvedInfo?.onlineDevices ?? 0;
-  const totalCount = activeResolvedInfo?.totalDevices ?? 0;
-  const resolvedCompanyName = activeResolvedInfo?.companyName || activeContext.companyName;
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `grupo-rustdesk-${safeSlug || 'empresa'}.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast(`Lista do grupo exportada em .${ext.toUpperCase()}!`, 'success');
+  };
 
-  // Regra de segurança: exige autenticação Google E que o e-mail esteja na lista de e-mails liberados
-  const isAccessGranted = isGoogleAuthenticated && isGoogleEmailAllowed;
+  const handleSaveGovernance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await updateCompanyGroupGovernance({
+      groupLabel: govGroupLabel,
+      relay: {
+        mode: govRelayMode,
+        host: govRelayMode === 'xpoint_relay' ? DEFAULT_XPOINT_RUSTDESK_HOST : govRelayHost,
+        publicKey: govRelayKey,
+        allowCompanyAdminManage: govAllowCompanyAdmin,
+      },
+    });
+    if (res.ok) {
+      setIsManageModalOpen(false);
+    }
+  };
+
+  const relayStatusBadgeLabel =
+    companyRemoteConfig.relay.mode === 'xpoint_relay'
+      ? 'Relay X-Point'
+      : companyRemoteConfig.relay.mode === 'custom'
+      ? 'Relay Corporativo'
+      : 'RustDesk Público';
 
   return (
     <>
-      {/* Toast Flutuante Global de Eventos do XPoint Remote */}
-      {toast && (
-        <div className="fixed bottom-5 right-5 z-[9999] max-w-md animate-in fade-in slide-in-from-bottom-3 duration-200">
-          <div
-            className={cn(
-              'flex items-center gap-3 px-4 py-3 rounded-2xl shadow-2xl border backdrop-blur-xl text-xs font-semibold',
-              toast.type === 'success'
-                ? 'bg-emerald-950/95 text-emerald-200 border-emerald-500/40'
-                : toast.type === 'error'
-                ? 'bg-rose-950/95 text-rose-200 border-rose-500/40'
-                : 'bg-slate-900/95 text-indigo-200 border-indigo-500/40'
-            )}
-          >
-            {toast.type === 'success' ? (
-              <CheckCircle2 size={16} className="text-emerald-400 shrink-0" />
-            ) : toast.type === 'error' ? (
-              <AlertTriangle size={16} className="text-rose-400 shrink-0" />
-            ) : (
-              <Monitor size={16} className="text-indigo-400 shrink-0" />
-            )}
-            <span className="leading-snug">{toast.message}</span>
-            <button
-              onClick={clearToast}
-              className="p-1 rounded-lg hover:bg-white/10 text-white/60 hover:text-white transition-colors ml-1"
-              title="Fechar aviso"
-            >
-              <X size={13} />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Backdrop escuro apenas no Mobile quando não estiver em fullscreen */}
-      {isOpen && !isFullscreenMode && (
+      {/* Backdrop suave apenas em telas pequenas (< md) quando aberta */}
+      {isOpen && (
         <div
-          className="fixed inset-0 bg-black/50 backdrop-blur-[2px] z-[115] md:hidden animate-in fade-in duration-200"
+          className="fixed inset-0 bg-black/50 backdrop-blur-[1px] z-[85] md:hidden animate-in fade-in duration-200"
           onClick={closeDrawer}
         />
       )}
 
-      {/* Painel Principal (Tela Cheia, Dividir Tela ou Compacto) */}
       <aside
-        style={typeof window !== 'undefined' && window.innerWidth >= 768 ? computedDesktopStyle : undefined}
-        className={cn(
-          'flex flex-col bg-[#f8fafc] dark:bg-[#0b141a] select-none transition-[width,opacity,transform] duration-200 ease-out shrink-0',
-          isOpen
-            ? isFullscreenMode
-              ? 'fixed inset-0 w-screen h-screen z-[160] opacity-100 translate-x-0'
-              : 'fixed inset-y-0 right-0 w-full h-full z-[120] md:static md:z-30 opacity-100 translate-x-0 border-l border-[#d1d7db] dark:border-[#222d34] shadow-2xl md:shadow-none min-w-0'
-            : 'w-0 h-0 min-w-0 max-w-0 opacity-0 pointer-events-none overflow-hidden border-0'
-        )}
+        ref={panelRef}
+        aria-label={`Acesso Remoto RustDesk — ${activeCompanyName}`}
         aria-hidden={!isOpen}
+        style={
+          isOpen && customWidthPx
+            ? { width: `${customWidthPx}px`, maxWidth: '100vw' }
+            : undefined
+        }
+        className={`
+          ${isOpen ? 'flex' : 'hidden'}
+          fixed md:static inset-y-0 right-0 z-[88] md:z-30
+          flex-col shrink-0 h-full select-none
+          bg-[#f4f6f9] dark:bg-[#0d141a]
+          border-l border-slate-200/80 dark:border-white/10
+          shadow-[-10px_0_35px_rgba(0,0,0,0.22)] md:shadow-xl
+          transition-[width] duration-200 ease-out
+          ${getWidthClasses()}
+        `}
       >
-        {/* Alça de Redimensionamento Lateral (Desktop, visível nos modos Dividir Tela e Compacto) */}
-        {isOpen && !isFullscreenMode && (
+        {/* Alça Lateral Arrastável (Resize Handle - apenas Desktop quando não está em Tela Cheia) */}
+        {(widthMode !== 'fullscreen' || customWidthPx !== null) && (
           <div
-            onMouseDown={(e) => {
-              e.preventDefault();
-              setIsResizing(true);
-            }}
+            onMouseDown={startResizing}
             title="Arraste para redimensionar o painel de Acesso Remoto"
-            className={cn(
-              'hidden md:flex w-1.5 cursor-col-resize absolute left-0 top-0 bottom-0 z-40 items-center justify-center transition-colors group',
-              isResizing ? 'bg-indigo-500/50' : 'hover:bg-indigo-500/30'
-            )}
+            className={`hidden md:flex items-center justify-center absolute -left-1.5 top-0 bottom-0 w-3 cursor-col-resize z-40 group transition-colors ${
+              isResizing ? 'bg-indigo-500/30' : 'hover:bg-indigo-500/20'
+            }`}
           >
-            <div className="absolute -left-1.5 -right-1.5 top-0 bottom-0 cursor-col-resize" />
-            <MoreVertical
-              size={11}
-              className="text-slate-400 opacity-0 group-hover:opacity-80 transition-opacity pointer-events-none"
-            />
+            <div className="h-12 w-1 rounded-full bg-slate-300 dark:bg-white/20 group-hover:bg-indigo-400 transition-colors flex items-center justify-center">
+              <GripVertical
+                size={10}
+                className="opacity-0 group-hover:opacity-100 text-indigo-300"
+              />
+            </div>
           </div>
         )}
 
-        {/* CABEÇALHO ESTRUTURADO EM 2 NÍVEIS (100% Alinhado em Tela Cheia, Dividir Tela e Compacto — Sem quebras irregulares) */}
-        <header className="bg-white/95 dark:bg-[#111b21]/95 backdrop-blur-xl border-b border-slate-200/80 dark:border-[#222d34] flex flex-col shrink-0 shadow-xs z-20">
-          {/* NÍVEL 1: Barra de Navegação e Seletor de Modos (Linha Única Determinística) */}
-          <div className="h-12 px-2.5 sm:px-3.5 flex items-center justify-between gap-2 flex-nowrap min-w-0">
-            {/* ESQUERDA: Botão Voltar ao Chat + Identidade XPoint Remote */}
-            <div className="flex items-center gap-2 min-w-0 shrink-0">
+        {/* Barra Superior de Identidade Corporativa e Dimensão */}
+        <header className="min-h-[58px] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 bg-white/95 dark:bg-[#162129]/95 backdrop-blur-xl border-b border-slate-200/80 dark:border-white/10 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {widthMode === 'fullscreen' && !customWidthPx && (
               <button
                 type="button"
                 onClick={closeDrawer}
-                className="group flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#00a884] to-emerald-600 hover:from-[#008f72] hover:to-emerald-500 text-white font-bold text-xs shadow-sm shadow-[#00a884]/20 hover:shadow-md transition-all duration-200 active:scale-95 shrink-0 cursor-pointer whitespace-nowrap"
-                title="Voltar para a tela de atendimento do Chat (Atalho: ESC)"
+                title="Voltar para a tela de atendimento"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-all active:scale-95 shrink-0 cursor-pointer"
               >
-                <ArrowLeft size={14} className="transition-transform duration-200 group-hover:-translate-x-0.5 shrink-0" />
-                {!isCompactMode && <MessageSquare size={13} className="shrink-0 opacity-90 hidden sm:inline" />}
-                <span>{isCompactMode ? 'Voltar' : 'Voltar para o Chat'}</span>
+                <ArrowLeft size={14} />
+                <span className="hidden sm:inline">Voltar ao Chat</span>
               </button>
+            )}
 
-              <div className="h-4 w-px bg-slate-200 dark:bg-[#2a3942] shrink-0" />
-
-              {/* Identificação XPoint Remote + Status da Ponte */}
-              <div className="flex items-center gap-1.5 shrink-0">
-                <div className="w-6 h-6 rounded-lg bg-gradient-to-tr from-indigo-600 to-violet-500 flex items-center justify-center text-white shadow-xs shrink-0">
-                  <Monitor size={13} />
-                </div>
-                {!isCompactMode && (
-                  <span className="font-bold text-xs text-slate-800 dark:text-[#e9edef] hidden sm:inline whitespace-nowrap">
-                    XPoint Remote
-                  </span>
-                )}
-                <span
-                  className={cn(
-                    'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 whitespace-nowrap transition-colors',
-                    bridgeReady
-                      ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25'
-                      : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/25'
-                  )}
-                  title={
-                    bridgeReady
-                      ? `Ponte postMessage conectada (${bridgeVersion})`
-                      : 'Aguardando sinal XPOINT_REMOTE_READY do iframe...'
-                  }
-                >
-                  <Wifi size={9} className={cn(bridgeReady ? 'text-emerald-500' : 'animate-pulse text-amber-500')} />
-                  <span>{bridgeReady ? (isCompactMode ? bridgeVersion : `Conectado ${bridgeVersion}`) : '...'}</span>
-                </span>
-              </div>
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500/20 via-cyan-500/15 to-emerald-500/15 border border-indigo-500/30 flex items-center justify-center shrink-0 shadow-inner">
+              <Monitor size={17} className="text-indigo-600 dark:text-indigo-400" />
             </div>
 
-            {/* DIREITA: Seletor de Modo Alinhado (Tela Cheia | Dividir Tela | Compacto) + Utilitários */}
-            <div className="flex items-center gap-1 shrink-0 flex-nowrap">
-              <div className="hidden md:flex items-center bg-slate-100 dark:bg-[#202c33] p-0.5 rounded-xl border border-slate-200/70 dark:border-[#2a3942] shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setWidthMode('fullscreen')}
-                  className={cn(
-                    'px-2 py-1 rounded-lg text-[10.5px] font-bold flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap',
-                    widthMode === 'fullscreen' && !customWidthPx
-                      ? 'bg-white dark:bg-[#2a3942] text-indigo-600 dark:text-indigo-400 shadow-2xs'
-                      : 'text-slate-500 dark:text-[#8696a0] hover:text-slate-800 dark:hover:text-white'
-                  )}
-                  title="Modo Tela Cheia (100% da tela para máximo aproveitamento)"
-                >
-                  <Maximize2 size={11} className="shrink-0" />
-                  <span>Tela Cheia</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setWidthMode('expanded')}
-                  className={cn(
-                    'px-2 py-1 rounded-lg text-[10.5px] font-bold flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap',
-                    widthMode === 'expanded' && !customWidthPx
-                      ? 'bg-white dark:bg-[#2a3942] text-indigo-600 dark:text-indigo-400 shadow-2xs'
-                      : 'text-slate-500 dark:text-[#8696a0] hover:text-slate-800 dark:hover:text-white'
-                  )}
-                  title="Modo Dividir Tela (Divide a tela lado a lado com o Chat)"
-                >
-                  <Columns size={11} className="shrink-0" />
-                  <span>{isCompactMode ? 'Dividir' : 'Dividir Tela'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setWidthMode('compact')}
-                  className={cn(
-                    'px-2 py-1 rounded-lg text-[10.5px] font-bold flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap',
-                    widthMode === 'compact' && !customWidthPx
-                      ? 'bg-white dark:bg-[#2a3942] text-indigo-600 dark:text-indigo-400 shadow-2xs'
-                      : 'text-slate-500 dark:text-[#8696a0] hover:text-slate-800 dark:hover:text-white'
-                  )}
-                  title="Modo Compacto (Gaveta lateral enxuta)"
-                >
-                  <Minimize2 size={11} className="shrink-0" />
-                  <span>Compacto</span>
-                </button>
+            <div className="min-w-0 flex flex-col">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs sm:text-[13.5px] font-bold text-slate-900 dark:text-white tracking-tight truncate">
+                  {activeCompanyName}
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/25 shrink-0">
+                  <Lock size={9} />
+                  {companyRemoteConfig.groupLabel}
+                </span>
+                <span className="hidden lg:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 shrink-0">
+                  <Shield size={10} />
+                  {relayStatusBadgeLabel}
+                </span>
               </div>
-
-              {/* Botão Recarregar Sincronização */}
-              <button
-                type="button"
-                onClick={handleReloadSync}
-                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-[#202c33] text-slate-600 dark:text-[#aebac1] hover:text-indigo-500 transition-colors cursor-pointer shrink-0"
-                title="Recarregar Sincronização de CNPJ com o painel remoto"
-              >
-                <RefreshCw size={13} className={cn(isSyncingPulse && 'animate-spin text-indigo-500')} />
-              </button>
-
-              {/* Botão Abrir em Nova Guia */}
-              <button
-                type="button"
-                onClick={handleOpenExternal}
-                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-[#202c33] text-slate-600 dark:text-[#aebac1] hover:text-indigo-500 transition-colors cursor-pointer shrink-0"
-                title="Abrir XPoint Remote em Nova Guia"
-              >
-                <ExternalLink size={13} />
-              </button>
-
-              {/* Botão Fechar */}
-              <button
-                type="button"
-                onClick={closeDrawer}
-                className="p-1.5 rounded-lg hover:bg-rose-500/10 text-slate-500 dark:text-[#aebac1] hover:text-rose-500 transition-colors cursor-pointer shrink-0"
-                title="Fechar painel e voltar ao Chat (Atalho: ESC)"
-              >
-                <X size={15} />
-              </button>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                Acesso remoto exclusivo via RustDesk •{' '}
+                <strong className="text-slate-700 dark:text-slate-200">
+                  {companyMachines.length}{' '}
+                  {companyMachines.length === 1 ? 'computador no grupo' : 'computadores no grupo'}
+                </strong>
+              </span>
             </div>
           </div>
 
-          {/* NÍVEL 2: Barra de Contexto da Empresa/CNPJ + Controle de E-mails Liberados Google (Alinhamento Horizontal Perfeito) */}
-          <div className="h-9 px-2.5 sm:px-3.5 bg-slate-50/90 dark:bg-[#0c151c] border-t border-slate-200/70 dark:border-[#222d34]/90 flex items-center justify-between gap-2 flex-nowrap min-w-0 overflow-hidden">
-            {/* ESQUERDA: Ícone Empresa + Nome/CNPJ + Status dos PCs */}
-            <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden flex-nowrap">
-              <Building2
-                size={13}
-                className={cn(
-                  'shrink-0',
-                  hasCnpj ? 'text-indigo-500 dark:text-indigo-400' : 'text-amber-500'
-                )}
-              />
-              {activeContext.contactId ? (
-                <div className="flex items-center gap-1.5 min-w-0 flex-nowrap overflow-hidden">
-                  <span className="font-bold text-xs text-slate-800 dark:text-[#e9edef] truncate max-w-[160px] sm:max-w-[220px]">
-                    {resolvedCompanyName || activeContext.contactName}
-                  </span>
-                  {hasCnpj ? (
-                    <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-indigo-600 dark:text-indigo-300 text-[10.5px] font-mono font-semibold shrink-0">
-                      <span>{activeContext.formattedCnpj || activeContext.rawCnpj}</span>
-                      <button
-                        type="button"
-                        onClick={handleCopyCnpj}
-                        className="p-0.5 rounded hover:bg-indigo-500/20 transition-colors"
-                        title="Copiar CNPJ"
-                      >
-                        {copiedCnpj ? (
-                          <Check size={10} className="text-emerald-500" />
-                        ) : (
-                          <Copy size={10} className="opacity-75 hover:opacity-100" />
-                        )}
-                      </button>
-                    </div>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[10px] font-semibold truncate min-w-0">
-                      <AlertTriangle size={10} className="shrink-0" />
-                      <span className="truncate">
-                        {isCompactMode ? 'Sem CNPJ vinculado' : 'Contato sem CNPJ — vincule abaixo'}
-                      </span>
-                    </span>
-                  )}
-                </div>
-              ) : (
-                <span className="text-[11px] text-slate-500 dark:text-[#8696a0] font-medium truncate min-w-0">
-                  {isCompactMode
-                    ? 'Modo Geral — Pesquise a empresa abaixo'
-                    : 'Modo Geral — Pesquise qualquer empresa ou selecione uma conversa'}
-                </span>
-              )}
-
-              {/* Contador de Máquinas ONLINE / TOTAL */}
-              {hasCnpj && activeResolvedInfo && (
-                <div
-                  className={cn(
-                    'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 whitespace-nowrap',
-                    onlineCount > 0
-                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
-                      : 'bg-slate-500/10 text-slate-600 dark:text-slate-400 border-slate-500/25'
-                  )}
-                  title={`${onlineCount} máquina(s) online de ${totalCount} cadastrada(s) para este CNPJ`}
-                >
-                  <span
-                    className={cn(
-                      'w-1.5 h-1.5 rounded-full',
-                      onlineCount > 0 ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
-                    )}
-                  />
-                  <span>
-                    {onlineCount}/{totalCount} PCs
-                  </span>
-                </div>
-              )}
-
-              {/* Indicador de Sessão Remota Ativa */}
-              {activeContactSession && (
-                <div className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300 text-[10px] font-bold shrink-0 whitespace-nowrap">
-                  <Radio size={11} className="text-amber-500 animate-pulse shrink-0" />
-                  <span className="truncate max-w-[150px]">
-                    #{activeContactSession.protocolNumber} • {activeContactSession.displayName}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            {/* DIREITA: Botão Gestão CNPJ + Botão Lista de E-mails Liberados (Google) */}
-            <div className="flex items-center gap-1.5 shrink-0 flex-nowrap">
-              {isAccessGranted && (
+          {/* Controles de Ação e Tamanho */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {canManageMachines && (
+              <>
                 <button
                   type="button"
-                  onClick={openCnpjModalInIframe}
-                  className="px-2.5 py-1 rounded-lg bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 border border-indigo-500/25 text-[10.5px] font-bold flex items-center gap-1 transition-all active:scale-95 cursor-pointer shrink-0 whitespace-nowrap"
-                  title="Abrir árvore de Gestão por CNPJ dentro do XPoint Remote"
+                  onClick={openAddSingleMachineModal}
+                  title="Adicionar computador ao grupo desta empresa"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11.5px] font-bold shadow-sm transition-all active:scale-95 cursor-pointer"
                 >
-                  <FolderTree size={11} className="shrink-0" />
-                  <span>Gestão CNPJ</span>
+                  <Plus size={13} />
+                  <span className="hidden sm:inline">Máquina</span>
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={openBulkAutomationModal}
+                  title="Automação de importação em lote e configurações do grupo"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 border border-indigo-500/25 text-[11.5px] font-bold transition-all active:scale-95 cursor-pointer"
+                >
+                  <Zap size={13} />
+                  <span className="hidden xl:inline">Automação / Grupo</span>
+                </button>
+              </>
+            )}
 
+            <button
+              type="button"
+              onClick={() => syncCompanyMachinesFromSupabase(true)}
+              disabled={isLoadingMachines}
+              title="Atualizar computadores da empresa"
+              className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-white/10 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw size={14} className={isLoadingMachines ? 'animate-spin text-indigo-500' : ''} />
+            </button>
+
+            <div className="hidden md:flex items-center bg-slate-100 dark:bg-white/[0.05] border border-slate-200/80 dark:border-white/10 rounded-xl p-0.5">
               <button
                 type="button"
-                onClick={() => setIsAllowlistModalOpen(true)}
-                className={cn(
-                  'px-2.5 py-1 rounded-lg border text-[10.5px] font-bold flex items-center gap-1 transition-all active:scale-95 cursor-pointer shrink-0 whitespace-nowrap',
-                  isAccessGranted
-                    ? 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border-emerald-500/25'
-                    : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-600 dark:text-amber-400 border-amber-500/30'
-                )}
-                title={
-                  isAccessGranted
-                    ? `Autenticado com Google (${googleAuthEmail}) • Clique para gerenciar a Lista de E-mails Liberados`
-                    : 'Gerenciar Lista de E-mails Liberados (Google OAuth)'
-                }
+                onClick={() => cycleWidthMode('fullscreen')}
+                title="Tela Cheia"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-semibold transition-all cursor-pointer ${
+                  widthMode === 'fullscreen' && !customWidthPx
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
               >
-                <ShieldCheck size={11} className="shrink-0" />
-                <span>
-                  {isCompactMode
-                    ? `E-mails (${allowedGoogleEmails.length})`
-                    : `E-mails Liberados (${allowedGoogleEmails.length})`}
-                </span>
+                <Maximize2 size={11} />
+                <span className="hidden 2xl:inline">Tela Cheia</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => cycleWidthMode('expanded')}
+                title="Dividir Tela com o Atendimento"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-semibold transition-all cursor-pointer ${
+                  widthMode === 'expanded' && !customWidthPx
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Columns2 size={11} />
+                <span className="hidden 2xl:inline">Dividir</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => cycleWidthMode('compact')}
+                title="Modo Compacto Lateral"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-semibold transition-all cursor-pointer ${
+                  widthMode === 'compact' && !customWidthPx
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Minimize2 size={11} />
+                <span className="hidden 2xl:inline">Compacto</span>
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={closeDrawer}
+              title="Fechar Acesso Remoto"
+              className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer"
+            >
+              <X size={16} />
+            </button>
           </div>
         </header>
 
-        {/* CORPO DO PAINEL: Gate de Login Google Obrigatório + Iframe Persistente */}
-        <div className="flex-1 w-full h-full relative bg-[#0f172a] overflow-hidden">
-          {isResizing && (
-            <div className="absolute inset-0 z-30 bg-transparent cursor-col-resize" />
-          )}
+        {/* Toast Interno de Feedback */}
+        {toast && (
+          <div
+            className={`px-3.5 py-2 flex items-center justify-between gap-2 text-xs font-medium border-b shrink-0 animate-in slide-in-from-top-1 duration-200 ${
+              toast.type === 'success'
+                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-800 dark:text-emerald-200'
+                : toast.type === 'error'
+                ? 'bg-rose-500/15 border-rose-500/30 text-rose-800 dark:text-rose-200'
+                : toast.type === 'warning'
+                ? 'bg-amber-500/15 border-amber-500/30 text-amber-800 dark:text-amber-200'
+                : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-800 dark:text-indigo-200'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {toast.type === 'success' ? (
+                <CheckCircle2 size={14} className="text-emerald-500 shrink-0" />
+              ) : toast.type === 'error' || toast.type === 'warning' ? (
+                <AlertTriangle size={14} className="text-amber-500 shrink-0" />
+              ) : (
+                <Info size={14} className="text-indigo-500 shrink-0" />
+              )}
+              <span className="truncate">{toast.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={clearToast}
+              className="opacity-70 hover:opacity-100 p-0.5 cursor-pointer"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
 
-          {/* TELA DE BLOQUEIO: Exige Login com o Google e Validação na Lista de E-mails Liberados */}
-          {!isAccessGranted && (
-            <div className="absolute inset-0 z-30 bg-gradient-to-br from-[#0b141a] via-[#111b21] to-[#0f172a] flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
-              <div className="w-full max-w-md bg-[#182229]/95 border border-white/10 rounded-3xl p-6 sm:p-8 shadow-2xl backdrop-blur-2xl flex flex-col items-center text-center animate-in fade-in zoom-in-95 duration-200">
-                {/* Ícone de Segurança */}
-                <div
-                  className={cn(
-                    'w-16 h-16 rounded-2xl flex items-center justify-center mb-4 border shadow-lg',
-                    isGoogleAuthenticated && !isGoogleEmailAllowed
-                      ? 'bg-rose-500/15 border-rose-500/30 text-rose-400 shadow-rose-500/10'
-                      : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-400 shadow-indigo-500/10'
-                  )}
-                >
-                  {isCheckingGoogleAuth ? (
-                    <Loader2 size={30} className="animate-spin text-indigo-400" />
-                  ) : isGoogleAuthenticated && !isGoogleEmailAllowed ? (
-                    <ShieldAlert size={32} />
-                  ) : (
-                    <Lock size={30} />
-                  )}
-                </div>
-
-                {/* Título e Subtítulo */}
-                <h2 className="text-lg sm:text-xl font-extrabold text-white tracking-tight">
-                  {isGoogleAuthenticated && !isGoogleEmailAllowed
-                    ? 'E-mail Não Autorizado'
-                    : 'Login com Google Obrigatório'}
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-300/85 mt-2 leading-relaxed">
-                  {isGoogleAuthenticated && !isGoogleEmailAllowed ? (
-                    <>
-                      A conta Google{' '}
-                      <strong className="text-rose-300 font-mono">{googleAuthEmail}</strong> não
-                      consta na <strong>Lista de E-mails Liberados</strong>. Somente operadores
-                      autorizados podem acessar o XPoint Remote.
-                    </>
-                  ) : (
-                    <>
-                      Para acessar os terminais do <strong>XPoint Remote</strong>, autentique-se com
-                      sua conta <strong>Google</strong> cadastrada na{' '}
-                      <strong>Lista de E-mails Liberados</strong>.
-                    </>
-                  )}
-                </p>
-
-                {googleAuthError && (
-                  <div className="w-full mt-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs font-medium flex items-start gap-2 text-left">
-                    <AlertTriangle size={15} className="text-rose-400 shrink-0 mt-0.5" />
-                    <span>{googleAuthError}</span>
-                  </div>
+        {/* Barra de Busca, Pílulas de Subgrupos da Empresa e Alternador de Densidade */}
+        {companyMachines.length > 0 && (
+          <div className="px-3.5 py-2.5 bg-white/75 dark:bg-[#111b21]/90 border-b border-slate-200/70 dark:border-white/10 space-y-2 shrink-0">
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <Search
+                  size={14}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
+                />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={`Buscar computador em ${activeCompanyName} (nome, ID RustDesk, setor ou IP)...`}
+                  className="w-full pl-9 pr-8 py-2 rounded-xl bg-slate-100/90 dark:bg-[#1b2730] border border-slate-200/80 dark:border-white/10 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 outline-none focus:border-indigo-500 transition-colors"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-white cursor-pointer"
+                  >
+                    <X size={13} />
+                  </button>
                 )}
+              </div>
 
-                {/* Botão Principal: Entrar / Trocar Conta com o Google */}
-                <div className="w-full mt-6 space-y-2.5">
-                  <button
-                    type="button"
-                    onClick={loginWithGoogleForRemote}
-                    disabled={isCheckingGoogleAuth}
-                    className="w-full py-3 px-4 rounded-xl bg-white hover:bg-slate-100 text-slate-900 font-bold text-xs sm:text-sm shadow-lg transition-all active:scale-[0.99] flex items-center justify-center gap-3 cursor-pointer disabled:opacity-60"
-                  >
-                    <svg className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" viewBox="0 0 24 24">
-                      <path
-                        fill="#4285F4"
-                        d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                      />
-                      <path
-                        fill="#34A853"
-                        d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                      />
-                      <path
-                        fill="#FBBC05"
-                        d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"
-                      />
-                      <path
-                        fill="#EA4335"
-                        d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
-                      />
-                    </svg>
-                    <span>
-                      {isGoogleAuthenticated && !isGoogleEmailAllowed
-                        ? 'Entrar com outra conta Google'
-                        : 'Entrar com o Google'}
-                    </span>
-                  </button>
-
-                  {isGoogleAuthenticated && (
-                    <button
-                      type="button"
-                      onClick={logoutGoogleForRemote}
-                      className="w-full py-2.5 px-4 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 font-semibold text-xs border border-white/10 transition-colors flex items-center justify-center gap-2 cursor-pointer"
-                    >
-                      <LogOut size={13} />
-                      <span>Desconectar {googleAuthEmail}</span>
-                    </button>
-                  )}
-                </div>
-
-                {/* Rodapé Informativo da Lista de E-mails Liberados */}
-                <div className="w-full mt-6 pt-4 border-t border-white/10 flex items-center justify-between text-[11px] text-slate-400">
-                  <span className="flex items-center gap-1.5">
-                    <MailCheck size={13} className="text-emerald-400 shrink-0" />
-                    <span>{allowedGoogleEmails.length} e-mail(s) liberado(s)</span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setIsAllowlistModalOpen(true)}
-                    className="text-indigo-400 hover:text-indigo-300 font-bold underline underline-offset-2 cursor-pointer"
-                  >
-                    Ver / Gerenciar Lista
-                  </button>
-                </div>
+              <div className="flex items-center bg-slate-100 dark:bg-[#1b2730] border border-slate-200/80 dark:border-white/10 rounded-xl p-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setViewLayout('grid')}
+                  title="Visualização em Cartões"
+                  className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                    viewLayout === 'grid'
+                      ? 'bg-white dark:bg-indigo-600 text-indigo-600 dark:text-white shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white'
+                  }`}
+                >
+                  <LayoutGrid size={14} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewLayout('list')}
+                  title="Visualização em Lista Compacta"
+                  className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                    viewLayout === 'list'
+                      ? 'bg-white dark:bg-indigo-600 text-indigo-600 dark:text-white shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white'
+                  }`}
+                >
+                  <List size={14} />
+                </button>
               </div>
             </div>
-          )}
 
-          {/* Iframe do XPoint Remote (exibido somente quando autenticado com Google e autorizado na lista) */}
-          {isAccessGranted && (
-            <iframe
-              ref={setRefs}
-              id="xpoint-remote-iframe"
-              src={initialIframeSrc}
-              title="XPoint Remote — Acesso Remoto"
-              allow="clipboard-write"
-              style={{ width: '100%', height: '100%', border: 0 }}
-            />
+            {/* Pílulas de Subgrupos/Setores da Empresa */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 styled-scrollbar-none">
+              <button
+                type="button"
+                onClick={() => setSelectedGroupFilter('__ALL__')}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap border transition-all cursor-pointer ${
+                  selectedGroupFilter === '__ALL__'
+                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                    : 'bg-slate-100 dark:bg-white/[0.04] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-indigo-400/50'
+                }`}
+              >
+                Todos ({companyMachines.length})
+              </button>
+
+              {favoriteCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedGroupFilter('__FAVORITES__')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap border transition-all cursor-pointer ${
+                    selectedGroupFilter === '__FAVORITES__'
+                      ? 'bg-amber-500 text-white border-amber-500 shadow-sm'
+                      : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25 hover:bg-amber-500/20'
+                  }`}
+                >
+                  <Star size={11} className="fill-current" />
+                  Favoritos ({favoriteCount})
+                </button>
+              )}
+
+              {companySubgroups.map(([groupName, count]) => (
+                <button
+                  key={groupName}
+                  type="button"
+                  onClick={() => setSelectedGroupFilter(groupName)}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap border transition-all cursor-pointer ${
+                    selectedGroupFilter === groupName
+                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                      : 'bg-slate-100 dark:bg-white/[0.04] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-indigo-400/50'
+                  }`}
+                >
+                  {groupName} ({count})
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Área Principal: Computadores do Grupo da Empresa */}
+        <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 select-text">
+          {companyMachines.length === 0 ? (
+            /* Estado Inicial: Grupo da Empresa sem Máquinas Cadastradas */
+            <div className="h-full min-h-[360px] flex items-center justify-center">
+              <div className="max-w-md w-full rounded-3xl bg-white dark:bg-[#162129] border border-slate-200/80 dark:border-white/10 shadow-xl p-6 text-center space-y-4">
+                <div className="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-indigo-500/20 via-cyan-500/15 to-emerald-500/15 border border-indigo-500/30 flex items-center justify-center shadow-inner">
+                  <Building2 size={26} className="text-indigo-600 dark:text-indigo-400" />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-indigo-700 dark:text-indigo-300 text-[10.5px] font-bold uppercase tracking-wider">
+                    <Lock size={10} /> Grupo Isolado por Empresa
+                  </div>
+                  <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+                    Computadores de {activeCompanyName}
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Cadastre ou importe o grupo exclusivo de máquinas desta empresa. Somente usuários
+                    autenticados na conta <strong className="text-slate-700 dark:text-slate-200">{activeCompanyName}</strong> terão visibilidade e acesso rápido via RustDesk a estes computadores.
+                  </p>
+                </div>
+
+                {canManageMachines ? (
+                  <div className="pt-1 flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={openBulkAutomationModal}
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow-lg shadow-indigo-600/25 transition-all active:scale-95 cursor-pointer"
+                    >
+                      <Zap size={15} />
+                      Automação: Importar Grupo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openAddSingleMachineModal}
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-slate-800 dark:text-white border border-slate-200 dark:border-white/10 text-xs font-bold transition-all active:scale-95 cursor-pointer"
+                    >
+                      <Plus size={15} />
+                      Cadastrar Máquina
+                    </button>
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-amber-500/10 border border-amber-500/25 p-3 text-[11.5px] text-amber-800 dark:text-amber-200 leading-relaxed">
+                    Nenhum computador foi liberado ainda para o grupo de{' '}
+                    <strong>{activeCompanyName}</strong>. Solicite ao administrador da empresa ou ao
+                    suporte X-Point a vinculação das máquinas.
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : filteredMachines.length === 0 ? (
+            /* Nenhum resultado para o filtro/busca atual */
+            <div className="py-14 text-center space-y-2.5 bg-white/60 dark:bg-[#162129]/60 rounded-2xl border border-dashed border-slate-300 dark:border-white/10">
+              <Search size={24} className="mx-auto text-slate-400" />
+              <div className="text-sm font-bold text-slate-700 dark:text-slate-200">
+                Nenhum computador encontrado neste filtro
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Limpe o termo pesquisado ou selecione outro setor do grupo {activeCompanyName}.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setSelectedGroupFilter('__ALL__');
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 text-xs font-semibold hover:bg-indigo-500/20 transition-colors cursor-pointer"
+              >
+                Exibir todos os computadores ({companyMachines.length})
+              </button>
+            </div>
+          ) : viewLayout === 'list' ? (
+            /* Modo Lista Compacta */
+            <div className="space-y-2">
+              {filteredMachines.map((machine) => {
+                const roleInfo = ROLE_META[machine.machineRole] || ROLE_META.desktop;
+                const RoleIcon = roleInfo.icon;
+                const isIdCopied = Boolean(copiedIdMap[machine.id]);
+
+                return (
+                  <div
+                    key={machine.id}
+                    className="group rounded-2xl bg-white dark:bg-[#162129] border border-slate-200/80 dark:border-white/10 hover:border-indigo-500/40 px-3.5 py-2.5 shadow-sm hover:shadow-md transition-all flex flex-wrap items-center justify-between gap-2.5"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        onClick={() => toggleFavoriteCompanyMachine(machine.id)}
+                        title={machine.isFavorite ? 'Remover dos favoritos' : 'Fixar nos favoritos'}
+                        className={`p-1 rounded-lg transition-colors cursor-pointer shrink-0 ${
+                          machine.isFavorite
+                            ? 'text-amber-400'
+                            : 'text-slate-300 dark:text-slate-600 hover:text-amber-400'
+                        }`}
+                      >
+                        <Star size={14} className={machine.isFavorite ? 'fill-current' : ''} />
+                      </button>
+
+                      <div
+                        className={`w-8 h-8 rounded-xl border flex items-center justify-center shrink-0 ${roleInfo.iconBoxClass}`}
+                      >
+                        <RoleIcon size={15} />
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs sm:text-[13px] font-bold text-slate-900 dark:text-white truncate">
+                            {machine.name}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-bold border ${roleInfo.badgeClass}`}
+                          >
+                            {machine.groupName || roleInfo.shortLabel}
+                          </span>
+                          {machine.unattendedPassword && (
+                            <span
+                              title="Conexão rápida com senha autônoma configurada"
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[9.5px] font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 border border-emerald-500/20"
+                            >
+                              <KeyRound size={9} /> 1-Clique
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                          <span>ID: {formatRustDeskId(machine.rustdeskId)}</span>
+                          {machine.localIp && <span>• {machine.localIp}</span>}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyRustDeskId(machine)}
+                        title="Copiar ID RustDesk"
+                        className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.05] dark:hover:bg-white/[0.1] text-slate-600 dark:text-slate-300 transition-all active:scale-95 cursor-pointer"
+                      >
+                        {isIdCopied ? (
+                          <Check size={13} className="text-emerald-500" />
+                        ) : (
+                          <Copy size={13} />
+                        )}
+                      </button>
+
+                      {canManageMachines && (
+                        <button
+                          type="button"
+                          onClick={() => openEditMachineModal(machine)}
+                          title="Editar computador"
+                          className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.05] dark:hover:bg-white/[0.1] text-slate-600 dark:text-slate-300 transition-all active:scale-95 cursor-pointer"
+                        >
+                          <Pencil size={13} />
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => launchMachineViaRustDesk(machine, 'connect')}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white text-xs font-bold shadow-sm transition-all active:scale-95 cursor-pointer"
+                      >
+                        <Monitor size={13} />
+                        <span>Conectar</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            /* Modo Cartões Detalhados (Grid Responsivo) */
+            <div
+              className={`grid gap-3 ${
+                widthMode === 'compact' && !customWidthPx
+                  ? 'grid-cols-1'
+                  : widthMode === 'fullscreen' && !customWidthPx
+                  ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3'
+                  : 'grid-cols-1 xl:grid-cols-2'
+              }`}
+            >
+              {filteredMachines.map((machine) => {
+                const roleInfo = ROLE_META[machine.machineRole] || ROLE_META.desktop;
+                const RoleIcon = roleInfo.icon;
+                const isIdCopied = Boolean(copiedIdMap[machine.id]);
+                const isPwdCopied = Boolean(copiedPwdMap[machine.id]);
+                const lastAccess = formatLastAccessLabel(
+                  machine.lastConnectedAt,
+                  machine.lastConnectedBy
+                );
+                const isConfirmingDelete = confirmDeleteId === machine.id;
+
+                return (
+                  <div
+                    key={machine.id}
+                    className="group rounded-2xl bg-white dark:bg-[#162129] border border-slate-200/85 dark:border-white/10 hover:border-indigo-500/45 p-4 shadow-sm hover:shadow-lg transition-all flex flex-col justify-between gap-3 relative overflow-hidden"
+                  >
+                    {/* Topo do Card: Ícone, Nome, Setor e Favorito/Ações */}
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div
+                          className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 shadow-inner ${roleInfo.iconBoxClass}`}
+                        >
+                          <RoleIcon size={19} />
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-white leading-snug truncate">
+                            {machine.name}
+                          </h3>
+                          <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${roleInfo.badgeClass}`}
+                            >
+                              {machine.groupName || 'Geral'}
+                            </span>
+                            {machine.unattendedPassword && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                                <KeyRound size={10} /> Acesso 1-Clique
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => toggleFavoriteCompanyMachine(machine.id)}
+                          title={machine.isFavorite ? 'Desafixar favorito' : 'Fixar no topo'}
+                          className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                            machine.isFavorite
+                              ? 'text-amber-400 bg-amber-500/10'
+                              : 'text-slate-400 hover:text-amber-400 hover:bg-slate-100 dark:hover:bg-white/5'
+                          }`}
+                        >
+                          <Star size={14} className={machine.isFavorite ? 'fill-current' : ''} />
+                        </button>
+
+                        {canManageMachines && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEditMachineModal(machine)}
+                              title="Editar dados desta máquina"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-500 hover:bg-indigo-500/10 transition-colors cursor-pointer"
+                            >
+                              <Pencil size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmDeleteId(isConfirmingDelete ? null : machine.id)
+                              }
+                              title="Remover máquina do grupo da empresa"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Confirmação inline segura de exclusão */}
+                    {isConfirmingDelete && canManageMachines && (
+                      <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-2.5 flex items-center justify-between gap-2 animate-in fade-in duration-150">
+                        <span className="text-[11px] font-semibold text-rose-700 dark:text-rose-200">
+                          Remover este computador do grupo?
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-2 py-1 rounded-lg bg-white/70 dark:bg-white/10 text-[10.5px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSavingMachines}
+                            onClick={async () => {
+                              await deleteCompanyMachine(machine.id);
+                              setConfirmDeleteId(null);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[10.5px] font-bold cursor-pointer"
+                          >
+                            Confirmar
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Bloco do ID RustDesk + Cópia Rápida */}
+                    <div className="rounded-xl bg-slate-100/90 dark:bg-[#0d141a] border border-slate-200/80 dark:border-white/10 px-3 py-2 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="block text-[9.5px] font-bold uppercase tracking-wider text-slate-400">
+                          ID RustDesk
+                        </span>
+                        <span className="font-mono text-sm sm:text-[15px] font-extrabold tracking-wider text-slate-900 dark:text-cyan-300">
+                          {formatRustDeskId(machine.rustdeskId)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyRustDeskId(machine)}
+                          title="Copiar ID RustDesk"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-white/[0.06] hover:bg-indigo-500/10 border border-slate-200/90 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-all active:scale-95 cursor-pointer"
+                        >
+                          {isIdCopied ? (
+                            <>
+                              <Check size={12} className="text-emerald-500" />
+                              <span className="text-emerald-600 dark:text-emerald-400">Copiado</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy size={12} />
+                              <span>ID</span>
+                            </>
+                          )}
+                        </button>
+
+                        {machine.unattendedPassword && (
+                          <button
+                            type="button"
+                            onClick={() => handleCopyPassword(machine)}
+                            title="Copiar senha autônoma configurada"
+                            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-white dark:bg-white/[0.06] hover:bg-emerald-500/10 border border-slate-200/90 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-all active:scale-95 cursor-pointer"
+                          >
+                            {isPwdCopied ? (
+                              <Check size={12} className="text-emerald-500" />
+                            ) : (
+                              <KeyRound size={12} className="text-emerald-500" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Metadados Técnicos e Último Acesso */}
+                    {(machine.hostname || machine.localIp || machine.notes || lastAccess) && (
+                      <div className="space-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        {(machine.hostname || machine.localIp) && (
+                          <div className="flex items-center gap-2 flex-wrap font-mono text-[10.5px]">
+                            {machine.hostname && <span>🖥️ {machine.hostname}</span>}
+                            {machine.localIp && <span>🌐 {machine.localIp}</span>}
+                          </div>
+                        )}
+                        {machine.notes && (
+                          <p className="line-clamp-2 text-[11px] text-slate-600 dark:text-slate-300">
+                            {machine.notes}
+                          </p>
+                        )}
+                        {lastAccess && (
+                          <div className="flex items-center gap-1 text-[10.5px] text-slate-400 pt-0.5">
+                            <Clock size={10} />
+                            <span>Último acesso: {lastAccess}</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Botões de Disparo RustDesk */}
+                    <div className="pt-1 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => launchMachineViaRustDesk(machine, 'connect')}
+                        className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white text-xs font-bold shadow-md shadow-indigo-600/20 transition-all active:scale-95 cursor-pointer"
+                      >
+                        <Monitor size={14} />
+                        <span>Conectar via RustDesk</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => launchMachineViaRustDesk(machine, 'file-transfer')}
+                        title="Abrir transferência direta de arquivos no RustDesk"
+                        className="inline-flex items-center justify-center gap-1 py-2.5 px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-all active:scale-95 cursor-pointer"
+                      >
+                        <FolderUp size={14} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
 
-        {/* MODAL DE GESTÃO DA LISTA DE E-MAILS LIBERADOS (GOOGLE OAUTH) */}
-        {isAllowlistModalOpen && (
-          <div
-            className="fixed inset-0 z-[200] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
-            onClick={() => setIsAllowlistModalOpen(false)}
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-lg bg-white dark:bg-[#182229] border border-slate-200 dark:border-white/10 rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
+        {/* Rodapé de Apoio Operacional RustDesk */}
+        <footer className="px-3.5 py-2 bg-white/90 dark:bg-[#162129]/95 border-t border-slate-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Shield size={12} className="text-emerald-500 shrink-0" />
+            <span className="truncate">
+              Isolamento ativo: exibindo somente máquinas do grupo{' '}
+              <strong className="text-slate-700 dark:text-slate-200">{activeCompanyName}</strong>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => triggerRustDeskProtocolUri('rustdesk://')}
+              className="inline-flex items-center gap-1 font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
             >
+              <Monitor size={11} />
+              Abrir RustDesk Local
+            </button>
+            <a
+              href="https://rustdesk.com/pt/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-semibold text-slate-600 dark:text-slate-300 hover:text-indigo-500 transition-colors"
+            >
+              <span>Baixar RustDesk</span>
+              <ExternalLink size={11} />
+            </a>
+          </div>
+        </footer>
+
+        {/* Modal de Gerenciamento & Automação do Grupo de Máquinas da Empresa */}
+        {isManageModalOpen && canManageMachines && (
+          <div className="fixed inset-0 z-[120] bg-black/65 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5 animate-in fade-in duration-150 select-text">
+            <div className="w-full max-w-2xl max-h-[92vh] rounded-3xl bg-white dark:bg-[#162129] border border-slate-200 dark:border-white/10 shadow-2xl flex flex-col overflow-hidden">
               {/* Cabeçalho do Modal */}
-              <div className="px-6 py-4 bg-slate-50 dark:bg-[#111b21] border-b border-slate-200 dark:border-white/10 flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-500 shrink-0">
-                    <ShieldCheck size={20} />
+              <div className="px-5 py-4 border-b border-slate-200/80 dark:border-white/10 flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-600 dark:text-indigo-400 shrink-0">
+                    <Zap size={19} />
                   </div>
-                  <div>
-                    <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                      Lista de E-mails Liberados (Google)
+                  <div className="min-w-0">
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white truncate">
+                      Grupo de Máquinas RustDesk — {activeCompanyName}
                     </h3>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Somente as contas Google listadas abaixo têm permissão para logar.
+                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                      Cadastre ou automatize o vínculo de computadores exclusivos desta empresa
                     </p>
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setIsAllowlistModalOpen(false)}
-                  className="p-1.5 rounded-xl hover:bg-slate-200/60 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400 transition-colors cursor-pointer"
+                  onClick={() => setIsManageModalOpen(false)}
+                  className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-white/10 text-slate-500 dark:text-slate-300 cursor-pointer"
                 >
                   <X size={18} />
                 </button>
               </div>
 
-              {/* Status da Conta Google Atual */}
-              <div className="px-6 pt-4">
-                <div
-                  className={cn(
-                    'p-3.5 rounded-2xl border flex items-center justify-between gap-3',
-                    isAccessGranted
-                      ? 'bg-emerald-500/10 border-emerald-500/25'
-                      : 'bg-amber-500/10 border-amber-500/25'
-                  )}
+              {/* Abas do Modal */}
+              <div className="px-5 pt-3 bg-slate-50/80 dark:bg-[#111b21]/60 border-b border-slate-200/80 dark:border-white/10 flex items-center gap-2 overflow-x-auto shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setManageTab('automation')}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 border-b-2 text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                    manageTab === 'automation'
+                      ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400'
+                      : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
                 >
-                  <div className="min-w-0 flex-1">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">
-                      Sua Sessão Google Atual
-                    </span>
-                    {isGoogleAuthenticated && googleAuthEmail ? (
-                      <div className="flex items-center gap-2 mt-0.5">
-                        <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                          {googleAuthName ? `${googleAuthName} (${googleAuthEmail})` : googleAuthEmail}
-                        </span>
-                        <span
-                          className={cn(
-                            'px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0',
-                            isGoogleEmailAllowed
-                              ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300'
-                              : 'bg-rose-500/20 text-rose-600 dark:text-rose-300'
-                          )}
-                        >
-                          {isGoogleEmailAllowed ? 'Liberado' : 'Bloqueado'}
-                        </span>
-                      </div>
-                    ) : (
-                      <span className="text-xs font-semibold text-amber-600 dark:text-amber-300">
-                        Nenhuma conta Google autenticada no momento
-                      </span>
-                    )}
-                  </div>
-
-                  {isGoogleAuthenticated ? (
-                    <button
-                      type="button"
-                      onClick={logoutGoogleForRemote}
-                      className="px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-600 dark:text-rose-300 text-xs font-bold flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer"
-                    >
-                      <LogOut size={12} />
-                      <span>Trocar / Sair</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={loginWithGoogleForRemote}
-                      className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer"
-                    >
-                      <span>Logar com Google</span>
-                    </button>
-                  )}
-                </div>
+                  <Sparkles size={14} />
+                  Automação em Lote (Lista / Planilha / JSON)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setManageTab('single')}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 border-b-2 text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                    manageTab === 'single'
+                      ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400'
+                      : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <Plus size={14} />
+                  {editingMachineId ? 'Editar Computador' : 'Computador Individual'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setManageTab('governance')}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 border-b-2 text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                    manageTab === 'governance'
+                      ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400'
+                      : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <SlidersHorizontal size={14} />
+                  Servidor & Governança
+                </button>
               </div>
 
-              {/* Formulário para Adicionar Novo E-mail Google Liberado */}
-              <form onSubmit={handleAddEmailSubmit} className="px-6 pt-4">
-                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block mb-1.5">
-                  Liberar Novo E-mail Google
-                </label>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="email"
-                    value={newAllowedEmail}
-                    onChange={(e) => setNewAllowedEmail(e.target.value)}
-                    placeholder="ex: colaborador@gmail.com"
-                    className="flex-1 bg-slate-100 dark:bg-[#111b21] border border-slate-200 dark:border-white/10 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 outline-none focus:border-emerald-500 transition-colors"
-                  />
-                  <button
-                    type="submit"
-                    disabled={isSavingEmail || !newAllowedEmail.trim()}
-                    className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-50 cursor-pointer shrink-0"
-                  >
-                    {isSavingEmail ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
-                    <span>Liberar E-mail</span>
-                  </button>
-                </div>
-                {allowlistFormError && (
-                  <p className="text-xs text-rose-500 font-semibold mt-1.5">{allowlistFormError}</p>
-                )}
-              </form>
+              {/* Corpo Rolável do Modal */}
+              <div className="flex-1 overflow-y-auto p-5">
+                {manageTab === 'automation' && (
+                  <div className="space-y-4">
+                    <div className="rounded-2xl bg-indigo-500/10 border border-indigo-500/20 p-3.5 text-xs text-slate-700 dark:text-slate-200 space-y-1.5">
+                      <div className="font-bold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                        <Zap size={14} /> Automação Inteligente de Grupo por Empresa
+                      </div>
+                      <p className="text-[11.5px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                        Cole abaixo a lista de máquinas de <strong>{activeCompanyName}</strong>{' '}
+                        copiada do Excel, bloco de notas ou JSON. O sistema identifica
+                        automaticamente o ID RustDesk, o nome, o setor (PDV, Servidor, Escritório),
+                        IP e senha opcional.
+                      </p>
+                    </div>
 
-              {/* Lista de E-mails Autorizados */}
-              <div className="px-6 py-4 flex-1 overflow-y-auto">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2 flex items-center justify-between">
-                  <span>E-mails Autorizados ({allowedGoogleEmails.length})</span>
-                  <span className="text-[10px] font-normal">
-                    Sincronizado com {tenantInfo?.name || 'a Empresa'}
-                  </span>
-                </div>
-                <div className="space-y-1.5 max-h-[240px] overflow-y-auto pr-1">
-                  {allowedGoogleEmails.map((emailItem) => {
-                    const isDefaultAdmin = DEFAULT_ALLOWED_GOOGLE_EMAILS.map(normalizeEmail).includes(
-                      normalizeEmail(emailItem)
-                    );
-                    const isCurrent =
-                      googleAuthEmail && normalizeEmail(googleAuthEmail) === normalizeEmail(emailItem);
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept=".txt,.csv,.json"
+                          onChange={handleFileUploadForBulk}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => fileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                        >
+                          <Upload size={13} />
+                          Carregar .CSV / .JSON / .TXT
+                        </button>
 
-                    return (
-                      <div
-                        key={emailItem}
-                        className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#111b21]/80 border border-slate-200/70 dark:border-white/5 flex items-center justify-between gap-2"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <MailCheck
-                            size={15}
-                            className={cn(
-                              'shrink-0',
-                              isDefaultAdmin ? 'text-indigo-500' : 'text-emerald-500'
-                            )}
-                          />
-                          <span className="text-xs font-mono font-semibold text-slate-800 dark:text-slate-200 truncate">
-                            {emailItem}
-                          </span>
-                          {isDefaultAdmin && (
-                            <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 text-[10px] font-bold shrink-0">
-                              Admin Master
+                        {companyMachines.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setBulkInputText(serializeCompanyMachinesToBulkText(companyMachines))
+                            }
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            <FileText size={13} />
+                            Carregar Grupo Atual no Editor
+                          </button>
+                        )}
+                      </div>
+
+                      {companyMachines.length > 0 && (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleExportMachines('csv')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/25 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                          >
+                            <Download size={12} /> CSV
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleExportMachines('json')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/25 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 cursor-pointer"
+                          >
+                            <Download size={12} /> JSON
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+                        Lista de Computadores da Empresa (1 por linha ou JSON)
+                      </label>
+                      <textarea
+                        rows={7}
+                        value={bulkInputText}
+                        onChange={(e) => setBulkInputText(e.target.value)}
+                        placeholder={
+                          'Exemplos aceitos automaticamente:\n' +
+                          'Caixa 01 Frente | 123 456 789 | Frente de Caixa / PDV | SenhaOpcional | 192.168.1.10\n' +
+                          'Servidor Principal - 987 654 321 - Servidores\n' +
+                          'Notebook Financeiro: 456 789 123'
+                        }
+                        className="w-full rounded-2xl bg-slate-100/90 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-3 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-indigo-500"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Setor Padrão (Opcional)
+                        </label>
+                        <input
+                          type="text"
+                          value={bulkDefaultGroup}
+                          onChange={(e) => setBulkDefaultGroup(e.target.value)}
+                          placeholder="Auto-detectar (PDV, Servidores, Escritório...)"
+                          className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Modo de Sincronização
+                        </label>
+                        <select
+                          value={bulkImportMode}
+                          onChange={(e) =>
+                            setBulkImportMode(e.target.value === 'replace' ? 'replace' : 'merge')
+                          }
+                          className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                        >
+                          <option value="merge">
+                            Mesclar ao grupo atual (atualiza existentes + adiciona novos)
+                          </option>
+                          <option value="replace">
+                            Substituir grupo inteiro desta empresa pela lista acima
+                          </option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* Prévia Automática das Máquinas Reconhecidas */}
+                    {bulkInputText.trim() && (
+                      <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50/80 dark:bg-[#0d141a]/80 p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                            Prévia Reconhecida:{' '}
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              {bulkPreview.machines.length}{' '}
+                              {bulkPreview.machines.length === 1
+                                ? 'computador válido'
+                                : 'computadores válidos'}
                             </span>
-                          )}
-                          {isCurrent && (
-                            <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 text-[10px] font-bold shrink-0">
-                              Você
+                          </span>
+                          {bulkPreview.skippedCount > 0 && (
+                            <span className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
+                              {bulkPreview.skippedCount} linha(s) ignorada(s)/duplicada(s)
                             </span>
                           )}
                         </div>
 
-                        {!isDefaultAdmin && (
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveEmail(emailItem)}
-                            className="p-1.5 rounded-lg hover:bg-rose-500/15 text-slate-400 hover:text-rose-500 transition-colors cursor-pointer shrink-0"
-                            title={`Remover ${emailItem} da lista de e-mails liberados`}
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                        {bulkPreview.machines.length > 0 && (
+                          <div className="max-h-40 overflow-y-auto divide-y divide-slate-200/70 dark:divide-white/5 text-xs">
+                            {bulkPreview.machines.map((pm) => (
+                              <div
+                                key={pm.rustdeskId}
+                                className="py-1.5 flex items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0 flex items-center gap-2">
+                                  <span className="font-semibold text-slate-900 dark:text-white truncate">
+                                    {pm.name}
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 text-[10px] font-bold">
+                                    {pm.groupName}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0 font-mono text-[11px] text-slate-600 dark:text-cyan-300">
+                                  <span>{formatRustDeskId(pm.rustdeskId)}</span>
+                                  {pm.unattendedPassword && (
+                                    <KeyRound size={11} className="text-emerald-500" />
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
                         )}
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
+                    )}
 
-              {/* Rodapé do Modal */}
-              <div className="px-6 py-3.5 bg-slate-50 dark:bg-[#111b21] border-t border-slate-200 dark:border-white/10 flex justify-end">
-                <button
-                  type="button"
-                  onClick={() => setIsAllowlistModalOpen(false)}
-                  className="px-5 py-2 rounded-xl bg-slate-200 dark:bg-[#202c33] hover:bg-slate-300 dark:hover:bg-[#2a3942] text-slate-800 dark:text-white text-xs font-bold transition-colors cursor-pointer"
-                >
-                  Concluir
-                </button>
+                    {bulkFeedbackError && (
+                      <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 text-xs text-rose-700 dark:text-rose-200">
+                        {bulkFeedbackError}
+                      </div>
+                    )}
+
+                    <div className="pt-2 flex items-center justify-end gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setIsManageModalOpen(false)}
+                        className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-white/5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSavingMachines || bulkPreview.machines.length === 0}
+                        onClick={handleRunBulkAutomation}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold shadow-lg shadow-indigo-600/25 transition-all active:scale-95 cursor-pointer"
+                      >
+                        <Zap size={14} />
+                        {isSavingMachines
+                          ? 'Salvando Grupo...'
+                          : `Salvar ${bulkPreview.machines.length} Máquina(s) em ${activeCompanyName}`}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {manageTab === 'single' && (
+                  <form onSubmit={handleSaveSingleMachine} className="space-y-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Nome do Computador *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={singleForm.name}
+                          onChange={(e) => setSingleForm({ ...singleForm, name: e.target.value })}
+                          placeholder="Ex: Caixa 01 - Frente / Servidor X-Point"
+                          className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          ID RustDesk *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={singleForm.rustdeskId}
+                          onChange={(e) =>
+                            setSingleForm({ ...singleForm, rustdeskId: e.target.value })
+                          }
+                          placeholder="Ex: 123 456 789"
+                          className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-2.5 text-xs font-mono text-slate-900 dark:text-cyan-300 outline-none focus:border-indigo-500"
+                        />
+                        {singleForm.rustdeskId && normalizeRustDeskId(singleForm.rustdeskId) && (
+                          <span className="text-[10.5px] text-emerald-600 dark:text-emerald-400 font-medium mt-0.5 block">
+                            ✓ ID válido: {formatRustDeskId(singleForm.rustdeskId)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Setor / Subgrupo na Empresa
+                        </label>
+                        <input
+                          type="text"
+                          value={singleForm.groupName || ''}
+                          onChange={(e) =>
+                            setSingleForm({ ...singleForm, groupName: e.target.value })
+                          }
+                          placeholder="Ex: Frente de Caixa / PDV"
+                          className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                        />
+                        <div className="flex flex-wrap gap-1 mt-1.5">
+                          {QUICK_GROUP_SUGGESTIONS.map((sug) => (
+                            <button
+                              key={sug}
+                              type="button"
+                              onClick={() => setSingleForm({ ...singleForm, groupName: sug })}
+                              className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-indigo-500/15 dark:bg-white/5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                            >
+                              {sug}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Tipo de Equipamento
+                        </label>
+                        <select
+                          value={singleForm.machineRole || 'desktop'}
+                          onChange={(e) =>
+                            setSingleForm({
+                              ...singleForm,
+                              machineRole: e.target.value as CompanyRemoteMachineRole,
+                            })
+                          }
+                          className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                        >
+                          <option value="pdv">Frente de Caixa / PDV / Totem</option>
+                          <option value="server">Servidor / Concentrador</option>
+                          <option value="desktop">Estação / Desktop</option>
+                          <option value="notebook">Notebook / Móvel</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Senha Autônoma (Opcional)
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showSinglePassword ? 'text' : 'password'}
+                            value={singleForm.unattendedPassword || ''}
+                            onChange={(e) =>
+                              setSingleForm({
+                                ...singleForm,
+                                unattendedPassword: e.target.value,
+                              })
+                            }
+                            placeholder="Conexão direta 1-clique"
+                            className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 pl-3.5 pr-9 py-2.5 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowSinglePassword(!showSinglePassword)}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                          >
+                            {showSinglePassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Hostname Windows/Linux
+                        </label>
+                        <input
+                          type="text"
+                          value={singleForm.hostname || ''}
+                          onChange={(e) =>
+                            setSingleForm({ ...singleForm, hostname: e.target.value })
+                          }
+                          placeholder="Ex: WIN-PDV-01"
+                          className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-2.5 text-xs font-mono text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          IP na Rede Local
+                        </label>
+                        <input
+                          type="text"
+                          value={singleForm.localIp || ''}
+                          onChange={(e) =>
+                            setSingleForm({ ...singleForm, localIp: e.target.value })
+                          }
+                          placeholder="Ex: 192.168.1.50"
+                          className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-2.5 text-xs font-mono text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                        Observações Operacionais (Opcional)
+                      </label>
+                      <input
+                        type="text"
+                        value={singleForm.notes || ''}
+                        onChange={(e) => setSingleForm({ ...singleForm, notes: e.target.value })}
+                        placeholder="Ex: Impressora térmica USB / Caixa principal turno noite"
+                        className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                      />
+                    </div>
+
+                    {singleFormError && (
+                      <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 text-xs text-rose-700 dark:text-rose-200">
+                        {singleFormError}
+                      </div>
+                    )}
+
+                    <div className="pt-2 flex items-center justify-end gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setIsManageModalOpen(false)}
+                        className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-white/5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSavingMachines}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shadow-lg shadow-emerald-600/25 transition-all active:scale-95 cursor-pointer"
+                      >
+                        <CheckCircle2 size={14} />
+                        {isSavingMachines
+                          ? 'Salvando...'
+                          : editingMachineId
+                          ? 'Salvar Alterações'
+                          : `Vincular à Empresa ${activeCompanyName}`}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {manageTab === 'governance' && (
+                  <form onSubmit={handleSaveGovernance} className="space-y-4">
+                    <div>
+                      <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                        Nome de Identificação do Grupo da Empresa
+                      </label>
+                      <input
+                        type="text"
+                        value={govGroupLabel}
+                        onChange={(e) => setGovGroupLabel(e.target.value)}
+                        placeholder={`Grupo ${activeCompanyName}`}
+                        className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                        Servidor RustDesk Utilizado pelas Máquinas deste Grupo
+                      </label>
+                      <select
+                        value={govRelayMode}
+                        onChange={(e) =>
+                          setGovRelayMode(
+                            e.target.value as 'xpoint_relay' | 'public' | 'custom'
+                          )
+                        }
+                        className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-2.5 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                      >
+                        <option value="xpoint_relay">
+                          Servidor Oficial X-Point Relay ({DEFAULT_XPOINT_RUSTDESK_HOST})
+                        </option>
+                        <option value="public">Rede Pública Padrão do RustDesk</option>
+                        <option value="custom">Servidor RustDesk Próprio / Dedicado</option>
+                      </select>
+                    </div>
+
+                    {govRelayMode === 'custom' && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <div>
+                          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                            Host ID/Relay (IP:Porta)
+                          </label>
+                          <input
+                            type="text"
+                            value={govRelayHost}
+                            onChange={(e) => setGovRelayHost(e.target.value)}
+                            placeholder="ex: rustdesk.suaempresa.com.br:21116"
+                            className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-2.5 text-xs font-mono text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                            Chave Pública (Key)
+                          </label>
+                          <input
+                            type="text"
+                            value={govRelayKey}
+                            onChange={(e) => setGovRelayKey(e.target.value)}
+                            placeholder="Chave pública do hbbs"
+                            className="w-full rounded-xl bg-slate-100 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 px-3.5 py-2.5 text-xs font-mono text-slate-900 dark:text-white outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <label className="flex items-start gap-3 p-3.5 rounded-2xl bg-slate-100/80 dark:bg-[#0d141a] border border-slate-200 dark:border-white/10 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={govAllowCompanyAdmin}
+                        onChange={(e) => setGovAllowCompanyAdmin(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 accent-indigo-600 rounded"
+                      />
+                      <div className="text-xs">
+                        <div className="font-bold text-slate-900 dark:text-white">
+                          Permitir que gestores/admins de {activeCompanyName} gerenciem o grupo
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Se desmarcado, somente o Super Administrador do SaaS poderá adicionar ou
+                          remover máquinas, mantendo o grupo 100% somente-leitura para a empresa.
+                        </p>
+                      </div>
+                    </label>
+
+                    <div className="pt-2 flex items-center justify-end gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setIsManageModalOpen(false)}
+                        className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-white/5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSavingMachines}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold shadow-lg shadow-indigo-600/25 transition-all active:scale-95 cursor-pointer"
+                      >
+                        <CheckCircle2 size={14} />
+                        Salvar Governança do Grupo
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
             </div>
           </div>
@@ -861,7 +1832,6 @@ export const XPointRemoteSidePanel: React.FC = () => {
       </aside>
     </>
   );
-};
+}
 
 export default XPointRemoteSidePanel;
-

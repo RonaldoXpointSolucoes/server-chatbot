@@ -53,7 +53,13 @@ import {
 } from '../utils/tenantChatIsolation.mjs';
 import clsx from 'clsx';
 import { twMerge } from 'tailwind-merge';
-import { supabase } from '../services/supabase';
+import { supabase, masterSupabase } from '../services/supabase';
+import {
+  uploadAiSteeringOrNoteMedia,
+  createObjectPreviewUrl,
+  revokeObjectPreviewUrl,
+  formatAttachmentSizeLabel
+} from '../utils/aiSteeringMediaUpload.mjs';
 import { geminiService } from '../services/geminiService';
 import { useScheduleMonitor } from '../hooks/useScheduleMonitor';
 import { useXPointRemoteBridge, resolveContactRemoteContext } from '../hooks/useXPointRemoteBridge';
@@ -899,6 +905,12 @@ export default function ChatDashboard() {
 
   const [copiedDoc, setCopiedDoc] = useState(false);
   const [copiedPhone, setCopiedPhone] = useState(false);
+  const currentTheme = useChatStore(state => state.theme);
+  useEffect(() => {
+    const isDark = currentTheme === 'dark';
+    document.documentElement.classList.toggle('dark', isDark);
+    document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+  }, [currentTheme]);
   const [lifecycleTickNow, setLifecycleTickNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = setInterval(() => setLifecycleTickNow(Date.now()), 30000);
@@ -1503,6 +1515,22 @@ export default function ChatDashboard() {
     return () => clearTimeout(timer);
   }, [tenantInfo?.id]);
 
+  const clearNoteAttachment = useCallback(() => {
+    setNoteAttachedPreview((prev) => {
+      revokeObjectPreviewUrl(prev);
+      return null;
+    });
+    setNoteAttachedFile(null);
+    setNoteAttachedType(null);
+  }, []);
+
+  const attachFileToNoteOrSteering = useCallback((file: File, explicitType?: 'image' | 'video' | 'audio' | 'document') => {
+    const resolvedType = explicitType || resolveMediaTypeFromFile(file);
+    setNoteAttachedFile(file);
+    setNoteAttachedType(resolvedType);
+    setNoteAttachedPreview((prev) => createObjectPreviewUrl(file, prev) || 'attached');
+  }, []);
+
   const startCrmNoteVoiceRecording = async () => {
     if (isRecordingCrmNoteAudio) return;
     try {
@@ -1530,12 +1558,13 @@ export default function ChatDashboard() {
         setIsRecordingCrmNoteAudio(false);
         const chunks = crmNoteAudioChunksRef.current;
         if (!chunks || chunks.length === 0) return;
-        const blob = new Blob(chunks, { type: preferredMime });
-        const ext = preferredMime.includes('mp4') ? 'm4a' : 'webm';
-        const audioFile = new File([blob], `audio_crm_${Date.now()}.${ext}`, { type: preferredMime.split(';')[0] });
+        const cleanAudioMime = preferredMime.split(';')[0].trim() || 'audio/webm';
+        const blob = new Blob(chunks, { type: cleanAudioMime });
+        const ext = cleanAudioMime.includes('mp4') ? 'm4a' : 'webm';
+        const audioFile = new File([blob], `audio_crm_${Date.now()}.${ext}`, { type: cleanAudioMime });
         setNoteAttachedFile(audioFile);
         setNoteAttachedType('audio');
-        setNoteAttachedPreview('attached');
+        setNoteAttachedPreview((prev) => createObjectPreviewUrl(audioFile, prev) || 'attached');
       };
 
       crmNoteMediaRecorderRef.current = recorder;
@@ -2187,10 +2216,10 @@ export default function ChatDashboard() {
   };
 
   const renderMarkdownPreview = (mdText: string) => {
-    if (!mdText) return <span className="text-gray-400 dark:text-gray-500 italic block py-4 text-center">Nenhuma anotação digitada. Use a barra superior para formatar ou digite abaixo...</span>;
+    if (!mdText) return <span className="text-slate-500 dark:text-slate-300 italic block py-4 text-center">Nenhuma anotação digitada. Use a barra superior para formatar ou digite abaixo...</span>;
 
     return (
-      <div className="text-[13.5px] leading-relaxed text-gray-800 dark:text-gray-200 select-text max-h-[250px] overflow-y-auto pr-1 bg-black/5 dark:bg-black/20 p-3 rounded-xl border border-black/5 dark:border-white/5 shadow-inner">
+      <div className="text-[13.5px] leading-relaxed text-slate-900 dark:text-slate-100 select-text max-h-[250px] overflow-y-auto pr-1 bg-white/85 dark:bg-[#0f1724] p-3 rounded-xl border border-slate-200 dark:border-slate-700 shadow-inner">
         {renderMessageText(mdText)}
       </div>
     );
@@ -4389,6 +4418,7 @@ export default function ChatDashboard() {
     activeContext: xpointRemoteActiveContext,
     activeResolvedInfo: xpointRemoteResolvedInfo,
     activeContactSession: xpointRemoteActiveSession,
+    companyMachines: xpointCompanyMachines,
   } = useXPointRemoteBridge();
 
   useEffect(() => {
@@ -5815,28 +5845,35 @@ export default function ChatDashboard() {
               .map((item, idx) => ({ id: `item-${Date.now()}-${idx}`, text: item, completed: false }))
           : [];
 
-        let uploadedMediaUrl = null;
+        let uploadedMediaUrl: string | null = null;
         if (noteAttachedFile) {
-          try {
-            // Upload da mídia de anotação privada via bucket do Supabase
-            const fileExt = noteAttachedFile.name.split('.').pop();
-            const fileName = `${Date.now()}_note_attachment.${fileExt}`;
-            const filePath = `${activeChatId}/${fileName}`;
-            
-            const { error } = await supabase.storage
-              .from('chat-media')
-              .upload(filePath, noteAttachedFile);
-              
-            if (error) throw error;
-            
-            const { data: { publicUrl } } = supabase.storage
-              .from('chat-media')
-              .getPublicUrl(filePath);
-              
-            uploadedMediaUrl = publicUrl;
-          } catch (mediaError) {
-            console.error('[handleSendHuman] Erro ao fazer upload de anexo de nota:', mediaError);
-            alert('Erro ao fazer upload da mídia anexada.');
+          const tidForNote =
+            tenantInfo?.id ||
+            localStorage.getItem('current_tenant_id') ||
+            sessionStorage.getItem('current_tenant_id') ||
+            '';
+          const uploadOutcome = await uploadAiSteeringOrNoteMedia({
+            file: noteAttachedFile,
+            chatId: activeChatId,
+            tenantId: tidForNote,
+            mode: 'internal_note',
+            mediaTypeHint: noteAttachedType || '',
+            primaryClient: supabase,
+            fallbackClient: masterSupabase
+          });
+
+          if (uploadOutcome.publicUrl) {
+            uploadedMediaUrl = uploadOutcome.publicUrl;
+          } else {
+            console.error('[handleSendHuman] Falha no upload de anexo de nota interna:', uploadOutcome.errors);
+            window.dispatchEvent(
+              new CustomEvent('toast', {
+                detail: {
+                  message: 'Não foi possível enviar o arquivo para a nuvem no momento. Verifique sua conexão e tente novamente.',
+                  type: 'error'
+                }
+              })
+            );
             return;
           }
         }
@@ -5886,9 +5923,7 @@ export default function ChatDashboard() {
         setChecklistDraft([]);
         setIsTaskMode(false);
         setTaskAssignedTo(null);
-        setNoteAttachedFile(null);
-        setNoteAttachedPreview(null);
-        setNoteAttachedType(null);
+        clearNoteAttachment();
         setNotePreviewMode(false);
         setScheduleNote(false);
         setScheduleNoteTitle('');
@@ -5915,40 +5950,56 @@ export default function ChatDashboard() {
 
         const steeringNoteText = !textToSend && noteAttachedFile ? defaultSteeringMediaCaption : textToSend;
         const attachedMediaTypeSnapshot = noteAttachedType;
+        const tid = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id') || '';
 
         let uploadedMediaUrl: string | null = null;
+        let inlineMediaBase64: string | null = null;
+        let resolvedMediaMimeType: string | null = null;
+
         if (noteAttachedFile) {
-          try {
-            const fileExt = noteAttachedFile.name.split('.').pop();
-            const fileName = `${Date.now()}_ai_steering_attachment.${fileExt}`;
-            const filePath = `${targetChatIdSnapshot}/${fileName}`;
-            
-            const { error } = await supabase.storage
-              .from('chat-media')
-              .upload(filePath, noteAttachedFile);
-              
-            if (error) throw error;
-            
-            const { data: { publicUrl } } = supabase.storage
-              .from('chat-media')
-              .getPublicUrl(filePath);
-              
-            uploadedMediaUrl = publicUrl;
-          } catch (mediaError) {
-            console.error('[handleSendHuman] Erro ao fazer upload de anexo para Conversar com IA:', mediaError);
-            alert('Erro ao fazer upload da mídia anexada para a IA.');
+          const uploadOutcome = await uploadAiSteeringOrNoteMedia({
+            file: noteAttachedFile,
+            chatId: targetChatIdSnapshot,
+            tenantId: tid,
+            mode: 'ai_steering',
+            mediaTypeHint: attachedMediaTypeSnapshot || '',
+            primaryClient: supabase,
+            fallbackClient: masterSupabase
+          });
+
+          uploadedMediaUrl = uploadOutcome.publicUrl;
+          inlineMediaBase64 = uploadOutcome.mediaBase64;
+          resolvedMediaMimeType = uploadOutcome.mediaMimeType;
+
+          if (!uploadOutcome.ok) {
+            console.error('[handleSendHuman] Falha crítica ao preparar mídia para Conversar com IA:', uploadOutcome.errors);
+            window.dispatchEvent(
+              new CustomEvent('toast', {
+                detail: {
+                  message: 'Não foi possível ler o arquivo de mídia selecionado. Grave ou anexe novamente.',
+                  type: 'error'
+                }
+              })
+            );
             return;
+          }
+
+          if (uploadOutcome.tier === 'inline_base64') {
+            console.warn(
+              '[ConversarComIA] Storage indisponível; acionando fallback inline Base64 direto para transcrição da IA.',
+              uploadOutcome.errors
+            );
           }
         }
 
-        // 1. Registra a diretriz do operador em contact_notes com metadados de Conversar com IA
+        // 1. Registra a diretriz do operador em contact_notes com metadados de Conversar com IA (media_url recebe apenas URLs https:// limpas)
         const createdNote = await useChatStore.getState().createInternalNote(
           targetChatIdSnapshot,
           steeringNoteText,
           uploadedMediaUrl || undefined,
           attachedMediaTypeSnapshot || undefined,
           {
-            ...(noteAttachedFile ? { name: noteAttachedFile.name, size: noteAttachedFile.size } : {}),
+            ...(noteAttachedFile ? { name: noteAttachedFile.name, size: noteAttachedFile.size, mimeType: resolvedMediaMimeType } : {}),
             conversation_id: resolvedConversationUuid || null,
             active_chat_id: targetChatIdSnapshot,
             target: 'ai_crm_copilot',
@@ -5969,14 +6020,11 @@ export default function ChatDashboard() {
           textareaRef.current.style.height = 'auto';
         }
         if (targetChatIdSnapshot) draftsRef.current[targetChatIdSnapshot] = '';
-        setNoteAttachedFile(null);
-        setNoteAttachedPreview(null);
-        setNoteAttachedType(null);
+        clearNoteAttachment();
         setSendErrorBanner(null);
         scrollToBottom('smooth');
 
         // 2. Aciona POST /api/v1/crm-copilot/interact em modo conversation_steering
-        const tid = tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id') || '';
         const currentUserEmail = sessionStorage.getItem('current_user_email') || localStorage.getItem('current_user_email') || '';
         const loggedAgent = agents.find((a) => a.email === currentUserEmail);
         const operatorName = loggedAgent?.full_name || localStorage.getItem('current_user_full_name') || 'Operador';
@@ -6003,6 +6051,10 @@ export default function ChatDashboard() {
                 instruction: textToSend,
                 mediaUrl: uploadedMediaUrl || null,
                 media_url: uploadedMediaUrl || null,
+                mediaBase64: inlineMediaBase64 || null,
+                media_base64: inlineMediaBase64 || null,
+                mediaMimeType: resolvedMediaMimeType || null,
+                media_mime_type: resolvedMediaMimeType || null,
                 mediaType: attachedMediaTypeSnapshot || null,
                 media_type: attachedMediaTypeSnapshot || null,
                 sourceNoteId: createdNote?.id || null,
@@ -6014,6 +6066,25 @@ export default function ChatDashboard() {
             const payload = await res.json().catch(() => ({}));
             if (!res.ok || !payload?.ok) {
               throw new Error(payload?.error || 'Falha ao orientar a IA neste atendimento.');
+            }
+
+            // Atualiza otimisticamente o texto da nota original com a transcrição do áudio caso tenha sido apenas voz
+            if (createdNote?.id && typeof payload?.transcript === 'string' && payload.transcript.trim()) {
+              const transcriptText = textToSend
+                ? `${textToSend}\n\n🎤 *Áudio transcrito para Luna Copiloto:* "${payload.transcript.trim()}"`
+                : `🎤 *Áudio transcrito para Luna Copiloto:* "${payload.transcript.trim()}"`;
+              useChatStore.setState((s) => ({
+                contacts: s.contacts.map((c) =>
+                  c.id === targetChatIdSnapshot
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === createdNote.id ? { ...m, text: transcriptText } : m
+                        )
+                      }
+                    : c
+                )
+              }));
             }
 
             // Injeta otimisticamente o card de resposta da IA na timeline antes mesmo da reconciliação completa
@@ -6336,15 +6407,7 @@ export default function ChatDashboard() {
     
     if (chatMode !== 'chat') {
       const file = files[0];
-      const mediaType = resolveMediaTypeFromFile(file);
-
-      setNoteAttachedFile(file);
-      setNoteAttachedType(mediaType);
-      if (mediaType === 'image') {
-        setNoteAttachedPreview(URL.createObjectURL(file));
-      } else {
-        setNoteAttachedPreview('attached');
-      }
+      attachFileToNoteOrSteering(file);
     } else {
       // Loop sequencial com snapshot e captura segura para evitar unhandledrejection em uploads de mídia
       await runFileUploadQueue(
@@ -11341,24 +11404,9 @@ export default function ChatDashboard() {
                     <span className="chat-cq-label-2xl">Remoto</span>
                   )}
 
-                  {xpointRemoteResolvedInfo && (
-                    <span
-                      className={cn(
-                        "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none border",
-                        xpointRemoteResolvedInfo.onlineDevices > 0
-                          ? "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
-                          : "bg-slate-500/20 text-slate-600 dark:text-slate-300 border-slate-500/30"
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          "w-1.5 h-1.5 rounded-full shrink-0",
-                          xpointRemoteResolvedInfo.onlineDevices > 0 ? "bg-emerald-500 animate-pulse" : "bg-slate-400"
-                        )}
-                      />
-                      <span>
-                        {xpointRemoteResolvedInfo.onlineDevices}/{xpointRemoteResolvedInfo.totalDevices}
-                      </span>
+                  {xpointCompanyMachines.length > 0 && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none border bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30">
+                      <span>{xpointCompanyMachines.length}</span>
                     </span>
                   )}
                 </button>
@@ -11426,26 +11474,26 @@ export default function ChatDashboard() {
                         animate={{ opacity: 1, y: 0, scale: 1 }}
                         exit={{ opacity: 0, y: 10, scale: 0.95 }}
                         transition={{ duration: 0.15 }}
-                        className="absolute right-0 top-full mt-2 w-64 bg-white/95 dark:bg-slate-800/95 backdrop-blur-xl rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700/60 py-2 z-[85] overflow-hidden"
+                        className="absolute right-0 top-full mt-2 w-64 bg-white dark:bg-[#192231] backdrop-blur-xl rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-600/80 py-2 z-[85] overflow-hidden"
                       >
                         {activeChat.ai_paused ? (
                           <>
                             {/* Card informativo de pausa */}
-                            <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-900/50 border-b border-slate-100 dark:border-slate-700/50 mb-1">
+                            <div className="px-4 py-2.5 bg-slate-50 dark:bg-[#111926] border-b border-slate-200/80 dark:border-slate-700/70 mb-1">
                               <div className="flex items-center gap-1.5 font-bold text-xs">
                                 {activeChat.bot_paused_until ? (
                                   <>
                                     <Clock size={13} className="text-amber-500 shrink-0" />
-                                    <span className="text-amber-600 dark:text-amber-400">Pausa Temporária</span>
+                                    <span className="text-amber-700 dark:text-amber-300">Pausa Temporária</span>
                                   </>
                                 ) : (
                                   <>
                                     <StopCircle size={13} className="text-rose-500 shrink-0" />
-                                    <span className="text-rose-600 dark:text-rose-400">Pausa Definitiva Ativa</span>
+                                    <span className="text-rose-700 dark:text-rose-300">Pausa Definitiva Ativa</span>
                                   </>
                                 )}
                               </div>
-                              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                              <p className="text-[11px] text-slate-600 dark:text-slate-200 mt-0.5 leading-snug">
                                 {activeChat.bot_paused_until 
                                   ? (isTemporaryPauseUiExpired(activeChat)
                                       ? `O prazo de ${new Date(activeChat.bot_paused_until).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} já venceu. Clique abaixo para retomar agora.`
@@ -11494,14 +11542,14 @@ export default function ChatDashboard() {
                           </>
                         ) : (
                           <>
-                            <div className="px-4 py-2 text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider">
+                            <div className="px-4 py-2 text-[10px] font-bold text-slate-500 dark:text-slate-300 uppercase tracking-wider">
                               Pausar Temporariamente
                             </div>
                             {[10, 60, 720].map((mins) => (
                               <button
                                 key={mins}
                                 type="button"
-                                className="w-full flex items-center gap-3 px-4 py-2 text-sm text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700/50 transition-colors active:scale-98 cursor-pointer"
+                                className="w-full flex items-center gap-3 px-4 py-2 text-sm text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#243046] transition-colors active:scale-98 cursor-pointer"
                                 onClick={() => {
                                    const pauseUntil = new Date(Date.now() + mins * 60000).toISOString();
                                    useChatStore.getState().updateConversationField(activeChat.id, { 
@@ -11844,9 +11892,9 @@ export default function ChatDashboard() {
                             <Monitor size={16} />
                             <span>Acesso Remoto</span>
                           </div>
-                          {xpointRemoteResolvedInfo && (
-                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-600 dark:text-emerald-300">
-                              {xpointRemoteResolvedInfo.onlineDevices}/{xpointRemoteResolvedInfo.totalDevices}
+                          {xpointCompanyMachines.length > 0 && (
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/20 text-indigo-600 dark:text-indigo-300">
+                              {xpointCompanyMachines.length} {xpointCompanyMachines.length === 1 ? 'PC' : 'PCs'}
                             </span>
                           )}
                         </button>
@@ -13200,8 +13248,8 @@ export default function ChatDashboard() {
                 
                 {/* Alternador de Modo de Chat Premium (WhatsApp | Anotação CRM | Conversar com IA | Agendar) */}
                 {activeChat && (
-                  <div className="flex items-center justify-between gap-2 px-3 sm:px-5 py-2.5 sm:py-3 border-t border-black/[0.04] dark:border-white/[0.05] bg-gradient-to-r from-gray-100/70 via-gray-50/50 to-gray-100/70 dark:from-[#111b21]/80 dark:via-[#182229]/60 dark:to-[#111b21]/80 backdrop-blur-xl select-none shrink-0 min-w-0 animate-in fade-in duration-300">
-                    <div className="flex items-center flex-nowrap overflow-x-auto scrollbar-hide max-w-full min-w-0 bg-gray-200/60 dark:bg-black/40 p-1 sm:p-1.5 rounded-2xl gap-1 sm:gap-1.5 border border-black/[0.04] dark:border-white/[0.08] shadow-inner backdrop-blur-md">
+                  <div className="flex items-center justify-between gap-2 px-3 sm:px-5 py-2.5 border-t border-slate-200/80 dark:border-slate-700/70 bg-slate-100/90 dark:bg-[#111b21] backdrop-blur-xl select-none shrink-0 min-w-0">
+                    <div className="flex items-center flex-nowrap overflow-x-auto scrollbar-hide max-w-full min-w-0 bg-slate-200/80 dark:bg-[#192231] p-1 sm:p-1.5 rounded-2xl gap-1 sm:gap-1.5 border border-slate-300/70 dark:border-slate-600/70 shadow-inner">
                       <button
                         type="button"
                         onClick={() => {
@@ -13210,13 +13258,13 @@ export default function ChatDashboard() {
                           setNotePreviewMode(false);
                         }}
                         className={cn(
-                          "flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm whitespace-nowrap shrink-0 cursor-pointer",
+                          "flex items-center gap-1.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all active:scale-95 whitespace-nowrap shrink-0 cursor-pointer border",
                           chatMode === 'chat'
-                            ? "bg-white dark:bg-[#202c33] text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 shadow-[0_4px_12px_rgba(0,168,132,0.15)] scale-[1.02]"
-                            : "bg-transparent border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200 hover:bg-black/5 dark:hover:bg-white/5"
+                            ? "bg-white dark:bg-[#243242] text-emerald-700 dark:text-emerald-300 border-emerald-500/35 shadow-sm scale-[1.02]"
+                            : "bg-transparent border-transparent text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-[#243046]"
                         )}
                       >
-                        <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" className={cn("shrink-0 transition-transform duration-300", chatMode === 'chat' && "scale-110 text-emerald-500")}>
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" className="shrink-0 text-emerald-600 dark:text-emerald-400">
                           <path d="M12.004 2c-5.51 0-9.99 4.49-9.99 10 0 1.91.53 3.69 1.47 5.23L2.24 21.91c-.13.34-.04.73.23 1 .18.18.42.27.67.27.08 0 .17-.01.25-.03l4.89-1.25c1.47.8 3.12 1.25 4.88 1.25 5.51 0 9.99-4.49 9.99-10s-4.48-10-9.99-10zm.01 17.52c-1.63 0-3.17-.46-4.51-1.32-.15-.1-.34-.13-.51-.09l-3.08.79.82-3.08c.05-.18.01-.37-.1-.52-1.01-.1.44-2.48-1.51-4.09-1.51-1.61 0-3.15.46-4.51 1.32-.15.1-.34.13-.51.09l-3.08.79.82-3.08c.05-.18.01-.37-.1-.52-1.01-.1.44-2.48-1.51-4.09-1.51z" />
                         </svg>
                         <span>WhatsApp</span>
@@ -13231,13 +13279,13 @@ export default function ChatDashboard() {
                         }}
                         title="Anotação privada da equipe interna CRM e checklists (100% invisível ao cliente e sem acionar a IA)"
                         className={cn(
-                          "flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm whitespace-nowrap shrink-0 cursor-pointer",
+                          "flex items-center gap-1.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all active:scale-95 whitespace-nowrap shrink-0 cursor-pointer border",
                           chatMode === 'internal_note'
-                            ? "bg-gradient-to-r from-amber-500 via-amber-500 to-amber-600 text-white border border-amber-400/30 shadow-[0_4px_16px_rgba(245,158,11,0.3)] scale-[1.02]"
-                            : "bg-transparent border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200 hover:bg-black/5 dark:hover:bg-white/5"
+                            ? "bg-gradient-to-r from-amber-500 to-amber-600 text-white border-amber-300/50 shadow-md scale-[1.02]"
+                            : "bg-transparent border-transparent text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-[#243046]"
                         )}
                       >
-                        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className={cn("shrink-0 transition-transform duration-300", chatMode === 'internal_note' && "scale-110")}>
+                        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className={cn("shrink-0", chatMode === 'internal_note' ? "text-white" : "text-amber-600 dark:text-amber-400")}>
                           <path d="M12 20h9"></path>
                           <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
                         </svg>
@@ -13256,19 +13304,19 @@ export default function ChatDashboard() {
                         }}
                         title="Conversar com a IA neste atendimento (orientar rota, informar item esgotado, lançar pedido ou ensinar regra)"
                         className={cn(
-                          "flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm whitespace-nowrap shrink-0 cursor-pointer",
+                          "flex items-center gap-1.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all active:scale-95 whitespace-nowrap shrink-0 cursor-pointer border",
                           chatMode === 'ai_steering'
-                            ? "bg-gradient-to-r from-violet-600 to-indigo-600 text-white border border-violet-400/35 shadow-sm shadow-violet-500/25 scale-[1.02]"
-                            : "bg-transparent border-transparent text-violet-700 dark:text-violet-300 hover:text-violet-900 dark:hover:text-violet-100 hover:bg-violet-500/10 dark:hover:bg-violet-500/15"
+                            ? "bg-gradient-to-r from-violet-600 to-indigo-600 text-white border-violet-300/50 shadow-md scale-[1.02]"
+                            : "bg-violet-500/10 dark:bg-violet-500/20 border-violet-400/35 text-violet-800 dark:text-violet-100 hover:text-violet-950 dark:hover:text-white hover:bg-violet-500/20 dark:hover:bg-violet-500/30"
                         )}
                       >
                         {isCrmCopilotThinking ? (
-                          <Loader2 size={14} className={cn("shrink-0 animate-spin", chatMode === 'ai_steering' ? "text-white" : "text-violet-600 dark:text-violet-400")} />
+                          <Loader2 size={14} className={cn("shrink-0 animate-spin", chatMode === 'ai_steering' ? "text-white" : "text-violet-600 dark:text-violet-300")} />
                         ) : (
-                          <Bot size={14} className={cn("shrink-0 transition-transform duration-300", chatMode === 'ai_steering' ? "scale-110 text-white" : "text-violet-600 dark:text-violet-400")} />
+                          <Bot size={14} className={cn("shrink-0", chatMode === 'ai_steering' ? "text-white" : "text-violet-600 dark:text-violet-300")} />
                         )}
                         <span>Conversar com IA</span>
-                        <Sparkles size={11} className={cn("shrink-0 -ml-0.5", chatMode === 'ai_steering' ? "text-violet-200 animate-pulse" : "text-violet-500/80 dark:text-violet-400/80")} />
+                        <Sparkles size={11} className={cn("shrink-0 -ml-0.5", chatMode === 'ai_steering' ? "text-violet-100 animate-pulse" : "text-violet-600 dark:text-violet-300")} />
                       </button>
 
                       <button
@@ -13279,10 +13327,10 @@ export default function ChatDashboard() {
                         }}
                         title="Agendar envio de mensagem (escolher dia, hora ou Horário Comercial)"
                         className={cn(
-                          "flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all duration-300 active:scale-95 shadow-sm whitespace-nowrap shrink-0 cursor-pointer",
+                          "flex items-center gap-1.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all active:scale-95 whitespace-nowrap shrink-0 cursor-pointer border",
                           isScheduleMessageModalOpen
-                            ? "bg-emerald-500/20 text-[#00a884] dark:text-emerald-300 border border-[#00a884]/35 shadow-[0_4px_12px_rgba(0,168,132,0.15)] scale-[1.02]"
-                            : "bg-transparent border-transparent text-gray-500 dark:text-gray-400 hover:text-[#00a884] dark:hover:text-emerald-300 hover:bg-black/5 dark:hover:bg-white/5"
+                            ? "bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border-[#00a884]/40 shadow-sm scale-[1.02]"
+                            : "bg-transparent border-transparent text-slate-700 dark:text-slate-200 hover:text-emerald-700 dark:hover:text-emerald-300 hover:bg-white/70 dark:hover:bg-[#243046]"
                         )}
                       >
                         <CalendarClock size={14} className="shrink-0 text-[#00a884] dark:text-emerald-400" />
@@ -13333,50 +13381,6 @@ export default function ChatDashboard() {
                       : "flex-row items-end gap-3"
                   )}
                 >
-                  {chatMode !== 'chat' && noteAttachedPreview && (
-                    <div className={cn(
-                      "absolute bottom-full left-4 mb-3.5 p-2 backdrop-blur-md rounded-2xl border flex items-center gap-3 animate-in slide-in-from-bottom-2 duration-300 z-50 shadow-lg",
-                      chatMode === 'ai_steering'
-                        ? "bg-violet-500/15 border-violet-500/35"
-                        : "bg-amber-500/10 border-amber-500/25"
-                    )}>
-                      {noteAttachedType === 'image' && (
-                        <img src={noteAttachedPreview} className={cn("w-12 h-12 rounded-xl object-cover border shadow-sm", chatMode === 'ai_steering' ? "border-violet-500/30" : "border-amber-500/20")} />
-                      )}
-                      {noteAttachedType === 'video' && (
-                        <div className={cn("w-12 h-12 rounded-xl bg-black/25 flex items-center justify-center border", chatMode === 'ai_steering' ? "border-violet-500/30 text-violet-700 dark:text-violet-300" : "border-amber-500/20 text-amber-700 dark:text-amber-400")}>
-                          <Video size={16} />
-                        </div>
-                      )}
-                      {noteAttachedType === 'audio' && (
-                        <div className={cn("w-12 h-12 rounded-xl bg-black/25 flex items-center justify-center border", chatMode === 'ai_steering' ? "border-violet-500/30 text-violet-700 dark:text-violet-300" : "border-amber-500/20 text-amber-700 dark:text-amber-400")}>
-                          <Mic size={16} />
-                        </div>
-                      )}
-                      {noteAttachedType === 'document' && (
-                        <div className={cn("w-12 h-12 rounded-xl bg-black/25 flex items-center justify-center border", chatMode === 'ai_steering' ? "border-violet-500/30 text-violet-700 dark:text-violet-300" : "border-amber-500/20 text-amber-700 dark:text-amber-400")}>
-                          <FileText size={16} />
-                        </div>
-                      )}
-                      <div className={cn("flex flex-col text-[11px] pr-7", chatMode === 'ai_steering' ? "text-violet-950 dark:text-violet-100" : "text-amber-900 dark:text-amber-100")}>
-                        <span className="font-bold truncate max-w-[140px]">{noteAttachedFile?.name}</span>
-                        <span className="opacity-70 uppercase text-[9px] font-black tracking-wider mt-0.5">
-                          {chatMode === 'ai_steering' ? `${noteAttachedType} p/ IA` : noteAttachedType}
-                        </span>
-                      </div>
-                      <button 
-                        type="button"
-                        onClick={() => {
-                          setNoteAttachedFile(null);
-                          setNoteAttachedPreview(null);
-                          setNoteAttachedType(null);
-                        }}
-                        className="absolute -top-1.5 -right-1.5 bg-red-500 text-white p-1 rounded-full hover:bg-red-600 transition-colors shadow-md active:scale-90"
-                      >
-                        <X size={10} strokeWidth={3} />
-                      </button>
-                    </div>
-                  )}
 
 
 
@@ -13788,10 +13792,78 @@ export default function ChatDashboard() {
                         </div>
                       </div>
 
+                      {/* Barra Inline Integrada de Anexo & Mini-Player de Áudio na Anotação CRM */}
+                      {noteAttachedFile && (
+                        <div className="w-full rounded-2xl border border-amber-400/45 dark:border-amber-400/40 bg-amber-50/95 dark:bg-[#261f15] p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-sm animate-in fade-in duration-200">
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            {noteAttachedType === 'image' && noteAttachedPreview && noteAttachedPreview.startsWith('blob:') ? (
+                              <img
+                                src={noteAttachedPreview}
+                                alt="Anexo da nota"
+                                onClick={() => setFullscreenImage(noteAttachedPreview)}
+                                className="w-12 h-12 rounded-xl object-cover border border-amber-400/40 cursor-pointer shrink-0 hover:scale-105 transition-transform"
+                              />
+                            ) : (
+                              <div className="w-10 h-10 rounded-xl bg-amber-500/20 dark:bg-amber-500/25 border border-amber-400/35 flex items-center justify-center text-amber-800 dark:text-amber-200 shrink-0">
+                                {noteAttachedType === 'audio' ? <Mic size={17} /> : noteAttachedType === 'video' ? <Video size={17} /> : <FileText size={17} />}
+                              </div>
+                            )}
+                            <div className="flex flex-col min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-xs font-extrabold text-slate-900 dark:text-amber-50 truncate max-w-[220px]">
+                                  {noteAttachedFile.name}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full text-[9.5px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-900 dark:text-amber-200 border border-amber-500/30">
+                                  {formatAttachmentSizeLabel(noteAttachedFile.size)}
+                                </span>
+                              </div>
+                              {noteAttachedType === 'audio' && noteAttachedPreview && noteAttachedPreview.startsWith('blob:') ? (
+                                <audio
+                                  controls
+                                  preload="metadata"
+                                  src={noteAttachedPreview}
+                                  className="mt-1.5 h-8 w-full max-w-[320px] rounded-lg"
+                                />
+                              ) : (
+                                <span className="text-[10.5px] text-amber-800 dark:text-amber-200/90 font-semibold mt-0.5">
+                                  Pronto para anexar na anotação interna CRM
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                            {noteAttachedType === 'audio' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  clearNoteAttachment();
+                                  setTimeout(() => startCrmNoteVoiceRecording(), 40);
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold bg-white dark:bg-[#352b1d] hover:bg-amber-500 hover:text-white text-amber-900 dark:text-amber-100 border border-amber-400/40 transition-all active:scale-95 cursor-pointer flex items-center gap-1"
+                                title="Descartar e gravar novo áudio"
+                              >
+                                <RotateCcw size={12} />
+                                <span>Regravar</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={clearNoteAttachment}
+                              className="px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold bg-rose-500/15 hover:bg-rose-600 text-rose-700 dark:text-rose-200 hover:text-white border border-rose-500/30 transition-all active:scale-95 cursor-pointer flex items-center gap-1"
+                              title="Remover anexo"
+                            >
+                              <Trash2 size={12} />
+                              <span>Remover</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       {/* Corpo do Editor de Anotações Privadas CRM */}
                       <div className="relative flex-1 min-h-[45px] flex flex-col justify-start">
                         {notePreviewMode ? (
-                          <div className="w-full min-h-[45px] bg-transparent pb-1 overflow-y-auto max-h-[260px] select-text">
+                          <div className="w-full min-h-[45px] bg-transparent pb-1 overflow-y-auto max-h-[260px] select-text text-slate-900 dark:text-amber-50">
                             {renderMarkdownPreview(inputText)}
                           </div>
                         ) : (
@@ -13822,7 +13894,7 @@ export default function ChatDashboard() {
                                 }
                                 e.preventDefault();
                                 e.stopPropagation();
-                                if ((inputText.trim() || isTaskMode) && !isSendingRef.current) {
+                                if ((inputText.trim() || isTaskMode || noteAttachedFile) && !isSendingRef.current) {
                                   handleSendHuman(e as any);
                                 }
                               }
@@ -13835,9 +13907,7 @@ export default function ChatDashboard() {
                                     e.preventDefault();
                                     const file = items[i].getAsFile();
                                     if (file) {
-                                      setNoteAttachedFile(file);
-                                      setNoteAttachedType('image');
-                                      setNoteAttachedPreview(URL.createObjectURL(file));
+                                      attachFileToNoteOrSteering(file, 'image');
                                     }
                                     return;
                                   }
@@ -13868,7 +13938,7 @@ export default function ChatDashboard() {
                             }}
                             rows={2}
                             placeholder="Escreva uma anotação privada para a equipe interna, ata ou observação de CRM (100% invisível ao cliente)..."
-                            className="bg-transparent border-none outline-none w-full text-sm font-sans leading-relaxed resize-none p-0 pb-1 overflow-y-auto max-h-[260px] scrollbar-thin text-amber-950 dark:text-amber-100 placeholder:text-amber-700/50 dark:placeholder:text-amber-400/40"
+                            className="bg-transparent border-none outline-none w-full text-sm font-sans leading-relaxed resize-none p-0 pb-1 overflow-y-auto max-h-[260px] scrollbar-thin text-slate-900 dark:text-amber-50 placeholder:text-amber-800/65 dark:placeholder:text-amber-200/70"
                           />
                         )}
                       </div>
@@ -14233,7 +14303,7 @@ export default function ChatDashboard() {
                               "px-4 py-2 rounded-xl text-xs font-bold transition-all duration-300 flex items-center gap-2 shadow-md",
                               (inputText.trim() || isTaskMode || noteAttachedFile) && !isSendingMessage
                                 ? "bg-gradient-to-r from-amber-500 via-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white shadow-amber-500/25 hover:shadow-amber-500/40 hover:scale-105 active:scale-95 border border-amber-400/30 cursor-pointer"
-                                : "bg-gray-200/80 dark:bg-black/30 text-gray-400 dark:text-gray-600 cursor-not-allowed border border-transparent shadow-none"
+                                : "bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-300 cursor-not-allowed border border-slate-300/80 dark:border-slate-700 shadow-none"
                             )}
                           >
                             {isSendingMessage ? (
@@ -14255,10 +14325,10 @@ export default function ChatDashboard() {
                       </div>
                     </div>
                   ) : chatMode === 'ai_steering' ? (
-                    /* Workspace Dedicado: Conversar com IA neste Atendimento (Orientar Rota / Pedidos / RAG) */
-                    <div className="flex flex-1 flex-col items-stretch border transition-all duration-300 relative rounded-[26px] p-3.5 sm:p-4 gap-2.5 bg-gradient-to-b from-violet-50/95 via-indigo-50/85 to-violet-100/80 dark:from-[#1a1530]/92 dark:via-[#151326]/88 dark:to-[#1d1736]/92 border-violet-300/80 dark:border-violet-500/35 focus-within:border-violet-500 dark:focus-within:border-violet-400 focus-within:ring-4 focus-within:ring-violet-500/15 shadow-[0_8px_32px_rgba(124,58,237,0.10)] dark:shadow-[0_8px_32px_rgba(124,58,237,0.20)]">
+                    /* Workspace Dedicado: Conversar com IA neste Atendimento (Orientar Rota / Pedidos / RAG — Alto Contraste WCAG-AAA Light & Dark) */
+                    <div className="flex flex-1 flex-col items-stretch border transition-all duration-300 relative rounded-[26px] p-3.5 sm:p-4 gap-3 bg-gradient-to-b from-white via-violet-50/95 to-indigo-50/90 dark:bg-[#192231] dark:from-[#192231] dark:via-[#161f2e] dark:to-[#1d273a] border-violet-300 dark:border-violet-400/45 focus-within:border-violet-500 dark:focus-within:border-violet-400 focus-within:ring-4 focus-within:ring-violet-500/15 shadow-[0_10px_34px_rgba(124,58,237,0.12)] dark:shadow-[0_12px_38px_rgba(2,6,23,0.65)]">
                       {/* Cabeçalho Explicativo + Cliente Alvo */}
-                      <div className="w-full flex flex-col gap-1.5 border-b border-violet-500/15 dark:border-violet-400/20 pb-2.5 select-none">
+                      <div className="w-full flex flex-col gap-1.5 border-b border-violet-200 dark:border-slate-700/80 pb-2.5 select-none">
                         <div className="flex items-center justify-between flex-wrap gap-2">
                           <div className="flex items-center gap-2 flex-wrap min-w-0">
                             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 text-white text-[11px] font-extrabold tracking-wide shadow-sm">
@@ -14266,8 +14336,8 @@ export default function ChatDashboard() {
                               <span>🤖 Conversar com a IA neste Atendimento</span>
                             </span>
                             {activeChat && (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-violet-500/15 dark:bg-violet-400/15 text-violet-900 dark:text-violet-200 border border-violet-500/25 dark:border-violet-400/25 text-[10.5px] font-bold truncate max-w-[220px]">
-                                <User size={11} className="text-violet-600 dark:text-violet-300 shrink-0" />
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-violet-100 dark:bg-[#243046] text-violet-950 dark:text-white border border-violet-300 dark:border-violet-400/40 text-[10.5px] font-bold truncate max-w-[240px]">
+                                <User size={11} className="text-violet-700 dark:text-violet-300 shrink-0" />
                                 <span className="truncate">
                                   Cliente: {getContactDisplayName(activeChat.custom_name || activeChat.name, activeChat.push_name, activeChat.phone) || formatDisplayPhone(activeChat.phone) || 'Cliente'}
                                 </span>
@@ -14275,26 +14345,26 @@ export default function ChatDashboard() {
                             )}
                           </div>
 
-                          <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-bold text-violet-800 dark:text-violet-200 bg-white/80 dark:bg-white/10 px-2.5 py-0.5 rounded-full border border-violet-500/20 dark:border-violet-400/20">
+                          <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-bold text-violet-900 dark:text-slate-100 bg-white dark:bg-[#243046] px-2.5 py-0.5 rounded-full border border-violet-300/80 dark:border-violet-400/35">
                             <Sparkles size={10} className="text-violet-600 dark:text-violet-300" />
                             <span>Invisível ao cliente</span>
                           </span>
                         </div>
 
-                        <p className="text-[11.5px] leading-snug text-slate-700 dark:text-violet-200/90 font-medium">
-                          Dê uma instrução ou correção de rota — a IA acata na hora e continua o atendimento com o cliente.
+                        <p className="text-[11.5px] leading-snug text-slate-700 dark:text-slate-100 font-medium">
+                          Dê uma instrução por texto, áudio ou print — a IA acata na hora e continua o atendimento com o cliente.
                         </p>
                       </div>
 
                       {/* Indicador de Processamento em Tempo Real */}
                       {isCrmCopilotThinking && (
-                        <div className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-violet-600/10 dark:bg-violet-500/20 border border-violet-500/30 text-[11.5px] font-bold text-violet-800 dark:text-violet-200 animate-in fade-in duration-200 select-none">
-                          <Loader2 size={14} className="animate-spin text-violet-600 dark:text-violet-300 shrink-0" />
-                          <span>A IA está aplicando sua orientação neste atendimento e atualizando o cliente...</span>
+                        <div className="flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-violet-100 dark:bg-violet-500/25 border border-violet-400/45 text-[11.5px] font-bold text-violet-950 dark:text-white animate-in fade-in duration-200 select-none">
+                          <Loader2 size={14} className="animate-spin text-violet-700 dark:text-violet-200 shrink-0" />
+                          <span>A IA está transcrevendo e aplicando sua orientação neste atendimento...</span>
                         </div>
                       )}
 
-                      {/* Chips de Ações Rápidas para Orientar a IA */}
+                      {/* Chips de Ações Rápidas de Alto Contraste para Orientar a IA */}
                       <div className="flex items-center gap-1.5 overflow-x-auto sm:flex-wrap scrollbar-hide py-0.5 select-none">
                         <button
                           type="button"
@@ -14310,7 +14380,7 @@ export default function ChatDashboard() {
                               }
                             }, 20);
                           }}
-                          className="px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold bg-white/90 dark:bg-white/[0.08] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-500 dark:hover:text-white text-violet-900 dark:text-violet-100 border border-violet-500/25 dark:border-violet-400/25 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                          className="px-3 py-1.5 rounded-xl text-[10.5px] font-bold bg-white dark:bg-[#243046] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 border border-violet-300/80 dark:border-violet-400/40 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
                         >
                           🎯 Corrigir Rota c/ Cliente
                         </button>
@@ -14327,7 +14397,7 @@ export default function ChatDashboard() {
                               }
                             }, 20);
                           }}
-                          className="px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold bg-white/90 dark:bg-white/[0.08] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-500 dark:hover:text-white text-violet-900 dark:text-violet-100 border border-violet-500/25 dark:border-violet-400/25 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                          className="px-3 py-1.5 rounded-xl text-[10.5px] font-bold bg-white dark:bg-[#243046] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 border border-violet-300/80 dark:border-violet-400/40 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
                         >
                           🧾 Lançar Pedido da Conversa
                         </button>
@@ -14344,7 +14414,7 @@ export default function ChatDashboard() {
                               }
                             }, 20);
                           }}
-                          className="px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold bg-white/90 dark:bg-white/[0.08] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-500 dark:hover:text-white text-violet-900 dark:text-violet-100 border border-violet-500/25 dark:border-violet-400/25 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                          className="px-3 py-1.5 rounded-xl text-[10.5px] font-bold bg-white dark:bg-[#243046] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 border border-violet-300/80 dark:border-violet-400/40 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
                         >
                           ▶️ Retomar Atendimento
                         </button>
@@ -14361,14 +14431,91 @@ export default function ChatDashboard() {
                               }
                             }, 20);
                           }}
-                          className="px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold bg-white/90 dark:bg-white/[0.08] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-500 dark:hover:text-white text-violet-900 dark:text-violet-100 border border-violet-500/25 dark:border-violet-400/25 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                          className="px-3 py-1.5 rounded-xl text-[10.5px] font-bold bg-white dark:bg-[#243046] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 border border-violet-300/80 dark:border-violet-400/40 shadow-sm transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
                         >
                           🧠 Ensinar Regra p/ Loja (RAG)
                         </button>
                       </div>
 
-                      {/* Campo Multimodal de Conversa com a IA */}
-                      <div className="relative flex-1 min-h-[46px] flex flex-col justify-start">
+                      {/* Barra Integrada de Anexo & Mini-Player de Áudio Reproduzível (100% Inline, sem cobrir abas!) */}
+                      {noteAttachedFile && (
+                        <div className="w-full rounded-2xl border border-violet-300 dark:border-violet-400/45 bg-violet-100/85 dark:bg-[#243046] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm animate-in fade-in duration-200">
+                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                            {noteAttachedType === 'image' && noteAttachedPreview && noteAttachedPreview.startsWith('blob:') ? (
+                              <img
+                                src={noteAttachedPreview}
+                                alt="Print anexado para a IA"
+                                onClick={() => setFullscreenImage(noteAttachedPreview)}
+                                className="w-14 h-14 rounded-xl object-cover border border-violet-400/45 cursor-pointer shrink-0 hover:scale-105 transition-transform shadow-sm"
+                              />
+                            ) : (
+                              <div className="w-11 h-11 rounded-xl bg-violet-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+                                {noteAttachedType === 'audio' ? <Mic size={18} /> : noteAttachedType === 'video' ? <Video size={18} /> : <FileText size={18} />}
+                              </div>
+                            )}
+
+                            <div className="flex flex-col min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate max-w-[240px]">
+                                  {noteAttachedFile.name}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full text-[9.5px] font-black uppercase tracking-wider bg-white/90 dark:bg-[#192231] text-violet-900 dark:text-violet-200 border border-violet-300 dark:border-violet-400/35">
+                                  {formatAttachmentSizeLabel(noteAttachedFile.size)}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full text-[9.5px] font-black uppercase tracking-wider bg-emerald-500/15 dark:bg-emerald-500/25 text-emerald-800 dark:text-emerald-200 border border-emerald-500/30">
+                                  {noteAttachedType === 'audio'
+                                    ? '🎤 Áudio pronto p/ IA ouvir'
+                                    : noteAttachedType === 'image'
+                                      ? '🖼️ Visão IA pronta'
+                                      : '📎 Anexo p/ IA'}
+                                </span>
+                              </div>
+
+                              {noteAttachedType === 'audio' && noteAttachedPreview && noteAttachedPreview.startsWith('blob:') ? (
+                                <audio
+                                  controls
+                                  preload="metadata"
+                                  src={noteAttachedPreview}
+                                  className="mt-2 h-8 w-full max-w-[360px] rounded-lg"
+                                />
+                              ) : (
+                                <span className="text-[11px] text-slate-700 dark:text-slate-200 font-medium mt-0.5">
+                                  Clique em &quot;Orientar IA&quot; para enviar {noteAttachedType === 'image' ? 'a imagem' : 'o anexo'} junto com sua instrução.
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                            {noteAttachedType === 'audio' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  clearNoteAttachment();
+                                  setTimeout(() => startCrmNoteVoiceRecording(), 40);
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-white dark:bg-[#192231] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 border border-violet-300 dark:border-violet-400/40 transition-all active:scale-95 cursor-pointer flex items-center gap-1"
+                                title="Descartar e regravar instrução de voz"
+                              >
+                                <RotateCcw size={12} />
+                                <span>Regravar</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={clearNoteAttachment}
+                              className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-rose-500/15 hover:bg-rose-600 text-rose-700 dark:text-rose-200 hover:text-white border border-rose-500/35 transition-all active:scale-95 cursor-pointer flex items-center gap-1"
+                              title="Remover mídia anexada"
+                            >
+                              <Trash2 size={12} />
+                              <span>Remover</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Campo Multimodal de Conversa com a IA com Superfície Interna Nítida */}
+                      <div className="relative flex-1 min-h-[54px] flex flex-col justify-start rounded-2xl bg-white/95 dark:bg-[#0f1724] border border-violet-200 dark:border-slate-600/80 px-3.5 py-2.5 focus-within:border-violet-500 dark:focus-within:border-violet-400 transition-colors">
                         <textarea
                           ref={textareaRef}
                           value={inputText}
@@ -14412,9 +14559,7 @@ export default function ChatDashboard() {
                                   e.preventDefault();
                                   const file = items[i].getAsFile();
                                   if (file) {
-                                    setNoteAttachedFile(file);
-                                    setNoteAttachedType('image');
-                                    setNoteAttachedPreview(URL.createObjectURL(file));
+                                    attachFileToNoteOrSteering(file, 'image');
                                   }
                                   return;
                                 }
@@ -14423,17 +14568,17 @@ export default function ChatDashboard() {
                           }}
                           rows={2}
                           placeholder="Ex: 'Não temos arroz com brócolis nem purê hoje, explique ao cliente que acabou há pouco e ofereça outra opção' (Enter para orientar, Ctrl+V para print/imagem)..."
-                          className="bg-transparent border-none outline-none w-full text-sm font-sans leading-relaxed resize-none p-0 pb-1 overflow-y-auto max-h-[220px] scrollbar-thin text-slate-900 dark:text-violet-50 placeholder:text-slate-500/80 dark:placeholder:text-violet-300/50"
+                          className="bg-transparent border-none outline-none w-full text-sm font-sans leading-relaxed resize-none p-0 overflow-y-auto max-h-[220px] scrollbar-thin text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-300/80"
                         />
                       </div>
 
                       {/* Barra Inferior de Anexos, Áudio IA e Envio */}
-                      <div className="w-full flex items-center justify-between border-t border-violet-500/15 dark:border-violet-400/20 pt-2.5 gap-2 flex-wrap sm:flex-nowrap select-none">
+                      <div className="w-full flex items-center justify-between border-t border-violet-200 dark:border-slate-700/80 pt-2.5 gap-2 flex-wrap sm:flex-nowrap select-none">
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
                             onClick={() => fileInputRef.current?.click()}
-                            className="px-2.5 py-1.5 rounded-xl border border-violet-500/25 dark:border-violet-400/25 bg-white/80 dark:bg-white/[0.06] hover:bg-violet-500/15 text-violet-800 dark:text-violet-200 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 text-[11px] font-bold cursor-pointer"
+                            className="px-3 py-1.5 rounded-xl border border-violet-300 dark:border-violet-400/40 bg-white dark:bg-[#243046] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 text-[11px] font-bold cursor-pointer shadow-xs"
                             title="Anexar print, imagem ou documento para a IA analisar"
                           >
                             <Paperclip size={15} />
@@ -14451,13 +14596,13 @@ export default function ChatDashboard() {
 
                         <div className="flex items-center gap-2 shrink-0 ml-auto">
                           {isRecordingCrmNoteAudio ? (
-                            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-600 dark:text-rose-300 text-xs font-bold animate-pulse">
-                              <span className="w-2 h-2 rounded-full bg-rose-500" />
-                              <span>{formatAudioTime(crmNoteRecordingSeconds)}</span>
+                            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/90 border border-rose-300 dark:border-rose-400/50 text-rose-700 dark:text-rose-100 text-xs font-bold shadow-sm">
+                              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping" />
+                              <span className="font-mono">{formatAudioTime(crmNoteRecordingSeconds)}</span>
                               <button
                                 type="button"
                                 onClick={() => stopCrmNoteVoiceRecording(true)}
-                                className="p-1 rounded-lg hover:bg-rose-500/20 text-rose-500 cursor-pointer"
+                                className="p-1 rounded-lg hover:bg-rose-500/20 text-rose-600 dark:text-rose-200 cursor-pointer"
                                 title="Cancelar gravação"
                               >
                                 <Trash2 size={13} />
@@ -14465,25 +14610,25 @@ export default function ChatDashboard() {
                               <button
                                 type="button"
                                 onClick={() => stopCrmNoteVoiceRecording(false)}
-                                className="px-2 py-0.5 rounded-lg bg-rose-600 text-white text-[10px] font-extrabold hover:bg-rose-700 cursor-pointer"
-                                title="Concluir gravação de áudio para orientar a IA"
+                                className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[10.5px] font-extrabold hover:bg-rose-700 cursor-pointer shadow-xs"
+                                title="Concluir gravação de áudio para ouvir ou orientar a IA"
                               >
-                                Anexar Áudio
+                                Concluir Áudio
                               </button>
                             </div>
                           ) : (
                             <button
                               type="button"
                               onClick={startCrmNoteVoiceRecording}
-                              className="px-2.5 py-1.5 rounded-xl border border-violet-500/30 dark:border-violet-400/30 bg-violet-500/10 hover:bg-violet-500/20 text-violet-800 dark:text-violet-200 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 text-[11px] font-bold cursor-pointer"
+                              className="px-3 py-1.5 rounded-xl border border-violet-300 dark:border-violet-400/40 bg-white dark:bg-[#243046] hover:bg-violet-600 hover:text-white dark:hover:bg-violet-600 dark:hover:text-white text-slate-800 dark:text-slate-100 transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 text-[11px] font-bold cursor-pointer shadow-xs"
                               title="Gravar instrução por voz para orientar a IA neste atendimento"
                             >
-                              <Mic size={15} />
+                              <Mic size={15} className="text-violet-600 dark:text-violet-300" />
                               <span>Áudio IA</span>
                             </button>
                           )}
 
-                          <span className="hidden lg:inline text-[10px] text-violet-700/70 dark:text-violet-300/60 font-medium">
+                          <span className="hidden lg:inline text-[10.5px] text-slate-600 dark:text-slate-300 font-semibold">
                             Enter p/ enviar
                           </span>
 
@@ -14493,8 +14638,8 @@ export default function ChatDashboard() {
                             className={cn(
                               "px-4 py-2 rounded-xl text-xs font-bold transition-all duration-300 flex items-center gap-2 shadow-md",
                               (inputText.trim() || noteAttachedFile) && !isSendingMessage && !isCrmCopilotThinking
-                                ? "bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white shadow-violet-500/25 hover:shadow-violet-500/40 hover:scale-105 active:scale-95 border border-violet-400/35 cursor-pointer"
-                                : "bg-gray-200/80 dark:bg-black/30 text-gray-400 dark:text-gray-500 cursor-not-allowed border border-transparent shadow-none"
+                                ? "bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white shadow-violet-500/30 hover:shadow-violet-500/45 hover:scale-105 active:scale-95 border border-violet-400/45 cursor-pointer"
+                                : "bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-300 cursor-not-allowed border border-slate-300/80 dark:border-slate-700 shadow-none"
                             )}
                           >
                             {isSendingMessage || isCrmCopilotThinking ? (
@@ -15746,9 +15891,9 @@ export default function ChatDashboard() {
                       onChange={(e) => setEditNoteAssignedTo(e.target.value || null)}
                       className="w-full p-3.5 pl-10 bg-white/70 dark:bg-[#202c33]/70 backdrop-blur-md border border-gray-200 dark:border-white/10 rounded-2xl text-sm outline-none focus:ring-2 focus:ring-amber-500/30 text-gray-800 dark:text-gray-100 appearance-none shadow-sm transition-all font-bold"
                     >
-                      <option value="" className="text-gray-500">Nenhum operador atribuído</option>
+                      <option value="" className="bg-white dark:bg-[#192231] text-slate-600 dark:text-slate-300">Nenhum operador atribuído</option>
                       {agents.map(agent => (
-                        <option key={agent.id} value={agent.id} className="text-gray-800 dark:text-gray-200 font-bold">
+                        <option key={agent.id} value={agent.id} className="bg-white dark:bg-[#192231] text-slate-900 dark:text-slate-100 font-bold">
                           {agent.full_name || agent.email}
                         </option>
                       ))}

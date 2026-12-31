@@ -3,10 +3,20 @@ import { useChatStore } from '../../store/chatStore';
 import { supabase } from '../../services/supabase';
 import { 
   History, Search, ShieldAlert, X, ChevronDown, ChevronRight, 
-  RefreshCw, Undo2, Database, KeyRound, AlertTriangle
+  RefreshCw, Undo2, Database, KeyRound, AlertTriangle, ShieldCheck,
+  Lock, Globe, Monitor, ArrowRight, UserCheck
 } from 'lucide-react';
 import { cn } from '../ChatDashboard';
 import { format } from 'date-fns';
+import {
+  RBAC_UPDATED_EVENT,
+  fetchTenantSecurityAuditLogs,
+  readActiveRbacSession,
+  redactSecuritySnapshotJs,
+  type ActiveRbacSession,
+  type TenantSecurityAuditLogRecord,
+} from '../../services/rbacService';
+import { hasModulePermission } from '../../utils/rbacEngine.mjs';
 
 interface OperationLog {
   id: string;
@@ -33,7 +43,9 @@ const TABLE_LABELS_PT_BR: Record<string, string> = {
   hr_timeclock_configs: 'Integração de Ponto (RH)',
   hr_monthly_schedules: 'Escalas Mensais (RH)',
   cargos: 'Cargos (RH)',
-  tenant_users: 'Usuários & Acessos',
+  rbac_profiles: 'Perfis de Acesso (RBAC)',
+  tenant_users: 'Usuários & Acessos (RBAC)',
+  tenant_security_audit_logs: 'Auditoria de Segurança & Sessões',
   contacts: 'Contatos',
   bots: 'Robôs',
   automations: 'Automações',
@@ -598,12 +610,102 @@ function describeWorkforceSlotLog(
   return `Posição "${slotLabel}" editada`;
 }
 
+type AuditCenterTab = 'security' | 'operations';
+type SecurityCategoryFilter =
+  | 'all'
+  | 'logins_google'
+  | 'users_profiles'
+  | 'route_blocks'
+  | 'sensitive_access';
+
+function redactAnySnapshotDeep(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) {
+    return value.map((item) => redactAnySnapshotDeep(item));
+  }
+  if (typeof value === 'object') {
+    const topRedacted = redactSecuritySnapshotJs(value as Record<string, unknown>) || {};
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(topRedacted)) {
+      out[k] = v && typeof v === 'object' ? redactAnySnapshotDeep(v) : v;
+    }
+    return out;
+  }
+  return value;
+}
+
+function summarizeUserAgentPtBr(uaRaw: string | null | undefined): string {
+  const ua = String(uaRaw || '').trim();
+  if (!ua) return 'Dispositivo não informado';
+
+  let browser = 'Navegador';
+  if (/Edg\//i.test(ua)) browser = 'Edge';
+  else if (/OPR\/|Opera/i.test(ua)) browser = 'Opera';
+  else if (/Chrome\//i.test(ua) && !/Chromium/i.test(ua)) browser = 'Chrome';
+  else if (/Firefox\//i.test(ua)) browser = 'Firefox';
+  else if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) browser = 'Safari';
+
+  let os = '';
+  if (/iPhone|iPad|iPod/i.test(ua)) os = 'iOS';
+  else if (/Android/i.test(ua)) os = 'Android';
+  else if (/Windows/i.test(ua)) os = 'Windows';
+  else if (/Mac OS X|Macintosh/i.test(ua)) os = 'macOS';
+  else if (/Linux/i.test(ua)) os = 'Linux';
+
+  return os ? `${browser} • ${os}` : browser;
+}
+
+function formatAuthMethodBadgePtBr(method: string | null | undefined): {
+  label: string;
+  className: string;
+} {
+  const norm = String(method || '').trim().toLowerCase();
+  if (norm === 'google') {
+    return {
+      label: 'Google OAuth',
+      className: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/25'
+    };
+  }
+  if (norm === 'password') {
+    return {
+      label: 'E-mail & Senha',
+      className: 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/25'
+    };
+  }
+  if (norm === 'face_id') {
+    return {
+      label: 'Face ID',
+      className: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25'
+    };
+  }
+  if (norm === 'workspace_switch') {
+    return {
+      label: 'Troca de Empresa',
+      className: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/25'
+    };
+  }
+  return {
+    label: 'Sessão RBAC',
+    className: 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border-indigo-500/25'
+  };
+}
+
 export default function OperationLogs() {
+  const [activeTab, setActiveTab] = useState<AuditCenterTab>('security');
+  const [securityCategory, setSecurityCategory] = useState<SecurityCategoryFilter>('all');
+  const [securityLogs, setSecurityLogs] = useState<TenantSecurityAuditLogRecord[]>([]);
+  const [loadingSecurity, setLoadingSecurity] = useState(true);
+  const [expandedSecurityRow, setExpandedSecurityRow] = useState<string | null>(null);
+
   const [logs, setLogs] = useState<OperationLog[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
-  
+
+  const [rbacSession, setRbacSession] = useState<ActiveRbacSession | null>(() =>
+    readActiveRbacSession()
+  );
+
   // Undo Modal States
   const [undoLog, setUndoLog] = useState<OperationLog | null>(null);
   const [undoPassword, setUndoPassword] = useState('');
@@ -611,6 +713,37 @@ export default function OperationLogs() {
   const [undoError, setUndoError] = useState('');
 
   const tenantId = localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
+
+  const canUndoOperations = Boolean(
+    rbacSession?.isMasterAdmin ||
+      rbacSession?.isCompanyOwner ||
+      hasModulePermission(rbacSession?.permissions, 'audit_logs', 'delete_manage')
+  );
+
+  const canViewSensitivePayloads = Boolean(
+    rbacSession?.isMasterAdmin ||
+      rbacSession?.isCompanyOwner ||
+      hasModulePermission(rbacSession?.permissions, 'audit_logs', 'export_sensitive')
+  );
+
+  useEffect(() => {
+    const syncRbac = () => setRbacSession(readActiveRbacSession());
+    window.addEventListener(RBAC_UPDATED_EVENT, syncRbac);
+    return () => window.removeEventListener(RBAC_UPDATED_EVENT, syncRbac);
+  }, []);
+
+  const fetchSecurityLogs = async () => {
+    if (!tenantId) return;
+    setLoadingSecurity(true);
+    try {
+      const items = await fetchTenantSecurityAuditLogs(tenantId, { limit: 200 });
+      setSecurityLogs(items);
+    } catch (err) {
+      console.error('Falha ao carregar auditoria de segurança:', err);
+    } finally {
+      setLoadingSecurity(false);
+    }
+  };
 
   const fetchLogs = async () => {
     if (!tenantId) return;
@@ -628,7 +761,13 @@ export default function OperationLogs() {
     setLoading(false);
   };
 
+  const refreshActiveTab = () => {
+    fetchSecurityLogs();
+    fetchLogs();
+  };
+
   useEffect(() => {
+    fetchSecurityLogs();
     fetchLogs();
   }, [tenantId]);
 
@@ -686,9 +825,20 @@ export default function OperationLogs() {
       }
       if (table === 'tenant_users') {
         const name = after.full_name || before.full_name || after.name || before.name || after.email || before.email || 'Desconhecido';
+        if (after._audit_summary) return String(after._audit_summary);
         if (action === 'INSERT') return `Cadastrou acesso de usuário "${name}"`;
-        if (action === 'UPDATE') return `Editou acesso de usuário "${name}"`;
+        if (action === 'UPDATE') return `Editou acesso e permissões do usuário "${name}"`;
         if (action === 'DELETE') return `Removeu acesso de usuário "${name}"`;
+      }
+      if (table === 'rbac_profiles') {
+        const profileName = after.name || before.name || 'Perfil RBAC';
+        if (after._audit_summary) return String(after._audit_summary);
+        if (action === 'INSERT') return `Criou o perfil de acesso RBAC "${profileName}"`;
+        if (action === 'UPDATE') return `Atualizou a matriz de permissões do perfil "${profileName}"`;
+        if (action === 'DELETE') return `Excluiu o perfil personalizado "${profileName}"`;
+      }
+      if (table === 'tenant_security_audit_logs') {
+        return String(after.summary_pt_br || before.summary_pt_br || 'Registrou evento de auditoria de segurança');
       }
       if (table === 'cargos') {
         const name = after.name || before.name || 'Desconhecido';
@@ -821,41 +971,157 @@ export default function OperationLogs() {
     );
   });
 
+  const filteredSecurityLogs = securityLogs.filter((item) => {
+    if (securityCategory === 'logins_google') {
+      const isAuth =
+        item.eventCategory === 'auth' ||
+        item.eventCategory === 'session' ||
+        item.eventCategory === 'workspace_switch';
+      if (!isAuth) return false;
+    } else if (securityCategory === 'users_profiles') {
+      const isUserOrProfile =
+        item.eventCategory === 'user_lifecycle' ||
+        item.eventCategory === 'rbac_profile' ||
+        item.eventCategory === 'permission_change';
+      if (!isUserOrProfile) return false;
+    } else if (securityCategory === 'route_blocks') {
+      const isBlock =
+        item.eventAction === 'route_access_denied' ||
+        item.eventAction === 'login_google_blocked' ||
+        item.eventAction === 'login_blocked_inactive' ||
+        item.severity === 'warning' ||
+        item.severity === 'critical';
+      if (!isBlock) return false;
+    } else if (securityCategory === 'sensitive_access') {
+      const isSens =
+        item.eventCategory === 'sensitive_access' || item.eventCategory === 'operation_undo';
+      if (!isSens) return false;
+    }
+
+    if (!normalizedSearch) return true;
+    const haystack = [
+      item.summaryPtBr,
+      item.actorName,
+      item.actorEmail,
+      item.actorProfileName,
+      item.targetLabel,
+      item.eventAction,
+      item.routePath,
+      item.routeActivityPtBr,
+      item.authMethod
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(normalizedSearch);
+  });
+
+  const getSeverityBadge = (severity: TenantSecurityAuditLogRecord['severity']) => {
+    if (severity === 'critical') {
+      return {
+        label: 'Crítico',
+        className: 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30'
+      };
+    }
+    if (severity === 'warning') {
+      return {
+        label: 'Atenção',
+        className: 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30'
+      };
+    }
+    return {
+      label: 'Info',
+      className: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+    };
+  };
+
+  const isCurrentTabLoading = activeTab === 'security' ? loadingSecurity : loading;
+
   return (
     <div className="flex-1 flex flex-col h-full bg-[#f0f2f5] dark:bg-[#111b21] overflow-hidden">
       
       {/* Header Premium */}
-      <div className="bg-white/50 dark:bg-[#202c33]/80 backdrop-blur-xl flex flex-col md:flex-row md:items-center justify-between px-6 py-4 md:py-0 md:h-20 border-b border-[#d1d7db] dark:border-[#222d34] flex-shrink-0 z-10 shadow-sm relative gap-4">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white shadow-lg shadow-indigo-500/20 flex-shrink-0">
-            <ShieldAlert size={20} />
+      <div className="bg-white/60 dark:bg-[#202c33]/85 backdrop-blur-xl flex flex-col justify-between px-6 py-4 border-b border-[#d1d7db] dark:border-[#222d34] flex-shrink-0 z-10 shadow-sm relative gap-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white shadow-lg shadow-indigo-500/20 flex-shrink-0">
+              <ShieldAlert size={20} />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold text-gray-800 dark:text-gray-100 leading-none">
+                Central de Auditoria, Acessos & Logs
+              </h1>
+              <p className="text-xs text-gray-500 dark:text-[#aebac1] mt-1">
+                Rastreabilidade completa de logins, Google OAuth, perfis RBAC, bloqueios de rota e alterações no banco.
+              </p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-lg font-bold text-gray-800 dark:text-gray-100 leading-none">
-              Log de Operações
-            </h1>
-            <p className="text-xs text-gray-500 dark:text-[#aebac1] mt-1">
-              Auditoria em tempo real de alterações no sistema.
-            </p>
+
+          <div className="flex items-center gap-2 w-full md:w-auto">
+            <div className="relative flex-1 md:flex-initial">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 dark:text-[#54656f] focus:text-indigo-500 transition-colors" size={16} />
+              <input 
+                type="text" 
+                placeholder={
+                  activeTab === 'security'
+                    ? 'Buscar usuário, rota, login, perfil...'
+                    : 'Buscar ação, tabela, registro...'
+                }
+                value={searchTerm}
+                onChange={e => setSearchTerm(e.target.value)}
+                className="w-full md:w-72 bg-white dark:bg-[#2a3942] border border-gray-200 dark:border-[#304046] rounded-xl pl-9 pr-4 py-2 text-sm outline-none focus:ring-2 focus:ring-indigo-500/50 focus:border-transparent dark:text-[#d1d7db] placeholder:text-gray-400 dark:placeholder:text-[#54656f] transition-all"
+              />
+            </div>
+            <button 
+              onClick={refreshActiveTab}
+              title="Atualizar logs"
+              className="p-2 bg-white dark:bg-[#2a3942] border border-gray-200 dark:border-[#304046] rounded-xl hover:bg-gray-50 dark:hover:bg-[#304046] transition-colors text-gray-600 dark:text-[#aebac1] flex-shrink-0"
+            >
+              <RefreshCw size={18} className={cn(isCurrentTabLoading && "animate-spin")} />
+            </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 w-full md:w-auto">
-          <div className="relative flex-1 md:flex-initial">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 dark:text-[#54656f] focus:text-indigo-500 transition-colors" size={16} />
-            <input 
-              type="text" 
-              placeholder="Buscar ação, tabela..."
-              value={searchTerm}
-              onChange={e => setSearchTerm(e.target.value)}
-              className="w-full md:w-64 bg-white dark:bg-[#2a3942] border border-gray-200 dark:border-[#304046] rounded-xl pl-9 pr-4 py-2 text-sm outline-none focus:ring-2 focus:ring-indigo-500/50 focus:border-transparent dark:text-[#d1d7db] placeholder:text-gray-400 dark:placeholder:text-[#54656f] transition-all"
-            />
-          </div>
-          <button 
-            onClick={fetchLogs}
-            className="p-2 bg-white dark:bg-[#2a3942] border border-gray-200 dark:border-[#304046] rounded-xl hover:bg-gray-50 dark:hover:bg-[#304046] transition-colors text-gray-600 dark:text-[#aebac1] flex-shrink-0"
+        {/* 2 Abas Superiores da Central Unificada */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('security')}
+            className={cn(
+              "px-4 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 transition-all border",
+              activeTab === 'security'
+                ? "bg-indigo-600 text-white border-indigo-600 shadow-md shadow-indigo-500/20"
+                : "bg-white dark:bg-[#111b21]/70 text-gray-600 dark:text-[#aebac1] border-gray-200 dark:border-[#304046] hover:bg-gray-50 dark:hover:bg-[#2a3942]"
+            )}
           >
-            <RefreshCw size={18} className={cn(loading && "animate-spin")} />
+            <ShieldCheck size={16} />
+            <span>🔐 Auditoria de Usuários, Logins & Sessões</span>
+            <span className={cn(
+              "px-2 py-0.5 rounded-full text-[10px] font-extrabold",
+              activeTab === 'security' ? "bg-white/20 text-white" : "bg-indigo-500/10 text-indigo-600 dark:text-indigo-400"
+            )}>
+              {securityLogs.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('operations')}
+            className={cn(
+              "px-4 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 transition-all border",
+              activeTab === 'operations'
+                ? "bg-indigo-600 text-white border-indigo-600 shadow-md shadow-indigo-500/20"
+                : "bg-white dark:bg-[#111b21]/70 text-gray-600 dark:text-[#aebac1] border-gray-200 dark:border-[#304046] hover:bg-gray-50 dark:hover:bg-[#2a3942]"
+            )}
+          >
+            <Database size={16} />
+            <span>📋 Log Geral de Operações do Banco</span>
+            <span className={cn(
+              "px-2 py-0.5 rounded-full text-[10px] font-extrabold",
+              activeTab === 'operations' ? "bg-white/20 text-white" : "bg-slate-500/10 text-slate-600 dark:text-slate-300"
+            )}>
+              {logs.length}
+            </span>
           </button>
         </div>
       </div>
@@ -864,7 +1130,218 @@ export default function OperationLogs() {
       <div className="flex-1 overflow-y-auto p-4 sm:p-8 relative">
         <div className="max-w-6xl mx-auto space-y-4">
           
-          {loading ? (
+          {activeTab === 'security' ? (
+            <>
+              {/* Filtros de Categoria de Segurança */}
+              <div className="flex flex-wrap items-center gap-2">
+                {(
+                  [
+                    { id: 'all', label: 'Todos' },
+                    { id: 'logins_google', label: 'Logins & Google' },
+                    { id: 'users_profiles', label: 'Usuários & Perfis' },
+                    { id: 'route_blocks', label: 'Bloqueios de Rota' },
+                    { id: 'sensitive_access', label: 'Acessos Sensíveis' },
+                  ] as const
+                ).map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setSecurityCategory(cat.id)}
+                    className={cn(
+                      "px-3.5 py-1.5 rounded-xl text-xs font-bold border transition-all",
+                      securityCategory === cat.id
+                        ? "bg-indigo-500/15 border-indigo-500/40 text-indigo-700 dark:text-indigo-300"
+                        : "bg-white dark:bg-[#202c33] border-gray-200 dark:border-[#304046] text-gray-600 dark:text-[#aebac1] hover:bg-gray-50 dark:hover:bg-[#2a3942]"
+                    )}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+
+              {loadingSecurity ? (
+                <div className="flex justify-center items-center h-64">
+                  <RefreshCw className="animate-spin text-indigo-500" size={32} />
+                </div>
+              ) : filteredSecurityLogs.length === 0 ? (
+                <div className="flex flex-col items-center justify-center h-64 bg-white/50 dark:bg-[#202c33]/50 rounded-3xl border border-dashed border-gray-300 dark:border-[#304046]">
+                  <ShieldCheck className="text-gray-400 dark:text-[#54656f] mb-4 opacity-50" size={48} />
+                  <p className="text-gray-500 dark:text-[#aebac1] font-medium">
+                    Nenhum evento de segurança encontrado para este filtro.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredSecurityLogs.map((ev) => {
+                    const isExpanded = expandedSecurityRow === ev.id;
+                    const sevBadge = getSeverityBadge(ev.severity);
+                    const methodBadge = formatAuthMethodBadgePtBr(ev.authMethod);
+                    const hasDetails =
+                      ev.changedFields.length > 0 ||
+                      Boolean(ev.beforeSnapshot) ||
+                      Boolean(ev.afterSnapshot);
+
+                    return (
+                      <div
+                        key={ev.id}
+                        className={cn(
+                          "bg-white dark:bg-[#202c33] rounded-2xl border border-gray-100 dark:border-[#222d34] shadow-sm overflow-hidden transition-all",
+                          isExpanded && "ring-1 ring-indigo-500/40"
+                        )}
+                      >
+                        <div
+                          onClick={() =>
+                            hasDetails && setExpandedSecurityRow(isExpanded ? null : ev.id)
+                          }
+                          className={cn(
+                            "p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 transition-colors",
+                            hasDetails && "cursor-pointer hover:bg-gray-50/70 dark:hover:bg-[#2a3942]/40"
+                          )}
+                        >
+                          <div className="space-y-2 min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={cn(
+                                  "px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider border",
+                                  sevBadge.className
+                                )}
+                              >
+                                {sevBadge.label}
+                              </span>
+                              <span
+                                className={cn(
+                                  "px-2.5 py-0.5 rounded-lg text-[11px] font-bold border inline-flex items-center gap-1",
+                                  methodBadge.className
+                                )}
+                              >
+                                <Globe size={11} />
+                                {methodBadge.label}
+                              </span>
+                              {ev.actorProfileName && (
+                                <span className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20 inline-flex items-center gap-1">
+                                  <UserCheck size={11} />
+                                  {ev.actorProfileName}
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="text-sm font-bold text-gray-800 dark:text-gray-100 leading-snug">
+                              {ev.summaryPtBr}
+                            </p>
+
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500 dark:text-[#8696a0]">
+                              <span>
+                                Ator: <strong className="text-gray-700 dark:text-gray-200">{ev.actorName}</strong>
+                                {ev.actorEmail && <span className="font-mono"> ({ev.actorEmail})</span>}
+                              </span>
+                              {(ev.routeActivityPtBr || ev.routePath) && (
+                                <>
+                                  <span>•</span>
+                                  <span>
+                                    Tela: <strong className="text-gray-700 dark:text-gray-300">{ev.routeActivityPtBr || ev.routePath}</strong>
+                                    {ev.routePath && ev.routeActivityPtBr && (
+                                      <span className="font-mono opacity-75"> ({ev.routePath})</span>
+                                    )}
+                                  </span>
+                                </>
+                              )}
+                              {ev.userAgent && (
+                                <>
+                                  <span>•</span>
+                                  <span className="inline-flex items-center gap-1" title={ev.userAgent}>
+                                    <Monitor size={12} className="opacity-70" />
+                                    {summarizeUserAgentPtBr(ev.userAgent)}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between lg:justify-end gap-3 shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-gray-100 dark:border-[#2a3942]">
+                            <span className="text-xs font-mono text-gray-500 dark:text-[#8696a0]">
+                              {format(new Date(ev.createdAt), 'dd/MM/yyyy HH:mm:ss')}
+                            </span>
+                            {hasDetails && (
+                              <span className="text-gray-400 dark:text-[#8696a0]">
+                                {isExpanded ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {isExpanded && hasDetails && (
+                          <div className="px-4 sm:px-6 pb-5 pt-3 bg-gray-50/80 dark:bg-[#111b21]/60 border-t border-gray-100 dark:border-[#222d34] space-y-4 animate-in fade-in duration-200">
+                            {ev.changedFields.length > 0 && (
+                              <div className="space-y-2">
+                                <h4 className="text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-[#8696a0]">
+                                  Diferenças Auditadas (Antes ➔ Depois)
+                                </h4>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                  {ev.changedFields.map((cf: any, idx) => (
+                                    <div
+                                      key={idx}
+                                      className={cn(
+                                        "p-3 rounded-xl border text-xs flex flex-col gap-1",
+                                        cf?.isSecurityCritical
+                                          ? "bg-amber-500/5 border-amber-500/25"
+                                          : "bg-white dark:bg-[#202c33] border-gray-200/70 dark:border-[#2a3942]"
+                                      )}
+                                    >
+                                      <span className="font-bold text-gray-800 dark:text-gray-100">
+                                        {String(cf?.label || cf?.field || 'Campo')}
+                                      </span>
+                                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                        <span className="px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-600 dark:text-rose-300 font-mono">
+                                          {String(cf?.beforeFormatted ?? '—')}
+                                        </span>
+                                        <ArrowRight size={12} className="text-gray-400 shrink-0" />
+                                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 font-mono">
+                                          {String(cf?.afterFormatted ?? '—')}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {canViewSensitivePayloads && (ev.beforeSnapshot || ev.afterSnapshot) && (
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                <div className="space-y-1.5">
+                                  <span className="text-[11px] font-bold uppercase text-gray-500 dark:text-[#8696a0] flex items-center gap-1.5">
+                                    <History size={13} /> Snapshot Antes (Redigido)
+                                  </span>
+                                  <div className="bg-[#282c34] rounded-xl p-3 overflow-x-auto border border-gray-800 max-h-56">
+                                    <pre className="text-[11px] text-green-400 font-mono">
+                                      {ev.beforeSnapshot
+                                        ? JSON.stringify(redactAnySnapshotDeep(ev.beforeSnapshot), null, 2)
+                                        : 'null'}
+                                    </pre>
+                                  </div>
+                                </div>
+                                <div className="space-y-1.5">
+                                  <span className="text-[11px] font-bold uppercase text-gray-500 dark:text-[#8696a0] flex items-center gap-1.5">
+                                    <Database size={13} /> Snapshot Depois (Redigido)
+                                  </span>
+                                  <div className="bg-[#282c34] rounded-xl p-3 overflow-x-auto border border-gray-800 max-h-56">
+                                    <pre className="text-[11px] text-blue-400 font-mono">
+                                      {ev.afterSnapshot
+                                        ? JSON.stringify(redactAnySnapshotDeep(ev.afterSnapshot), null, 2)
+                                        : 'null'}
+                                    </pre>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          ) : loading ? (
             <div className="flex justify-center items-center h-64">
               <RefreshCw className="animate-spin text-indigo-500" size={32} />
             </div>
@@ -941,7 +1418,9 @@ export default function OperationLogs() {
                                     </h4>
                                     <div className="bg-[#282c34] rounded-xl p-4 overflow-x-auto border border-gray-800">
                                       <pre className="text-xs text-green-400 font-mono">
-                                        {log.before_state ? JSON.stringify(log.before_state, null, 2) : 'null'}
+                                        {log.before_state
+                                          ? JSON.stringify(redactAnySnapshotDeep(log.before_state), null, 2)
+                                          : 'null'}
                                       </pre>
                                     </div>
                                   </div>
@@ -952,26 +1431,35 @@ export default function OperationLogs() {
                                     </h4>
                                     <div className="bg-[#282c34] rounded-xl p-4 overflow-x-auto border border-gray-800">
                                       <pre className="text-xs text-blue-400 font-mono">
-                                        {log.after_state ? JSON.stringify(log.after_state, null, 2) : 'null'}
+                                        {log.after_state
+                                          ? JSON.stringify(redactAnySnapshotDeep(log.after_state), null, 2)
+                                          : 'null'}
                                       </pre>
                                     </div>
                                   </div>
                                 </div>
 
-                                {/* Undo Action Container */}
-                                <div className="flex justify-end pt-4 border-t border-gray-200 dark:border-[#304046]">
-                                  <button 
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setUndoLog(log);
-                                    }}
-                                    disabled={log.action === 'INSERT' && !log.record_id} // Regra basica
-                                    className="px-5 py-2.5 bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 text-white text-sm font-semibold rounded-xl shadow-lg shadow-orange-500/20 flex items-center gap-2 transition-all transform hover:scale-105 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
-                                  >
-                                    <Undo2 size={16} />
-                                    Desfazer Operação
-                                  </button>
-                                </div>
+                                {/* Undo Action Container (Gated by audit_logs.delete_manage) */}
+                                {canUndoOperations ? (
+                                  <div className="flex justify-end pt-4 border-t border-gray-200 dark:border-[#304046]">
+                                    <button 
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setUndoLog(log);
+                                      }}
+                                      disabled={log.action === 'INSERT' && !log.record_id}
+                                      className="px-5 py-2.5 bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 text-white text-sm font-semibold rounded-xl shadow-lg shadow-orange-500/20 flex items-center gap-2 transition-all transform hover:scale-105 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+                                    >
+                                      <Undo2 size={16} />
+                                      Desfazer Operação
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center justify-end gap-1.5 pt-3 border-t border-gray-200 dark:border-[#304046] text-xs text-gray-400 dark:text-[#8696a0]">
+                                    <Lock size={13} />
+                                    <span>Reversão de registros restrita a perfis com permissão de Gerenciar Auditoria.</span>
+                                  </div>
+                                )}
 
                               </div>
                             </td>
@@ -1046,7 +1534,9 @@ export default function OperationLogs() {
                               </span>
                               <div className="bg-[#282c34] rounded-xl p-3 overflow-x-auto border border-gray-800/80">
                                 <pre className="text-[11px] text-green-400 font-mono">
-                                  {log.before_state ? JSON.stringify(log.before_state, null, 2) : 'null'}
+                                  {log.before_state
+                                    ? JSON.stringify(redactAnySnapshotDeep(log.before_state), null, 2)
+                                    : 'null'}
                                 </pre>
                               </div>
                             </div>
@@ -1058,26 +1548,30 @@ export default function OperationLogs() {
                               </span>
                               <div className="bg-[#282c34] rounded-xl p-3 overflow-x-auto border border-gray-800/80">
                                 <pre className="text-[11px] text-blue-400 font-mono">
-                                  {log.after_state ? JSON.stringify(log.after_state, null, 2) : 'null'}
+                                  {log.after_state
+                                    ? JSON.stringify(redactAnySnapshotDeep(log.after_state), null, 2)
+                                    : 'null'}
                                 </pre>
                               </div>
                             </div>
                           </div>
 
-                          {/* Ação de Desfazer */}
-                          <div className="flex justify-end pt-2">
-                            <button 
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setUndoLog(log);
-                              }}
-                              disabled={log.action === 'INSERT' && !log.record_id}
-                              className="w-full py-2.5 bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 text-white text-xs font-bold rounded-xl shadow-md flex items-center justify-center gap-1.5 transition-all active:scale-[0.98] disabled:opacity-50"
-                            >
-                              <Undo2 size={14} />
-                              Desfazer Operação
-                            </button>
-                          </div>
+                          {/* Ação de Desfazer (Gated by audit_logs.delete_manage) */}
+                          {canUndoOperations && (
+                            <div className="flex justify-end pt-2">
+                              <button 
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setUndoLog(log);
+                                }}
+                                disabled={log.action === 'INSERT' && !log.record_id}
+                                className="w-full py-2.5 bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 text-white text-xs font-bold rounded-xl shadow-md flex items-center justify-center gap-1.5 transition-all active:scale-[0.98] disabled:opacity-50"
+                              >
+                                <Undo2 size={14} />
+                                Desfazer Operação
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>

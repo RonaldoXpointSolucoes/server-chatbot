@@ -18,6 +18,13 @@ export function MainLayout() {
   const modalReason = useChatStore(s => s.modalReason);
   const activeChatId = useChatStore(s => s.activeChatId);
   const draftNewChat = useChatStore(s => s.draftNewChat);
+  const theme = useChatStore(s => s.theme);
+
+  React.useEffect(() => {
+    const isDark = theme === 'dark';
+    document.documentElement.classList.toggle('dark', isDark);
+    document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+  }, [theme]);
   const {
     isRemoteAccessEnabled,
     isOpen: isRemoteOpen,

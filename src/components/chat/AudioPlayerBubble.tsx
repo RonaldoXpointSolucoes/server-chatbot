@@ -136,11 +136,11 @@ export const AudioPlayerBubble: React.FC<AudioPlayerBubbleProps> = ({
         className="hidden"
       />
 
-      {/* Caixa do Player com Design SaaS Glassmorphism */}
+      {/* Caixa do Player com Design SaaS Glassmorphism de Alto Contraste */}
       <div className={`flex items-center gap-2.5 p-2 rounded-2xl border transition-all duration-200 shadow-sm ${
         isMe
-          ? 'bg-emerald-950/20 dark:bg-emerald-950/40 border-emerald-500/20'
-          : 'bg-white/70 dark:bg-[#1e2a30] border-slate-200/80 dark:border-white/10'
+          ? 'bg-emerald-950/15 dark:bg-[#0d3b32]/90 border-emerald-600/25 dark:border-emerald-400/30'
+          : 'bg-white/95 dark:bg-[#15202b] border-slate-300/80 dark:border-slate-600/70'
       }`}>
         {/* Botão Play / Pause com feedback tátil de toque (40px) */}
         <button
@@ -177,13 +177,13 @@ export const AudioPlayerBubble: React.FC<AudioPlayerBubbleProps> = ({
           </div>
 
           {/* Indicadores de Tempo & Botão de Velocidade */}
-          <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400 px-0.5">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700 dark:text-slate-200 px-0.5">
             <span>{formatTime(currentTime)}</span>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={handleSpeedChange}
-                className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-200/60 dark:bg-white/10 hover:bg-slate-300 dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 transition-colors"
+                className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 text-slate-800 dark:text-white transition-colors"
                 title="Alterar velocidade de reprodução"
               >
                 {playbackRate}x
@@ -228,23 +228,23 @@ export const AudioPlayerBubble: React.FC<AudioPlayerBubbleProps> = ({
 
       {/* Bloco de Transcrição por IA Elegante */}
       {transcription && (
-        <div className="flex flex-col bg-white/80 dark:bg-[#111b21]/80 backdrop-blur-md rounded-2xl p-3 border border-indigo-500/20 shadow-sm gap-2">
-          <div className="flex items-center justify-between border-b border-indigo-500/10 pb-1.5">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-600 dark:text-indigo-400">
-              <Sparkles size={14} className="text-indigo-500" />
+        <div className="flex flex-col bg-white/95 dark:bg-[#15202b] backdrop-blur-md rounded-2xl p-3 border border-indigo-400/35 dark:border-indigo-400/40 shadow-sm gap-2">
+          <div className="flex items-center justify-between border-b border-indigo-500/15 pb-1.5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300">
+              <Sparkles size={14} className="text-indigo-500 dark:text-indigo-300" />
               <span>Transcrição Neural (IA)</span>
             </div>
             <button
               type="button"
               onClick={handleCopyTranscription}
-              className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-indigo-500 transition-colors p-1 rounded"
+              className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-200 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors p-1 rounded"
               title="Copiar texto da transcrição"
             >
               {isCopied ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
               <span>{isCopied ? 'Copiado!' : 'Copiar'}</span>
             </button>
           </div>
-          <div className="text-[13px] leading-relaxed text-slate-700 dark:text-slate-200 whitespace-pre-wrap select-text italic">
+          <div className="text-[13px] leading-relaxed text-slate-800 dark:text-slate-100 whitespace-pre-wrap select-text italic">
             {transcription}
           </div>
         </div>

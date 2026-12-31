@@ -712,6 +712,121 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.1.4',
+    date: '31/12/2026',
+    summary:
+      'Acesso Remoto por Grupo Exclusivo da Empresa (RustDesk + Automação em Lote), Orientação por Voz à IA com Player Inline e Upload Resiliente em 3 Camadas, Modo Escuro WCAG AAA & Suporte Técnico Inteligente (v9.1.4)',
+    notes: [
+      {
+        id: 'v9-1-4-remote-access-company-exclusive-group-rustdesk-batch-automation',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Acesso Remoto por Grupo Exclusivo da Empresa (RustDesk + Automação em Lote)',
+        description:
+          'Novo hub lateral nativo e multi-tenant de Acesso Remoto que isola automaticamente o inventário de computadores exclusivo da empresa logada (PDVs, Caixas, Servidores, Totens e Estações). Conta com disparo de conexão RustDesk em 1 clique (com cópia assistida ou senha autônoma), busca instantânea por nome/ID/setor/IP, filtros por subgrupo, visualização em grade ou lista compacta e Central de Automação em Lote para importar dezenas de máquinas de uma só vez via lista colada, planilha ou JSON.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Menu Lateral Esquerdo ➔ Acesso Remoto (Hub RustDesk Multi-Empresa)',
+          purpose:
+            'Centralizar e isolar com segurança todos os computadores de atendimento, caixas e terminais da empresa ativa, permitindo suporte remoto RustDesk em 1 clique e cadastro massivo automatizado sem misturar máquinas entre diferentes empresas.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Seção Atendimento ➔ Clique em "🖥️ Acesso Remoto" (com contador de PCs da empresa ativa)',
+            '2. Na gaveta lateral de Acesso Remoto, filtre por subgrupo/setor ou clique diretamente em "Conectar" em qualquer computador listado',
+            '3. Para cadastrar vários terminais de uma vez, clique em "Gerenciar / Adicionar" no topo do painel e acesse a aba "✨ Automação em Lote (Lista / Planilha / JSON)"'
+          ],
+          howToTest: [
+            '1. Na barra lateral esquerda, clique em "Acesso Remoto" para abrir a gaveta exclusiva da empresa atualmente selecionada.',
+            '2. Abra o modal de gerenciamento na aba "Automação em Lote (Lista / Planilha / JSON)", cole uma lista de IDs RustDesk com nomes/setores e valide a prévia inteligente antes de importar.',
+            '3. Clique no botão "Conectar" em um computador cadastrado para acionar o protocolo RustDesk em 1 clique (ou copie o ID formatado instantaneamente).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Menu Lateral Esquerdo ➔ Gaveta Nativa de Acesso Remoto (Grupo da Empresa)',
+            contextElements: ['💬 Conversas', '📇 Contatos', '📅 Agenda Interna', '✨ Automação em Lote'],
+            targetButtonLabel: '🖥️ Acesso Remoto (Conectar 1-Clique) 👆 Clique Aqui',
+            targetButtonPosition:
+              'Menu Lateral Esquerdo (abaixo de Agenda Interna) e botão azul "Conectar" / aba "Automação em Lote" na gaveta lateral',
+            visualPreviewVariant: 'hub-instance-profile'
+          },
+          quickAction: {
+            label: 'Ir para o Painel (Menu Acesso Remoto)',
+            route: '/chat'
+          }
+        }
+      },
+      {
+        id: 'v9-1-4-ai-voice-steering-inline-player-and-3-tier-resilient-upload',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Orientação por Voz à IA com Player Inline & Upload Resiliente em 3 Camadas',
+        description:
+          'A aba "🤖 Conversar com IA" no Chat ao Vivo (/chat) agora permite gravar instruções por voz diretamente pelo microfone ("🎤 Áudio IA") com cronômetro ao vivo, pré-escuta em player inline antes e depois do envio e pipeline resiliente de upload em 3 camadas: gravação automática no bucket público chat_media, fallback de storage secundário e contingência imediata em base64 inline para o Copiloto processar o áudio sem travamentos mesmo sob instabilidade de rede ou storage.',
+        guide: {
+          moduleGroup: 'chat-composer',
+          moduleLabel: 'Chat ao Vivo (/chat) ➔ Aba "🤖 Conversar com IA" ➔ Botão "🎤 Áudio IA"',
+          purpose:
+            'Permitir que o operador oriente o Copiloto de IA falando naturalmente por voz (informando itens esgotados, exceções comerciais ou instruções rápidas de suporte), com pré-escuta garantida e zero risco de perda do áudio no envio.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) ➔ Abra qualquer atendimento ativo',
+            '2. Na barra inferior acima do campo de digitação, selecione a aba roxa "🤖 Conversar com IA"',
+            '3. No canto inferior direito do painel violeta, clique no botão "🎤 Áudio IA", fale sua orientação e clique em "Concluir Áudio"'
+          ],
+          howToTest: [
+            '1. Abra uma conversa no Chat ao Vivo (/chat) e clique na pílula "🤖 Conversar com IA" acima do compositor.',
+            '2. Clique no botão "🎤 Áudio IA", grave uma orientação rápida de teste e clique em "Concluir Áudio".',
+            '3. Ouça a prévia no player de áudio inline exibido no compositor, envie a instrução à IA e confira o balão interno reproduzível junto da resposta do Copiloto.'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) ➔ Compositor "🤖 Conversar com IA"',
+            contextElements: ['🟢 WhatsApp', '📝 Anotação CRM', '📎 Anexar Print/Arquivo', 'Concluir Áudio'],
+            targetButtonLabel: '🤖 Conversar com IA ➔ 🎤 Áudio IA 👆 Clique Aqui',
+            targetButtonPosition:
+              'Seletor de modo acima da caixa de mensagem ("Conversar com IA") ➔ botão "Áudio IA" no rodapé direito do compositor',
+            visualPreviewVariant: 'chat-ptv-video'
+          },
+          quickAction: {
+            label: 'Abrir Chat ao Vivo (Conversar com IA)',
+            route: '/chat',
+            chatAction: 'highlight-composer'
+          }
+        }
+      },
+      {
+        id: 'v9-1-4-dark-mode-wcag-aaa-contrast-ai-steering-copilot-audio',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Contraste WCAG AAA no Modo Escuro para Conversar com a IA, Cards do Copiloto, Visão IA e Players de Áudio',
+        description:
+          'Refinamento visual completo de legibilidade no Tema Escuro para o compositor "Conversar com IA", balões internos de orientação, cards de resposta do Copiloto, blocos de transcrição/análise "Visão IA" e controles dos players de áudio, garantindo textos nítidos, bordas bem definidas e conforto visual prolongado.'
+      },
+      {
+        id: 'v9-1-4-smart-support-silent-closing-ack-and-anonymized-visual-rag',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Suporte Técnico Inteligente: Silêncio Automático em Confirmações de Encerramento & Aprendizado RAG Visual Anonimizado',
+        description:
+          'O motor de Suporte Técnico agora reconhece confirmações curtas de ciência após avisos conclusivos ("Ok", "Beleza", "Certo, obrigado", "👍") permanecendo em silêncio inteligente para evitar loops de despedida e manter o histórico limpo — sem jamais silenciar respostas a perguntas abertas ou novos relatos de erro —, aliado ao enriquecimento de diagnóstico visual RAG 100% anonimizado entre clientes.'
+      },
+      {
+        id: 'v9-1-4-fix-ai-steering-media-upload-and-support-inbox-commercial-isolation',
+        category: 'fixes',
+        tag: 'CORREÇÃO',
+        badgeColor: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        title:
+          'Correção Definitiva de Upload de Áudio/Anexos em Conversar com IA & Isolamento Anti-Fallback Comercial no Suporte',
+        description:
+          'Eliminada a falha de envio de áudios gravados e anexos na aba "Conversar com IA" por meio de normalização de MIME type, criação/upload resiliente em chat_media com fallback automático em base64 para o backend, além de blindagem estrita na caixa de Suporte Técnico impedindo qualquer fallback indevido de fluxos comerciais de restaurante.'
+      }
+    ]
+  },
+  {
     version: '9.1.3',
     date: '30/12/2026',
     summary:

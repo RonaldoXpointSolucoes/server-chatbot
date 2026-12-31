@@ -46,6 +46,15 @@ import {
   globalProfilePictureNegativeCache,
   buildProfilePictureCacheKey
 } from '../telemetry/devTelemetryBus';
+import {
+  filterTenantScopedUsers,
+  hasModulePermission,
+  isMasterPlatformAdmin
+} from '../utils/rbacEngine.mjs';
+import {
+  readActiveRbacSession,
+  redactSecuritySnapshotJs
+} from '../services/rbacService';
 
 const inFlightProfilePictureKeys = new Set<string>();
 
@@ -1025,6 +1034,24 @@ export const hasUserAccessToInstance = (sessionId: string | null | undefined): b
     }
   }
 
+  const roleNorm = (roleStr || '').trim().toLowerCase();
+  const rbacSession = readActiveRbacSession();
+  const isMasterAdmin =
+    isRonaldo ||
+    Boolean(rbacSession?.isMasterAdmin) ||
+    isMasterPlatformAdmin(loggedEmail, roleStr);
+  const isCompanyOwner = Boolean(rbacSession?.isCompanyOwner) || roleNorm === 'owner';
+  const hasFullAdminInstanceAccess =
+    isMasterAdmin ||
+    isCompanyOwner ||
+    (rbacSession
+      ? rbacSession.rbacProfileId === 'system_admin' ||
+        (hasModulePermission(rbacSession.permissions, 'users_rbac', 'delete_manage') &&
+          hasModulePermission(rbacSession.permissions, 'instances', 'delete_manage')) ||
+        ((roleNorm === 'admin' || roleNorm === 'company_admin') &&
+          hasModulePermission(rbacSession.permissions, 'instances', 'delete_manage'))
+      : roleNorm === 'admin' || roleNorm === 'company_admin');
+
   // Se o usuário possui allowed_instances configurado (lista restrita de caixas)
   if (allowedStr) {
     try {
@@ -1040,19 +1067,16 @@ export const hasUserAccessToInstance = (sessionId: string | null | undefined): b
           (targetName && instanceCache.getName(inst) === targetName)
         );
         return hasAccess;
-      } else if (roleStr === 'agent' || roleStr === 'Agente') {
+      }
+      if (!hasFullAdminInstanceAccess) {
         return false;
       }
     } catch (e) {
-      if (roleStr === 'agent' || roleStr === 'Agente') return false;
+      if (!hasFullAdminInstanceAccess) return false;
     }
   }
 
-  const isGlobalAdmin = isRonaldo || roleStr === 'owner' || roleStr === 'admin';
-  if (isGlobalAdmin) return true;
-  if (roleStr === 'agent' || roleStr === 'Agente') return false;
-
-  return true;
+  return hasFullAdminInstanceAccess;
 };
 
 
@@ -1714,7 +1738,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
   quickReplies: [],
   appointments: [],
   filterType: (typeof window !== 'undefined' ? localStorage.getItem('chat_filter_preference') : null) || 'all',
-  theme: (typeof window !== 'undefined' ? localStorage.getItem('theme') as 'light' | 'dark' : 'light') || 'light',
+  theme:
+    typeof window !== 'undefined' &&
+    (localStorage.getItem('theme') === 'dark' ||
+      (typeof document !== 'undefined' && document.documentElement.classList.contains('dark')) ||
+      (!localStorage.getItem('theme') &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches))
+      ? 'dark'
+      : 'light',
   ticketMode: typeof window !== 'undefined' ? localStorage.getItem('chatboot_ticket_mode') === 'true' : false,
   lastBatchResolvedConversations: null,
   bulkResumeModalConfig: null,
@@ -2249,7 +2281,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const state = get();
       if (email && state.tenantInfo) {
         const newSettings = { ...state.userSettings, filterType: filter };
-        const { error } = await supabase.from('tenant_users')
+        const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+        const dbClient = session ? supabase : masterSupabase;
+        const { error } = await dbClient.from('tenant_users')
           .update({ settings: newSettings })
           .eq('email', email)
           .eq('tenant_id', state.tenantInfo.id);
@@ -3253,14 +3287,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
         } catch (e) { }
       }
 
+      const shouldRedactSecrets =
+        tableName === 'tenant_users' || tableName === 'companies' || tableName === 'face_auth';
+      const safeBeforeState =
+        shouldRedactSecrets && beforeState && typeof beforeState === 'object'
+          ? redactSecuritySnapshotJs(beforeState)
+          : beforeState;
+      const safeAfterState =
+        shouldRedactSecrets && afterState && typeof afterState === 'object'
+          ? redactSecuritySnapshotJs(afterState)
+          : afterState;
+
       await supabase.from('operation_logs').insert({
         tenant_id: tenantId,
         user_name: userName,
         action,
         table_name: tableName,
         record_id: recordId,
-        before_state: beforeState,
-        after_state: afterState
+        before_state: safeBeforeState,
+        after_state: safeAfterState
       });
     } catch (e) {
       console.error('Falha ao gerar log de operação:', e);
@@ -3268,17 +3313,48 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   undoOperation: async (logId, password) => {
+    const activeTenantId =
+      get().tenantInfo?.id ||
+      (typeof window !== 'undefined'
+        ? localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id')
+        : null);
+
+    if (!activeTenantId || activeTenantId === 'undefined' || activeTenantId === 'null') {
+      return { success: false, error: 'Empresa ativa não identificada para reverter operação.' };
+    }
+
+    const rbacSession = readActiveRbacSession();
+    const perms = rbacSession?.permissions;
+    const isMaster = Boolean(rbacSession?.isMasterAdmin);
+    if (!isMaster && !hasModulePermission(perms, 'audit_logs', 'delete_manage')) {
+      return {
+        success: false,
+        error: 'Acesso negado: seu perfil não possui permissão para desfazer operações auditadas.'
+      };
+    }
+
     const UNDO_PASSWORD = import.meta.env.VITE_UNDO_PASSWORD || 'xpoint2025undo';
     if (password !== UNDO_PASSWORD) {
       return { success: false, error: 'Senha master incorreta.' };
     }
 
     try {
-      // fetch log
-      const { data: log, error: logError } = await supabase.from('operation_logs').select('*').eq('id', logId).single();
-      if (logError || !log) return { success: false, error: 'Log não encontrado.' };
+      const scopedTenantId = String(activeTenantId).trim();
+      const { data: log, error: logError } = await supabase
+        .from('operation_logs')
+        .select('*')
+        .eq('id', logId)
+        .eq('tenant_id', scopedTenantId)
+        .single();
+      if (logError || !log || String(log.tenant_id || '').trim() !== scopedTenantId) {
+        return { success: false, error: 'Log não encontrado no escopo desta empresa.' };
+      }
 
       const { action, table_name, record_id, before_state } = log;
+
+      if (table_name === 'tenant_security_audit_logs') {
+        return { success: false, error: 'Logs de auditoria de segurança são imutáveis.' };
+      }
 
       if (action === 'DELETE') {
         // Re-insert
@@ -8353,7 +8429,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
             try {
               const email = localStorage.getItem('current_user_email') || sessionStorage.getItem('current_user_email');
               if (email) {
-                const { data: userData } = await supabase.from('tenant_users')
+                const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+                const dbClient = session ? supabase : masterSupabase;
+                const { data: userData } = await dbClient.from('tenant_users')
                   .select('settings')
                   .eq('email', email)
                   .eq('tenant_id', tenant.id)
@@ -9843,14 +9921,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const tenantId = get().tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
     if (!tenantId) return;
     try {
-      const { data: agentsData, error } = await supabase.from('tenant_users').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: true });
+      const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+      const dbClient = session ? supabase : masterSupabase;
+      const { data: agentsData, error } = await dbClient.from('tenant_users').select('*').eq('tenant_id', tenantId).order('created_at', { ascending: true });
       if (error) throw error;
-      set({ agents: agentsData || [] });
+
+      const scopedAgents = filterTenantScopedUsers(agentsData || [], tenantId).map(
+        (row: any) => (redactSecuritySnapshotJs(row) || row) as AgentType
+      );
+      set({ agents: scopedAgents });
 
       // Cache de Assinatura do Usuário Logado para evitar queries bloqueantes no envio de mensagens
       const currentUserEmail = localStorage.getItem('current_user_email') || sessionStorage.getItem('current_user_email');
-      if (currentUserEmail && agentsData) {
-        const myAgent = agentsData.find((a: any) => a.email && a.email.toLowerCase() === currentUserEmail.toLowerCase());
+      if (currentUserEmail && scopedAgents.length > 0) {
+        const myAgent = scopedAgents.find((a: any) => a.email && a.email.toLowerCase() === currentUserEmail.toLowerCase());
         if (myAgent) {
           localStorage.setItem('current_user_signature', myAgent.signature || '');
           localStorage.setItem('current_user_use_signature', String(!!myAgent.use_signature));
@@ -9885,8 +9969,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const { data, error } = await supabase.from('tenant_users').insert([agentPayload]).select().single();
       if (error) throw error;
 
-      const insertedAgent = data || { ...agentPayload, id: tempUserId };
-      await get().logOperation('INSERT', 'tenant_users', insertedAgent.id, null, insertedAgent);
+      const rawInserted = data || { ...agentPayload, id: tempUserId };
+      const scopedInserted = filterTenantScopedUsers([rawInserted], tenantId)[0] || rawInserted;
+      const safeInsertedSnapshot = redactSecuritySnapshotJs(scopedInserted);
+      await get().logOperation('INSERT', 'tenant_users', scopedInserted.id, null, safeInsertedSnapshot);
 
       await get().fetchTenantAgents();
     } catch (e) {
@@ -9899,26 +9985,37 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const tenantId = get().tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
     if (!tenantId) return;
     try {
-      const agentBefore = get().agents.find(a => a.id === id);
-      const { error } = await supabase.from('tenant_users').update({
+      const scopedCurrentAgents = filterTenantScopedUsers(get().agents, tenantId);
+      const agentBefore = scopedCurrentAgents.find(a => a.id === id);
+
+      const updateFields: Record<string, any> = {
         role: payload.role,
         full_name: payload.full_name,
         email: payload.email,
-        password: payload.password,
         allowed_instances: payload.allowed_instances || [],
         allowed_companies: payload.allowed_companies || [],
         signature: payload.signature !== undefined ? payload.signature : null,
         use_signature: payload.use_signature !== undefined ? payload.use_signature : false
-      }).eq('id', id).eq('tenant_id', tenantId);
+      };
+      if (typeof payload.password === 'string' && payload.password.trim().length > 0) {
+        updateFields.password = payload.password;
+      }
+
+      const { error } = await supabase.from('tenant_users').update(updateFields).eq('id', id).eq('tenant_id', tenantId);
 
       if (error) throw error;
 
-      const agentAfter = { ...agentBefore, ...payload };
-      await get().logOperation('UPDATE', 'tenant_users', id, agentBefore || null, agentAfter);
+      const safeBefore = agentBefore ? redactSecuritySnapshotJs(agentBefore as unknown as Record<string, unknown>) : null;
+      const safeAfter = redactSecuritySnapshotJs({
+        ...(agentBefore || {}),
+        ...payload,
+        tenant_id: tenantId
+      });
+      await get().logOperation('UPDATE', 'tenant_users', id, safeBefore, safeAfter);
 
       // Update storage if the updated agent is the currently logged in user
       const currentEmail = localStorage.getItem('current_user_email') || sessionStorage.getItem('current_user_email');
-      if (currentEmail === payload.email) {
+      if (currentEmail && payload.email && currentEmail.toLowerCase() === String(payload.email).toLowerCase()) {
         const allowedStr = JSON.stringify(payload.allowed_instances || []);
         if (localStorage.getItem('current_user_email')) {
           localStorage.setItem('allowed_instances', allowedStr);
@@ -9940,12 +10037,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const tenantId = get().tenantInfo?.id || localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
     if (!tenantId) return;
     try {
-      const agentBefore = get().agents.find(a => a.id === id);
+      const scopedCurrentAgents = filterTenantScopedUsers(get().agents, tenantId);
+      const agentBefore = scopedCurrentAgents.find(a => a.id === id);
       const { error } = await supabase.from('tenant_users').delete()
         .eq('id', id).eq('tenant_id', tenantId);
 
       if (error) throw error;
-      await get().logOperation('DELETE', 'tenant_users', id, agentBefore || null, null);
+      const safeBefore = agentBefore ? redactSecuritySnapshotJs(agentBefore as unknown as Record<string, unknown>) : null;
+      await get().logOperation('DELETE', 'tenant_users', id, safeBefore, null);
       await get().fetchTenantAgents();
     } catch (e) {
       console.error('Erro ao deletar agente:', e);
@@ -12722,14 +12821,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
 
       const rawContactId = getRealContactId(contactId);
+      const safeCleanMediaUrl =
+        typeof mediaUrl === 'string' && /^https?:\/\//i.test(mediaUrl.trim())
+          ? mediaUrl.trim()
+          : null;
 
-      // 1. Inserir no Supabase (contact_notes)
+      // 1. Inserir no Supabase (contact_notes) com fallback resiliente para masterSupabase caso sessão anon não possua JWT Auth
       const notePayload = {
         tenant_id: tenant.id,
         contact_id: rawContactId,
         content: text,
         created_by_name: agentName,
-        media_url: mediaUrl || null,
+        media_url: safeCleanMediaUrl,
         media_type: mediaType || null,
         media_metadata: mediaMetadata || {},
         is_task: isTask,
@@ -12738,11 +12841,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
         task_completed: false
       };
 
-      const { data: dbNote, error } = await supabase
+      let { data: dbNote, error } = await supabase
         .from('contact_notes')
         .insert(notePayload)
         .select()
         .single();
+
+      if (error && masterSupabase) {
+        const fallbackRes = await masterSupabase
+          .from('contact_notes')
+          .insert(notePayload)
+          .select()
+          .single();
+        dbNote = fallbackRes.data;
+        error = fallbackRes.error;
+      }
 
       if (error) throw error;
       if (!dbNote) return;

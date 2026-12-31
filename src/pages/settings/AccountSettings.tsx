@@ -1,10 +1,31 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useChatStore } from '../../store/chatStore';
-import { Settings2, Save, Link as LinkIcon, Briefcase, Store, MapPin, Clock, Plus, Trash2, Camera, Video, Utensils, Smartphone, Wifi, Battery, Signal, Home, Search, ClipboardList, User, ChevronLeft, ArrowLeft, Minus, ChevronDown, ChevronUp, Sparkles, QrCode, UserPlus, Truck, BookOpen, GripVertical, ArrowUpDown, RotateCcw, FileText, Copy, Check, Loader2, AlertCircle, X, ExternalLink, CheckCircle2, HelpCircle, Printer } from 'lucide-react';
+import { Settings2, Save, Link as LinkIcon, Briefcase, Store, MapPin, Clock, Plus, Trash2, Camera, Video, Utensils, Smartphone, Wifi, Battery, Signal, Home, Search, ClipboardList, User, ChevronLeft, ArrowLeft, Minus, ChevronDown, ChevronUp, Sparkles, QrCode, UserPlus, Truck, BookOpen, GripVertical, ArrowUpDown, RotateCcw, FileText, Copy, Check, Loader2, AlertCircle, X, ExternalLink, CheckCircle2, HelpCircle, Printer, ShieldCheck, Lock, Unlink } from 'lucide-react';
 import { cn } from '../../lib/utils';
-import { supabase } from '../../services/supabase';
+import { supabase, masterSupabase } from '../../services/supabase';
 import { buildEngineAuthHeaders } from '../../utils/engineAuthHeaders';
 import { GastrofoodAPIDocumentationModal } from '../../components/GastrofoodAPIDocumentationModal';
+import {
+  RBAC_UPDATED_EVENT,
+  readActiveRbacSession,
+  refreshCurrentUserRbacContext,
+  fetchTenantRbacUsers,
+  linkGoogleToTenantUser,
+  unlinkGoogleFromTenantUser,
+  logSecurityAuditEvent,
+  type ActiveRbacSession,
+  type TenantRbacUserRecord,
+} from '../../services/rbacService';
+import {
+  RBAC_MODULES_CATALOG,
+  hasModulePermission,
+} from '../../utils/rbacEngine.mjs';
+import {
+  startTenantGoogleOAuth,
+  consumeTenantGoogleOAuthCallback,
+  verifyGoogleOAuthIdentity,
+  isTenantGoogleOAuthCallbackLocation,
+} from '../../utils/tenantGoogleOAuth';
 
 export type SectionId = 
   | 'variaveis'
@@ -459,6 +480,207 @@ export default function AccountSettings() {
   const [tiktok, setTiktok] = useState('');
   const [saving, setSaving] = useState(false);
   const [success, setSuccess] = useState(false);
+
+  // Estados de Acesso Pessoal RBAC & Conta Google 1-Clique
+  const [rbacSession, setRbacSession] = useState<ActiveRbacSession | null>(() => readActiveRbacSession());
+  const [selfRbacUser, setSelfRbacUser] = useState<TenantRbacUserRecord | null>(null);
+  const [googleActionLoading, setGoogleActionLoading] = useState(false);
+  const [googleFeedback, setGoogleFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const resolvedActiveTenantId =
+    tenantInfo?.id ||
+    (typeof window !== 'undefined'
+      ? localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id') || ''
+      : '');
+
+  const canEditCompanySettings = Boolean(
+    rbacSession?.isMasterAdmin ||
+      rbacSession?.isCompanyOwner ||
+      hasModulePermission(rbacSession?.permissions, 'users_rbac', 'create_edit')
+  );
+
+  const loadSelfRbacRecord = async (tid: string) => {
+    if (!tid) return;
+    try {
+      const [refreshedCtx, tenantUsers] = await Promise.all([
+        refreshCurrentUserRbacContext(tid),
+        fetchTenantRbacUsers(tid)
+      ]);
+      const currentSession = readActiveRbacSession();
+      if (currentSession) {
+        setRbacSession(currentSession);
+      }
+      const myEmail = (
+        refreshedCtx.userEmail ||
+        currentSession?.userEmail ||
+        localStorage.getItem('current_user_email') ||
+        sessionStorage.getItem('current_user_email') ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+      const myId =
+        refreshedCtx.tenantUserId ||
+        currentSession?.tenantUserId ||
+        localStorage.getItem('current_user_id') ||
+        sessionStorage.getItem('current_user_id') ||
+        '';
+
+      const found =
+        tenantUsers.find((u) => (myId && u.id === myId) || (myEmail && u.email === myEmail) || (myEmail && u.googleEmail === myEmail)) ||
+        null;
+      setSelfRbacUser(found);
+    } catch (err) {
+      console.warn('Falha ao atualizar perfil RBAC pessoal:', err);
+    }
+  };
+
+  useEffect(() => {
+    const syncFromStorage = () => {
+      setRbacSession(readActiveRbacSession());
+    };
+    window.addEventListener(RBAC_UPDATED_EVENT, syncFromStorage);
+    return () => {
+      window.removeEventListener(RBAC_UPDATED_EVENT, syncFromStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (resolvedActiveTenantId) {
+      loadSelfRbacRecord(resolvedActiveTenantId);
+    }
+  }, [resolvedActiveTenantId]);
+
+  const completeVerifiedSelfGoogleLink = async (accessToken: string, fallbackTargetUserId?: string | null) => {
+    if (!resolvedActiveTenantId) return;
+    setGoogleActionLoading(true);
+    setGoogleFeedback(null);
+    try {
+      const verified = await verifyGoogleOAuthIdentity(accessToken);
+      const targetUid = selfRbacUser?.id || fallbackTargetUserId || null;
+
+      if (targetUid) {
+        await linkGoogleToTenantUser(resolvedActiveTenantId, targetUid, {
+          email: verified.email,
+          googleSub: verified.googleSub,
+          avatarUrl: verified.avatarUrl,
+          fullName: verified.fullName
+        });
+      } else if (rbacSession?.isCompanyOwner || rbacSession?.isMasterAdmin) {
+        const currentSettings =
+          tenantInfo?.settings && typeof tenantInfo.settings === 'object' ? tenantInfo.settings : {};
+        const { error: compErr } = await masterSupabase
+          .from('companies')
+          .update({
+            settings: {
+              ...currentSettings,
+              google_email: verified.email
+            }
+          })
+          .eq('id', resolvedActiveTenantId);
+        if (compErr) throw compErr;
+
+        await logSecurityAuditEvent(resolvedActiveTenantId, {
+          eventCategory: 'auth',
+          eventAction: 'google_account_linked',
+          severity: 'info',
+          targetEntityType: 'company',
+          targetEntityId: resolvedActiveTenantId,
+          targetLabel: tenantInfo?.name || resolvedActiveTenantId,
+          summaryPtBr: `Conta Google "${verified.email}" vinculada em 1 clique pelo proprietário em Configurações da Conta.`,
+          authMethod: 'google'
+        });
+      } else {
+        throw new Error('Registro de usuário da empresa não localizado para concluir a vinculação Google.');
+      }
+
+      await loadSelfRbacRecord(resolvedActiveTenantId);
+      setGoogleFeedback({
+        type: 'success',
+        message: `Conta Google "${verified.email}" vinculada com sucesso! Agora você pode entrar com 1 clique.`
+      });
+    } catch (err: any) {
+      setGoogleFeedback({
+        type: 'error',
+        message: err?.message || 'Não foi possível vincular a Conta Google.'
+      });
+    } finally {
+      setGoogleActionLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isTenantGoogleOAuthCallbackLocation()) return;
+    let cancelled = false;
+    (async () => {
+      const consumed = await consumeTenantGoogleOAuthCallback();
+      if (consumed.handledInPopup || cancelled) return;
+      if (consumed.error) {
+        setGoogleFeedback({ type: 'error', message: consumed.error });
+        return;
+      }
+      if (consumed.payload?.accessToken && consumed.payload.mode === 'link_self') {
+        await completeVerifiedSelfGoogleLink(
+          consumed.payload.accessToken,
+          consumed.payload.targetUserId
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [resolvedActiveTenantId]);
+
+  // 1-Click Google Link: DEVE invocar startTenantGoogleOAuth SINCRONAMENTE no onClick (zero input manual!)
+  const handleOneClickSelfGoogleLink = () => {
+    if (!resolvedActiveTenantId) return;
+    const oauthPromise = startTenantGoogleOAuth({
+      mode: 'link_self',
+      tenantId: resolvedActiveTenantId,
+      targetUserId: selfRbacUser?.id || null,
+      returnPath: '/settings/account'
+    });
+
+    setGoogleActionLoading(true);
+    setGoogleFeedback(null);
+
+    oauthPromise
+      .then(async (payload) => {
+        if (!payload) return; // Same-tab fallback em andamento
+        await completeVerifiedSelfGoogleLink(payload.accessToken, payload.targetUserId);
+      })
+      .catch((err: any) => {
+        setGoogleActionLoading(false);
+        const msg = String(err?.message || '');
+        if (msg && !/fechada antes de concluir/i.test(msg)) {
+          setGoogleFeedback({ type: 'error', message: msg });
+        }
+      });
+  };
+
+  const handleSelfGoogleUnlink = async () => {
+    if (!resolvedActiveTenantId || !selfRbacUser?.id) return;
+    setGoogleActionLoading(true);
+    setGoogleFeedback(null);
+    try {
+      await unlinkGoogleFromTenantUser(resolvedActiveTenantId, selfRbacUser.id);
+      await loadSelfRbacRecord(resolvedActiveTenantId);
+      setGoogleFeedback({
+        type: 'success',
+        message: 'Conta Google desvinculada com segurança. Seu acesso permanece ativo via e-mail e senha.'
+      });
+    } catch (err: any) {
+      setGoogleFeedback({
+        type: 'error',
+        message: err?.message || 'Não foi possível desvincular a Conta Google.'
+      });
+    } finally {
+      setGoogleActionLoading(false);
+    }
+  };
 
   const [cardapioJsonUrl, setCardapioJsonUrl] = useState(CARDAPIO_DEFAULT_URL);
   const [cardapioJsonToken, setCardapioJsonToken] = useState(GASTROFOOD_DEFAULT_TOKEN);
@@ -1381,6 +1603,15 @@ export default function AccountSettings() {
   }, [tenantInfo]);
 
   const handleSave = async () => {
+    if (!canEditCompanySettings) {
+      window.dispatchEvent(new CustomEvent('toast', {
+        detail: {
+          message: 'Acesso restrito: seu perfil de acesso não possui permissão para alterar credenciais e configurações globais da empresa.',
+          type: 'error'
+        }
+      }));
+      return;
+    }
     setSaving(true);
     setSuccess(false);
     const textoGerado = gerarTextoHorario(diasHorarios);
@@ -3885,39 +4116,50 @@ export default function AccountSettings() {
     }
   };
 
+  const linkedGoogleEmail =
+    selfRbacUser?.googleEmail ||
+    rbacSession?.googleEmail ||
+    (rbacSession?.isCompanyOwner && typeof tenantInfo?.settings?.google_email === 'string'
+      ? tenantInfo.settings.google_email
+      : null);
+
   return (
     <div className="flex-1 flex flex-col h-full bg-[#f0f2f5] dark:bg-[#111b21] overflow-hidden">
       
       {/* Header Premium */}
-      <div className="h-20 bg-white/50 dark:bg-[#202c33]/80 backdrop-blur-xl flex items-center justify-between px-8 border-b border-[#d1d7db] dark:border-[#222d34] flex-shrink-0 z-10 shadow-sm relative">
+      <div className="h-20 bg-white/50 dark:bg-[#202c33]/80 backdrop-blur-xl flex items-center justify-between px-4 sm:px-8 border-b border-[#d1d7db] dark:border-[#222d34] flex-shrink-0 z-10 shadow-sm relative">
         <div className="flex items-center gap-4">
           <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white shadow-lg shadow-indigo-500/20">
             <Briefcase size={24} />
           </div>
           <div>
-            <h1 className="text-xl font-bold text-gray-800 dark:text-gray-100 flex items-center gap-2">
-              Conta {tenantInfo?.name && <span className="text-indigo-500 dark:text-indigo-400 text-base font-normal">({tenantInfo.name})</span>}
+            <h1 className="text-lg sm:text-xl font-bold text-gray-800 dark:text-gray-100 flex items-center gap-2">
+              Conta & Meu Acesso {tenantInfo?.name && <span className="text-indigo-500 dark:text-indigo-400 text-sm sm:text-base font-normal">({tenantInfo.name})</span>}
             </h1>
-            <p className="text-sm text-gray-500 dark:text-[#aebac1]">
-              Gerencie as configurações e variáveis globais da sua empresa.
+            <p className="text-xs sm:text-sm text-gray-500 dark:text-[#aebac1]">
+              {canEditCompanySettings
+                ? 'Gerencie seu vínculo Google 1-Clique e as configurações globais da empresa.'
+                : 'Consulte seu Perfil de Acesso (RBAC) e gerencie seu login com Conta Google em 1 clique.'}
             </p>
           </div>
         </div>
 
-        <div>
-          <button 
-            onClick={handleSave}
-            disabled={saving}
-            className="px-6 py-2.5 bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-600 hover:to-purple-700 text-white font-semibold rounded-xl shadow-lg shadow-indigo-500/20 flex items-center gap-2 transition-all transform hover:scale-105 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <Save size={18} className={cn(saving && "animate-pulse")} />
-            {saving ? 'Salvando...' : 'Salvar Alterações'}
-          </button>
-        </div>
+        {canEditCompanySettings && (
+          <div>
+            <button 
+              onClick={handleSave}
+              disabled={saving}
+              className="px-5 sm:px-6 py-2.5 bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-600 hover:to-purple-700 text-white font-semibold rounded-xl shadow-lg shadow-indigo-500/20 flex items-center gap-2 transition-all transform hover:scale-105 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed text-sm"
+            >
+              <Save size={18} className={cn(saving && "animate-pulse")} />
+              {saving ? 'Salvando...' : 'Salvar Alterações'}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 overflow-y-auto p-8 relative">
+      <div className="flex-1 overflow-y-auto p-4 sm:p-8 relative">
         <div className="max-w-4xl mx-auto space-y-6">
           
           {success && (
@@ -3926,32 +4168,241 @@ export default function AccountSettings() {
             </div>
           )}
 
-          {/* Banner de Ajuda & DND Control */}
-          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-gradient-to-r from-indigo-500/10 via-purple-500/10 to-transparent p-4 rounded-2xl border border-indigo-500/20 text-xs text-slate-600 dark:text-slate-300 animate-in fade-in duration-300">
-            <div className="flex items-center gap-2.5">
-              <div className="p-2 rounded-xl bg-indigo-500/20 text-indigo-500 dark:text-indigo-400">
-                <ArrowUpDown size={16} />
+          {/* Seção Universal: Meu Acesso, Perfil RBAC & Conta Google (1 Clique) */}
+          <div className="bg-white dark:bg-[#202c33] rounded-3xl border border-slate-200/80 dark:border-[#2a3942] shadow-sm p-5 sm:p-6 space-y-5">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-[#2a3942]">
+              <div className="flex items-start gap-3.5">
+                <div className="w-11 h-11 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                  <ShieldCheck size={22} />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-base sm:text-lg font-bold text-slate-800 dark:text-slate-100">
+                      Meu Acesso, Perfil RBAC & Conta Google (1 Clique)
+                    </h2>
+                    <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/25">
+                      {rbacSession?.rbacProfileName || 'Atendente / Operador'}
+                    </span>
+                    {rbacSession?.isMasterAdmin && (
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/25">
+                        Master SaaS
+                      </span>
+                    )}
+                    {!rbacSession?.isMasterAdmin && rbacSession?.isCompanyOwner && (
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/25">
+                        Proprietário da Empresa
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-[#8696a0] mt-1">
+                    Usuário: <strong className="text-slate-700 dark:text-slate-200">{selfRbacUser?.fullName || rbacSession?.userName || 'Usuário Autenticado'}</strong>
+                    {(selfRbacUser?.email || rbacSession?.userEmail) && (
+                      <> • Login: <span className="font-mono">{selfRbacUser?.email || rbacSession?.userEmail}</span></>
+                    )}
+                  </p>
+                </div>
               </div>
-              <div>
-                <span className="font-bold text-slate-800 dark:text-slate-100 block">Personalização de Menus (Drag & Drop)</span>
-                <span className="text-slate-500 dark:text-slate-400">Arraste os cards pelas alças laterais ou use as setas para definir sua ordem de preferência.</span>
+
+              {/* Ações 1-Clique da Conta Google */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleOneClickSelfGoogleLink}
+                  disabled={googleActionLoading}
+                  className="px-4 py-2.5 rounded-xl bg-white dark:bg-[#182229] hover:bg-slate-50 dark:hover:bg-[#2a3942] text-slate-800 dark:text-slate-100 border border-blue-500/35 hover:border-blue-500 text-xs font-bold flex items-center gap-2 shadow-sm transition-all disabled:opacity-60"
+                >
+                  {googleActionLoading ? (
+                    <Loader2 size={15} className="animate-spin text-blue-500" />
+                  ) : (
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
+                      <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                      <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                      <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
+                      <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
+                    </svg>
+                  )}
+                  <span>{linkedGoogleEmail ? 'Trocar Conta Google' : 'Vincular Conta Google (1 Clique)'}</span>
+                </button>
+
+                {linkedGoogleEmail && selfRbacUser?.id && selfRbacUser.hasPassword && (
+                  <button
+                    type="button"
+                    onClick={handleSelfGoogleUnlink}
+                    disabled={googleActionLoading}
+                    className="px-3 py-2.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/20 text-xs font-semibold flex items-center gap-1.5 transition-all disabled:opacity-50"
+                    title="Desvincular Conta Google mantendo acesso por senha"
+                  >
+                    <Unlink size={14} />
+                    <span>Desvincular</span>
+                  </button>
+                )}
               </div>
             </div>
-            <button
-              type="button"
-              onClick={handleResetSectionsOrder}
-              className="px-3 py-1.5 bg-white dark:bg-[#182229] hover:bg-slate-100 dark:hover:bg-[#202c33] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-[#222d34] rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all shadow-sm shrink-0 hover:scale-105 active:scale-95"
-              title="Restaurar a ordem original de fábrica"
-            >
-              <RotateCcw size={13} />
-              Restaurar Ordem Padrão
-            </button>
+
+            {/* Status da Conta Google Vinculada */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-slate-50 dark:bg-[#111b21]/70 border border-slate-200/70 dark:border-[#2a3942]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className={cn(
+                  "w-2.5 h-2.5 rounded-full shrink-0",
+                  linkedGoogleEmail ? "bg-emerald-500" : "bg-amber-400"
+                )} />
+                <div className="text-xs text-slate-600 dark:text-slate-300 truncate">
+                  {linkedGoogleEmail ? (
+                    <>
+                      Login Social Google Ativo: <strong className="text-emerald-600 dark:text-emerald-400 font-mono">{linkedGoogleEmail}</strong>
+                    </>
+                  ) : (
+                    <>Nenhuma Conta Google vinculada ainda. Clique em <strong>Vincular Conta Google (1 Clique)</strong> para autenticar direto no Google.</>
+                  )}
+                </div>
+              </div>
+              {selfRbacUser && (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {selfRbacUser.hasPassword && (
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-200/80 dark:bg-white/10 text-slate-700 dark:text-slate-300">
+                      Senha Ativa
+                    </span>
+                  )}
+                  {linkedGoogleEmail && (
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-blue-500/15 text-blue-600 dark:text-blue-300">
+                      Google 1-Clique
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {googleFeedback && (
+              <div
+                className={cn(
+                  "flex items-start gap-2.5 px-4 py-3 rounded-2xl text-xs font-medium border animate-in fade-in duration-200",
+                  googleFeedback.type === 'success'
+                    ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300"
+                    : "bg-rose-500/10 border-rose-500/25 text-rose-600 dark:text-rose-400"
+                )}
+              >
+                {googleFeedback.type === 'success' ? (
+                  <CheckCircle2 size={16} className="mt-0.5 shrink-0 text-emerald-500" />
+                ) : (
+                  <AlertCircle size={16} className="mt-0.5 shrink-0 text-rose-500" />
+                )}
+                <span>{googleFeedback.message}</span>
+              </div>
+            )}
+
+            {/* Resumo Efetivo de Módulos Liberados pelo Perfil RBAC */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-[#8696a0]">
+                  Módulos Liberados no seu Perfil nesta Empresa
+                </span>
+                <span className="text-[11px] font-semibold text-slate-500 dark:text-[#8696a0]">
+                  {
+                    RBAC_MODULES_CATALOG.filter((m) =>
+                      hasModulePermission(rbacSession?.permissions, m.key, 'view')
+                    ).length
+                  }{' '}
+                  de {RBAC_MODULES_CATALOG.length} módulos
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {RBAC_MODULES_CATALOG.map((mod) => {
+                  const granted =
+                    Boolean(rbacSession?.isMasterAdmin || rbacSession?.isCompanyOwner) ||
+                    hasModulePermission(rbacSession?.permissions, mod.key, 'view');
+                  const canEditMod =
+                    Boolean(rbacSession?.isMasterAdmin || rbacSession?.isCompanyOwner) ||
+                    hasModulePermission(rbacSession?.permissions, mod.key, 'create_edit');
+                  return (
+                    <span
+                      key={mod.key}
+                      title={mod.description}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-colors",
+                        granted
+                          ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300"
+                          : "bg-slate-100 dark:bg-[#111b21]/50 border-slate-200/70 dark:border-[#2a3942] text-slate-400 dark:text-slate-500"
+                      )}
+                    >
+                      {granted ? <Check size={12} className="text-emerald-500" /> : <Lock size={11} />}
+                      <span>{mod.shortLabel}</span>
+                      {granted && (
+                        <span className="text-[10px] opacity-75">
+                          ({canEditMod ? 'Edição' : 'Leitura'})
+                        </span>
+                      )}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
           </div>
 
-          {/* Renderização Ordenada Dinâmica dos Cards */}
-          {sectionsOrder
-            .filter((sectionId) => sectionId !== 'cardapio' || Boolean(linkCardapio.trim()))
-            .map((sectionId, index) => renderSection(sectionId, index))}
+          {canEditCompanySettings ? (
+            <>
+              {/* Banner de Ajuda & DND Control */}
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-gradient-to-r from-indigo-500/10 via-purple-500/10 to-transparent p-4 rounded-2xl border border-indigo-500/20 text-xs text-slate-600 dark:text-slate-300 animate-in fade-in duration-300">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-indigo-500/20 text-indigo-500 dark:text-indigo-400">
+                    <ArrowUpDown size={16} />
+                  </div>
+                  <div>
+                    <span className="font-bold text-slate-800 dark:text-slate-100 block">Personalização de Menus (Drag & Drop)</span>
+                    <span className="text-slate-500 dark:text-slate-400">Arraste os cards pelas alças laterais ou use as setas para definir sua ordem de preferência.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleResetSectionsOrder}
+                  className="px-3 py-1.5 bg-white dark:bg-[#182229] hover:bg-slate-100 dark:hover:bg-[#202c33] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-[#222d34] rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all shadow-sm shrink-0 hover:scale-105 active:scale-95"
+                  title="Restaurar a ordem original de fábrica"
+                >
+                  <RotateCcw size={13} />
+                  Restaurar Ordem Padrão
+                </button>
+              </div>
+
+              {/* Renderização Ordenada Dinâmica dos Cards */}
+              {sectionsOrder
+                .filter((sectionId) => sectionId !== 'cardapio' || Boolean(linkCardapio.trim()))
+                .map((sectionId, index) => renderSection(sectionId, index))}
+            </>
+          ) : (
+            /* Estado Read-Only / Protegido para Usuários Sem Permissão de Editar Credenciais da Empresa */
+            <div className="bg-white dark:bg-[#202c33] rounded-3xl border border-slate-200/80 dark:border-[#2a3942] p-6 space-y-4 shadow-sm">
+              <div className="flex items-start gap-3">
+                <div className="p-2.5 rounded-2xl bg-amber-500/10 text-amber-600 dark:text-amber-400 shrink-0">
+                  <Lock size={20} />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-bold text-slate-800 dark:text-slate-100">
+                    Credenciais Globais & Integrações da Empresa Protegidas
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-[#8696a0] mt-1 leading-relaxed">
+                    Tokens de API (Gastrofood, PIX, Webhooks) e variáveis globais da empresa são exibidos apenas para perfis com a permissão{' '}
+                    <strong>Usuários & Configurações da Empresa (Criar/Editar)</strong>.
+                  </p>
+                </div>
+              </div>
+
+              {(tenantInfo?.name || endereco || linkCardapio) && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 text-xs">
+                  {tenantInfo?.name && (
+                    <div className="p-3 rounded-2xl bg-slate-50 dark:bg-[#111b21]/60 border border-slate-200/60 dark:border-[#2a3942]">
+                      <span className="text-[10px] font-bold uppercase text-slate-400 block">Empresa Ativa</span>
+                      <span className="font-semibold text-slate-700 dark:text-slate-200">{tenantInfo.name}</span>
+                    </div>
+                  )}
+                  {endereco && (
+                    <div className="p-3 rounded-2xl bg-slate-50 dark:bg-[#111b21]/60 border border-slate-200/60 dark:border-[#2a3942]">
+                      <span className="text-[10px] font-bold uppercase text-slate-400 block">Endereço Cadastrado</span>
+                      <span className="font-semibold text-slate-700 dark:text-slate-200">{endereco}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

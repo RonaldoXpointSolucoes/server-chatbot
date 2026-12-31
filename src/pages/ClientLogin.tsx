@@ -9,11 +9,28 @@ import LoginErrorAlert from '../components/LoginErrorAlert';
 import InfraHealthModal from '../components/InfraHealthModal';
 import { parseLoginError, LoginErrorInfo } from '../utils/authErrorDiagnostics';
 import {
-  isEmailInAllowedList,
   saveStoredAllowedGoogleEmails,
   useXPointRemoteStore,
   normalizeEmail,
 } from '../hooks/useXPointRemoteBridge';
+import {
+  startTenantGoogleOAuth,
+  consumeTenantGoogleOAuthCallback,
+  verifyGoogleOAuthIdentity,
+  isTenantGoogleOAuthCallbackLocation,
+  type VerifiedGoogleOAuthIdentity,
+} from '../utils/tenantGoogleOAuth';
+import {
+  authenticateWithVerifiedGoogle,
+  linkGoogleToTenantUser,
+  persistActiveRbacSession,
+  persistLoginRbacFromCheckLogin,
+  readActiveRbacSession,
+  logSecurityAuditEvent,
+  type AuthorizedCompanySummary,
+  type GoogleAuthResolutionResult,
+} from '../services/rbacService';
+import { resolveDefaultLandingPath } from '../utils/rbacEngine.mjs';
 import {
   isRemoteAccessEnabledForCompany,
   clearLegacyGlobalRemoteStorage,
@@ -80,29 +97,43 @@ export default function ClientLogin() {
   const [showFaceSuccess, setShowFaceSuccess] = useState(false);
   const [faceVerifyError, setFaceVerifyError] = useState('');
 
-  // Estados do Login com o Google e Vínculo Inteligente de Empresas
+  // Estados do Login com Conta Google 1-Clique, Seletor de Empresas Autorizadas e Vínculo Seguro
   const [googleLinkModal, setGoogleLinkModal] = useState<{
     open: boolean;
+    verifiedIdentity: VerifiedGoogleOAuthIdentity | null;
     email: string;
     name: string;
     authUserId: string;
-    mode: 'link' | 'create';
     linkEmail: string;
     linkPass: string;
-    newCompanyName: string;
+    showPass: boolean;
     error: string;
     loading: boolean;
   }>({
     open: false,
+    verifiedIdentity: null,
     email: '',
     name: '',
     authUserId: '',
-    mode: 'link',
     linkEmail: '',
     linkPass: '',
-    newCompanyName: '',
+    showPass: false,
     error: '',
     loading: false
+  });
+
+  const [authorizedCompanyPicker, setAuthorizedCompanyPicker] = useState<{
+    open: boolean;
+    verifiedIdentity: VerifiedGoogleOAuthIdentity | null;
+    companies: AuthorizedCompanySummary[];
+    primaryResult: GoogleAuthResolutionResult | null;
+    loadingTenantId: string | null;
+  }>({
+    open: false,
+    verifiedIdentity: null,
+    companies: [],
+    primaryResult: null,
+    loadingTenantId: null
   });
 
   // Novos estados para fluxo de vínculo inteligente (Zero Cliques)
@@ -289,7 +320,7 @@ export default function ClientLogin() {
 
         if (authResult.type === 'admin') {
            tenantData = authResult.user;
-           userName = authResult.user.name;
+           userName = authResult.tenant_user?.full_name || authResult.user.name;
            userRole = 'admin';
 
            // Defesa contra empresas órfãs/duplicadas sem instância vinculada
@@ -305,33 +336,21 @@ export default function ClientLogin() {
 
                  if (siblingCompanies && siblingCompanies.length > 0) {
                     tenantData = siblingCompanies[0];
-                    userName = siblingCompanies[0].name;
+                    userName = authResult.tenant_user?.full_name || siblingCompanies[0].name;
                  }
               }
            } catch (siblingErr) {
               console.warn("Erro ao verificar sibling companies no Face ID:", siblingErr);
-           }
-           
-           // Busca o nome real do administrador na tabela tenant_users
-           try {
-              const { data: userProfile } = await supabase
-                .from('tenant_users')
-                .select('full_name')
-                .eq('email', authResult.user.email)
-                .maybeSingle();
-                
-              if (userProfile && userProfile.full_name) {
-                 userName = userProfile.full_name;
-              }
-           } catch (err) {
-              console.error("Erro ao buscar perfil real do admin no Face ID:", err);
            }
         } else if (authResult.type === 'agent') {
            tenantData = authResult.parent;
            userName = authResult.user.full_name;
            userRole = authResult.user.role;
            allowedInstances = authResult.user.allowed_instances || [];
-           allowedCompanies = authResult.user.allowed_companies || [];
+           const rawComps = Array.isArray(authResult.user.allowed_companies)
+             ? authResult.user.allowed_companies
+             : [];
+           allowedCompanies = rawComps.length > 0 ? rawComps : (tenantData?.id ? [tenantData.id] : []);
         }
 
         localStorage.setItem('keep_logged', 'true');
@@ -348,19 +367,23 @@ export default function ClientLogin() {
            return;
         }
 
+        const cleanFaceEmail = matchedEmail.trim().toLowerCase();
         const storage = localStorage;
         storage.setItem('current_tenant_id', tenantData.id);
         storage.setItem('current_tenant_name', tenantData.name);
         storage.setItem('current_user_name', userName);
         storage.setItem('current_user_role', userRole);
-        storage.setItem('current_user_email', matchedEmail.trim().toLowerCase());
-        if (signInData?.user?.id) {
-           storage.setItem('current_user_id', signInData.user.id);
+        storage.setItem('current_user_email', cleanFaceEmail);
+        const resolvedUid = authResult.tenant_user?.id || signInData?.user?.id || '';
+        if (resolvedUid) {
+           storage.setItem('current_user_id', resolvedUid);
         }
         storage.setItem('allowed_instances', JSON.stringify(allowedInstances || []));
         storage.setItem('allowed_companies', JSON.stringify(allowedCompanies || []));
 
-        navigate('/chat', { replace: true });
+        syncRemoteAccessStorageForCompany(tenantData, cleanFaceEmail);
+        const rbacSession = persistLoginRbacFromCheckLogin(authResult, tenantData.id, { keepLogged: true });
+        navigate(resolveDefaultLandingPath(rbacSession.permissions), { replace: true });
       } else {
         // Pega a melhor similaridade para fins de log
         const bestConfidence = compareResults.length > 0 ? Math.max(...compareResults.map(r => r.confidence)) : 0;
@@ -496,7 +519,7 @@ export default function ClientLogin() {
 
       if (authResult.type === 'admin') {
          tenantData = authResult.user;
-         userName = authResult.user.name;
+         userName = authResult.tenant_user?.full_name || authResult.user.name;
          userRole = 'admin';
 
          // Defesa contra empresas órfãs/duplicadas sem instância vinculada
@@ -512,55 +535,50 @@ export default function ClientLogin() {
 
                if (siblingCompanies && siblingCompanies.length > 0) {
                   tenantData = siblingCompanies[0];
-                  userName = siblingCompanies[0].name;
+                  userName = authResult.tenant_user?.full_name || siblingCompanies[0].name;
                }
             }
          } catch (siblingErr) {
             console.warn("Erro ao verificar sibling companies no Link Face:", siblingErr);
-         }
-
-         try {
-            const { data: userProfile } = await supabase
-              .from('tenant_users')
-              .select('full_name')
-              .eq('email', authResult.user.email)
-              .maybeSingle();
-              
-            if (userProfile && userProfile.full_name) {
-               userName = userProfile.full_name;
-            }
-         } catch (err) {
-            console.error("Erro ao buscar perfil real do admin no Face ID:", err);
          }
       } else if (authResult.type === 'agent') {
          tenantData = authResult.parent;
          userName = authResult.user.full_name;
          userRole = authResult.user.role;
          allowedInstances = authResult.user.allowed_instances || [];
-         allowedCompanies = authResult.user.allowed_companies || [];
+         const rawComps = Array.isArray(authResult.user.allowed_companies)
+           ? authResult.user.allowed_companies
+           : [];
+         allowedCompanies = rawComps.length > 0 ? rawComps : (tenantData?.id ? [tenantData.id] : []);
       }
 
       stopCamera();
       setShowFaceSuccess(true);
 
+      const cleanLinkEmail = faceLinkEmail.trim().toLowerCase();
       const storage = localStorage;
       storage.setItem('current_tenant_id', tenantData.id);
       storage.setItem('current_tenant_name', tenantData.name);
       storage.setItem('current_user_name', userName);
       storage.setItem('current_user_role', userRole);
-      storage.setItem('current_user_email', faceLinkEmail.trim().toLowerCase());
-      if (signInData?.user?.id) {
-         storage.setItem('current_user_id', signInData.user.id);
+      storage.setItem('current_user_email', cleanLinkEmail);
+      const resolvedUid = authResult.tenant_user?.id || signInData?.user?.id || '';
+      if (resolvedUid) {
+         storage.setItem('current_user_id', resolvedUid);
       }
       storage.setItem('allowed_instances', JSON.stringify(allowedInstances || []));
       storage.setItem('allowed_companies', JSON.stringify(allowedCompanies || []));
+
+      syncRemoteAccessStorageForCompany(tenantData, cleanLinkEmail);
+      const rbacSession = persistLoginRbacFromCheckLogin(authResult, tenantData.id, { keepLogged: true });
+      const targetPath = resolveDefaultLandingPath(rbacSession.permissions);
 
       setTimeout(() => {
         setFaceIdActive(false);
         setFaceLinkingStep(false);
         setCapturedPhotoForLink(null);
         setShowFaceSuccess(false);
-        navigate('/chat', { replace: true });
+        navigate(targetPath, { replace: true });
       }, 2000);
 
     } catch (e: any) {
@@ -572,302 +590,465 @@ export default function ClientLogin() {
 
   const navigate = useNavigate();
 
-
-  const saveUserSessionAndRedirect = (
-    tenantData: any,
-    userName: string,
-    userRole: string,
-    userEmail: string,
-    userId: string,
-    allowedInstances: any[],
-    allowedCompanies: any[]
-  ) => {
-    localStorage.setItem('keep_logged', 'true');
-    localStorage.setItem('current_tenant_id', tenantData.id);
-    localStorage.setItem('current_tenant_name', tenantData.name);
-    localStorage.setItem('current_user_name', userName);
-    localStorage.setItem('current_user_role', userRole);
-    localStorage.setItem('current_user_email', userEmail);
-    if (userId) {
-      localStorage.setItem('current_user_id', userId);
+  const clearStoredClientSessionKeys = () => {
+    for (const store of [localStorage, sessionStorage]) {
+      store.removeItem('current_tenant_id');
+      store.removeItem('current_tenant_name');
+      store.removeItem('current_user_name');
+      store.removeItem('current_user_role');
+      store.removeItem('current_user_email');
+      store.removeItem('current_user_id');
+      store.removeItem('allowed_instances');
+      store.removeItem('allowed_companies');
     }
-    localStorage.setItem('allowed_instances', JSON.stringify(allowedInstances || []));
-    localStorage.setItem('allowed_companies', JSON.stringify(allowedCompanies || []));
-    const searchStr = typeof window !== 'undefined' ? (window.location.search || '') : '';
-    navigate(`/chat${searchStr}`, { replace: true });
   };
 
-  const handleGoogleLogin = async () => {
+  const finalizeGoogleAuthorizedSession = (
+    authRes: GoogleAuthResolutionResult,
+    verifiedIdentity: VerifiedGoogleOAuthIdentity
+  ) => {
+    if (!authRes.authorized || !authRes.activeTenantId || !authRes.company) return;
+
+    useChatStore.getState().clearStore();
+    clearStoredClientSessionKeys();
+
+    const activeCompany = authRes.company as Record<string, any>;
+    const tenantId = authRes.activeTenantId;
+    const tenantName = String(activeCompany.name || activeCompany.trade_name || 'Empresa');
+    const resolvedUserName = String(authRes.userName || verifiedIdentity.fullName || authRes.userEmail);
+    const resolvedRole = String(authRes.effectiveRole || authRes.rbacContext?.legacyRoleNormalized || 'agent');
+    const resolvedEmail = normalizeEmail(authRes.userEmail || verifiedIdentity.email);
+    const tenantUserId =
+      (authRes.tenantUser && typeof authRes.tenantUser.id === 'string' && authRes.tenantUser.id) ||
+      verifiedIdentity.authUserId ||
+      '';
+    const resolvedAllowedCompanies =
+      authRes.allowedCompanies && authRes.allowedCompanies.length > 0
+        ? authRes.allowedCompanies
+        : [tenantId];
+    const resolvedAllowedInstances = authRes.allowedInstances || [];
+
+    localStorage.setItem('keep_logged', 'true');
+    localStorage.setItem('current_tenant_id', tenantId);
+    localStorage.setItem('current_tenant_name', tenantName);
+    localStorage.setItem('current_user_name', resolvedUserName);
+    localStorage.setItem('current_user_role', resolvedRole);
+    localStorage.setItem('current_user_email', resolvedEmail);
+    if (tenantUserId) {
+      localStorage.setItem('current_user_id', tenantUserId);
+    }
+    localStorage.setItem('allowed_instances', JSON.stringify(resolvedAllowedInstances));
+    localStorage.setItem('allowed_companies', JSON.stringify(resolvedAllowedCompanies));
+
+    const persistedRbac = persistActiveRbacSession({
+      tenantId,
+      tenantUserId: tenantUserId || null,
+      userEmail: resolvedEmail,
+      userName: resolvedUserName,
+      googleEmail: normalizeEmail(verifiedIdentity.email),
+      rbacProfileId: authRes.rbacContext?.profileId || authRes.rbacProfile?.id || null,
+      rbacProfileUuid: authRes.rbacProfile?.dbId || null,
+      rbacProfileName: authRes.rbacContext?.profileName || authRes.rbacProfile?.name || null,
+      rbacBadgeColor: authRes.rbacContext?.badgeColor || authRes.rbacProfile?.badgeColor || null,
+      isSystemProfile: authRes.rbacContext?.isSystemProfile,
+      isMasterAdmin: authRes.isMasterAdmin,
+      isCompanyOwner: authRes.isCompanyOwner,
+      legacyRole: resolvedRole,
+      permissions: authRes.permissions,
+      keepLogged: true
+    });
+
+    syncRemoteAccessStorageForCompany(activeCompany, resolvedEmail);
+
+    const landingPath =
+      authRes.defaultLandingPath || resolveDefaultLandingPath(persistedRbac.permissions);
+    setAuthorizedCompanyPicker({
+      open: false,
+      verifiedIdentity: null,
+      companies: [],
+      primaryResult: null,
+      loadingTenantId: null
+    });
+    setIsLoading(false);
+    navigate(landingPath, { replace: true });
+  };
+
+  const resolveAndCompleteVerifiedGoogleAuth = async (
+    verifiedIdentity: VerifiedGoogleOAuthIdentity,
+    options?: {
+      targetTenantId?: string | null;
+      accessToken?: string | null;
+      refreshToken?: string | null;
+      skipMultiCompanyPicker?: boolean;
+    }
+  ) => {
     setIsLoading(true);
     setErrorMsg('');
     setLoginError(null);
+
     try {
-      const origin = window.location.origin;
-      const { error } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: {
-          redirectTo: origin,
-          queryParams: {
-            access_type: 'offline',
-            prompt: 'select_account'
-          }
-        }
+      const authRes = await authenticateWithVerifiedGoogle({
+        email: verifiedIdentity.email,
+        googleSub: verifiedIdentity.googleSub,
+        fullName: verifiedIdentity.fullName,
+        avatarUrl: verifiedIdentity.avatarUrl,
+        targetTenantId: options?.targetTenantId ?? null,
+        routePath: typeof window !== 'undefined' ? window.location.pathname : '/login',
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
+        persistSession: false,
+        keepLogged: true
       });
-      if (error) throw error;
+
+      if (!authRes.authorized) {
+        await supabase.auth.signOut().catch(() => {});
+        clearLegacyGlobalRemoteStorage(localStorage);
+        useXPointRemoteStore.getState().resetForTenantChange(null);
+        setIsLoading(false);
+
+        if (authRes.code === 'USER_INACTIVE') {
+          const msg = 'Seu acesso corporativo foi suspenso pelo administrador da empresa.';
+          setErrorMsg(msg);
+          setLoginError(parseLoginError({ message: msg }, msg));
+          return;
+        }
+
+        if (authRes.code === 'COMPANY_SUSPENDED') {
+          const msg =
+            authRes.error || 'Acesso bloqueado: empresa suspensa ou indisponível. Contate o suporte.';
+          setErrorMsg(msg);
+          setLoginError(parseLoginError({ message: msg }, msg));
+          return;
+        }
+
+        // EMAIL_NOT_AUTHORIZED: Abre modal seguro para vincular esta Conta Google já verificada (read-only) a uma credencial corporativa existente
+        setGoogleLinkModal({
+          open: true,
+          verifiedIdentity,
+          email: verifiedIdentity.email,
+          name: verifiedIdentity.fullName || verifiedIdentity.email.split('@')[0],
+          authUserId: verifiedIdentity.authUserId,
+          linkEmail: '',
+          linkPass: '',
+          showPass: false,
+          error: '',
+          loading: false
+        });
+        return;
+      }
+
+      if (options?.accessToken && options?.refreshToken) {
+        await supabase.auth
+          .setSession({
+            access_token: options.accessToken,
+            refresh_token: options.refreshToken
+          })
+          .catch(() => {});
+      }
+
+      if (
+        authRes.authorizedCompanies.length > 1 &&
+        !options?.targetTenantId &&
+        !options?.skipMultiCompanyPicker
+      ) {
+        setIsLoading(false);
+        setAuthorizedCompanyPicker({
+          open: true,
+          verifiedIdentity,
+          companies: authRes.authorizedCompanies,
+          primaryResult: authRes,
+          loadingTenantId: null
+        });
+        return;
+      }
+
+      finalizeGoogleAuthorizedSession(authRes, verifiedIdentity);
     } catch (err: any) {
-      console.error('Google OAuth error:', err);
+      console.error('Erro ao resolver sessão Google:', err);
       setIsLoading(false);
-      setErrorMsg(err.message || 'Falha ao autenticar com a conta Google.');
+      const msg = err?.message || 'Falha ao validar sua Conta Google junto ao servidor.';
+      setErrorMsg(msg);
+      setLoginError(parseLoginError(err, msg));
     }
   };
 
-  // Efetua o vínculo de uma conta Google à empresa existente
+  const handleSelectAuthorizedGoogleCompany = async (chosenCompanyId: string) => {
+    const picker = authorizedCompanyPicker;
+    if (!picker.verifiedIdentity) return;
+
+    if (picker.primaryResult && picker.primaryResult.activeTenantId === chosenCompanyId) {
+      finalizeGoogleAuthorizedSession(picker.primaryResult, picker.verifiedIdentity);
+      return;
+    }
+
+    setAuthorizedCompanyPicker(prev => ({ ...prev, loadingTenantId: chosenCompanyId }));
+    await resolveAndCompleteVerifiedGoogleAuth(picker.verifiedIdentity, {
+      targetTenantId: chosenCompanyId,
+      skipMultiCompanyPicker: true
+    });
+  };
+
+  // 1-Click Google OAuth: DEVE abrir window.open SINCRONAMENTE na pilha do clique (zero await antes de startTenantGoogleOAuth!)
+  const handleGoogleLogin = () => {
+    const currentLoginPath =
+      typeof window !== 'undefined' && window.location.pathname === '/login' ? '/login' : '/';
+    const oauthPromise = startTenantGoogleOAuth({
+      mode: 'login',
+      returnPath: currentLoginPath
+    });
+
+    setIsLoading(true);
+    setErrorMsg('');
+    setLoginError(null);
+
+    oauthPromise
+      .then(async (callbackPayload) => {
+        if (!callbackPayload) {
+          // Modo same-tab redirect em mobile/PWA: a navegação já foi disparada
+          return;
+        }
+        const verifiedIdentity = await verifyGoogleOAuthIdentity(callbackPayload.accessToken);
+        await resolveAndCompleteVerifiedGoogleAuth(verifiedIdentity, {
+          accessToken: callbackPayload.accessToken,
+          refreshToken: callbackPayload.refreshToken
+        });
+      })
+      .catch((err: any) => {
+        console.warn('Google OAuth popup encerrado ou falhou:', err);
+        setIsLoading(false);
+        const msg = String(err?.message || '');
+        if (msg && !/fechada antes de concluir/i.test(msg)) {
+          setErrorMsg(msg);
+          setLoginError(parseLoginError(err, msg));
+        }
+      });
+  };
+
+  // Vincula a Conta Google já verificada (read-only) a um usuário corporativo autenticado por senha
   const handleLinkGoogleToCompany = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!googleLinkModal.linkEmail.trim() || !googleLinkModal.linkPass.trim()) return;
+    if (!googleLinkModal.linkEmail.trim() || !googleLinkModal.linkPass.trim() || !googleLinkModal.verifiedIdentity) {
+      return;
+    }
 
     setGoogleLinkModal(prev => ({ ...prev, loading: true, error: '' }));
     try {
+      const verifiedIdentity = googleLinkModal.verifiedIdentity;
       const { data: authResult, error: authError } = await supabase.rpc('check_login', {
         p_email: googleLinkModal.linkEmail.trim().toLowerCase(),
         p_password: googleLinkModal.linkPass.trim()
       });
 
       if (authError || !authResult) {
+        const customErr =
+          authError?.code === 'P0001'
+            ? authError.message
+            : 'Credencial corporativa ou senha incorretas para autorizar o vínculo.';
         setGoogleLinkModal(prev => ({
           ...prev,
           loading: false,
-          error: 'E-mail corporativo ou senha incorretos para validação da empresa.'
+          error: customErr
         }));
         return;
       }
 
+      let boundTenantId: string | null = null;
+
       if (authResult.type === 'admin') {
         const comp = authResult.user;
-        const currentSettings = comp.settings || {};
+        boundTenantId = String(comp.id);
+        const currentSettings = comp.settings && typeof comp.settings === 'object' ? comp.settings : {};
         const updatedSettings = {
           ...currentSettings,
-          google_email: googleLinkModal.email
+          google_email: verifiedIdentity.email
         };
 
-        await masterSupabase
+        const { error: compUpdErr } = await masterSupabase
           .from('companies')
           .update({ settings: updatedSettings })
           .eq('id', comp.id);
+        if (compUpdErr) throw compUpdErr;
 
-        saveUserSessionAndRedirect(
-          comp,
-          comp.name,
-          'admin',
-          googleLinkModal.email,
-          googleLinkModal.authUserId,
-          [comp.evolution_api_instance],
-          [comp.id]
-        );
+        if (authResult.tenant_user?.id) {
+          await linkGoogleToTenantUser(
+            boundTenantId,
+            String(authResult.tenant_user.id),
+            {
+              email: verifiedIdentity.email,
+              googleSub: verifiedIdentity.googleSub,
+              avatarUrl: verifiedIdentity.avatarUrl,
+              fullName: verifiedIdentity.fullName
+            },
+            {
+              tenantUserId: String(authResult.tenant_user.id),
+              name: String(authResult.tenant_user.full_name || comp.name),
+              email: String(comp.email || verifiedIdentity.email),
+              role: 'admin'
+            }
+          );
+        } else {
+          await logSecurityAuditEvent(boundTenantId, {
+            eventCategory: 'auth',
+            eventAction: 'google_account_linked',
+            severity: 'info',
+            actor: {
+              name: String(comp.name || verifiedIdentity.email),
+              email: String(comp.email || verifiedIdentity.email),
+              role: 'admin'
+            },
+            targetEntityType: 'company',
+            targetEntityId: boundTenantId,
+            targetLabel: String(comp.name || boundTenantId),
+            summaryPtBr: `Conta Google "${verifiedIdentity.email}" vinculada ao administrador proprietário de "${comp.name}".`,
+            authMethod: 'google'
+          });
+        }
       } else if (authResult.type === 'agent') {
         const agent = authResult.user;
         const parentComp = authResult.parent;
-        const currentSettings = agent.settings || {};
-        const updatedSettings = {
-          ...currentSettings,
-          google_email: googleLinkModal.email
-        };
+        boundTenantId = String(parentComp?.id || agent.tenant_id);
 
-        await masterSupabase
-          .from('tenant_users')
-          .update({ settings: updatedSettings })
-          .eq('id', agent.id);
-
-        saveUserSessionAndRedirect(
-          parentComp,
-          agent.full_name,
-          agent.role || 'agent',
-          googleLinkModal.email,
-          googleLinkModal.authUserId,
-          agent.allowed_instances || [],
-          agent.allowed_companies || []
+        await linkGoogleToTenantUser(
+          boundTenantId,
+          String(agent.id),
+          {
+            email: verifiedIdentity.email,
+            googleSub: verifiedIdentity.googleSub,
+            avatarUrl: verifiedIdentity.avatarUrl,
+            fullName: verifiedIdentity.fullName
+          },
+          {
+            tenantUserId: String(agent.id),
+            name: String(agent.full_name || verifiedIdentity.email),
+            email: String(agent.email || verifiedIdentity.email),
+            role: String(agent.role || 'agent')
+          }
         );
       }
+
+      setGoogleLinkModal(prev => ({ ...prev, open: false, loading: false, linkPass: '' }));
+      await resolveAndCompleteVerifiedGoogleAuth(verifiedIdentity, {
+        targetTenantId: boundTenantId,
+        skipMultiCompanyPicker: Boolean(boundTenantId)
+      });
     } catch (err: any) {
-      console.error('Erro ao vincular Google:', err);
+      console.error('Erro ao vincular Conta Google:', err);
       setGoogleLinkModal(prev => ({
         ...prev,
         loading: false,
-        error: err.message || 'Erro inesperado ao vincular empresa.'
+        error: err?.message || 'Erro inesperado ao vincular Conta Google.'
       }));
     }
   };
 
-  // Cria uma nova empresa vinculada a esta conta Google
-  const handleCreateCompanyWithGoogle = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!googleLinkModal.newCompanyName.trim()) return;
+  // Processa callbacks 1-Clique do Google OAuth (popup e same-tab) e redireciona sessões já autenticadas
+  useEffect(() => {
+    let cancelled = false;
 
-    setGoogleLinkModal(prev => ({ ...prev, loading: true, error: '' }));
-    try {
-      const newCompanyId = crypto.randomUUID();
-      const payload = {
-        id: newCompanyId,
-        name: googleLinkModal.newCompanyName.trim(),
-        email: googleLinkModal.email,
-        password: crypto.randomUUID().slice(0, 12),
-        global_api_key: crypto.randomUUID(),
-        status: 'active',
-        settings: { google_email: googleLinkModal.email },
-        current_period_end: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-      };
+    const checkAuthAndOAuthReturn = async () => {
+      // 1. PRIORIDADE MÁXIMA: Consumir callback do Google OAuth (garante relay e window.close() imediato em popup!)
+      if (isTenantGoogleOAuthCallbackLocation()) {
+        const consumed = await consumeTenantGoogleOAuthCallback();
+        if (consumed.handledInPopup) {
+          return;
+        }
+        if (consumed.error) {
+          if (!cancelled) {
+            setIsLoading(false);
+            setErrorMsg(consumed.error);
+            setLoginError(parseLoginError({ message: consumed.error }, consumed.error));
+          }
+          return;
+        }
+        if (consumed.payload?.accessToken) {
+          if (
+            (consumed.payload.mode === 'link_self' || consumed.payload.mode === 'link_user') &&
+            consumed.payload.returnPath &&
+            consumed.payload.returnPath !== '/' &&
+            consumed.payload.returnPath !== '/login'
+          ) {
+            // Caso o Supabase tenha redirecionado same-tab de vínculo para a raiz Site URL, conclui o vínculo se targetUserId/tenantId existirem
+            if (consumed.payload.tenantId && consumed.payload.targetUserId) {
+              try {
+                const verified = await verifyGoogleOAuthIdentity(consumed.payload.accessToken);
+                await linkGoogleToTenantUser(consumed.payload.tenantId, consumed.payload.targetUserId, {
+                  email: verified.email,
+                  googleSub: verified.googleSub,
+                  avatarUrl: verified.avatarUrl,
+                  fullName: verified.fullName
+                });
+              } catch (linkErr) {
+                console.warn('Falha ao concluir vínculo Google em redirect raiz:', linkErr);
+              }
+            }
+            navigate(consumed.payload.returnPath, { replace: true });
+            return;
+          }
 
-      const { data: createdComp, error: compErr } = await masterSupabase
-        .from('companies')
-        .insert(payload)
-        .select()
-        .single();
-
-      if (compErr || !createdComp) {
-        throw new Error(compErr?.message || 'Falha ao criar nova empresa.');
+          try {
+            if (!cancelled) setIsLoading(true);
+            const verifiedIdentity = await verifyGoogleOAuthIdentity(consumed.payload.accessToken);
+            if (!cancelled) {
+              await resolveAndCompleteVerifiedGoogleAuth(verifiedIdentity, {
+                accessToken: consumed.payload.accessToken,
+                refreshToken: consumed.payload.refreshToken
+              });
+            }
+          } catch (verifyErr: any) {
+            if (!cancelled) {
+              setIsLoading(false);
+              const msg = verifyErr?.message || 'Não foi possível validar o token da Conta Google.';
+              setErrorMsg(msg);
+              setLoginError(parseLoginError(verifyErr, msg));
+            }
+          }
+          return;
+        }
       }
 
-      // Cria o usuário de administração em tenant_users
-      await masterSupabase.from('tenant_users').insert({
-        tenant_id: newCompanyId,
-        user_id: googleLinkModal.authUserId || crypto.randomUUID(),
-        email: googleLinkModal.email,
-        full_name: googleLinkModal.name || `Admin - ${createdComp.name}`,
-        role: 'admin',
-        allowed_instances: [],
-        allowed_companies: [newCompanyId]
-      });
-
-      saveUserSessionAndRedirect(
-        createdComp,
-        googleLinkModal.name || createdComp.name,
-        'admin',
-        googleLinkModal.email,
-        googleLinkModal.authUserId,
-        [],
-        [newCompanyId]
-      );
-    } catch (err: any) {
-      console.error('Erro ao cadastrar empresa com Google:', err);
-      setGoogleLinkModal(prev => ({
-        ...prev,
-        loading: false,
-        error: err.message || 'Falha ao cadastrar nova empresa com o Google.'
-      }));
-    }
-  };
-
-
-  // Redireciona automaticamente se já estiver logado (e com todos os dados essenciais)
-  useEffect(() => {
-    const checkAuthAndOAuthReturn = async () => {
+      // 2. Se já existe sessão corporativa ativa neste navegador, redireciona para a rota inicial permitida pelo perfil RBAC
       const tenantId = localStorage.getItem('current_tenant_id') || sessionStorage.getItem('current_tenant_id');
       const tenantName = localStorage.getItem('current_tenant_name') || sessionStorage.getItem('current_tenant_name');
-      
+
       if (tenantId && tenantId !== 'undefined' && tenantName && tenantName !== 'undefined') {
-        navigate(`/chat${window.location.search || ''}`, { replace: true });
+        const activeRbac = readActiveRbacSession();
+        const landing = activeRbac ? resolveDefaultLandingPath(activeRbac.permissions) : '/chat';
+        const searchStr = window.location.search || '';
+        navigate(`${landing}${searchStr}`, { replace: true });
         return;
       } else if (tenantId) {
         localStorage.removeItem('current_tenant_id');
         sessionStorage.removeItem('current_tenant_id');
       }
 
-      // Verifica se há retorno de autenticação OAuth (Google) ativa
+      // 3. Fallback seguro caso o Supabase Auth tenha retornado uma sessão Google ativa sem parâmetros tenant_oauth (ZERO allComps[0]!)
       try {
         const { data: { session } } = await supabase.auth.getSession();
-        if (session?.user?.email) {
-          const gEmail = normalizeEmail(session.user.email);
-          const gName = session.user.user_metadata?.full_name || session.user.user_metadata?.name || gEmail.split('@')[0];
-          const authId = session.user.id;
+        const appProvider = String(session?.user?.app_metadata?.provider || '').toLowerCase();
+        const hasGoogleIdentity = Array.isArray(session?.user?.identities) &&
+          session!.user.identities!.some((id) => String(id?.provider || '').toLowerCase() === 'google');
 
-          setIsLoading(true);
-
-          // 1. Procura em companies (por email ou google_email)
-          const { data: compList } = await masterSupabase
-            .from('companies')
-            .select('*')
-            .or(`email.eq.${gEmail},settings->>google_email.eq.${gEmail}`)
-            .limit(1);
-
-          if (compList && compList.length > 0) {
-            const comp = compList[0];
-            syncRemoteAccessStorageForCompany(comp, gEmail);
-            saveUserSessionAndRedirect(comp, gName, 'admin', gEmail, authId, [comp.evolution_api_instance], [comp.id]);
-            return;
-          }
-
-          // 2. Procura em tenant_users
-          const { data: agentList } = await masterSupabase
-            .from('tenant_users')
-            .select('*, companies:tenant_id(*)')
-            .or(`email.eq.${gEmail},settings->>google_email.eq.${gEmail}`)
-            .limit(1);
-
-          if (agentList && agentList.length > 0) {
-            const agent = agentList[0];
-            const parentComp = agent.companies;
-            if (parentComp) {
-              syncRemoteAccessStorageForCompany(parentComp, gEmail);
-              saveUserSessionAndRedirect(
-                parentComp,
-                agent.full_name || gName,
-                agent.role || 'agent',
-                gEmail,
-                authId,
-                agent.allowed_instances || [parentComp.evolution_api_instance],
-                agent.allowed_companies || [parentComp.id]
-              );
-              return;
-            }
-          }
-
-          // 3. Verifica se o e-mail consta na Lista de E-mails Liberados (allowed_google_emails)
-          const { data: allComps } = await masterSupabase
-            .from('companies')
-            .select('*')
-            .limit(50);
-
-          const matchedAllowlistComp = (allComps || []).find((c: any) => {
-            const list: string[] = Array.isArray(c?.settings?.allowed_google_emails)
-              ? c.settings.allowed_google_emails.map((item: string) => normalizeEmail(item))
-              : [];
-            return list.includes(gEmail);
+        if (session?.access_token && (appProvider === 'google' || hasGoogleIdentity)) {
+          if (!cancelled) setIsLoading(true);
+          const verifiedIdentity = await verifyGoogleOAuthIdentity(session.access_token, {
+            authClient: supabase
           });
-
-          const fallbackTargetComp = matchedAllowlistComp || (allComps && allComps[0]);
-          if (matchedAllowlistComp || isEmailInAllowedList(gEmail, undefined, fallbackTargetComp?.id)) {
-            const targetComp = fallbackTargetComp;
-            if (targetComp) {
-              syncRemoteAccessStorageForCompany(targetComp, gEmail);
-              saveUserSessionAndRedirect(
-                targetComp,
-                gName,
-                'admin',
-                gEmail,
-                authId,
-                [targetComp.evolution_api_instance],
-                [targetComp.id]
-              );
-              return;
-            }
+          if (!cancelled) {
+            await resolveAndCompleteVerifiedGoogleAuth(verifiedIdentity, {
+              accessToken: session.access_token,
+              refreshToken: session.refresh_token
+            });
           }
-
-          // 4. Caso não conste na Lista de E-mails Liberados, bloqueia o acesso imediatamente
-          await supabase.auth.signOut();
-          clearLegacyGlobalRemoteStorage(localStorage);
-          useXPointRemoteStore.getState().resetForTenantChange(null);
-          setIsLoading(false);
-          const blockedMessage = `Acesso Restrito: O e-mail Google "${gEmail}" não consta na Lista de E-mails Liberados. Solicite a liberação ao administrador.`;
-          setErrorMsg(blockedMessage);
-          setLoginError(parseLoginError({ message: blockedMessage }, blockedMessage));
         }
       } catch (err) {
-        console.warn('Erro ao processar retorno OAuth:', err);
-        setIsLoading(false);
+        console.warn('Erro ao inspecionar sessão OAuth de retorno:', err);
+        if (!cancelled) setIsLoading(false);
       }
     };
 
     checkAuthAndOAuthReturn();
+    return () => {
+      cancelled = true;
+    };
   }, [navigate]);
 
   // Controle reativo robusto para iniciar/parar a câmera baseado no estado ativo do modal
@@ -930,7 +1111,7 @@ export default function ClientLogin() {
 
       if (authResult.type === 'admin') {
          tenantData = authResult.user;
-         userName = authResult.user.name;
+         userName = authResult.tenant_user?.full_name || authResult.user.name;
          userRole = 'admin';
 
          // Defesa contra empresas órfãs/duplicadas sem instância vinculada
@@ -947,7 +1128,7 @@ export default function ClientLogin() {
                if (siblingCompanies && siblingCompanies.length > 0) {
                   addDevLog('AUTH_FALLBACK_SIBLING', `Adotando empresa legítima com instância vinculada: ${siblingCompanies[0].name} (${siblingCompanies[0].id})`, 'info');
                   tenantData = siblingCompanies[0];
-                  userName = siblingCompanies[0].name;
+                  userName = authResult.tenant_user?.full_name || siblingCompanies[0].name;
                }
             }
          } catch (siblingErr) {
@@ -966,7 +1147,15 @@ export default function ClientLogin() {
          userName = authResult.user.full_name;
          userRole = authResult.user.role;
          allowedInstances = authResult.user.allowed_instances || [];
-         allowedCompanies = authResult.user.allowed_companies || [];
+         const rawAllowedComps = Array.isArray(authResult.user.allowed_companies)
+           ? authResult.user.allowed_companies
+           : [];
+         allowedCompanies =
+           rawAllowedComps.length > 0
+             ? rawAllowedComps
+             : tenantData?.id
+               ? [tenantData.id]
+               : [];
          
          if (allowedCompanies.length === 0) {
             addDevLog('NO_ALLOWED_COMPANIES', 'Agente não tem empresas permitidas.', 'error');
@@ -988,14 +1177,14 @@ export default function ClientLogin() {
               if (comp && comp.name) {
                 tenantData = comp;
               } else {
-                tenantData = { id: allowedCompanies[0], name: "X-Point Soluções" };
+                tenantData = { id: allowedCompanies[0], name: tenantData.name || 'Empresa Autorizada' };
               }
             } catch (_) {
-              tenantData = { id: allowedCompanies[0], name: "X-Point Soluções" };
+              tenantData = { id: allowedCompanies[0], name: tenantData.name || 'Empresa Autorizada' };
             }
          }
          if (!tenantData.name || tenantData.name === "Carregando...") {
-            tenantData.name = "X-Point Soluções";
+            tenantData.name = "Empresa Autorizada";
          }
       }
 
@@ -1051,19 +1240,23 @@ export default function ClientLogin() {
       storage.setItem('current_user_name', userName);
       storage.setItem('current_user_role', userRole);
       storage.setItem('current_user_email', cleanLoginEmail);
-      if (signInData?.user?.id) {
-         storage.setItem('current_user_id', signInData.user.id);
+      const resolvedTenantUserId = authResult.tenant_user?.id || signInData?.user?.id || '';
+      if (resolvedTenantUserId) {
+         storage.setItem('current_user_id', resolvedTenantUserId);
       }
 
       // Sincroniza e-mail autenticado estritamente no escopo da empresa ativa (quando habilitada para Acesso Remoto)
       syncRemoteAccessStorageForCompany(tenantData, cleanLoginEmail);
       
-      // RBAC Global: Salva as instâncias e empresas permitidas independentemente do papel
+      // RBAC Global: Salva as instâncias, empresas permitidas e matriz de permissões RBAC
       storage.setItem('allowed_instances', JSON.stringify(allowedInstances || []));
       storage.setItem('allowed_companies', JSON.stringify(allowedCompanies || []));
 
-      addDevLog('LOGIN_SUCCESS_FINAL', 'Processo de login concluído com sucesso. Redirecionando...', 'success');
-      navigate('/chat', { replace: true });
+      const rbacSession = persistLoginRbacFromCheckLogin(authResult, tenantData.id, { keepLogged });
+      const landingPath = resolveDefaultLandingPath(rbacSession.permissions);
+
+      addDevLog('LOGIN_SUCCESS_FINAL', `Processo de login concluído com sucesso (${rbacSession.rbacProfileName}). Redirecionando para ${landingPath}...`, 'success');
+      navigate(landingPath, { replace: true });
     } catch (err: any) {
       addDevLog('UNHANDLED_EXCEPTION', err, 'error');
       console.error(err);
@@ -1108,7 +1301,7 @@ export default function ClientLogin() {
               <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
               <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
             </svg>
-            <span>Entrar com o Google</span>
+            <span>Entrar com Conta Google</span>
           </button>
 
           {/* Botão Oficial Face ID */}
@@ -1650,6 +1843,205 @@ export default function ClientLogin() {
           100% { transform: rotate(360deg); }
         }
       `}</style>
+
+      {/* Modal 1-Clique: Seleção de Empresa Autorizada (apenas quando a Conta Google possui acesso a >1 empresas) */}
+      {authorizedCompanyPicker.open && authorizedCompanyPicker.verifiedIdentity && (
+        <div className={MODAL_SCROLL_BACKDROP_CLASS}>
+          <div className={MODAL_SCROLL_INNER_CLASS}>
+            <div className="w-full max-w-md bg-white dark:bg-[#1f2c34] border border-gray-200 dark:border-white/10 rounded-3xl p-6 sm:p-7 shadow-2xl relative animate-in fade-in zoom-in-95 duration-200">
+              <button
+                type="button"
+                onClick={() =>
+                  setAuthorizedCompanyPicker({
+                    open: false,
+                    verifiedIdentity: null,
+                    companies: [],
+                    primaryResult: null,
+                    loadingTenantId: null
+                  })
+                }
+                className="absolute top-4 right-4 p-2 text-gray-400 hover:text-gray-700 dark:hover:text-white rounded-full hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+              >
+                <X size={18} />
+              </button>
+
+              <div className="flex items-center gap-3 mb-4">
+                <div className="w-12 h-12 rounded-2xl bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                  <Building2 size={24} />
+                </div>
+                <div>
+                  <h2 className="text-lg font-bold text-gray-900 dark:text-white">
+                    Escolha a Empresa para Entrar
+                  </h2>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    Conta Google verificada: <strong className="text-gray-700 dark:text-gray-200">{authorizedCompanyPicker.verifiedIdentity.email}</strong>
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+                {authorizedCompanyPicker.companies.map((comp) => {
+                  const isPrimary = authorizedCompanyPicker.primaryResult?.activeTenantId === comp.id;
+                  const isBusy = authorizedCompanyPicker.loadingTenantId === comp.id;
+                  return (
+                    <button
+                      key={comp.id}
+                      type="button"
+                      disabled={Boolean(authorizedCompanyPicker.loadingTenantId)}
+                      onClick={() => handleSelectAuthorizedGoogleCompany(comp.id)}
+                      className="w-full text-left p-3.5 rounded-2xl border border-gray-200 dark:border-white/10 hover:border-blue-500 dark:hover:border-cyan-400 bg-gray-50/70 dark:bg-[#111b21]/80 hover:bg-blue-50/50 dark:hover:bg-[#2a3942] transition-all flex items-center justify-between gap-3 group disabled:opacity-60"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold text-sm text-gray-900 dark:text-white truncate">
+                            {comp.name}
+                          </span>
+                          {isPrimary && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                              Principal
+                            </span>
+                          )}
+                        </div>
+                        {comp.tradeName && comp.tradeName !== comp.name && (
+                          <p className="text-xs text-gray-500 dark:text-gray-400 truncate mt-0.5">
+                            {comp.tradeName}
+                          </p>
+                        )}
+                      </div>
+                      {isBusy ? (
+                        <Loader2 size={18} className="animate-spin text-blue-500 shrink-0" />
+                      ) : (
+                        <ArrowRight
+                          size={18}
+                          className="text-gray-400 group-hover:text-blue-500 group-hover:translate-x-0.5 transition-all shrink-0"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Seguro: Vincular Conta Google Verificada (Read-Only Badge • Zero Input Manual de E-mail Google) */}
+      {googleLinkModal.open && (
+        <div className={MODAL_SCROLL_BACKDROP_CLASS}>
+          <div className={MODAL_SCROLL_INNER_CLASS}>
+            <div className="w-full max-w-md bg-white dark:bg-[#1f2c34] border border-gray-200 dark:border-white/10 rounded-3xl p-6 sm:p-7 shadow-2xl relative animate-in fade-in zoom-in-95 duration-200">
+              <button
+                type="button"
+                onClick={() =>
+                  setGoogleLinkModal((prev) => ({
+                    ...prev,
+                    open: false,
+                    verifiedIdentity: null,
+                    linkPass: '',
+                    error: '',
+                    loading: false
+                  }))
+                }
+                className="absolute top-4 right-4 p-2 text-gray-400 hover:text-gray-700 dark:hover:text-white rounded-full hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+              >
+                <X size={18} />
+              </button>
+
+              <div className="flex flex-col items-center text-center mb-5">
+                <div className="w-12 h-12 rounded-2xl bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center mb-3">
+                  <Link2 size={24} />
+                </div>
+                <h2 className="text-lg font-bold text-gray-900 dark:text-white">
+                  Vincular Conta Google Verificada
+                </h2>
+                <p className="text-xs text-gray-500 dark:text-gray-400 mt-1 leading-relaxed">
+                  Esta Conta Google foi autenticada com sucesso, mas ainda não está associada a um usuário ativo.
+                </p>
+
+                {/* Badge Read-Only da Conta Google Verificada pelo Servidor */}
+                <div className="mt-3 inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-xs font-bold max-w-full">
+                  <Check size={14} className="text-emerald-500 shrink-0" />
+                  <span className="truncate">{googleLinkModal.email}</span>
+                </div>
+              </div>
+
+              <form onSubmit={handleLinkGoogleToCompany} className="space-y-3.5">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                    Seu Login Corporativo Existente
+                  </label>
+                  <input
+                    type="text"
+                    value={googleLinkModal.linkEmail}
+                    onChange={(e) =>
+                      setGoogleLinkModal((prev) => ({ ...prev, linkEmail: e.target.value, error: '' }))
+                    }
+                    placeholder="usuario@suaempresa.com.br"
+                    className="w-full bg-gray-100 dark:bg-[#111b21] border border-transparent focus:border-blue-500 rounded-xl px-4 py-2.5 text-sm text-gray-900 dark:text-white outline-none transition-all"
+                    required
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                    Senha Corporativa (Validação Única)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={googleLinkModal.showPass ? 'text' : 'password'}
+                      value={googleLinkModal.linkPass}
+                      onChange={(e) =>
+                        setGoogleLinkModal((prev) => ({ ...prev, linkPass: e.target.value, error: '' }))
+                      }
+                      placeholder="••••••••"
+                      className="w-full bg-gray-100 dark:bg-[#111b21] border border-transparent focus:border-blue-500 rounded-xl px-4 py-2.5 pr-11 text-sm text-gray-900 dark:text-white outline-none transition-all"
+                      required
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGoogleLinkModal((prev) => ({ ...prev, showPass: !prev.showPass }))
+                      }
+                      className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+                    >
+                      {googleLinkModal.showPass ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
+                </div>
+
+                {googleLinkModal.error && (
+                  <div className="flex items-start gap-2 p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-600 dark:text-red-400 text-xs font-medium">
+                    <AlertCircle size={15} className="mt-0.5 shrink-0" />
+                    <span>{googleLinkModal.error}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={googleLinkModal.loading}
+                  className="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 px-4 rounded-xl shadow-lg shadow-blue-500/25 transition-all flex items-center justify-center gap-2 text-sm disabled:opacity-60"
+                >
+                  {googleLinkModal.loading ? (
+                    <>
+                      <Loader2 size={16} className="animate-spin" />
+                      Vinculando e Entrando...
+                    </>
+                  ) : (
+                    <>
+                      Vincular Conta Google e Entrar <ArrowRight size={16} />
+                    </>
+                  )}
+                </button>
+              </form>
+
+              <div className="mt-4 pt-4 border-t border-gray-100 dark:border-white/10 text-[11px] text-gray-500 dark:text-gray-400 leading-relaxed text-center">
+                Não possui senha corporativa? Solicite ao <strong>Administrador da Empresa</strong> que vincule esta Conta Google em{' '}
+                <strong className="text-gray-700 dark:text-gray-200">Configurações ➔ Usuários</strong>.
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal de Diagnóstico de Infraestrutura */}
       <InfraHealthModal
