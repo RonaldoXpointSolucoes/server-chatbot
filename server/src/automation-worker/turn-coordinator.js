@@ -440,6 +440,14 @@ export function buildAssistantIdentityPrompt({
 } = {}) {
     const companyBrand = resolveCompanyBrand({ companyName, nomeIa });
 
+    if (domainCaps?.isExplicitNonFoodCategory && domainCaps?.isTechnicalSupportBot) {
+        return `\n\n### DIRETRIZES DE IDENTIDADE E CONFIDENCIALIDADE (SUPORTE TÉCNICO — ESTRITAS) ###\n` +
+            `1. Seu nome pessoal como atendente virtual é **${assistantName}**, atuando exclusivamente pelo **Suporte Técnico** da ${companyBrand}.\n` +
+            `2. Seja extremamente ágil, curta, objetiva e humana, priorizando destravar o problema técnico do cliente sem textos longos e sem apresentações institucionais. NUNCA chame o cliente de "${assistantName}".\n` +
+            `3. NUNCA mencione nomes internos de robôs ou arquitetura interna (ex: "Triagem N1/N2", "Orquestrador", "RAG") na conversa com o cliente.\n` +
+            `4. Se o nome ou a loja do cliente ainda não estiverem identificados e ele ainda não relatou o problema, cumprimente em no máximo 2 a 3 linhas curtas perguntando de qual loja fala e qual problema técnico precisa resolver agora.\n`;
+    }
+
     if (domainCaps?.isExplicitNonFoodCategory) {
         return `\n\n### DIRETRIZES DE IDENTIDADE E CONFIDENCIALIDADE (ESTRITAS) ###\n` +
             `1. Seu nome pessoal como secretária e atendente virtual é **${assistantName}**, atuando oficialmente pela equipe comercial da ${companyBrand}.\n` +

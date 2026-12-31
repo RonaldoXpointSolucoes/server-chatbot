@@ -21,6 +21,76 @@ export function isExplicitNonFoodCategory(companySettings = {}) {
   return Boolean(category && category !== 'gastronomia');
 }
 
+const TECHNICAL_SUPPORT_IDENTITY_RE =
+  /\b(suporte\s+t[eé]cnico|triagem\s+n1|autoatendimento\s+t[eé]cnico|helpdesk|service\s*desk)\b/i;
+
+const TECHNICAL_SUPPORT_INBOX_RE =
+  /\b(suporte\s+t[eé]cnico|suporte\s+x-?point|triagem\s+n1|autoatendimento\s+t[eé]cnico|helpdesk|service\s*desk)\b|^suporte(?:\s+|$|-)/i;
+
+/**
+ * Determina de forma determinística e em múltiplas camadas se o contexto atual
+ * pertence a um robô ou caixa de Suporte Técnico N1/N2 (ex: "Suporte X-Point"),
+ * impedindo qualquer vazamento de ferramentas, firewall ou fallback comercial do Totem Pro.
+ */
+export function isTechnicalSupportContext({
+  botSettings = null,
+  instanceConfig = null,
+  instanceName = ''
+} = {}) {
+  const bs = botSettings && typeof botSettings === 'object' ? botSettings : {};
+  const bsNested = bs.settings && typeof bs.settings === 'object' ? bs.settings : {};
+  const rawBotEndpoints = Array.isArray(bs.enabled_endpoints)
+    ? bs.enabled_endpoints
+    : Array.isArray(bsNested.enabled_endpoints)
+      ? bsNested.enabled_endpoints
+      : [];
+
+  const explicitTotemEnabled =
+    bs.totem_pro_enabled === true || bsNested.totem_pro_enabled === true;
+  const explicitTotemDisabled =
+    bs.totem_pro_enabled === false ||
+    bs.disable_totem_pro === true ||
+    bsNested.totem_pro_enabled === false ||
+    bsNested.disable_totem_pro === true;
+  const explicitTechSupport =
+    bs.is_technical_support === true || bsNested.is_technical_support === true;
+
+  if (explicitTotemDisabled || explicitTechSupport) {
+    return true;
+  }
+
+  const primaryIdentityBlob = `${bs.name || ''} ${bs.role || ''} ${bs.category || ''}`.trim();
+  if (!explicitTotemEnabled && TECHNICAL_SUPPORT_IDENTITY_RE.test(primaryIdentityBlob)) {
+    return true;
+  }
+
+  const descriptionBlob = String(bs.description || '').trim();
+  if (
+    !explicitTotemEnabled &&
+    !rawBotEndpoints.includes('totem_pro') &&
+    TECHNICAL_SUPPORT_IDENTITY_RE.test(descriptionBlob)
+  ) {
+    return true;
+  }
+
+  const ic = instanceConfig && typeof instanceConfig === 'object' ? instanceConfig : {};
+  const icNested = ic.settings && typeof ic.settings === 'object' ? ic.settings : {};
+  const inboxLabel = String(
+    instanceName || ic.display_name || ic.name || icNested.display_name || ''
+  ).trim();
+
+  if (
+    inboxLabel &&
+    !explicitTotemEnabled &&
+    !rawBotEndpoints.includes('totem_pro') &&
+    TECHNICAL_SUPPORT_INBOX_RE.test(inboxLabel)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Resolves strict per-tenant / per-bot domain capabilities so non-gastronomy
  * tenants (software, clinic, retail, B2B) and general CRM bots never inherit
@@ -29,7 +99,9 @@ export function isExplicitNonFoodCategory(companySettings = {}) {
 export function resolveBotDomainCapabilities({
   botSettings = null,
   companySettings = null,
-  specialistRole = 'unified'
+  specialistRole = 'unified',
+  instanceConfig = null,
+  instanceName = ''
 } = {}) {
   const cs = companySettings && typeof companySettings === 'object' ? companySettings : {};
   const bs = botSettings && typeof botSettings === 'object' ? botSettings : {};
@@ -102,11 +174,16 @@ export function resolveBotDomainCapabilities({
     .trim();
   const docUrl = totemExplicitUrl || institutionalSiteUrl;
   const rawBotEndpoints = Array.isArray(bs.enabled_endpoints) ? bs.enabled_endpoints : [];
+  const isTechnicalSupportBot = isTechnicalSupportContext({
+    botSettings: bs,
+    instanceConfig,
+    instanceName
+  });
   const hasTotemSiteSignal =
     /totem\.xpoint/i.test(totemExplicitUrl) ||
     /totem\.xpoint/i.test(institutionalSiteUrl) ||
     Boolean(bs.totem_pro_enabled || cs.totem_pro_enabled);
-  const allowTotemProTools = hasTotemSiteSignal || rawBotEndpoints.includes('totem_pro');
+  const allowTotemProTools = !isTechnicalSupportBot && (hasTotemSiteSignal || rawBotEndpoints.includes('totem_pro'));
   const totemSiteUrl = allowTotemProTools
     ? (totemExplicitUrl || (/totem\.xpoint/i.test(institutionalSiteUrl) ? institutionalSiteUrl : 'https://totem.xpointsolucoes.com.br'))
     : docUrl;
@@ -122,6 +199,7 @@ export function resolveBotDomainCapabilities({
   return {
     category,
     isExplicitNonFoodCategory: nonFoodCategory,
+    isTechnicalSupportBot,
     hasFoodTenantSignals,
     effectiveEnabledEndpoints,
     allowFoodMenuPrompt,
@@ -136,6 +214,70 @@ export function resolveBotDomainCapabilities({
     totemSiteUrl,
     institutionalSiteUrl: institutionalSiteUrl || ( /xpointsolucoes\.com\.br/i.test(totemSiteUrl) ? 'https://xpointsolucoes.com.br' : '' )
   };
+}
+
+/**
+ * Detecta notificações internas automatizadas geradas pelo próprio motor (ex: ConnectionNotifier
+ * disparando alertas de pareamento/queda via FoodNext para a caixa Suporte X-Point),
+ * impedindo que robôs de IA respondam a alertas operacionais internos.
+ */
+export function isInternalSystemNotificationMessage(text = '') {
+  const raw = String(text || '').trim();
+  if (!raw) return false;
+  return /\*\[X-Point\s+(?:Notifica[cç][oõ]es|Alerta\s+de\s+Falha)\]\*/i.test(raw);
+}
+
+/**
+ * Resolve as fontes de RAG excluídas conforme o perfil de domínio do robô.
+ * Robôs de Suporte Técnico excluem fontes estritamente comerciais/catálogo de vendas
+ * mesmo quando existirem documentos globais (`instance_id IS NULL`).
+ */
+export function resolveRagExcludedSources(domainCaps = {}) {
+  const excluded = [];
+  if (domainCaps?.shouldExcludeGastrofoodAutoHealRag) {
+    excluded.push('gastrofood_auto_heal');
+  }
+  if (domainCaps?.isTechnicalSupportBot) {
+    excluded.push('xpoint_official_website_rag', 'totem_pro_catalog_sync');
+  }
+  return excluded;
+}
+
+/**
+ * Monta o bloco de disponibilidade 24/7 respeitando estritamente a diferença entre
+ * Suporte Técnico N1/N2 (zero vendas/orçamentos) e Atendimento Comercial/Vendas 24/7.
+ */
+export function build24x7SelfServiceStatusPrompt({
+  domainCaps = {},
+  currentTimeStr = '00:00',
+  nomeDiaAtual = 'Segunda-feira',
+  horarioFuncionamento = '',
+  isClosed = false
+} = {}) {
+  if (domainCaps?.isTechnicalSupportBot) {
+    return (
+      `\n\n### DISPONIBILIDADE DO SUPORTE TÉCNICO & AUTOATENDIMENTO N1 24/7 ###\n` +
+      `- Modo Operacional Atual: ATIVO 24 HORAS (Autoatendimento Técnico N1 & Triagem Inteligente)\n` +
+      `- Horário de Brasília Atual: ${currentTimeStr} (${nomeDiaAtual})\n` +
+      `- Expediente da Equipe Técnica Humana N2 (Acessos Remotos): ${horarioFuncionamento || 'Segunda a Sexta, das 08h00 às 19h00'}\n` +
+      `- DIRETRIZ OBRIGATÓRIA DE SUPORTE CONTÍNUO (24/7):\n` +
+      `  • Seu autoatendimento técnico N1 funciona 24h para orientar e destravar a operação do cliente imediatamente com respostas curtas, diretas e fiéis à Base RAG.\n` +
+      `  • Este canal é 100% Suporte Técnico multi-tecnologia: NUNCA ofereça produtos, orçamentos, planos ou gabinetes de totem.\n` +
+      `  • Caso o chamado exija acesso remoto humano N2 via RustDesk (${isClosed ? 'atualmente fora do expediente técnico humano N2' : 'atualmente dentro do expediente técnico humano N2'}), colete de forma enxuta Loja/CNPJ, máquina/erro e ID do RustDesk e acione Escalar_humano.\n`
+    );
+  }
+
+  return (
+    `\n\n### DISPONIBILIDADE COMERCIAL & AUTOATENDIMENTO 24/7 ###\n` +
+    `- Modo Operacional Atual: ATIVO 24 HORAS (Autoatendimento Digital e Vendas Online Contínuas)\n` +
+    `- Horário de Brasília Atual: ${currentTimeStr} (${nomeDiaAtual})\n` +
+    `- Expediente da Equipe Humana / Showroom: ${horarioFuncionamento || 'Segunda a Sexta, das 08h00 às 19h00'}\n` +
+    `- DIRETRIZ OBRIGATÓRIA DE ATENDIMENTO CONTÍNUO (24/7):\n` +
+    `  • NUNCA diga que a empresa está fechada para interromper uma venda ou orçamento.\n` +
+    `  • NUNCA recuse passar valores, nunca diga para o cliente voltar amanhã e nunca encerre a conversa por conta do horário (${isClosed ? 'fora do horário comercial presencial' : 'em expediente presencial'}).\n` +
+    `  • Responda preços, explique modelos/cores/kits, calcule frete real pelo CEP, envie link de configuração e gere pedidos com PIX ou Cartão normalmente a qualquer hora.\n` +
+    `  • Só cite o horário do time humano (${horarioFuncionamento || 'Seg a Sex das 08h às 19h'}) se o cliente solicitar visita presencial, suporte remoto técnico ao vivo ou reunião humana.\n`
+  );
 }
 
 /**

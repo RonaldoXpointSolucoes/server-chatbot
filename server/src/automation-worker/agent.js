@@ -511,7 +511,10 @@ import {
   buildBotRoutingPrompt,
   resolveEffectiveInboxAiEnabled,
   classifyTechCommercialIntent,
-  buildMultiSolutionSdrDirective
+  buildMultiSolutionSdrDirective,
+  isInternalSystemNotificationMessage,
+  resolveRagExcludedSources,
+  build24x7SelfServiceStatusPrompt
 } from './domain-capabilities.js';
 import {
   resolveTotemSiteBaseUrl,
@@ -645,24 +648,134 @@ class GeminiCircuitBreakerManager {
 
 const geminiCircuitBreaker = new GeminiCircuitBreakerManager();
 
-// Blacklist temporária em memória para chaves que retornaram 401/403 (evita bombardeio de requisições falhas, com teto)
-const invalidGeminiKeysBlacklist = new BoundedSet(500);
+// Blacklist temporária em memória com TTL curto para chaves que retornaram 401/403 (evita trava perpétua em RAM por oscilação isolada)
+export const GEMINI_KEY_BLACKLIST_TTL_MS = 5 * 60 * 1000;
+export const DAILY_QUOTA_MODEL_COOLDOWN_MS = 15 * 60 * 1000;
+const invalidGeminiKeysBlacklist = new BoundedMap(500);
+const dailyQuotaExhaustedModels = new BoundedMap(50);
 const geminiAuthWarnTracker = new BoundedMap(1000);
 const botRouterWarnTracker = new BoundedMap(1000);
 // Backoff de reagendamento quando a validação de estado da conversa falha por instabilidade transitória do Supabase.
 export const TRANSIENT_GUARD_RETRY_DELAYS_MS = [4000, 10000, 25000];
 
-function blacklistGeminiKey(key, reason = 'Falha 401/403 ou credenciais inválidas') {
+export function isGeminiKeyBlacklisted(key, { nowMs = Date.now() } = {}) {
+  if (!key || typeof key !== 'string') return false;
+  const clean = key.replace(/^['"]|['"]$/g, '').trim();
+  if (!clean) return false;
+  const entry = invalidGeminiKeysBlacklist.get(clean);
+  if (!entry) return false;
+  if (typeof entry.expiresAt === 'number' && entry.expiresAt <= nowMs) {
+    invalidGeminiKeysBlacklist.delete(clean);
+    return false;
+  }
+  return true;
+}
+
+export function clearGeminiKeyBlacklist() {
+  invalidGeminiKeysBlacklist.clear();
+  dailyQuotaExhaustedModels.clear();
+}
+
+export function blacklistGeminiKey(
+  key,
+  reason = 'Falha 401/403 ou credenciais inválidas',
+  { nowMs = Date.now(), ttlMs = GEMINI_KEY_BLACKLIST_TTL_MS } = {}
+) {
   if (!key || typeof key !== 'string') return;
   const clean = key.replace(/^['"]|['"]$/g, '').trim();
-  if (clean.length > 0 && !invalidGeminiKeysBlacklist.has(clean)) {
-    invalidGeminiKeysBlacklist.add(clean);
-    const now = Date.now();
+  if (!clean || clean.startsWith('ENCv1:')) return;
+  const reasonStr = String(reason || '');
+  // Jamais suspender chave por indisponibilidade/sobrecarga transitória ou cota de modelo (500/503/429/overloaded)
+  if (/(500|502|503|504|429|UNAVAILABLE|overloaded|RESOURCE_EXHAUSTED|Quota exceeded|GenerateRequestsPerDay|ETIMEDOUT|ECONNRESET|Internal error)/i.test(reasonStr)) {
+    return;
+  }
+  // Somente suspender chave quando houver erro real de credencial/autenticação
+  if (!/(401|403|Unauthorized|UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED|API_KEY_INVALID|API key not valid|API key expired|API_KEY_SERVICE_BLOCKED|PERMISSION_DENIED|leaked|credenciais?\s+inv[aá]lidas?)/i.test(reasonStr)) {
+    return;
+  }
+  if (!isGeminiKeyBlacklisted(clean, { nowMs })) {
+    invalidGeminiKeysBlacklist.set(clean, {
+      expiresAt: nowMs + Math.max(1000, Number(ttlMs) || GEMINI_KEY_BLACKLIST_TTL_MS),
+      reason: reasonStr
+    });
     const lastWarn = geminiAuthWarnTracker.get(`bl_${clean.slice(0, 8)}`) || 0;
-    if (now - lastWarn > 60 * 60 * 1000) {
-      geminiAuthWarnTracker.set(`bl_${clean.slice(0, 8)}`, now);
-      console.info(`[AutomationWorker] Chave de API Gemini (${clean.slice(0, 8)}...) suspensa temporariamente: ${reason}. Ativando contingência e fallback global.`);
+    if (nowMs - lastWarn > 60 * 60 * 1000) {
+      geminiAuthWarnTracker.set(`bl_${clean.slice(0, 8)}`, nowMs);
+      console.info(`[AutomationWorker] Chave de API Gemini (${clean.slice(0, 8)}...) suspensa temporariamente por ${Math.round((Number(ttlMs) || GEMINI_KEY_BLACKLIST_TTL_MS) / 1000)}s: ${reasonStr}. Ativando contingência e fallback global.`);
     }
+  }
+}
+
+export async function executeGenerateContentWithModelFallback({
+  genAI,
+  primaryModel: explicitPrimaryModel = null,
+  modelConfig,
+  contents,
+  operationPrefix = 'model.generateContent',
+  primaryMaxRetries = 2,
+  fallbackMaxRetries = 3,
+  fallbackModelName = 'gemini-2.5-flash',
+  nowMs = Date.now()
+}) {
+  const primaryName = modelConfig?.model || 'gemini-3.8-flash';
+  const invokeGenerate = (mdl) =>
+    typeof contents === 'string' ? mdl.generateContent(contents) : mdl.generateContent({ contents });
+
+  const quotaCooldownEntry = dailyQuotaExhaustedModels.get(primaryName);
+  const isPrimaryDailyQuotaCooledDown =
+    Boolean(fallbackModelName) &&
+    Boolean(genAI && typeof genAI.getGenerativeModel === 'function') &&
+    primaryName !== fallbackModelName &&
+    quotaCooldownEntry &&
+    quotaCooldownEntry.expiresAt > nowMs;
+
+  if (isPrimaryDailyQuotaCooledDown) {
+    const fallbackModel = genAI.getGenerativeModel({
+      ...modelConfig,
+      model: fallbackModelName
+    });
+    const result = await callWithGeminiRetry(
+      () => invokeGenerate(fallbackModel),
+      `${operationPrefix} [quota-cooldown-fallback:${fallbackModelName}]`,
+      fallbackMaxRetries
+    );
+    return { result, usedModel: fallbackModelName, usedFallbackModel: true };
+  }
+
+  const primaryModel = explicitPrimaryModel || genAI.getGenerativeModel(modelConfig);
+  try {
+    const result = await callWithGeminiRetry(
+      () => invokeGenerate(primaryModel),
+      `${operationPrefix} [${primaryName}]`,
+      primaryMaxRetries
+    );
+    return { result, usedModel: primaryName, usedFallbackModel: false };
+  } catch (primaryErr) {
+    const errMsg = primaryErr?.message || String(primaryErr);
+    if (/(GenerateRequestsPerDay|Generate content requests per day|PerDayPerProject)/i.test(errMsg)) {
+      dailyQuotaExhaustedModels.set(primaryName, {
+        expiresAt: nowMs + DAILY_QUOTA_MODEL_COOLDOWN_MS
+      });
+    }
+    const canFallbackModel =
+      Boolean(fallbackModelName) &&
+      Boolean(genAI && typeof genAI.getGenerativeModel === 'function') &&
+      primaryName !== fallbackModelName &&
+      /(500|502|503|504|429|404|UNAVAILABLE|overloaded|RESOURCE_EXHAUSTED|Quota exceeded|NOT_FOUND|is not found|Internal error|CircuitBreaker:OPEN|ETIMEDOUT|ECONNRESET|fetch failed)/i.test(errMsg);
+    if (!canFallbackModel) {
+      throw primaryErr;
+    }
+    console.warn(`[AutomationWorker] Modelo primário "${primaryName}" indisponível (${errMsg.slice(0, 120)}). Acionando fallback imediato para "${fallbackModelName}" no mesmo turno.`);
+    const fallbackModel = genAI.getGenerativeModel({
+      ...modelConfig,
+      model: fallbackModelName
+    });
+    const result = await callWithGeminiRetry(
+      () => invokeGenerate(fallbackModel),
+      `${operationPrefix} [fallback:${fallbackModelName}]`,
+      fallbackMaxRetries
+    );
+    return { result, usedModel: fallbackModelName, usedFallbackModel: true };
   }
 }
 
@@ -708,6 +821,11 @@ async function callWithGeminiRetry(fn, operationName = 'Gemini Operation', maxRe
           geminiAuthWarnTracker.set(operationName, now);
           console.info(`[AutomationWorker] Contingência de autenticação/modelo na API Gemini em "${operationName}": ${errMsg.slice(0, 160)}`);
         }
+        throw err;
+      }
+
+      // 1b. Cota diária esgotada do modelo (ex: Free Tier 20 req/dia no gemini-3.8-flash): falha imediata sem sleep para acionar fallback instantâneo ao gemini-2.5-flash
+      if (/(GenerateRequestsPerDay|Generate content requests per day|PerDayPerProject)/i.test(errMsg)) {
         throw err;
       }
 
@@ -2437,7 +2555,7 @@ class AutomationWorker {
             if (!k || typeof k !== 'string') return false;
             const clean = k.replace(/^['"]|['"]$/g, '').trim();
             // Aceita formatos oficiais da Google: AIza (Google AI Studio) e AQ. (Google Cloud / Vertex AI)
-            return clean.length >= 25 && (clean.startsWith('AIza') || clean.startsWith('AQ.')) && !clean.includes('SERVER_MANAGED') && !invalidGeminiKeysBlacklist.has(clean);
+            return clean.length >= 25 && (clean.startsWith('AIza') || clean.startsWith('AQ.')) && !clean.includes('SERVER_MANAGED') && !isGeminiKeyBlacklisted(clean);
         };
 
         let keyToUse = '';
@@ -2445,7 +2563,7 @@ class AutomationWorker {
             const clean = decryptGeminiKey(customKey);
             if (isKeyValid(clean)) {
                 keyToUse = clean;
-            } else if (clean.length > 0 && invalidGeminiKeysBlacklist.has(clean)) {
+            } else if (clean.length > 0 && isGeminiKeyBlacklisted(clean)) {
                 const now = Date.now();
                 const lastWarn = geminiAuthWarnTracker.get(`custom_key_${clean.slice(0, 8)}`) || 0;
                 if (now - lastWarn > 60 * 60 * 1000) {
@@ -2515,6 +2633,10 @@ class AutomationWorker {
 
     async generateContingencyResponse({
         textMessage = '',
+        botSettings = null,
+        instanceId = null,
+        instanceConfig = null,
+        instanceName = '',
         companySettings = {},
         companyName = '',
         conversationId = null,
@@ -2647,8 +2769,45 @@ class AutomationWorker {
 
             const businessName = companySettings?.nome_ia || companyName || 'nosso estabelecimento';
             const linkCardapio = (companySettings?.link_cardapio || vars?.linkCardapio || '').replace(/\/+$/, '').trim();
-            const contingencyCaps = resolveBotDomainCapabilities({ companySettings });
+            let resolvedBotSettings = botSettings;
+            let resolvedInstanceConfig = instanceConfig;
+            let resolvedInstanceName = instanceName;
+            if (!resolvedBotSettings && instanceId && tenantId) {
+                try {
+                    const { data: inboxBots } = await db
+                        .from('bots')
+                        .select('id, name, description, status, autoReply, channels, enabled_endpoints')
+                        .eq('tenant_id', tenantId);
+                    if (Array.isArray(inboxBots)) {
+                        resolvedBotSettings = inboxBots.find(
+                            (b) => b.status === 'active' && b.autoReply !== false && Array.isArray(b.channels) && b.channels.includes(instanceId)
+                        ) || null;
+                    }
+                } catch (_) {}
+            }
+            if (!resolvedBotSettings && !resolvedInstanceConfig && !resolvedInstanceName && instanceId) {
+                try {
+                    const { data: instRow } = await db
+                        .from('whatsapp_instances')
+                        .select('display_name, settings')
+                        .eq('id', instanceId)
+                        .maybeSingle();
+                    if (instRow) {
+                        resolvedInstanceConfig = instRow;
+                        resolvedInstanceName = instRow.display_name || '';
+                    }
+                } catch (_) {}
+            }
+            const contingencyCaps = resolveBotDomainCapabilities({
+                botSettings: resolvedBotSettings,
+                companySettings,
+                instanceConfig: resolvedInstanceConfig,
+                instanceName: resolvedInstanceName
+            });
             const rawMsg = (textMessage || '').trim();
+            if (isInternalSystemNotificationMessage(rawMsg)) {
+                return '';
+            }
             const normalized = rawMsg
                 .toLowerCase()
                 .normalize('NFD')
@@ -2674,7 +2833,7 @@ class AutomationWorker {
             // transfere suavemente para atendente humano e pausa a IA para evitar atrito
             if (tracker && tracker.count >= 3 && conversationId) {
                 console.log(`[AutomationWorker - Contingência] Limite de contingência atingido para conversa ${conversationId}. Pausando IA e transferindo para humano.`);
-                supabase.from('conversations')
+                db.from('conversations')
                     .update({ status: 'open', ai_paused: true })
                     .eq('id', conversationId)
                     .then(({ error }) => {
@@ -2684,7 +2843,7 @@ class AutomationWorker {
 
                 if (tenantId && contactInfo?.id) {
                     recordAiCrmInternalNote({
-                        supabase,
+                        supabase: db,
                         tenantId,
                         contactId: contactInfo.id,
                         conversationId,
@@ -2700,10 +2859,13 @@ class AutomationWorker {
             }
 
             // 1. INTENÇÃO DE ATENDIMENTO HUMANO / SUPORTE
-            const isHumanIntent = /\b(atendimento|atendente|humano|falar com (alguem|atendente|pessoa|humano|suporte|operador)|chamar atendente|preciso de ajuda|suporte)\b/i.test(normalized);
+            // Em canais de Suporte Técnico N1 24/7, cumprimentos como "Olá Suporte bom dia" ou "Preciso de ajuda" são a abertura normal do autoatendimento N1 (só escala se pedir humano/atendente/técnico explicitamente).
+            const isHumanIntent = contingencyCaps.isTechnicalSupportBot
+                ? /\b(atendente|humano|falar com (?:alguem|atendente|pessoa|humano|t[eé]cnico|analista|operador)|chamar (?:atendente|humano|t[eé]cnico)|suporte humano)\b/i.test(normalized)
+                : /\b(atendimento|atendente|humano|falar com (alguem|atendente|pessoa|humano|suporte|operador)|chamar atendente|preciso de ajuda|suporte)\b/i.test(normalized);
             if (isHumanIntent) {
                 if (conversationId) {
-                    supabase.from('conversations')
+                    db.from('conversations')
                         .update({ status: 'open', ai_paused: true })
                         .eq('id', conversationId)
                         .then(({ error }) => {
@@ -2713,7 +2875,7 @@ class AutomationWorker {
                 }
                 if (tenantId && contactInfo?.id) {
                     recordAiCrmInternalNote({
-                        supabase,
+                        supabase: db,
                         tenantId,
                         contactId: contactInfo.id,
                         conversationId,
@@ -2788,6 +2950,32 @@ class AutomationWorker {
                 );
             }
 
+            // 1A-SUPORTE. ESCUDO EXCLUSIVO PARA ROBÔ DE SUPORTE TÉCNICO NA CONTINGÊNCIA:
+            // Jamais enviar pitch comercial de Totem (*Parede*, *Balcão* ou *Piso*) nem catálogo de vendas!
+            if (contingencyCaps.isTechnicalSupportBot) {
+                const isSupportHorarioIntent = /\b(horario|horarios|que horas|abre|aberto|abrem|fechado|fecham|funcionamento|estao abertos|expediente)\b/i.test(normalized);
+                if (isSupportHorarioIntent) {
+                    const horarioStr = companySettings?.horario_funcionamento || vars?.horarioFuncionamento;
+                    return finalizeContingencyReply(
+                        `Nosso autoatendimento técnico inteligente funciona 24h por aqui! 🛠️${horarioStr ? `\n\n👨‍💻 Equipe técnica humana (acessos remotos via RustDesk): ${horarioStr}` : ''}\n\nDe qual loja você fala e qual problema técnico precisa resolver agora?`
+                    );
+                }
+                const hasPriorStoreReply =
+                    hasActiveSession === true ||
+                    hasGreetingInCurrentSession === true ||
+                    contingencySessionMsgs.some((m) =>
+                        m.sender_type === 'bot' ||
+                        m.sender_type === 'human' ||
+                        m.sender_type === 'agent' ||
+                        m.direction === 'outbound' ||
+                        m.direction === 'outgoing'
+                    );
+                if (hasPriorStoreReply) {
+                    return `Recebi sua mensagem por aqui! Me envie os detalhes do erro (ou o ID do RustDesk da máquina afetada) para darmos sequência ao seu suporte. 🛠️`;
+                }
+                return `Olá! Aqui é o Suporte Técnico da ${businessName}. 🛠️\n\nDe qual loja você fala e qual problema técnico ou dúvida operacional precisa resolver agora?`;
+            }
+
             // 1B. INTENÇÃO ALTA: PRINT DO CONFIGURADOR / CARRINHO MONTADO NO SITE TOTEM PRO
             const isVisionCartSummary =
                 contingencyCaps.allowTotemProTools &&
@@ -2803,7 +2991,12 @@ class AutomationWorker {
                 if (contingencyCaps.allowTotemProTools) {
                     return finalizeContingencyReply(buildFailClosedTotemFallback({
                         userMessage: rawMsg,
-                        hasActiveSession: isOngoingSession
+                        hasActiveSession: isOngoingSession,
+                        domainCaps: contingencyCaps,
+                        botSettings: resolvedBotSettings,
+                        instanceConfig: resolvedInstanceConfig,
+                        instanceName: resolvedInstanceName,
+                        companyName: businessName
                     }));
                 }
                 if (linkCardapio && !contingencyCaps.isExplicitNonFoodCategory) {
@@ -2858,7 +3051,12 @@ class AutomationWorker {
                 if (contingencyCaps.allowTotemProTools) {
                     return buildFailClosedTotemFallback({
                         userMessage: rawMsg,
-                        hasActiveSession: true
+                        hasActiveSession: true,
+                        domainCaps: contingencyCaps,
+                        botSettings: resolvedBotSettings,
+                        instanceConfig: resolvedInstanceConfig,
+                        instanceName: resolvedInstanceName,
+                        companyName: businessName
                     });
                 }
                 return `Recebi sua mensagem! Como posso dar sequência ao seu atendimento daqui por diante? 😊`;
@@ -3429,7 +3627,16 @@ class AutomationWorker {
                 continuityContext
             }, continuityContext);
 
-            const result = await callWithGeminiRetry(() => model.generateContent(prompt), 'routeMessageToBot');
+            const { result } = await executeGenerateContentWithModelFallback({
+                genAI: activeGenAI,
+                primaryModel: model,
+                modelConfig: { model: 'gemini-3.8-flash' },
+                contents: prompt,
+                operationPrefix: 'routeMessageToBot',
+                primaryMaxRetries: 1,
+                fallbackMaxRetries: 2,
+                fallbackModelName: 'gemini-2.5-flash'
+            });
             const responseText = result.response.text().trim();
             
             const chosenBot = candidates.find(b => responseText.includes(b.id) || b.id === responseText);
@@ -4044,6 +4251,8 @@ class AutomationWorker {
                     console.warn(`[AutomationWorker] ⚠️ Resposta da IA vazia ou nula para a conversa ${key}. Aplicando resposta amigável de contingência inteligente.`);
                     responseText = await this.generateContingencyResponse({
                         textMessage: combinedText,
+                        botSettings: job.params.botSettings,
+                        instanceId: job.params.instanceId,
                         tenantId: job.params.tenantId,
                         conversationId: job.params.conversationId,
                         contactId: job.params.contactId,
@@ -4554,6 +4763,8 @@ class AutomationWorker {
                 }
                 return await this.generateContingencyResponse({
                     textMessage,
+                    botSettings,
+                    instanceId,
                     companySettings,
                     companyName,
                     conversationId,
@@ -4640,7 +4851,7 @@ class AutomationWorker {
                     instanceId: safeInboxInstanceId,
                     topK: effectiveTopK,
                     vectorThreshold: 0.23,
-                    excludeSources: domainCaps.shouldExcludeGastrofoodAutoHealRag ? ['gastrofood_auto_heal'] : []
+                    excludeSources: resolveRagExcludedSources(domainCaps)
                 });
                 semanticMatches = domainCaps.allowTotemProTools
                     ? sanitizeTotemRagChunksForPrompt(rawSemanticMatches)
@@ -5324,15 +5535,13 @@ class AutomationWorker {
                     closingSoonNudgeManager.clearCandidate({ tenantId, conversationId });
                 }
             } else if (domainCaps.is24x7SelfServiceAi && companySettings?.closing_soon_alert_enabled !== true) {
-                storeStatusText = `\n\n### DISPONIBILIDADE COMERCIAL & AUTOATENDIMENTO 24/7 ###\n` +
-                                  `- Modo Operacional Atual: ATIVO 24 HORAS (Autoatendimento Digital e Vendas Online Contínuas)\n` +
-                                  `- Horário de Brasília Atual: ${currentTimeStr} (${nomeDiaAtual})\n` +
-                                  `- Expediente da Equipe Humana / Showroom: ${vars.horarioFuncionamento || 'Segunda a Sexta, das 08h00 às 19h00'}\n` +
-                                  `- DIRETRIZ OBRIGATÓRIA DE ATENDIMENTO CONTÍNUO (24/7):\n` +
-                                  `  • NUNCA diga que a empresa está fechada para interromper uma venda ou orçamento.\n` +
-                                  `  • NUNCA recuse passar valores, nunca diga para o cliente voltar amanhã e nunca encerre a conversa por conta do horário (${isClosed ? 'fora do horário comercial presencial' : 'em expediente presencial'}).\n` +
-                                  `  • Responda preços, explique modelos/cores/kits, calcule frete real pelo CEP, envie link de configuração e gere pedidos com PIX ou Cartão normalmente a qualquer hora.\n` +
-                                  `  • Só cite o horário do time humano (${vars.horarioFuncionamento || 'Seg a Sex das 08h às 19h'}) se o cliente solicitar visita presencial, suporte remoto técnico ao vivo ou reunião humana.\n`;
+                storeStatusText = build24x7SelfServiceStatusPrompt({
+                    domainCaps,
+                    currentTimeStr,
+                    nomeDiaAtual,
+                    horarioFuncionamento: vars.horarioFuncionamento,
+                    isClosed
+                });
             } else {
                 storeStatusText = `\n\n### STATUS E HORÁRIO DE ATENDIMENTO ###\n` +
                                   `- Status Atual da Loja: ${isClosed ? 'FECHADA' : 'ABERTA'}\n` +
@@ -5469,7 +5678,7 @@ class AutomationWorker {
                                              `- Regras de Taxa de Entrega: ${companySettings.deliveryFeeRules || 'Não cadastrado'}\n` +
                                              `- Tempo Médio de Preparo dos Pedidos: ${companySettings.averagePrepTime || 'Não cadastrado'}\n` +
                                              `- Link Oficial do Cardápio Digital: ${vars.linkCardapio || 'Não cadastrado'}\n`
-                                           : (companySettings.pricingPlans ? `- Planos e Preços: ${companySettings.pricingPlans}\n` : '') +
+                                           : (!domainCaps.isTechnicalSupportBot && companySettings.pricingPlans ? `- Planos e Preços: ${companySettings.pricingPlans}\n` : '') +
                                              (companySettings.documentationLink ? `- Site / Documentação Oficial: ${companySettings.documentationLink}\n` : '') +
                                              (companySettings.supportedIntegrations ? `- Integrações Suportadas: ${companySettings.supportedIntegrations}\n` : '') +
                                              (companySettings.setupTime ? `- Prazo Médio de Implantação: ${companySettings.setupTime}\n` : '')) +
@@ -10233,10 +10442,16 @@ class AutomationWorker {
             while (keepLooping && loopCount < MAX_LOOPS) {
                 loopCount++;
                 try {
-                    const result = await callWithGeminiRetry(
-                        () => model.generateContent({ contents: conversationContents }),
-                        `model.generateContent (Iteração ${loopCount})`
-                    );
+                    const { result } = await executeGenerateContentWithModelFallback({
+                        genAI: activeGenAI,
+                        primaryModel: model,
+                        modelConfig,
+                        contents: conversationContents,
+                        operationPrefix: `model.generateContent (Iteração ${loopCount})`,
+                        primaryMaxRetries: 2,
+                        fallbackMaxRetries: 3,
+                        fallbackModelName: 'gemini-2.5-flash'
+                    });
                     const response = result.response;
                     const candidateParts = response?.candidates?.[0]?.content?.parts || [];
                     const calls = response.functionCalls();
@@ -10305,7 +10520,9 @@ class AutomationWorker {
                             const fwCheck = validateTotemResponseAgainstLedger({
                                 text: finalResponseText,
                                 ledger: totemLedger,
-                                authorizedRecurringPlanCents
+                                authorizedRecurringPlanCents,
+                                domainCaps,
+                                botSettings
                             });
                             if (!fwCheck.ok && totemFirewallRetryCount < 2 && loopCount < MAX_LOOPS) {
                                 totemFirewallRetryCount += 1;
@@ -10409,10 +10626,18 @@ class AutomationWorker {
                         finalResponseText = "Desculpe, não posso responder a essa pergunta devido às diretrizes de segurança de conteúdo do sistema.";
                         usedContingencyFallback = true;
                     } else if (errMsg.includes('401') || errMsg.includes('Unauthorized') || errMsg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') || errMsg.includes('UNAUTHENTICATED') || errMsg.includes('API_KEY_INVALID') || errMsg.includes('API_KEY_SERVICE_BLOCKED') || errMsg.includes('API key not valid') || errMsg.includes('403') || errMsg.includes('PERMISSION_DENIED') || errMsg.includes('leaked')) {
-                        const usedKey = activeGenAI?._apiKey || tenantApiKey || process.env.VITE_GEMINI_API_KEY || process.env.GEMINI_API_KEY;
+                        const decryptedTenantKey = tenantApiKey ? decryptGeminiKey(tenantApiKey) : '';
+                        const usedKey = activeGenAI?._apiKey || decryptedTenantKey || decryptGeminiKey(process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || '');
                         if (usedKey) blacklistGeminiKey(usedKey, errMsg.slice(0, 100));
-                        if (tenantApiKey) blacklistGeminiKey(tenantApiKey, errMsg.slice(0, 100));
+                        if (decryptedTenantKey) blacklistGeminiKey(decryptedTenantKey, errMsg.slice(0, 100));
                         this.genAI = this.getGenAI();
+                        const fallbackGenAI = this.getGenAI();
+                        if (fallbackGenAI && fallbackGenAI !== activeGenAI && loopCount < MAX_LOOPS) {
+                            console.info(`[AutomationWorker] Chave personalizada falhou para o tenant ${tenantId}; alternando automaticamente para a chave global do servidor no mesmo turno.`);
+                            activeGenAI = fallbackGenAI;
+                            model = activeGenAI.getGenerativeModel(modelConfig);
+                            continue;
+                        }
                         const now = Date.now();
                         const lastWarn = geminiAuthWarnTracker.get(`auth_${tenantId}`) || 0;
                         if (now - lastWarn > 60 * 60 * 1000) {
@@ -10420,7 +10645,7 @@ class AutomationWorker {
                             console.info(`[AutomationWorker] Contingência de Autenticação/Chave Gemini para o tenant ${tenantId}: ${errMsg.slice(0, 140)}. Acionando contingência inteligente.`);
                         }
                         usedContingencyFallback = true;
-                        finalResponseText = await this.generateContingencyResponse({ textMessage, companySettings, companyName, conversationId, contactInfo, tenantId, isClosed, vars });
+                        finalResponseText = await this.generateContingencyResponse({ textMessage, botSettings, instanceId, companySettings, companyName, conversationId, contactInfo, tenantId, isClosed, vars });
                         keepLooping = false;
                     } else if (errMsg.includes('404') || errMsg.includes('NOT_FOUND') || errMsg.includes('is not found')) {
                         const now = Date.now();
@@ -10430,7 +10655,7 @@ class AutomationWorker {
                             console.warn(`[AutomationWorker] ⚠️ Modelo de IA "${modelName}" não encontrado ou descontinuado na API do Gemini. Acionando contingência inteligente.`);
                         }
                         usedContingencyFallback = true;
-                        finalResponseText = await this.generateContingencyResponse({ textMessage, companySettings, companyName, conversationId, contactInfo, tenantId, isClosed, vars });
+                        finalResponseText = await this.generateContingencyResponse({ textMessage, botSettings, instanceId, companySettings, companyName, conversationId, contactInfo, tenantId, isClosed, vars });
                     } else if (errMsg.includes('500') || errMsg.includes('Internal error') || errMsg.includes('CircuitBreaker:OPEN') || errMsg.includes('An internal error has occurred')) {
                         console.warn(`[AutomationWorker] Oscilação de servidor 500 na API Gemini na conversa ${conversationId} (Iteração ${loopCount}): ${errMsg.slice(0, 150)}. Aplicando resposta de contingência amigável.`);
                         usedContingencyFallback = true;
@@ -10438,7 +10663,7 @@ class AutomationWorker {
                         if (hadCardapio && vars?.linkCardapio) {
                             finalResponseText = `Consultei as opções do nosso cardápio para você! Você também pode conferir tudo pelo link: ${vars.linkCardapio}\nQual item você gostaria de pedir?`;
                         } else {
-                            finalResponseText = await this.generateContingencyResponse({ textMessage, companySettings, companyName, conversationId, contactInfo, tenantId, isClosed, vars });
+                            finalResponseText = await this.generateContingencyResponse({ textMessage, botSettings, instanceId, companySettings, companyName, conversationId, contactInfo, tenantId, isClosed, vars });
                         }
                     } else {
                         const errorDetail = `[AutomationWorker] Erro no loop de função (Iteração ${loopCount}) para conversa ${conversationId}:\n` +
@@ -10449,7 +10674,7 @@ class AutomationWorker {
 
                         console.error(errorDetail);
                         usedContingencyFallback = true;
-                        finalResponseText = await this.generateContingencyResponse({ textMessage, companySettings, companyName, conversationId, contactInfo, tenantId, isClosed, vars });
+                        finalResponseText = await this.generateContingencyResponse({ textMessage, botSettings, instanceId, companySettings, companyName, conversationId, contactInfo, tenantId, isClosed, vars });
                     }
                     keepLooping = false;
                 }
@@ -10958,6 +11183,8 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 usedContingencyFallback = true;
                 finalResponseText = await this.generateContingencyResponse({
                     textMessage,
+                    botSettings,
+                    instanceId,
                     companySettings,
                     companyName,
                     conversationId,
@@ -10990,7 +11217,9 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
             if (domainCaps.allowTotemProTools) {
                 const finalFwCheck = validateTotemResponseAgainstLedger({
                     text: finalResponseText,
-                    ledger: totemLedger
+                    ledger: totemLedger,
+                    domainCaps,
+                    botSettings
                 });
                 if (!finalFwCheck.ok) {
                     const violationSummary = finalFwCheck.violations.map((v) => v.detail).join(' | ');
@@ -11011,7 +11240,10 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                     hasAiTopicCompletedTag = false;
                     finalResponseText = buildFailClosedTotemFallback({
                         userMessage: textMessage,
-                        hasActiveSession: isOngoingSessionFlag
+                        hasActiveSession: isOngoingSessionFlag,
+                        domainCaps,
+                        botSettings,
+                        companyName: vars?.nomeIa || companyName
                     });
                 }
             }
@@ -11090,6 +11322,8 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
             } catch (logErr) {}
             return await this.generateContingencyResponse({ 
                 textMessage: textMessage || '', 
+                botSettings: botSettings || null,
+                instanceId: instanceId || null,
                 companySettings: companySettings || {}, 
                 companyName: companyName || '', 
                 conversationId: conversationId || null, 

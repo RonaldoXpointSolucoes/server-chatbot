@@ -1360,7 +1360,7 @@ async function defaultResumePausedAttendance({
     companySettings: company?.settings || {},
     preferOrderSpecialist: false,
     supabase,
-    genAI: genAI || undefined
+    genAI: 'genAI' in deps ? deps.genAI : (genAI || undefined)
   });
 
   const effectiveBotSettings = {

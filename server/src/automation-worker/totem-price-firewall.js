@@ -1,3 +1,5 @@
+import { isTechnicalSupportContext } from './domain-capabilities.js';
+
 export const DEFAULT_FAIL_CLOSED_TOTEM_URL = 'https://totem.xpointsolucoes.com.br';
 
 function normalizeAsciiLower(value) {
@@ -337,8 +339,30 @@ export function createTotemVerificationLedger() {
 export function validateTotemResponseAgainstLedger({
   text,
   ledger,
-  authorizedRecurringPlanCents = []
-}) {
+  authorizedRecurringPlanCents = [],
+  isTechnicalSupportBot = false,
+  domainCaps = null,
+  botSettings = null,
+  instanceConfig = null,
+  instanceName = ''
+} = {}) {
+  if (
+    isTechnicalSupportBot === true ||
+    domainCaps?.isTechnicalSupportBot === true ||
+    isTechnicalSupportContext({ botSettings, instanceConfig, instanceName })
+  ) {
+    return {
+      ok: true,
+      skipped: true,
+      skippedReason: 'technical_support_bot',
+      violations: [],
+      extractedAmounts: [],
+      extractedPix: [],
+      unverifiedAmountsCents: [],
+      unverifiedPixStrings: []
+    };
+  }
+
   const safeText = String(text || '');
   const extractedAmounts = extractMonetaryAmountsFromText(safeText);
   const extractedPix = extractPixReferencesFromText(safeText);
@@ -416,7 +440,28 @@ export function validateTotemResponseAgainstLedger({
   };
 }
 
-export function buildFailClosedTotemFallback({ userMessage = '', hasActiveSession = false } = {}) {
+export function buildFailClosedTotemFallback({
+  userMessage = '',
+  hasActiveSession = false,
+  isTechnicalSupportBot = false,
+  domainCaps = null,
+  botSettings = null,
+  instanceConfig = null,
+  instanceName = '',
+  companyName = ''
+} = {}) {
+  if (
+    isTechnicalSupportBot === true ||
+    domainCaps?.isTechnicalSupportBot === true ||
+    isTechnicalSupportContext({ botSettings, instanceConfig, instanceName })
+  ) {
+    const cleanBrand = String(companyName || '').trim();
+    if (hasActiveSession) {
+      return `Recebi sua mensagem por aqui! Me envie os detalhes do erro (ou o ID do RustDesk da máquina afetada) para darmos sequência imediata ao seu suporte. 🛠️`;
+    }
+    return `Olá! Aqui é o Suporte Técnico${cleanBrand ? ` da ${cleanBrand}` : ''}. 🛠️\n\nDe qual loja você fala e qual problema técnico ou dúvida operacional precisa resolver agora?`;
+  }
+
   const normalized = normalizeAsciiLower(userMessage);
 
   if (/(?:confuso|duvida|qual\s+escolher|ajuda|indica)/.test(normalized)) {

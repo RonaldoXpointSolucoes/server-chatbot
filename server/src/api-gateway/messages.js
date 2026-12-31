@@ -5,6 +5,7 @@ import realtime from '../realtime-publisher/index.js';
 import AutomationWorker from '../automation-worker/agent.js';
 import { pauseAiImmediatelyForHumanOperator } from '../automation-worker/human-pause.js';
 import { formatAudioTranscriptForAi } from '../automation-worker/audio-transcriber.js';
+import { isInternalSystemNotificationMessage } from '../automation-worker/domain-capabilities.js';
 import { syncContactNameIfMissing } from '../automation-worker/contact-name-memory.js';
 import { syncContactAutoLabelsFromConversationPdv } from '../automation-worker/contact-auto-labels.js';
 import { classifyPdvKdsAutomationMessage, processPdvKdsLifecycleEvent } from '../automation-worker/pdv-kds-lifecycle.js';
@@ -557,18 +558,18 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
         const [{ data: companyData }, { data: botsData }, { data: instData }, { data: recentMsgs }] = await Promise.all([
             supabase.from('companies').select('global_ai_enabled, settings').eq('id', tenantId).maybeSingle(),
             supabase.from('bots').select('*').eq('tenant_id', tenantId),
-            supabase.from('whatsapp_instances').select('settings').eq('id', conv.instance_id).maybeSingle(),
+            supabase.from('whatsapp_instances').select('display_name, settings').eq('id', conv.instance_id).maybeSingle(),
             supabase.from('messages')
                 .select('id, text_content, transcription, message_type, media_url, whatsapp_message_id, sender_type, direction, timestamp')
                 .eq('tenant_id', tenantId)
                 .eq('conversation_id', conversationId)
                 .neq('sender_type', 'system')
                 .order('timestamp', { ascending: false })
-                .limit(3)
+                .limit(5)
         ]);
 
         const lastMsg = recentMsgs && recentMsgs.length > 0 ? recentMsgs[0] : null;
-        if (!lastMsg || (lastMsg.direction !== 'inbound' && lastMsg.sender_type !== 'client') || !String(lastMsg.text_content || '').trim()) {
+        if (!lastMsg || (lastMsg.direction !== 'inbound' && lastMsg.sender_type !== 'client') || !String(lastMsg.text_content || lastMsg.transcription || '').trim()) {
             return res.json({ ok: true, cleared: true, triggered: false, reason: 'no_pending_inbound_message' });
         }
 
@@ -577,6 +578,16 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
             return res.json({ ok: true, cleared: true, triggered: false, reason: 'inbound_message_too_old' });
         }
 
+        const trailingInboundBurst = [];
+        for (const m of (recentMsgs || [])) {
+            const isClientInbound = m && (m.direction === 'inbound' || m.sender_type === 'client');
+            if (!isClientInbound) break;
+            const age = Date.now() - new Date(m.timestamp).getTime();
+            if (Number.isNaN(age) || age > 30 * 60 * 1000) break;
+            trailingInboundBurst.push(m);
+        }
+        trailingInboundBurst.reverse();
+
         const sock = await sessionManager.getSocketOrWake(tenantId, conv.instance_id, false).catch(() => null);
         if (!rawTarget) {
             return res.json({ ok: true, cleared: true, triggered: false, reason: 'missing_contact_jid' });
@@ -584,9 +595,15 @@ router.post(['/resume-ai', '/messages/resume-ai'], requireTenant, async (req, re
         const jid = await resolveTargetJid(sock, rawTarget, tenantId);
         AutomationWorker.clearHumanPauseOverride?.(conversationId, jid, conv.contact_id, conv.instance_id);
 
-        const effectiveLastText = lastMsg.transcription
-            ? formatAudioTranscriptForAi(lastMsg.transcription)
-            : lastMsg.text_content;
+        const formatBurstPart = (m) =>
+            m?.transcription ? formatAudioTranscriptForAi(m.transcription) : String(m?.text_content || '').trim();
+        const effectiveLastText = trailingInboundBurst.length > 1
+            ? trailingInboundBurst.map(formatBurstPart).filter(Boolean).join('\n')
+            : formatBurstPart(lastMsg);
+
+        if (isInternalSystemNotificationMessage(effectiveLastText)) {
+            return res.json({ ok: true, cleared: true, triggered: false, reason: 'internal_system_notification' });
+        }
 
         // 1. Prioridade para o FlowEngine (Fluxos Typebot ativos na empresa)
         try {

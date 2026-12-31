@@ -28,7 +28,8 @@ import {
 } from '../automation-worker/document-analyzer.js';
 import {
     resolveEffectiveInboxAiEnabled,
-    resolveEffectiveConversationAiActive
+    resolveEffectiveConversationAiActive,
+    isInternalSystemNotificationMessage
 } from '../automation-worker/domain-capabilities.js';
 import autoRagTrainer from '../automation-worker/auto-rag-trainer.js';
 import {
@@ -2853,6 +2854,11 @@ class EventProcessor {
                               resolvedMediaUrl,
                               resolvedMediaItems
                           } = await this._resolveTriggerBatchText(triggerData);
+
+                          if (isInternalSystemNotificationMessage(effectiveAiText)) {
+                              console.log(`[EventProcessor] Notificação interna automatizada detectada na caixa ${b.instanceId} (${b.phone || b.jid}). Silenciando IA para evitar auto-resposta a alerta de sistema.`);
+                              return;
+                          }
 
                           if (!EventProcessor.tenantAiConfigCache) EventProcessor.tenantAiConfigCache = new Map();
                           const tenantCacheKey = String(b.tenantId || 'default');
