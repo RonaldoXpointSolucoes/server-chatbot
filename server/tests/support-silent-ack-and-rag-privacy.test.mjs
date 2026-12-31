@@ -885,3 +885,353 @@ test('EventProcessor Layer 1 & Restaurant RAG Scope Non-Regression — EventProc
   assert.ok(allChunkText.includes('Pagamento não realizado - (TEF) QUEDA DE CONEXÃO'));
   assert.equal(/emanuel/i.test(allChunkText), false);
 });
+
+test('2-Stage Support Closure Protocol — Stage 1 (resolution confirmation / cordial wishes before final farewell) NEVER suppresses and overrides mistaken [SILENCIO_ENCERRAMENTO]; Stage 2 (post-farewell "Ok"/"Obrigado"/"Igualmente"/"Amém"/"👍") stays 100% silent', async () => {
+  const {
+    classifyTechnicalSupportClosureStage,
+    isAlreadyFinalFarewellMessage,
+    shouldSuppressTechnicalSupportClosingAck,
+    interceptSilentClosureToken
+  } = domainCapabilities;
+
+  assert.equal(typeof classifyTechnicalSupportClosureStage, 'function');
+  assert.equal(typeof isAlreadyFinalFarewellMessage, 'function');
+
+  const lmTestPromptOutbound =
+    'O nosso técnico acabou de atualizar o sistema por aqui!\n\nPoderia testar a emissão do cupom fiscal agora para ver se deu certo?';
+  const declarativeStepsOutbound =
+    'O nosso técnico acabou de atualizar o certificado no servidor. Pode testar a emissão do cupom fiscal.';
+
+  assert.equal(isAlreadyFinalFarewellMessage(lmTestPromptOutbound), false);
+  assert.equal(isAlreadyFinalFarewellMessage(declarativeStepsOutbound), false);
+  assert.equal(isAlreadyFinalFarewellMessage(LUNA_EMANUEL_OUTBOUND_1313), false);
+
+  // Stage 1A: Exact L&M consolidated turn ("Sim deu certo\nObrigada e Feliz 2027")
+  const lmStage1 = classifyTechnicalSupportClosureStage({
+    inboundText: 'Sim deu certo\nObrigada e Feliz 2027',
+    lastOutboundText: lmTestPromptOutbound
+  });
+  assert.equal(lmStage1.stage, 'stage1_needs_polite_closure');
+  assert.equal(lmStage1.hasResolutionConfirmation, true);
+  assert.equal(lmStage1.hasCordialWishes, true);
+
+  assert.equal(
+    shouldSuppressTechnicalSupportClosingAck({
+      isTechnicalSupport: true,
+      inboundText: 'Sim deu certo\nObrigada e Feliz 2027',
+      hasMedia: false,
+      lastOutboundText: lmTestPromptOutbound
+    }),
+    false
+  );
+
+  // Stage 1B: Resolution confirmations & cordial wishes even after declarative outbound without "?"
+  for (const stage1Inbound of [
+    'Sim, deu certo!',
+    'Tudo certo',
+    'Funcionou',
+    'Funcionou, obrigada!',
+    'Resolveu',
+    'Já voltou ao normal',
+    'Já emitiu o cupom',
+    'Imprimiu certinho',
+    'Obrigada e Feliz 2027',
+    'Obrigado, feliz ano novo!',
+    'Valeu, boas festas!',
+    'Obrigado, bom fim de semana!'
+  ]) {
+    const st = classifyTechnicalSupportClosureStage({
+      inboundText: stage1Inbound,
+      lastOutboundText: declarativeStepsOutbound
+    });
+    assert.equal(
+      st.stage,
+      'stage1_needs_polite_closure',
+      `Expected Stage 1 for "${stage1Inbound}", got ${st.stage}`
+    );
+    assert.equal(
+      shouldSuppressTechnicalSupportClosingAck({
+        isTechnicalSupport: true,
+        inboundText: stage1Inbound,
+        hasMedia: false,
+        lastOutboundText: declarativeStepsOutbound
+      }),
+      false,
+      `Must NEVER suppress Stage 1 message "${stage1Inbound}"`
+    );
+  }
+
+  // Negated resolution or new problem/question must NOT be classified as Stage 1 closure
+  for (const activeProblemInbound of [
+    'Não deu certo',
+    'Ainda não funcionou',
+    'Deu certo no caixa 1, mas o caixa 2 ainda está com erro',
+    'Deu certo! Como faço para tirar o relatório mensal?'
+  ]) {
+    const st = classifyTechnicalSupportClosureStage({
+      inboundText: activeProblemInbound,
+      lastOutboundText: lmTestPromptOutbound
+    });
+    assert.notEqual(
+      st.stage,
+      'stage1_needs_polite_closure',
+      `Active support turn "${activeProblemInbound}" must not be Stage 1 closure`
+    );
+  }
+
+  // Stage 1 Override when LLM mistakenly emits [SILENCIO_ENCERRAMENTO]
+  const overridden = interceptSilentClosureToken('[SILENCIO_ENCERRAMENTO]', {
+    isTechnicalSupport: true,
+    inboundText: 'Sim deu certo\nObrigada e Feliz 2027',
+    lastOutboundText: lmTestPromptOutbound
+  });
+  assert.equal(overridden.silentAck, false);
+  assert.ok(overridden.text.length > 20);
+  assert.match(overridden.text, /Feliz 2027/i);
+  assert.equal(overridden.text.includes('?'), false, 'Stage 1 closure must contain ZERO questions');
+  assert.equal(
+    overridden.text.trim().split('\n').filter(Boolean).length <= 2,
+    true,
+    'Stage 1 closure fallback must be at most 2 short lines'
+  );
+
+  // Stage 2: Once we sent our final farewell (including messages containing "funcionou" / "voltou ao normal" / "Feliz 2027"),
+  // subsequent "Ok", "Obrigado", "Obrigada 👍", "Valeu, igualmente", "Igualmente", "Amém", "👍" MUST be 100% suppressed!
+  const finalFarewellVariants = [
+    overridden.text,
+    'Que ótimo que funcionou e voltou ao normal! 😊 Muito obrigada pelo retorno e um excelente e Feliz 2027 para vocês também! Precisando, estamos à disposição.',
+    'Maravilha que resolveu! Agradecemos o retorno e seguimos à disposição sempre que precisar. Bom trabalho!'
+  ];
+
+  for (const farewellMsg of finalFarewellVariants) {
+    assert.equal(
+      isAlreadyFinalFarewellMessage(farewellMsg),
+      true,
+      `Expected farewell to be recognized: "${farewellMsg}"`
+    );
+
+    for (const stage2Inbound of [
+      'Ok',
+      'Obrigado',
+      'Obrigada',
+      'Obrigada 👍',
+      'Valeu',
+      'Valeu, igualmente',
+      'Igualmente',
+      'Amém',
+      '👍',
+      'Obrigada, feliz 2027 pra vocês também!'
+    ]) {
+      assert.equal(
+        shouldSuppressTechnicalSupportClosingAck({
+          isTechnicalSupport: true,
+          inboundText: stage2Inbound,
+          hasMedia: false,
+          lastOutboundText: farewellMsg
+        }),
+        true,
+        `Expected Stage 2 "${stage2Inbound}" after farewell "${farewellMsg}" to be 100% suppressed`
+      );
+    }
+  }
+
+  // End-to-End 2-turn cycle inside AutomationWorker + EventProcessor (simulating L&M Turn 1 + Turn 2)
+  const convId = '00000000-0000-4000-8000-000000002027';
+  const contactId = '00000000-0000-4000-8000-0000000c2027';
+  const t0 = Date.now();
+  const db = createInMemorySupabase({
+    companies: [
+      {
+        id: XPOINT_TENANT_ID,
+        name: 'X-Point Soluções',
+        global_ai_enabled: true,
+        settings: XPOINT_COMPANY_SETTINGS
+      }
+    ],
+    contacts: [
+      {
+        id: contactId,
+        tenant_id: XPOINT_TENANT_ID,
+        name: 'L&M',
+        phone: '5511950357303',
+        whatsapp_jid: '5511950357303@s.whatsapp.net',
+        bot_status: 'active'
+      }
+    ],
+    conversations: [
+      {
+        id: convId,
+        tenant_id: XPOINT_TENANT_ID,
+        contact_id: contactId,
+        instance_id: SUPORTE_XPOINT_INSTANCE_ID,
+        status: 'bot',
+        ai_paused: false
+      }
+    ],
+    messages: [
+      {
+        id: 'msg-copilot-1703',
+        tenant_id: XPOINT_TENANT_ID,
+        conversation_id: convId,
+        instance_id: SUPORTE_XPOINT_INSTANCE_ID,
+        sender_type: 'bot',
+        direction: 'outbound',
+        message_type: 'text',
+        text_content: lmTestPromptOutbound,
+        timestamp: new Date(t0 - 120_000).toISOString()
+      },
+      {
+        id: 'msg-lm-1706-1',
+        tenant_id: XPOINT_TENANT_ID,
+        conversation_id: convId,
+        instance_id: SUPORTE_XPOINT_INSTANCE_ID,
+        sender_type: 'client',
+        direction: 'inbound',
+        message_type: 'text',
+        text_content: 'Sim deu certo',
+        timestamp: new Date(t0 - 8_000).toISOString()
+      },
+      {
+        id: 'msg-lm-1706-2',
+        whatsapp_message_id: 'WA_LM_2027',
+        tenant_id: XPOINT_TENANT_ID,
+        conversation_id: convId,
+        instance_id: SUPORTE_XPOINT_INSTANCE_ID,
+        sender_type: 'client',
+        direction: 'inbound',
+        message_type: 'text',
+        text_content: 'Obrigada e Feliz 2027',
+        timestamp: new Date(t0 - 2_000).toISOString()
+      }
+    ]
+  });
+
+  const origGetGenAI = AutomationWorker.getGenAI.bind(AutomationWorker);
+  const prevEpDb = EventProcessor.db;
+  EventProcessor.db = db;
+  let llmCalls = 0;
+
+  // Even if LLM mistakenly returned [SILENCIO_ENCERRAMENTO] on Turn 1, AutomationWorker MUST override and reply warmly!
+  AutomationWorker.getGenAI = () => ({
+    getGenerativeModel() {
+      return {
+        async generateContent() {
+          llmCalls += 1;
+          return {
+            response: {
+              text: () => '[SILENCIO_ENCERRAMENTO]',
+              functionCalls: () => [],
+              candidates: [{ content: { parts: [{ text: '[SILENCIO_ENCERRAMENTO]' }] } }]
+            }
+          };
+        }
+      };
+    }
+  });
+
+  try {
+    const epSuppressedTurn1 = await EventProcessor._shouldSuppressTechnicalSupportSilentAck({
+      tenantId: XPOINT_TENANT_ID,
+      instanceId: SUPORTE_XPOINT_INSTANCE_ID,
+      conversationId: convId,
+      instanceConfig: { display_name: 'Suporte X-Point' },
+      botSettings: SUPPORT_BOT_SETTINGS,
+      inboundText: 'Obrigada e Feliz 2027',
+      msgType: 'text',
+      currentMessageId: 'msg-lm-1706-2',
+      currentWhatsappMessageId: 'WA_LM_2027'
+    });
+    assert.equal(epSuppressedTurn1, false, 'EventProcessor must NEVER suppress Stage 1');
+
+    const turn1Reply = await AutomationWorker.generateResponse({
+      tenantId: XPOINT_TENANT_ID,
+      instanceId: SUPORTE_XPOINT_INSTANCE_ID,
+      conversationId: convId,
+      contactId,
+      jid: '5511950357303@s.whatsapp.net',
+      textMessage: 'Sim deu certo\nObrigada e Feliz 2027',
+      messageType: 'text',
+      botId: SUPPORT_BOT_SETTINGS.id,
+      botSettings: SUPPORT_BOT_SETTINGS,
+      supabaseClient: db
+    });
+
+    assert.equal(typeof turn1Reply, 'string');
+    assert.match(turn1Reply, /Feliz 2027/i);
+    assert.equal(turn1Reply.includes('?'), false);
+    assert.equal(llmCalls, 1);
+
+    // Persist bot's Stage 1 closing farewell, then client sends Turn 2 ("Valeu, igualmente")
+    db.tables.messages.push({
+      id: 'msg-bot-farewell',
+      tenant_id: XPOINT_TENANT_ID,
+      conversation_id: convId,
+      instance_id: SUPORTE_XPOINT_INSTANCE_ID,
+      sender_type: 'bot',
+      direction: 'outbound',
+      message_type: 'text',
+      text_content: turn1Reply,
+      timestamp: new Date(t0 + 1_000).toISOString()
+    });
+    db.tables.messages.push({
+      id: 'msg-lm-turn2',
+      whatsapp_message_id: 'WA_LM_TURN2',
+      tenant_id: XPOINT_TENANT_ID,
+      conversation_id: convId,
+      instance_id: SUPORTE_XPOINT_INSTANCE_ID,
+      sender_type: 'client',
+      direction: 'inbound',
+      message_type: 'text',
+      text_content: 'Valeu, igualmente',
+      timestamp: new Date(t0 + 10_000).toISOString()
+    });
+
+    const epSuppressedTurn2 = await EventProcessor._shouldSuppressTechnicalSupportSilentAck({
+      tenantId: XPOINT_TENANT_ID,
+      instanceId: SUPORTE_XPOINT_INSTANCE_ID,
+      conversationId: convId,
+      instanceConfig: { display_name: 'Suporte X-Point' },
+      botSettings: SUPPORT_BOT_SETTINGS,
+      inboundText: 'Valeu, igualmente',
+      msgType: 'text',
+      currentMessageId: 'msg-lm-turn2',
+      currentWhatsappMessageId: 'WA_LM_TURN2'
+    });
+    assert.equal(epSuppressedTurn2, true, 'EventProcessor must suppress Stage 2 post-farewell ack');
+
+    const turn2Res = await AutomationWorker.generateResponse({
+      tenantId: XPOINT_TENANT_ID,
+      instanceId: SUPORTE_XPOINT_INSTANCE_ID,
+      conversationId: convId,
+      contactId,
+      jid: '5511950357303@s.whatsapp.net',
+      textMessage: 'Valeu, igualmente',
+      messageType: 'text',
+      botId: SUPPORT_BOT_SETTINGS.id,
+      botSettings: SUPPORT_BOT_SETTINGS,
+      supabaseClient: db
+    });
+    assert.deepEqual({ silentAck: turn2Res?.silentAck, text: turn2Res?.text }, { silentAck: true, text: '' });
+    assert.equal(llmCalls, 1, 'Stage 2 must short-circuit pre-LLM with 0 extra Gemini calls');
+  } finally {
+    AutomationWorker.getGenAI = origGetGenAI;
+    EventProcessor.db = prevEpDb;
+  }
+});
+
+test('CrmCopilot conversation_steering — "peça para o cliente testar agora" (even combined with RAG teaching) unpauses AI and avoids stamping stale Escalar_humano attribution', async () => {
+  const signalsCombined = crmCopilot.analyzeOperatorIntentSignals(
+    'Salve na base essa solução do HTTP 403 e peça para o cliente testar agora',
+    { mode: 'conversation_steering', hasActiveConversation: true }
+  );
+  assert.equal(signalsCombined.hasExplicitRagTeach, true);
+  assert.equal(signalsCombined.hasCustomerOutreach, true);
+
+  const normalizedPlan = crmCopilot.normalizeCopilotPlan(
+    { actions: ['LEARN_RAG_RULE'] },
+    'Salve na base essa solução do HTTP 403 e peça para o cliente testar agora',
+    { mode: 'conversation_steering', hasActiveConversation: true }
+  );
+  assert.ok(normalizedPlan.actions.includes('NOTIFY_CUSTOMER'));
+  assert.ok(normalizedPlan.actions.includes('RESUME_PAUSED_CONVERSATION'));
+});

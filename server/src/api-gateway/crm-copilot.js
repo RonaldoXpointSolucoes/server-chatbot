@@ -1266,7 +1266,7 @@ export function analyzeOperatorIntentSignals(combinedInput = '', { mode = '', ha
     /\b(?:quando|se|caso)\s+(?:aparec(?:er|a|erem|am)|ocorr(?:er|a|erem|am)|acontec(?:er|a|erem|am)|houver|der(?:\s+(?:esse|este|algum|o|a))?\s+(?:erro|problema|falha|aviso|mensagem)|surgir(?:em)?|apresentar(?:em)?|exibir(?:em)?|mostrar(?:em)?)\b/.test(norm);
 
   const hasExplicitCustomerOutreachVerbAnywhere =
-    /\b(expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|peca\s+desculp\w*|desculp[ea](?:r|-se)?|oferec[aa](?:r)?|sugir[aa](?:r)?|avis[ea](?:r)?\s+(?:(?:a\s+|ao\s+|para\s+|pra\s+|pro\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|a\s+el[ea]|para\s+el[ea]|pra\s+el[ea]|agora\b|que\b)|dig[aa](?:r)?\s+(?:(?:ao\s+|para\s+o\s+|pro\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|para\s+el[ea]|pra\s+el[ea]|agora\b|que\b)|fal[ea](?:r)?\s+(?:(?:ao\s+|com\s+o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|com\s+el[ea]|para\s+el[ea]|que\b)|inform[ea](?:r)?\s+(?:(?:ao\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|a\s+el[ea]|que\b)|respond[aa](?:r)?\s+(?:(?:ao\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|que\b)|atend[aa](?:r)?\s+(?:o\s+cliente|a\s+cliente|el[ea]))\b/.test(
+    /\b(expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|peca\s+desculp\w*|peca\s+(?:para\s+(?:(?:o|a|est[ea]|ess[ea])\s+cliente|el[ea])|pra\s+(?:(?:o|a|est[ea]|ess[ea])\s+cliente|el[ea])|ao\s+cliente|a\s+cliente)|desculp[ea](?:r|-se)?|oferec[aa](?:r)?|sugir[aa](?:r)?|avis[ea](?:r)?\s+(?:(?:a\s+|ao\s+|para\s+|pra\s+|pro\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|a\s+el[ea]|para\s+el[ea]|pra\s+el[ea]|agora\b|que\b)|dig[aa](?:r)?\s+(?:(?:ao\s+|para\s+o\s+|pro\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|para\s+el[ea]|pra\s+el[ea]|agora\b|que\b)|fal[ea](?:r)?\s+(?:(?:ao\s+|com\s+o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|com\s+el[ea]|para\s+el[ea]|que\b)|inform[ea](?:r)?\s+(?:(?:ao\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|a\s+el[ea]|que\b)|respond[aa](?:r)?\s+(?:(?:ao\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|que\b)|atend[aa](?:r)?\s+(?:o\s+cliente|a\s+cliente|el[ea]))\b/.test(
       norm
     );
 
@@ -1299,14 +1299,14 @@ export function analyzeOperatorIntentSignals(combinedInput = '', { mode = '', ha
 
   const startsWithOutreachVerb =
     !isPureResumeCommand &&
-    /^(?:(?:oi\s+)?(?:chat|luna|copiloto|ia|robo)[\s,:-]+)?(?:por\s+favor[\s,]+|pfv[\s,]+|gentileza[\s,]+)?(?:expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|atend[aa](?:r)?|peca\s+desculp\w*|desculp[ea](?:r|-se)?|oferec[aa](?:r)?|sugir[aa](?:r)?|avis[ea](?:r)?|pergunt[ea](?:r)?|lembr[ea](?:r)?|comuniqu[ea](?:r)?|peca\s+(?:para\s+el[ea]|pra\s+el[ea]|ao\s+cliente))\b/.test(
+    /^(?:(?:oi\s+)?(?:chat|luna|copiloto|ia|robo)[\s,:-]+)?(?:por\s+favor[\s,]+|pfv[\s,]+|gentileza[\s,]+)?(?:expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|atend[aa](?:r)?|peca\s+desculp\w*|desculp[ea](?:r|-se)?|oferec[aa](?:r)?|sugir[aa](?:r)?|avis[ea](?:r)?|pergunt[ea](?:r)?|lembr[ea](?:r)?|comuniqu[ea](?:r)?|peca\s+(?:para\s+(?:(?:o|a|est[ea]|ess[ea])\s+cliente|el[ea])|pra\s+(?:(?:o|a|est[ea]|ess[ea])\s+cliente|el[ea])|ao\s+cliente|a\s+cliente))\b/.test(
       norm
     );
 
   // Impede falso positivo onde "cliente/alguém perguntar sobre/se..." tem o cliente como sujeito do subjuntivo, não comando do operador
   const containsTargetedOutreachClause =
     !isPureResumeCommand &&
-    (/(?:^|\b(?:e|ou|mas|entao|por\s+favor|pfv|chat|luna|copiloto|ia)\s+|[,;:]\s*)(?:expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|peca\s+desculp\w*|desculp[ea](?:r|-se)?|oferec[aa](?:r)?|sugir[aa](?:r)?|atend[aa](?:r)?)\b/.test(
+    (/(?:^|\b(?:e|ou|mas|entao|por\s+favor|pfv|chat|luna|copiloto|ia)\s+|[,;:]\s*)(?:expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|peca\s+desculp\w*|peca\s+(?:para\s+(?:(?:o|a|est[ea]|ess[ea])\s+cliente|el[ea])|pra\s+(?:(?:o|a|est[ea]|ess[ea])\s+cliente|el[ea])|ao\s+cliente|a\s+cliente)|desculp[ea](?:r|-se)?|oferec[aa](?:r)?|sugir[aa](?:r)?|atend[aa](?:r)?)\b/.test(
       norm
     ) ||
       /(?:^|\b(?:e|ou|mas|entao|por\s+favor|pfv|chat|luna|copiloto|ia)\s+|[,;:]\s*)(?:avis[ea](?:r)?|inform[ea](?:r)?|fal[ea](?:r)?|dig[aa](?:r)?|respond[aa](?:r)?|pergunt[ea]|lembr[ea](?:r)?|comuniqu[ea](?:r)?)\s+(?:a\s+el[ea]|ao\s+cliente|para\s+el[ea]|pra\s+el[ea]|para\s+o\s+cliente|pro\s+cliente|o\s+cliente|a\s+cliente|(?:(?:a|ao|para|pra|pro|o)\s+)?(?:est[ea]|ess[ea])\s+cliente|cliente\s+atual|agora\b|ele\b|ela\b|que\b|se\b|sobre\b)/.test(

@@ -258,7 +258,10 @@ const ALLOWED_CLOSING_ACK_EMOJIS = new Set([
   '😉',
   '❤',
   '❤️',
-  '💙'
+  '💙',
+  '🎉',
+  '🥂',
+  '✨'
 ]);
 
 const ALLOWED_CLOSING_ACK_UNITS = new Set([
@@ -305,6 +308,12 @@ const ALLOWED_CLOSING_ACK_UNITS = new Set([
   'grata',
   'agradecido',
   'agradecida',
+  'igualmente',
+  'amem',
+  'pra_voces_tambem',
+  'deus_abencoe',
+  'tambem',
+  'tbm',
   'pode_deixar',
   'ok_entao',
   'certo_entao',
@@ -314,16 +323,59 @@ const ALLOWED_CLOSING_ACK_UNITS = new Set([
 const TECHNICAL_PROBLEM_OR_CONTINUATION_RE =
   /\b(erro|mas|nao|ainda|problema|ajuda|porem|contudo|travad\w*|travou|parou|caiu|queda|falha|duvida|preciso|como|quando|onde|qual|quais|porque|caixa|totem|tef|rustdesk|acesso|sistema|nota|impressora|servidor|internet|rede)\b/;
 
+const STAGE1_PROBLEM_OR_QUESTION_EXCLUSION_RE =
+  /\b(erro|mas|nao|ainda|problema|ajuda|porem|contudo|entretanto|travad\w*|travou|parou|caiu|queda|falha|duvida|preciso|como|quando|onde|qual|quais|porque|continua\s+sem|sem\s+funcionar|sem\s+emitir|sem\s+imprimir)\b/;
+
+const NEGATED_RESOLUTION_RE =
+  /\b(?:nao|nem|nunca|jamais|ainda\s+nao|infelizmente\s+nao)\s+(?:deu\s+(?:tudo\s+)?certo|ta\s+certo|esta\s+certo|ficou\s+bom|funcion\w*|resolv\w*|normaliz\w*|voltou|emitiu|imprimiu|passou|destrav\w*)\b/;
+
+const STAGE1_RESOLUTION_CONFIRMATION_RE =
+  /\b(?:deu\s+(?:tudo\s+)?certo|tudo\s+certo|funcionou|resolveu|resolvido|normalizou|normalizado|voltou\s+a\s+funcionar|voltou\s+ao\s+normal|ja\s+emitiu|emitiu(?:\s+certinho|\s+normal|\s+o\s+cupom|\s+a\s+nota)?|imprimiu(?:\s+certinho|\s+normal)?|passou(?:\s+certinho|\s+normal|\s+o\s+cartao)?|destravou)\b/;
+
+const STAGE1_CORDIAL_WISHES_RE =
+  /\b(?:feliz\s+202\d|excelente\s+202\d|feliz\s+ano\s+novo|boas\s+festas|feliz\s+natal|bom\s+fi(?:m|nal)\s+de\s+semana|otimo\s+fi(?:m|nal)\s+de\s+semana|bom\s+feriado|otimo\s+feriado|bom\s+descanso|otimo\s+descanso|otimo\s+ano|excelente\s+ano|prospero\s+ano)\b/;
+
 const ACTIONABLE_SUPPORT_OUTBOUND_PROMPT_RE =
-  /\b(me\s+(?:inform\w*|pass\w*|envi\w*|mand\w*|confirm\w*|dig\w*|diz|avis\w*\s+se|fal\w*)|pode(?:ria)?\s+(?:me\s+)?(?:informar|passar|enviar|mandar|confirmar|testar)|qual\s+(?:[ée]\s+)?(?:a\s+|o\s+|sua\s+|seu\s+)?(?:loja|cnpj|problema|erro|d[uú]vida|duvida|id|c[oó]digo|codigo|caixa|sistema|equipamento|modelo|telefone)|posso\s+(?:acessar|conectar|entrar|reiniciar|atualizar|prosseguir|ligar|fechar)|podemos\s+(?:acessar|conectar|reiniciar|atualizar|testar|prosseguir)|quer\s+que\s+eu|deseja\s+que|prefere\s+que|gostaria\s+que|consegue\s+(?:testar|acessar|enviar|mandar|verificar|confirmar|abrir)|funcionou|voltou\s+ao\s+normal|deu\s+certo\s+a[ií]|resolveu\s+a[ií])\b/i;
+  /\b(me\s+(?:inform\w*|pass\w*|envi\w*|mand\w*|confirm\w*|dig\w*|diz|avis\w*\s+se|fal\w*)|pode(?:ria)?\s+(?:me\s+)?(?:informar|passar|enviar|mandar|confirmar|testar)|qual\s+(?:[ée]\s+)?(?:a\s+|o\s+|sua\s+|seu\s+)?(?:loja|cnpj|problema|erro|d[uú]vida|duvida|id|c[oó]digo|codigo|caixa|sistema|equipamento|modelo|telefone)|posso\s+(?:acessar|conectar|entrar|reiniciar|atualizar|prosseguir|ligar|fechar)|podemos\s+(?:acessar|conectar|reiniciar|atualizar|testar|prosseguir)|quer\s+que\s+eu|deseja\s+que|prefere\s+que|gostaria\s+que|consegue\s+(?:testar|acessar|enviar|mandar|verificar|confirmar|abrir)|(?:ver\s+se|veja\s+se|saber\s+se|avis\w*\s+se|confirm\w*\s+se)\s+(?:funcionou|voltou\s+ao\s+normal|deu\s+certo|resolveu)|(?:funcionou|voltou\s+ao\s+normal|deu\s+certo\s+a[ií]|resolveu\s+a[ií])\s*\?)/i;
 
 const RHETORICAL_STATUS_PROMISE_CONTEXT_RE =
   /\b(te\s+avis\w*|avisamos|avisarei|avisaremos|retornamos|retornarei|nos\s+derem\s+(?:um\s+)?retorno|tivermos\s+(?:retorno|novidades)|qualquer\s+d[uú]vida|à\s+disposi[cç][aã]o|a\s+disposicao|pode\s+deixar|j[aá]\s+abrimos|chamado|s[oó]\s+para\s+te\s+atualizar|passo\s+a\s+passo|orienta[cç][aã]o|procedimento)\b/i;
 
+function normalizeSupportClosureText(rawText = '') {
+  return String(rawText || '')
+    .replace(/[\p{Extended_Pictographic}\u2600-\u27BF\uFE0F\u200D\u{1F3FB}-\u{1F3FF}]/gu, ' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[.,!;:\-'"()/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function collapseClosingAckPhrases(alphaNorm = '') {
+  return String(alphaNorm || '')
+    .replace(/\bta\s+bom\b/g, 'ta_bom')
+    .replace(/\bta\s+certo\b/g, 'ta_certo')
+    .replace(/\bta\s+otimo\b/g, 'ta_otimo')
+    .replace(/\bta\s+joia\b/g, 'ta_joia')
+    .replace(/\bta\s+ok\b/g, 'ta_ok')
+    .replace(/\btudo\s+certo\b/g, 'tudo_certo')
+    .replace(/\btudo\s+bem\b/g, 'tudo_bem')
+    .replace(/\bmuito\s+obrigad[oa]\b/g, 'muito_obrigado')
+    .replace(/\b(?:pra|para)\s+(?:voce(?:s)?|vcs?)\s+(?:tambem|tbm)\b/g, 'pra_voces_tambem')
+    .replace(/\bdeus\s+(?:te\s+|vos\s+|lhes\s+)?abencoe\b/g, 'deus_abencoe')
+    .replace(/\bpode\s+deixar\b/g, 'pode_deixar')
+    .replace(/\bok\s+entao\b/g, 'ok_entao')
+    .replace(/\bcerto\s+entao\b/g, 'certo_entao')
+    .replace(/\bbeleza\s+entao\b/g, 'beleza_entao')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Verifica se o texto enviado pelo cliente é estritamente uma confirmação curta,
- * ciência, agradecimento ou joinha (1 a 3 unidades léxicas), sem interrogação,
- * sem números/IDs/CNPJ e sem qualquer relato de problema ou ressalva.
+ * ciência, agradecimento, retribuição ("igualmente", "amém") ou joinha (1 a 4 unidades léxicas),
+ * sem interrogação, sem números/IDs/CNPJ e sem qualquer relato de problema ou ressalva.
  */
 export function isPureTechnicalSupportClosingAckText(inboundText = '') {
   const raw = String(inboundText || '').trim();
@@ -340,14 +392,7 @@ export function isPureTechnicalSupportClosingAckText(inboundText = '') {
   }
   const hasPrimaryAckEmoji = pictographs.some((e) => PRIMARY_CLOSING_ACK_EMOJIS.has(e));
 
-  const alphaNorm = raw
-    .replace(/[\p{Extended_Pictographic}\u2600-\u27BF\uFE0F\u200D\u{1F3FB}-\u{1F3FF}]/gu, ' ')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[.,!;:\-'"()/]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const alphaNorm = normalizeSupportClosureText(raw);
 
   if (!alphaNorm) {
     return hasPrimaryAckEmoji;
@@ -361,28 +406,64 @@ export function isPureTechnicalSupportClosingAckText(inboundText = '') {
     return false;
   }
 
-  const collapsed = alphaNorm
-    .replace(/\bta\s+bom\b/g, 'ta_bom')
-    .replace(/\bta\s+certo\b/g, 'ta_certo')
-    .replace(/\bta\s+otimo\b/g, 'ta_otimo')
-    .replace(/\bta\s+joia\b/g, 'ta_joia')
-    .replace(/\bta\s+ok\b/g, 'ta_ok')
-    .replace(/\btudo\s+certo\b/g, 'tudo_certo')
-    .replace(/\btudo\s+bem\b/g, 'tudo_bem')
-    .replace(/\bmuito\s+obrigad[oa]\b/g, 'muito_obrigado')
-    .replace(/\bpode\s+deixar\b/g, 'pode_deixar')
-    .replace(/\bok\s+entao\b/g, 'ok_entao')
-    .replace(/\bcerto\s+entao\b/g, 'certo_entao')
-    .replace(/\bbeleza\s+entao\b/g, 'beleza_entao')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const collapsed = collapseClosingAckPhrases(alphaNorm);
 
   const units = collapsed.split(' ').filter(Boolean);
-  if (units.length === 0 || units.length > 3) {
+  if (units.length === 0 || units.length > 4) {
     return false;
   }
 
   return units.every((unit) => ALLOWED_CLOSING_ACK_UNITS.has(unit));
+}
+
+/**
+ * Verifica se a mensagem inbound é um eco curto de retribuição de votos pós-despedida
+ * (ex.: "Obrigada, feliz 2027 pra vocês também!", "Valeu, boas festas!"), permitindo
+ * apenas o ano `202\d` dentro de votos cordiais e zero palavras de problema/dúvida.
+ */
+export function isPurePostFarewellWishEchoAck(inboundText = '') {
+  const raw = String(inboundText || '').trim();
+  if (!raw || raw.length > 95) return false;
+  if (raw.includes('?') || /https?:\/\/|www\./i.test(raw)) return false;
+
+  const norm = normalizeSupportClosureText(raw);
+  if (!norm) return false;
+  if (TECHNICAL_PROBLEM_OR_CONTINUATION_RE.test(norm) || NEGATED_RESOLUTION_RE.test(norm)) {
+    return false;
+  }
+
+  const strippedWishes = norm
+    .replace(/\b(?:um\s+)?(?:feliz|excelente|otimo|prospero)\s+202\d\b/g, 'feliz_ano_echo')
+    .replace(/\b(?:um\s+)?(?:feliz|excelente|otimo|prospero)\s+ano(?:\s+novo)?\b/g, 'feliz_ano_echo')
+    .replace(/\bboas\s+festas\b/g, 'feliz_ano_echo')
+    .replace(/\bfeliz\s+natal\b/g, 'feliz_ano_echo')
+    .replace(/\b(?:um\s+)?(?:bom|otimo)\s+fi(?:m|nal)\s+de\s+semana\b/g, 'feliz_ano_echo')
+    .replace(/\b(?:um\s+)?(?:bom|otimo)\s+(?:feriado|descanso)\b/g, 'feliz_ano_echo');
+
+  if (!strippedWishes.includes('feliz_ano_echo')) {
+    return false;
+  }
+  // Nenhum outro dígito (CNPJ, RustDesk, caixa 2, pedido) pode sobrar após remover `feliz 202X`
+  if (/\d/.test(strippedWishes)) {
+    return false;
+  }
+
+  const collapsed = collapseClosingAckPhrases(strippedWishes)
+    .replace(/\be\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const units = collapsed.split(' ').filter(Boolean);
+  if (units.length === 0 || units.length > 5) return false;
+
+  return units.every((u) => u === 'feliz_ano_echo' || ALLOWED_CLOSING_ACK_UNITS.has(u));
+}
+
+export function isCandidateTechnicalSupportClosingAckOrWishEcho(inboundText = '') {
+  return (
+    isPureTechnicalSupportClosingAckText(inboundText) ||
+    isPurePostFarewellWishEchoAck(inboundText)
+  );
 }
 
 /**
@@ -423,9 +504,202 @@ export function stripTechnicalSupportRhetoricalClosures(outboundText = '') {
   );
 }
 
+const OUTBOUND_FINAL_FAREWELL_WISHES_RE =
+  /\b(?:feliz\s+202\d|excelente\s+(?:e\s+feliz\s+)?202\d|feliz\s+ano\s+novo|otimo\s+ano(?:\s+novo)?|excelente\s+ano(?:\s+novo)?|prospero\s+ano(?:\s+novo)?|boas\s+festas|feliz\s+natal|bom\s+fi(?:m|nal)\s+de\s+semana|otimo\s+fi(?:m|nal)\s+de\s+semana|bom\s+feriado|otimo\s+feriado|bom\s+descanso|otimo\s+descanso|bom\s+trabalho|otimo\s+trabalho|otimas?\s+vendas|boa\s+pascoa|feliz\s+pascoa)\b/;
+
+const OUTBOUND_FINAL_FAREWELL_CELEBRATION_RE =
+  /\b(?:que\s+(?:otim[oa]|bom|maravilha|excelente)|fic(?:o|amos)\s+(?:muito\s+)?feliz(?:es)?|maravilha\s+que|otima\s+noticia|excelente\s+noticia)\b[\s\S]{0,110}\b(?:deu\s+(?:tudo\s+)?certo|tudo\s+certo|funcion\w*|resolv\w*|normaliz\w*|voltou|emitiu|imprimiu|destrav\w*)\b/;
+
+const OUTBOUND_FINAL_FAREWELL_GRATITUDE_DISPOSAL_RE =
+  /\b(?:agradecemos(?:\s+o\s+(?:retorno|contato|carinho|feedback))?|muito\s+obrigad[oa]|obrigad[oa]\s+pelo\s+(?:retorno|contato|carinho|feedback|votos)|obrigad[oa]\s+pelos\s+votos)\b[\s\S]{0,170}\b(?:a\s+disposicao|por\s+aqui|so\s+chamar|sempre\s+que\s+precisar|precisando)\b/;
+
+const OUTBOUND_ESCALATION_OR_HOLD_RE =
+  /\b(?:vou|estou)\s+(?:chamar|transferir|encaminhar|passar|acionar)\b|\bum\s+momento\b/;
+
 /**
- * Camada 1 Determinística: avalia se uma confirmação curta de encerramento ("Ok", "Obrigado", "👍")
+ * Determina se a última mensagem enviada pelo suporte JÁ foi uma mensagem final de encerramento/despedida
+ * (comemorando a solução, agradecendo o retorno e/ou retribuindo votos cordiais, sem nenhuma pergunta pendente).
+ */
+export function isAlreadyFinalFarewellMessage(lastOutboundText = '') {
+  const raw = String(lastOutboundText || '').trim();
+  if (!raw) return false;
+
+  const stripped = stripTechnicalSupportRhetoricalClosures(raw);
+  if (stripped.includes('?')) {
+    return false;
+  }
+
+  const normalizedPlain = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  if (ACTIONABLE_SUPPORT_OUTBOUND_PROMPT_RE.test(normalizedPlain)) {
+    return false;
+  }
+
+  const norm = normalizeSupportClosureText(raw);
+  if (!norm || OUTBOUND_ESCALATION_OR_HOLD_RE.test(norm)) {
+    return false;
+  }
+
+  return (
+    OUTBOUND_FINAL_FAREWELL_WISHES_RE.test(norm) ||
+    OUTBOUND_FINAL_FAREWELL_CELEBRATION_RE.test(norm) ||
+    OUTBOUND_FINAL_FAREWELL_GRATITUDE_DISPOSAL_RE.test(norm)
+  );
+}
+
+/**
+ * Extrai a frase natural de retribuição de votos cordiais a partir da mensagem do cliente.
+ */
+export function extractReciprocatedWishPhrase(inboundText = '') {
+  const norm = normalizeSupportClosureText(inboundText);
+  if (!norm) return null;
+
+  const yearMatch = norm.match(/\b(?:feliz|excelente|otimo|prospero)\s+(202\d)\b/);
+  if (yearMatch) {
+    return `um excelente e Feliz ${yearMatch[1]}`;
+  }
+  if (/\b(?:feliz|otimo|excelente|prospero)\s+ano\s+novo\b/.test(norm)) {
+    return 'um excelente e Feliz Ano Novo';
+  }
+  if (/\bboas\s+festas\b/.test(norm)) {
+    return 'Boas Festas';
+  }
+  if (/\bfeliz\s+natal\b/.test(norm)) {
+    return 'um Feliz Natal';
+  }
+  if (/\b(?:bom|otimo)\s+fi(?:m|nal)\s+de\s+semana\b/.test(norm)) {
+    return 'um ótimo fim de semana';
+  }
+  if (/\b(?:bom|otimo)\s+feriado\b/.test(norm)) {
+    return 'um ótimo feriado';
+  }
+  if (/\b(?:bom|otimo)\s+descanso\b/.test(norm)) {
+    return 'um ótimo descanso';
+  }
+  if (/\b(?:otimo|excelente|prospero)\s+ano\b/.test(norm)) {
+    return 'um excelente ano';
+  }
+  return null;
+}
+
+/**
+ * Classifica o estágio do Protocolo de Encerramento em 2 Estágios do Suporte Técnico:
+ * - `'stage1_needs_polite_closure'`: Cliente confirmou que o problema foi resolvido ("Sim deu certo", "Funcionou")
+ *   E/OU enviou votos cordiais ("Feliz 2027", "Boas festas", "Bom fim de semana") ANTES de termos enviado nossa
+ *   despedida/retribuição final -> OBRIGATÓRIO responder 1 única vez (máx. 2 linhas, 0 perguntas).
+ * - `'stage2_post_farewell_silence'`: Nossa última mensagem JÁ foi a despedida final e o cliente respondeu apenas
+ *   "Ok", "Obrigado", "Valeu, igualmente", "Amém", "👍", etc. -> 100% SILÊNCIO (0 mensagens).
+ * - `'stage2_closing_ack_candidate'`: Confirmação curta ("Ok", "Obrigado") após aviso de status/instrução sem pergunta.
+ * - `'active_support_turn'`: Dúvida ativa, negação ("Não deu certo") ou relato técnico em andamento.
+ */
+export function classifyTechnicalSupportClosureStage({
+  inboundText = '',
+  lastOutboundText = ''
+} = {}) {
+  const rawInbound = String(inboundText || '').trim();
+  const isPostFinalFarewell = isAlreadyFinalFarewellMessage(lastOutboundText);
+
+  if (!rawInbound) {
+    return {
+      stage: 'active_support_turn',
+      hasResolutionConfirmation: false,
+      hasCordialWishes: false,
+      reciprocatedWishPhrase: null,
+      isPostFinalFarewell
+    };
+  }
+
+  const normInbound = normalizeSupportClosureText(rawInbound);
+  const hasQuestionOrUrl = rawInbound.includes('?') || /https?:\/\/|www\./i.test(rawInbound);
+  const hasNegatedResolution = NEGATED_RESOLUTION_RE.test(normInbound);
+  const hasOngoingProblem = STAGE1_PROBLEM_OR_QUESTION_EXCLUSION_RE.test(normInbound);
+
+  if (hasQuestionOrUrl || hasNegatedResolution || hasOngoingProblem) {
+    return {
+      stage: 'active_support_turn',
+      hasResolutionConfirmation: false,
+      hasCordialWishes: false,
+      reciprocatedWishPhrase: null,
+      isPostFinalFarewell
+    };
+  }
+
+  const hasResolutionConfirmation = STAGE1_RESOLUTION_CONFIRMATION_RE.test(normInbound);
+  const hasCordialWishes = STAGE1_CORDIAL_WISHES_RE.test(normInbound);
+  const reciprocatedWishPhrase = hasCordialWishes
+    ? extractReciprocatedWishPhrase(rawInbound)
+    : null;
+
+  if ((hasResolutionConfirmation || hasCordialWishes) && !isPostFinalFarewell) {
+    return {
+      stage: 'stage1_needs_polite_closure',
+      hasResolutionConfirmation,
+      hasCordialWishes,
+      reciprocatedWishPhrase,
+      isPostFinalFarewell: false
+    };
+  }
+
+  if (isPostFinalFarewell && isCandidateTechnicalSupportClosingAckOrWishEcho(rawInbound)) {
+    return {
+      stage: 'stage2_post_farewell_silence',
+      hasResolutionConfirmation,
+      hasCordialWishes,
+      reciprocatedWishPhrase,
+      isPostFinalFarewell: true
+    };
+  }
+
+  if (isPureTechnicalSupportClosingAckText(rawInbound)) {
+    return {
+      stage: 'stage2_closing_ack_candidate',
+      hasResolutionConfirmation: false,
+      hasCordialWishes: false,
+      reciprocatedWishPhrase: null,
+      isPostFinalFarewell
+    };
+  }
+
+  return {
+    stage: 'active_support_turn',
+    hasResolutionConfirmation,
+    hasCordialWishes,
+    reciprocatedWishPhrase,
+    isPostFinalFarewell
+  };
+}
+
+/**
+ * Fallback determinístico caloroso (máx. 2 linhas, ZERO perguntas) caso o LLM emita indevidamente
+ * `[SILENCIO_ENCERRAMENTO]` durante o Estágio 1 (confirmação de solução e/ou votos cordiais).
+ */
+export function buildStage1PoliteClosureFallback({
+  inboundText = '',
+  lastOutboundText = ''
+} = {}) {
+  const stageInfo = classifyTechnicalSupportClosureStage({ inboundText, lastOutboundText });
+  const wishPhrase =
+    stageInfo.reciprocatedWishPhrase || extractReciprocatedWishPhrase(inboundText);
+
+  if (stageInfo.hasResolutionConfirmation && wishPhrase) {
+    return `Que ótimo que deu tudo certo! 😊\nAgradecemos o retorno e desejamos ${wishPhrase} para vocês também! Precisando, estamos à disposição.`;
+  }
+
+  if (wishPhrase) {
+    return `Muito obrigada pelo retorno e pelos votos! 😊\nDesejamos ${wishPhrase} para vocês também! Precisando, estamos à disposição.`;
+  }
+
+  return `Que ótimo que deu tudo certo! 😊\nAgradecemos o retorno e seguimos à disposição sempre que precisar. Bom trabalho!`;
+}
+
+/**
+ * Camada 1 Determinística: avalia se uma confirmação curta de encerramento ("Ok", "Obrigado", "Igualmente", "👍")
  * no Suporte Técnico deve ser silenciada sem acionar o LLM nem enviar nova bolha redundante no WhatsApp.
+ * Respeita estritamente o Protocolo de 2 Estágios: NUNCA silencia Estágio 1 (confirmação de solução ou votos
+ * antes da nossa despedida final), e SEMPRE silencia Estágio 2 (pós-despedida final ou pós-status sem pergunta).
  */
 export function shouldSuppressTechnicalSupportClosingAck({
   isTechnicalSupport,
@@ -437,10 +711,6 @@ export function shouldSuppressTechnicalSupportClosingAck({
   maxSessionWindowMs = 12 * 60 * 60 * 1000
 } = {}) {
   if (isTechnicalSupport !== true || Boolean(hasMedia)) {
-    return false;
-  }
-
-  if (!isPureTechnicalSupportClosingAckText(inboundText)) {
     return false;
   }
 
@@ -463,6 +733,15 @@ export function shouldSuppressTechnicalSupportClosingAck({
     }
   }
 
+  const closureStage = classifyTechnicalSupportClosureStage({
+    inboundText,
+    lastOutboundText: rawOutbound
+  });
+
+  if (closureStage.stage === 'stage1_needs_polite_closure') {
+    return false;
+  }
+
   const normalizedOutbound = rawOutbound
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -477,7 +756,11 @@ export function shouldSuppressTechnicalSupportClosingAck({
     return false;
   }
 
-  return true;
+  if (closureStage.stage === 'stage2_post_farewell_silence') {
+    return true;
+  }
+
+  return isPureTechnicalSupportClosingAckText(inboundText);
 }
 
 /**
@@ -580,7 +863,10 @@ export function extractRecentOutboundContextForSilentAck(
     const trailingText = String(
       trailing.text_content || trailing.transcription || trailing.parts?.[0]?.text || ''
     ).trim();
-    if (trailingHasMedia || (trailingText && !isPureTechnicalSupportClosingAckText(trailingText))) {
+    if (
+      trailingHasMedia ||
+      (trailingText && !isCandidateTechnicalSupportClosingAckOrWishEcho(trailingText))
+    ) {
       hasPendingSubstantiveInbound = true;
       break;
     }
@@ -599,26 +885,50 @@ const NO_REPLY_EXACT_TOKEN_RE = /^\[NO_REPLY\]$/i;
 /**
  * Camada 2 Pós-LLM: intercepta respostas contendo `[SILENCIO_ENCERRAMENTO]` ou iguais a `[NO_REPLY]`
  * (ou objetos `{ silentAck: true }`), garantindo silêncio limpo sem disparar fallback de contingência.
+ * Quando `closureOptions` indica `stage1_needs_polite_closure` (cliente confirmou solução e/ou enviou votos
+ * cordiais antes da nossa despedida final), sobrescreve `[SILENCIO_ENCERRAMENTO]` com uma despedida cordial
+ * determinística (máx. 2 linhas, 0 perguntas) para que o Estágio 1 NUNCA fique sem resposta!
  */
-export function interceptSilentClosureToken(responseInput) {
+export function interceptSilentClosureToken(responseInput, closureOptions = null) {
   if (responseInput && typeof responseInput === 'object' && responseInput.silentAck === true) {
-    return { silentAck: true, text: '' };
+    return { silentAck: true, overriddenStage1Closure: false, text: '' };
   }
 
   if (typeof responseInput !== 'string') {
-    return { silentAck: false, text: responseInput };
+    return { silentAck: false, overriddenStage1Closure: false, text: responseInput };
   }
 
   const trimmed = responseInput.trim();
   if (!trimmed) {
-    return { silentAck: false, text: responseInput };
+    return { silentAck: false, overriddenStage1Closure: false, text: responseInput };
   }
 
   if (SILENT_CLOSURE_TOKEN_RE.test(trimmed) || NO_REPLY_EXACT_TOKEN_RE.test(trimmed)) {
-    return { silentAck: true, text: '' };
+    if (
+      closureOptions &&
+      typeof closureOptions === 'object' &&
+      closureOptions.isTechnicalSupport !== false &&
+      (closureOptions.inboundText || closureOptions.lastOutboundText)
+    ) {
+      const stageInfo = classifyTechnicalSupportClosureStage({
+        inboundText: closureOptions.inboundText || '',
+        lastOutboundText: closureOptions.lastOutboundText || ''
+      });
+      if (stageInfo.stage === 'stage1_needs_polite_closure') {
+        return {
+          silentAck: false,
+          overriddenStage1Closure: true,
+          text: buildStage1PoliteClosureFallback({
+            inboundText: closureOptions.inboundText || '',
+            lastOutboundText: closureOptions.lastOutboundText || ''
+          })
+        };
+      }
+    }
+    return { silentAck: true, overriddenStage1Closure: false, text: '' };
   }
 
-  return { silentAck: false, text: responseInput };
+  return { silentAck: false, overriddenStage1Closure: false, text: responseInput };
 }
 
 /**

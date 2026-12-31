@@ -32,6 +32,7 @@ import {
     isInternalSystemNotificationMessage,
     isTechnicalSupportContext,
     isPureTechnicalSupportClosingAckText,
+    isCandidateTechnicalSupportClosingAckOrWishEcho,
     shouldSuppressTechnicalSupportClosingAck,
     extractRecentOutboundContextForSilentAck,
     interceptSilentClosureToken
@@ -536,7 +537,7 @@ class EventProcessor {
             );
             if (hasMedia) return false;
 
-            if (!isPureTechnicalSupportClosingAckText(inboundText)) {
+            if (!isCandidateTechnicalSupportClosingAckOrWishEcho(inboundText)) {
                 return false;
             }
 
@@ -546,7 +547,7 @@ class EventProcessor {
             const pendingJob = AutomationWorker.pendingJobs?.get(conversationId);
             if (pendingJob && !pendingJob.cancelled && Array.isArray(pendingJob.textMessages)) {
                 const hasSubstantivePending = pendingJob.textMessages.some(
-                    (txt) => txt && !isPureTechnicalSupportClosingAckText(txt)
+                    (txt) => txt && !isCandidateTechnicalSupportClosingAckOrWishEcho(txt)
                 );
                 if (hasSubstantivePending) {
                     return false;

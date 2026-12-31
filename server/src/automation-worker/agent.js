@@ -516,6 +516,8 @@ import {
   resolveRagExcludedSources,
   build24x7SelfServiceStatusPrompt,
   isPureTechnicalSupportClosingAckText,
+  isCandidateTechnicalSupportClosingAckOrWishEcho,
+  classifyTechnicalSupportClosureStage,
   shouldSuppressTechnicalSupportClosingAck,
   extractRecentOutboundContextForSilentAck,
   interceptSilentClosureToken
@@ -4618,11 +4620,16 @@ class AutomationWorker {
                     mediaItems.some((it) => it && (it.mediaUrl || (it.messageType && it.messageType !== 'text')))) ||
                 /^\[(?:Imagem|Documento|[ÁA]udio)\s+enviad/i.test(String(textMessage || '').trim())
             );
+            let supportOutboundCtx = {
+                lastOutboundText: '',
+                lastOutboundTimestamp: null,
+                hasPendingSubstantiveInbound: false
+            };
+            let supportClosureStage = null;
             if (
                 domainCaps.isTechnicalSupportBot &&
                 !hasInboundMedia &&
-                !botSettings?.copilot_authorized &&
-                isPureTechnicalSupportClosingAckText(textMessage)
+                !botSettings?.copilot_authorized
             ) {
                 let recentMsgsForAck = [];
                 if (conversationId) {
@@ -4640,15 +4647,21 @@ class AutomationWorker {
                 ) {
                     recentMsgsForAck = passedHistory;
                 }
-                const outboundCtx = extractRecentOutboundContextForSilentAck(recentMsgsForAck);
+                supportOutboundCtx = extractRecentOutboundContextForSilentAck(recentMsgsForAck);
+                supportClosureStage = classifyTechnicalSupportClosureStage({
+                    inboundText: textMessage,
+                    lastOutboundText: supportOutboundCtx.lastOutboundText
+                });
+
                 if (
-                    !outboundCtx.hasPendingSubstantiveInbound &&
+                    isCandidateTechnicalSupportClosingAckOrWishEcho(textMessage) &&
+                    !supportOutboundCtx.hasPendingSubstantiveInbound &&
                     shouldSuppressTechnicalSupportClosingAck({
                         isTechnicalSupport: true,
                         inboundText: textMessage,
                         hasMedia: false,
-                        lastOutboundText: outboundCtx.lastOutboundText,
-                        lastOutboundTimestamp: outboundCtx.lastOutboundTimestamp
+                        lastOutboundText: supportOutboundCtx.lastOutboundText,
+                        lastOutboundTimestamp: supportOutboundCtx.lastOutboundTimestamp
                     })
                 ) {
                     console.info(
@@ -5330,6 +5343,17 @@ class AutomationWorker {
 
             if (botInstructions && botInstructions.trim().length > 0) {
                 basePrompt += `\n\n### INSTRUÇÕES DE COMPORTAMENTO PERSONALIZADAS ###\nImportante: Siga estritamente as diretrizes e regras de personalidade a seguir em todas as interações:\n${botInstructions}\n`;
+            }
+
+            if (
+                domainCaps.isTechnicalSupportBot &&
+                supportClosureStage?.stage === 'stage1_needs_polite_closure'
+            ) {
+                basePrompt +=
+                    `\n\n### 🤝 DIRETRIZ DE ENCERRAMENTO CORDIAL — ESTÁGIO 1 ATIVO NESTE TURNO (PROIBIDO [SILENCIO_ENCERRAMENTO]!) ###\n` +
+                    `- O cliente acabou de confirmar que o problema técnico foi resolvido e/ou enviou votos cordiais${supportClosureStage.reciprocatedWishPhrase ? ` (retribua desejando ${supportClosureStage.reciprocatedWishPhrase} para eles também!)` : ''}, e nós AINDA NÃO enviamos nossa mensagem final de despedida!\n` +
+                    `- É TERMINANTEMENTE PROIBIDO responder \`[SILENCIO_ENCERRAMENTO]\` neste turno!\n` +
+                    `- Envie **1 única mensagem curta e calorosa de encerramento (máximo 2 linhas)**: comemore brevemente que deu tudo certo, agradeça o retorno${supportClosureStage.reciprocatedWishPhrase ? `, retribua os votos (${supportClosureStage.reciprocatedWishPhrase}!)` : ''}, coloque-se à disposição e **NÃO faça nenhuma pergunta (ZERO pontos de interrogação)**!\n`;
             }
 
             // Diretrizes Oficiais de Atendimento Humano, Aviso de Impressão e Anotação CRM Interna
@@ -11223,13 +11247,24 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 }).catch(()=>{});
             } catch (logErr) {}
 
-            // Camada 2 Pós-LLM: Intercepta token [SILENCIO_ENCERRAMENTO] ou [NO_REPLY] sem NUNCA acionar fallback de contingência!
-            const postLlmSilentCheck = interceptSilentClosureToken(finalResponseText);
+            // Camada 2 Pós-LLM: Intercepta token [SILENCIO_ENCERRAMENTO] ou [NO_REPLY] sem NUNCA acionar fallback de contingência
+            // (e sobrescreve caso o LLM tenha emitido [SILENCIO_ENCERRAMENTO] indevidamente durante o Estágio 1)!
+            const postLlmSilentCheck = interceptSilentClosureToken(finalResponseText, {
+                isTechnicalSupport: domainCaps.isTechnicalSupportBot,
+                inboundText: textMessage,
+                lastOutboundText: supportOutboundCtx?.lastOutboundText || ''
+            });
             if (postLlmSilentCheck.silentAck) {
                 console.info(
                     `[SupportSilentAck] Token pós-LLM [SILENCIO_ENCERRAMENTO]/[NO_REPLY] interceptado na conversa ${conversationId || jid}. Suprimindo envio sem fallback de contingência.`
                 );
                 return { silentAck: true, text: '' };
+            }
+            if (postLlmSilentCheck.overriddenStage1Closure && postLlmSilentCheck.text) {
+                console.info(
+                    `[SupportClosureEtiquette] Override Estágio 1 aplicado na conversa ${conversationId || jid}: substituindo [SILENCIO_ENCERRAMENTO] por despedida cordial.`
+                );
+                finalResponseText = postLlmSilentCheck.text;
             }
 
             // 4. Detecção e Acionamento de Aviso de Impressão quando a IA transferir/chamar humano no texto
@@ -11807,7 +11842,11 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 const extraRawPayload = (coordOpts?.extraRawPayload && typeof coordOpts.extraRawPayload === 'object')
                     ? coordOpts.extraRawPayload
                     : {};
-                const attribution = coordOpts?.attribution || this.lastAttributionByConv?.get(conversationId || convKey) || null;
+                const attribution = coordOpts?.attribution || (
+                    extraRawPayload.copilot_operator_outreach
+                        ? null
+                        : (this.lastAttributionByConv?.get(conversationId || convKey) || null)
+                );
                 const attributionPayloadFields = {
                     ...(attribution ? {
                         response_source: attribution.response_source,
