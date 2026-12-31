@@ -712,6 +712,63 @@ export const BAILEYS_18_FEATURES_NOTES: ReleaseNoteItem[] = [
  */
 export const APP_RELEASES: VersionRelease[] = [
   {
+    version: '9.1.7',
+    date: '31/12/2026',
+    summary:
+      'Governança Inteligente de Expediente, Plantão Noturno, Domingos e Feriados (Suporte X-Point) & Classificador de Emergência Crítica com Chamado Agendado Automático no CRM (v9.1.7)',
+    notes: [
+      {
+        id: 'v9-1-7-smart-support-schedule-night-shift-sundays-holidays-governance',
+        category: 'features',
+        tag: 'NOVIDADE',
+        badgeColor: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30',
+        title:
+          'Governança Inteligente de Expediente, Plantão Noturno, Domingos e Feriados (Suporte X-Point)',
+        description:
+          'Regras determinísticas de governança horária em tempo real (America/Sao_Paulo) sincronizadas com a base RAG vetorial 384-d na caixa Suporte X-Point: Segunda a Sexta das 09:00 às 17:30 com time técnico completo; das 18:00 às 21:30 plantão noturno com 1 técnico restrito exclusivamente a emergências críticas; das 21:30 às 09:00 e aos Domingos (dia inteiro) sem plantão humano, operando com autoatendimento guiado por IA + abertura automática de chamado para o 1º horário às 09:00; Feriados e Sábados das 09:00 às 20:00 com 1 técnico de plantão dedicado a emergências.',
+        guide: {
+          moduleGroup: 'system',
+          moduleLabel: 'Chat ao Vivo (/chat) & Base de Conhecimento RAG (/knowledge) • Suporte X-Point',
+          purpose:
+            'Garantir transparência total de SLA e respeito estrito às janelas reais de operação da equipe Suporte X-Point (expediente comercial, plantão noturno reduzido, madrugada, sábados, domingos e feriados em America/Sao_Paulo), priorizando o técnico plantonista apenas em emergências críticas e resolvendo ou agendando demandas rotineiras automaticamente para as 09:00.',
+          whereToAccess: [
+            '1. Menu Lateral Esquerdo ➔ Conversas (/chat) ➔ Selecione o canal "Suporte X-Point" para acompanhar o atendimento IA por janela de horário e as notas internas agendadas',
+            '2. Menu Lateral Esquerdo ➔ Base de Conhecimento (/knowledge) ➔ Filtre pela instância "Suporte X-Point" para consultar a política oficial de Expediente, Plantão Noturno, Domingos e Feriados indexada em 384-d',
+            '3. Dentro de qualquer atendimento fora do expediente no Chat ao Vivo (/chat), confira o painel/histórico de Anotações CRM (contact_notes) com o chamado agendado para o 1º horário (09:00)'
+          ],
+          howToTest: [
+            '1. Acesse Base de Conhecimento (/knowledge) ou o Chat ao Vivo (/chat) filtrando a caixa "Suporte X-Point".',
+            '2. Envie uma dúvida de rotina fora do horário comercial (21:30–09:00 ou Domingo) ou durante o plantão reduzido (18:00–21:30 / Sábados e Feriados 09:00–20:00) e observe a IA orientar o autoatendimento informando com precisão a janela vigente sem prometer transferência humana indevida.',
+            '3. Confira na conversa do Chat ao Vivo (/chat) a gravação automática da nota interna estruturada de chamado agendado para retorno da equipe às 09:00 do próximo dia de abertura (e, em caso de emergência crítica em janela de plantão, o acionamento imediato do técnico plantonista).'
+          ],
+          uiSnapshot: {
+            screenTitle: 'Tela: Chat ao Vivo (/chat) & Base RAG 384-d (/knowledge) ➔ Caixa Suporte X-Point',
+            contextElements: ['🕘 Seg–Sex 09:00–17:30', '🌙 Plantão 18:00–21:30', '🗓️ Sáb/Feriados 09:00–20:00', '📝 Chamado 09:00 CRM'],
+            targetButtonLabel: '🛡️ Suporte X-Point (Governança de Expediente & Plantão) 👆 Clique Aqui',
+            targetButtonPosition:
+              'Filtro de canal "Suporte X-Point" no topo do Chat ao Vivo (/chat) + Base de Conhecimento RAG (/knowledge)',
+            visualPreviewVariant: 'chat-header-modify'
+          },
+          quickAction: {
+            label: 'Ir para o Chat ao Vivo (Suporte X-Point)',
+            route: '/chat',
+            chatAction: 'highlight-header'
+          }
+        }
+      },
+      {
+        id: 'v9-1-7-critical-emergency-classifier-and-scheduled-crm-ticket-note',
+        category: 'improvements',
+        tag: 'MELHORIA',
+        badgeColor: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30',
+        title:
+          'Classificador de Emergência Crítica & Registro Automático de Chamado Agendado no CRM',
+        description:
+          'Bloqueio determinístico de falsas promessas de transferência humana fora do expediente (madrugada 21:30–09:00, domingos, pós-20:00 em sábados/feriados ou solicitações não-críticas durante plantão reduzido), aliado ao classificador de emergência crítica (PDV/caixa travado, servidor fora do ar, impossibilidade total de venda/emissão fiscal) e à gravação automática e deduplicada de nota interna estruturada (contact_notes) no CRM para retorno prioritário da equipe logo às 09:00 do próximo dia de abertura.'
+      }
+    ]
+  },
+  {
     version: '9.1.6',
     date: '31/12/2026',
     summary:
