@@ -8,8 +8,16 @@ import sessionManager from '../session-manager/index.js';
 import AutomationWorker from '../automation-worker/agent.js';
 import {
   commitCuratedDocument,
-  sanitizeRagText
+  sanitizeRagText,
+  isValidUuid
 } from './knowledge-curator.js';
+import {
+  isTechnicalSupportContext,
+  interceptSilentClosureToken
+} from '../automation-worker/domain-capabilities.js';
+import {
+  isImagePlaceholderText
+} from '../automation-worker/image-analyzer.js';
 import {
   invalidateInboxBehaviorCache
 } from '../automation-worker/inbox-behavior-cache.js';
@@ -46,6 +54,483 @@ export { extractOperatorProhibitedItems };
 
 const COPILOT_DOC_TITLE = 'Regras Operacionais da Casa (Copiloto CRM)';
 const COPILOT_BOT_AUTHOR = '🤖 Luna Copiloto IA';
+
+const PROTECTED_TECHNICAL_TERMS = new Set([
+  'paygo',
+  'pay',
+  'destaxa',
+  'datadivas',
+  'data',
+  'divas',
+  'gastrofood',
+  'gastro',
+  'food',
+  'xpoint',
+  'point',
+  'totem',
+  'totens',
+  'rustdesk',
+  'anydesk',
+  'stone',
+  'rede',
+  'cielo',
+  'getnet',
+  'pagseguro',
+  'sitef',
+  'tef',
+  'pdv',
+  'kds',
+  'erp',
+  'crm',
+  'rag',
+  'sefaz',
+  'nfce',
+  'nfe',
+  'sat',
+  'windows',
+  'android',
+  'spooler',
+  'ifood',
+  'rappi',
+  'pix',
+  'lalamove',
+  'luna',
+  'whatsapp',
+  'suporte',
+  'tecnico',
+  'chamado',
+  'conexao',
+  'queda',
+  'pagamento',
+  'erro',
+  'falha',
+  'sistema',
+  'cliente',
+  'clientes',
+  'loja',
+  'lojas',
+  'caixa',
+  'servidor',
+  'impressora',
+  'cabo',
+  'internet',
+  'email',
+  'retorno',
+  'novamente',
+  'voltar',
+  'tentar',
+  'realizado',
+  'algo',
+  'errado'
+]);
+
+const PRIVACY_STOPWORDS_PT = new Set([
+  'para',
+  'como',
+  'pelo',
+  'pela',
+  'este',
+  'esta',
+  'esse',
+  'essa',
+  'mais',
+  'menos',
+  'hoje',
+  'agora',
+  'quando',
+  'sempre',
+  'sobre',
+  'entre',
+  'apos',
+  'antes',
+  'fazer',
+  'abrir',
+  'avisar',
+  'contato',
+  'usuario',
+  'atendimento',
+  'comercial',
+  'empresa',
+  'peixaria',
+  'pizzaria',
+  'hamburgueria',
+  'churrascaria',
+  'lanchonete',
+  'padaria',
+  'cafeteria',
+  'acaiteria',
+  'restaurante',
+  'mercado'
+]);
+
+function escapeRegexLiteral(str = '') {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Extrai eventual resumo de análise visual / OCR (`[Visão IA]` / `image_analysis` / `vision_analysis`)
+ * presente em uma linha da tabela `messages`.
+ */
+export function extractMessageVisionSummary(msg = {}) {
+  if (!msg || typeof msg !== 'object') return '';
+  const candidates = [
+    msg.vision_analysis,
+    msg.media_metadata?.image_analysis,
+    msg.media_metadata?.vision_analysis,
+    msg.media_metadata?.document_analysis,
+    msg.raw_payload?.vision_analysis,
+    msg.raw_payload?.media_metadata?.image_analysis,
+    msg.raw_payload?.media_metadata?.vision_analysis,
+    msg.raw_payload?.media_metadata?.document_analysis
+  ];
+  for (const cand of candidates) {
+    const clean = String(cand || '').trim();
+    if (clean) return clean;
+  }
+  return '';
+}
+
+/**
+ * Formata uma mensagem do histórico recente da conversa para o planejador/extrator de regras do Copiloto CRM,
+ * preservando análises `[Visão IA]` / OCR de prints de erro (ex.: TEF PayGo `QUEDA DE CONEXÃO`) e transcrições de áudio.
+ */
+export function formatRecentMessageForCopilotContext(msg = {}, { maxTextChars = 420, maxVisionChars = 950 } = {}) {
+  if (!msg || typeof msg !== 'object') return '';
+  const roleLabel = msg.sender_type || msg.direction || 'msg';
+  const rawText = String(msg.text_content || '').trim();
+  const isPlaceholder = isImagePlaceholderText(rawText);
+  const visionSummary = extractMessageVisionSummary(msg);
+  const transcript = String(msg.transcription || '').trim();
+
+  const segments = [];
+  if (rawText && (!isPlaceholder || !visionSummary)) {
+    const hasEmbeddedVision = /An[áa]lise Visual \(Gemini Vision\)|\[Vis[ãa]o IA/i.test(rawText);
+    segments.push(rawText.slice(0, hasEmbeddedVision ? maxVisionChars : maxTextChars));
+  }
+
+  if (visionSummary && !rawText.includes(visionSummary.slice(0, 40))) {
+    segments.push(`[Visão IA / Imagem enviada pelo Cliente]: ${visionSummary.slice(0, maxVisionChars)}`);
+  }
+
+  if (transcript && transcript !== rawText) {
+    segments.push(`[Áudio transcrito]: ${transcript.slice(0, maxTextChars)}`);
+  }
+
+  if (segments.length === 0) {
+    segments.push(`[${msg.message_type || 'mídia'}]`);
+  }
+
+  return `[${roleLabel}]: ${segments.join(' | ')}`;
+}
+
+/**
+ * Anonimiza deterministicamente uma regra aprendida para a Base RAG, removendo nome do cliente,
+ * nome da loja/estabelecimento do contato, números de telefone/JID/CPF, e referências a outros clientes
+ * ou chamados anteriores, preservando 100% das assinaturas técnicas (ex.: PayGo `OPS! ALGO DEU ERRADO — Pagamento não realizado - (TEF) QUEDA DE CONEXÃO`)
+ * e anexando o guardrail explícito de sigilo entre clientes.
+ */
+export function sanitizeLearnedRagRuleForPrivacy(
+  ruleInput,
+  {
+    contact = null,
+    contactName = '',
+    storeName = '',
+    contactPhone = '',
+    contactJid = '',
+    isTechnicalSupport = false,
+    appendCrossClientGuardrail = true
+  } = {}
+) {
+  const contactObj = contact && typeof contact === 'object' ? contact : {};
+
+  if (ruleInput && typeof ruleInput === 'object' && 'ruleMarkdown' in ruleInput) {
+    return {
+      ...ruleInput,
+      title: sanitizeLearnedRagRuleForPrivacy(String(ruleInput.title || ''), {
+        contact: contactObj,
+        contactName,
+        storeName,
+        contactPhone,
+        contactJid,
+        isTechnicalSupport,
+        appendCrossClientGuardrail: false
+      }),
+      ruleMarkdown: sanitizeLearnedRagRuleForPrivacy(String(ruleInput.ruleMarkdown || ''), {
+        contact: contactObj,
+        contactName,
+        storeName,
+        contactPhone,
+        contactJid,
+        isTechnicalSupport,
+        appendCrossClientGuardrail
+      })
+    };
+  }
+
+  let text = String(ruleInput || '').trim();
+  if (!text) return '';
+
+  // 1. Remove JIDs do WhatsApp e CPFs
+  text = text.replace(/\b\d{8,16}@(?:s\.whatsapp\.net|lid|c\.us|g\.us)\b/gi, '');
+  text = text.replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g, '[documento omitido]');
+
+  // 2. Remove telefones específicos do contato e padrões de telefone celular/fixo BR
+  const rawPhones = [
+    contactPhone,
+    contactJid,
+    contactObj.phone,
+    contactObj.whatsapp_jid
+  ]
+    .map((p) => String(p || '').split('@')[0].replace(/\D/g, ''))
+    .filter((d) => d.length >= 8);
+
+  for (const digits of rawPhones) {
+    const last8 = digits.slice(-8);
+    if (last8.length === 8) {
+      const pPart1 = escapeRegexLiteral(last8.slice(0, 4));
+      const pPart2 = escapeRegexLiteral(last8.slice(4));
+      const phoneVariantRe = new RegExp(
+        `(?:\\+?55[\\s.-]*)?(?:\\(?\\d{2}\\)?[\\s.-]*)?9?${pPart1}[\\s.-]?${pPart2}`,
+        'g'
+      );
+      text = text.replace(phoneVariantRe, '');
+    }
+  }
+
+  text = text.replace(
+    /\b(?:tel(?:efone)?|cel(?:ular)?|whats(?:app)?|fone)\s*:?\s*(?:\+?55[\s.-]*)?(?:\(?\d{2}\)?[\s.-]*)?9?\d{4}[\s.-]?\d{4}\b/gi,
+    ''
+  );
+  text = text.replace(/(?:\+55[\s.-]*)?\(\d{2}\)\s*9?\d{4}[-\s]\d{4}/g, '');
+  text = text.replace(/\b(?:55)?\d{2}\s+9\d{4}[-\s]\d{4}\b/g, '');
+
+  // 3. Coleta nomes explícitos de loja e tokens seguros do nome do contato
+  const rawStoreCandidates = [
+    storeName,
+    contactObj.store_name,
+    contactObj.company_name,
+    contactObj.customer_profile?.store_name
+  ]
+    .map((s) => String(s || '').trim())
+    .filter((s) => s.length >= 3);
+
+  const rawNameCandidates = [
+    contactName,
+    contactObj.name,
+    contactObj.custom_name
+  ]
+    .map((n) => String(n || '').trim())
+    .filter(Boolean);
+
+  for (const fullCandidate of rawNameCandidates) {
+    const partsBySep = fullCandidate
+      .split(/\s*[-|/()]\s*/)
+      .map((p) => p.trim())
+      .filter((p) => p.length >= 3);
+    if (partsBySep.length > 1) {
+      for (const seg of partsBySep.slice(1)) {
+        rawStoreCandidates.push(seg);
+      }
+    }
+  }
+
+  const uniqueStores = Array.from(new Set(rawStoreCandidates)).sort((a, b) => b.length - a.length);
+  for (const st of uniqueStores) {
+    const normSt = st
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    if (PROTECTED_TECHNICAL_TERMS.has(normSt)) continue;
+    const storeRe = new RegExp(`\\b${escapeRegexLiteral(st)}\\b`, 'gi');
+    text = text.replace(storeRe, 'a loja');
+  }
+
+  const safePersonTokens = new Set();
+  const fullPersonNames = new Set();
+  for (const rawName of rawNameCandidates) {
+    const primaryPersonSegment = rawName.split(/\s*[-|/()]\s*/)[0].trim();
+    if (primaryPersonSegment.length >= 3) {
+      const normFull = primaryPersonSegment
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+      if (!PROTECTED_TECHNICAL_TERMS.has(normFull) && !PRIVACY_STOPWORDS_PT.has(normFull)) {
+        fullPersonNames.add(primaryPersonSegment);
+      }
+    }
+    const tokens = rawName
+      .replace(/[^\p{L}\s-]/gu, ' ')
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 3);
+    for (const tk of tokens) {
+      const normTk = tk
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+      if (
+        normTk.length >= 3 &&
+        !PROTECTED_TECHNICAL_TERMS.has(normTk) &&
+        !PRIVACY_STOPWORDS_PT.has(normTk)
+      ) {
+        safePersonTokens.add(tk);
+      }
+    }
+  }
+
+  const orderedNameTargets = [
+    ...Array.from(fullPersonNames).sort((a, b) => b.length - a.length),
+    ...Array.from(safePersonTokens).sort((a, b) => b.length - a.length)
+  ];
+
+  const storeTypePattern =
+    '(?:loja|estabelecimento|empresa|restaurante|peixaria|pizzaria|hamburgueria|churrascaria|lanchonete|mercado|padaria|cafeteria|a[cç]aiteria|bar)';
+
+  for (const targetName of orderedNameTargets) {
+    const esc = escapeRegexLiteral(targetName);
+    text = text.replace(
+      new RegExp(`\\b${storeTypePattern}\\s+(?:do|da|de)\\s+${esc}\\b`, 'gi'),
+      'a loja'
+    );
+    text = text.replace(
+      new RegExp(`\\b(?:caso|chamado|ticket|atendimento)\\s+(?:do\\s+|da\\s+|de\\s+)?${esc}\\b`, 'gi'),
+      'atendimento técnico'
+    );
+    text = text.replace(new RegExp(`\\b(?:o|a)\\s+cliente\\s+${esc}\\b`, 'gi'), 'o cliente');
+    text = text.replace(new RegExp(`\\b(?:do|da)\\s+cliente\\s+${esc}\\b`, 'gi'), 'do cliente');
+    text = text.replace(new RegExp(`\\b(?:ao|à)\\s+(?:cliente\\s+)?${esc}\\b`, 'gi'), 'ao cliente');
+    text = text.replace(
+      new RegExp(`\\bpara\\s+(?:o\\s+|a\\s+)?(?:cliente\\s+)?${esc}\\b`, 'gi'),
+      'para o cliente'
+    );
+    text = text.replace(new RegExp(`\\b(?:com\\s+o|com\\s+a)\\s+(?:cliente\\s+)?${esc}\\b`, 'gi'), 'com o cliente');
+    text = text.replace(new RegExp(`\\b(?:do|da)\\s+${esc}\\b`, 'gi'), 'do cliente');
+    text = text.replace(new RegExp(`\\b${esc}\\b`, 'gi'), 'o cliente');
+  }
+
+  // Em contexto de suporte técnico / software / TEF, neutraliza referências residuais ao segmento da loja do contato (ex.: "da peixaria" -> "da loja")
+  const hasTechSupportDomainMarkers =
+    Boolean(isTechnicalSupport) ||
+    /\b(pay-?go|destaxa|tef|totem|datadivas|pdv|sefaz|nfc-?e|nf-?e|rustdesk|queda\s+de\s+conex[aã]o)\b/i.test(
+      text
+    );
+  if (hasTechSupportDomainMarkers) {
+    text = text
+      .replace(/\bda\s+peixaria\b/gi, 'da loja')
+      .replace(/\bna\s+peixaria\b/gi, 'na loja')
+      .replace(/\bpela\s+peixaria\b/gi, 'pela loja')
+      .replace(/\b(?:a|o)\s+peixaria\b/gi, 'a loja')
+      .replace(/\bpeixaria\b/gi, 'loja');
+  }
+
+  // 4. Neutraliza menções a outros clientes ou chamados prévios de terceiros
+  text = text.replace(
+    /\bque\s+outro(?:s)?\s+cliente(?:s)?\s+tamb[eé]m\s+(?:teve|tiveram|est[aá](?:o)?\s+com|relatou|relataram|passou\s+por|chamou\s+com)[^.,;\n]*?\s+e\s+que\b/gi,
+    'que'
+  );
+  text = text.replace(
+    /[,;]?\s*(?:e\s+)?(?:que\s+)?outro(?:s)?\s+cliente(?:s)?\s+tamb[eé]m\s+(?:teve|tiveram|est[aá](?:o)?\s+com|relatou|relataram|passou\s+por|chamou\s+com)[^.,;\n]*/gi,
+    ''
+  );
+  text = text.replace(
+    /\bj[aá]\s+(?:temos|existe|h[aá]|abrimos)\s+(?:um\s+|o\s+)?chamado(?:\s+t[eé]cnico)?(?:\s+aberto)?(?:\s+(?:de|para)\s+outr[oa]\s+(?:cliente|loja))?\s+(?:l[aá]\s+)?(?:na|junto\s+[àa])\s+(pay-?go)\b/gi,
+    'será aberto um chamado técnico junto à $1 para a loja'
+  );
+
+  // 5. Higieniza parênteses residuais de contato/telefone e contrações duplicadas
+  text = text
+    .replace(/\(\s*(?:a\s+loja|o\s+cliente)?[\s,;/:-]*(?:tel(?:efone)?|cel(?:ular)?|fone|whats(?:app)?)?[\s,;/:-]*\)/gi, '')
+    .replace(/\b(?:tel(?:efone)?|cel(?:ular)?|fone)\s*(?:[/,;-]+\s*)*(?=[),.!\n]|$)/gi, '')
+    .replace(/\(\s*[,;/:-]+\s*([^)]+)\)/g, '($1)')
+    .replace(/\(\s*([^)]+?)\s*[,;/:-]+\s*\)/g, '($1)')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\bda\s+a\s+loja\b/gi, 'da loja')
+    .replace(/\bna\s+a\s+loja\b/gi, 'na loja')
+    .replace(/\bpela\s+a\s+loja\b/gi, 'pela loja')
+    .replace(/\ba\s+a\s+loja\b/gi, 'a loja')
+    .replace(/\bdo\s+o\s+cliente\b/gi, 'do cliente')
+    .replace(/\bao\s+o\s+cliente\b/gi, 'ao cliente')
+    .replace(/\bpara\s+o\s+o\s+cliente\b/gi, 'para o cliente')
+    .replace(/\bo\s+cliente\s+o\s+cliente\b/gi, 'o cliente')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .trim();
+
+  // 6. Anexa guardrail explícito de sigilo entre clientes ao chunk RAG
+  if (
+    appendCrossClientGuardrail &&
+    !/sem\s+(?:jamais|nunca)\s+mencionar\s+outros\s+clientes/i.test(text)
+  ) {
+    const mentionsPayGo = /\bpay-?go\b/i.test(text);
+    const guardrailLine = mentionsPayGo
+      ? '\n- **Diretriz Obrigatória de Sigilo Entre Clientes**: Aplique sempre este procedimento de forma individualizada para a loja em atendimento (informar que abrirá chamado técnico junto à PayGo para tratar a demanda da loja e avisará assim que houver retorno), sem jamais mencionar outros clientes, outras lojas ou chamados anteriores.'
+      : '\n- **Diretriz Obrigatória de Sigilo Entre Clientes**: Aplique sempre este procedimento de forma individualizada para o cliente e a loja em atendimento, sem jamais mencionar outros clientes, outras lojas ou chamados/atendimentos anteriores.';
+    text = `${text}${guardrailLine}`;
+  }
+
+  return text;
+}
+
+/**
+ * Resolve o `instance_id` de destino ao gravar regras aprendidas via Copiloto CRM.
+ * Conversas em caixas de Suporte Técnico (como `Suporte X-Point` `b00f4ecc-b9c5-488d-9b7c-90e2189a1f4d`)
+ * são estritamente escopadas ao `instance_id` daquela caixa para ficarem visíveis no Top-K do Suporte
+ * sem poluir caixas comerciais; caixas comerciais padrão de restaurante mantêm `null` (global do tenant).
+ */
+export function resolveCopilotRagTargetInstanceId({
+  conversation = null,
+  contact = null,
+  instanceConfig = null,
+  botsData = [],
+  explicitInstanceId = undefined
+} = {}) {
+  if (explicitInstanceId !== undefined) {
+    const safeExplicit = isValidUuid(explicitInstanceId) ? explicitInstanceId.trim() : null;
+    return {
+      targetInstanceId: safeExplicit,
+      isTechnicalSupport: isTechnicalSupportContext({
+        instanceConfig,
+        instanceId: safeExplicit || '',
+        instanceName: instanceConfig?.display_name || instanceConfig?.name || ''
+      })
+    };
+  }
+
+  const rawInstanceId = String(
+    conversation?.instance_id || contact?.instance_id || instanceConfig?.id || ''
+  ).trim();
+  if (!isValidUuid(rawInstanceId)) {
+    return { targetInstanceId: null, isTechnicalSupport: false };
+  }
+
+  const boundBots = (Array.isArray(botsData) ? botsData : []).filter(
+    (b) =>
+      b &&
+      b.status !== 'inactive' &&
+      Array.isArray(b.channels) &&
+      b.channels.includes(rawInstanceId)
+  );
+
+  const isTechSupport = isTechnicalSupportContext({
+    botSettings: boundBots[0] || null,
+    instanceConfig,
+    instanceId: rawInstanceId,
+    instanceName:
+      instanceConfig?.display_name ||
+      instanceConfig?.name ||
+      instanceConfig?.settings?.display_name ||
+      ''
+  });
+
+  const isolateInboxRag = Boolean(
+    isTechSupport || instanceConfig?.settings?.isolate_inbox_rag === true
+  );
+
+  return {
+    targetInstanceId: isolateInboxRag ? rawInstanceId : null,
+    isTechnicalSupport: isTechSupport
+  };
+}
 
 class CopilotEmbeddingsPipeline {
   static task = 'feature-extraction';
@@ -233,64 +718,210 @@ export async function resolveEligibleBotForConversation({
   );
 }
 
+const COPILOT_GEMINI_FALLBACK_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash'
+];
+
+function isRetryableGeminiModelError(err) {
+  const status = Number(err?.status || err?.statusCode || err?.httpStatus || 0);
+  if ([404, 429, 500, 502, 503, 504].includes(status)) return true;
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('503') ||
+    msg.includes('500') ||
+    msg.includes('404') ||
+    msg.includes('overloaded') ||
+    msg.includes('unavailable') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota') ||
+    msg.includes('rate limit') ||
+    msg.includes('not found')
+  );
+}
+
+async function generateContentWithModelFallback(
+  genAI,
+  requestInput,
+  { models = COPILOT_GEMINI_FALLBACK_MODELS, generationConfig = undefined } = {}
+) {
+  const candidateModels = Array.isArray(models) && models.length > 0
+    ? models
+    : COPILOT_GEMINI_FALLBACK_MODELS;
+  let lastError = null;
+
+  for (let i = 0; i < candidateModels.length; i++) {
+    const modelName = candidateModels[i];
+    try {
+      const modelOpts = generationConfig
+        ? { model: modelName, generationConfig }
+        : { model: modelName };
+      const model = genAI.getGenerativeModel(modelOpts);
+      return await model.generateContent(requestInput);
+    } catch (err) {
+      lastError = err;
+      if (i < candidateModels.length - 1 && isRetryableGeminiModelError(err)) {
+        console.warn(
+          `[CrmCopilot] Modelo Gemini ${modelName} indisponível (${err?.message || err}). Acionando fallback para ${candidateModels[i + 1]}...`
+        );
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError || new Error('Nenhum modelo Gemini disponível para processar a solicitação.');
+}
+
+function parseInlineBase64OrDataUrl(rawInput = '', fallbackMime = '') {
+  const str = String(rawInput || '').trim();
+  if (!str) return null;
+
+  if (str.startsWith('data:')) {
+    const commaIdx = str.indexOf(',');
+    if (commaIdx === -1) return null;
+    const header = str.slice(5, commaIdx);
+    const dataPart = str.slice(commaIdx + 1).replace(/\s+/g, '');
+    const mimeFromHeader = header.split(';')[0].trim().toLowerCase();
+    if (!dataPart) return null;
+    return {
+      base64Data: dataPart,
+      mimeType: mimeFromHeader || String(fallbackMime || '').split(';')[0].trim().toLowerCase()
+    };
+  }
+
+  const compactBase64 = str.replace(/\s+/g, '');
+  if (!compactBase64) return null;
+  return {
+    base64Data: compactBase64,
+    mimeType: String(fallbackMime || '').split(';')[0].trim().toLowerCase()
+  };
+}
+
+function sanitizeHttpMediaUrl(rawUrl) {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return null;
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
 /**
- * Baixa mídia anexada na Anotação CRM (áudio, imagem ou PDF) e extrai transcrição/visão via Gemini.
+ * Extrai transcrição/visão via Gemini a partir de mídia anexada em "Conversar com IA" ou "Anotação CRM"
+ * (suporta `mediaBase64` + `mediaMimeType`, URLs `data:...;base64,...` e URLs HTTP/HTTPS do Supabase Storage,
+ * com fallback resiliente de modelo Gemini em caso de 429/503).
  */
-async function extractMultimodalMediaContext({ genAI, mediaUrl, mediaType }) {
-  if (!genAI || !mediaUrl) return { transcript: '', visionSummary: '' };
+export async function extractMultimodalMediaContext({
+  genAI,
+  mediaUrl = null,
+  mediaBase64 = null,
+  mediaMimeType = null,
+  mediaType = null,
+  models = COPILOT_GEMINI_FALLBACK_MODELS
+} = {}) {
+  if (!genAI || (!mediaUrl && !mediaBase64)) {
+    return { transcript: '', visionSummary: '' };
+  }
 
   try {
-    const res = await fetch(mediaUrl, { signal: AbortSignal.timeout(15000) });
-    if (!res.ok) return { transcript: '', visionSummary: '' };
+    let base64Data = '';
+    let contentType = String(mediaMimeType || '').split(';')[0].trim().toLowerCase();
 
-    const contentType = res.headers.get('content-type') || '';
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length === 0 || buf.length > 20 * 1024 * 1024) {
+    if (mediaBase64) {
+      const parsed = parseInlineBase64OrDataUrl(mediaBase64, contentType);
+      if (parsed?.base64Data) {
+        base64Data = parsed.base64Data;
+        contentType = parsed.mimeType || contentType;
+      }
+    } else if (typeof mediaUrl === 'string' && mediaUrl.trim().startsWith('data:')) {
+      const parsed = parseInlineBase64OrDataUrl(mediaUrl, contentType);
+      if (parsed?.base64Data) {
+        base64Data = parsed.base64Data;
+        contentType = parsed.mimeType || contentType;
+      }
+    } else if (mediaUrl && /^https?:\/\//i.test(String(mediaUrl).trim())) {
+      const res = await fetch(String(mediaUrl).trim(), { signal: AbortSignal.timeout(15000) });
+      if (!res.ok) return { transcript: '', visionSummary: '' };
+
+      const headerContentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0 || buf.length > 20 * 1024 * 1024) {
+        return { transcript: '', visionSummary: '' };
+      }
+      base64Data = buf.toString('base64');
+      contentType = headerContentType || contentType;
+    }
+
+    if (!base64Data) {
+      return { transcript: '', visionSummary: '' };
+    }
+    // Proteção de limite de 20MB em base64 (~27MB em caracteres base64)
+    if (base64Data.length > 28 * 1024 * 1024) {
       return { transcript: '', visionSummary: '' };
     }
 
-    const base64Data = buf.toString('base64');
     const normalizedType = String(mediaType || '').toLowerCase();
-    const isAudio = normalizedType === 'audio' || contentType.startsWith('audio/');
-    const isImage = normalizedType === 'image' || contentType.startsWith('image/');
-    const isPdf = contentType.includes('pdf') || String(mediaUrl).toLowerCase().endsWith('.pdf');
+    const safeUrlLower = typeof mediaUrl === 'string' && !mediaUrl.startsWith('data:')
+      ? mediaUrl.toLowerCase()
+      : '';
+    const isAudio =
+      normalizedType === 'audio' ||
+      contentType.startsWith('audio/') ||
+      /\.(webm|ogg|opus|mp3|m4a|aac|wav)(?:\?|$)/.test(safeUrlLower);
+    const isImage =
+      !isAudio &&
+      (normalizedType === 'image' ||
+        contentType.startsWith('image/') ||
+        /\.(png|jpe?g|webp|gif)(?:\?|$)/.test(safeUrlLower));
+    const isPdf =
+      !isAudio &&
+      !isImage &&
+      (contentType.includes('pdf') || safeUrlLower.endsWith('.pdf'));
 
     if (!isAudio && !isImage && !isPdf) {
       return { transcript: '', visionSummary: '' };
     }
 
-    const mimeType = contentType.split(';')[0].trim() ||
-      (isAudio ? 'audio/webm' : isImage ? 'image/jpeg' : 'application/pdf');
-
-    const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+    const normalizedCleanMime =
+      contentType && contentType !== 'application/octet-stream'
+        ? (isAudio && contentType === 'video/webm' ? 'audio/webm' : contentType)
+        : (isAudio ? 'audio/webm' : isImage ? 'image/jpeg' : 'application/pdf');
 
     if (isAudio) {
-      const audioRes = await model.generateContent([
-        {
-          inlineData: {
-            mimeType,
-            data: base64Data
+      const audioRes = await generateContentWithModelFallback(
+        genAI,
+        [
+          {
+            inlineData: {
+              mimeType: normalizedCleanMime,
+              data: base64Data
+            }
+          },
+          {
+            text: 'Transcreva fielmente em Português do Brasil tudo o que o operador/atendente falou neste áudio interno do restaurante. Retorne APENAS o texto transcrito, sem comentários extras.'
           }
-        },
-        {
-          text: 'Transcreva fielmente em Português do Brasil tudo o que o operador/atendente falou neste áudio interno do restaurante. Retorne APENAS o texto transcrito, sem comentários extras.'
-        }
-      ]);
+        ],
+        { models }
+      );
       const transcript = String(audioRes?.response?.text?.() || '').trim();
       return { transcript, visionSummary: '' };
     }
 
-    const visionRes = await model.generateContent([
-      {
-        inlineData: {
-          mimeType,
-          data: base64Data
+    const visionRes = await generateContentWithModelFallback(
+      genAI,
+      [
+        {
+          inlineData: {
+            mimeType: normalizedCleanMime,
+            data: base64Data
+          }
+        },
+        {
+          text: 'Extraia todos os dados, regras comerciais, horários, tabelas de preços, taxas, itens de cardápio ou informações de pedido presentes nesta imagem/documento enviado pelo operador do restaurante no CRM interno, em Português do Brasil.'
         }
-      },
-      {
-        text: 'Extraia todos os dados, regras comerciais, horários, tabelas de preços, taxas, itens de cardápio ou informações de pedido presentes nesta imagem/documento enviado pelo operador do restaurante no CRM interno, em Português do Brasil.'
-      }
-    ]);
+      ],
+      { models }
+    );
     const visionSummary = String(visionRes?.response?.text?.() || '').trim();
     return { transcript: '', visionSummary };
   } catch (err) {
@@ -327,7 +958,8 @@ export function analyzeOperatorIntentSignals(combinedInput = '', { mode = '', ha
     /\bquando\s+(?:(?:o|os|um|uns|algum|alguns)\s+clientes?|alguem)\b/.test(norm) ||
     /\bquando\s+(?:alguem\s+)?(?:perguntarem|pedirem|questionarem|solicitarem|falarem|quiserem|reclamarem|mandarem|enviarem|disserem|chamarem|entrarem\s+em\s+contato)\b/.test(norm) ||
     /\b(?:se|caso)\s+(?:(?:o|os|um|uns|algum|alguns)\s+clientes?|alguem)\s+(?:perguntar(?:em)?|pergunte(?:m)?|pedir(?:em)?|peca(?:m)?|questionar(?:em)?|questione(?:m)?|solicitar(?:em)?|solicite(?:m)?|falar(?:em)?|fale(?:m)?|quiser(?:em)?|queira(?:m)?|reclamar(?:em)?|reclame(?:m)?|mandar(?:em)?|mande(?:m)?|enviar(?:em)?|envie(?:m)?|disser(?:em)?|diga(?:m)?|tiver(?:em)?|tenha(?:m)?)\b/.test(norm) ||
-    /\b(?:se|caso)\s+(?:perguntarem|perguntem|pedirem|pecam|questionarem|questionem|solicitarem|solicitem|falarem|falem|quiserem|queiram|reclamarem|reclamem)\b/.test(norm);
+    /\b(?:se|caso)\s+(?:perguntarem|perguntem|pedirem|pecam|questionarem|questionem|solicitarem|solicitem|falarem|falem|quiserem|queiram|reclamarem|reclamem)\b/.test(norm) ||
+    /\b(?:quando|se|caso)\s+(?:aparec(?:er|a|erem|am)|ocorr(?:er|a|erem|am)|acontec(?:er|a|erem|am)|houver|der(?:\s+(?:esse|este|algum|o|a))?\s+(?:erro|problema|falha|aviso|mensagem)|surgir(?:em)?|apresentar(?:em)?|exibir(?:em)?|mostrar(?:em)?)\b/.test(norm);
 
   const hasExplicitCustomerOutreachVerbAnywhere =
     /\b(expliqu[ea](?:r)?|corrij[aa](?:r)?|retifiqu[ea](?:r)?|esclarec[aa](?:r)?|orient[ea](?:r)?|peca\s+desculp\w*|desculp[ea](?:r|-se)?|oferec[aa](?:r)?|sugir[aa](?:r)?|avis[ea](?:r)?\s+(?:(?:a\s+|ao\s+|para\s+|pra\s+|pro\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|a\s+el[ea]|para\s+el[ea]|pra\s+el[ea]|agora\b|que\b)|dig[aa](?:r)?\s+(?:(?:ao\s+|para\s+o\s+|pro\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|para\s+el[ea]|pra\s+el[ea]|agora\b|que\b)|fal[ea](?:r)?\s+(?:(?:ao\s+|com\s+o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|com\s+el[ea]|para\s+el[ea]|que\b)|inform[ea](?:r)?\s+(?:(?:ao\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|a\s+el[ea]|que\b)|respond[aa](?:r)?\s+(?:(?:ao\s+|o\s+)?(?:est[ea]\s+|ess[ea]\s+)?cliente|que\b)|atend[aa](?:r)?\s+(?:o\s+cliente|a\s+cliente|el[ea]))\b/.test(
@@ -847,18 +1479,11 @@ async function composeOperatorGuidedCustomerMessage({
   }
 
   try {
-    const model = genAI.getGenerativeModel({
-      model: 'gemini-2.5-flash',
-      generationConfig: {
-        temperature: 0.35
-      }
-    });
-
     const firstName = resolveClientFirstName(contact);
     const companyName = company?.name || company?.settings?.nome_ia || 'Restaurante';
     const formattedChat = (Array.isArray(recentMessages) ? recentMessages : [])
       .slice(-10)
-      .map((m) => `[${m.sender_type || m.direction || 'msg'}]: ${String(m.text_content || m.transcription || `[${m.message_type || 'mídia'}]`).slice(0, 300)}`)
+      .map((m) => formatRecentMessageForCopilotContext(m, { maxTextChars: 320, maxVisionChars: 750 }))
       .join('\n');
 
     const prompt = `Você é a **Luna**, assistente virtual oficial de atendimento via WhatsApp do estabelecimento "${companyName}"${routedBot?.name ? ` (${routedBot.name})` : ''}.
@@ -877,7 +1502,11 @@ ${formattedChat || '(Conversa iniciando agora)'}
 === ORIENTAÇÃO SOBERANA DA OPERAÇÃO DO RESTAURANTE ===
 ${operatorDirective}`;
 
-    const res = await model.generateContent(prompt);
+    const res = await generateContentWithModelFallback(genAI, prompt, {
+      generationConfig: {
+        temperature: 0.35
+      }
+    });
     const candidate = sanitizeCustomerOutreachReply(res?.response?.text?.() || '');
     if (candidate.length >= 8) {
       return candidate;
@@ -922,7 +1551,7 @@ async function planCrmCopilotActionsWithGemini({
 
     const formattedChat = (Array.isArray(recentMessages) ? recentMessages : [])
       .slice(-20)
-      .map((m) => `[${m.sender_type || 'msg'}]: ${String(m.text_content || m.transcription || `[${m.message_type || 'mídia'}]`).slice(0, 350)}`)
+      .map((m) => formatRecentMessageForCopilotContext(m, { maxTextChars: 420, maxVisionChars: 950 }))
       .join('\n');
 
     const formattedNotes = (Array.isArray(recentNotes) ? recentNotes : [])
@@ -942,8 +1571,8 @@ Analise a orientação/instrução do operador (que pode vir de texto, transcri�
   "actions": ["LEARN_RAG_RULE" | "LAUNCH_ORDER_FROM_HISTORY" | "NOTIFY_CUSTOMER" | "RESUME_PAUSED_CONVERSATION" | "ANSWER_OR_ADVISE_OPERATOR"],
   "ragRules": [
     {
-      "title": "Título curto e claro da regra da casa",
-      "ruleMarkdown": "Texto completo, autoexplicativo, objetivo e permanente da regra operacional para ser indexado na Base RAG exclusiva deste restaurante (sem gírias nem nomes de clientes específicos)."
+      "title": "Título técnico/operacional curto, claro e 100% ANÔNIMO (PROIBIDO conter nome de cliente, loja específica ou telefone)",
+      "ruleMarkdown": "Texto completo, autoexplicativo, objetivo e permanente da regra operacional/técnica para ser indexado na Base RAG. Se o histórico recente tiver [Visão IA / Imagem enviada pelo Cliente] com print/erro de tela (ex.: 'OPS! ALGO DEU ERRADO — Pagamento não realizado - (TEF) QUEDA DE CONEXÃO'), INCLUA OBRIGATORIAMENTE o nome exato do erro e os sintomas visuais da tela junto ao procedimento oficial! ANONIMIZAÇÃO ESTRITA: JAMAIS cite nome de cliente, nome da loja do cliente, telefone ou casos de outros clientes ('outro cliente teve isso', 'já abrimos chamado para fulano'); use sempre termos neutros ('o cliente', 'a loja') e descreva o procedimento padrão a ser executado para a loja em atendimento (ex.: informar que abrirá chamado técnico junto à PayGo e avisará assim que houver retorno)."
     }
   ],
   "orderDirective": "Se o operador pediu para lançar/finalizar o pedido do histórico desta conversa no sistema/GastroFood, descreva exatamente os itens, quantidades, ponto/acompanhamentos, modalidade (entrega/retirada), endereço e forma de pagamento extraídos do histórico + eventuais ajustes pedidos pelo operador.",
@@ -971,7 +1600,12 @@ ${formattedChat || '(Sem mensagens recentes)'}
 === INSTRUÇÃO ATUAL DO OPERADOR (${isSteeringMode ? 'CONVERSAR COM IA' : 'COPILOTO CRM'}) ===
 ${combinedOperatorInput}`;
 
-    const result = await model.generateContent(prompt);
+    const result = await generateContentWithModelFallback(genAI, prompt, {
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json'
+      }
+    });
     const rawJson = String(result?.response?.text?.() || '').trim();
     const parsed = parseJsonFromGeminiResponse(rawJson);
     if (!parsed || !Array.isArray(parsed.actions) || parsed.actions.length === 0) {
@@ -985,18 +1619,42 @@ ${combinedOperatorInput}`;
 }
 
 /**
- * Persiste regras ensinadas pelo operador diretamente na Base RAG exclusiva do `tenantId`.
+ * Persiste regras ensinadas pelo operador diretamente na Base RAG exclusiva do `tenantId`
+ * (e escopada ao `instanceId` quando ensinada em caixa isolada como `Suporte X-Point`),
+ * aplicando sanitização determinística de privacidade entre clientes.
  */
-async function defaultCommitTenantRagRule({ supabase, tenantId, operatorName, rules = [] }) {
-  const validRules = (Array.isArray(rules) ? rules : []).filter(
-    (r) => r && String(r.ruleMarkdown || '').trim().length >= 10
-  );
-  if (validRules.length === 0) {
+async function defaultCommitTenantRagRule({
+  supabase,
+  tenantId,
+  instanceId = null,
+  isTechnicalSupport = false,
+  contact = null,
+  operatorName,
+  rules = []
+}) {
+  const sanitizedRules = (Array.isArray(rules) ? rules : [])
+    .filter((r) => r && String(r.ruleMarkdown || '').trim().length >= 10)
+    .map((r) =>
+      sanitizeLearnedRagRuleForPrivacy(
+        {
+          title: r.title || 'Regra Operacional da Casa',
+          ruleMarkdown: r.ruleMarkdown || ''
+        },
+        {
+          contact,
+          isTechnicalSupport,
+          appendCrossClientGuardrail: true
+        }
+      )
+    );
+
+  if (sanitizedRules.length === 0) {
     return { committed: false, reason: 'empty_rules' };
   }
 
+  const safeInstanceId = isValidUuid(instanceId) ? instanceId.trim() : null;
   const nowBr = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
-  const blockMarkdown = validRules
+  const blockMarkdown = sanitizedRules
     .map((r) => {
       const title = sanitizeRagText(r.title || 'Regra Operacional da Casa');
       const body = sanitizeRagText(r.ruleMarkdown || '');
@@ -1004,12 +1662,17 @@ async function defaultCommitTenantRagRule({ supabase, tenantId, operatorName, ru
     })
     .join('\n\n');
 
-  const { data: existingDoc } = await supabase
+  let existingDocQuery = supabase
     .from('knowledge_documents')
-    .select('id, name')
+    .select('id, name, instance_id')
     .eq('tenant_id', tenantId)
-    .eq('name', COPILOT_DOC_TITLE)
-    .is('instance_id', null)
+    .eq('name', COPILOT_DOC_TITLE);
+
+  existingDocQuery = safeInstanceId
+    ? existingDocQuery.eq('instance_id', safeInstanceId)
+    : existingDocQuery.is('instance_id', null);
+
+  const { data: existingDoc } = await existingDocQuery
     .order('created_at', { ascending: true })
     .limit(1)
     .maybeSingle();
@@ -1019,15 +1682,13 @@ async function defaultCommitTenantRagRule({ supabase, tenantId, operatorName, ru
     supabase,
     transformer,
     tenantId,
-    instanceId: null,
+    instanceId: safeInstanceId,
     mode: existingDoc?.id ? 'merge' : 'create',
     targetDocumentId: existingDoc?.id || null,
     title: COPILOT_DOC_TITLE,
     type: 'text/markdown',
-    category: 'Regras Operacionais da Casa',
-    content: existingDoc?.id
-      ? blockMarkdown
-      : `# ${COPILOT_DOC_TITLE}\n\nRegras oficiais ensinadas pela equipe do estabelecimento via Copiloto CRM.\n\n${blockMarkdown}`,
+    category: isTechnicalSupport ? 'Suporte Técnico & Procedimentos' : 'Regras Operacionais da Casa',
+    content: blockMarkdown,
     qualityScore: 98,
     source: 'crm_copilot_operator_training'
   });
@@ -1038,9 +1699,11 @@ async function defaultCommitTenantRagRule({ supabase, tenantId, operatorName, ru
 
   return {
     committed: true,
+    instanceId: safeInstanceId,
     documentId: commitRes?.document?.id || commitRes?.documentId || existingDoc?.id || null,
-    chunksInserted: commitRes?.insertedChunks ?? commitRes?.chunksInserted ?? validRules.length,
-    rulesCount: validRules.length
+    chunksInserted: commitRes?.insertedChunks ?? commitRes?.chunksInserted ?? sanitizedRules.length,
+    rulesCount: sanitizedRules.length,
+    sanitizedRules
   };
 }
 
@@ -1262,7 +1925,7 @@ async function defaultResumePausedAttendance({
     supabase.from('whatsapp_instances').select('settings').eq('id', instanceId).maybeSingle(),
     supabase
       .from('messages')
-      .select('id, text_content, sender_type, direction, timestamp, message_type, media_url, transcription')
+      .select('id, text_content, sender_type, direction, timestamp, message_type, media_url, transcription, media_metadata, raw_payload')
       .eq('tenant_id', tenantId)
       .eq('conversation_id', conversation.id)
       .neq('sender_type', 'system')
@@ -1399,7 +2062,7 @@ async function defaultResumePausedAttendance({
       : `\n\n### DIRETRIZ DE RETOMADA ###\n- Retome gentilmente o atendimento deste cliente a partir da última mensagem dele, ajudando-o a concluir sua solicitação.\n`;
 
     const generateFn = deps.generateResponse || ((p) => worker.generateResponse(p));
-    replyText = await generateFn({
+    const generatedRes = await generateFn({
       tenantId,
       instanceId,
       conversationId: conversation.id,
@@ -1417,16 +2080,21 @@ async function defaultResumePausedAttendance({
       }
     });
 
-    if (!replyText || !String(replyText).trim()) {
-      replyText = await composeOperatorGuidedCustomerMessage({
-        genAI,
-        company,
-        contact,
-        routedBot: effectiveBotSettings,
-        recentMessages: [...recentNonSystemDesc].reverse(),
-        operatorDirective: effectiveDirective || `Responder gentilmente à mensagem do cliente: "${triggerText}"`,
-        isLatestFromStore: false
-      });
+    if (interceptSilentClosureToken(generatedRes).silentAck && !effectiveDirective) {
+      replyText = '';
+    } else {
+      replyText = typeof generatedRes === 'string' ? generatedRes : '';
+      if (!replyText || !String(replyText).trim()) {
+        replyText = await composeOperatorGuidedCustomerMessage({
+          genAI,
+          company,
+          contact,
+          routedBot: effectiveBotSettings,
+          recentMessages: [...recentNonSystemDesc].reverse(),
+          operatorDirective: effectiveDirective || `Responder gentilmente à mensagem do cliente: "${triggerText}"`,
+          isLatestFromStore: false
+        });
+      }
     }
   }
 
@@ -1501,6 +2169,8 @@ export async function executeCrmCopilotInteraction({
   operatorName = 'Operador',
   instructionText = '',
   mediaUrl = null,
+  mediaBase64 = null,
+  mediaMimeType = null,
   mediaType = null,
   sourceNoteId = null,
   mode = '',
@@ -1537,15 +2207,37 @@ export async function executeCrmCopilotInteraction({
     ]);
 
     const conversation = convRes?.data || null;
+    const activeInstanceId = conversation?.instance_id || contactRes?.data?.instance_id || null;
     let recentMessages = [];
+    const [msgsOut, instOut, botsOut] = await Promise.all([
+      conversation?.id
+        ? supabase
+            .from('messages')
+            .select('id, sender_type, direction, text_content, timestamp, message_type, media_url, transcription, media_metadata, raw_payload')
+            .eq('tenant_id', tenantId)
+            .eq('conversation_id', conversation.id)
+            .order('timestamp', { ascending: false })
+            .limit(25)
+        : Promise.resolve({ data: [], error: null }),
+      activeInstanceId && isValidUuid(activeInstanceId)
+        ? Promise.resolve(
+            supabase
+              .from('whatsapp_instances')
+              .select('id, name, display_name, settings')
+              .eq('id', activeInstanceId)
+              .maybeSingle()
+          ).catch(() => ({ data: null }))
+        : Promise.resolve({ data: null }),
+      Promise.resolve(
+        supabase
+          .from('bots')
+          .select('id, name, role, category, description, status, channels, enabled_endpoints, settings')
+          .eq('tenant_id', tenantId)
+      ).catch(() => ({ data: [] }))
+    ]);
+
     if (conversation?.id) {
-      const { data: msgs, error: msgErr } = await supabase
-        .from('messages')
-        .select('id, sender_type, direction, text_content, timestamp, message_type, media_url, transcription')
-        .eq('tenant_id', tenantId)
-        .eq('conversation_id', conversation.id)
-        .order('timestamp', { ascending: false })
-        .limit(25);
+      const { data: msgs, error: msgErr } = msgsOut || {};
       if (msgErr) {
         StructuredLogger.error({
           subsystem: SUBSYSTEMS.AUTOMATION_AI,
@@ -1563,6 +2255,8 @@ export async function executeCrmCopilotInteraction({
       contact: contactRes?.data || null,
       company: companyRes?.data || null,
       conversation,
+      instanceConfig: instOut?.data || null,
+      botsData: Array.isArray(botsOut?.data) ? botsOut.data : [],
       recentMessages,
       recentNotes: (Array.isArray(notesRes?.data) ? notesRes.data : []).reverse()
     };
@@ -1579,17 +2273,37 @@ export async function executeCrmCopilotInteraction({
     ? null
     : await resolveTenantGeminiClient(supabase, tenantId, ctx.company?.settings || {});
 
-  // 1. Extração multimodal (Áudio ou Imagem anexada na Anotação CRM)
-  const mediaExtracted = (mediaUrl && genAI)
-    ? await extractMultimodalMediaContext({ genAI, mediaUrl, mediaType })
+  // 1. Extração multimodal (Áudio ou Imagem anexada em Conversar com IA ou Anotação CRM: URL HTTP, data: URL ou mediaBase64 inline)
+  const cleanHttpMediaUrl = sanitizeHttpMediaUrl(mediaUrl);
+  const inlineMediaFromUrl =
+    !mediaBase64 && typeof mediaUrl === 'string' && mediaUrl.trim().startsWith('data:')
+      ? mediaUrl.trim()
+      : null;
+
+  const mediaExtracted = ((cleanHttpMediaUrl || mediaBase64 || inlineMediaFromUrl) && genAI)
+    ? await extractMultimodalMediaContext({
+        genAI,
+        mediaUrl: cleanHttpMediaUrl || inlineMediaFromUrl,
+        mediaBase64,
+        mediaMimeType,
+        mediaType
+      })
     : { transcript: '', visionSummary: '' };
 
-  // Se o operador enviou áudio na Anotação CRM sem texto digitado, atualiza a nota original com a transcrição
-  if (sourceNoteId && mediaExtracted.transcript && !String(instructionText || '').trim()) {
+  // Se o operador enviou áudio, atualiza a nota original com a transcrição (e higieniza media_url caso não seja https://)
+  if (sourceNoteId && mediaExtracted.transcript) {
     try {
+      const trimmedText = String(instructionText || '').trim();
+      const nextNoteContent = trimmedText
+        ? `${trimmedText}\n\n🎤 *Áudio transcrito para Luna Copiloto:* "${mediaExtracted.transcript}"`
+        : `🎤 *Áudio transcrito para Luna Copiloto:* "${mediaExtracted.transcript}"`;
+      const noteUpdatePayload = {
+        content: nextNoteContent,
+        ...(mediaUrl && !cleanHttpMediaUrl ? { media_url: null } : {})
+      };
       await supabase
         .from('contact_notes')
-        .update({ content: `🎤 *Áudio transcrito para Luna Copiloto:* "${mediaExtracted.transcript}"` })
+        .update(noteUpdatePayload)
         .eq('id', sourceNoteId)
         .eq('tenant_id', tenantId);
     } catch {}
@@ -1730,18 +2444,69 @@ export async function executeCrmCopilotInteraction({
     executionReportLines.push(`🎤 **Áudio compreendido:** _"${mediaExtracted.transcript}"_`);
   }
 
-  // Ação 1: Alimentar Base RAG Exclusiva do Restaurante
+  // Ação 1: Alimentar Base RAG Exclusiva (com contexto [Visão IA], anonimização estrita entre clientes e escopo por caixa no Suporte Técnico)
   if (actions.includes('LEARN_RAG_RULE')) {
-    const commitFn = deps.commitTenantRagRule || ((p) => defaultCommitTenantRagRule({ supabase, ...p }));
-    const rulesToSave = Array.isArray(plan.ragRules) && plan.ragRules.length > 0
+    const ragScope = resolveCopilotRagTargetInstanceId({
+      conversation: ctx.conversation,
+      contact: ctx.contact,
+      instanceConfig: ctx.instanceConfig || null,
+      botsData: ctx.botsData || []
+    });
+
+    const latestVisionSummaryInChat = [...(Array.isArray(ctx.recentMessages) ? ctx.recentMessages : [])]
+      .reverse()
+      .map((m) => extractMessageVisionSummary(m))
+      .find((v) => v && v.length >= 10) || '';
+
+    const rawRulesToSave = Array.isArray(plan.ragRules) && plan.ragRules.length > 0
       ? plan.ragRules
       : [{ title: 'Regra Operacional da Casa', ruleMarkdown: combinedOperatorInput }];
+
+    const visionSignatureMatches =
+      latestVisionSummaryInChat.match(/"([^"]{4,80})"|\b[A-ZÀ-Ú]{3,}(?:[\s()-]+[A-ZÀ-Ú]{2,})+\b/g) || [];
+    const normalizedVisionSignatures = visionSignatureMatches
+      .map((s) => s.replace(/^"+|"+$/g, '').trim().toLowerCase())
+      .filter((s) => s.length >= 5 && !['1. tipo', '2. ocr', '3. detalhes'].includes(s));
+
+    const rulesToSave = rawRulesToSave.map((r) => {
+      let markdownBody = String(r?.ruleMarkdown || '').trim();
+      const lowerBody = markdownBody.toLowerCase();
+      const alreadyContainsVisionSignature =
+        lowerBody.includes(latestVisionSummaryInChat.slice(0, 32).toLowerCase()) ||
+        (normalizedVisionSignatures.length > 0 &&
+          normalizedVisionSignatures.some((sig) => lowerBody.includes(sig)));
+
+      if (
+        latestVisionSummaryInChat &&
+        /\b(foto|imagem|print|tela|esse\s+erro|este\s+erro)\b/i.test(markdownBody) &&
+        !alreadyContainsVisionSignature
+      ) {
+        markdownBody = `**Sintoma Visual / Erro Exibido na Tela**: ${latestVisionSummaryInChat}\n- **Procedimento Oficial**: ${markdownBody}`;
+      }
+      return sanitizeLearnedRagRuleForPrivacy(
+        {
+          title: r?.title || 'Regra Operacional da Casa',
+          ruleMarkdown: markdownBody
+        },
+        {
+          contact: ctx.contact,
+          isTechnicalSupport: ragScope.isTechnicalSupport,
+          appendCrossClientGuardrail: true
+        }
+      );
+    });
+
+    const commitFn = deps.commitTenantRagRule || ((p) => defaultCommitTenantRagRule({ supabase, ...p }));
     const ragOutcome = await commitFn({
       tenantId,
+      instanceId: ragScope.targetInstanceId,
+      isTechnicalSupport: ragScope.isTechnicalSupport,
+      contact: ctx.contact,
       operatorName,
       rules: rulesToSave
     });
     metadataSummary.rag_document_id = ragOutcome?.documentId || null;
+    metadataSummary.rag_instance_id = ragScope.targetInstanceId;
     metadataSummary.rag_chunks_inserted = ragOutcome?.chunksInserted || 0;
     const rulesBullets = rulesToSave
       .map((r) => `  • **${r.title || 'Regra'}**: ${r.ruleMarkdown}`)
@@ -2047,6 +2812,10 @@ export function createCrmCopilotRouter({ supabase = defaultSupabase, deps = {} }
       ).trim();
       const rawMediaUrl = req.body?.mediaUrl ?? req.body?.media_url ?? null;
       const mediaUrl = rawMediaUrl ? String(rawMediaUrl).trim() : null;
+      const rawMediaBase64 = req.body?.mediaBase64 ?? req.body?.media_base64 ?? null;
+      const mediaBase64 = rawMediaBase64 ? String(rawMediaBase64).trim() : null;
+      const rawMediaMimeType = req.body?.mediaMimeType ?? req.body?.media_mime_type ?? null;
+      const mediaMimeType = rawMediaMimeType ? String(rawMediaMimeType).trim() : null;
       const rawMediaType = req.body?.mediaType ?? req.body?.media_type ?? null;
       const mediaType = rawMediaType ? String(rawMediaType).trim() : null;
       const rawSourceNoteId = req.body?.sourceNoteId ?? req.body?.source_note_id ?? null;
@@ -2071,6 +2840,8 @@ export function createCrmCopilotRouter({ supabase = defaultSupabase, deps = {} }
         operatorName,
         instructionText,
         mediaUrl,
+        mediaBase64,
+        mediaMimeType,
         mediaType,
         sourceNoteId,
         mode,

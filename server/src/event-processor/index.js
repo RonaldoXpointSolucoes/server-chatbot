@@ -29,7 +29,12 @@ import {
 import {
     resolveEffectiveInboxAiEnabled,
     resolveEffectiveConversationAiActive,
-    isInternalSystemNotificationMessage
+    isInternalSystemNotificationMessage,
+    isTechnicalSupportContext,
+    isPureTechnicalSupportClosingAckText,
+    shouldSuppressTechnicalSupportClosingAck,
+    extractRecentOutboundContextForSilentAck,
+    interceptSilentClosureToken
 } from '../automation-worker/domain-capabilities.js';
 import autoRagTrainer from '../automation-worker/auto-rag-trainer.js';
 import {
@@ -489,6 +494,107 @@ class EventProcessor {
             return cached?.config || { ignore_groups: true }; 
         } finally {
             if (timer) clearTimeout(timer);
+        }
+    }
+
+    async _shouldSuppressTechnicalSupportSilentAck({
+        tenantId = null,
+        instanceId = null,
+        conversationId = null,
+        instanceConfig = null,
+        botSettings = null,
+        inboundText = '',
+        msgType = 'text',
+        resolvedMediaUrl = null,
+        resolvedMediaItems = [],
+        currentMessageId = null,
+        currentWhatsappMessageId = null
+    } = {}) {
+        try {
+            if (interceptSilentClosureToken(inboundText).silentAck) {
+                return true;
+            }
+
+            const isTechSupport = isTechnicalSupportContext({
+                botSettings,
+                instanceConfig,
+                instanceId: instanceId || '',
+                instanceName: instanceConfig?.display_name || instanceConfig?.name || ''
+            });
+            if (!isTechSupport) return false;
+
+            const hasMedia = Boolean(
+                (msgType && msgType !== 'text') ||
+                resolvedMediaUrl ||
+                (Array.isArray(resolvedMediaItems) &&
+                    resolvedMediaItems.some(
+                        (it) => it && (it.mediaUrl || (it.messageType && it.messageType !== 'text'))
+                    ))
+            );
+            if (hasMedia) return false;
+
+            if (!isPureTechnicalSupportClosingAckText(inboundText)) {
+                return false;
+            }
+
+            if (!conversationId) return false;
+
+            // Se já houver mensagens não-ack acumuladas no debounce ativo do AutomationWorker para esta conversa, não descarta isoladamente
+            const pendingJob = AutomationWorker.pendingJobs?.get(conversationId);
+            if (pendingJob && !pendingJob.cancelled && Array.isArray(pendingJob.textMessages)) {
+                const hasSubstantivePending = pendingJob.textMessages.some(
+                    (txt) => txt && !isPureTechnicalSupportClosingAckText(txt)
+                );
+                if (hasSubstantivePending) {
+                    return false;
+                }
+            }
+
+            const db = this.db || defaultSupabase;
+            const { data: recentRows, error } = await db
+                .from('messages')
+                .select('id, whatsapp_message_id, sender_type, direction, message_type, media_url, text_content, transcription, timestamp')
+                .eq('tenant_id', tenantId)
+                .eq('conversation_id', conversationId)
+                .neq('sender_type', 'system')
+                .order('timestamp', { ascending: false })
+                .limit(10);
+
+            if (error || !Array.isArray(recentRows) || recentRows.length === 0) {
+                return false;
+            }
+
+            const outboundCtx = extractRecentOutboundContextForSilentAck(recentRows, {
+                currentInboundMessageId: currentMessageId,
+                currentInboundWhatsappId: currentWhatsappMessageId
+            });
+            if (outboundCtx.hasPendingSubstantiveInbound) {
+                return false;
+            }
+
+            const shouldSuppress = shouldSuppressTechnicalSupportClosingAck({
+                isTechnicalSupport: true,
+                inboundText,
+                hasMedia: false,
+                lastOutboundText: outboundCtx.lastOutboundText,
+                lastOutboundTimestamp: outboundCtx.lastOutboundTimestamp
+            });
+
+            if (shouldSuppress) {
+                console.info(
+                    '[SupportSilentAck] Confirmação curta de encerramento silenciada no suporte técnico',
+                    {
+                        conversationId,
+                        instanceId,
+                        inboundText: String(inboundText || '').trim()
+                    }
+                );
+                return true;
+            }
+            return false;
+        } catch (err) {
+            console.warn('[EventProcessor] Aviso não-bloqueante ao validar SupportSilentAck:', err?.message || err);
+            return false;
         }
     }
 
@@ -2999,6 +3105,24 @@ class EventProcessor {
                                       return;
                                   }
                                   console.log(`[EventProcessor] Sandbox Ativo: Mensagem do celular homologado (${clientPhoneClean}) autorizada para o bot ${botData.name}.`);
+                              }
+
+                              if (
+                                  await this._shouldSuppressTechnicalSupportSilentAck({
+                                      tenantId: b.tenantId,
+                                      instanceId: b.instanceId,
+                                      conversationId: b.conversationId,
+                                      instanceConfig,
+                                      botSettings: botData,
+                                      inboundText: effectiveAiText,
+                                      msgType: b.msgType || 'text',
+                                      resolvedMediaUrl,
+                                      resolvedMediaItems,
+                                      currentMessageId: msg?.id || null,
+                                      currentWhatsappMessageId: msg?.whatsapp_message_id || b.rawMsg?.key?.id || null
+                                  })
+                              ) {
+                                  return;
                               }
 
                               // Roteia para a Luna (AI Agent)

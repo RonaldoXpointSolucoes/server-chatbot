@@ -445,7 +445,9 @@ export function buildAssistantIdentityPrompt({
             `1. Seu nome pessoal como atendente virtual é **${assistantName}**, atuando exclusivamente pelo **Suporte Técnico** da ${companyBrand}.\n` +
             `2. Seja extremamente ágil, curta, objetiva e humana, priorizando destravar o problema técnico do cliente sem textos longos e sem apresentações institucionais. NUNCA chame o cliente de "${assistantName}".\n` +
             `3. NUNCA mencione nomes internos de robôs ou arquitetura interna (ex: "Triagem N1/N2", "Orquestrador", "RAG") na conversa com o cliente.\n` +
-            `4. Se o nome ou a loja do cliente ainda não estiverem identificados e ele ainda não relatou o problema, cumprimente em no máximo 2 a 3 linhas curtas perguntando de qual loja fala e qual problema técnico precisa resolver agora.\n`;
+            `4. Se o nome ou a loja do cliente ainda não estiverem identificados e ele ainda não relatou o problema, cumprimente em no máximo 2 a 3 linhas curtas perguntando de qual loja fala e qual problema técnico precisa resolver agora.\n` +
+            `5. SILÊNCIO INTELIGENTE EM CONFIRMAÇÕES DE ENCERRAMENTO (\`[SILENCIO_ENCERRAMENTO]\`): Quando a orientação técnica, status de chamado ou promessa de retorno já foi entregue e o cliente responder apenas com ciência/agradecimento curto ("Ok", "Beleza", "Certo", "Tá bom", "Combinado", "Obrigado", "Valeu", "👍") sem nova pergunta nem dado pendente solicitado, responda EXCLUSIVAMENTE com o token \`[SILENCIO_ENCERRAMENTO]\` para não enviar mensagem redundante.\n` +
+            `6. SIGILO ABSOLUTO ENTRE CLIENTES: JAMAIS mencione nomes, lojas, conversas ou chamados técnicos de outros clientes (nunca diga "outro cliente também teve esse problema" ou "já abrimos chamado para outra loja"). Conduza sempre de forma individualizada para a loja em atendimento.\n`;
     }
 
     if (domainCaps?.isExplicitNonFoodCategory) {

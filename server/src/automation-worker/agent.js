@@ -514,7 +514,11 @@ import {
   buildMultiSolutionSdrDirective,
   isInternalSystemNotificationMessage,
   resolveRagExcludedSources,
-  build24x7SelfServiceStatusPrompt
+  build24x7SelfServiceStatusPrompt,
+  isPureTechnicalSupportClosingAckText,
+  shouldSuppressTechnicalSupportClosingAck,
+  extractRecentOutboundContextForSilentAck,
+  interceptSilentClosureToken
 } from './domain-capabilities.js';
 import {
   resolveTotemSiteBaseUrl,
@@ -4247,6 +4251,18 @@ class AutomationWorker {
                     return;
                 }
 
+                const postGenSilentCheck = interceptSilentClosureToken(responseText);
+                if (postGenSilentCheck.silentAck) {
+                    console.info(`[SupportSilentAck] Resposta silenciada intencionalmente para ${key}. Zero mensagens enviadas ao WhatsApp.`);
+                    job.generating = false;
+                    job.composing = false;
+                    job.responseText = null;
+                    if (this.pendingJobs?.get(key) === job) {
+                        this.pendingJobs.delete(key);
+                    }
+                    return;
+                }
+
                 if (!responseText || typeof responseText !== 'string' || responseText.trim() === '') {
                     console.warn(`[AutomationWorker] ⚠️ Resposta da IA vazia ou nula para a conversa ${key}. Aplicando resposta amigável de contingência inteligente.`);
                     responseText = await this.generateContingencyResponse({
@@ -4584,8 +4600,57 @@ class AutomationWorker {
             const domainCaps = resolveBotDomainCapabilities({
                 botSettings,
                 companySettings,
-                specialistRole
+                specialistRole,
+                instanceId
             });
+
+            // Camada 1 Determinística (Pré-LLM): Silencia confirmações curtas de encerramento ("Ok", "Obrigado", "👍")
+            // no Suporte Técnico quando a última mensagem outbound foi status/orientação/promessa de retorno sem pergunta acionável.
+            const hasInboundMedia = Boolean(
+                (activeMessageType && activeMessageType !== 'text') ||
+                (Array.isArray(mediaItems) &&
+                    mediaItems.some((it) => it && (it.mediaUrl || (it.messageType && it.messageType !== 'text')))) ||
+                /^\[(?:Imagem|Documento|[ÁA]udio)\s+enviad/i.test(String(textMessage || '').trim())
+            );
+            if (
+                domainCaps.isTechnicalSupportBot &&
+                !hasInboundMedia &&
+                !botSettings?.copilot_authorized &&
+                isPureTechnicalSupportClosingAckText(textMessage)
+            ) {
+                let recentMsgsForAck = [];
+                if (conversationId) {
+                    recentMsgsForAck = await this.getRawRecentConversationMessages(
+                        tenantId,
+                        conversationId,
+                        10,
+                        dbClient
+                    );
+                }
+                if (
+                    (!recentMsgsForAck || recentMsgsForAck.length === 0) &&
+                    Array.isArray(passedHistory) &&
+                    passedHistory.length > 0
+                ) {
+                    recentMsgsForAck = passedHistory;
+                }
+                const outboundCtx = extractRecentOutboundContextForSilentAck(recentMsgsForAck);
+                if (
+                    !outboundCtx.hasPendingSubstantiveInbound &&
+                    shouldSuppressTechnicalSupportClosingAck({
+                        isTechnicalSupport: true,
+                        inboundText: textMessage,
+                        hasMedia: false,
+                        lastOutboundText: outboundCtx.lastOutboundText,
+                        lastOutboundTimestamp: outboundCtx.lastOutboundTimestamp
+                    })
+                ) {
+                    console.info(
+                        `[SupportSilentAck] Confirmação curta de encerramento silenciada no suporte técnico (conversa=${conversationId || jid}, inbound="${String(textMessage || '').trim()}")`
+                    );
+                    return { silentAck: true, text: '' };
+                }
+            }
 
             vars = {
                 nomeIa: companySettings.nome_ia || companyName || 'Luna',
@@ -11122,6 +11187,15 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
                 }).catch(()=>{});
             } catch (logErr) {}
 
+            // Camada 2 Pós-LLM: Intercepta token [SILENCIO_ENCERRAMENTO] ou [NO_REPLY] sem NUNCA acionar fallback de contingência!
+            const postLlmSilentCheck = interceptSilentClosureToken(finalResponseText);
+            if (postLlmSilentCheck.silentAck) {
+                console.info(
+                    `[SupportSilentAck] Token pós-LLM [SILENCIO_ENCERRAMENTO]/[NO_REPLY] interceptado na conversa ${conversationId || jid}. Suprimindo envio sem fallback de contingência.`
+                );
+                return { silentAck: true, text: '' };
+            }
+
             // 4. Detecção e Acionamento de Aviso de Impressão quando a IA transferir/chamar humano no texto
             if (finalResponseText && typeof finalResponseText === 'string') {
                 const isHandoffResponse = /\b(?:vou|estou)\s+(?:chamar|transferir|encaminhar|passar|acionar)\b[\s\w,]*?\b(?:um|uma|o|a|para\s+(?:um|uma|o|a))?\s*(?:atendente|humano|pessoa|equipe|respons[áa]vel|operador)\b/i.test(finalResponseText) ||
@@ -11502,6 +11576,9 @@ Preencha apenas os campos que você conseguir identificar na conversa. Mantenha 
     }
 
     async sendFinalResponse(params, finalResponseText, coordOpts = null) {
+        if (interceptSilentClosureToken(finalResponseText).silentAck) {
+            return { sent: false, silentAck: true, reason: 'silent_closure_ack' };
+        }
         const { tenantId, instanceId, conversationId, contactId, jid, botSettings, sock, botDelay } = params;
         const db = params?.supabaseClient || coordOpts?.supabaseClient || supabase;
         const isCustomDb = db !== supabase;

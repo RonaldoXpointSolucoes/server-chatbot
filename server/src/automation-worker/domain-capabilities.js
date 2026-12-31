@@ -1,4 +1,5 @@
 export const STANDALONE_TENANT_ID = '00000000-0000-0000-0000-000000000000';
+export const SUPORTE_XPOINT_INSTANCE_ID = 'b00f4ecc-b9c5-488d-9b7c-90e2189a1f4d';
 
 export const FOOD_DOMAIN_ENDPOINTS = ['cardapio', 'adicionais', 'pedido', 'pix', 'status'];
 export const ALL_FOOD_FALLBACK_ENDPOINTS = [
@@ -35,7 +36,8 @@ const TECHNICAL_SUPPORT_INBOX_RE =
 export function isTechnicalSupportContext({
   botSettings = null,
   instanceConfig = null,
-  instanceName = ''
+  instanceName = '',
+  instanceId = ''
 } = {}) {
   const bs = botSettings && typeof botSettings === 'object' ? botSettings : {};
   const bsNested = bs.settings && typeof bs.settings === 'object' ? bs.settings : {};
@@ -75,6 +77,15 @@ export function isTechnicalSupportContext({
 
   const ic = instanceConfig && typeof instanceConfig === 'object' ? instanceConfig : {};
   const icNested = ic.settings && typeof ic.settings === 'object' ? ic.settings : {};
+  const resolvedInstId = String(instanceId || ic.id || '').trim();
+  if (
+    resolvedInstId === SUPORTE_XPOINT_INSTANCE_ID &&
+    !explicitTotemEnabled &&
+    !rawBotEndpoints.includes('totem_pro')
+  ) {
+    return true;
+  }
+
   const inboxLabel = String(
     instanceName || ic.display_name || ic.name || icNested.display_name || ''
   ).trim();
@@ -101,7 +112,8 @@ export function resolveBotDomainCapabilities({
   companySettings = null,
   specialistRole = 'unified',
   instanceConfig = null,
-  instanceName = ''
+  instanceName = '',
+  instanceId = ''
 } = {}) {
   const cs = companySettings && typeof companySettings === 'object' ? companySettings : {};
   const bs = botSettings && typeof botSettings === 'object' ? botSettings : {};
@@ -177,7 +189,8 @@ export function resolveBotDomainCapabilities({
   const isTechnicalSupportBot = isTechnicalSupportContext({
     botSettings: bs,
     instanceConfig,
-    instanceName
+    instanceName,
+    instanceId
   });
   const hasTotemSiteSignal =
     /totem\.xpoint/i.test(totemExplicitUrl) ||
@@ -225,6 +238,387 @@ export function isInternalSystemNotificationMessage(text = '') {
   const raw = String(text || '').trim();
   if (!raw) return false;
   return /\*\[X-Point\s+(?:Notifica[cç][oõ]es|Alerta\s+de\s+Falha)\]\*/i.test(raw);
+}
+
+const PRIMARY_CLOSING_ACK_EMOJIS = new Set([
+  '👍',
+  '👌',
+  '🙏',
+  '🤝',
+  '✅',
+  '🫡',
+  '🙌',
+  '👏'
+]);
+
+const ALLOWED_CLOSING_ACK_EMOJIS = new Set([
+  ...PRIMARY_CLOSING_ACK_EMOJIS,
+  '😊',
+  '🙂',
+  '😉',
+  '❤',
+  '❤️',
+  '💙'
+]);
+
+const ALLOWED_CLOSING_ACK_UNITS = new Set([
+  'ok',
+  'okay',
+  'okey',
+  'okk',
+  'okkk',
+  'beleza',
+  'blz',
+  'blza',
+  'certo',
+  'certinho',
+  'ta_bom',
+  'ta_certo',
+  'ta_otimo',
+  'ta_joia',
+  'ta_ok',
+  'tudo_certo',
+  'tudo_bem',
+  'combinado',
+  'fechado',
+  'entendi',
+  'entendido',
+  'compreendido',
+  'ciente',
+  'perfeito',
+  'show',
+  'top',
+  'joia',
+  'otimo',
+  'maravilha',
+  'tranquilo',
+  'obrigado',
+  'obrigada',
+  'muito_obrigado',
+  'obg',
+  'obgd',
+  'brigado',
+  'brigada',
+  'valeu',
+  'vlw',
+  'grato',
+  'grata',
+  'agradecido',
+  'agradecida',
+  'pode_deixar',
+  'ok_entao',
+  'certo_entao',
+  'beleza_entao'
+]);
+
+const TECHNICAL_PROBLEM_OR_CONTINUATION_RE =
+  /\b(erro|mas|nao|ainda|problema|ajuda|porem|contudo|travad\w*|travou|parou|caiu|queda|falha|duvida|preciso|como|quando|onde|qual|quais|porque|caixa|totem|tef|rustdesk|acesso|sistema|nota|impressora|servidor|internet|rede)\b/;
+
+const ACTIONABLE_SUPPORT_OUTBOUND_PROMPT_RE =
+  /\b(me\s+(?:inform\w*|pass\w*|envi\w*|mand\w*|confirm\w*|dig\w*|diz|avis\w*\s+se|fal\w*)|pode(?:ria)?\s+(?:me\s+)?(?:informar|passar|enviar|mandar|confirmar|testar)|qual\s+(?:[ée]\s+)?(?:a\s+|o\s+|sua\s+|seu\s+)?(?:loja|cnpj|problema|erro|d[uú]vida|duvida|id|c[oó]digo|codigo|caixa|sistema|equipamento|modelo|telefone)|posso\s+(?:acessar|conectar|entrar|reiniciar|atualizar|prosseguir|ligar|fechar)|podemos\s+(?:acessar|conectar|reiniciar|atualizar|testar|prosseguir)|quer\s+que\s+eu|deseja\s+que|prefere\s+que|gostaria\s+que|consegue\s+(?:testar|acessar|enviar|mandar|verificar|confirmar|abrir)|funcionou|voltou\s+ao\s+normal|deu\s+certo\s+a[ií]|resolveu\s+a[ií])\b/i;
+
+const RHETORICAL_STATUS_PROMISE_CONTEXT_RE =
+  /\b(te\s+avis\w*|avisamos|avisarei|avisaremos|retornamos|retornarei|nos\s+derem\s+(?:um\s+)?retorno|tivermos\s+(?:retorno|novidades)|qualquer\s+d[uú]vida|à\s+disposi[cç][aã]o|a\s+disposicao|pode\s+deixar|j[aá]\s+abrimos|chamado|s[oó]\s+para\s+te\s+atualizar|passo\s+a\s+passo|orienta[cç][aã]o|procedimento)\b/i;
+
+/**
+ * Verifica se o texto enviado pelo cliente é estritamente uma confirmação curta,
+ * ciência, agradecimento ou joinha (1 a 3 unidades léxicas), sem interrogação,
+ * sem números/IDs/CNPJ e sem qualquer relato de problema ou ressalva.
+ */
+export function isPureTechnicalSupportClosingAckText(inboundText = '') {
+  const raw = String(inboundText || '').trim();
+  if (!raw || raw.length > 80) return false;
+  if (raw.includes('?') || /\d/.test(raw) || /https?:\/\/|www\./i.test(raw)) {
+    return false;
+  }
+
+  const pictographs = raw.match(/\p{Extended_Pictographic}/gu) || [];
+  for (const emoji of pictographs) {
+    if (!ALLOWED_CLOSING_ACK_EMOJIS.has(emoji)) {
+      return false;
+    }
+  }
+  const hasPrimaryAckEmoji = pictographs.some((e) => PRIMARY_CLOSING_ACK_EMOJIS.has(e));
+
+  const alphaNorm = raw
+    .replace(/[\p{Extended_Pictographic}\u2600-\u27BF\uFE0F\u200D\u{1F3FB}-\u{1F3FF}]/gu, ' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[.,!;:\-'"()/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!alphaNorm) {
+    return hasPrimaryAckEmoji;
+  }
+
+  if (/[^\p{L}\s]/u.test(alphaNorm)) {
+    return false;
+  }
+
+  if (TECHNICAL_PROBLEM_OR_CONTINUATION_RE.test(alphaNorm)) {
+    return false;
+  }
+
+  const collapsed = alphaNorm
+    .replace(/\bta\s+bom\b/g, 'ta_bom')
+    .replace(/\bta\s+certo\b/g, 'ta_certo')
+    .replace(/\bta\s+otimo\b/g, 'ta_otimo')
+    .replace(/\bta\s+joia\b/g, 'ta_joia')
+    .replace(/\bta\s+ok\b/g, 'ta_ok')
+    .replace(/\btudo\s+certo\b/g, 'tudo_certo')
+    .replace(/\btudo\s+bem\b/g, 'tudo_bem')
+    .replace(/\bmuito\s+obrigad[oa]\b/g, 'muito_obrigado')
+    .replace(/\bpode\s+deixar\b/g, 'pode_deixar')
+    .replace(/\bok\s+entao\b/g, 'ok_entao')
+    .replace(/\bcerto\s+entao\b/g, 'certo_entao')
+    .replace(/\bbeleza\s+entao\b/g, 'beleza_entao')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const units = collapsed.split(' ').filter(Boolean);
+  if (units.length === 0 || units.length > 3) {
+    return false;
+  }
+
+  return units.every((unit) => ALLOWED_CLOSING_ACK_UNITS.has(unit));
+}
+
+/**
+ * Remove tags retóricas de encerramento de status (ex.: ", tá bom?", ", ok?", ", certo?", ", combinado?")
+ * em comunicados/promessas de retorno no Suporte Técnico antes de verificar se houve pergunta real.
+ */
+export function stripTechnicalSupportRhetoricalClosures(outboundText = '') {
+  const raw = String(outboundText || '').trim();
+  if (!raw) return '';
+
+  const hasStatusPromiseContext = RHETORICAL_STATUS_PROMISE_CONTEXT_RE.test(raw);
+
+  return raw.replace(
+    /([^.!?\n]*),\s*(?:t[aá]\s+bom|ta\s+bom|ok|okay|certo|certinho|combinado|beleza|tudo\s+bem|pode\s+ser)\s*\?+(?=\s|$|[\p{Extended_Pictographic}\u2600-\u27BF\uFE0F\u200D.!])/giu,
+    (fullMatch, clauseBeforeComma) => {
+      const cleanClause = String(clauseBeforeComma || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .trim();
+      const tailSubclause = cleanClause.split(/[,;:]/).pop()?.trim() || cleanClause;
+      const startsAsDirectQuestion =
+        /^(?:qual|quais|onde|quando|quem|por\s*que|porque|como\s+(?:posso|podemos|voce|esta|ficou|faco|faz)|posso|podemos|pode|poderia|quer|deseja|prefere|consegue|voce\s+(?:pode|quer|deseja|consegue))\b/.test(
+          tailSubclause
+        );
+      if (startsAsDirectQuestion) {
+        return fullMatch;
+      }
+      if (
+        hasStatusPromiseContext ||
+        RHETORICAL_STATUS_PROMISE_CONTEXT_RE.test(cleanClause) ||
+        cleanClause.length >= 12
+      ) {
+        return `${clauseBeforeComma}.`;
+      }
+      return fullMatch;
+    }
+  );
+}
+
+/**
+ * Camada 1 Determinística: avalia se uma confirmação curta de encerramento ("Ok", "Obrigado", "👍")
+ * no Suporte Técnico deve ser silenciada sem acionar o LLM nem enviar nova bolha redundante no WhatsApp.
+ */
+export function shouldSuppressTechnicalSupportClosingAck({
+  isTechnicalSupport,
+  inboundText,
+  hasMedia = false,
+  lastOutboundText = '',
+  lastOutboundTimestamp = null,
+  nowMs = Date.now(),
+  maxSessionWindowMs = 12 * 60 * 60 * 1000
+} = {}) {
+  if (isTechnicalSupport !== true || Boolean(hasMedia)) {
+    return false;
+  }
+
+  if (!isPureTechnicalSupportClosingAckText(inboundText)) {
+    return false;
+  }
+
+  const rawOutbound = String(lastOutboundText || '').trim();
+  if (!rawOutbound) {
+    return false;
+  }
+
+  if (
+    lastOutboundTimestamp !== null &&
+    lastOutboundTimestamp !== undefined &&
+    lastOutboundTimestamp !== ''
+  ) {
+    const outboundMs =
+      typeof lastOutboundTimestamp === 'number'
+        ? lastOutboundTimestamp
+        : new Date(lastOutboundTimestamp).getTime();
+    if (!Number.isFinite(outboundMs) || nowMs - outboundMs > maxSessionWindowMs) {
+      return false;
+    }
+  }
+
+  const normalizedOutbound = rawOutbound
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  if (ACTIONABLE_SUPPORT_OUTBOUND_PROMPT_RE.test(normalizedOutbound)) {
+    return false;
+  }
+
+  const strippedOutbound = stripTechnicalSupportRhetoricalClosures(rawOutbound);
+  if (strippedOutbound.includes('?')) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Extrai das mensagens recentes da conversa o último texto outbound válido (dentro da janela de 12h)
+ * e verifica se existe alguma mensagem inbound não-ack pendente após esse último outbound.
+ */
+export function extractRecentOutboundContextForSilentAck(
+  messages = [],
+  {
+    nowMs = Date.now(),
+    maxSessionWindowMs = 12 * 60 * 60 * 1000,
+    currentInboundMessageId = null,
+    currentInboundWhatsappId = null
+  } = {}
+) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return {
+      lastOutboundText: '',
+      lastOutboundTimestamp: null,
+      hasPendingSubstantiveInbound: false
+    };
+  }
+
+  const nonSystem = messages.filter((m) => m && m.sender_type !== 'system');
+  if (nonSystem.length === 0) {
+    return {
+      lastOutboundText: '',
+      lastOutboundTimestamp: null,
+      hasPendingSubstantiveInbound: false
+    };
+  }
+
+  // Garante ordem cronológica crescente (caso o array tenha vindo DESC ou ASC)
+  const chronological = [...nonSystem].sort((a, b) => {
+    const ta = a?.timestamp ? new Date(a.timestamp).getTime() : 0;
+    const tb = b?.timestamp ? new Date(b.timestamp).getTime() : 0;
+    if (!ta || !tb || ta === tb) return 0;
+    return ta - tb;
+  });
+
+  let lastOutboundIdx = -1;
+  for (let i = chronological.length - 1; i >= 0; i--) {
+    const m = chronological[i];
+    const isOutbound =
+      m.sender_type === 'bot' ||
+      m.sender_type === 'human' ||
+      m.sender_type === 'agent' ||
+      m.sender_type === 'automation' ||
+      m.direction === 'outbound' ||
+      m.direction === 'outgoing' ||
+      m.role === 'model';
+    if (isOutbound) {
+      const txt = String(m.text_content || m.transcription || m.parts?.[0]?.text || '').trim();
+      if (txt) {
+        lastOutboundIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (lastOutboundIdx === -1) {
+    return {
+      lastOutboundText: '',
+      lastOutboundTimestamp: null,
+      hasPendingSubstantiveInbound: false
+    };
+  }
+
+  const lastOutbound = chronological[lastOutboundIdx];
+  const lastOutboundText = String(
+    lastOutbound.text_content || lastOutbound.transcription || lastOutbound.parts?.[0]?.text || ''
+  ).trim();
+  const lastOutboundTimestamp = lastOutbound.timestamp || null;
+
+  if (lastOutboundTimestamp) {
+    const tsMs = new Date(lastOutboundTimestamp).getTime();
+    if (Number.isFinite(tsMs) && nowMs - tsMs > maxSessionWindowMs) {
+      return {
+        lastOutboundText: '',
+        lastOutboundTimestamp,
+        hasPendingSubstantiveInbound: false
+      };
+    }
+  }
+
+  let hasPendingSubstantiveInbound = false;
+  for (let j = lastOutboundIdx + 1; j < chronological.length; j++) {
+    const trailing = chronological[j];
+    if (!trailing) continue;
+    if (currentInboundMessageId && trailing.id === currentInboundMessageId) continue;
+    if (
+      currentInboundWhatsappId &&
+      trailing.whatsapp_message_id === currentInboundWhatsappId
+    ) {
+      continue;
+    }
+    const trailingHasMedia = Boolean(
+      (trailing.message_type && trailing.message_type !== 'text') || trailing.media_url
+    );
+    const trailingText = String(
+      trailing.text_content || trailing.transcription || trailing.parts?.[0]?.text || ''
+    ).trim();
+    if (trailingHasMedia || (trailingText && !isPureTechnicalSupportClosingAckText(trailingText))) {
+      hasPendingSubstantiveInbound = true;
+      break;
+    }
+  }
+
+  return {
+    lastOutboundText,
+    lastOutboundTimestamp,
+    hasPendingSubstantiveInbound
+  };
+}
+
+const SILENT_CLOSURE_TOKEN_RE = /\[SIL[EÊ]NCIO_ENCERRAMENTO\]/i;
+const NO_REPLY_EXACT_TOKEN_RE = /^\[NO_REPLY\]$/i;
+
+/**
+ * Camada 2 Pós-LLM: intercepta respostas contendo `[SILENCIO_ENCERRAMENTO]` ou iguais a `[NO_REPLY]`
+ * (ou objetos `{ silentAck: true }`), garantindo silêncio limpo sem disparar fallback de contingência.
+ */
+export function interceptSilentClosureToken(responseInput) {
+  if (responseInput && typeof responseInput === 'object' && responseInput.silentAck === true) {
+    return { silentAck: true, text: '' };
+  }
+
+  if (typeof responseInput !== 'string') {
+    return { silentAck: false, text: responseInput };
+  }
+
+  const trimmed = responseInput.trim();
+  if (!trimmed) {
+    return { silentAck: false, text: responseInput };
+  }
+
+  if (SILENT_CLOSURE_TOKEN_RE.test(trimmed) || NO_REPLY_EXACT_TOKEN_RE.test(trimmed)) {
+    return { silentAck: true, text: '' };
+  }
+
+  return { silentAck: false, text: responseInput };
 }
 
 /**

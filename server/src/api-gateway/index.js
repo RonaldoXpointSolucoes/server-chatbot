@@ -323,11 +323,13 @@ router.post('/v1/bots/simulate', async (req, res) => {
             onAttribution: (attr) => { attribution = attr; }
         });
 
+        const isSilentAck = Boolean(reply && typeof reply === 'object' && reply.silentAck === true);
         return res.json({
             intent,
             agentId: chosenBotId,
             reasoning,
-            reply: reply || "Desculpe, o robô não gerou uma resposta.",
+            silentAck: isSilentAck,
+            reply: isSilentAck ? '' : (reply || "Desculpe, o robô não gerou uma resposta."),
             attribution
         });
 
